@@ -4,9 +4,23 @@ import {
   renderLibraryReleaseText,
 } from "../../../ui/features/library/libraryReleaseMessages";
 import type { ReleaseCoverEditorModel } from "../../../ui/features/library/ReleaseCoverEditorOutlet";
+import type {
+  ReleaseCoverCandidateChoice,
+  ReleaseCoverCandidatesModel,
+} from "../../../ui/features/library/ReleaseCoverEditorView";
 import { releaseCoverEditorCopy } from "../../../ui/features/library/releaseCoverEditorCopy";
 import type { Locale } from "../../../ui/i18n/types";
 import { useI18n } from "../demoPreferences";
+import { albumCoverSample } from "./albumCoverSamples";
+
+/** One saved or pending cover asset in the browser-only demo. */
+export type DemoReleaseCoverAsset = {
+  /** Browser file chosen through the upload control. */
+  file?: File;
+  /** Illustrative sample or provider thumbnail already available by URL. */
+  src?: string;
+  checksum?: string;
+};
 
 /**
  * Saved cover state for one demo release. Files stay browser objects: this
@@ -14,8 +28,7 @@ import { useI18n } from "../demoPreferences";
  * publication results.
  */
 export type DemoReleaseCoverState = {
-  selected?: File;
-  pending?: File;
+  selected?: DemoReleaseCoverAsset;
 };
 
 export type DemoReleaseCoverEditorModel = {
@@ -25,6 +38,10 @@ export type DemoReleaseCoverEditorModel = {
 };
 
 const emptyState: DemoReleaseCoverState = {};
+const roomsAlternative = new URL(
+  "./album-cover-samples/rooms-alternative.webp",
+  import.meta.url,
+).href;
 
 const demoNoticeCopy = {
   en: {
@@ -72,12 +89,9 @@ function useFilePreview(file: File | undefined): string | undefined {
 }
 
 /**
- * Demo host controller for the portable release cover editor. The state starts
- * empty for every release. Choosing a browser File only arms Save pending;
- * Save pending records the File as pending; Apply promotes that pending File to
- * selected and clears pending; Retry only acknowledges the selected File and
- * never touches pending. Nothing here advertises native proof, managed
- * versions, filesystem embedding or a real API.
+ * Demo host controller for the portable release cover dialog. Choosing a
+ * browser File only arms Upload; Upload previews the File in this dialog.
+ * Apply is the only action that persists a selection to the demo host.
  */
 export function useReleaseCoverEditorDemoModel({
   releaseId,
@@ -91,35 +105,90 @@ export function useReleaseCoverEditorDemoModel({
   const { locale } = useI18n();
   const [localState, setLocalState] =
     useState<DemoReleaseCoverState>(emptyState);
-  const [file, setFile] = useState<File>();
+  const [fileChoice, setFileChoice] = useState<{
+    releaseId: string;
+    file: File;
+  }>();
+  const [draft, setDraft] = useState<{
+    releaseId: string;
+    asset: DemoReleaseCoverAsset;
+  }>();
   const [notice, setNotice] = useState<DemoCoverNotice>();
   const fileInput = useRef<HTMLInputElement>(null);
   const current = onChange ? (state ?? emptyState) : localState;
-  const selectedPreview = useFilePreview(current.selected);
-  const pendingPreview = useFilePreview(current.pending);
+  const file =
+    fileChoice?.releaseId === releaseId ? fileChoice.file : undefined;
+  const pending = draft?.releaseId === releaseId ? draft.asset : undefined;
+  const selectedPreview = useFilePreview(current.selected?.file);
+  const pendingPreview = useFilePreview(pending?.file);
+  const sampleSrc = albumCoverSample(releaseId);
+  const selectedSrc =
+    current.selected?.src ??
+    (current.selected?.file ? selectedPreview : sampleSrc);
+  const pendingSrc = pending?.src ?? pendingPreview;
+  const candidateId = `demo-cover:${releaseId}:front`;
+  const candidateItems: ReleaseCoverCandidateChoice[] = sampleSrc
+    ? [
+        {
+          id: candidateId,
+          front: true,
+          back: false,
+          types: ["Front"],
+          comment: "",
+          thumbnailSrc: sampleSrc,
+        },
+      ]
+    : [];
+  if (releaseId === "rooms") {
+    candidateItems.push({
+      id: `${candidateId}:alternate`,
+      front: true,
+      back: false,
+      types: ["Front"],
+      comment: locale === "ru" ? "Другой вариант" : "Alternate artwork",
+      thumbnailSrc: roomsAlternative,
+    });
+  }
 
   const commit = (next: DemoReleaseCoverState) => {
     if (onChange) onChange(next);
     else setLocalState(next);
   };
 
+  const candidates: ReleaseCoverCandidatesModel = {
+    status: "loaded",
+    items: candidateItems,
+    stagedId: candidateItems.find((item) => item.thumbnailSrc === pending?.src)
+      ?.id,
+    disabled: false,
+    onReveal: () => undefined,
+    onRetry: () => undefined,
+    onSelect: (id) => {
+      const item = candidateItems.find((candidate) => candidate.id === id);
+      if (!item) return;
+      setDraft({ releaseId, asset: { src: item.thumbnailSrc } });
+      setNotice(undefined);
+    },
+  };
+
   const chooseFile = (next?: File) => {
-    setFile(next);
+    setFileChoice(next ? { releaseId, file: next } : undefined);
     setNotice(undefined);
   };
 
   const savePending = () => {
     if (!file) return;
     if (file.type !== "image/png" && file.type !== "image/jpeg") return;
-    commit({ ...current, pending: file });
-    setFile(undefined);
+    setDraft({ releaseId, asset: { file } });
+    setFileChoice(undefined);
     if (fileInput.current) fileInput.current.value = "";
     setNotice("saved");
   };
 
   const apply = () => {
-    if (!current.pending) return;
-    commit({ selected: current.pending, pending: undefined });
+    if (!pending) return;
+    commit({ selected: pending });
+    setDraft(undefined);
     setNotice("applied");
   };
 
@@ -128,25 +197,37 @@ export function useReleaseCoverEditorDemoModel({
     setNotice("retried");
   };
 
+  const dismiss = () => {
+    setDraft(undefined);
+    setFileChoice(undefined);
+    setNotice(undefined);
+  };
+
   const model: ReleaseCoverEditorModel = {
     releaseId,
-    selected: current.selected ? { imageSrc: selectedPreview } : undefined,
-    pending: current.pending ? { imageSrc: pendingPreview } : undefined,
+    selected: selectedSrc
+      ? { imageSrc: selectedSrc, checksum: current.selected?.checksum }
+      : undefined,
+    pending: pendingSrc
+      ? { imageSrc: pendingSrc, checksum: pending?.checksum }
+      : undefined,
     fileInput,
     busy: false,
     savePendingDisabled: !file,
-    applyDisabled: !current.pending,
+    applyDisabled: !pending,
     retryDisabled: !current.selected,
     onFileChange: chooseFile,
     onSavePending: savePending,
     onApply: apply,
     onRetry: retry,
+    onDismiss: dismiss,
+    candidates,
     notice: notice ? noticeText(locale, notice) : undefined,
   };
 
   return {
     source: model,
-    selectedImageSrc: selectedPreview,
+    selectedImageSrc: selectedSrc,
     selectedImageAlt: releaseCoverEditorCopy[locale].selectedCoverAlt,
   };
 }

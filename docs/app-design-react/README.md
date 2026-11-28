@@ -19,6 +19,23 @@
 Из корня репозитория: `task design:run` запускает макет на порту 5175;
 `task design:check` проверяет и собирает его.
 
+В галерее и на страницах артистов фотографии Нины Симон и Телониуса Монка
+используются как иллюстрации для вымышленных записей. Источники указаны у фото.
+
+Ссылки на MusicBrainz в макете используют стабильные вымышленные MBID
+демонстрационного каталога. Они показывают переход к странице объекта у
+сохранённого сервера и не выдают вымышленные записи за реальные.
+
+Обложки вымышленных альбомов — квадратные фрагменты произведений из
+общественного достояния:
+[«Большая волна в Канагаве»](https://commons.wikimedia.org/wiki/File:The_Great_Wave_off_Kanagawa.jpg)
+Кацусики Хокусая, [«Звёздная ночь»](https://commons.wikimedia.org/wiki/File:Van_Gogh_-_Starry_Night_-_Google_Art_Project.jpg)
+и [«Спальня в Арле»](https://commons.wikimedia.org/wiki/File:Vincent_van_Gogh_-_Van_Gogh%27s_Bedroom_in_Arles_-_Google_Art_Project.jpg)
+Винсента ван Гога, [«Композиция VIII»](https://commons.wikimedia.org/wiki/File:Kandinsky_-_Composition_8,_1923.jpg)
+Василия Кандинского.
+Для Collected Rooms в диалоге также доступна
+[другая версия «Спальни»](https://commons.wikimedia.org/wiki/File:Vincent_van_Gogh_-_The_Bedroom_-_Google_Art_Project.jpg).
+
 [Сценарии](01-product-and-flows.md) · [Экраны](02-screens.md) ·
 [Данные](03-data-and-evidence.md) · [Визуальная система](DESIGN.md)
 

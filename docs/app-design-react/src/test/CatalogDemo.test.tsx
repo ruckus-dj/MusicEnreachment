@@ -61,6 +61,37 @@ it("opens Incoming from the root when the fixture has registered sources", () =>
   expect(window.location.hash).toBe("#/incoming-groups");
 });
 
+it("shows credited sample portraits and a fallback in the artist gallery", () => {
+  window.history.replaceState(null, "", "#/library?view=artists");
+  render(<CatalogDemo />);
+
+  const grid = screen.getByRole("grid", { name: "Артисты медиатеки" });
+  const mira = within(grid).getByRole("row", { name: /Mira Vale/ });
+  const arden = within(grid).getByRole("row", { name: /Arden Trio/ });
+  const forma = within(grid).getByRole("row", { name: /Forma/ });
+
+  const image = mira.querySelector("img");
+  if (!image) throw new Error("Missing demo portrait");
+  expect(image).toHaveAttribute("src", expect.stringMatching(/nina\.webp$/));
+  expect(within(mira).getByText(/Демо-фото: Нина Симон/)).toBeVisible();
+  expect(
+    within(mira).getByRole("link", { name: "Wikimedia Commons" }),
+  ).toHaveAttribute("href", expect.stringContaining("File:Nina_Simone"));
+  expect(arden.querySelector("img")).toHaveAttribute(
+    "src",
+    expect.stringMatching(/monk\.webp$/),
+  );
+  expect(within(arden).getByText(/Демо-фото: Телониус Монк/)).toBeVisible();
+  expect(forma.querySelector("img")).toBeNull();
+  expect(
+    within(forma).getByText("F").closest('[aria-hidden="true"]'),
+  ).not.toBeNull();
+
+  fireEvent.error(image);
+  expect(within(mira).getByText("M")).toBeVisible();
+  expect(within(mira).queryByText(/Демо-фото: Нина Симон/)).toBeNull();
+});
+
 it("opens the exact release destination from an album row", () => {
   window.history.replaceState(
     null,
@@ -75,6 +106,171 @@ it("opens the exact release destination from an album row", () => {
   expect(
     links.some((link) => link.getAttribute("href") === northernReleaseHref),
   ).toBe(true);
+});
+
+it("shows sample covers only on the intended album editions", () => {
+  window.history.replaceState(null, "", "#/library?view=albums");
+  render(<CatalogDemo />);
+
+  const grid = screen.getByRole("grid", { name: "Альбомы медиатеки" });
+  const covers = Array.from(grid.querySelectorAll("img"), (image) =>
+    image.getAttribute("src")?.split("/").pop(),
+  );
+  expect(covers.sort()).toEqual([
+    "hours.webp",
+    "north.webp",
+    "rooms.webp",
+    "signals.webp",
+  ]);
+});
+
+it("shows the exact sample cover on the Rooms release page", () => {
+  window.history.replaceState(null, "", "#/library/releases/rooms");
+  const { container } = render(<CatalogDemo />);
+  expect(
+    screen.getByRole("heading", { name: "Collected Rooms" }),
+  ).toBeInTheDocument();
+  expect(
+    container.querySelector('a[href^="https://musicbrainz.org/release/"]'),
+  ).toBeVisible();
+  expect(
+    container.querySelector(
+      '[data-artwork-size="feature"] img[src$="/rooms.webp"]',
+    ),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("heading", { name: "Носители и позиции" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("region", { name: "Метаданные релиза" }),
+  ).toBeNull();
+  fireEvent.click(screen.getByText("Сведения", { exact: true }));
+  expect(
+    screen.getByRole("region", { name: "Метаданные релиза" }),
+  ).toBeVisible();
+});
+
+it("opens a publication preview for the tracks selected in the release table", async () => {
+  window.history.replaceState(null, "", "#/library/releases/rooms");
+  render(<CatalogDemo />);
+
+  const openPreview = () =>
+    screen.queryByRole("button", { name: /^Предпросмотр публикации,/ });
+  expect(openPreview()).toBeNull();
+  expect(screen.queryByText("Общий предпросмотр публикации")).toBeNull();
+
+  const morningRoom = screen.getByRole("checkbox", { name: /Morning Room/ });
+  const northWindow = screen.getByRole("checkbox", { name: /North Window/ });
+  fireEvent.click(morningRoom);
+  const floating = openPreview();
+  if (!floating) throw new Error("Missing publication preview button");
+  expect(floating).toHaveAccessibleName("Предпросмотр публикации, Выбрано: 1");
+  fireEvent.click(floating);
+
+  const dialog = await screen.findByRole("dialog", {
+    name: "Предпросмотр публикации",
+  });
+  const preview = within(dialog);
+  expect(preview.getByRole("button", { name: /Morning Room/ })).toBeVisible();
+  expect(preview.queryByRole("button", { name: /North Window/ })).toBeNull();
+  expect(preview.queryByRole("checkbox")).toBeNull();
+  fireEvent.click(
+    preview.getByRole("button", { name: "Подготовить предпросмотр" }),
+  );
+  expect(preview.getByText("Создать", { exact: true })).toBeVisible();
+  fireEvent.click(preview.getByRole("button", { name: "Закрыть" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(morningRoom).toBeChecked();
+  expect(northWindow).not.toBeChecked();
+
+  fireEvent.click(floating);
+  const reopened = within(
+    await screen.findByRole("dialog", { name: "Предпросмотр публикации" }),
+  );
+  expect(reopened.getByText("Создать", { exact: true })).toBeVisible();
+  fireEvent.click(reopened.getByRole("button", { name: "Закрыть" }));
+
+  fireEvent.click(morningRoom);
+  expect(openPreview()).toBeNull();
+});
+
+it("applies a cover from the artwork dialog only after confirmation", async () => {
+  window.history.replaceState(null, "", "#/library/releases/rooms");
+  const { container } = render(<CatalogDemo />);
+  const cover = container.querySelector(
+    '[data-artwork-size="feature"] img[src$="/rooms.webp"]',
+  );
+  const trigger = cover?.closest("button");
+  if (!trigger) throw new Error("Missing cover editor trigger");
+  fireEvent.click(trigger);
+
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.querySelector('input[type="file"]')).toBeInTheDocument();
+  expect(
+    screen.queryByRole("region", { name: "Метаданные релиза" }),
+  ).toBeNull();
+
+  const chooseAlternative = (panel: HTMLElement) =>
+    fireEvent.click(
+      within(panel).getByRole("button", { name: /другой вариант/i }),
+    );
+  chooseAlternative(dialog);
+  expect(cover).toBeInTheDocument();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(cover).toBeVisible();
+
+  fireEvent.click(trigger);
+  const reopened = await screen.findByRole("dialog");
+  const apply = within(reopened).getByRole("button", { name: "Применить" });
+  expect(apply).toBeDisabled();
+  chooseAlternative(reopened);
+  fireEvent.click(apply);
+  expect(
+    container.querySelector(
+      '[data-artwork-size="feature"] img[src$="/rooms-alternative.webp"]',
+    ),
+  ).toBeInTheDocument();
+});
+
+it("uses the saved MusicBrainz website base across library routes", async () => {
+  window.history.replaceState(null, "", "#/settings");
+  const { container } = render(<CatalogDemo />);
+  fireEvent.click(screen.getByRole("tab", { name: /провайдеры/i }));
+  fireEvent.change(
+    screen.getByRole("combobox", { name: /режим MusicBrainz/i }),
+    {
+      target: { value: "self-hosted" },
+    },
+  );
+  const base = "https://catalog.example.org/music";
+  fireEvent.change(screen.getByLabelText(/базовый URL MusicBrainz/i), {
+    target: { value: base },
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: /сохранить и проверить MusicBrainz/i }),
+  );
+
+  const navigate = (hash: string) => {
+    act(() => {
+      window.history.replaceState(null, "", hash);
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+  };
+  navigate("#/library/artists/mira");
+  await screen.findByRole("heading", { name: "Mira Vale" });
+  expect(container.querySelector(`a[href^="${base}/artist/"]`)).toBeVisible();
+
+  navigate("#/library/releases/rooms");
+  await screen.findByRole("heading", { name: "Collected Rooms" });
+  expect(container.querySelector(`a[href^="${base}/release/"]`)).toBeVisible();
+
+  navigate(northernPositionHref);
+  await screen.findByRole("heading", { level: 1, name: /First Light$/ });
+  expect(
+    container.querySelector(`a[href^="${base}/recording/"]`),
+  ).toBeVisible();
+  expect(container.querySelector(`a[href^="${base}/ws/2/"]`)).toBeNull();
 });
 
 it("restores the artist query and filter from the canonical address", () => {
@@ -102,6 +298,38 @@ it("restores the artist query and filter from the canonical address", () => {
   expect(window.location.hash).toBe(
     "#/library/artists/mira?view=artists&q=Arden&publication=all&availability=missing",
   );
+});
+
+it("shows the demo portrait and the exact edition cover on the artist page", () => {
+  window.history.replaceState(null, "", "#/library/artists/mira");
+  const { container } = render(<CatalogDemo />);
+
+  expect(screen.getByRole("heading", { name: "Mira Vale" })).toBeVisible();
+  expect(
+    container.querySelector('a[href^="https://musicbrainz.org/artist/"]'),
+  ).toBeVisible();
+  expect(screen.getByText(/Демо-фото: Нина Симон/)).toBeVisible();
+  expect(
+    screen.getByRole("link", { name: "Wikimedia Commons" }),
+  ).toHaveAttribute("href", expect.stringContaining("File:Nina_Simone"));
+  const portrait = container.querySelector('img[src$="/nina.webp"]');
+  if (!portrait) throw new Error("Missing artist portrait");
+  expect(portrait).toBeVisible();
+  expect(portrait).toHaveAttribute("alt", "");
+  expect(portrait).toHaveAttribute("referrerpolicy", "no-referrer");
+  expect(portrait.closest("button")).toBeNull();
+  expect(container.querySelector('img[src$="/north.webp"]')).toBeVisible();
+  expect(
+    screen.queryByRole("heading", { name: "Метаданные артиста" }),
+  ).toBeNull();
+  fireEvent.click(screen.getByText("Сведения", { exact: true }));
+  expect(
+    screen.getByRole("heading", { name: "Метаданные артиста" }),
+  ).toBeVisible();
+
+  fireEvent.error(portrait);
+  expect(screen.queryByText(/Демо-фото: Нина Симон/)).toBeNull();
+  expect(portrait).not.toBeInTheDocument();
 });
 
 it("keeps a copied exact offset instead of snapping to the page start", () => {
@@ -151,6 +379,7 @@ it("renders the focused release destination without artist management", () => {
 it("retains an unsaved release title draft across a position visit", async () => {
   window.history.replaceState(null, "", northernReleaseHref);
   render(<CatalogDemo />);
+  fireEvent.click(screen.getByText("Сведения", { exact: true }));
   const editor = screen.getByRole("region", { name: "Метаданные релиза" });
   fireEvent.click(within(editor).getByRole("button", { name: "Изменить" }));
   fireEvent.change(
@@ -174,6 +403,10 @@ it("retains an unsaved release title draft across a position visit", async () =>
 
   window.history.back();
   await screen.findByRole("heading", { name: "Northern Lines" });
+  const details = screen.getByText("Сведения", { exact: true });
+  if (!screen.queryByRole("region", { name: "Метаданные релиза" })) {
+    fireEvent.click(details);
+  }
   expect(
     await screen.findByDisplayValue("Northern Lines draft"),
   ).toBeInTheDocument();
@@ -338,6 +571,7 @@ it("separates comparison from republishing and keeps provider refresh across rou
     window.location.hash = "#/library/releases/signals";
   });
   await screen.findByRole("heading", { name: "Signals", level: 1 });
+  fireEvent.click(screen.getByText("Сведения", { exact: true }));
   await expectPending();
   act(() => {
     window.location.hash = signalsPositionHref;

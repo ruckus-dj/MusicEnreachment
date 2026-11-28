@@ -14,6 +14,11 @@ import type {
   DemoPositionPublicationSource,
 } from "../publication/ContextPublicationPreview";
 import {
+  demoMusicBrainzEntityId,
+  musicBrainzEntityHref,
+  useDemoMusicBrainzBaseURL,
+} from "./musicBrainzLinks";
+import {
   type ReleaseOverviewScreenProps,
   useReleaseOverviewDemoModel,
 } from "./useReleaseOverviewDemoModel";
@@ -65,6 +70,36 @@ function useDemoLibraryReleaseWorkspaceModel({
     ...overview,
     editionControls: !showPosition && notFound === undefined,
   });
+  const musicBrainzBaseURL = useDemoMusicBrainzBaseURL();
+  const recordingHrefs = new Map(
+    overview.release.tracks.map((track) => [
+      track.id,
+      musicBrainzEntityHref(
+        musicBrainzBaseURL,
+        "recording",
+        demoMusicBrainzEntityId("recording", track.recordingId),
+      ),
+    ]),
+  );
+  const withProviderLinks = <Row extends { id: string }>(
+    rows: readonly Row[] | undefined,
+  ) =>
+    rows?.map((row) => ({
+      ...row,
+      providerHref: recordingHrefs.get(row.id),
+    }));
+  const linkedOverview =
+    "media" in overviewModel
+      ? {
+          ...overviewModel,
+          media: overviewModel.media.map((medium) => ({
+            ...medium,
+            tracks: withProviderLinks(medium.tracks) ?? medium.tracks,
+          })),
+          fallbackTracks: withProviderLinks(overviewModel.fallbackTracks),
+          unassignedTracks: withProviderLinks(overviewModel.unassignedTracks),
+        }
+      : overviewModel;
   const positionModel = useTrackScreenDemoProvider(position);
   return {
     locale,
@@ -73,7 +108,7 @@ function useDemoLibraryReleaseWorkspaceModel({
       : positionKey
         ? { kind: "position", positionId: positionKey }
         : { kind: "edition" },
-    overview: visitedEdition ? overviewModel : null,
+    overview: visitedEdition ? linkedOverview : null,
     overviewProviderRefresh:
       !showPosition && !notFound ? providerRefresh : undefined,
     positions: positionKeys.map((id) => ({

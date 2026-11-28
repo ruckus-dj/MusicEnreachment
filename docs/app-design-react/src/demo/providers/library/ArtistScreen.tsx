@@ -30,6 +30,8 @@ import {
 import { useI18n } from "../demoPreferences";
 import { genreCatalog as demoGenres } from "../genres/catalogue";
 import { ArtistDeletionRequest } from "./ArtistDeletionRequest";
+import { albumCoverSample } from "./albumCoverSamples";
+import { artistPhotoSample } from "./artistPhotoSamples";
 import { releaseHref } from "./artistReleaseRoute";
 import {
   availabilityRowClass,
@@ -55,6 +57,11 @@ import type { DeletionOperation } from "./DeletionRequest";
 import { LibraryMissingEditionDemo } from "./LibraryMissingEditionDemo";
 import { LIBRARY_PAGE_SIZE, libraryRootHref } from "./libraryRoute";
 import { audioProperties } from "./metadata/audioProperties";
+import {
+  demoMusicBrainzEntityId,
+  musicBrainzEntityHref,
+  useDemoMusicBrainzBaseURL,
+} from "./musicBrainzLinks";
 
 const libraryHref = libraryRootHref();
 const SEARCH_DEBOUNCE_MS = 250;
@@ -170,6 +177,7 @@ export function ArtistScreen({
   onLoadGenres?: () => void | Promise<void>;
 } & ApplicationRouteProviderProps) {
   const { locale } = useI18n();
+  const musicBrainzBaseURL = useDemoMusicBrainzBaseURL();
   const m = (key: CatalogueMessage, values?: Record<string, string | number>) =>
     catalogueMessage(locale, key, values);
   const hash = useHashLocation();
@@ -436,7 +444,7 @@ export function ArtistScreen({
       value: selectedGenres,
     },
   };
-  const heading: ArtistHeadingModel = {
+  const heading: ArtistHeadingModel & { providerHref?: string } = {
     name: artist.name,
     disambiguation: artist.disambiguation,
     genres: artist.genres?.some((genre) => genre.name)
@@ -445,6 +453,12 @@ export function ArtistScreen({
         ? [artist.genre]
         : [],
     palette: artist.color,
+    photo: artistPhotoSample(artist.id, locale),
+    providerHref: musicBrainzEntityHref(
+      musicBrainzBaseURL,
+      "artist",
+      demoMusicBrainzEntityId("artist", artist.id),
+    ),
     count: {
       releases: artistReleases.length + unrepresentedMissingGroups.length,
       positions: tracks.length,
@@ -527,101 +541,124 @@ export function ArtistScreen({
       onSave={saveArtist}
     />
   );
-  const editions: ArtistEditionModel[] = visibleEditions.map((release) => {
-    const durationTotal =
-      release.tracks.length > 0 &&
-      release.tracks.every((track) => Number.isFinite(track.duration))
-        ? release.tracks.reduce((sum, track) => sum + (track.duration ?? 0), 0)
-        : null;
-    const pubCount = release.tracks.filter((track) => track.published).length;
-    const provider = providerFor(release);
-    const complete = providerComplete(release);
-    const changes = release.tracks.filter((track) =>
-      metadataChanged(release, track, artists),
-    ).length;
-    const trackIds = release.tracks.map((track) => track.id);
-    const everySelected = release.tracks.every((track) =>
-      selected.has(track.id),
-    );
-    const someSelected = release.tracks.some((track) => selected.has(track.id));
-    const ariaLabel = `${release.title} · ${release.year} · ${release.catalog || "—"}`;
-    const selectTracks = (value: boolean) => onSelect?.(trackIds, value);
-    return {
-      key: release.id,
-      title: release.title,
-      titleHref: releaseHref(release.id),
-      year: release.year,
-      catalog: release.catalog,
-      ariaLabel,
-      artwork: {
-        palette: release.color || artist.color,
+  const editions: (ArtistEditionModel & { providerHref?: string })[] =
+    visibleEditions.map((release) => {
+      const durationTotal =
+        release.tracks.length > 0 &&
+        release.tracks.every((track) => Number.isFinite(track.duration))
+          ? release.tracks.reduce(
+              (sum, track) => sum + (track.duration ?? 0),
+              0,
+            )
+          : null;
+      const pubCount = release.tracks.filter((track) => track.published).length;
+      const provider = providerFor(release);
+      const complete = providerComplete(release);
+      const changes = release.tracks.filter((track) =>
+        metadataChanged(release, track, artists),
+      ).length;
+      const trackIds = release.tracks.map((track) => track.id);
+      const everySelected = release.tracks.every((track) =>
+        selected.has(track.id),
+      );
+      const someSelected = release.tracks.some((track) =>
+        selected.has(track.id),
+      );
+      const ariaLabel = `${release.title} · ${release.year} · ${release.catalog || "—"}`;
+      const selectTracks = (value: boolean) => onSelect?.(trackIds, value);
+      return {
+        key: release.id,
         title: release.title,
-      },
-      durationSeconds: durationTotal,
-      providerText:
-        release.provider === "Local"
-          ? "Local"
-          : release.providerId
-            ? `${release.provider || "MusicBrainz"} · ${release.providerId}`
-            : m("localRelease"),
-      positionCount: release.tracks.length,
-      country: release.country,
-      label: release.label,
-      publishedCount: pubCount,
-      providerTrackCount: complete && provider ? provider.tracks.length : null,
-      metadataChangedCount: changes,
-      selection: {
-        isSelected: release.tracks.length > 0 && everySelected,
-        isIndeterminate: someSelected && !everySelected,
-        isDisabled: !release.tracks.length || !onSelect,
-        onChange: selectTracks,
-      },
-      trackSelection: {
-        isSelected: everySelected,
-        isIndeterminate: someSelected && !everySelected,
-        isDisabled: !onSelect,
-        onChange: selectTracks,
-      },
-      tracks: release.tracks.map((track) => ({
-        id: track.id,
-        numberLabel: trackNumberLabel(release, track),
-        title: track.title,
-        href: libraryPositionHref(release.id, track.id),
-        durationMs: track.duration == null ? null : track.duration * 1000,
-        properties: audioProperties(
-          track.sourceId ? files[track.sourceId] : undefined,
-        ),
-        hasAudio: hasAudio(track),
-        sourceCount: new Set([
-          ...(track.sourceIds ?? []),
-          ...(track.sourceId ? [track.sourceId] : []),
-        ]).size,
-        publication: track.published
-          ? {
-              state: "published" as const,
-              container: track.published.container,
-              codec: track.published.codec,
-            }
-          : { state: "not-published" as const },
-        isNewRecording: !track.recordingId,
-        fileEvidence: track.observedFile ?? undefined,
-        metadataChanged: track.published
-          ? metadataChanged(release, track, artists)
-          : false,
-        filterClass: availabilityRowClass(track, filter, hasAudio),
-        selection: {
-          isSelected: selected.has(track.id),
-          isDisabled: !onSelect,
-          onChange: (value: boolean) => onSelect?.([track.id], value),
+        titleHref: releaseHref(release.id),
+        year: release.year,
+        catalog: release.catalog,
+        ariaLabel,
+        artwork: {
+          palette: release.color || artist.color,
+          title: release.title,
+          imageSrc: albumCoverSample(release.id),
         },
-      })),
-    };
-  });
+        durationSeconds: durationTotal,
+        providerText:
+          release.provider === "Local"
+            ? "Local"
+            : release.providerId
+              ? `${release.provider || "MusicBrainz"} · ${release.providerId}`
+              : m("localRelease"),
+        providerHref: musicBrainzEntityHref(
+          musicBrainzBaseURL,
+          "release",
+          demoMusicBrainzEntityId("release", release.providerId ?? release.id),
+        ),
+        positionCount: release.tracks.length,
+        country: release.country,
+        label: release.label,
+        publishedCount: pubCount,
+        providerTrackCount:
+          complete && provider ? provider.tracks.length : null,
+        metadataChangedCount: changes,
+        selection: {
+          isSelected: release.tracks.length > 0 && everySelected,
+          isIndeterminate: someSelected && !everySelected,
+          isDisabled: !release.tracks.length || !onSelect,
+          onChange: selectTracks,
+        },
+        trackSelection: {
+          isSelected: everySelected,
+          isIndeterminate: someSelected && !everySelected,
+          isDisabled: !onSelect,
+          onChange: selectTracks,
+        },
+        tracks: release.tracks.map((track) => ({
+          id: track.id,
+          numberLabel: trackNumberLabel(release, track),
+          title: track.title,
+          href: libraryPositionHref(release.id, track.id),
+          durationMs: track.duration == null ? null : track.duration * 1000,
+          properties: audioProperties(
+            track.sourceId ? files[track.sourceId] : undefined,
+          ),
+          hasAudio: hasAudio(track),
+          sourceCount: new Set([
+            ...(track.sourceIds ?? []),
+            ...(track.sourceId ? [track.sourceId] : []),
+          ]).size,
+          publication: track.published
+            ? {
+                state: "published" as const,
+                container: track.published.container,
+                codec: track.published.codec,
+              }
+            : { state: "not-published" as const },
+          isNewRecording: !track.recordingId,
+          fileEvidence: track.observedFile ?? undefined,
+          metadataChanged: track.published
+            ? metadataChanged(release, track, artists)
+            : false,
+          filterClass: availabilityRowClass(track, filter, hasAudio),
+          providerHref: musicBrainzEntityHref(
+            musicBrainzBaseURL,
+            "recording",
+            demoMusicBrainzEntityId("recording", track.recordingId),
+          ),
+          selection: {
+            isSelected: selected.has(track.id),
+            isDisabled: !onSelect,
+            onChange: (value: boolean) => onSelect?.([track.id], value),
+          },
+        })),
+      };
+    });
   const preparedMissingGroups: ArtistMissingGroupModel[] =
     visibleMissingGroups.map((group) => ({
       key: group.id,
       title: group.title,
       artistName: originalArtistName(group.artistId, artists),
+      providerHref: musicBrainzEntityHref(
+        musicBrainzBaseURL,
+        "release-group",
+        demoMusicBrainzEntityId("release-group", group.groupId),
+      ),
       chooser: (
         <LibraryMissingEditionDemo
           key={group.id}

@@ -33,6 +33,11 @@ import { libraryRootHref } from "./libraryRoute";
 import { RecordingGenreEditor } from "./metadata/RecordingGenreEditor";
 import { positionCreditValues } from "./metadata/scopedArtistCredits";
 import { TrackMetadataEditors } from "./metadata/TrackMetadataEditors";
+import {
+  demoMusicBrainzEntityId,
+  musicBrainzEntityHref,
+  useDemoMusicBrainzBaseURL,
+} from "./musicBrainzLinks";
 import { TagsComparison } from "./TagsComparison";
 
 export type TrackScreenProps = {
@@ -73,6 +78,7 @@ export function useTrackScreenDemoProvider(
   props?: TrackScreenProps | null,
 ): LibraryReleasePositionModel<DemoPositionPublicationBinderProps> | null {
   const { locale } = useI18n();
+  const musicBrainzBaseURL = useDemoMusicBrainzBaseURL();
   const entryIdentity = props ? `${props.release.id}:${props.track.id}` : null;
   const [inspectionFileId, setInspectionFileId] = useState<string>();
   const [tagComparisonOpen, setTagComparisonOpen] = useState(false);
@@ -215,6 +221,11 @@ export function useTrackScreenDemoProvider(
       releaseTitle: release.title,
       releaseHref: releaseHref(release.id),
       libraryHref: libraryRootHref(),
+      providerHref: musicBrainzEntityHref(
+        musicBrainzBaseURL,
+        "recording",
+        demoMusicBrainzEntityId("recording", track.recordingId),
+      ),
     },
     editors:
       onMutate || onRecordingChange

@@ -1,3 +1,5 @@
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
+
 export const libraryPositionTitleId = "library-position-title";
 export const libraryPositionPageClassName =
   "min-w-0 p-[clamp(14px,2vw,26px)] max-[600px]:px-[10px] max-[600px]:py-[13px]";
@@ -23,6 +25,7 @@ export function LibraryPositionHeadingView({
   releaseTitle,
   releaseHref,
   libraryHref,
+  providerHref,
 }: {
   locale: "en" | "ru";
   displayNumber: string;
@@ -31,6 +34,8 @@ export function LibraryPositionHeadingView({
   releaseTitle: string;
   releaseHref?: string;
   libraryHref: string;
+  /** Provider recording page supplied by the host; absent hides the link. */
+  providerHref?: string | null;
 }) {
   const text = copy[locale];
   return (
@@ -47,12 +52,15 @@ export function LibraryPositionHeadingView({
           {releaseTitle} · {text.position}
         </p>
       </div>
-      <a
-        className="justify-self-end text-[var(--accent)] hover:underline"
-        href={releaseHref ?? libraryHref}
-      >
-        {releaseHref ? text.release : text.library}
-      </a>
+      <div className="flex flex-col items-end gap-1">
+        <a
+          className="justify-self-end text-[var(--accent)] hover:underline"
+          href={releaseHref ?? libraryHref}
+        >
+          {releaseHref ? text.release : text.library}
+        </a>
+        <MusicBrainzSourceLink href={providerHref} locale={locale} />
+      </div>
     </header>
   );
 }

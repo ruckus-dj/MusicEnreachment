@@ -3,6 +3,7 @@ import {
   FileFormatBadge,
   MetadataBadge,
 } from "../../components/FileFormatBadge";
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
 const copy = {
   en: {
@@ -86,6 +87,8 @@ export type LibraryArtistReleaseTrackRow = {
   metadataChanged?: boolean;
   filterClass?: string;
   selection?: Selection;
+  /** Provider recording page supplied by the host; absent hides the link. */
+  providerHref?: string | null;
 };
 
 const tableClass =
@@ -213,6 +216,14 @@ export function LibraryArtistReleaseTracksView({
                   </span>
                   {track.isNewRecording && (
                     <span className={secondary}>{text.newRecording}</span>
+                  )}
+                  {track.providerHref && (
+                    <span className={secondary}>
+                      <MusicBrainzSourceLink
+                        href={track.providerHref}
+                        locale={locale}
+                      />
+                    </span>
                   )}
                   {track.fileEvidence && (
                     <span className={secondary}>

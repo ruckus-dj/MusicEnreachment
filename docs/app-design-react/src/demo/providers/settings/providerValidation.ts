@@ -8,10 +8,11 @@ export type MusicBrainzConfiguration = {
 export function isValidMusicBrainzBaseURL(value: string): boolean {
   try {
     const url = new URL(value.trim());
-    return (
-      (url.protocol === "http:" || url.protocol === "https:") &&
-      Boolean(url.hostname)
-    );
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    if (!url.hostname) return false;
+    // Both settings entry points expect the website address. The API suffix is
+    // not a valid saved setting and never becomes a provider object link.
+    return !/\/ws\/2\/?$/i.test(url.pathname);
   } catch {
     return false;
   }

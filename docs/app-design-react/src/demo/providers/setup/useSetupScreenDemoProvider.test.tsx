@@ -108,7 +108,7 @@ it("checks an edited self-hosted URL on blur and reports invalid input", () => {
   vi.useFakeTimers();
   const { view } = renderSetup({
     musicBrainzMode: "self-hosted",
-    musicBrainzURL: "https://initial.example.org/ws/2",
+    musicBrainzURL: "https://initial.example.org",
   });
   const providers = () => metadata(view).providers;
 
@@ -116,9 +116,7 @@ it("checks an edited self-hosted URL on blur and reports invalid input", () => {
   act(() => providers().onBaseURLBlur?.());
   expect(providers().verificationPending).toBe(false);
 
-  act(() =>
-    providers().onBaseURLChange("https://musicbrainz.example.org/ws/2"),
-  );
+  act(() => providers().onBaseURLChange("https://musicbrainz.example.org"));
   expect(providers().verification).toBe("changed");
   act(() => providers().onBaseURLBlur?.());
   expect(providers().verificationPending).toBe(true);
@@ -172,7 +170,7 @@ it("rejects persisted proof for a different configuration", () => {
   const { view } = renderSetup(
     {
       musicBrainzMode: "self-hosted",
-      musicBrainzURL: "https://musicbrainz.example.org/ws/2",
+      musicBrainzURL: "https://musicbrainz.example.org",
       musicBrainzVerified: true,
       musicBrainzVerifiedFingerprint: musicBrainzConfigurationFingerprint({
         mode: "public",
@@ -180,7 +178,7 @@ it("rejects persisted proof for a different configuration", () => {
     },
     {
       initialGenreCatalogEndpoint:
-        "self-hosted|https://musicbrainz.example.org/ws/2",
+        "self-hosted|https://musicbrainz.example.org",
     },
   );
 

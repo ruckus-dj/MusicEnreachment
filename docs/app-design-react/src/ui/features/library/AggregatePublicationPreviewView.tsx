@@ -112,6 +112,10 @@ export interface AggregatePublicationPreviewViewProps {
   canConfirm?: boolean;
   preparing?: boolean;
   inspector: AggregateInspectorPresentation;
+  /** Keep position details inside an enclosing dialog instead of nesting modals. */
+  inlineInspector?: boolean;
+  /** The enclosing dialog supplies its own title. */
+  hideHeading?: boolean;
   title?: string;
   headingRef?: Ref<HTMLHeadingElement>;
   prepareLabel?: string;
@@ -256,6 +260,8 @@ export function AggregatePublicationPreviewView({
   canConfirm,
   preparing,
   inspector,
+  inlineInspector = false,
+  hideHeading = false,
   title,
   headingRef,
   prepareLabel,
@@ -271,6 +277,7 @@ export function AggregatePublicationPreviewView({
   const fileChoiceName = useId();
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const mobileDialog = useRef<HTMLDialogElement>(null);
+  const inlineInspectorHeading = useRef<HTMLHeadingElement>(null);
   const selectedPosition =
     positions.find((position) => position.id === selectedPositionId) ??
     positions[0];
@@ -288,6 +295,18 @@ export function AggregatePublicationPreviewView({
 
   function selectPosition(positionId: string) {
     onSelectPosition(positionId);
+    if (inlineInspector) {
+      const inspectorBelowList = window.matchMedia
+        ? window.matchMedia("(max-width: 767px)").matches
+        : window.innerWidth < 768;
+      if (inspectorBelowList)
+        window.requestAnimationFrame(() => {
+          const heading = inlineInspectorHeading.current;
+          heading?.focus({ preventScroll: true });
+          heading?.scrollIntoView?.({ block: "start" });
+        });
+      return;
+    }
     const isNarrow = window.matchMedia
       ? window.matchMedia("(max-width: 899px)").matches
       : window.innerWidth < 900;
@@ -346,14 +365,25 @@ export function AggregatePublicationPreviewView({
     );
 
   return (
-    <section className={styles.root} aria-label={title ?? text.title}>
-      <h2 className={styles.title} ref={headingRef} tabIndex={-1}>
-        {title ?? text.title}
-      </h2>
+    <section
+      className={hideHeading ? "min-w-0 space-y-4 text-sm" : styles.root}
+      aria-label={hideHeading ? undefined : (title ?? text.title)}
+    >
+      {!hideHeading && (
+        <h2 className={styles.title} ref={headingRef} tabIndex={-1}>
+          {title ?? text.title}
+        </h2>
+      )}
       {counts && (
         <>
           <p role="note">{text.independentAdmissions}</p>
-          <dl className={styles.summary}>
+          <dl
+            className={
+              inlineInspector
+                ? "grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1"
+                : styles.summary
+            }
+          >
             {aggregateDispositions.map((disposition) => (
               <div className={styles.summaryRow} key={disposition}>
                 <dt>{text.dispositions[disposition]}</dt>
@@ -389,7 +419,13 @@ export function AggregatePublicationPreviewView({
       {!positions.length ? (
         <p>{text.none}</p>
       ) : (
-        <div className={styles.layout}>
+        <div
+          className={
+            inlineInspector
+              ? "grid min-w-0 gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]"
+              : styles.layout
+          }
+        >
           <section aria-label={text.select} className={styles.positions}>
             <h3 className="sr-only">{text.select}</h3>
             <ul className={styles.positionsList}>
@@ -447,38 +483,59 @@ export function AggregatePublicationPreviewView({
           </section>
           <section
             aria-label={text.inspector}
-            className={styles.inspectorPanel}
+            className={
+              inlineInspector
+                ? "min-w-0 rounded-lg border border-[var(--line)] p-3"
+                : styles.inspectorPanel
+            }
           >
-            <h3 className={styles.inspectorHeading}>
+            <h3
+              className={`${styles.inspectorHeading} ${inlineInspector ? "scroll-mt-24" : ""}`}
+              ref={inlineInspector ? inlineInspectorHeading : undefined}
+              tabIndex={inlineInspector ? -1 : undefined}
+            >
               {selectedPosition?.label ?? text.inspector}
             </h3>
-            <div className={styles.inspectorBody}>
+            <div className={inlineInspector ? "min-w-0" : styles.inspectorBody}>
               {!mobileInspectorOpen && inspectorContent}
             </div>
           </section>
         </div>
       )}
-      <dialog
-        ref={mobileDialog}
-        aria-label={text.inspector}
-        className={styles.dialog}
-        onClose={() => setMobileInspectorOpen(false)}
-      >
-        <div className={styles.dialogHeader}>
-          <h2 className={styles.dialogTitle}>
-            {selectedPosition?.label ?? text.inspector}
-          </h2>
-          <button type="button" onClick={() => setMobileInspectorOpen(false)}>
-            {text.close}
-          </button>
-        </div>
-        {mobileInspectorOpen && inspectorContent}
-      </dialog>
+      {!inlineInspector && (
+        <dialog
+          ref={mobileDialog}
+          aria-label={text.inspector}
+          className={styles.dialog}
+          onClose={() => setMobileInspectorOpen(false)}
+        >
+          <div className={styles.dialogHeader}>
+            <h2 className={styles.dialogTitle}>
+              {selectedPosition?.label ?? text.inspector}
+            </h2>
+            <button type="button" onClick={() => setMobileInspectorOpen(false)}>
+              {text.close}
+            </button>
+          </div>
+          {mobileInspectorOpen && inspectorContent}
+        </dialog>
+      )}
       {(onPrepare || onConfirm) && (
-        <div className={styles.actions}>
+        <div
+          className={
+            inlineInspector
+              ? "sticky bottom-0 z-10 -mx-4 -mb-4 flex flex-wrap justify-end gap-2 border-t border-[var(--line)] bg-[var(--surface)] p-4 sm:-mx-6 sm:-mb-6 sm:px-6"
+              : styles.actions
+          }
+        >
           {onPrepare && (
             <button
               type="button"
+              className={
+                inlineInspector
+                  ? "ui-button min-h-9 rounded-[var(--control-radius)] border border-[var(--line)] bg-[var(--surface)] px-3 font-medium hover:enabled:bg-[var(--raised)] disabled:text-[var(--muted)]"
+                  : undefined
+              }
               disabled={!canPrepare || preparing}
               onClick={onPrepare}
             >
@@ -486,7 +543,16 @@ export function AggregatePublicationPreviewView({
             </button>
           )}
           {onConfirm && (
-            <button type="button" disabled={!canConfirm} onClick={onConfirm}>
+            <button
+              type="button"
+              className={
+                inlineInspector
+                  ? "ui-button min-h-9 rounded-[var(--control-radius)] border border-transparent bg-[var(--button)] px-3 font-medium text-[var(--button-text)] hover:enabled:bg-[var(--button-hover)] disabled:border-[var(--line)] disabled:bg-[var(--raised)] disabled:text-[var(--muted)]"
+                  : undefined
+              }
+              disabled={!canConfirm}
+              onClick={onConfirm}
+            >
               {confirmLabel ?? text.confirm}
             </button>
           )}

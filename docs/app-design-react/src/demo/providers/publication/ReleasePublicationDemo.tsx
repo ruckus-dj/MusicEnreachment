@@ -1,4 +1,3 @@
-import { useState } from "react";
 import {
   type AggregateDisposition,
   type AggregateInspectorPresentation,
@@ -11,11 +10,14 @@ import { type OriginalRelease, trackNumberLabel } from "../library/catalogData";
 import type { DemoPublicationJob } from "../operations/useOperationsDemoProvider";
 import {
   type DemoPublicationCatalog,
-  type DemoPublicationMode,
   type DemoPublicationRow,
   isReadyPublication,
   planDemoPublication,
 } from "./libraryPublicationDemo";
+import {
+  type ReleasePublicationPreviewState,
+  useReleasePublicationPreviewState,
+} from "./useReleasePublicationPreviewState";
 
 export interface ReleasePublicationDemoProvider {
   catalog: DemoPublicationCatalog;
@@ -100,31 +102,42 @@ function inspectorPlan(row: DemoPublicationRow): PublicationPreviewPlan {
   };
 }
 
+const emptyPrepared = new Map<string, DemoPublicationRow>();
+
 export function ReleasePublicationDemo({
   release,
   provider,
+  selectedIds,
+  preview,
 }: {
   release: OriginalRelease;
   provider: ReleasePublicationDemoProvider;
+  /** Release positions the workspace selected for the aggregate preview. */
+  selectedIds: ReadonlySet<string>;
+  /** Host-owned state kept across dialog mounts. */
+  preview?: ReleasePublicationPreviewState;
 }) {
   const { locale } = useI18n();
-  const [mode, setMode] = useState<DemoPublicationMode>("ordinary");
-  const [included, setIncluded] = useState(
-    () => new Set(release.tracks.map(({ id }) => id)),
-  );
-  const [selectedPositionId, setSelectedPositionId] = useState(
-    release.tracks[0]?.id ?? "",
-  );
-  const [prepared, setPrepared] = useState<
-    ReadonlyMap<string, DemoPublicationRow>
-  >(new Map());
+  const localPreview = useReleasePublicationPreviewState(release.id);
+  const {
+    mode,
+    selectedPositionId,
+    prepared,
+    preparedFor,
+    onModeChange,
+    onSelectPosition,
+    onPrepared,
+  } = preview ?? localPreview;
   const running = new Map(
     provider.pending
       .filter((job) => job.releaseId === release.id)
       .map((job) => [job.positionId, job.id]),
   );
-  const selected = release.tracks.filter(({ id }) => included.has(id));
-  const canPrepare = selected.length > 0;
+  const selectedTracks = release.tracks.filter(({ id }) => selectedIds.has(id));
+  const selectionSignature = selectedTracks.map(({ id }) => id).join("\u0000");
+  const preparedCurrent =
+    preparedFor?.mode === mode && preparedFor.signature === selectionSignature;
+  const currentPrepared = preparedCurrent ? prepared : emptyPrepared;
   const ready: DemoPublicationRow[] = [];
   const counts: Record<AggregateDisposition, number> = {
     create: 0,
@@ -134,33 +147,43 @@ export function ReleasePublicationDemo({
     unprocessable: 0,
     blocked: 0,
   };
-  const positions = release.tracks.map((track): AggregatePositionView => {
-    const row = prepared.get(track.id);
+  let hasCounts = false;
+  const positions = selectedTracks.map((track): AggregatePositionView => {
+    const row = currentPrepared.get(track.id);
     const job = running.get(track.id);
-    const disposition = !included.has(track.id)
-      ? "skipped"
-      : job
+    const label = `${trackNumberLabel(release, track)}. ${track.title}`;
+    if (!row && !job) {
+      return {
+        id: track.id,
+        label,
+        status: { kind: "not-prepared" },
+      };
+    }
+    const disposition: AggregateDisposition = row
+      ? job
         ? "blocked"
-        : (row?.disposition ?? "blocked");
+        : row.disposition
+      : "blocked";
     counts[disposition]++;
-    if (included.has(track.id) && !job && row && isReadyPublication(row))
-      ready.push(row);
+    hasCounts = true;
+    if (row && !job && isReadyPublication(row)) ready.push(row);
     return {
       id: track.id,
-      label: `${trackNumberLabel(release, track)}. ${track.title}`,
-      status:
-        job || row
-          ? { kind: "disposition", disposition }
-          : { kind: "not-prepared" },
+      label,
+      status: { kind: "disposition", disposition },
       diagnostic: row?.downgrade ? { kind: "quality-downgrade" } : undefined,
     };
   });
+  const canPrepare = selectedTracks.length > 0;
   const canConfirm =
-    ready.length > 0 && !counts.blocked && !counts.unprocessable;
+    preparedCurrent &&
+    ready.length > 0 &&
+    !counts.blocked &&
+    !counts.unprocessable;
   const position =
     positions.find(({ id }) => id === selectedPositionId) ?? positions[0];
-  const detail = position && prepared.get(position.id);
-  const operationId = position && running.get(position.id);
+  const detail = position ? currentPrepared.get(position.id) : undefined;
+  const operationId = position ? running.get(position.id) : undefined;
   const inspector: AggregateInspectorPresentation =
     detail || operationId
       ? {
@@ -184,54 +207,44 @@ export function ReleasePublicationDemo({
       : { kind: position ? "not-prepared" : "empty" };
 
   function prepare() {
-    if (!canPrepare) return;
+    if (!selectedTracks.length) return;
     const rows = planDemoPublication(
       provider.catalog,
-      selected.map((track) => ({
+      selectedTracks.map((track) => ({
         release_id: release.id,
         position_id: track.id,
       })),
       mode,
     );
-    setPrepared(new Map(rows.map((row) => [row.position_id, row])));
+    onPrepared(rows, mode, selectionSignature);
   }
 
   return (
     <AggregatePublicationPreviewView
       locale={locale}
       mode={mode}
-      included={included}
+      counts={hasCounts ? counts : undefined}
       positions={positions}
-      counts={counts}
       selectedPositionId={selectedPositionId}
       canPrepare={canPrepare}
       canConfirm={canConfirm}
       preparing={false}
       inspector={inspector}
-      onSelectPosition={setSelectedPositionId}
-      onModeChange={(next) => {
-        setMode(next);
-        setPrepared(new Map());
-      }}
-      onToggleInclude={(id) =>
-        setIncluded((current) => {
-          const next = new Set(current);
-          if (next.has(id)) next.delete(id);
-          else next.add(id);
-          return next;
-        })
-      }
+      inlineInspector
+      hideHeading
+      onSelectPosition={onSelectPosition}
+      onModeChange={onModeChange}
       onPrepare={prepare}
       onConfirm={() => {
         if (!canConfirm) return;
         const live = planDemoPublication(provider.catalog, ready, mode);
         const retained: DemoPublicationRow[] = [];
-        const stale = new Map<string, DemoPublicationRow>();
+        const stale: DemoPublicationRow[] = [];
         for (const [index, row] of ready.entries()) {
           if (row.evidence && row.evidence === live[index]?.evidence) {
             retained.push(row);
           } else {
-            stale.set(row.position_id, {
+            stale.push({
               ...row,
               disposition: "blocked",
               reason: "stale_authority",
@@ -239,7 +252,7 @@ export function ReleasePublicationDemo({
           }
         }
         if (retained.length) provider.onQueue(retained);
-        setPrepared(stale);
+        onPrepared(stale, mode, selectionSignature);
       }}
     />
   );

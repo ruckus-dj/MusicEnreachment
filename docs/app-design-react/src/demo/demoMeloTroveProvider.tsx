@@ -141,6 +141,10 @@ import {
   managedDeletionObservation,
 } from "./providers/library/libraryDeletionModel";
 import { demoReleasePrimaryArtistId } from "./providers/library/libraryPrimaryArtistDemo";
+import {
+  DemoMusicBrainzBaseURLProvider,
+  demoMusicBrainzBaseURL,
+} from "./providers/library/musicBrainzLinks";
 import { SelectionDock } from "./providers/library/SelectionDock";
 import {
   type DemoLibraryProviderRefresh,
@@ -305,6 +309,7 @@ function useDemoMeloTroveState(
     retryMove: retryToolMove,
     dismissMove: dismissToolMove,
   } = useSetupToolDownloadsDemoProvider(initialSetupSettings);
+  const musicBrainzBaseURL = demoMusicBrainzBaseURL(settings);
   const publicationDestination: PublicationDestination = {
     outputDirectory:
       settings.currentOutput ?? fixturePublicationDestination.outputDirectory,
@@ -1077,40 +1082,43 @@ function useDemoMeloTroveState(
     : undefined;
   const libraryArtistScreen = (address: LibraryArtistAddress) => {
     const artistId = address.artistId;
-    return bindMeloTroveRoute(
-      ArtistScreen,
-      {
-        artistId,
-        artists,
-        releases,
-        files,
-        genresLoaded: settings.genresLoaded,
-        onLoadGenres: loadGenres,
-        selected,
-        onSelect: update,
-        onQueueDeletion: queueDeletion,
-        onUpdateArtist: (updated) =>
-          setArtists((current) =>
-            current.map((artist) =>
-              artist.id === updated.id ? updated : artist,
+    return withDemoMusicBrainzBaseURL(
+      musicBrainzBaseURL,
+      bindMeloTroveRoute(
+        ArtistScreen,
+        {
+          artistId,
+          artists,
+          releases,
+          files,
+          genresLoaded: settings.genresLoaded,
+          onLoadGenres: loadGenres,
+          selected,
+          onSelect: update,
+          onQueueDeletion: queueDeletion,
+          onUpdateArtist: (updated) =>
+            setArtists((current) =>
+              current.map((artist) =>
+                artist.id === updated.id ? updated : artist,
+              ),
             ),
-          ),
-      },
-      {
-        key: artistId,
-        selection: {
-          dock: (
-            <SelectionDock
-              selected={selected}
-              releases={releases}
-              onSelect={update}
-              onPreview={openSelectionPreview}
-              onQueueDeletion={queueDeletion}
-            />
-          ),
-          preview: selectionPreviewView,
         },
-      },
+        {
+          key: artistId,
+          selection: {
+            dock: (
+              <SelectionDock
+                selected={selected}
+                releases={releases}
+                onSelect={update}
+                onPreview={openSelectionPreview}
+                onQueueDeletion={queueDeletion}
+              />
+            ),
+            preview: selectionPreviewView,
+          },
+        },
+      ),
     );
   };
   const libraryReleaseScreen = (address: {
@@ -1121,12 +1129,15 @@ function useDemoMeloTroveState(
   }) => {
     const release = releases.find((item) => item.id === address.releaseId);
     if (!release)
-      return bindMeloTroveReleaseModel({
-        locale,
-        selection: { kind: "unavailable" },
-        overview: { libraryHref: libraryRootHref(), heading: null },
-        positions: [],
-      });
+      return withDemoMusicBrainzBaseURL(
+        musicBrainzBaseURL,
+        bindMeloTroveReleaseModel({
+          locale,
+          selection: { kind: "unavailable" },
+          overview: { libraryHref: libraryRootHref(), heading: null },
+          positions: [],
+        }),
+      );
     const track = address.positionId
       ? release.tracks.find((item) => item.id === address.positionId)
       : undefined;
@@ -1312,13 +1323,16 @@ function useDemoMeloTroveState(
         },
       };
     }
-    return bindMeloTroveScreen(DemoMeloTroveReleaseBinder, {
-      overview,
-      position,
-      notFound: missingPosition,
-      contextualPublications,
-      providerRefresh: releaseProviderRefresh(release.id),
-    });
+    return withDemoMusicBrainzBaseURL(
+      musicBrainzBaseURL,
+      bindMeloTroveScreen(DemoMeloTroveReleaseBinder, {
+        overview,
+        position,
+        notFound: missingPosition,
+        contextualPublications,
+        providerRefresh: releaseProviderRefresh(release.id),
+      }),
+    );
   };
   const ownCatalogScreen = () =>
     bindMeloTroveRoute(DemoLocalCatalogBinder, {
@@ -1689,6 +1703,8 @@ function useDemoMeloTroveState(
       ? {
           kind: "artists",
           ...libraryCatalogArtistResults({
+            locale,
+            musicBrainzBaseURL,
             artists: pageArtists,
             releases,
             missingCounts,
@@ -1701,6 +1717,7 @@ function useDemoMeloTroveState(
             kind: "tracks",
             ...libraryCatalogTrackResults({
               locale,
+              musicBrainzBaseURL,
               artists: fixture.artists,
               releases: pageTrackReleases,
               hasAudio: (track) => hasAudio(track as Track),
@@ -1715,71 +1732,76 @@ function useDemoMeloTroveState(
           };
 
   const libraryCatalogScreen = () =>
-    bindMeloTroveRoute(
-      DemoLibraryCatalogBinder,
-      {
-        locale,
-        summary: librarySummary,
-        incomingHref: incomingGroupsListHref(),
-        view,
-        search: searchInput,
-        onSearch: setSearch,
-        filter,
-        onFilter: setFilter,
-        publication,
-        availability,
-        onPublicationChange: setPublication,
-        onAvailabilityChange: setAvailability,
-        onResetFilters: resetLibrarySearch,
-        onViewChange: (nextView) => {
-          setView(nextView);
-          setExpanded(null);
+    withDemoMusicBrainzBaseURL(
+      musicBrainzBaseURL,
+      bindMeloTroveRoute(
+        DemoLibraryCatalogBinder,
+        {
+          locale,
+          summary: librarySummary,
+          incomingHref: incomingGroupsListHref(),
+          view,
+          search: searchInput,
+          onSearch: setSearch,
+          filter,
+          onFilter: setFilter,
+          publication,
+          availability,
+          onPublicationChange: setPublication,
+          onAvailabilityChange: setAvailability,
+          onResetFilters: resetLibrarySearch,
+          onViewChange: (nextView) => {
+            setView(nextView);
+            setExpanded(null);
+          },
+          state: libraryPageState,
+          results: libraryResults,
+          albumRows:
+            view === "albums"
+              ? {
+                  locale,
+                  musicBrainzBaseURL,
+                  artists: fixture.artists,
+                  releases: pageAlbumReleases,
+                  albumEntries: pageAlbumEntries,
+                  selectedEditions: editions,
+                  onSelectEdition: (groupId, editionKey) =>
+                    setEditions((previous) => ({
+                      ...previous,
+                      [groupId]: editionKey,
+                    })),
+                  hasAudio: (track) => hasAudio(track as Track),
+                  files,
+                  filter,
+                  expanded,
+                  onToggleAlbum: (id) =>
+                    setExpanded(expanded === id ? null : id),
+                  pageSelection,
+                }
+              : null,
+          page: currentPage,
+          totalPages,
+          totalItems: libraryTotalItems,
+          hasPrevious: currentPage > 1,
+          hasNext: currentPage < totalPages,
+          onPageChange: (next) => setPage(next, totalPages),
         },
-        state: libraryPageState,
-        results: libraryResults,
-        albumRows:
-          view === "albums"
-            ? {
-                locale,
-                artists: fixture.artists,
-                releases: pageAlbumReleases,
-                albumEntries: pageAlbumEntries,
-                selectedEditions: editions,
-                onSelectEdition: (groupId, editionKey) =>
-                  setEditions((previous) => ({
-                    ...previous,
-                    [groupId]: editionKey,
-                  })),
-                hasAudio: (track) => hasAudio(track as Track),
-                files,
-                filter,
-                expanded,
-                onToggleAlbum: (id) => setExpanded(expanded === id ? null : id),
-                pageSelection,
-              }
-            : null,
-        page: currentPage,
-        totalPages,
-        totalItems: libraryTotalItems,
-        hasPrevious: currentPage > 1,
-        hasNext: currentPage < totalPages,
-        onPageChange: (next) => setPage(next, totalPages),
-      },
-      {
-        selection: {
-          dock: (
-            <SelectionDock
-              selected={selected}
-              visiblePositionIds={visiblePositionIds}
-              releases={releases}
-              onSelect={update}
-              onPreview={openSelectionPreview}
-              onQueueDeletion={queueDeletion}
-            />
-          ),
-          preview: selectionPreviewView,
+        {
+          selection: {
+            dock: (
+              <SelectionDock
+                selected={selected}
+                visiblePositionIds={visiblePositionIds}
+                releases={releases}
+                onSelect={update}
+                onPreview={openSelectionPreview}
+                onQueueDeletion={queueDeletion}
+              />
+            ),
+            preview: selectionPreviewView,
+          },
         },
-      },
+      ),
     );
   const screens: MeloTroveScreens = {
     home: homeScreen,
@@ -1813,6 +1835,18 @@ export const demoMeloTroveProvider = {
   useLocation: useMeloTroveHashLocation,
   useModel: useDemoMeloTroveModel,
 } satisfies MeloTroveProvider;
+
+/** Bind the accepted settings to one route without changing portable models. */
+function withDemoMusicBrainzBaseURL<Args extends unknown[]>(
+  baseURL: string,
+  binding: (...args: Args) => ReactNode,
+): (...args: Args) => ReactNode {
+  return (...args) => (
+    <DemoMusicBrainzBaseURLProvider value={baseURL}>
+      {binding(...args)}
+    </DemoMusicBrainzBaseURLProvider>
+  );
+}
 
 function DemoMeloTroveIncomingGenreBinder({
   loaded,

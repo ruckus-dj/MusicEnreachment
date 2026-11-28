@@ -15,6 +15,11 @@ import {
   ReleasePublicationDemo,
   type ReleasePublicationDemoProvider,
 } from "../publication/ReleasePublicationDemo";
+import {
+  type ReleasePublicationPreviewState,
+  useReleasePublicationPreviewState,
+} from "../publication/useReleasePublicationPreviewState";
+import { albumCoverSample } from "./albumCoverSamples";
 import { availabilityRowClass } from "./availabilityRows";
 import {
   type CatalogArtist,
@@ -31,6 +36,11 @@ import { audioProperties } from "./metadata/audioProperties";
 import { ReleaseMetadataEditor } from "./metadata/ReleaseMetadataEditor";
 import { releaseCreditValues } from "./metadata/scopedArtistCredits";
 import {
+  demoMusicBrainzEntityId,
+  musicBrainzEntityHref,
+  useDemoMusicBrainzBaseURL,
+} from "./musicBrainzLinks";
+import {
   type DemoReleaseCoverEditorModel,
   type DemoReleaseCoverState,
   useReleaseCoverEditorDemoModel,
@@ -40,7 +50,8 @@ export type ReleaseOverviewScreenProps = {
   release: OriginalRelease;
   artists: CatalogArtist[];
   files: SourceFiles;
-  selected?: Set<string>;
+  /** Controlled release selection; omit it to use local release selection. */
+  selected?: ReadonlySet<string>;
   onSelect?: (ids: string[], value: boolean) => void;
   onUpdateRelease?: (release: OriginalRelease) => void;
   onQueueDeletion?: (operation: DeletionOperation) => void;
@@ -73,7 +84,7 @@ export type ReleaseOverviewDemoModelInput = {
   release: OriginalRelease;
   artists: CatalogArtist[];
   files: SourceFiles;
-  selected: Set<string>;
+  selected: ReadonlySet<string>;
   onSelect?: (ids: string[], value: boolean) => void;
   onQueueDeletion?: (operation: DeletionOperation) => void;
   publication?: ReleasePublicationDemoProvider;
@@ -83,8 +94,12 @@ export type ReleaseOverviewDemoModelInput = {
   /** Uncontrolled local release: the demo owns the saved record. */
   local: boolean;
   editionControls: boolean;
+  /** Resolved MusicBrainz base URL used for the compact provider link. */
+  musicBrainzBaseURL: string;
   /** Browser-only cover controller and its selected preview. */
   coverEditor?: DemoReleaseCoverEditorModel;
+  /** Host-owned aggregate preview state kept across dialog mounts. */
+  publicationPreview?: ReleasePublicationPreviewState;
 };
 
 const sourceIds = (track: OriginalTrack) => [
@@ -114,7 +129,9 @@ export function buildReleaseOverviewDemoModel({
   saveRelease,
   local,
   editionControls,
+  musicBrainzBaseURL,
   coverEditor,
+  publicationPreview,
 }: ReleaseOverviewDemoModelInput): LibraryReleaseOverviewModel {
   const m = (
     key: Parameters<typeof catalogueMessage>[1],
@@ -153,8 +170,7 @@ export function buildReleaseOverviewDemoModel({
     selection: onSelect
       ? {
           isSelected: selected.has(track.id),
-          isDisabled: !onSelect,
-          onChange: (value: boolean) => onSelect?.([track.id], value),
+          onChange: (value: boolean) => onSelect([track.id], value),
         }
       : undefined,
   }));
@@ -231,6 +247,14 @@ export function buildReleaseOverviewDemoModel({
       ? release.tracks.reduce((sum, track) => sum + (track.duration ?? 0), 0)
       : null;
   const ariaLabel = `${release.title} · ${release.year} · ${release.catalog || "—"}`;
+  const providerHref =
+    release.provider === "Local"
+      ? undefined
+      : musicBrainzEntityHref(
+          musicBrainzBaseURL,
+          "release",
+          demoMusicBrainzEntityId("release", release.providerId ?? release.id),
+        );
   const primary = demoPrimaryArtist(
     releaseCreditValues(release, artists),
     artists,
@@ -250,6 +274,7 @@ export function buildReleaseOverviewDemoModel({
       country: release.country,
       label: release.label,
       catalog: release.catalog,
+      providerHref,
       providerText:
         release.provider === "Local"
           ? "Local"
@@ -262,7 +287,7 @@ export function buildReleaseOverviewDemoModel({
             imageSrc: coverEditor.selectedImageSrc,
             imageAlt: coverEditor.selectedImageAlt,
           }
-        : {},
+        : { imageSrc: albumCoverSample(release.id) },
       counts: {
         positions: release.tracks.length,
         published: release.tracks.filter((track) => track.published).length,
@@ -273,8 +298,8 @@ export function buildReleaseOverviewDemoModel({
           ? {
               isSelected: release.tracks.length > 0 && everySelected,
               isIndeterminate: someSelected && !everySelected,
-              isDisabled: !release.tracks.length || !onSelect,
-              onChange: (value) => onSelect?.(trackIds, value),
+              isDisabled: !release.tracks.length,
+              onChange: (value) => onSelect(trackIds, value),
             }
           : undefined,
     },
@@ -300,14 +325,16 @@ export function buildReleaseOverviewDemoModel({
         </ReleaseMetadataEditor>
       ),
     },
-    publication:
-      editionControls && publication ? (
-        <ReleasePublicationDemo
-          key={`publication-${release.id}`}
-          release={release}
-          provider={publication}
-        />
-      ) : undefined,
+    publication: publication ? (
+      <ReleasePublicationDemo
+        key={`publication-${release.id}`}
+        release={release}
+        provider={publication}
+        selectedIds={selected}
+        preview={publicationPreview}
+      />
+    ) : undefined,
+    publicationPresentation: "selection-dialog",
     deletion:
       editionControls && onQueueDeletion ? (
         <DeletionRequest
@@ -334,7 +361,7 @@ export function useReleaseOverviewDemoModel({
   release: givenRelease,
   artists,
   files,
-  selected = new Set(),
+  selected,
   onSelect,
   onUpdateRelease,
   onQueueDeletion,
@@ -347,8 +374,34 @@ export function useReleaseOverviewDemoModel({
   primaryArtistResolution,
 }: ReleaseOverviewScreenProps): LibraryReleaseOverviewModel {
   const { locale } = useI18n();
+  const musicBrainzBaseURL = useDemoMusicBrainzBaseURL();
   const [localRelease, setLocalRelease] = useState(givenRelease);
+  const [localSelection, setLocalSelection] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [selectionReleaseId, setSelectionReleaseId] = useState(givenRelease.id);
+  if (selectionReleaseId !== givenRelease.id) {
+    setSelectionReleaseId(givenRelease.id);
+    setLocalSelection(new Set());
+    setLocalRelease(givenRelease);
+  }
   const release = onUpdateRelease ? givenRelease : localRelease;
+  const activeSelection = selected ?? localSelection;
+  const publicationPreview = useReleasePublicationPreviewState(release.id);
+  const changeSelection =
+    selected !== undefined
+      ? onSelect
+      : (ids: string[], value: boolean) => {
+          setLocalSelection((current) => {
+            const next = new Set(current);
+            for (const id of ids) {
+              if (value) next.add(id);
+              else next.delete(id);
+            }
+            return next;
+          });
+          onSelect?.(ids, value);
+        };
   const coverEditor = useReleaseCoverEditorDemoModel({
     releaseId: release.id,
     state: coverState,
@@ -364,8 +417,8 @@ export function useReleaseOverviewDemoModel({
     release,
     artists,
     files,
-    selected,
-    onSelect,
+    selected: activeSelection,
+    onSelect: changeSelection,
     onQueueDeletion,
     publication,
     genresLoaded,
@@ -373,7 +426,9 @@ export function useReleaseOverviewDemoModel({
     saveRelease,
     local: !onUpdateRelease,
     editionControls,
+    musicBrainzBaseURL,
     coverEditor,
+    publicationPreview,
     primaryArtistResolution,
   });
 }

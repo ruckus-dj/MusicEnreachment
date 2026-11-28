@@ -50,7 +50,7 @@ const copy: Record<SetupMusicBrainzLocale, Copy> = {
     selfHosted: "Self-hosted",
     baseURL: "MusicBrainz base URL",
     baseURLHelp:
-      "Enter the API address, not the website homepage. Example: https://musicbrainz.example.org/ws/2",
+      "Enter the website address, not the /ws/2 API endpoint. Example: https://musicbrainz.example.org",
     musicBrainzVerified: "MusicBrainz API connection verified.",
     musicBrainzFailed: "MusicBrainz API connection failed.",
     musicBrainzCheck: "Check connection",
@@ -63,7 +63,7 @@ const copy: Record<SetupMusicBrainzLocale, Copy> = {
     selfHosted: "Свой сервер",
     baseURL: "Базовый URL MusicBrainz",
     baseURLHelp:
-      "Укажите адрес API, а не главной страницы сайта. Например: https://musicbrainz.example.org/ws/2",
+      "Укажите адрес сайта, а не endpoint API /ws/2. Например: https://musicbrainz.example.org",
     musicBrainzVerified: "Подключение к API MusicBrainz проверено.",
     musicBrainzFailed: "Не удалось подключиться к API MusicBrainz.",
     musicBrainzCheck: "Проверить",
