@@ -7,6 +7,38 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
 
+func TestStructuredProviderPatchClearsUnpairedIDsAndRespectsManualPerformerGroup(t *testing.T) {
+	projection := ProjectProviderCanonicalTagValues(ProviderCanonicalTagValues{
+		OutputContainer: AudioContainerFLAC,
+		PositionFields: map[string]librarymetadata.FieldValue{
+			"works": {State: librarymetadata.StateValue, Value: []librarymetadata.Work{{Name: "New work"}}},
+			"contributors": {State: librarymetadata.StateValue, Value: []librarymetadata.Contributor{
+				{Name: "New composer", Role: "composer"}, {Name: "New player", Role: "performer", Instrument: "guitar"},
+			}},
+		},
+	})
+	current := map[string][]string{
+		"WORK": {"Old work"}, "MUSICBRAINZ_WORKID": {"old-work-id"},
+		"COMPOSER": {"Old composer"}, "MUSICBRAINZ_COMPOSERID": {"old-composer-id"},
+		"PERFORMER:PIANO": {"Manual player"}, "MUSICBRAINZ_PERFORMERID:PIANO": {"manual-player-id"},
+	}
+	for _, key := range []string{"MUSICBRAINZ_WORKID", "MUSICBRAINZ_COMPOSERID", "MUSICBRAINZ_PERFORMERID:GUITAR"} {
+		if got := projection.Tags[key]; !reflect.DeepEqual(got, []string{}) {
+			t.Errorf("%s = %q, want explicit deletion", key, got)
+		}
+	}
+	if got := projection.Tags["PERFORMER:GUITAR"]; !reflect.DeepEqual(got, []string{"New player"}) {
+		t.Fatalf("provider performer = %q, want FLAC representation", got)
+	}
+	got, err := ApplyProviderTagPatch(current, projection.Tags, []string{"MUSICBRAINZ_PERFORMERID"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := got["PERFORMER:GUITAR"]; exists || !reflect.DeepEqual(got["PERFORMER:PIANO"], []string{"Manual player"}) {
+		t.Fatalf("provider performer overrode the manual contributor group: %#v", got)
+	}
+}
+
 func TestApplyProviderTagPatchProtectsCurrentAndOnlyAppliesExplicitKeys(t *testing.T) {
 	current := map[string][]string{
 		"ARTIST":   {"manual", "credit"},
@@ -110,7 +142,7 @@ func TestPublicationTagKeysForFieldUsesApprovedMappingFootprints(t *testing.T) {
 		{"position sort title", librarymetadata.ScopePosition, "sort_title", []string{"TITLESORT"}},
 		{"position musical key", librarymetadata.ScopePosition, "key", []string{"KEY", "INITIALKEY"}},
 		{"release album artist sort names unsupported", librarymetadata.ScopeRelease, "album_artist_sort_names", nil},
-		{"position movement footprint", librarymetadata.ScopePosition, "movement", []string{"MOVEMENTNAME", "MOVEMENTNUMBER", "MOVEMENTCOUNT"}},
+		{"position movement footprint", librarymetadata.ScopePosition, "movement", []string{"MOVEMENTNAME", "MOVEMENT", "MOVEMENTTOTAL"}},
 		{"position work footprint", librarymetadata.ScopePosition, "works", []string{"WORK", "MUSICBRAINZ_WORKID"}},
 		{"position contributor footprint", librarymetadata.ScopePosition, "contributors", []string{
 			"COMPOSER", "MUSICBRAINZ_COMPOSERID", "LYRICIST", "MUSICBRAINZ_LYRICISTID", "CONDUCTOR", "MUSICBRAINZ_CONDUCTORID",

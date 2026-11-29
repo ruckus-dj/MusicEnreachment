@@ -30,6 +30,9 @@ type ReleaseTags struct {
 	GroupID               *uuid.UUID
 	Desired               *librarymetadata.Envelope
 	Compilation           *bool
+	// CatalogNumbers preserves ordered provider label-info catalog numbers while
+	// the editable release field remains scalar.
+	CatalogNumbers []string
 }
 
 type PositionTags struct {
@@ -164,8 +167,45 @@ func ProjectTags(input TagProjectionInput) (TagProjection, error) {
 		projection.Fields["compilation"] = TagFieldResult{Status: "represented"}
 	}
 	projection.Notices = append(projection.Notices, applyDesired(projection.Tags, projection.Fields, librarymetadata.ScopeRelease, input.Release.Desired, input.Release.ArtistCreditsResolved, input.OutputContainer)...)
+	if len(input.Release.CatalogNumbers) != 0 && !hasDesiredField(input.Release.Desired, "catalog_number") {
+		projection.Tags["CATALOGNUMBER"] = append([]string(nil), input.Release.CatalogNumbers...)
+	}
 	projection.Notices = append(projection.Notices, applyDesired(projection.Tags, projection.Fields, librarymetadata.ScopePosition, input.Position.Desired, input.Position.ArtistCreditsResolved, input.OutputContainer)...)
+	projection.Notices = append(projection.Notices, filterNativePositionNumbers(projection.Tags, projection.Fields, input.OutputContainer)...)
 	return projection, nil
+}
+
+func filterNativePositionNumbers(tags map[string][]string, fields map[string]TagFieldResult, container AudioContainer) []string {
+	if container != AudioContainerM4A {
+		return nil
+	}
+	var notices []string
+	for _, item := range []struct{ key, field string }{
+		{"TRACKNUMBER", "track_number"}, {"TRACKTOTAL", "track_total"},
+		{"DISCNUMBER", "disc_number"}, {"DISCTOTAL", "disc_total"},
+	} {
+		values := tags[item.key]
+		if len(values) == 0 {
+			continue
+		}
+		// MP4 trkn/disk store their numerator and total as native 16-bit
+		// integers. Retain the saved value, but do not silently truncate it.
+		if _, err := strconv.ParseUint(values[0], 10, 16); err != nil {
+			reason := fmt.Sprintf("M4A cannot represent %s value %q; the saved value was not changed", item.key, values[0])
+			delete(tags, item.key)
+			fields[item.field] = TagFieldResult{Status: "unsupported", Reason: reason}
+			notices = append(notices, reason)
+		}
+	}
+	return notices
+}
+
+func hasDesiredField(envelope *librarymetadata.Envelope, name string) bool {
+	if envelope == nil {
+		return false
+	}
+	_, exists := envelope.Desired[name]
+	return exists
 }
 
 // AlbumTagTitle formats the published ALBUM, without changing the catalog title.
@@ -417,6 +457,18 @@ func applyDesired(tags map[string][]string, fields map[string]TagFieldResult, sc
 			fields[string(scope)+"."+name] = TagFieldResult{Status: "unsupported", Reason: "value cannot be represented by the approved normalized mapping"}
 			continue
 		}
+		if name == "bpm" && outputContainer == AudioContainerM4A {
+			// MP4's native tmpo field is an unsigned 16-bit integer. Do not
+			// silently round a known fractional BPM or let it fail readback.
+			bpm, err := strconv.ParseFloat(values[0], 64)
+			if err != nil || !(bpm >= 1 && bpm <= 65535) || float64(int(bpm)) != bpm {
+				const reason = "M4A can only store BPM as an integer from 1 to 65535; the saved value was not changed"
+				fields[string(scope)+"."+name] = TagFieldResult{Status: "unsupported", Reason: reason}
+				notices = append(notices, reason)
+				continue
+			}
+			values = []string{strconv.Itoa(int(bpm))}
+		}
 		for _, key := range keys {
 			tags[key] = values
 		}
@@ -497,8 +549,8 @@ func projectStructuredDesired(tags map[string][]string, fields map[string]TagFie
 			return
 		}
 		tags["MOVEMENTNAME"] = []string{name}
-		tags["MOVEMENTNUMBER"] = []string{number.String()}
-		tags["MOVEMENTCOUNT"] = []string{count.String()}
+		tags["MOVEMENT"] = []string{number.String()}
+		tags["MOVEMENTTOTAL"] = []string{count.String()}
 		fields[fieldName] = TagFieldResult{Status: "represented"}
 		return
 	}
@@ -575,6 +627,7 @@ func projectContributors(tags map[string][]string, fields map[string]TagFieldRes
 	performerMBIDsMisaligned := false
 	performerMBIDAmbiguous := false
 	performerOmitted := false
+	performerInstrumentOmitted := false
 	for _, contributor := range contributors {
 		role := strings.ToLower(strings.TrimSpace(contributor.Role))
 		if role == "performer" {
@@ -584,6 +637,11 @@ func projectContributors(tags map[string][]string, fields map[string]TagFieldRes
 				performerOmitted = true
 				performerMBIDsOmitted = true
 			case AudioContainerFLAC, AudioContainerMKA:
+				if strings.ContainsAny(contributor.Instrument, "=\x00\v") {
+					performerInstrumentOmitted = true
+					unsupported = true
+					continue
+				}
 				nameTag := performerTagKey("PERFORMER", contributor.Instrument)
 				mbidTag := performerTagKey("MUSICBRAINZ_PERFORMERID", contributor.Instrument)
 				tags[nameTag] = append(tags[nameTag], contributor.Name)
@@ -660,9 +718,12 @@ func projectContributors(tags map[string][]string, fields map[string]TagFieldRes
 			mbidsPresent = true
 		}
 	}
-	if performerOmitted {
+	if performerOmitted || performerInstrumentOmitted {
 		reason := "structured performer data has no approved normalized TagLib mapping"
-		if outputContainer == AudioContainerMP3 || outputContainer == AudioContainerM4A {
+		if performerInstrumentOmitted {
+			reason = "one or more performer instrument labels cannot be written as normalized tag keys"
+			*notices = append(*notices, reason)
+		} else if outputContainer == AudioContainerMP3 || outputContainer == AudioContainerM4A {
 			reason = fmt.Sprintf("structured performer data is omitted from %s output because the TagLib writer cannot preserve its performer and instrument/subrole structure", strings.ToUpper(string(outputContainer)))
 			*notices = append(*notices, reason)
 		}
@@ -756,7 +817,7 @@ func normalizedTagKeys(scope librarymetadata.Scope, field string) ([]string, boo
 		}
 	case "movement":
 		if scope == librarymetadata.ScopePosition {
-			return []string{"MOVEMENTNAME", "MOVEMENTNUMBER", "MOVEMENTCOUNT"}, true
+			return []string{"MOVEMENTNAME", "MOVEMENT", "MOVEMENTTOTAL"}, true
 		}
 	case "works":
 		if scope == librarymetadata.ScopePosition {
@@ -811,7 +872,7 @@ func normalizedTagKey(scope librarymetadata.Scope, field string) (string, bool) 
 		"release_group_mbid": "MUSICBRAINZ_RELEASEGROUPID", "recording_mbid": "MUSICBRAINZ_TRACKID", "release_track_mbid": "MUSICBRAINZ_RELEASETRACKID",
 		"artist_mbid": "MUSICBRAINZ_ARTISTID", "album_artist_mbid": "MUSICBRAINZ_ALBUMARTISTID", "isrc": "ISRC", "label": "LABEL", "catalog_number": "CATALOGNUMBER",
 		"compilation": "COMPILATION", "genre": "GENRE", "mood": "MOOD", "grouping": "GROUPING", "comment": "COMMENT", "bpm": "BPM",
-		"copyright": "COPYRIGHT", "license": "LICENSE", "website": "WEBSITE", "language": "LANGUAGE", "media": "MEDIA", "disc_title": "DISCNAME",
+		"copyright": "COPYRIGHT", "license": "LICENSE", "website": "WEBSITE", "language": "LANGUAGE", "media": "MEDIA", "disc_title": "DISCSUBTITLE",
 		"track_number": "TRACKNUMBER", "track_total": "TRACKTOTAL", "disc_number": "DISCNUMBER", "disc_total": "DISCTOTAL",
 	}
 	if field == "artist_mbid" && scope == librarymetadata.ScopeRelease {

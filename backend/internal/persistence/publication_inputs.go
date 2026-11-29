@@ -232,9 +232,9 @@ func (input PublicationInputs) Validate() error {
 		if input.Audio.AnalysedMetadata != nil {
 			sourceTags = input.Audio.AnalysedMetadata.Tags
 		}
-		expectedTags := publication.ProjectSourceEncoderTags(input.AudioUpgrade.Current.Tags, sourceTags, plan.Action)
+		expectedTags := publication.ProjectAudioUpgradeTags(input.AudioUpgrade.Current.Tags, sourceTags, plan.Action)
 		if !reflect.DeepEqual(input.DesiredTags, expectedTags) {
-			return errors.New("audio upgrade tags must preserve current musical metadata and apply source encoder descriptions only for copied audio")
+			return errors.New("audio upgrade tags must preserve current musical metadata, apply source encoder descriptions only for copied audio, and exclude measurements of the replaced audio")
 		}
 	}
 	if input.QualityPolicyVersion != publication.QualityPolicyVersion {

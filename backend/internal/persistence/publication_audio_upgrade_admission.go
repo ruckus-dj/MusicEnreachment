@@ -281,7 +281,7 @@ func validateMatchingReceiptAudioUpgradeAdmission(ctx context.Context, tx bun.Tx
 	if selected.Input.AnalysedMetadata != nil {
 		sourceTags = selected.Input.AnalysedMetadata.Tags
 	}
-	if !reflect.DeepEqual(publication.ProjectSourceEncoderTags(input.AudioUpgrade.Current.Tags, sourceTags, plan.Action), input.DesiredTags) {
+	if !reflect.DeepEqual(publication.ProjectAudioUpgradeTags(input.AudioUpgrade.Current.Tags, sourceTags, plan.Action), input.DesiredTags) {
 		return fmt.Errorf("admit matching receipt audio upgrade: invalid preservation of current tags: %w", ErrPublicationAdmissionConflict)
 	}
 	return validateMatchingReceiptAudioUpgradeNamespace(ctx, tx, request, current, target)

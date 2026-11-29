@@ -27,12 +27,17 @@ type FrozenSelectedRelease struct {
 }
 
 type FrozenRecordingTrack struct {
-	ProviderTrackID       uuid.UUID            `json:"provider_track_id"`
-	ProviderReleaseID     uuid.UUID            `json:"provider_release_id"`
-	RecordingProviderKey  string               `json:"recording_provider_key"`
-	Medium                int                  `json:"medium"`
-	Position              int                  `json:"position"`
-	DisplayedNumber       string               `json:"displayed_number"`
+	ProviderTrackID      uuid.UUID `json:"provider_track_id"`
+	ProviderReleaseID    uuid.UUID `json:"provider_release_id"`
+	RecordingProviderKey string    `json:"recording_provider_key"`
+	Medium               int       `json:"medium"`
+	Position             int       `json:"position"`
+	DisplayedNumber      string    `json:"displayed_number"`
+	// TrackLengthMS is the accepted release position's own length. It is not
+	// the recording length and must not be replaced by a match-score fallback.
+	TrackLengthMS         *int64               `json:"track_length_ms,omitempty"`
+	MediumTitle           string               `json:"medium_title,omitempty"`
+	MediumFormat          string               `json:"medium_format,omitempty"`
 	RecordingTitle        string               `json:"recording_title"`
 	RecordingTitleSource  *FrozenFieldSource   `json:"recording_title_source,omitempty"`
 	RecordingCredits      []FrozenArtistCredit `json:"recording_credits,omitempty"`
@@ -50,6 +55,7 @@ type FrozenArtistCredit struct {
 	Name              string             `json:"name"`
 	ArtistName        string             `json:"artist_name"`
 	ArtistNameSource  *FrozenFieldSource `json:"artist_name_source,omitempty"`
+	ArtistSortName    string             `json:"artist_sort_name,omitempty"`
 	JoinPhrase        string             `json:"join_phrase"`
 	Source            *FrozenFieldSource `json:"source,omitempty"`
 }
@@ -295,7 +301,15 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 			}
 			applyFrozenArtistName(snapshot.ProjectionEntities, &credits[index])
 		}
-		result.Tracks = append(result.Tracks, FrozenRecordingTrack{ProviderTrackID: assignment.ProviderTrackID, ProviderReleaseID: selected.ID, RecordingProviderKey: track.RecordingProviderKey, Medium: assignment.Medium, Position: assignment.Position, DisplayedNumber: track.DisplayedNumber, RecordingTitle: recordingTitle, RecordingTitleSource: recordingTitleSource, RecordingCredits: recordingCredits, RecordingCreditSource: recordingCreditSource, Title: title, TitleSource: titleSource, Credits: credits, CreditSource: creditSource, TrackCreditOverride: trackCreditOverride})
+		var trackLengthMS *int64
+		if matchingPositionFieldEvidence(selected.FieldEvidence, "normalized_tracks", track.Authority, track.FetchOrder) {
+			trackLengthMS = track.ReleaseLengthMS
+		}
+		if trackLengthMS == nil && matchingPositionFieldEvidence(selected.FieldEvidence, "media", track.Authority, track.FetchOrder) {
+			trackLengthMS = matchingMediaTrackLength(releaseFields["media"], track.Medium, track.Position, track.RecordingProviderKey)
+		}
+		mediumTitle, mediumFormat := acceptedReleaseMediumValues(releaseFields["media"], selected.FieldEvidence, track.Medium, track.Authority, track.FetchOrder)
+		result.Tracks = append(result.Tracks, FrozenRecordingTrack{ProviderTrackID: assignment.ProviderTrackID, ProviderReleaseID: selected.ID, RecordingProviderKey: track.RecordingProviderKey, Medium: assignment.Medium, Position: assignment.Position, DisplayedNumber: track.DisplayedNumber, TrackLengthMS: trackLengthMS, MediumTitle: mediumTitle, MediumFormat: mediumFormat, RecordingTitle: recordingTitle, RecordingTitleSource: recordingTitleSource, RecordingCredits: recordingCredits, RecordingCreditSource: recordingCreditSource, Title: title, TitleSource: titleSource, Credits: credits, CreditSource: creditSource, TrackCreditOverride: trackCreditOverride})
 	}
 	return result, nil
 }
@@ -349,7 +363,9 @@ func decodeFrozenCredits(raw json.RawMessage) ([]FrozenArtistCredit, bool, error
 		}
 		credits = append(credits, FrozenArtistCredit{Position: position, ArtistProviderKey: strings.ToLower(item.Artist.ID), Name: item.Name, JoinPhrase: item.JoinPhrase})
 	}
-	return credits, true, nil
+	// A list containing only unresolved/non-artist credits is not an explicit
+	// empty list and must not clear another source's or CURRENT's credits.
+	return credits, len(values) == 0 || len(credits) != 0, nil
 }
 
 func findProjectionEntity(entities []MatchingProjectionEntity, kind, key string) (*MatchingProjectionEntity, bool) {
@@ -383,19 +399,21 @@ func applyFrozenArtistName(entities []MatchingProjectionEntity, credit *FrozenAr
 	if !ok || entity == nil {
 		return
 	}
+	fields, _ := decodeFrozenObject(entity.Fields)
+	evidence := decodeEvidence(entity.FieldEvidence)
+	if _, accepted := evidence["sort-name"]; accepted {
+		credit.ArtistSortName = jsonString(fields["sort-name"])
+	}
 	name := entity.Name
 	if name == "" {
-		fields, err := decodeFrozenObject(entity.Fields)
-		if err == nil {
-			name = jsonString(fields["name"])
-		}
+		name = jsonString(fields["name"])
 	}
-	evidence, hasEvidence := decodeEvidence(entity.FieldEvidence)["name"]
+	nameEvidence, hasEvidence := evidence["name"]
 	if strings.TrimSpace(name) == "" || !hasEvidence {
 		return
 	}
 	credit.ArtistName = name
-	source := frozenFieldSource("artist", entity.ProviderKey, "name", evidence)
+	source := frozenFieldSource("artist", entity.ProviderKey, "name", nameEvidence)
 	credit.ArtistNameSource = &source
 }
 
@@ -521,8 +539,7 @@ func acceptedNormalizedTrackCredits(raw json.RawMessage, medium, position int, r
 			if track.ArtistCredit == nil {
 				return nil, false, nil
 			}
-			credits, _, err := decodeFrozenCredits(*track.ArtistCredit)
-			return credits, true, err
+			return decodeFrozenCredits(*track.ArtistCredit)
 		}
 	}
 	return nil, false, nil

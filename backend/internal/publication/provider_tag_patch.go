@@ -25,6 +25,7 @@ func ApplyProviderTagPatch(current map[string][]string, patch map[string][]strin
 	}
 
 	result := cloneTagMap(current)
+	_, protectPerformers := protected["MUSICBRAINZ_PERFORMERID"]
 	for key, values := range patch {
 		if !validProviderTagKey(key) {
 			return nil, fmt.Errorf("invalid provider normalized tag key %q", key)
@@ -33,6 +34,9 @@ func ApplyProviderTagPatch(current map[string][]string, patch map[string][]strin
 			return nil, fmt.Errorf("provider normalized tag %q has nil values", key)
 		}
 		if _, keepCurrent := protected[key]; keepCurrent {
+			continue
+		}
+		if protectPerformers && (strings.HasPrefix(key, "PERFORMER:") || strings.HasPrefix(key, "MUSICBRAINZ_PERFORMERID:")) {
 			continue
 		}
 		result[key] = cloneTagValues(values)

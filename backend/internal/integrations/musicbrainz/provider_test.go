@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -315,6 +316,7 @@ func TestLookupReleaseRequestsGenresAndRetainsRawGenres(t *testing.T) {
 	if !includesGenre(inc) {
 		t.Fatalf("release lookup inc does not request genres: %q", inc)
 	}
+	requireLookupIncludes(t, inc, "isrcs", "recording-level-rels", "work-level-rels", "work-rels", "artist-rels")
 	names := rawGenreNames(t, result.Entity.Raw)
 	for _, expected := range []string{"rock", "electronic", "ambient"} {
 		if !names[expected] {
@@ -346,6 +348,7 @@ func TestLookupRecordingRequestsGenresAndRetainsRawGenres(t *testing.T) {
 	if !includesGenre(inc) {
 		t.Fatalf("recording lookup inc does not request genres: %q", inc)
 	}
+	requireLookupIncludes(t, inc, "isrcs", "work-level-rels", "work-rels", "artist-rels")
 	names := rawGenreNames(t, result.Entity.Raw)
 	for _, expected := range []string{"ambient", "electronic"} {
 		if !names[expected] {
@@ -361,6 +364,16 @@ func includesGenre(inc string) bool {
 		}
 	}
 	return false
+}
+
+func requireLookupIncludes(t *testing.T, inc string, names ...string) {
+	t.Helper()
+	got := strings.Fields(inc)
+	for _, name := range names {
+		if !slices.Contains(got, name) {
+			t.Errorf("missing %q in lookup includes %q", name, inc)
+		}
+	}
 }
 
 // rawGenreNames collects every genre name anywhere in the retained raw entity,

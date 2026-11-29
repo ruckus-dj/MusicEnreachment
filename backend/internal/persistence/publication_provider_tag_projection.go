@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -15,7 +16,11 @@ import (
 // canonical fields with field-level evidence into normalized tag values. It
 // intentionally does not decide protection or apply the patch to current tags.
 func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagContext) (map[string][]string, error) {
-	values := publication.ProviderCanonicalTagValues{}
+	return buildPublicationProviderCanonicalTagPatch(context, nil)
+}
+
+func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagContext, notices *[]string) (map[string][]string, error) {
+	values := publication.ProviderCanonicalTagValues{OutputContainer: context.OutputContainer}
 	releaseFields, err := decodeFrozenObject(context.Release.Fields)
 	if err != nil {
 		return nil, err
@@ -37,7 +42,7 @@ func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		if present {
+		if present && librarymetadata.ValidPartialDate(date) {
 			values.ReleaseDate = date
 		}
 	}
@@ -66,6 +71,38 @@ func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 			return nil, err
 		}
 	}
+	if publicationProviderPositionIsExact(context) && publicationPositionEvidence(context.Release.FieldEvidence, context.Position, "media") {
+		media, present, mediaErr := acceptedPublicationMediaAt(releaseFields, context.Position.Medium)
+		if mediaErr != nil {
+			return nil, mediaErr
+		}
+		if present {
+			if strings.TrimSpace(media.Format) != "" {
+				values.Media = []string{media.Format}
+			}
+			if strings.TrimSpace(media.Title) != "" {
+				values.DiscTitle = media.Title
+			}
+		}
+	}
+	if publicationProviderPositionIsExact(context) {
+		discNumber := context.Position.Medium + 1
+		values.DiscNumber = &discNumber
+		if number, parseErr := strconv.Atoi(strings.TrimSpace(context.Position.DisplayedNumber)); parseErr == nil && number > 0 {
+			values.TrackNumber = &number
+		}
+		if trackTotal, discTotal, ok := acceptedPublicationTotals(releaseFields, context.Release.FieldEvidence, context.Position); ok {
+			if trackTotal > 0 {
+				values.TrackTotal = &trackTotal
+			}
+			if discTotal > 0 {
+				values.DiscTotal = &discTotal
+			}
+		}
+	}
+	if native, ok := acceptedPublicationNativeReleaseTrackMBID(releaseFields, context.Release.FieldEvidence, context.Position); ok {
+		values.ReleaseTrackMBID = native
+	}
 	genreReferences, explicitEmptyGenre, err := resolvePublicationTagGenres(context, releaseFields)
 	if err != nil {
 		return nil, err
@@ -91,6 +128,9 @@ func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
+			if !librarymetadata.ValidPartialDate(values.OriginalDate) {
+				values.OriginalDate = ""
+			}
 			values.ReleaseType, _, decodeErr = acceptedProviderString(group, "primary-type")
 			if decodeErr != nil {
 				return nil, decodeErr
@@ -102,15 +142,16 @@ func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 		}
 	}
 	if hasProviderFieldEvidence(context.Release.FieldEvidence, "artist-credit") {
-		credits, _, decodeErr := decodeFrozenCredits(releaseFields["artist-credit"])
+		credits, present, decodeErr := decodeFrozenCredits(releaseFields["artist-credit"])
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
+		values.ReleaseCreditsPresent = present
 		values.ReleaseCredits, err = canonicalCredits(credits, context.ArtistEntities, context.ArtistFacts)
 		if err != nil {
 			return nil, err
 		}
-	} else if hasProviderFieldEvidence(context.Release.FieldEvidence, "__credits") {
+	} else if hasProviderFieldEvidence(context.Release.FieldEvidence, "__credits") && len(context.Release.Credits) != 0 {
 		values.ReleaseCredits, err = canonicalRelationalCredits(context.Release.Credits, context.ArtistEntities, context.ArtistFacts)
 		if err != nil {
 			return nil, err
@@ -140,6 +181,7 @@ func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 	positionCreditsAccepted := false
 	if positionRecording.creditsPresent {
 		positionCreditsAccepted = true
+		values.PositionCreditsPresent = true
 		values.PositionCredits, err = canonicalCredits(positionRecording.credits, context.ArtistEntities, context.ArtistFacts)
 		if err != nil {
 			return nil, err
@@ -151,15 +193,17 @@ func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
-			credits, _, decodeErr := decodeFrozenCredits(fields["artist-credit"])
+			credits, present, decodeErr := decodeFrozenCredits(fields["artist-credit"])
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
+			values.PositionCreditsPresent = present
 			values.PositionCredits, err = canonicalCredits(credits, context.ArtistEntities, context.ArtistFacts)
 			if err != nil {
 				return nil, err
 			}
 		} else if positionRecording.modern && positionRecording.embeddedCreditsPresent {
+			values.PositionCreditsPresent = true
 			values.PositionCredits, err = canonicalCredits(positionRecording.embeddedCredits, context.ArtistEntities, context.ArtistFacts)
 			if err != nil {
 				return nil, err
@@ -181,7 +225,14 @@ func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 			}
 		}
 	}
-	patch := publication.RenderProviderCanonicalTagValues(values)
+	if fields := publicationProviderRecordingFields(context, releaseFields, positionRecording); len(fields) != 0 {
+		values.PositionFields = fields
+	}
+	rendered := publication.ProjectProviderCanonicalTagValues(values)
+	patch := rendered.Tags
+	if notices != nil {
+		*notices = append(*notices, rendered.Notices...)
+	}
 	if explicitEmptyGenre {
 		patch["GENRE"] = []string{}
 	}
@@ -208,7 +259,11 @@ type publicationPositionRecording struct {
 // fallback.
 func resolvePublicationPositionRecording(context PublicationProviderTagContext, releaseFields map[string]json.RawMessage) (publicationPositionRecording, error) {
 	var result publicationPositionRecording
-	if hasProviderFieldEvidence(context.Release.FieldEvidence, "normalized_tracks") {
+	normalized := hasProviderFieldEvidence(context.Release.FieldEvidence, "normalized_tracks")
+	if context.Position.ID != uuid.Nil {
+		normalized = publicationNormalizedTrack(releaseFields, context.Release.FieldEvidence, context.Position) != nil
+	}
+	if normalized {
 		result.title, _ = acceptedNormalizedTrackTitle(releaseFields["normalized_tracks"], context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey)
 		credits, creditsPresent, err := acceptedNormalizedTrackCredits(releaseFields["normalized_tracks"], context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey, &context.Release)
 		if err != nil {
@@ -241,11 +296,12 @@ func resolvePublicationPositionRecording(context PublicationProviderTagContext, 
 // BuildPublicationProviderCanonicalTagProjection also returns the notices
 // associated with intentionally cleared artist tag groups.
 func BuildPublicationProviderCanonicalTagProjection(context PublicationProviderTagContext) (publication.ProviderCanonicalTagProjection, error) {
-	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+	projection := publication.ProviderCanonicalTagProjection{Notices: []string{}}
+	patch, err := buildPublicationProviderCanonicalTagPatch(context, &projection.Notices)
 	if err != nil {
 		return publication.ProviderCanonicalTagProjection{}, err
 	}
-	projection := publication.ProviderCanonicalTagProjection{Tags: patch, Notices: []string{}}
+	projection.Tags = patch
 	for _, group := range []struct {
 		key    string
 		notice string
@@ -666,4 +722,210 @@ func providerArtistMetadataString(facts []PublicationProviderTagArtist, provider
 		return acceptedProviderString(fields, field)
 	}
 	return "", false, nil
+}
+
+type acceptedPublicationMedia struct {
+	Format string
+	Title  string
+	Tracks int
+}
+
+func acceptedPublicationMediaAt(fields map[string]json.RawMessage, medium int) (acceptedPublicationMedia, bool, error) {
+	raw := fields["media"]
+	if len(raw) == 0 || string(raw) == "null" {
+		return acceptedPublicationMedia{}, false, nil
+	}
+	var values []struct {
+		Format string            `json:"format"`
+		Title  string            `json:"title"`
+		Tracks []json.RawMessage `json:"tracks"`
+	}
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return acceptedPublicationMedia{}, false, err
+	}
+	if medium < 0 || medium >= len(values) {
+		return acceptedPublicationMedia{}, false, nil
+	}
+	return acceptedPublicationMedia{Format: values[medium].Format, Title: values[medium].Title, Tracks: len(values[medium].Tracks)}, true, nil
+}
+
+func acceptedPublicationMediaCount(fields map[string]json.RawMessage) (int, bool, error) {
+	raw := fields["media"]
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false, nil
+	}
+	var values []json.RawMessage
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return 0, false, err
+	}
+	return len(values), true, nil
+}
+
+func publicationProviderPositionIsExact(context PublicationProviderTagContext) bool {
+	if context.Position.ID == uuid.Nil {
+		return false
+	}
+	matches := 0
+	for _, track := range context.Release.Tracks {
+		if track.ID == context.Position.ID && track.Medium == context.Position.Medium &&
+			track.Position == context.Position.Position &&
+			strings.EqualFold(track.RecordingProviderKey, context.Position.RecordingProviderKey) {
+			matches++
+		}
+	}
+	return matches == 1
+}
+
+func publicationPositionEvidence(evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack, field string) bool {
+	return matchingPositionFieldEvidence(evidence, field, position.Authority, position.FetchOrder)
+}
+
+func publicationNormalizedTrack(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack) *ProviderNormalizedTrack {
+	if position.ID == uuid.Nil || !publicationPositionEvidence(evidence, position, "normalized_tracks") {
+		return nil
+	}
+	var tracks []ProviderNormalizedTrack
+	if json.Unmarshal(fields["normalized_tracks"], &tracks) != nil {
+		return nil
+	}
+	var selected *ProviderNormalizedTrack
+	for i := range tracks {
+		track := &tracks[i]
+		if track.Medium == position.Medium && track.Position == position.Position {
+			if selected != nil || track.ID != position.ID || !strings.EqualFold(track.RecordingProviderKey, position.RecordingProviderKey) {
+				return nil
+			}
+			selected = track
+		}
+	}
+	return selected
+}
+
+func publicationEmbeddedRecording(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack) map[string]json.RawMessage {
+	track := publicationNormalizedTrack(fields, evidence, position)
+	if track == nil {
+		return nil
+	}
+	embedded, _ := decodeFrozenRecordingObject(track.TrackRecording)
+	if id := jsonString(embedded["id"]); id != "" && !strings.EqualFold(id, position.RecordingProviderKey) {
+		return nil
+	}
+	return embedded
+}
+
+func acceptedPublicationTotals(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack) (int, int, bool) {
+	if !publicationPositionEvidence(evidence, position, "__tracks") ||
+		!publicationPositionEvidence(evidence, position, "normalized_tracks") {
+		return 0, 0, false
+	}
+	var tracks []ProviderNormalizedTrack
+	if len(fields["normalized_tracks"]) == 0 || json.Unmarshal(fields["normalized_tracks"], &tracks) != nil {
+		return 0, 0, false
+	}
+	trackTotal := 0
+	mediums := make(map[int]struct{})
+	matches := 0
+	for _, track := range tracks {
+		mediums[track.Medium] = struct{}{}
+		if track.Medium != position.Medium {
+			continue
+		}
+		trackTotal++
+		if track.Position == position.Position {
+			if track.ID != position.ID || !strings.EqualFold(track.RecordingProviderKey, position.RecordingProviderKey) {
+				return 0, 0, false
+			}
+			matches++
+		}
+	}
+	if matches != 1 {
+		return 0, 0, false
+	}
+	discTotal := len(mediums)
+	if publicationPositionEvidence(evidence, position, "media") {
+		if total, present, err := acceptedPublicationMediaCount(fields); err == nil && present && total > 0 {
+			discTotal = total
+		} else if err != nil {
+			return 0, 0, false
+		}
+	}
+	return trackTotal, discTotal, trackTotal > 0 && discTotal > 0
+}
+
+func acceptedPublicationNativeReleaseTrackMBID(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack) (string, bool) {
+	if position.ID == uuid.Nil {
+		return "", false
+	}
+	for _, name := range []string{"media", "normalized_tracks", "__tracks"} {
+		if !publicationPositionEvidence(evidence, position, name) {
+			return "", false
+		}
+	}
+	var tracks []ProviderNormalizedTrack
+	if len(fields["normalized_tracks"]) == 0 || json.Unmarshal(fields["normalized_tracks"], &tracks) != nil {
+		return "", false
+	}
+	matches := 0
+	for _, track := range tracks {
+		if track.Medium == position.Medium && track.Position == position.Position &&
+			strings.EqualFold(track.RecordingProviderKey, position.RecordingProviderKey) {
+			if track.ID != position.ID {
+				return "", false
+			}
+			matches++
+		}
+	}
+	if matches != 1 {
+		return "", false
+	}
+	native, ok := providerMediaTrackMBID(fields["media"], position.Medium, position.Position, position.RecordingProviderKey)
+	if !ok {
+		return "", false
+	}
+	if uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+strings.ToLower(native))) != position.ID {
+		return "", false
+	}
+	return strings.ToLower(native), true
+}
+
+func acceptedMusicBrainzRecordingPublicationFields(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence) map[string]librarymetadata.FieldValue {
+	accepted := make(map[string]json.RawMessage, 2)
+	if hasProviderFieldEvidence(evidence, "isrcs") {
+		accepted["isrcs"] = fields["isrcs"]
+	}
+	if hasProviderFieldEvidence(evidence, "relations") {
+		accepted["relations"] = fields["relations"]
+	}
+	if len(accepted) == 0 {
+		return nil
+	}
+	return musicBrainzRecordingPublicationFields(accepted)
+}
+
+func publicationProviderRecordingFields(context PublicationProviderTagContext, releaseFields map[string]json.RawMessage, positionRecording publicationPositionRecording) map[string]librarymetadata.FieldValue {
+	result := make(map[string]librarymetadata.FieldValue)
+	_, validRecordingKey := canonicalProviderMBID(context.Position.RecordingProviderKey)
+	if context.RecordingBound && positionRecording.identity && validRecordingKey &&
+		context.Recording != nil && context.Recording.Kind == "recording" &&
+		strings.EqualFold(context.Recording.ProviderKey, context.Position.RecordingProviderKey) {
+		if fields, err := decodeFrozenObject(context.Recording.Fields); err == nil {
+			for name, value := range acceptedMusicBrainzRecordingPublicationFields(fields, decodeEvidence(context.Recording.FieldEvidence)) {
+				result[name] = value
+			}
+		}
+	}
+	// The exact release position's embedded recording is position-scoped
+	// evidence only. It fills fields that a direct recording observation did not
+	// supply and is never treated as provider-wide recording authority.
+	if fields := publicationEmbeddedRecording(releaseFields, context.Release.FieldEvidence, context.Position); fields != nil {
+		for name, value := range musicBrainzRecordingPublicationFields(fields) {
+			if _, exists := result[name]; !exists {
+				result[name] = value
+			}
+		}
+	}
+	if len(result) != 0 {
+		return result
+	}
+	return nil
 }

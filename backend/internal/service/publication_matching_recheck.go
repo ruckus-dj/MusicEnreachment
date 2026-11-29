@@ -90,6 +90,8 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 		providerContext.PositionOwner.Owner.ID != positionID || providerContext.Source.ID == uuid.Nil || providerContext.Digest == "" {
 		return nil, persistence.ErrPublicationAdmissionConflict
 	}
+	current := snapshot.Current
+	providerContext.OutputContainer = current.Audio.Facts.Container
 	protection, err := persistence.BuildPublicationProviderTagProtection(providerContext)
 	if err != nil {
 		return nil, fmt.Errorf("build matching recheck protection: %w", err)
@@ -98,7 +100,6 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 	if err != nil {
 		return nil, fmt.Errorf("build matching recheck provider patch: %w", err)
 	}
-	current := snapshot.Current
 	desired, err := publication.ApplyProviderTagPatch(current.Metadata.Tags, patch.Tags, protection.Keys)
 	if err != nil {
 		return nil, fmt.Errorf("apply matching recheck provider patch: %w", err)

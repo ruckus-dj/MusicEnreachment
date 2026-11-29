@@ -3,8 +3,10 @@ package persistence
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -688,6 +690,159 @@ func TestBuildPublicationProviderTagProtectionUsesDistinctDateAndSubtitleFootpri
 	wantAbsent := []string{"recording_date", "release_date", "release_version", "subtitle"}
 	if !reflect.DeepEqual(protection.ManualAbsentFields, wantAbsent) {
 		t.Fatalf("manual absent fields = %#v, want %#v", protection.ManualAbsentFields, wantAbsent)
+	}
+}
+
+func TestBuildPublicationProviderCanonicalTagPatchProjectsExactMediaTotalsAndNativeTrackID(t *testing.T) {
+	const releaseKey = "11111111-1111-4111-8111-111111111111"
+	const trackMBID = "77777777-7777-4777-8777-777777777777"
+	const recordingKey = "33333333-3333-4333-8333-333333333333"
+	const secondTrackMBID = "88888888-8888-4888-8888-888888888888"
+	const secondRecordingKey = "99999999-9999-4999-8999-999999999999"
+	trackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+strings.ToLower(trackMBID)))
+	secondTrackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+strings.ToLower(secondTrackMBID)))
+	context := publicationTagProjectionFixture()
+	context.Release.ProviderKey = releaseKey
+	context.Release.Fields = json.RawMessage(`{"media":[{"format":"CD","title":"Disc One","tracks":[{"id":"` + trackMBID + `","recording":{"id":"` + recordingKey + `"}}]},{"format":"DVD","title":"Disc Two","tracks":[{"id":"` + secondTrackMBID + `","recording":{"id":"` + secondRecordingKey + `"}}]}],"normalized_tracks":[{"id":"` + trackID.String() + `","medium":0,"position":0,"recording_provider_key":"` + recordingKey + `"},{"id":"` + secondTrackID.String() + `","medium":1,"position":0,"recording_provider_key":"` + secondRecordingKey + `"}]}`)
+	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"media": {}, "normalized_tracks": {}, "__tracks": {}}
+	context.Position = MatchingReleaseTrack{ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "2", RecordingProviderKey: recordingKey}
+	context.Release.Tracks = []MatchingReleaseTrack{
+		context.Position,
+		{ID: secondTrackID, Medium: 1, Position: 0, DisplayedNumber: "1", RecordingProviderKey: secondRecordingKey},
+	}
+
+	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][]string{
+		"MUSICBRAINZ_ALBUMID":        {releaseKey},
+		"MUSICBRAINZ_RELEASETRACKID": {trackMBID},
+		"MEDIA":                      {"CD"},
+		"DISCSUBTITLE":               {"Disc One"},
+		"DISCNUMBER":                 {"1"},
+		"DISCTOTAL":                  {"2"},
+		"TRACKNUMBER":                {"2"},
+		"TRACKTOTAL":                 {"1"},
+	}
+	if !reflect.DeepEqual(patch, want) {
+		t.Fatalf("patch = %#v, want %#v", patch, want)
+	}
+
+	// A raw nonnumeric provider label stays in the catalog/path. No numeric tag
+	// is guessed from its position.
+	context.Position.DisplayedNumber = "A1"
+	patch, err = BuildPublicationProviderCanonicalTagPatch(context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := patch["TRACKNUMBER"]; exists {
+		t.Fatalf("nonnumeric provider label produced a guessed numeric tag: %#v", patch["TRACKNUMBER"])
+	}
+}
+
+func TestBuildPublicationProviderCanonicalTagPatchClearsExplicitEmptyCredits(t *testing.T) {
+	context := publicationTagProjectionFixture()
+	context.Release.Fields = json.RawMessage(`{"artist-credit":[]}`)
+	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"artist-credit": {}}
+	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"ALBUMARTIST", "ALBUMARTISTS", "MUSICBRAINZ_ALBUMARTISTID", "ALBUMARTISTSORT", "ALBUMARTISTSSORT"} {
+		values, exists := patch[key]
+		if !exists || values == nil || len(values) != 0 {
+			t.Fatalf("explicit empty release credits did not clear %s: %#v", key, patch)
+		}
+	}
+
+	context = publicationTagProjectionFixture()
+	context.Release.Fields = json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-key","artist-credit":[]}]}`)
+	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"normalized_tracks": {}}
+	context.Position = MatchingReleaseTrack{Medium: 0, Position: 0, RecordingProviderKey: "recording-key"}
+	patch, err = BuildPublicationProviderCanonicalTagPatch(context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"ARTIST", "ARTISTS", "MUSICBRAINZ_ARTISTID", "ARTISTSORT", "ARTISTSSORT"} {
+		values, exists := patch[key]
+		if !exists || values == nil || len(values) != 0 {
+			t.Fatalf("explicit empty position credits did not clear %s: %#v", key, patch)
+		}
+	}
+}
+
+func TestProviderPatchDoesNotClearUnknownReleaseCredits(t *testing.T) {
+	for _, input := range []struct {
+		name   string
+		fields string
+	}{
+		{name: "omitted", fields: `{}`},
+		{name: "null", fields: `{"artist-credit":null}`},
+		{name: "no linked artist", fields: `{"artist-credit":[{"name":"Unlinked credit"}]}`},
+	} {
+		t.Run(input.name, func(t *testing.T) {
+			context := publicationTagProjectionFixture()
+			context.Release.Fields = json.RawMessage(input.fields)
+			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"__credits": {}}
+			if input.name != "omitted" {
+				context.Release.FieldEvidence["artist-credit"] = ProviderFieldEvidence{}
+			}
+			patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, exists := patch["ALBUMARTIST"]; exists {
+				t.Fatalf("unknown album artist produced a patch: %#v", patch)
+			}
+		})
+	}
+}
+
+func TestBuildPublicationProviderCanonicalTagPatchUsesDirectRecordingRelationsAndEmbeddedFallback(t *testing.T) {
+	const recordingKey = "33333333-3333-4333-8333-333333333333"
+	const artistID = "44444444-4444-4444-8444-444444444444"
+	const workID = "55555555-5555-4555-8555-555555555555"
+	context := publicationTagProjectionFixture()
+	context.Position.RecordingProviderKey = recordingKey
+	context.RecordingBound = true
+	context.Recording = &MatchingProjectionEntity{
+		Kind: "recording", ProviderKey: recordingKey,
+		Fields:        json.RawMessage(`{"isrcs":["USAAA0000001"],"relations":[{"target-type":"work","type":"performance","work":{"id":"` + workID + `","title":"Work","relations":[{"target-type":"artist","type":"composer","artist":{"id":"` + artistID + `","name":"Composer"}}]}}]}`),
+		FieldEvidence: json.RawMessage(`{"isrcs":{},"relations":{}}`),
+	}
+	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string][]string{
+		"MUSICBRAINZ_TRACKID":    {recordingKey},
+		"ISRC":                   {"USAAA0000001"},
+		"WORK":                   {"Work"},
+		"MUSICBRAINZ_WORKID":     {workID},
+		"COMPOSER":               {"Composer"},
+		"MUSICBRAINZ_COMPOSERID": {artistID},
+	} {
+		if !reflect.DeepEqual(patch[key], want) {
+			t.Errorf("%s = %#v, want %#v", key, patch[key], want)
+		}
+	}
+
+	context = publicationTagProjectionFixture()
+	trackID := uuid.New()
+	context.Release.Fields = json.RawMessage(`{"normalized_tracks":[{"id":"` + trackID.String() + `","medium":0,"position":0,"recording_provider_key":"` + recordingKey + `","recording":{"isrcs":["USAAA0000002"]}}]}`)
+	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"normalized_tracks": {}}
+	context.Position = MatchingReleaseTrack{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: recordingKey}
+	context.RecordingBound = false
+	patch, err = BuildPublicationProviderCanonicalTagPatch(context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(patch["ISRC"], []string{"USAAA0000002"}) {
+		t.Fatalf("embedded exact position ISRC = %#v", patch["ISRC"])
+	}
+	if _, exists := patch["MUSICBRAINZ_TRACKID"]; exists {
+		t.Fatal("unbound embedded recording produced a provider-wide recording identity")
 	}
 }
 

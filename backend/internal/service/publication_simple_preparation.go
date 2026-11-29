@@ -450,8 +450,9 @@ func (preparation PublicationSimplePreparation) Prepare(
 		}
 		prepared.InitialLyrics = projection
 	}
+	nativeFlacOutput := input.Format == publication.AudioFormatSource && facts.Container == publication.AudioContainerFLAC
 	writeTags := func() error {
-		if input.Format == publication.AudioFormatSource && facts.Container == publication.AudioContainerFLAC {
+		if nativeFlacOutput {
 			snapshot, snapshotErr := metadata.SnapshotFlacArtwork(ctx, outputPath)
 			if snapshotErr != nil {
 				return snapshotErr
@@ -466,39 +467,63 @@ func (preparation PublicationSimplePreparation) Prepare(
 		_, err := preparation.Metadata.Write(ctx, outputPath, tags, nil)
 		return err
 	}
+	// Rebuild only this private candidate from the copied input. This bounded
+	// path has no journal or acknowledgement protocol.
+	rebuildWithoutLyrics := func() error {
+		if err := os.Remove(outputPath); err != nil {
+			return fmt.Errorf("remove initial publication candidate after optional lyrics failure: %w", err)
+		}
+		if input.Rewrite != nil && input.Format == publication.AudioFormatSource {
+			if err := copyCurrentPublication(tempInput, outputPath); err != nil {
+				return fmt.Errorf("rebuild initial publication candidate without lyrics: %w", err)
+			}
+		} else if err := buildSimpleAudioCandidate(ctx, preparation.Commands, preparation.FFmpegPath, input.Format, facts, tempInput, outputPath); err != nil {
+			return fmt.Errorf("rebuild initial publication candidate without lyrics: %w", err)
+		}
+		deleteTag(tags, "LYRICS")
+		if err := writeTags(); err != nil {
+			return fmt.Errorf("write initial publication candidate without lyrics: %w", err)
+		}
+		return nil
+	}
+	lyricsRebuiltWithoutLyrics := false
+	markRebuiltWithoutLyrics := func() {
+		prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
+		if prepared.InitialLyrics != nil {
+			prepared.InitialLyrics.Outcome = persistence.PublicationOptionalLyricsRebuiltWithoutLyrics
+			prepared.InitialLyrics.OutcomeWarningCode = "readback_mismatch"
+		}
+	}
 	if input.ManualCover == nil {
 		writeErr := writeTags()
+		// The generic writer treats LYRICS as mandatory. Outside native FLAC,
+		// a lyrics-only write failure must not sink the mandatory tags: rebuild
+		// the candidate and retain the prepared metadata without optional text.
+		if writeErr != nil && (input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil) && !nativeFlacOutput &&
+			prepared.LyricsOutcome != nil && prepared.LyricsOutcome.State == persistence.PublicationAssetEmbedded {
+			if err := rebuildWithoutLyrics(); err != nil {
+				return PublicationSimplePreparationResult{}, err
+			}
+			markRebuiltWithoutLyrics()
+			lyricsRebuiltWithoutLyrics = true
+			writeErr = nil
+		}
 		if writeErr != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("write publication candidate metadata: %w", writeErr)
 		}
 	}
-	if (input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil) && prepared.LyricsOutcome != nil && prepared.LyricsOutcome.State == persistence.PublicationAssetEmbedded {
+	if (input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil) && !lyricsRebuiltWithoutLyrics && prepared.LyricsOutcome != nil && prepared.LyricsOutcome.State == persistence.PublicationAssetEmbedded {
 		readback, readErr := preparation.MetadataReader.Read(ctx, outputPath, metadata.ReadRequest{})
 		wanted := tags["LYRICS"]
 		if readErr != nil || len(wanted) != 1 || len(readback.Tags["LYRICS"]) != 1 || readback.Tags["LYRICS"][0] != wanted[0] {
-			// Rebuild only this private candidate from the copied input. This
-			// bounded path has no journal or acknowledgement protocol.
-			if err := os.Remove(outputPath); err != nil {
-				return PublicationSimplePreparationResult{}, fmt.Errorf("remove initial publication candidate after lyrics readback mismatch: %w", err)
+			if err := rebuildWithoutLyrics(); err != nil {
+				return PublicationSimplePreparationResult{}, err
 			}
-			if input.Rewrite != nil && input.Format == publication.AudioFormatSource {
-				if err := copyCurrentPublication(tempInput, outputPath); err != nil {
-					return PublicationSimplePreparationResult{}, fmt.Errorf("rebuild initial publication candidate without lyrics: %w", err)
-				}
-			} else if err := buildSimpleAudioCandidate(ctx, preparation.Commands, preparation.FFmpegPath, input.Format, facts, tempInput, outputPath); err != nil {
-				return PublicationSimplePreparationResult{}, fmt.Errorf("rebuild initial publication candidate without lyrics: %w", err)
-			}
-			deleteTag(tags, "LYRICS")
-			if err := writeTags(); err != nil {
-				return PublicationSimplePreparationResult{}, fmt.Errorf("write initial publication candidate without lyrics: %w", err)
-			}
-			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
-			prepared.InitialLyrics.Outcome = persistence.PublicationOptionalLyricsRebuiltWithoutLyrics
-			prepared.InitialLyrics.OutcomeWarningCode = "readback_mismatch"
-		} else {
+			markRebuiltWithoutLyrics()
+		} else if prepared.InitialLyrics != nil {
 			prepared.InitialLyrics.Outcome = persistence.PublicationOptionalLyricsExactRoundTrip
 		}
-	} else if input.InitialLyrics != nil {
+	} else if input.InitialLyrics != nil && !lyricsRebuiltWithoutLyrics && prepared.InitialLyrics != nil {
 		prepared.InitialLyrics.Outcome = persistence.PublicationInitialLyricsNotRequested
 	}
 	var firstAudioCoverExpected *persistence.PublicationCoverOutcome

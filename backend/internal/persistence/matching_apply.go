@@ -535,14 +535,15 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, group IncomingM
 		}
 		var providerTrack, providerRecording uuid.UUID
 		var medium, position int
+		var displayedNumber string
 		var trackAuthority int
 		var trackFetchOrder int64
 		var recordingTitle string
 		var recordingEvidence string
-		if err := tx.NewRaw(`SELECT t.id, t.recording_id, st.medium, st.position, st.authority, st.fetch_order, COALESCE(NULLIF(e.name,''), e.fields->>'title',''), e.field_evidence
+		if err := tx.NewRaw(`SELECT t.id, t.recording_id, st.medium, st.position, st.displayed_number, st.authority, st.fetch_order, COALESCE(NULLIF(e.name,''), e.fields->>'title',''), e.field_evidence
 			FROM provider_release_track t JOIN provider_source_release_track st ON st.provider_id=t.provider_id AND st.track_id=t.id
 			LEFT JOIN provider_source_entity e ON e.provider_source_id=st.provider_source_id AND e.provider_id=t.provider_id AND e.entity_kind='recording' AND e.provider_key=(SELECT provider_key FROM provider_recording WHERE id=t.recording_id AND provider_id=t.provider_id)
-				WHERE t.id=? AND t.provider_id=? AND st.release_id=? AND st.present=true AND st.provider_source_id=?`, assignment.ProviderTrackID, fence.ProviderID, releaseID, fence.ProviderSourceID).Scan(ctx, &providerTrack, &providerRecording, &medium, &position, &trackAuthority, &trackFetchOrder, &recordingTitle, &recordingEvidence); err != nil {
+				WHERE t.id=? AND t.provider_id=? AND st.release_id=? AND st.present=true AND st.provider_source_id=?`, assignment.ProviderTrackID, fence.ProviderID, releaseID, fence.ProviderSourceID).Scan(ctx, &providerTrack, &providerRecording, &medium, &position, &displayedNumber, &trackAuthority, &trackFetchOrder, &recordingTitle, &recordingEvidence); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil, ErrIncomingMatchConflict
 			}
@@ -554,6 +555,11 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, group IncomingM
 		recordingKey := recordingProviderKey(ctx, tx, fence.ProviderID, providerRecording)
 		var releaseProjection map[string]json.RawMessage
 		_ = json.Unmarshal([]byte(releaseFields), &releaseProjection)
+		positionValues := matchingPositionValues{
+			DisplayedNumber: displayedNumber,
+			DurationMS:      acceptedReleaseTrackLength(json.RawMessage(releaseFields), releaseFieldEvidence, medium, position, recordingKey, trackAuthority, trackFetchOrder),
+		}
+		positionValues.MediumTitle, positionValues.MediumFormat = acceptedReleaseMediumValues(releaseProjection["media"], releaseFieldEvidence, medium, trackAuthority, trackFetchOrder)
 		normalizedTrack, hasNormalized := acceptedNormalizedTrackRecord(releaseProjection["normalized_tracks"], medium, position, recordingKey)
 		modern := hasNormalized && matchingHasEmbeddedRecording(normalizedTrack.Recording)
 		direct := matchingDirectRecordingMarker(json.RawMessage(recordingEvidence))
@@ -613,7 +619,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, group IncomingM
 			titleField = "media"
 		}
 		localTrackID, localRecordingID, recordingCreated, trackCreated, err := ensureAutomaticLocalTrack(
-			ctx, tx, fence.ProviderID, providerTrack, providerRecording, localReleaseID, medium, position, trackTitle, recordingTitle, policy,
+			ctx, tx, fence.ProviderID, providerTrack, providerRecording, localReleaseID, medium, position, trackTitle, recordingTitle, positionValues, policy,
 		)
 		if err != nil {
 			return nil, err
@@ -829,11 +835,131 @@ func ensureLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerRele
 	return localID, true, nil
 }
 
-func ensureAutomaticLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackID, providerRecordingID, releaseID uuid.UUID, medium, position int, trackTitle, recordingTitle, policy string) (uuid.UUID, uuid.UUID, bool, bool, error) {
-	return ensureLocalTrack(ctx, tx, providerID, providerTrackID, providerRecordingID, releaseID, medium, position, trackTitle, recordingTitle, materializationAuthority{method: "automatic", policyVersion: &policy})
+// matchingPositionValues carries the structural values of one exact release
+// position. DisplayedNumber is the provider's displayed string, never an ordinal
+// replacement. DurationMS is the release position's own track length, distinct
+// from a recording length. Medium values come from the accepted release media.
+type matchingPositionValues struct {
+	DisplayedNumber string
+	DurationMS      *int64
+	MediumTitle     string
+	MediumFormat    string
 }
 
-func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackID, providerRecordingID, releaseID uuid.UUID, medium, position int, trackTitle, recordingTitle string, authority materializationAuthority) (uuid.UUID, uuid.UUID, bool, bool, error) {
+// acceptedReleaseMediumValues returns the accepted media title/format for one
+// zero-based medium ordinal. It requires the media field to belong to the same
+// accepted provider response as the position edge.
+func acceptedReleaseMediumValues(media json.RawMessage, evidence map[string]ProviderFieldEvidence, medium, authority int, fetchOrder int64) (string, string) {
+	if !matchingPositionFieldEvidence(evidence, "media", authority, fetchOrder) {
+		return "", ""
+	}
+	return decodeReleaseMedium(media, medium)
+}
+
+func matchingPositionFieldEvidence(evidence map[string]ProviderFieldEvidence, field string, authority int, fetchOrder int64) bool {
+	entry, ok := evidence[field]
+	return ok && entry.Authority == authority && entry.FetchOrder == fetchOrder
+}
+
+// decodeReleaseMedium returns the exact stored title/format of one zero-based
+// medium. A present but non-matching one-based position proves the array does
+// not describe the expected coordinate and yields no values.
+func decodeReleaseMedium(media json.RawMessage, medium int) (string, string) {
+	if len(media) == 0 || medium < 0 {
+		return "", ""
+	}
+	var values []struct {
+		Position *int   `json:"position"`
+		Title    string `json:"title"`
+		Format   string `json:"format"`
+	}
+	if json.Unmarshal(media, &values) != nil || medium >= len(values) {
+		return "", ""
+	}
+	value := values[medium]
+	if value.Position != nil && *value.Position != medium+1 {
+		return "", ""
+	}
+	return value.Title, value.Format
+}
+
+// matchingMediaTrackLength reads the position-owned track length from accepted
+// release media. It never falls back to the embedded recording length.
+func matchingMediaTrackLength(media json.RawMessage, medium, position int, recordingKey string) *int64 {
+	if len(media) == 0 || medium < 0 || position < 0 {
+		return nil
+	}
+	var values []struct {
+		Position *int `json:"position"`
+		Tracks   []struct {
+			Position  *int            `json:"position"`
+			Length    json.RawMessage `json:"length"`
+			Recording struct {
+				ID string `json:"id"`
+			} `json:"recording"`
+		} `json:"tracks"`
+	}
+	if json.Unmarshal(media, &values) != nil || medium >= len(values) || position >= len(values[medium].Tracks) {
+		return nil
+	}
+	mediumData := values[medium]
+	if mediumData.Position != nil && *mediumData.Position != medium+1 {
+		return nil
+	}
+	track := mediumData.Tracks[position]
+	if (track.Position != nil && *track.Position != position+1) || !strings.EqualFold(track.Recording.ID, recordingKey) {
+		return nil
+	}
+	var length *int64
+	if len(track.Length) == 0 || json.Unmarshal(track.Length, &length) != nil || length == nil || *length < 0 {
+		return nil
+	}
+	value := *length
+	return &value
+}
+
+// acceptedReleaseTrackLength returns the position-owned length only when the
+// accepted evidence belongs to the exact position edge. normalized_tracks wins;
+// pre-upgrade media is the only accepted fallback.
+func acceptedReleaseTrackLength(fields json.RawMessage, evidence map[string]ProviderFieldEvidence, medium, position int, recordingKey string, authority int, fetchOrder int64) *int64 {
+	if matchingPositionFieldEvidence(evidence, "normalized_tracks", authority, fetchOrder) {
+		if length := matchingReleaseTrackLength(fields, medium, position, recordingKey); length != nil {
+			return length
+		}
+	}
+	media, _ := decodeFrozenObject(fields)
+	if matchingPositionFieldEvidence(evidence, "media", authority, fetchOrder) {
+		return matchingMediaTrackLength(media["media"], medium, position, recordingKey)
+	}
+	return nil
+}
+
+func mediaField(fields json.RawMessage) json.RawMessage {
+	object, _ := decodeFrozenObject(fields)
+	return object["media"]
+}
+
+// upsertMatchingReleaseMedium preserves the accepted medium title/format while
+// never replacing an already populated value, which may be a manual edit.
+func upsertMatchingReleaseMedium(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, medium int, title, format string) error {
+	if releaseID == uuid.Nil || medium < 0 || (title == "" && format == "") {
+		return nil
+	}
+	if _, err := tx.NewRaw(`INSERT INTO release_medium(release_id,medium,title,format) VALUES (?,?,?,?)
+		ON CONFLICT (release_id,medium) DO UPDATE SET
+			title=CASE WHEN release_medium.title='' THEN EXCLUDED.title ELSE release_medium.title END,
+			format=CASE WHEN release_medium.format='' THEN EXCLUDED.format ELSE release_medium.format END`,
+		releaseID, medium, title, format).Exec(ctx); err != nil {
+		return fmt.Errorf("apply matching evaluation: preserve release medium: %w", err)
+	}
+	return nil
+}
+
+func ensureAutomaticLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackID, providerRecordingID, releaseID uuid.UUID, medium, position int, trackTitle, recordingTitle string, values matchingPositionValues, policy string) (uuid.UUID, uuid.UUID, bool, bool, error) {
+	return ensureLocalTrack(ctx, tx, providerID, providerTrackID, providerRecordingID, releaseID, medium, position, trackTitle, recordingTitle, values, materializationAuthority{method: "automatic", policyVersion: &policy})
+}
+
+func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackID, providerRecordingID, releaseID uuid.UUID, medium, position int, trackTitle, recordingTitle string, values matchingPositionValues, authority materializationAuthority) (uuid.UUID, uuid.UUID, bool, bool, error) {
 	var localID uuid.UUID
 	var method string
 	err := tx.NewRaw(`SELECT local_track_id, method FROM provider_local_track WHERE provider_id=? AND provider_track_id=? FOR UPDATE`, providerID, providerTrackID).Scan(ctx, &localID, &method)
@@ -883,8 +1009,11 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 	if _, err := tx.NewRaw(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,?,?)`, providerID, providerTrackID, localID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
 		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: map provider track: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO release_track(release_id,medium,position,track_id,recording_id) VALUES (?,?,?,?,?)`, releaseID, medium, position, localID, recordingID).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`INSERT INTO release_track(release_id,medium,position,track_id,recording_id,displayed_number,duration_ms) VALUES (?,?,?,?,?,?,?)`, releaseID, medium, position, localID, recordingID, values.DisplayedNumber, values.DurationMS).Exec(ctx); err != nil {
 		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: add local release track: %w", err)
+	}
+	if err := upsertMatchingReleaseMedium(ctx, tx, releaseID, medium, values.MediumTitle, values.MediumFormat); err != nil {
+		return uuid.Nil, uuid.Nil, false, false, err
 	}
 	return localID, recordingID, recordingCreated, true, nil
 }
@@ -892,7 +1021,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 // ensureLocalTrackForRecording links a provider track to a local recording that
 // may belong to a different provider namespace. The recording mapping is
 // resolved by the caller using that recording's actual provider ownership.
-func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, providerTrackID, localRecordingID, releaseID uuid.UUID, medium, position int, title string, durationMS *int64, authority materializationAuthority) (uuid.UUID, bool, error) {
+func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, providerTrackID, localRecordingID, releaseID uuid.UUID, medium, position int, title string, values matchingPositionValues, authority materializationAuthority) (uuid.UUID, bool, error) {
 	var localID uuid.UUID
 	var method string
 	err := tx.NewRaw(`SELECT local_track_id,method FROM provider_local_track WHERE provider_id=? AND provider_track_id=? FOR UPDATE`, providerID, providerTrackID).Scan(ctx, &localID, &method)
@@ -916,8 +1045,11 @@ func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	if _, err := tx.NewRaw(`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method,policy_version) VALUES (?,?,?,?,?)`, providerID, providerTrackID, localID, authority.method, authority.policyVersion).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: map provider track: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO release_track(release_id,medium,position,track_id,recording_id,duration_ms) VALUES (?,?,?,?,?,?)`, releaseID, medium, position, localID, localRecordingID, durationMS).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`INSERT INTO release_track(release_id,medium,position,track_id,recording_id,duration_ms,displayed_number) VALUES (?,?,?,?,?,?,?)`, releaseID, medium, position, localID, localRecordingID, values.DurationMS, values.DisplayedNumber).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: add local release track: %w", err)
+	}
+	if err := upsertMatchingReleaseMedium(ctx, tx, releaseID, medium, values.MediumTitle, values.MediumFormat); err != nil {
+		return uuid.Nil, false, err
 	}
 	return localID, true, nil
 }
@@ -1244,13 +1376,17 @@ func materializeArtistCredits(ctx context.Context, tx bun.Tx, providerID, source
 			if manual {
 				provenanceKey, mappingMethod = "manual_matching", "manual"
 			}
-			provenance, marshalErr := json.Marshal(map[string]any{provenanceKey: map[string]any{
+			var sortName string
+			if _, accepted := fieldEvidence["sort-name"]; accepted {
+				sortName = jsonString(projection["sort-name"])
+			}
+			provenance, marshalErr := encodeMatchedArtistMetadata(map[string]any{provenanceKey: map[string]any{
 				"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID,
 				"projection_revision": projectionRevision, "policy_version": policy,
 				"source_entity_id": sourceKey, "field_evidence": map[string]ProviderFieldEvidence{nameField: nameEvidence},
 				"name_source":               nameField,
 				"provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{nameField}},
-			}})
+			}}, sortName, "sort-name", credit.ProviderKey)
 			if marshalErr != nil {
 				return fmt.Errorf("apply matching evaluation: encode artist provenance: %w", marshalErr)
 			}
@@ -1728,7 +1864,8 @@ func materializeFrozenMatchingApply(ctx context.Context, tx bun.Tx, snapshot Mat
 			}
 		}
 		localTrackID, mappedRecordingID, _, trackCreated, err := ensureAutomaticLocalTrack(
-			ctx, tx, snapshot.Source.ProviderID, providerTrackID, providerRecordingID, localReleaseID, medium, position, track.Title, track.RecordingTitle, policy,
+			ctx, tx, snapshot.Source.ProviderID, providerTrackID, providerRecordingID, localReleaseID, medium, position, track.Title, track.RecordingTitle,
+			matchingPositionValues{DisplayedNumber: track.DisplayedNumber, DurationMS: track.TrackLengthMS, MediumTitle: track.MediumTitle, MediumFormat: track.MediumFormat}, policy,
 		)
 		if err != nil {
 			return err
@@ -1930,7 +2067,7 @@ func materializeFrozenArtistCredits(ctx context.Context, tx bun.Tx, source Match
 				sourceKind, sourceKey, field = credit.ArtistNameSource.EntityKind, credit.ArtistNameSource.ProviderKey, credit.ArtistNameSource.Field
 				ev = ProviderFieldEvidence{Authority: credit.ArtistNameSource.Authority, FetchOrder: credit.ArtistNameSource.FetchOrder}
 			}
-			provenance, marshalErr := json.Marshal(map[string]any{"automatic_matching": map[string]any{"source_id": source.ID, "provider_id": source.ProviderID, "provider_artist_id": providerArtistID, "projection_revision": revision, "policy_version": policy, "source_entity_id": sourceKey, "field_evidence": map[string]ProviderFieldEvidence{field: ev}, "name_source": field, "provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{field}}}})
+			provenance, marshalErr := encodeMatchedArtistMetadata(map[string]any{"automatic_matching": map[string]any{"source_id": source.ID, "provider_id": source.ProviderID, "provider_artist_id": providerArtistID, "projection_revision": revision, "policy_version": policy, "source_entity_id": sourceKey, "field_evidence": map[string]ProviderFieldEvidence{field: ev}, "name_source": field, "provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{field}}}}, credit.ArtistSortName, "sort-name", credit.ArtistProviderKey)
 			if marshalErr != nil {
 				return marshalErr
 			}

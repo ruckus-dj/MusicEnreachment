@@ -156,7 +156,7 @@ func (service *LibraryPublications) admitAutomaticAudioUpgrade(
 	if selected.Input.AnalysedMetadata != nil {
 		sourceTags = selected.Input.AnalysedMetadata.Tags
 	}
-	desiredTags := publication.ProjectSourceEncoderTags(current.Metadata.Tags, sourceTags, plan.Action)
+	desiredTags := publication.ProjectAudioUpgradeTags(current.Metadata.Tags, sourceTags, plan.Action)
 	input := persistence.PublicationInputs{
 		Version:              persistence.PublicationAudioUpgradeInputsVersion,
 		QualityPolicyVersion: publication.QualityPolicyVersion,

@@ -315,7 +315,7 @@ func (*LibraryPublications) buildMatchingReceiptAudioUpgradePlan(ctx context.Con
 	if source.Input.AnalysedMetadata != nil {
 		sourceTags = source.Input.AnalysedMetadata.Tags
 	}
-	plan.DesiredTags = publication.ProjectSourceEncoderTags(current.Metadata.Tags, sourceTags, transform.Action)
+	plan.DesiredTags = publication.ProjectAudioUpgradeTags(current.Metadata.Tags, sourceTags, transform.Action)
 
 	if len(plan.Blockers) == 0 {
 		if blocked := plan.freezeNativeCurrentWitness(ctx, current, runtimeSettings); blocked != "" {

@@ -24,6 +24,7 @@ func validatePublicationProviderTagAuthorityTx(ctx context.Context, tx bun.Tx, r
 	if err != nil {
 		return fmt.Errorf("validate provider-tag authority: read protection: %w", err)
 	}
+	snapshot.OutputContainer = provider.Current.AudioFacts.Container
 	projection, err := BuildPublicationProviderCanonicalTagProjection(*snapshot)
 	if err != nil {
 		return fmt.Errorf("validate provider-tag authority: project accepted fields: %w", err)

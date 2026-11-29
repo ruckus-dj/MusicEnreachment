@@ -343,6 +343,7 @@ func validateMatchingRecheckNoOpProofTx(
 		snapshot.Source.ID != proof.ProviderSourceID || snapshot.Digest != proof.AuthorityRevision {
 		return fmt.Errorf("admit matching recheck publications: no-op accepted authority changed: %w", ErrPublicationAdmissionConflict)
 	}
+	snapshot.OutputContainer = proof.Current.AudioFacts.Container
 	protection, err := BuildPublicationProviderTagProtection(snapshot)
 	if err != nil {
 		return fmt.Errorf("admit matching recheck publications: build no-op protection: %w", err)

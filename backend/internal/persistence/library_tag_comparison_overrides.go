@@ -437,7 +437,7 @@ func applyManualWorks(tags map[string][]string, field librarymetadata.FieldValue
 
 func applyManualMovement(tags map[string][]string, field librarymetadata.FieldValue) bool {
 	if field.State == librarymetadata.StateExplicitEmpty {
-		for _, key := range []string{"MOVEMENTNAME", "MOVEMENTNUMBER", "MOVEMENTCOUNT"} {
+		for _, key := range []string{"MOVEMENTNAME", "MOVEMENT", "MOVEMENTTOTAL"} {
 			tags[key] = []string{}
 		}
 		return true
@@ -451,8 +451,8 @@ func applyManualMovement(tags map[string][]string, field librarymetadata.FieldVa
 		return false
 	}
 	tags["MOVEMENTNAME"] = []string{movement.Name}
-	tags["MOVEMENTNUMBER"] = []string{strconv.Itoa(movement.Number)}
-	tags["MOVEMENTCOUNT"] = []string{strconv.Itoa(movement.Count)}
+	tags["MOVEMENT"] = []string{strconv.Itoa(movement.Number)}
+	tags["MOVEMENTTOTAL"] = []string{strconv.Itoa(movement.Count)}
 	return true
 }
 

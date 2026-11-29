@@ -161,7 +161,10 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	}
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
-	release, err := p.client.LookupRelease(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{"artists", "artist-credits", "recordings", "labels", "release-groups", "genres"}})
+	release, err := p.client.LookupRelease(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
+		"artists", "artist-credits", "recordings", "labels", "release-groups", "genres", "isrcs",
+		"recording-level-rels", "work-level-rels", "work-rels", "artist-rels",
+	}})
 	if err != nil {
 		return LookupResult{}, safeProviderError(ctx, err)
 	}
@@ -185,7 +188,9 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult
 	}
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
-	recording, err := p.client.LookupRecording(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{"artists", "artist-credits", "releases", "genres"}})
+	recording, err := p.client.LookupRecording(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
+		"artists", "artist-credits", "releases", "genres", "isrcs", "work-level-rels", "work-rels", "artist-rels",
+	}})
 	if err != nil {
 		return LookupResult{}, safeProviderError(ctx, err)
 	}

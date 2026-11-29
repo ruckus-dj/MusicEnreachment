@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
@@ -30,6 +31,9 @@ type PublicationProviderTagContext struct {
 	ArtistFacts    []PublicationProviderTagArtist `json:"artist_facts"`
 	GenreArtists   []FirstPublicationGenreArtist  `json:"genre_artists"`
 	Digest         string                         `json:"digest"`
+	// Supplied by the caller from the fenced CURRENT audio facts, not from
+	// MusicBrainz or output settings. It only controls tag representation.
+	OutputContainer publication.AudioContainer `json:"-"`
 }
 
 // PublicationProviderTagArtist freezes local artist metadata revisions for the

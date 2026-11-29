@@ -1016,12 +1016,15 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 	for _, assignment := range assignments {
 		var recordingID uuid.UUID
 		var medium, position int
+		var displayedNumber string
+		var trackAuthority int
+		var trackFetchOrder int64
 		var recordingTitle, recordingEvidence string
-		err := tx.NewRaw(`SELECT t.recording_id,st.medium,st.position,COALESCE(NULLIF(e.name,''),e.fields->>'title',''),e.field_evidence
+		err := tx.NewRaw(`SELECT t.recording_id,st.medium,st.position,st.displayed_number,st.authority,st.fetch_order,COALESCE(NULLIF(e.name,''),e.fields->>'title',''),e.field_evidence
 			FROM provider_release_track t JOIN provider_source_release_track st ON st.provider_id=t.provider_id AND st.track_id=t.id
 			LEFT JOIN provider_recording r ON r.provider_id=t.provider_id AND r.id=t.recording_id
 			LEFT JOIN provider_source_entity e ON e.provider_source_id=st.provider_source_id AND e.provider_id=t.provider_id AND e.entity_kind='recording' AND e.provider_key=r.provider_key
-			WHERE t.id=? AND t.provider_id=? AND st.release_id=? AND st.present=true AND st.provider_source_id=?`, assignment.ProviderTrackID, state.fence.ProviderID, preview.ProviderReleaseID, state.fence.ProviderSourceID).Scan(ctx, &recordingID, &medium, &position, &recordingTitle, &recordingEvidence)
+			WHERE t.id=? AND t.provider_id=? AND st.release_id=? AND st.present=true AND st.provider_source_id=?`, assignment.ProviderTrackID, state.fence.ProviderID, preview.ProviderReleaseID, state.fence.ProviderSourceID).Scan(ctx, &recordingID, &medium, &position, &displayedNumber, &trackAuthority, &trackFetchOrder, &recordingTitle, &recordingEvidence)
 		if err != nil || medium+1 != assignment.Medium || position+1 != assignment.Position {
 			return ErrIncomingMatchConflict
 		}
@@ -1029,6 +1032,11 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 		if err := tx.NewRaw(`SELECT provider_key FROM provider_recording WHERE provider_id=? AND id=?`, state.fence.ProviderID, recordingID).Scan(ctx, &recordingKey); err != nil {
 			return err
 		}
+		positionValues := matchingPositionValues{
+			DisplayedNumber: displayedNumber,
+			DurationMS:      acceptedReleaseTrackLength(state.release.Fields, state.release.FieldEvidence, medium, position, recordingKey, trackAuthority, trackFetchOrder),
+		}
+		positionValues.MediumTitle, positionValues.MediumFormat = acceptedReleaseMediumValues(mediaField(state.release.Fields), state.release.FieldEvidence, medium, trackAuthority, trackFetchOrder)
 		trackTitle := acceptedTrackTitle(state.release.Fields, medium, position, recordingKey)
 		trackTitleField, trackTitleKey := "normalized_tracks", state.release.ProviderKey
 		trackTitleEvidence, err := json.Marshal(state.release.FieldEvidence)
@@ -1041,7 +1049,7 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 			trackTitleEvidence = json.RawMessage(recordingEvidence)
 		}
 		localTrackID, localRecordingID, recordingCreated, trackCreated, err := ensureLocalTrack(
-			ctx, tx, state.fence.ProviderID, assignment.ProviderTrackID, recordingID, localReleaseID, medium, position, trackTitle, recordingTitle, materializationAuthority{method: "manual"},
+			ctx, tx, state.fence.ProviderID, assignment.ProviderTrackID, recordingID, localReleaseID, medium, position, trackTitle, recordingTitle, positionValues, materializationAuthority{method: "manual"},
 		)
 		if err != nil {
 			return err
@@ -1206,7 +1214,9 @@ func materializeFrozenManualMatching(ctx context.Context, tx bun.Tx, state manua
 			}
 		}
 		localTrackID, _, _, trackCreated, err := ensureLocalTrack(
-			ctx, tx, seal.ProviderID, track.ProviderTrackID, recordingID, localReleaseID, medium, position, track.Title, track.RecordingTitle, materializationAuthority{method: "manual"},
+			ctx, tx, seal.ProviderID, track.ProviderTrackID, recordingID, localReleaseID, medium, position, track.Title, track.RecordingTitle,
+			matchingPositionValues{DisplayedNumber: track.DisplayedNumber, DurationMS: track.TrackLengthMS, MediumTitle: track.MediumTitle, MediumFormat: track.MediumFormat},
+			materializationAuthority{method: "manual"},
 		)
 		if err != nil {
 			return err

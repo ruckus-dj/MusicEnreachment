@@ -16,18 +16,19 @@ func loadMatchingProviderRelease(ctx context.Context, db bun.IDB, id uuid.UUID, 
 		return nil, errors.New("local provider release id is invalid")
 	}
 	var release MatchingLocalRelease
-	query := `SELECT id,title FROM provider_release WHERE id=? AND provider_id=?`
+	query := `SELECT id,title,COALESCE(metadata#>>'{edition,format}','') FROM provider_release WHERE id=? AND provider_id=?`
 	if locking {
 		query += ` FOR UPDATE`
 	}
-	if err := db.NewRaw(query, id, localProviderID).Scan(ctx, &release.ID, &release.Title); err != nil {
+	if err := db.NewRaw(query, id, localProviderID).Scan(ctx, &release.ID, &release.Title, &release.MediumFormat); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
 	release.Artists = make([]MatchingLocalArtist, 0)
-	creditQuery := `SELECT credit.position,artist.provider_id,artist.id AS provider_artist_id,credit.credit_name,artist.name AS artist_name,credit.name_join_phrase AS join_phrase FROM provider_release_artist_credit credit
+	creditQuery := `SELECT credit.position,artist.provider_id,artist.id AS provider_artist_id,credit.credit_name,artist.name AS artist_name,
+		COALESCE(artist.metadata->>'sort_name','') AS sort_name,credit.name_join_phrase AS join_phrase FROM provider_release_artist_credit credit
 		JOIN provider_artist artist ON artist.id=credit.artist_id
 		WHERE credit.provider_id=? AND credit.release_id=? AND credit.present ORDER BY credit.position`
 	if locking {
@@ -137,11 +138,11 @@ func loadMatchingProviderRecordingData(ctx context.Context, db bun.IDB, provider
 				return nil, nil, errors.New("local matching recording credit has no artist identity")
 			}
 			credit := MatchingLocalArtist{Position: position, ProviderArtistID: value.ArtistID, Name: value.Name, JoinPhrase: value.JoinPhrase}
-			query := `SELECT provider_id,name FROM provider_artist WHERE id=?`
+			query := `SELECT provider_id,name,COALESCE(metadata->>'sort_name','') FROM provider_artist WHERE id=?`
 			if locking {
 				query += ` FOR UPDATE`
 			}
-			if err := db.NewRaw(query, value.ArtistID).Scan(ctx, &credit.ProviderID, &credit.ArtistName); err != nil {
+			if err := db.NewRaw(query, value.ArtistID).Scan(ctx, &credit.ProviderID, &credit.ArtistName, &credit.SortName); err != nil {
 				return nil, nil, fmt.Errorf("resolve local matching recording artist: %w", err)
 			}
 			credits = append(credits, credit)

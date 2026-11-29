@@ -11,6 +11,7 @@ import (
 	"os"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -333,7 +334,7 @@ func buildFirstPublicationRepublishPreviewSelectedMode(contextSnapshot *persiste
 	if contextSnapshot == nil || contextSnapshot.Library == nil || contextSnapshot.Library.Current == nil {
 		return FirstPublicationPreview{}, persistence.ErrPublicationAdmissionConflict
 	}
-	return buildFirstPublicationPreviewSelectedModeWithPolicy(contextSnapshot, runtimeSettings, selectedTools, releaseID, positionID, choice, mode, true, false)
+	return buildFirstPublicationPreviewSelectedModeWithPolicy(withFirstPublicationTitle(contextSnapshot), runtimeSettings, selectedTools, releaseID, positionID, choice, mode, true, false)
 }
 
 // buildFirstPublicationPreviewFromMatchingReceipt plans only the association
@@ -344,10 +345,12 @@ func buildFirstPublicationPreviewFromMatchingReceipt(contextSnapshot *persistenc
 	return buildFirstPublicationPreviewSelectedModeWithPolicy(withFirstPublicationTitle(contextSnapshot), runtimeSettings, selectedTools, releaseID, positionID, choice, firstPublicationPreviewModeOrdinary, false, true)
 }
 
-// Bind the effective new-file TITLE through the existing context digest. Retained
-// rewrites and recheck moves plan against the unmodified snapshot.
+// Bind the effective new-file TITLE through the existing context digest. First
+// publication and source-backed republish share this exact resolution so an
+// unchanged position cannot acquire a different title. Retained rewrites and
+// recheck moves plan against the unmodified snapshot.
 func withFirstPublicationTitle(snapshot *persistence.LibraryFirstPublicationContext) *persistence.LibraryFirstPublicationContext {
-	if snapshot == nil || snapshot.Library == nil || snapshot.Library.Current != nil || snapshot.FirstPositionTitle == nil {
+	if snapshot == nil || snapshot.Library == nil || snapshot.FirstPositionTitle == nil {
 		return snapshot
 	}
 	title := snapshot.FirstPositionTitle
@@ -475,19 +478,27 @@ func buildFirstPublicationPreviewSelectedModeWithPolicy(contextSnapshot *persist
 	if preview.Transform != nil {
 		tagInput.OutputContainer = preview.Transform.OutputContainer
 	}
-	projection, projectionErr := publication.ProjectTags(tagInput)
+	var sourceTags map[string][]string
+	if source != nil && source.Input.AnalysedMetadata != nil {
+		sourceTags = source.Input.AnalysedMetadata.Tags
+	}
+	var action publication.AudioCodecAction
+	if preview.Transform != nil {
+		action = preview.Transform.Action
+	}
+	projection, projectionErr := publication.ProjectSelectedSourceTags(tagInput, sourceTags, action)
 	if projectionErr != nil {
 		preview.Blockers = append(preview.Blockers, "desired tags are incomplete: "+projectionErr.Error())
 	} else {
 		preview.DesiredTags = projection
-		var sourceTags map[string][]string
-		if source != nil && source.Input.AnalysedMetadata != nil {
-			sourceTags = source.Input.AnalysedMetadata.Tags
-		}
-		if preview.Transform != nil {
-			preview.DesiredTags.Tags = publication.ProjectSourceEncoderTags(projection.Tags, sourceTags, preview.Transform.Action)
-		}
 		preview.Warnings = append(preview.Warnings, projection.Notices...)
+		if label := strings.TrimSpace(contextSnapshot.TemplateTokens["TRACK_NUMBER"]); label != "" {
+			if _, written := projection.Tags["TRACKNUMBER"]; !written {
+				if _, err := strconv.Atoi(label); err != nil {
+					preview.Warnings = append(preview.Warnings, fmt.Sprintf("Track label %q is kept in the path and catalog; it is not a numeric TRACKNUMBER tag", label))
+				}
+			}
+		}
 	}
 	parsed, parseErr := publication.ParseTemplate(pathTemplate)
 	if parseErr != nil {
@@ -702,6 +713,14 @@ func cloneTagValues(values []string) []string {
 }
 
 func firstPublicationPrimaryArtistToken(snapshot *persistence.LibraryFirstPublicationContext, token string) (publication.TokenValue, bool) {
+	switch token {
+	case "ARTIST_ID":
+		token = "ALBUM_PRIMARY_ARTIST_ID"
+	case "ALBUM_ARTIST_ID", "ALBUM_ARTIST_MBID", "ALBUM_ARTIST_MBID_PART":
+		token = "ALBUM_PRIMARY_ARTIST" + strings.TrimPrefix(token, "ALBUM_ARTIST")
+	case "TRACK_ARTIST_ID", "TRACK_ARTIST_MBID", "TRACK_ARTIST_MBID_PART":
+		token = "TRACK_PRIMARY_ARTIST" + strings.TrimPrefix(token, "TRACK_ARTIST")
+	}
 	prefix, suffix, ok := strings.Cut(token, "_PRIMARY_ARTIST")
 	if !ok || (prefix != "ALBUM" && prefix != "TRACK") {
 		return publication.TokenValue{}, false

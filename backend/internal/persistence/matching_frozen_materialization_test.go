@@ -280,6 +280,73 @@ func TestAcceptedProjectionToMaterializationDoesNotMutateInputs(t *testing.T) {
 	}
 }
 
+func TestAcceptedProjectionToMaterializationPreservesPositionStructure(t *testing.T) {
+	releaseID, trackID := uuid.New(), uuid.New()
+	key := "recording-a"
+	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"number":"A1","length":123000,"recording":{"id":"recording-a","title":"Media track"}}]}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-a","displayed_number":"A1","length":123000}]}`)
+	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 2, FetchOrder: 2}
+	release.Tracks = []MatchingReleaseTrack{{
+		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "A1", RecordingProviderKey: key,
+		ReleaseLengthMS: frozenInt64Pointer(123000), Authority: 2, FetchOrder: 2,
+	}}
+	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
+		ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := got.Tracks[0]
+	if track.DisplayedNumber != "A1" {
+		t.Fatalf("displayed number=%q, want exact provider string A1", track.DisplayedNumber)
+	}
+	if track.TrackLengthMS == nil || *track.TrackLengthMS != 123000 {
+		t.Fatalf("track length=%v, want exact position length 123000", track.TrackLengthMS)
+	}
+	if track.MediumTitle != "Disc A" || track.MediumFormat != "CD" {
+		t.Fatalf("medium title/format=%q/%q, want accepted media values", track.MediumTitle, track.MediumFormat)
+	}
+}
+
+func TestAcceptedProjectionToMaterializationUsesMediaLengthOnlyForExactPosition(t *testing.T) {
+	releaseID, trackID := uuid.New(), uuid.New()
+	key := "recording-a"
+	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"length":90000,"recording":{"id":"recording-a"}},{"length":91000,"recording":{"id":"recording-b"}}]}]}`)
+	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 2, FetchOrder: 2}
+	release.Tracks = []MatchingReleaseTrack{{
+		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "01", RecordingProviderKey: key, Authority: 2, FetchOrder: 2,
+	}}
+	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
+		ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tracks[0].TrackLengthMS == nil || *got.Tracks[0].TrackLengthMS != 90000 {
+		t.Fatalf("media fallback length=%v, want exact first position length 90000", got.Tracks[0].TrackLengthMS)
+	}
+}
+
+func TestAcceptedProjectionToMaterializationRejectsForeignMediaEvidence(t *testing.T) {
+	releaseID, trackID := uuid.New(), uuid.New()
+	key := "recording-a"
+	release := frozenTestRelease(releaseID, "release-a", `{"media":[{"position":1,"title":"Disc A","format":"CD","tracks":[{"length":91000,"recording":{"id":"recording-a"}}]}]}`)
+	release.FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3, FetchOrder: 40}
+	release.Tracks = []MatchingReleaseTrack{{
+		ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "1", RecordingProviderKey: key, Authority: 2, FetchOrder: 2,
+	}}
+	got, err := acceptedProjectionToMaterialization(ProviderMatchingSnapshot{Releases: []MatchingRelease{release}}, "release-a", []FrozenTrackAssignment{{
+		ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tracks[0].MediumTitle != "" || got.Tracks[0].MediumFormat != "" || got.Tracks[0].TrackLengthMS != nil {
+		t.Fatalf("foreign media evidence leaked into position structure: %#v", got.Tracks[0])
+	}
+}
+
+func frozenInt64Pointer(value int64) *int64 { return &value }
+
 func frozenTestRelease(id uuid.UUID, key, fields string) MatchingRelease {
 	return MatchingRelease{ID: id, ProviderKey: key, Name: "release name " + key, Fields: json.RawMessage(fields), FieldEvidence: map[string]ProviderFieldEvidence{"title": {Authority: 1, FetchOrder: 1}, "artist-credit": {Authority: 1, FetchOrder: 1}, "normalized_tracks": {Authority: 2, FetchOrder: 2}, "date": {Authority: 1, FetchOrder: 1}, "label-info": {Authority: 1, FetchOrder: 1}}}
 }

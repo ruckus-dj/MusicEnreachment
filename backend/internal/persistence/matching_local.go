@@ -23,6 +23,7 @@ type MatchingLocalArtist struct {
 	ProviderArtistID uuid.UUID `bun:"provider_artist_id" json:"provider_artist_id"`
 	Name             string    `bun:"credit_name" json:"name"`
 	ArtistName       string    `bun:"artist_name" json:"artist_name"`
+	SortName         string    `bun:"sort_name" json:"sort_name,omitempty"`
 	JoinPhrase       string    `bun:"join_phrase" json:"join_phrase"`
 }
 
@@ -85,10 +86,11 @@ type MatchingLocalPreview struct {
 }
 
 type MatchingLocalRelease struct {
-	ID      uuid.UUID             `json:"id"`
-	Title   string                `json:"title"`
-	Artists []MatchingLocalArtist `json:"artists"`
-	Tracks  []MatchingLocalTrack  `json:"tracks"`
+	ID           uuid.UUID             `json:"id"`
+	Title        string                `json:"title"`
+	MediumFormat string                `json:"medium_format,omitempty"`
+	Artists      []MatchingLocalArtist `json:"artists"`
+	Tracks       []MatchingLocalTrack  `json:"tracks"`
 }
 
 func (repository *IncomingMatchCandidateRepository) PreviewMatchingLocal(ctx context.Context, groupID uuid.UUID, intent MatchingLocalIntent) (MatchingLocalPreview, error) {
@@ -485,7 +487,8 @@ func materializeMatchingLocalRelease(ctx context.Context, tx bun.Tx, preview Mat
 		if effectiveDuration == nil {
 			effectiveDuration = track.RecordingDurationMS
 		}
-		localTrackID, trackCreated, err := ensureLocalTrackForRecording(ctx, tx, localProviderID, track.ProviderTrackID, localRecordingID, release, track.Medium-1, track.Position-1, track.Title, effectiveDuration, authority)
+		localTrackID, trackCreated, err := ensureLocalTrackForRecording(ctx, tx, localProviderID, track.ProviderTrackID, localRecordingID, release, track.Medium-1, track.Position-1, track.Title,
+			matchingPositionValues{DisplayedNumber: track.DisplayedNumber, DurationMS: effectiveDuration, MediumFormat: preview.LocalCatalog.MediumFormat}, authority)
 		if err != nil {
 			return uuid.Nil, err
 		}
@@ -593,7 +596,11 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 		err := tx.NewRaw(`SELECT local_artist_id,method FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=? FOR UPDATE`, credit.ProviderID, credit.ProviderArtistID).Scan(ctx, &artistID, &method)
 		if errors.Is(err, sql.ErrNoRows) {
 			artistID = uuid.New()
-			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name) VALUES(?,?)`, artistID, credit.ArtistName).Exec(ctx); err != nil {
+			metadata, err := encodeMatchedArtistMetadata(nil, credit.SortName, "sort_name", credit.ProviderArtistID.String())
+			if err != nil {
+				return err
+			}
+			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES(?,?,?::jsonb)`, artistID, credit.ArtistName, string(metadata)).Exec(ctx); err != nil {
 				return err
 			}
 			if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES(?,?,?,?,?)`, credit.ProviderID, credit.ProviderArtistID, artistID, authority.method, authority.policyVersion).Exec(ctx); err != nil {

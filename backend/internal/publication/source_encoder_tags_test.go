@@ -53,3 +53,33 @@ func TestProjectSourceEncoderTags(t *testing.T) {
 		t.Fatal("projection mutated source or current tags")
 	}
 }
+
+func TestProjectAudioUpgradeTagsDropsMeasurementsOfReplacedAudio(t *testing.T) {
+	current := map[string][]string{
+		"TITLE":                 {"Track"},
+		"REPLAYGAIN_TRACK_GAIN": {"-1.20 dB"},
+		"REPLAYGAIN_TRACK_PEAK": {"0.98"},
+		"REPLAYGAIN_ALBUM_GAIN": {"-2.00 dB"},
+		"REPLAYGAIN_ALBUM_PEAK": {"0.99"},
+		"R128_TRACK_GAIN":       {"-1200"},
+		"R128_ALBUM_GAIN":       {"-1100"},
+		"replaygain_reference":  {"89 dB"},
+		"R128_UNRELATED":        {"remove"},
+		"UNRELATED":             {"keep"},
+	}
+	source := map[string][]string{
+		"ENCODEDBY":             {"Source encoder"},
+		"REPLAYGAIN_TRACK_GAIN": {"source measurement"},
+	}
+	got := ProjectAudioUpgradeTags(current, source, AudioCodecCopy)
+	want := map[string][]string{"TITLE": {"Track"}, "ENCODEDBY": {"Source encoder"}, "UNRELATED": {"keep"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ProjectAudioUpgradeTags() = %#v, want %#v", got, want)
+	}
+	if len(current["REPLAYGAIN_TRACK_GAIN"]) != 1 || current["REPLAYGAIN_TRACK_GAIN"][0] != "-1.20 dB" {
+		t.Fatal("audio upgrade projection mutated current tags")
+	}
+	if _, kept := ProjectSourceEncoderTags(current, nil, AudioCodecALAC)["REPLAYGAIN_TRACK_GAIN"]; !kept {
+		t.Fatal("encoder-only projection changed non-upgrade behavior")
+	}
+}

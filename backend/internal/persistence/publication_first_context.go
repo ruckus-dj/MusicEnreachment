@@ -65,6 +65,7 @@ type LibraryFirstPublicationContext struct {
 	ProviderReleaseIdentifierBaseline *ProviderReleaseIdentifierBaseline `json:"provider_release_identifier_baseline,omitempty"`
 	GenreArtistDigest                 string                             `json:"genre_artist_digest,omitempty"`
 	NamespaceClaims                   []PublicationNamespaceClaim        `json:"-"`
+	providerFacts                     *firstPublicationProviderFacts
 }
 
 // EffectiveReleaseCoverSummary participates in preview freshness but contains
@@ -158,9 +159,10 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		TrackID         uuid.UUID  `bun:"track_id,type:uuid"`
 		RecordingID     *uuid.UUID `bun:"recording_id,type:uuid"`
 		Medium          int        `bun:"medium"`
+		Ordinal         int        `bun:"position"`
 		Number          string     `bun:"displayed_number"`
 	}
-	if err := tx.NewRaw(`SELECT id,primary_artist_id,track_id, recording_id, medium, displayed_number FROM release_track WHERE id=? AND release_id=?`, positionID, releaseID).Scan(ctx, &position); err != nil {
+	if err := tx.NewRaw(`SELECT id,primary_artist_id,track_id, recording_id, medium, position, displayed_number FROM release_track WHERE id=? AND release_id=?`, positionID, releaseID).Scan(ctx, &position); err != nil {
 		return fmt.Errorf("read first publication position: %w", err)
 	}
 	var track struct {
@@ -251,7 +253,6 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		}
 	}
 	result.Tags.Position.TrackTotal = nil
-	copyFirstPublicationTokens(result.TemplateTokens, releaseEnv)
 	var recordingTitle string
 	if position.RecordingID != nil {
 		var recording struct {
@@ -282,9 +283,7 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 			result.Tags.Position.RecordingID = firstPublicationUUID(&result.Metadata.Recording.Envelope, "recording_mbid")
 		}
 	}
-	if library.Current == nil {
-		result.FirstPositionTitle = resolveFirstPublicationPositionTitle(result.Metadata, track.Metadata, track.Title, recordingTitle)
-	}
+	result.FirstPositionTitle = resolveFirstPublicationPositionTitle(result.Metadata, track.Metadata, track.Title, recordingTitle)
 	if err := resolveFirstPublicationArtistCredits(ctx, tx, result, releaseEnv, positionEnv, track.Metadata, position.RecordingID); err != nil {
 		return err
 	}
@@ -292,12 +291,14 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	if !ok {
 		return errors.New("first publication release identifiers require a transaction")
 	}
-	if err := readFirstPublicationProviderRelease(ctx, txValue, releaseID, result); err != nil {
+	if err := readFirstPublicationProviderRelease(ctx, txValue, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result); err != nil {
 		return err
 	}
 	if err := resolveFirstPublicationOptionalFields(result); err != nil {
 		return err
 	}
+	applyFirstPublicationProviderFacts(result)
+	applyFirstPublicationPathTokens(result)
 	if err := resolveFirstPublicationGenres(ctx, tx, result, releaseID, positionID); err != nil {
 		return err
 	}
@@ -308,39 +309,60 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	return nil
 }
 
-func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, result *LibraryFirstPublicationContext) error {
+func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID, result *LibraryFirstPublicationContext) error {
 	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 		return fmt.Errorf("lock MusicBrainz configuration for publication release: %w", err)
 	}
+	facts := newFirstPublicationProviderFacts()
 	accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
-	if err != nil || accepted == nil {
+	if err != nil {
 		return err
 	}
-	result.ProviderReleaseIdentifierBaseline, err = accepted.identifierBaseline(releaseID)
-	if err != nil {
-		return fmt.Errorf("read first publication release identifiers: %w", err)
+	if accepted != nil {
+		result.ProviderReleaseIdentifierBaseline, err = accepted.identifierBaseline(releaseID)
+		if err != nil {
+			return fmt.Errorf("read first publication release identifiers: %w", err)
+		}
+		musicBrainzFacts, err := readFirstPublicationMusicBrainzProviderFacts(ctx, tx, accepted, releaseID, positionID, medium, ordinal, recordingID)
+		if err != nil {
+			return err
+		}
+		mergeFirstPublicationProviderFacts(facts, musicBrainzFacts)
+		// A saved title override already determines ALBUM. Do not make it depend
+		// on a provider suffix that will not be written.
+		if !firstPublicationTitleOverridePresent(result) {
+			if evidence, present := accepted.evidence["disambiguation"]; present {
+				if _, err := acceptedReleaseFieldEvidence(evidence); err != nil {
+					return fmt.Errorf("accepted provider release disambiguation evidence: %w", err)
+				}
+				value, err := decodeNonemptyAcceptedString(accepted.fields["disambiguation"])
+				if err != nil {
+					return fmt.Errorf("decode accepted provider release disambiguation: %w", err)
+				}
+				if value != nil && strings.TrimSpace(*value) != "" {
+					result.Tags.Release.Disambiguation = *value
+				}
+			}
+		}
 	}
-	// A saved title override already determines ALBUM. Do not make it depend
-	// on a provider suffix that will not be written.
+	localFacts, err := readFirstPublicationLocalProviderFacts(ctx, tx, releaseID)
+	if err != nil {
+		return err
+	}
+	mergeFirstPublicationProviderFacts(facts, localFacts)
+	result.providerFacts = facts
+	return nil
+}
+
+func firstPublicationTitleOverridePresent(result *LibraryFirstPublicationContext) bool {
+	if result.Tags.Release.Desired == nil {
+		return false
+	}
 	switch result.Tags.Release.Desired.Desired["title"].State {
 	case librarymetadata.StateValue, librarymetadata.StateExplicitEmpty:
-		return nil
+		return true
 	}
-	evidence, present := accepted.evidence["disambiguation"]
-	if !present {
-		return nil
-	}
-	if _, err := acceptedReleaseFieldEvidence(evidence); err != nil {
-		return fmt.Errorf("accepted provider release disambiguation evidence: %w", err)
-	}
-	value, err := decodeNonemptyAcceptedString(accepted.fields["disambiguation"])
-	if err != nil {
-		return fmt.Errorf("decode accepted provider release disambiguation: %w", err)
-	}
-	if value != nil && strings.TrimSpace(*value) != "" {
-		result.Tags.Release.Disambiguation = *value
-	}
-	return nil
+	return false
 }
 
 func resolveFirstPublicationArtistCredits(ctx context.Context, tx bun.IDB, result *LibraryFirstPublicationContext, release, position *librarymetadata.Envelope, trackMetadata json.RawMessage, recordingID *uuid.UUID) error {
@@ -1100,42 +1122,86 @@ func decodeFirstPublicationEnvelope(raw json.RawMessage, scope librarymetadata.S
 	return &envelope, nil
 }
 
-func copyFirstPublicationTokens(tokens map[string]string, envelope *librarymetadata.Envelope) {
-	if envelope == nil {
+// applyFirstPublicationPathTokens resolves catalog type and year tokens from the
+// same effective release fields that feed publication tags, including an
+// accepted provider fallback. It never adds a hidden default.
+func applyFirstPublicationPathTokens(result *LibraryFirstPublicationContext) {
+	tokens := result.TemplateTokens
+	if tokens == nil {
 		return
 	}
-	for field, token := range map[string]string{"release_primary_type": "ALBUM_PRIMARY_TYPE", "release_secondary_types": "ALBUM_SECONDARY_TYPES"} {
-		value, exists := envelope.Desired[field]
-		if !exists || value.State != librarymetadata.StateValue {
-			continue
-		}
-		switch typed := value.Value.(type) {
-		case string:
-			tokens[token] = typed
-		case json.Number:
-			tokens[token] = typed.String()
-		case []any:
-			parts := make([]string, 0, len(typed))
-			for _, item := range typed {
-				if text, ok := item.(string); ok {
-					parts = append(parts, text)
-				}
-			}
-			tokens[token] = strings.Join(parts, ", ")
+	delete(tokens, "ALBUM_YEAR")
+	delete(tokens, "ALBUM_PRIMARY_TYPE")
+	delete(tokens, "ALBUM_SECONDARY_TYPES")
+	delete(tokens, "ALBUM_TYPE")
+	if field, ok := result.ResolvedOptionalFields["release_date"]; ok && field.Present {
+		if date := firstPublicationStringValue(field.Field.Value); len(date) >= 4 {
+			tokens["ALBUM_YEAR"] = date[:4]
 		}
 	}
-	date, exists := envelope.Desired["release_date"]
-	if exists && date.State == librarymetadata.StateValue {
-		switch typed := date.Value.(type) {
-		case map[string]any:
-			if year, ok := typed["year"].(json.Number); ok {
-				tokens["ALBUM_YEAR"] = year.String()
-			}
-		case string:
-			if len(typed) >= 4 {
-				tokens["ALBUM_YEAR"] = typed[:4]
+	primary := ""
+	if field, ok := result.ResolvedOptionalFields["release_primary_type"]; ok && field.Present {
+		primary = firstPublicationStringValue(field.Field.Value)
+	}
+	var secondary []string
+	if field, ok := result.ResolvedOptionalFields["release_secondary_types"]; ok && field.Present {
+		secondary = firstPublicationStringListValue(field.Field.Value)
+	}
+	if primary != "" {
+		tokens["ALBUM_PRIMARY_TYPE"] = primary
+	}
+	if len(secondary) != 0 {
+		tokens["ALBUM_SECONDARY_TYPES"] = strings.Join(secondary, ", ")
+	}
+	if albumType := firstPublicationAlbumType(primary, secondary); albumType != "" {
+		tokens["ALBUM_TYPE"] = albumType
+	}
+}
+
+// firstPublicationAlbumType renders the combined path type. A primary type is
+// followed by ordered secondary types, for example "Album - Remix"; EP and
+// Single therefore remain themselves.
+func firstPublicationAlbumType(primary string, secondary []string) string {
+	if strings.EqualFold(primary, "EP") || strings.EqualFold(primary, "Single") {
+		return primary
+	}
+	parts := make([]string, 0, len(secondary)+1)
+	if strings.TrimSpace(primary) != "" {
+		parts = append(parts, primary)
+	}
+	for _, value := range secondary {
+		if strings.TrimSpace(value) != "" {
+			parts = append(parts, value)
+		}
+	}
+	return strings.Join(parts, " - ")
+}
+
+func firstPublicationStringValue(value any) string {
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case json.Number:
+		return typed.String()
+	default:
+		return ""
+	}
+}
+
+func firstPublicationStringListValue(value any) []string {
+	switch typed := value.(type) {
+	case []string:
+		return append([]string(nil), typed...)
+	case []any:
+		result := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if text, ok := item.(string); ok {
+				result = append(result, text)
 			}
 		}
+		return result
+	default:
+		return nil
 	}
 }
 

@@ -128,7 +128,7 @@ func (inserter *localMatchingPublicationReconcileInserter) InsertTx(ctx context.
 	return &rivertype.JobInsertResult{Job: &rivertype.JobRow{ID: jobID}}, nil
 }
 
-func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB) *incomingMatchFixture {
+func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, configureRelease ...func(json.RawMessage) json.RawMessage) *incomingMatchFixture {
 	t.Helper()
 	inventory := persistence.NewSourceInventoryRepository(db)
 	root := createInventoryRoot(t, ctx, inventory, "/srv/incoming-match-candidates")
@@ -243,6 +243,9 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB) *inc
 	const releaseKey = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const trackKey = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	rawRelease := json.RawMessage(`{"id":"` + releaseKey + `","title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Fixture Artist"}}],"media":[{"position":1,"tracks":[{"id":"` + trackKey + `","number":"1","recording":{"id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","title":"Fixture Track","length":201000,"artist-credit":[{"name":"Recording Credit","joinphrase":" feat. ","artist":{"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}]}}]}]}`)
+	for _, configure := range configureRelease {
+		rawRelease = configure(rawRelease)
+	}
 	graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: rawRelease}})
 	if err != nil {
 		t.Fatalf("normalize real provider release fixture: %v", err)

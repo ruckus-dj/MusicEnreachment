@@ -273,16 +273,13 @@ func (service *LibraryPublications) AdmitSourceRepublishRetainingSelection(
 			if planErr != nil {
 				tagErr = planErr
 			} else {
-				tagInput := transactionContext.Tags
+				tagInput := withFirstPublicationTitle(transactionContext).Tags
 				tagInput.OutputContainer = transactionPlan.OutputContainer
-				transactionTags, tagErr = publication.ProjectTags(tagInput)
-				if tagErr == nil {
-					var sourceTags map[string][]string
-					if transactionSource.Input.AnalysedMetadata != nil {
-						sourceTags = transactionSource.Input.AnalysedMetadata.Tags
-					}
-					transactionTags.Tags = publication.ProjectSourceEncoderTags(transactionTags.Tags, sourceTags, transactionPlan.Action)
+				var sourceTags map[string][]string
+				if transactionSource.Input.AnalysedMetadata != nil {
+					sourceTags = transactionSource.Input.AnalysedMetadata.Tags
 				}
+				transactionTags, tagErr = publication.ProjectSelectedSourceTags(tagInput, sourceTags, transactionPlan.Action)
 			}
 		}
 		if transactionSource == nil || tagErr != nil || !reflect.DeepEqual(audioInputCopy(&transactionSource.Input), input.Audio) ||

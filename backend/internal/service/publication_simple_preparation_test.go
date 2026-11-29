@@ -250,6 +250,96 @@ func TestSimplePreparationInitialLyricsUsesFrozenAnalysisAndAuthority(t *testing
 	}
 }
 
+type rejectingInitialLyricsWriter struct {
+	calls int
+}
+
+func (writer *rejectingInitialLyricsWriter) Write(ctx context.Context, path string, tags map[string][]string, cover *metadata.Cover) (metadata.WriteResult, error) {
+	writer.calls++
+	if _, present := tags["LYRICS"]; present {
+		return metadata.WriteResult{}, errors.New("simulated non-native lyrics write failure")
+	}
+	return (metadata.Writer{}).Write(ctx, path, tags, cover)
+}
+
+func TestSimplePreparationInitialLyricsWriteFailureRetainsMandatoryTags(t *testing.T) {
+	ctx := context.Background()
+	lyrics := "[00:01.00]provider lyrics\n"
+	fixture := newSimplePreparationFixture(t)
+	inputPath := fixture.source
+	contents, err := os.ReadFile("../integrations/metadata/testdata/eg.flac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, err = flacFixtureWithoutPictures(contents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inputPath, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (metadata.Writer{}).Write(ctx, inputPath, map[string][]string{"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(inputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tools, _ := pinnedToolFixture(t, true)
+	lossless, channels, sampleRate := true, 2, 44100
+	frozenDuration := 183.456789
+	input := persistence.PublicationInputs{
+		Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
+		IntentKind: "audio", InitialLyrics: &persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 7},
+		Format: publication.AudioFormatMKA, DesiredTags: map[string][]string{"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}}, Tools: tools,
+		Audio: &persistence.PublicationAudioInput{
+			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: uuid.New(), ProbeResultID: uuid.New(),
+			ConfiguredRootPath: filepath.Dir(filepath.Dir(inputPath)), InventoryRootPath: filepath.Dir(filepath.Dir(inputPath)),
+			RelativePath: "album/track.flac", SizeBytes: info.Size(), MTime: info.ModTime().UTC().Truncate(time.Microsecond),
+			AnalysisPolicyVersion: 1, FFProbeVersion: "test",
+			AudioFacts:       persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &lossless, Channels: &channels, SampleRate: &sampleRate, Container: "flac", SupportedSourceContainer: true},
+			AnalysedMetadata: &persistence.PublicationAnalysedMetadata{Tags: map[string][]string{"ARTIST": {"Frozen Artist"}, "TITLE": {"Frozen Title"}, "ALBUM": {"Frozen Album"}}, DurationSeconds: &frozenDuration, MetadataResultID: uuid.New(), WinningResultID: uuid.New()},
+		},
+	}
+	command := &simplePreparationProbeCommand{}
+	writer := &rejectingInitialLyricsWriter{}
+	output := filepath.Join(t.TempDir(), "candidate.mka")
+	validator := RealPublicationStageValidator{
+		Tools: publicationValidatorTools{}, MetadataReader: metadata.Reader{},
+		Probe: func(context.Context, string, sourcefs.RegularFile, publication.AudioContainer) ([]byte, error) {
+			return []byte(`{"format":{"format_name":"matroska"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","channels":2,"sample_rate":"44100"}]}`), nil
+		},
+	}
+	prepared, err := (PublicationSimplePreparation{
+		Commands: command, FFmpegPath: "ffmpeg", Validator: validator, Metadata: writer, MetadataReader: simpleOutputOnlyMetadataReader{allowed: output},
+		Lyrics: NewPublicationLyricsResolver(simplePreparationSettings{}, &simplePreparationLookup{found: true, lyrics: lyrics}),
+	}).Prepare(ctx, input, inputPath, filepath.Join(t.TempDir(), "temporary"), output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writer.calls != 2 || command.calls != 2 {
+		t.Fatalf("writer calls=%d builds=%d, want two including the bounded rebuild", writer.calls, command.calls)
+	}
+	actual, err := (metadata.Reader{}).Read(ctx, output, metadata.ReadRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := actual.Tags["TITLE"]; len(got) != 1 || got[0] != "Current Title" {
+		t.Fatalf("mandatory TITLE after lyrics fallback = %#v", got)
+	}
+	if got := actual.Tags["ARTIST"]; len(got) != 1 || got[0] != "Current Artist" {
+		t.Fatalf("mandatory ARTIST after lyrics fallback = %#v", got)
+	}
+	if _, present := actual.Tags["LYRICS"]; present {
+		t.Fatalf("failed optional lyrics were retained: %#v", actual.Tags["LYRICS"])
+	}
+	if prepared.LyricsOutcome == nil || prepared.LyricsOutcome.State != persistence.PublicationAssetAbsent ||
+		prepared.InitialLyrics == nil || prepared.InitialLyrics.Outcome != persistence.PublicationOptionalLyricsRebuiltWithoutLyrics ||
+		prepared.InitialLyrics.OutcomeWarningCode != "readback_mismatch" {
+		t.Fatalf("lyrics failure outcome = %#v / %#v", prepared.LyricsOutcome, prepared.InitialLyrics)
+	}
+}
+
 func containsCommandArgPair(args []string, key, value string) bool {
 	for index := 0; index+1 < len(args); index++ {
 		if args[index] == key && args[index+1] == value {

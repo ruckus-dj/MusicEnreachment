@@ -83,6 +83,26 @@ func TestPublicationAudioUpgradeEncoderDescriptionsFollowAudioTransform(t *testi
 	}
 }
 
+func TestPublicationAudioUpgradeInputsRejectStaleAudioMeasurements(t *testing.T) {
+	input := publicationAudioUpgradeFixture(t)
+	input.AudioUpgrade.Current.Tags["REPLAYGAIN_TRACK_GAIN"] = []string{"-1.20 dB"}
+	input.AudioUpgrade.Current.Tags["R128_ALBUM_GAIN"] = []string{"-1100"}
+	input.DesiredTags = cloneProviderTagMap(input.AudioUpgrade.Current.Tags)
+	if err := input.Validate(); err == nil {
+		t.Fatal("audio upgrade retained measurements of the replaced audio")
+	}
+
+	input.DesiredTags = publication.ProjectAudioUpgradeTags(input.AudioUpgrade.Current.Tags, nil, publication.AudioCodecCopy)
+	if err := input.Validate(); err != nil {
+		t.Fatalf("stripped audio-upgrade tags rejected: %v", err)
+	}
+	for _, key := range []string{"REPLAYGAIN_TRACK_GAIN", "R128_ALBUM_GAIN"} {
+		if _, present := input.DesiredTags[key]; present {
+			t.Fatalf("audio upgrade desired tags retained %s: %#v", key, input.DesiredTags)
+		}
+	}
+}
+
 func TestPublicationAudioUpgradeInputsRejectVersionDiscriminantsAndInvalidWitness(t *testing.T) {
 	tests := []struct {
 		name   string

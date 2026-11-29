@@ -213,7 +213,7 @@ func TestProjectTagsProjectsOptionalSortMovementAndWorkMappings(t *testing.T) {
 	want := map[string][]string{
 		"ALBUMSORT": {"Album, The"}, "TITLESORT": {"Été, Pt. 2"},
 		"ALBUMARTISTSORT": {"Album Artist Sort"}, "ALBUMARTISTSSORT": {"Album Artist Sort"}, "ARTISTSORT": {"Track Artist Sort", "Ångström"}, "ARTISTSSORT": {"Track Artist Sort", "Ångström"},
-		"MOVEMENTNAME": {"序曲"}, "MOVEMENTNUMBER": {"2"}, "MOVEMENTCOUNT": {"7"},
+		"MOVEMENTNAME": {"序曲"}, "MOVEMENT": {"2"}, "MOVEMENTTOTAL": {"7"},
 		"WORK": {"作品一", "作品二"}, "MUSICBRAINZ_WORKID": {workID, workID},
 	}
 	for key, values := range want {
@@ -275,7 +275,7 @@ func TestProjectTagsOptionalMappingsAbsentAndExplicitEmpty(t *testing.T) {
 			t.Errorf("absent optional mapping %s took action: %#v", key, result.Tags[key])
 		}
 	}
-	for _, key := range []string{"MOVEMENTNAME", "MOVEMENTNUMBER", "MOVEMENTCOUNT", "WORK", "MUSICBRAINZ_WORKID"} {
+	for _, key := range []string{"MOVEMENTNAME", "MOVEMENT", "MOVEMENTTOTAL", "WORK", "MUSICBRAINZ_WORKID"} {
 		if values, exists := result.Tags[key]; !exists || values == nil || len(values) != 0 {
 			t.Errorf("explicit empty %s = %#v, exists=%t", key, values, exists)
 		}

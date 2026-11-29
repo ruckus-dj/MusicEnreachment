@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/color"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -198,6 +199,57 @@ func TestSourceRepublishUnchangedEligibilityIsOrdinaryOnlyAndRequiresCompleteEvi
 	comparison.LyricsStatus = "unavailable"
 	if sourceRepublishIsUnchanged(ordinary, selected, current, publication.AudioFormatSource) {
 		t.Fatal("incomplete CURRENT comparison evidence was classified as unchanged")
+	}
+}
+
+func TestSourceRepublishUsesFirstPublicationEffectiveTitle(t *testing.T) {
+	releaseID, positionID, epoch := uuid.New(), uuid.New(), uuid.New()
+	locationID, variantID, associationID := uuid.New(), uuid.New(), uuid.New()
+	lossless := true
+	current := &persistence.LibraryPublicationCurrent{
+		Record:   persistence.TrackPublication{Generation: uuid.New(), RelativePath: "Artist/Album/Track.mka"},
+		Metadata: persistence.PublicationCommitMetadata{Tags: map[string][]string{"TITLE": {"Catalog title"}}},
+	}
+	baselineTitle := "Catalog title"
+	desiredTitle := librarymetadata.ManualFieldValue(librarymetadata.StateValue, "Effective republish title", true)
+	snapshot := &persistence.LibraryFirstPublicationContext{
+		Library: &persistence.LibraryPublicationContext{ReleaseID: releaseID, PositionID: positionID, ActiveEpoch: epoch, Current: current},
+		Tags: publication.TagProjectionInput{
+			Release:  publication.ReleaseTags{Title: "Album", Artist: []librarymetadata.ArtistCredit{{ArtistID: uuid.NewString(), ArtistName: "Artist"}}},
+			Position: publication.PositionTags{Title: baselineTitle, Artist: []librarymetadata.ArtistCredit{{ArtistID: uuid.NewString(), ArtistName: "Artist"}}},
+		},
+		FirstPositionTitle: &persistence.FirstPublicationPositionTitle{Baseline: baselineTitle, Desired: &desiredTitle},
+		Sources: []persistence.FirstPublicationSource{{
+			Selection:        persistence.PublicationSourceSelection{LocationID: locationID, MediaVariantID: variantID},
+			AssociationID:    associationID,
+			Selected:         true,
+			Quality:          persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &lossless, Container: publication.AudioContainerFLAC, SupportedSourceContainer: true},
+			AudioStreamCount: 1,
+		}},
+		TemplateTokens: map[string]string{"TRACK_NAME": baselineTitle},
+	}
+	caseSensitive := true
+	runtime := settings.RuntimeSettings{
+		PublicationFormat: "mka", PublicationPathTemplate: "Track",
+		OutputDirectory: t.TempDir(), OutputCaseSensitive: &caseSensitive,
+	}
+	choice := &FirstPublicationSourceChoice{LocationID: locationID, MediaVariantID: variantID, StreamIndex: 0}
+	republish, err := buildFirstPublicationRepublishPreviewSelectedMode(snapshot, runtime, nil, releaseID, positionID, choice, firstPublicationPreviewModeOrdinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := republish.DesiredTags.Tags["TITLE"]; len(got) != 1 || got[0] != "Effective republish title" {
+		t.Fatalf("source republish TITLE = %#v, want the first-publication effective title", got)
+	}
+
+	firstSnapshot := *snapshot
+	firstSnapshot.Library = &persistence.LibraryPublicationContext{ReleaseID: releaseID, PositionID: positionID, ActiveEpoch: epoch}
+	first, err := buildFirstPublicationPreviewSelectedMode(&firstSnapshot, runtime, nil, releaseID, positionID, choice, firstPublicationPreviewModeOrdinary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(first.DesiredTags.Tags, republish.DesiredTags.Tags) {
+		t.Fatalf("first publication tags = %#v, source republish tags = %#v", first.DesiredTags.Tags, republish.DesiredTags.Tags)
 	}
 }
 
