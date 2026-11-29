@@ -310,7 +310,7 @@ export function ShellView({
 					id="content"
 					ref={content}
 					tabIndex={-1}
-					className="min-h-0 min-w-0 overflow-auto max-[599px]:overflow-visible"
+					className="relative min-h-0 min-w-0 overflow-auto max-[599px]:overflow-visible"
 				>
 					{children}
 				</main>

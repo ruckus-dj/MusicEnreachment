@@ -29,6 +29,10 @@ type LibraryReleaseDetail struct {
 	Media                   []LibraryReleaseMediumDetail
 	Tracks                  []LibraryReleaseTrackDetail
 	ProviderLinks           []LibraryCatalogProviderLink
+	// AudioCandidates carries the current source locations for the caller's
+	// read-only filesystem availability observation. Root paths and mtime
+	// precision stay inside the read model and are never exposed by the API.
+	AudioCandidates []LibraryCatalogAudioCandidate
 }
 
 type LibraryReleaseMediumDetail struct {
@@ -97,6 +101,18 @@ type LibrarySourceLocationDetail struct {
 	Mtime        sql.NullTime
 	ProbeStatus  string
 	RootStatus   string
+	// RootConfiguredPath and RootInventoryPath are internal observation
+	// candidates. They are never mapped to the API.
+	RootConfiguredPath string
+	RootInventoryPath  string
+	// MTimeNS is the inventory mtime at nanosecond precision. The filesystem
+	// observation compares it with a truncated current mtime.
+	MTimeNS int64 `bun:"mtime_ns"`
+	// Observation is the successful probe result of the fresh work item that
+	// currently binds this exact inventory location. A canonical identity
+	// variant is not a substitute: only success_probe_variant_id proves the
+	// selected source's audio facts.
+	Observation json.RawMessage `bun:"observation_json"`
 }
 
 type LibraryRepository struct {
@@ -333,16 +349,66 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 				MediaVariantID uuid.UUID `bun:"media_variant_id"`
 				LibrarySourceLocationDetail
 			}
+			// The observation join is deliberately tied to the successful probe
+			// result of the current work item that binds this exact inventory
+			// location. A canonical identity variant can exist without the
+			// selected probe's ffprobe facts, and an offline root does not
+			// invalidate the stored analysis, so root status is not required
+			// here. Only locations whose probe observed audio are observations.
 			if err := tx.NewRaw(`SELECT location.media_variant_id,root.id AS root_id,location.id AS location_id,
-				location.relative_path,location.size_bytes,location.mtime,location.probe_status,root.status AS root_status
+				location.relative_path,location.size_bytes,location.mtime,location.probe_status,root.status AS root_status,
+				root.configured_path AS root_configured_path,root.inventory_path AS root_inventory_path,
+				COALESCE((EXTRACT(EPOCH FROM location.mtime)::numeric*1000000000)::bigint,0) AS mtime_ns,
+				observation.ffprobe_json AS observation_json
 				FROM source_location location JOIN source_root root ON root.id=location.source_root_id
+				LEFT JOIN source_analysis_work work ON work.current_location_id=location.id
+					AND work.location_id=location.id AND work.invalidated_at IS NULL
+					AND work.source_root_id=location.source_root_id
+					AND work.relative_path=location.relative_path
+					AND work.size_bytes=location.size_bytes AND work.mtime=location.mtime
+					AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
+					AND root.inventory_path=root.configured_path
+					AND location.probe_status='audio'
+					AND location.media_variant_id IN (SELECT selected.media_variant_id FROM track_source selected
+						JOIN release_track selected_position ON selected_position.track_id=selected.track_id
+						WHERE selected_position.release_id=? AND selected.selected)
+				LEFT JOIN source_analysis_step probe ON probe.work_id=work.id AND probe.step='probe'
+					AND probe.state='succeeded' AND probe.success_probe_variant_id IS NOT NULL
+				LEFT JOIN media_variant observation ON observation.id=probe.success_probe_variant_id
+					AND observation.size_bytes=work.size_bytes
+					AND observation.analysis_policy_version IS NOT NULL
+					AND observation.ffprobe_version IS NOT NULL
+					AND observation.inspected_at IS NOT NULL
+					AND observation.applied_operation_id IS NOT NULL
+					AND observation.audio_stream_count IS NOT NULL
 				WHERE location.media_variant_id IN (?)
-				ORDER BY location.media_variant_id,root.id,location.relative_path,location.id`, bun.List(variantIDs)).Scan(ctx, &locations); err != nil {
+				ORDER BY location.media_variant_id,root.id,location.relative_path,location.id`, id, bun.List(variantIDs)).Scan(ctx, &locations); err != nil {
 				return fmt.Errorf("read library release source locations: %w", err)
 			}
 			for _, location := range locations {
 				for _, source := range sourceByVariant[location.MediaVariantID] {
 					source.Locations = append(source.Locations, location.LibrarySourceLocationDetail)
+				}
+			}
+		}
+		// Availability is observed from the current inventory only: an available
+		// root whose inventory still matches its configured path, and a location
+		// that the probe classified as audio. The filesystem check happens in
+		// the service layer so this read stays read-only.
+		for i := range result.Tracks {
+			track := &result.Tracks[i]
+			for _, source := range track.Sources {
+				for _, location := range source.Locations {
+					if location.ProbeStatus != SourceProbeStatusAudio || location.RootStatus != "available" ||
+						location.RootConfiguredPath == "" || location.RootConfiguredPath != location.RootInventoryPath ||
+						!location.Mtime.Valid {
+						continue
+					}
+					result.AudioCandidates = append(result.AudioCandidates, LibraryCatalogAudioCandidate{
+						PositionID: track.ID, VariantID: source.MediaVariantID,
+						RootPath: location.RootConfiguredPath, RelativePath: location.RelativePath,
+						SizeBytes: location.SizeBytes, MTimeNS: location.MTimeNS, Kind: "source",
+					})
 				}
 			}
 		}

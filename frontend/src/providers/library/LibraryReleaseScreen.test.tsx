@@ -250,12 +250,40 @@ function release(
 function twoPositionRelease(): LibraryReleaseDetailResponse {
   const onePosition = release(false);
   const first = onePosition.tracks?.[0];
-  if (!first) throw new Error("release fixture is missing its first position");
+  const linked = first?.sources?.[0];
+  const location = linked?.locations?.[0];
+  if (!first || !linked || !location)
+    throw new Error("release fixture is missing its first position or source");
   return {
     ...onePosition,
     media: [{ id: "medium-1", medium: 1, title: "Disc one", format: "CD" }],
     tracks: [
-      first,
+      {
+        ...first,
+        available_source_variant_count: 1,
+        sources: [
+          {
+            ...linked,
+            locations: [
+              location,
+              { ...location, location_id: "same-variant-second-location" },
+            ],
+          },
+          {
+            ...linked,
+            selected: false,
+            media_variant_id: "another-variant",
+            locations: [
+              { ...location, location_id: "offline", root_status: "offline" },
+            ],
+          },
+        ],
+        source_audio: {
+          bits_per_sample: 16,
+          sample_rate_hz: 44100,
+          bit_rate: 1048725,
+        },
+      },
       {
         ...first,
         id: "position-2",
@@ -264,6 +292,7 @@ function twoPositionRelease(): LibraryReleaseDetailResponse {
         displayed_number: "2",
         position: 2,
         medium: 2,
+        available_source_variant_count: 0,
         sources: [],
       },
     ],
@@ -1243,11 +1272,19 @@ it("keeps overview positions linked and publication controllers registered witho
   );
   expect(within(disc).queryByRole("link", { name: "Position Two" })).toBeNull();
   expect(
+    within(disc).getByRole("columnheader", { name: "Sources" }),
+  ).toBeVisible();
+  expect(within(disc).getByText("1/2")).toBeVisible();
+  expect(
+    within(disc).getByText("16 bit · 44.1 kHz · 1048725 bit/s"),
+  ).toBeVisible();
+  expect(
     within(media).getByText("Positions without saved media information:"),
   ).toBeVisible();
   const ungrouped = within(media).getByRole("table", {
     name: "Edition positions · Contextual Release",
   });
+  expect(within(ungrouped).getByText("0/0")).toBeVisible();
   expect(
     within(ungrouped).getByRole("link", { name: "Position Two" }),
   ).toHaveAttribute(

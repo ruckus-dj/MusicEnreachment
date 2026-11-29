@@ -992,6 +992,7 @@ export interface LibraryPositionReleaseResponse {
 export interface LibraryPositionSummary {
   artists: LibraryArtistCreditResponse[];
   audio_available: boolean;
+  available_source_variant_count?: number;
   displayed_number: string;
   id: string;
   local_track_id: string;
@@ -1301,6 +1302,12 @@ export interface LibraryReleaseTrackPublicationResponse {
   validated_at: string;
 }
 
+export interface LibrarySourceAudioResponse {
+  bit_rate?: number;
+  bits_per_sample?: number;
+  sample_rate_hz?: number;
+}
+
 export interface LibrarySourceLocationResponse {
   location_id: string;
   mtime?: string;
@@ -1325,6 +1332,7 @@ export interface LibraryTrackSourceResponse {
 export interface LibraryReleaseTrackResponse {
   /** @nullable */
   artists: LibraryArtistCreditResponse[] | null;
+  available_source_variant_count?: number;
   displayed_number: string;
   /** @nullable */
   duration_ms: number | null;
@@ -1343,6 +1351,7 @@ export interface LibraryReleaseTrackResponse {
   recording_metadata_revision?: number;
   recording_provider_links?: LibraryProviderLinkResponse[];
   recording_title?: string;
+  source_audio?: LibrarySourceAudioResponse;
   /** @nullable */
   sources: LibraryTrackSourceResponse[] | null;
   title: string;

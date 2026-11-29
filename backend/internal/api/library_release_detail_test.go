@@ -48,6 +48,10 @@ func TestLibraryReleaseDetailHTTP(t *testing.T) {
 		Tracks: []persistence.LibraryReleaseTrackDetail{{
 			ID: positionID, LocalTrackID: trackID, Medium: 1, Position: 2, Title: "Song", Metadata: json.RawMessage(`{}`), MetadataVersion: 3,
 			RecordingProviderLinks: []persistence.LibraryCatalogProviderLink{{ProviderCode: "musicbrainz", ProviderKey: "recording-key", Method: "automatic"}},
+			Sources: []persistence.LibraryTrackSourceDetail{{
+				MediaVariantID: uuid.New(), Selected: true,
+				Locations: []persistence.LibrarySourceLocationDetail{{Observation: json.RawMessage(`{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"44100","bits_per_raw_sample":"16","bit_rate":"1411200"}]}`)}},
+			}},
 			Publication: &persistence.LibraryPositionPublication{
 				RelativePath: "Artist/Album/01-02 - Song.mka", Generation: uuid.New(),
 				ValidatedAt: "2026-11-05T12:30:00Z", ActualAudio: json.RawMessage(`{"facts":{"codec":"FLAC","container":"MKA"}}`),
@@ -91,6 +95,15 @@ func TestLibraryReleaseDetailHTTP(t *testing.T) {
 	publication := body.Tracks[0].Publication
 	if publication == nil || publication.RelativePath != "Artist/Album/01-02 - Song.mka" || publication.Codec != "FLAC" || publication.Container != "MKA" || publication.ValidatedAt != "2026-11-05T12:30:00Z" {
 		t.Fatalf("release publication summary = %+v", publication)
+	}
+	sourceAudio := body.Tracks[0].SourceAudio
+	if sourceAudio == nil || sourceAudio.BitsPerSample == nil || *sourceAudio.BitsPerSample != 16 ||
+		sourceAudio.SampleRateHz == nil || *sourceAudio.SampleRateHz != 44100 ||
+		sourceAudio.BitRate == nil || *sourceAudio.BitRate != 1411200 {
+		t.Fatalf("release source audio = %+v", sourceAudio)
+	}
+	if count := body.Tracks[0].AvailableSourceVariantCount; count == nil || *count != 0 {
+		t.Fatalf("available source variant count = %v", count)
 	}
 
 	for _, test := range []struct {

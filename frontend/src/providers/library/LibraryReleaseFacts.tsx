@@ -14,6 +14,7 @@ import type {
 import { sourceInventoryStatusLabel } from "../../ui/features/sources/SourceInventoryView";
 import { sourceDetailHref } from "../../ui/features/sources/sourcesRoute";
 import { statusLabel } from "../sources/sourcesApi";
+import { libraryPositionSourceFacts } from "./libraryPositionSourceFacts";
 import { libraryArtistRouteHref } from "./libraryRoute";
 import { musicBrainzProviderHref } from "./musicBrainzLinks";
 
@@ -62,7 +63,7 @@ export function releaseOverviewMedia(
     title: track.title,
     href: libraryPositionHref(release.id, track.id),
     durationMs: track.duration_ms,
-    sourceCount: track.sources?.length ?? 0,
+    ...libraryPositionSourceFacts(track),
     isNewRecording: !track.recording_id,
     providerHref: musicBrainzProviderHref(
       musicBrainzBaseURL,

@@ -618,7 +618,8 @@ function ReleasePositions({
                     title: position.title,
                     href: libraryPositionHref(releaseId, position.id),
                     durationMs: position.provider_duration_ms,
-                    hasAudio: position.audio_available,
+                    availableSourceCount:
+                      position.available_source_variant_count,
                     sourceCount: position.source_variant_count,
                     isNewRecording: !position.recording_id,
                     providerHref: musicBrainzProviderHref(

@@ -15,8 +15,8 @@ const track: LibraryArtistReleaseTrackRow = {
   title: "First Room",
   href: "#/library/releases/rooms/positions/room-1",
   durationMs: 155_000,
-  hasAudio: true,
   sourceCount: 1,
+  availableSourceCount: 1,
   publication: { state: "not-published" },
 };
 
@@ -123,6 +123,16 @@ describe("ReleaseOverviewView", () => {
       screen.getByRole("heading", { name: "Media and positions" }),
     ).toBeVisible();
     expect(screen.getByRole("link", { name: /First Room/ })).toBeVisible();
+    expect(screen.getByRole("columnheader", { name: "Sources" })).toBeVisible();
+    expect(
+      screen.queryByRole("columnheader", { name: "Has audio" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("columnheader", { name: "Source links" }),
+    ).toBeNull();
+    const sourceValues = screen.getAllByTitle("Available / linked sources");
+    expect(sourceValues[0]).toHaveTextContent("1/1");
+    expect(sourceValues[0]).toHaveTextContent("Available / linked sources:");
     expect(screen.getByText("Provider refresh")).not.toBeVisible();
 
     const details = screen.getByRole("button", { name: "Details" });
@@ -131,6 +141,34 @@ describe("ReleaseOverviewView", () => {
 
     expect(details).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("Provider refresh")).toBeVisible();
+  });
+
+  it("keeps a known source total when availability is unknown", () => {
+    render(
+      <ReleaseOverviewView
+        {...content({
+          media: [
+            {
+              key: "rooms:medium:1",
+              number: 1,
+              title: "Disc",
+              format: "CD",
+              tracks: [
+                {
+                  ...track,
+                  sourceCount: 2,
+                  availableSourceCount: undefined,
+                },
+              ],
+            },
+          ],
+        })}
+      />,
+    );
+
+    expect(
+      screen.getAllByTitle("Available / linked sources")[0],
+    ).toHaveTextContent("—/2");
   });
 
   it("renders artist credits and a validated provider link in the compact header", () => {

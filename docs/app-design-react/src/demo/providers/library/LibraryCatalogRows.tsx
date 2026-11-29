@@ -50,6 +50,10 @@ import {
 import type { AbsentCatalogGroup } from "./catalogViewModel";
 import { missingEditionChooserProps } from "./LibraryMissingEditionDemo";
 import type { LibraryAlbumEntry } from "./libraryCatalogPage";
+import {
+  libraryPositionSourceFacts,
+  sourceVariantIds,
+} from "./libraryPositionSourceFacts";
 import { audioProperties } from "./metadata/audioProperties";
 import {
   demoMusicBrainzEntityId,
@@ -72,6 +76,8 @@ export interface LibraryCatalogRowsProps {
   missingCounts: Map<string, number>;
   hasAudio: (track: Release["tracks"][number]) => boolean;
   files: SourceFiles;
+  /** Host-resolved source availability, excluding stale inventory. */
+  availableSourceIds?: ReadonlySet<string>;
   filter?: CatalogFilter;
   /** Ordered, page-sliced album entries; local releases and absent groups. */
   albumEntries?: readonly LibraryAlbumEntry[];
@@ -85,12 +91,6 @@ export interface LibraryCatalogRowsProps {
   /** Accepted demo setting, resolved to the website base for source links. */
   musicBrainzBaseURL?: string;
 }
-const sourceIds = (track: Pick<OriginalTrack, "sourceId" | "sourceIds">) => [
-  ...new Set([
-    ...(track.sourceIds ?? []),
-    ...(track.sourceId ? [track.sourceId] : []),
-  ]),
-];
 const selectionControl = (ids: string[], selection?: ArtistSelectionState) => {
   const selectedCount = ids.filter((id) =>
     selection?.selectedIds.has(id),
@@ -200,7 +200,7 @@ export function libraryCatalogTrackResults({
   );
   const tableTrackIds = tracks.map(({ track }) => track.id);
   const rows: LibraryTrackRow[] = tracks.map(({ release, track }) => {
-    const ids = sourceIds(track);
+    const ids = sourceVariantIds(track);
     const selectedFile = track.sourceId ? files[track.sourceId] : undefined;
     const sourceCodec = selectedFile?.codec ?? null;
     const pub =
@@ -296,6 +296,7 @@ export type LibraryCatalogAlbumRowsData = Pick<
   | "releases"
   | "hasAudio"
   | "files"
+  | "availableSourceIds"
   | "filter"
   | "albumEntries"
   | "selectedEditions"
@@ -317,6 +318,7 @@ export function libraryCatalogAlbumResults({
   releases,
   hasAudio,
   files,
+  availableSourceIds,
   filter = "all",
   albumEntries,
   selectedEditions,
@@ -331,7 +333,7 @@ export function libraryCatalogAlbumResults({
   ) => libraryRowsMessage(locale, key, values);
   const positionsFor = (release: Release): LibraryAlbumPosition[] =>
     release.tracks.map((track) => {
-      const ids = sourceIds(track);
+      const ids = sourceVariantIds(track);
       const source = track.sourceId ? files[track.sourceId] : undefined;
       const published =
         track.published && typeof track.published === "object"
@@ -371,14 +373,12 @@ export function libraryCatalogAlbumResults({
           : track.recordingTitle,
         durationMs:
           track.duration === null ? null : Math.round(track.duration) * 1000,
-        sourceCount: ids.length,
-        hasAudio: hasAudio(track),
+        ...libraryPositionSourceFacts(track, files, availableSourceIds),
         sourceLabel: source?.codec ?? null,
         ...(sourceSelection ? { sourceSelection } : {}),
         paths: ids
           .map((id) => files[id]?.path || files[id]?.name)
           .filter((path): path is string => Boolean(path)),
-        properties: audioProperties(source),
         publication,
         isNewRecording: !track.recordingId,
         ...(filterState ? { filterState } : {}),
@@ -455,7 +455,7 @@ export function libraryCatalogAlbumResults({
           editionNote: `${release.country || m("local")} · ${release.catalog || "—"}`,
           positionCount: release.tracks.length,
           sourceCount: release.tracks.filter(
-            (track) => sourceIds(track).length > 0,
+            (track) => sourceVariantIds(track).length > 0,
           ).length,
           availableCount: release.tracks.filter(hasAudio).length,
           providerPositionCount: provider?.tracks.length ?? null,
@@ -604,6 +604,7 @@ export function LibraryCatalogRows({
   missingCounts,
   hasAudio,
   files,
+  availableSourceIds,
   filter = "all",
   albumEntries,
   selectedEditions,
@@ -660,6 +661,7 @@ export function LibraryCatalogRows({
         releases,
         hasAudio,
         files,
+        availableSourceIds,
         filter,
         albumEntries,
         selectedEditions,

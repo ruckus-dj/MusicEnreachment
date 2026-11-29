@@ -25,6 +25,7 @@ import {
   libraryPositionHref,
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
+import { libraryPositionSourceFacts } from "./libraryPositionSourceFacts";
 import { isUuid, libraryArtistRouteHref } from "./libraryRoute";
 import { useMissingReleaseGroupEditions } from "./MissingReleaseGroupRow";
 import {
@@ -178,7 +179,7 @@ function releasePositions(
       tagsHref: href,
       artist: creditsText(track.artists ?? []),
       durationMs: track.duration_ms ?? undefined,
-      sourceCount: sources.length,
+      ...libraryPositionSourceFacts(track),
       paths,
       publication: track.publication
         ? {

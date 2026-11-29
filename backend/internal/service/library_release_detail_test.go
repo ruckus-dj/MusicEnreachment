@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/google/uuid"
@@ -78,6 +80,114 @@ func TestLibraryReleaseDetailsRejectsMalformedPublicationAudio(t *testing.T) {
 	}}
 	if _, err := NewLibraryReleaseDetails(reader).Read(context.Background(), uuid.New()); err == nil {
 		t.Fatal("malformed current publication audio was accepted")
+	}
+}
+
+func TestLibraryReleaseDetailsMapsStoredSelectedSourceAudio(t *testing.T) {
+	positionID := uuid.New()
+	observation := json.RawMessage(`{"format":{"format_name":"flac","bit_rate":"1411200"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"44100","channels":2,"bits_per_raw_sample":"16","bits_per_sample":"0"}]}`)
+	reader := libraryReleaseDetailReaderFixture{detail: &persistence.LibraryReleaseDetail{
+		Tracks: []persistence.LibraryReleaseTrackDetail{{
+			ID: positionID,
+			Sources: []persistence.LibraryTrackSourceDetail{
+				{
+					MediaVariantID: uuid.New(), Selected: false,
+					Locations: []persistence.LibrarySourceLocationDetail{{Observation: observation}},
+				},
+				{
+					MediaVariantID: uuid.New(), Selected: true,
+					Locations: []persistence.LibrarySourceLocationDetail{
+						{RootID: uuid.New(), LocationID: uuid.New()},
+						{Observation: observation},
+					},
+				},
+			},
+		}},
+	}}
+	detail, err := NewLibraryReleaseDetails(reader).Read(context.Background(), uuid.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	audio := detail.Tracks[0].SourceAudio
+	if audio == nil || audio.BitsPerSample == nil || *audio.BitsPerSample != 16 || audio.SampleRateHz == nil || *audio.SampleRateHz != 44100 {
+		t.Fatalf("stored selected source audio = %+v", audio)
+	}
+	// publicationAudioFactsFromProbe treats only an explicit stream bit rate as
+	// the fact; the container rate is never substituted for a stream.
+	if audio.BitRate != nil {
+		t.Fatalf("container bit rate substituted for stream bit rate: %+v", audio)
+	}
+	if detail.Tracks[0].AvailableSourceVariantCount == nil || *detail.Tracks[0].AvailableSourceVariantCount != 0 {
+		t.Fatalf("available source variant count = %v, want 0", detail.Tracks[0].AvailableSourceVariantCount)
+	}
+}
+
+func TestLibraryReleaseDetailsLeavesAmbiguousAndMalformedSourceAudioUnresolved(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		observation json.RawMessage
+	}{
+		{name: "multiple audio streams", observation: json.RawMessage(`{"format":{"format_name":"matroska"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"44100"},{"index":1,"codec_type":"audio","codec_name":"aac","sample_rate":"48000"}]}`)},
+		{name: "malformed stored observation", observation: json.RawMessage(`{`)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader := libraryReleaseDetailReaderFixture{detail: &persistence.LibraryReleaseDetail{
+				Tracks: []persistence.LibraryReleaseTrackDetail{{
+					ID: uuid.New(),
+					Sources: []persistence.LibraryTrackSourceDetail{{
+						MediaVariantID: uuid.New(), Selected: true,
+						Locations: []persistence.LibrarySourceLocationDetail{{Observation: test.observation}},
+					}},
+				}},
+			}}
+			detail, err := NewLibraryReleaseDetails(reader).Read(context.Background(), uuid.New())
+			if err != nil {
+				t.Fatalf("release detail failed on an unusable source observation: %v", err)
+			}
+			if detail.Tracks[0].SourceAudio != nil {
+				t.Fatalf("ambiguous stored source audio = %+v", detail.Tracks[0].SourceAudio)
+			}
+		})
+	}
+}
+
+func TestLibraryReleaseDetailsCountsCurrentlyAvailableSourceVariants(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "root")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "song.flac")
+	if err := os.WriteFile(path, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	positionID, availableVariantID, missingVariantID := uuid.New(), uuid.New(), uuid.New()
+	reader := libraryReleaseDetailReaderFixture{detail: &persistence.LibraryReleaseDetail{
+		Tracks: []persistence.LibraryReleaseTrackDetail{{
+			ID: positionID,
+			Sources: []persistence.LibraryTrackSourceDetail{
+				{MediaVariantID: availableVariantID},
+				{MediaVariantID: missingVariantID},
+			},
+		}},
+		AudioCandidates: []persistence.LibraryCatalogAudioCandidate{
+			{PositionID: positionID, VariantID: availableVariantID, RootPath: root, RelativePath: "song.flac", SizeBytes: info.Size(), MTimeNS: sourceScanMtime(info.ModTime()).UnixNano(), Kind: "source"},
+			{PositionID: positionID, VariantID: missingVariantID, RootPath: root, RelativePath: "absent.flac", Kind: "source"},
+		},
+	}}
+	detail, err := NewLibraryReleaseDetails(reader).Read(context.Background(), uuid.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := detail.Tracks[0].AvailableSourceVariantCount; count == nil || *count != 1 {
+		t.Fatalf("available source variant count = %v, want 1", count)
 	}
 }
 

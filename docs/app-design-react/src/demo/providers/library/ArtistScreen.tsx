@@ -55,8 +55,11 @@ import {
 } from "./catalogViewModel";
 import type { DeletionOperation } from "./DeletionRequest";
 import { LibraryMissingEditionDemo } from "./LibraryMissingEditionDemo";
+import {
+  libraryPositionSourceFacts,
+  sourceVariantIds,
+} from "./libraryPositionSourceFacts";
 import { LIBRARY_PAGE_SIZE, libraryRootHref } from "./libraryRoute";
-import { audioProperties } from "./metadata/audioProperties";
 import {
   demoMusicBrainzEntityId,
   musicBrainzEntityHref,
@@ -155,6 +158,7 @@ export function ArtistScreen({
   artists,
   releases,
   files,
+  availableSourceIds,
   selected = new Set(),
   onSelect,
   onDeleteArtist,
@@ -168,6 +172,8 @@ export function ArtistScreen({
   artists: CatalogArtist[];
   releases: OriginalRelease[];
   files: SourceFiles;
+  /** Host-resolved source availability, excluding stale inventory. */
+  availableSourceIds?: ReadonlySet<string>;
   selected?: Set<string>;
   onSelect?: (ids: string[], value: boolean) => void;
   onDeleteArtist?: (artistId: string) => void;
@@ -332,12 +338,9 @@ export function ArtistScreen({
   const ids = tracks.map((track) => track.id);
   const hasAudio = (track: OriginalTrack) =>
     Boolean(track.published) ||
-    [
-      ...new Set([
-        ...(track.sourceIds ?? []),
-        ...(track.sourceId ? [track.sourceId] : []),
-      ]),
-    ].some((id) => files[id]?.available && files[id]?.locations?.length);
+    sourceVariantIds(track).some(
+      (id) => files[id]?.available && files[id]?.locations?.length,
+    );
   const selectedCount = ids.filter((id) => selected.has(id)).length;
   const providerFor = (release: OriginalRelease) =>
     originalProviders.find((item) => item.id === release.providerId);
@@ -615,14 +618,7 @@ export function ArtistScreen({
           title: track.title,
           href: libraryPositionHref(release.id, track.id),
           durationMs: track.duration == null ? null : track.duration * 1000,
-          properties: audioProperties(
-            track.sourceId ? files[track.sourceId] : undefined,
-          ),
-          hasAudio: hasAudio(track),
-          sourceCount: new Set([
-            ...(track.sourceIds ?? []),
-            ...(track.sourceId ? [track.sourceId] : []),
-          ]).size,
+          ...libraryPositionSourceFacts(track, files, availableSourceIds),
           publication: track.published
             ? {
                 state: "published" as const,

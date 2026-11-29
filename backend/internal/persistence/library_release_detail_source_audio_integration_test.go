@@ -1,0 +1,161 @@
+//go:build integration
+
+package persistence
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/uptrace/bun"
+)
+
+// TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL pins the
+// source-audio and availability read model: stored selected source facts come
+// from the fresh work item's successful probe result, never from the canonical
+// identity variant, and they survive an offline root. Availability candidates
+// additionally require the root's current inventory binding.
+func TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigrated(t)
+	ctx := context.Background()
+	now := time.Date(2025, time.January, 2, 3, 4, 5, 123456000, time.UTC)
+	releaseID, trackID, positionID, artistID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	staleTrackID, stalePositionID := uuid.New(), uuid.New()
+	selectedVariantID, unselectedVariantID, staleVariantID := uuid.New(), uuid.New(), uuid.New()
+	selectedProbeA, selectedProbeB, staleProbe := uuid.New(), uuid.New(), uuid.New()
+	selectedLocationA, selectedLocationB, unselectedLocation, staleLocation := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	selectedWorkA, selectedWorkB, unselectedWork, staleWork := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	availableRootID, offlineRootID := uuid.New(), uuid.New()
+	rootAvailable, rootOffline := t.TempDir(), t.TempDir()
+	probeJSON := json.RawMessage(`{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"44100","bits_per_raw_sample":"16"}]}`)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		statements := []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO local_artist(id,name) VALUES (?,'Release Artist')`, []any{artistID}},
+			{`INSERT INTO local_release(id,title) VALUES (?,?)`, []any{releaseID, "Album"}},
+			{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'Release Artist','')`, []any{releaseID, artistID}},
+			{`INSERT INTO release_medium(id,release_id,medium,title,format) VALUES (?,?,1,'Disc 1','FLAC')`, []any{uuid.New(), releaseID}},
+			{`INSERT INTO local_track(id,title) VALUES (?,?)`, []any{trackID, "Song"}},
+			{`INSERT INTO local_track(id,title) VALUES (?,?)`, []any{staleTrackID, "Stale Song"}},
+			{`INSERT INTO release_track(id,release_id,track_id,position,medium,displayed_number) VALUES (?,?,?,0,1,'1')`, []any{positionID, releaseID, trackID}},
+			{`INSERT INTO release_track(id,release_id,track_id,position,medium,displayed_number) VALUES (?,?,?,1,1,'2')`, []any{stalePositionID, releaseID, staleTrackID}},
+			{`INSERT INTO source_root(id,configured_path,display_name,scan_generation,inventory_path,processing_mode,status) VALUES (?,?,'Available',1,?,'in_place','available')`, []any{availableRootID, rootAvailable, rootAvailable}},
+			{`INSERT INTO source_root(id,configured_path,display_name,scan_generation,inventory_path,processing_mode,status,safe_error) VALUES (?,?,'Offline',1,?,'in_place','unavailable','offline')`, []any{offlineRootID, rootOffline, rootOffline}},
+			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,42)`, []any{selectedVariantID}},
+			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,43)`, []any{unselectedVariantID}},
+			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,44)`, []any{staleVariantID}},
+			{`INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,42,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{selectedProbeA, probeJSON, now, uuid.New()}},
+			{`INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,42,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{selectedProbeB, probeJSON, now, uuid.New()}},
+			{`INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,44,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{staleProbe, probeJSON, now, uuid.New()}},
+			{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,'a/song.flac',42,?,1,'audio',?)`, []any{selectedLocationA, availableRootID, now, selectedVariantID}},
+			{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,'b/song.flac',42,?,1,'audio',?)`, []any{selectedLocationB, offlineRootID, now, selectedVariantID}},
+			{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,'c/other.flac',43,?,1,'not_analyzed',?)`, []any{unselectedLocation, availableRootID, now, unselectedVariantID}},
+			{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,'d/stale.flac',44,?,1,'audio',?)`, []any{staleLocation, availableRootID, now, staleVariantID}},
+			{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id) VALUES (?,?,?,?,?,'a/song.flac',42,?,false,?,?)`, []any{selectedWorkA, selectedLocationA, availableRootID, rootAvailable, rootAvailable, now, uuid.New(), selectedLocationA}},
+			{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id) VALUES (?,?,?,?,?,'b/song.flac',42,?,false,?,?)`, []any{selectedWorkB, selectedLocationB, offlineRootID, rootOffline, rootOffline, now, uuid.New(), selectedLocationB}},
+			{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id) VALUES (?,?,?,?,?,'c/other.flac',43,?,false,?,?)`, []any{unselectedWork, unselectedLocation, availableRootID, rootAvailable, rootAvailable, now, uuid.New(), unselectedLocation}},
+			{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id) VALUES (?,?,?,?,?,'d/stale.flac',44,?,false,?,?)`, []any{staleWork, staleLocation, availableRootID, rootAvailable, rootAvailable, now.Add(time.Second), uuid.New(), staleLocation}},
+			{`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, []any{selectedWorkA, selectedVariantID}},
+			{`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, []any{selectedWorkB, selectedVariantID}},
+			{`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, []any{unselectedWork, unselectedVariantID}},
+			{`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, []any{staleWork, staleVariantID}},
+			{`INSERT INTO source_analysis_step(work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, []any{selectedWorkA, selectedProbeA}},
+			{`INSERT INTO source_analysis_step(work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, []any{selectedWorkB, selectedProbeB}},
+			{`INSERT INTO source_analysis_step(work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, []any{staleWork, staleProbe}},
+			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata) VALUES (?,?,?,false,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), trackID, unselectedVariantID}},
+			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata) VALUES (?,?,?,true,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), trackID, selectedVariantID}},
+			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata) VALUES (?,?,?,true,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), staleTrackID, staleVariantID}},
+		}
+		for _, statement := range statements {
+			if _, err := tx.NewRaw(statement.query, statement.args...).Exec(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	detail, err := NewLibraryRepository(db).ReadReleaseDetail(ctx, releaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Tracks) != 2 {
+		t.Fatalf("release detail positions = %d, want 2", len(detail.Tracks))
+	}
+	tracks := make(map[uuid.UUID]*LibraryReleaseTrackDetail, len(detail.Tracks))
+	for i := range detail.Tracks {
+		tracks[detail.Tracks[i].ID] = &detail.Tracks[i]
+	}
+	track, staleTrack := tracks[positionID], tracks[stalePositionID]
+	if track == nil || staleTrack == nil {
+		t.Fatalf("release detail positions = %+v", tracks)
+	}
+	if len(track.Sources) != 2 {
+		t.Fatalf("track sources = %d, want 2", len(track.Sources))
+	}
+	selected := selectedSource(track)
+	if selected == nil || selected.MediaVariantID != selectedVariantID {
+		t.Fatalf("selected source = %+v", selected)
+	}
+	if len(selected.Locations) != 2 {
+		t.Fatalf("selected source locations = %d, want 2", len(selected.Locations))
+	}
+	for _, location := range selected.Locations {
+		if len(location.Observation) == 0 {
+			t.Fatalf("selected location %s has no fresh probe observation", location.LocationID)
+		}
+		assertJSONEqual(t, location.Observation, string(probeJSON))
+		if location.MTimeNS != now.UnixNano() {
+			t.Fatalf("selected location mtime precision = %d, want %d", location.MTimeNS, now.UnixNano())
+		}
+	}
+	for _, source := range track.Sources {
+		if source.Selected {
+			continue
+		}
+		for _, location := range source.Locations {
+			if len(location.Observation) != 0 {
+				t.Fatalf("unselected source exposed an observation: %+v", location)
+			}
+		}
+	}
+	staleSelected := selectedSource(staleTrack)
+	if staleSelected == nil || staleSelected.MediaVariantID != staleVariantID {
+		t.Fatalf("stale selected source = %+v", staleSelected)
+	}
+	for _, location := range staleSelected.Locations {
+		if len(location.Observation) != 0 {
+			t.Fatalf("work with mismatched inventory mtime exposed an observation: %+v", location)
+		}
+	}
+	if len(detail.AudioCandidates) != 2 {
+		t.Fatalf("availability candidates = %+v, want every available-root audio location", detail.AudioCandidates)
+	}
+	candidates := make(map[string]LibraryCatalogAudioCandidate, len(detail.AudioCandidates))
+	for _, candidate := range detail.AudioCandidates {
+		candidates[candidate.RelativePath] = candidate
+	}
+	candidate, ok := candidates["a/song.flac"]
+	if !ok || candidate.PositionID != positionID || candidate.VariantID != selectedVariantID || candidate.RootPath != rootAvailable ||
+		candidate.SizeBytes != 42 || candidate.MTimeNS != now.UnixNano() || candidate.Kind != "source" {
+		t.Fatalf("availability candidate = %+v", candidate)
+	}
+	if staleCandidate, ok := candidates["d/stale.flac"]; !ok || staleCandidate.PositionID != stalePositionID || staleCandidate.VariantID != staleVariantID {
+		t.Fatalf("stale availability candidate = %+v", staleCandidate)
+	}
+}
+
+func selectedSource(track *LibraryReleaseTrackDetail) *LibraryTrackSourceDetail {
+	for i := range track.Sources {
+		if track.Sources[i].Selected {
+			return &track.Sources[i]
+		}
+	}
+	return nil
+}

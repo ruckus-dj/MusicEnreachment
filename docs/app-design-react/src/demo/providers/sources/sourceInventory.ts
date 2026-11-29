@@ -41,6 +41,7 @@ export const rootLocations = (files: SourceFiles, rootId: string) =>
 type InventoryRoot = {
   id: string;
   path: string;
+  available?: boolean | null;
   inventoryPath?: string;
   fixturePath?: string;
   lastSuccessfulScanAt?: string;
@@ -85,4 +86,31 @@ export function retainedInventoryLocations(
  */
 export function scanScopeLocations(files: SourceFiles, root: InventoryRoot) {
   return scopedLocations(files, root, root.path);
+}
+
+/**
+ * Source files with a location admitted by a currently available root's
+ * current folder. Offline roots and stale retained inventory are excluded.
+ */
+export function availableInventorySourceIds(
+  files: SourceFiles,
+  roots: readonly InventoryRoot[],
+): ReadonlySet<string> {
+  const admittedLocationIds = new Set<string>();
+  for (const root of roots) {
+    if (root.available !== true || inventoryPathStale(root)) continue;
+    for (const location of scanScopeLocations(files, root))
+      admittedLocationIds.add(location.id);
+  }
+  const available = new Set<string>();
+  for (const file of Object.values(files)) {
+    if (!file.available) continue;
+    if (
+      (file.locations ?? []).some((location) =>
+        admittedLocationIds.has(location.id),
+      )
+    )
+      available.add(file.id);
+  }
+  return available;
 }

@@ -168,21 +168,25 @@ type LibraryPositionPublicationResponse struct {
 }
 
 type LibraryPositionSummary struct {
-	ID                     uuid.UUID                           `json:"id"`
-	LocalTrackID           uuid.UUID                           `json:"local_track_id"`
-	RecordingID            *string                             `json:"recording_id" nullable:"true"`
-	Release                LibraryPositionReleaseResponse      `json:"release"`
-	Medium                 int                                 `json:"medium"`
-	Position               int                                 `json:"position"`
-	DisplayedNumber        string                              `json:"displayed_number"`
-	Title                  string                              `json:"title"`
-	Artists                []LibraryArtistCreditResponse       `json:"artists" nullable:"false"`
-	ProviderDurationMS     *int64                              `json:"provider_duration_ms" nullable:"true"`
-	SourceVariantCount     int                                 `json:"source_variant_count"`
-	AudioAvailable         bool                                `json:"audio_available"`
-	SelectedMediaVariantID *string                             `json:"selected_media_variant_id" nullable:"true"`
-	Publication            *LibraryPositionPublicationResponse `json:"publication"`
-	RecordingProviderLinks []LibraryProviderLinkResponse       `json:"recording_provider_links,omitempty" nullable:"false"`
+	ID                 uuid.UUID                      `json:"id"`
+	LocalTrackID       uuid.UUID                      `json:"local_track_id"`
+	RecordingID        *string                        `json:"recording_id" nullable:"true"`
+	Release            LibraryPositionReleaseResponse `json:"release"`
+	Medium             int                            `json:"medium"`
+	Position           int                            `json:"position"`
+	DisplayedNumber    string                         `json:"displayed_number"`
+	Title              string                         `json:"title"`
+	Artists            []LibraryArtistCreditResponse  `json:"artists" nullable:"false"`
+	ProviderDurationMS *int64                         `json:"provider_duration_ms" nullable:"true"`
+	SourceVariantCount int                            `json:"source_variant_count"`
+	// Optional numeric count of source variants confirmed available now. It is
+	// separate from audio_available and omitted where the caller does not
+	// observe variants.
+	AvailableSourceVariantCount *int                                `json:"available_source_variant_count,omitempty"`
+	AudioAvailable              bool                                `json:"audio_available"`
+	SelectedMediaVariantID      *string                             `json:"selected_media_variant_id" nullable:"true"`
+	Publication                 *LibraryPositionPublicationResponse `json:"publication"`
+	RecordingProviderLinks      []LibraryProviderLinkResponse       `json:"recording_provider_links,omitempty" nullable:"false"`
 }
 
 type libraryArtistsOutput struct {
@@ -550,7 +554,7 @@ func libraryPosition(value service.LibraryCatalogPosition) LibraryPositionSummar
 	return LibraryPositionSummary{ID: value.ID, LocalTrackID: value.LocalTrackID, RecordingID: apiUUIDString(value.RecordingID),
 		Release: LibraryPositionReleaseResponse{ID: value.Release.ID, Title: value.Release.Title, Artists: libraryCredits(value.Release.Artists)}, Medium: value.Medium, Position: value.Position,
 		DisplayedNumber: value.DisplayedNumber, Title: value.Title, Artists: libraryCredits(value.Artists), ProviderDurationMS: value.ProviderDurationMS,
-		SourceVariantCount: value.SourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: apiUUIDString(value.SelectedMediaVariantID), Publication: publication,
+		SourceVariantCount: value.SourceVariantCount, AvailableSourceVariantCount: value.AvailableSourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: apiUUIDString(value.SelectedMediaVariantID), Publication: publication,
 		RecordingProviderLinks: libraryProviderLinks(value.RecordingProviderLinks)}
 }
 

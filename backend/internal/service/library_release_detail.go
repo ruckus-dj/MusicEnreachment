@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -71,6 +72,21 @@ type LibraryReleaseTrackDetail struct {
 	Sources                   []LibraryTrackSourceDetail
 	Publication               *LibraryPositionPublication
 	RecordingProviderLinks    []LibraryCatalogProviderLink
+	// SourceAudio describes the stored audio facts of the selected source. It
+	// is absent when the selected source has no unambiguous stored observation.
+	SourceAudio *LibrarySourceAudio
+	// AvailableSourceVariantCount is the number of source variants with a copy
+	// that the caller's read-only observation confirmed right now. It is always
+	// set for a release detail track, including zero.
+	AvailableSourceVariantCount *int
+}
+
+// LibrarySourceAudio is the selected source's stored audio stream facts. Every
+// field is optional: an unknown value stays nil instead of becoming a zero.
+type LibrarySourceAudio struct {
+	BitsPerSample *int64
+	SampleRateHz  *int64
+	BitRate       *int64
 }
 
 type LibraryPositionPublication struct {
@@ -139,6 +155,12 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 		}
 		return LibraryReleaseDetail{}, fmt.Errorf("read library release detail: %w", err)
 	}
+	availableSourceVariants := map[uuid.UUID]map[uuid.UUID]bool(nil)
+	if len(detail.AudioCandidates) > 0 {
+		if _, availableSourceVariants, err = observeCatalogAudioAvailability(ctx, sourcefs.NewOpener(), detail.AudioCandidates, true); err != nil {
+			return LibraryReleaseDetail{}, fmt.Errorf("observe library release source availability: %w", err)
+		}
+	}
 	result := LibraryReleaseDetail{
 		ID: detail.ID, Title: detail.Title, Metadata: detail.Metadata, MetadataVersion: detail.MetadataVersion, MetadataRevision: detail.MetadataRevision,
 		CanRefreshMusicBrainz: detail.CanRefreshMusicBrainz,
@@ -202,10 +224,52 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 				MediaVariantID: source.MediaVariantID, Selected: source.Selected, Compatible: source.Compatible,
 				DecisionMethod: source.DecisionMethod, PolicyVersion: source.PolicyVersion, Metadata: source.Metadata, Locations: locationList,
 			})
+			if source.Selected {
+				item.SourceAudio = librarySelectedSourceAudio(source)
+			}
 		}
+		count := len(availableSourceVariants[track.ID])
+		item.AvailableSourceVariantCount = &count
 		result.Tracks = append(result.Tracks, item)
 	}
 	return result, nil
+}
+
+// librarySelectedSourceAudio reads the stored observation of the selected
+// source's first usable current audio location. The observation is the fresh
+// work item's successful probe result, not the canonical identity variant, so
+// it is the same technical fact that publication admission validates.
+//
+// A file with more than one audio stream has no recorded selected stream on the
+// chosen source. Reporting the first stream would make the list disagree with
+// publication's explicit-stream requirement, so the ambiguity stays unresolved
+// and source audio is absent. A malformed stored observation is skipped, like
+// any other unreadable historical row: it must not hide the release detail.
+// Only the observation's stream bit rate is a fact; the container rate is not
+// substituted for it, matching publicationAudioFactsFromProbe.
+func librarySelectedSourceAudio(source persistence.LibraryTrackSourceDetail) *LibrarySourceAudio {
+	for _, location := range source.Locations {
+		if len(location.Observation) == 0 {
+			continue
+		}
+		analysis, err := ParseSourceTechnicalAnalysis(location.Observation)
+		if err != nil {
+			continue
+		}
+		if len(analysis.Streams) != 1 {
+			return nil
+		}
+		stream := analysis.Streams[0]
+		if stream.BitsPerSample == nil && stream.SampleRateHz == nil && stream.BitRate == nil {
+			return nil
+		}
+		return &LibrarySourceAudio{
+			BitsPerSample: stream.BitsPerSample,
+			SampleRateHz:  stream.SampleRateHz,
+			BitRate:       stream.BitRate,
+		}
+	}
+	return nil
 }
 
 func resolveLibraryArtist(selected *uuid.UUID, candidates []uuid.UUID, mbidMaps ...map[uuid.UUID]*uuid.UUID) LibraryArtistResolution {

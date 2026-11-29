@@ -16,7 +16,12 @@ type LibraryCatalogRequest struct {
 	Query, Publication   string
 	Availability         string
 	AvailablePositionIDs []uuid.UUID
-	ArtistID, ReleaseID  *uuid.UUID
+	// AvailableSourceVariantIDs carries the source variants confirmed present
+	// by the caller's read-only observation, keyed by position. It is separate
+	// from AvailablePositionIDs, which preserves the position-level
+	// audio_available semantics.
+	AvailableSourceVariantIDs map[uuid.UUID]map[uuid.UUID]bool
+	ArtistID, ReleaseID       *uuid.UUID
 }
 
 type LibraryCatalogSummary struct {
@@ -132,24 +137,27 @@ type LibraryCatalogPublication struct {
 }
 
 type LibraryCatalogPosition struct {
-	ID                     uuid.UUID                     `json:"id" bun:"id"`
-	LocalTrackID           uuid.UUID                     `json:"local_track_id" bun:"track_id"`
-	RecordingID            *uuid.UUID                    `json:"recording_id" bun:"recording_id"`
-	Release                LibraryCatalogPositionRelease `json:"release" bun:"-"`
-	Medium                 int                           `json:"medium" bun:"medium"`
-	Position               int                           `json:"position" bun:"position"`
-	DisplayedNumber        string                        `json:"displayed_number" bun:"displayed_number"`
-	Title                  string                        `json:"title" bun:"title"`
-	Artists                []LibraryCatalogCredit        `json:"artists" bun:"-"`
-	ProviderDurationMS     *int64                        `json:"provider_duration_ms" bun:"-"`
-	SourceVariantCount     int                           `json:"source_variant_count" bun:"-"`
-	SelectedMediaVariantID *uuid.UUID                    `json:"selected_media_variant_id" bun:"-"`
-	Publication            *LibraryCatalogPublication    `json:"publication" bun:"-"`
-	RecordingProviderLinks []LibraryCatalogProviderLink  `json:"recording_provider_links" bun:"-"`
-	AudioAvailable         bool                          `json:"audio_available" bun:"audio_available"`
-	ReleaseID              uuid.UUID                     `json:"-" bun:"release_id"`
-	ReleaseTitle           string                        `json:"-" bun:"release_title"`
-	Total                  int                           `json:"-" bun:"total"`
+	ID                 uuid.UUID                     `json:"id" bun:"id"`
+	LocalTrackID       uuid.UUID                     `json:"local_track_id" bun:"track_id"`
+	RecordingID        *uuid.UUID                    `json:"recording_id" bun:"recording_id"`
+	Release            LibraryCatalogPositionRelease `json:"release" bun:"-"`
+	Medium             int                           `json:"medium" bun:"medium"`
+	Position           int                           `json:"position" bun:"position"`
+	DisplayedNumber    string                        `json:"displayed_number" bun:"displayed_number"`
+	Title              string                        `json:"title" bun:"title"`
+	Artists            []LibraryCatalogCredit        `json:"artists" bun:"-"`
+	ProviderDurationMS *int64                        `json:"provider_duration_ms" bun:"-"`
+	SourceVariantCount int                           `json:"source_variant_count" bun:"-"`
+	// AvailableSourceVariantCount is optional because the shared position shape
+	// is also used where the caller does not observe source variants.
+	AvailableSourceVariantCount *int                         `json:"available_source_variant_count" bun:"-"`
+	SelectedMediaVariantID      *uuid.UUID                   `json:"selected_media_variant_id" bun:"-"`
+	Publication                 *LibraryCatalogPublication   `json:"publication" bun:"-"`
+	RecordingProviderLinks      []LibraryCatalogProviderLink `json:"recording_provider_links" bun:"-"`
+	AudioAvailable              bool                         `json:"audio_available" bun:"audio_available"`
+	ReleaseID                   uuid.UUID                    `json:"-" bun:"release_id"`
+	ReleaseTitle                string                       `json:"-" bun:"release_title"`
+	Total                       int                          `json:"-" bun:"total"`
 }
 
 type LibraryCatalogArtistPage struct {
@@ -358,6 +366,10 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 			rows[i].Position++
 			rows[i].Artists = make([]LibraryCatalogCredit, 0)
 			rows[i].Release.Artists = make([]LibraryCatalogCredit, 0)
+			if request.AvailableSourceVariantIDs != nil {
+				count := 0
+				rows[i].AvailableSourceVariantCount = &count
+			}
 			trackIDs = append(trackIDs, rows[i].LocalTrackID)
 			releaseIDs = append(releaseIDs, rows[i].ReleaseID)
 			positionIDs = append(positionIDs, rows[i].ID)
@@ -396,15 +408,18 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 				}
 			}
 			type positionData struct {
-				PositionID  uuid.UUID       `bun:"position_id"`
-				SourceCount int             `bun:"source_variant_count"`
-				SelectedID  *uuid.UUID      `bun:"selected_media_variant_id"`
-				Publication json.RawMessage `bun:"publication"`
+				PositionID       uuid.UUID       `bun:"position_id"`
+				SourceCount      int             `bun:"source_variant_count"`
+				SourceVariantIDs json.RawMessage `bun:"source_variant_ids"`
+				SelectedID       *uuid.UUID      `bun:"selected_media_variant_id"`
+				Publication      json.RawMessage `bun:"publication"`
 			}
 			var data []positionData
-			if err := tx.NewRaw(`SELECT rt.id AS position_id,(SELECT count(*) FROM track_source ts WHERE ts.track_id=rt.track_id) AS source_variant_count,(SELECT mv.id FROM track_source ts JOIN media_variant mv ON mv.id=ts.media_variant_id WHERE ts.track_id=rt.track_id AND ts.selected ORDER BY mv.id LIMIT 1) AS selected_media_variant_id,
+			if err := tx.NewRaw(`SELECT rt.id AS position_id,(SELECT count(*) FROM track_source ts WHERE ts.track_id=rt.track_id) AS source_variant_count,
+				CASE WHEN ? THEN (SELECT jsonb_agg(ts.media_variant_id) FROM track_source ts WHERE ts.track_id=rt.track_id) END AS source_variant_ids,
+				(SELECT mv.id FROM track_source ts JOIN media_variant mv ON mv.id=ts.media_variant_id WHERE ts.track_id=rt.track_id AND ts.selected ORDER BY mv.id LIMIT 1) AS selected_media_variant_id,
 				(SELECT jsonb_build_object('epoch',tp.epoch,'generation',tp.generation,'relative_path',tp.relative_path,'validated_at',tp.validated_at,'matching_confidence',tp.matching_confidence,'audio',tp.actual_audio->'facts') FROM track_publication tp WHERE tp.position_id=rt.id) AS publication
-				FROM release_track rt WHERE rt.id IN (?)`, bun.List(positionIDs)).Scan(ctx, &data); err != nil {
+				FROM release_track rt WHERE rt.id IN (?)`, request.AvailableSourceVariantIDs != nil, bun.List(positionIDs)).Scan(ctx, &data); err != nil {
 				return fmt.Errorf("read library position availability: %w", err)
 			}
 			positionIndex := make(map[uuid.UUID]int, len(rows))
@@ -417,6 +432,24 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 					continue
 				}
 				rows[i].SourceVariantCount = value.SourceCount
+				if rows[i].AvailableSourceVariantCount != nil {
+					// Intersect the caller's live observation with the page
+					// snapshot so a link replaced between observation and read
+					// cannot inflate the count or exceed source_variant_count.
+					var sourceVariantIDs []uuid.UUID
+					if len(value.SourceVariantIDs) > 0 && string(value.SourceVariantIDs) != "null" {
+						if err := json.Unmarshal(value.SourceVariantIDs, &sourceVariantIDs); err != nil {
+							return fmt.Errorf("decode library position source variants: %w", err)
+						}
+					}
+					count := 0
+					for _, variantID := range sourceVariantIDs {
+						if request.AvailableSourceVariantIDs[value.PositionID][variantID] {
+							count++
+						}
+					}
+					rows[i].AvailableSourceVariantCount = &count
+				}
 				rows[i].SelectedMediaVariantID = value.SelectedID
 				if len(value.Publication) > 0 && string(value.Publication) != "null" {
 					var publication LibraryCatalogPublication

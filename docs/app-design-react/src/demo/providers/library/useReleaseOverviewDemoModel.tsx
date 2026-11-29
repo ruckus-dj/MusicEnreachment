@@ -30,9 +30,12 @@ import {
   trackNumberLabel,
 } from "./catalogData";
 import { type DeletionOperation, DeletionRequest } from "./DeletionRequest";
+import {
+  libraryPositionSourceFacts,
+  sourceVariantIds,
+} from "./libraryPositionSourceFacts";
 import { demoPrimaryArtist } from "./libraryPrimaryArtistDemo";
 import { libraryRootHref } from "./libraryRoute";
-import { audioProperties } from "./metadata/audioProperties";
 import { ReleaseMetadataEditor } from "./metadata/ReleaseMetadataEditor";
 import { releaseCreditValues } from "./metadata/scopedArtistCredits";
 import {
@@ -63,6 +66,8 @@ export type ReleaseOverviewScreenProps = {
   publication?: ReleasePublicationDemoProvider;
   genresLoaded?: boolean;
   onLoadGenres?: () => void | Promise<void>;
+  /** Host-resolved source availability, excluding stale inventory. */
+  availableSourceIds?: ReadonlySet<string>;
   /**
    * Edition-only aggregate selection/publication and deletion. A host that
    * retains this overview behind an active position passes `false`;
@@ -90,6 +95,8 @@ export type ReleaseOverviewDemoModelInput = {
   publication?: ReleasePublicationDemoProvider;
   genresLoaded: boolean;
   onLoadGenres?: () => void | Promise<void>;
+  /** Host-resolved source availability, excluding stale inventory. */
+  availableSourceIds?: ReadonlySet<string>;
   saveRelease: (release: OriginalRelease) => void;
   /** Uncontrolled local release: the demo owns the saved record. */
   local: boolean;
@@ -101,13 +108,6 @@ export type ReleaseOverviewDemoModelInput = {
   /** Host-owned aggregate preview state kept across dialog mounts. */
   publicationPreview?: ReleasePublicationPreviewState;
 };
-
-const sourceIds = (track: OriginalTrack) => [
-  ...new Set([
-    ...(track.sourceIds ?? []),
-    ...(track.sourceId ? [track.sourceId] : []),
-  ]),
-];
 
 /**
  * Project one release into the retained overview model. This stays free of
@@ -126,6 +126,7 @@ export function buildReleaseOverviewDemoModel({
   publication,
   genresLoaded,
   onLoadGenres,
+  availableSourceIds,
   saveRelease,
   local,
   editionControls,
@@ -140,7 +141,7 @@ export function buildReleaseOverviewDemoModel({
   const artist = artists.find((item) => item.id === release.artistId);
   const hasAudio = (track: OriginalTrack) =>
     Boolean(track.published) ||
-    sourceIds(track).some(
+    sourceVariantIds(track).some(
       (id) => files[id]?.available && files[id]?.locations?.length,
     );
   const trackRows = release.tracks.map((track) => ({
@@ -149,11 +150,7 @@ export function buildReleaseOverviewDemoModel({
     title: track.title,
     href: libraryPositionHref(release.id, track.id),
     durationMs: track.duration == null ? null : track.duration * 1000,
-    properties: audioProperties(
-      track.sourceId ? files[track.sourceId] : undefined,
-    ),
-    hasAudio: hasAudio(track),
-    sourceCount: sourceIds(track).length,
+    ...libraryPositionSourceFacts(track, files, availableSourceIds),
     publication: track.published
       ? {
           state: "published" as const,
@@ -367,6 +364,7 @@ export function useReleaseOverviewDemoModel({
   publication,
   genresLoaded = false,
   onLoadGenres,
+  availableSourceIds,
   editionControls = true,
   coverState,
   onCoverStateChange,
@@ -422,6 +420,7 @@ export function useReleaseOverviewDemoModel({
     publication,
     genresLoaded,
     onLoadGenres,
+    availableSourceIds,
     saveRelease,
     local: !onUpdateRelease,
     editionControls,

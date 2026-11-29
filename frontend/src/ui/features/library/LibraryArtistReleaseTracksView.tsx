@@ -4,22 +4,15 @@ import {
   MetadataBadge,
 } from "../../components/FileFormatBadge";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
+import { formatSourceAvailability } from "./sourceAvailability";
 
 const copy = {
   en: {
     positions: "Edition positions",
     selectAll: "Select all positions in this edition",
     selectTrack: "Select {track}",
-    columns: [
-      "No.",
-      "Recording",
-      "Properties",
-      "Has audio",
-      "Source links",
-      "Publication",
-    ],
-    yes: "Yes",
-    no: "No",
+    columns: ["No.", "Recording", "Properties", "Sources", "Publication"],
+    sourceAvailabilityHint: "Available / linked sources",
     untitled: "Untitled",
     empty: "No positions added.",
     newRecording: "New recording",
@@ -37,16 +30,8 @@ const copy = {
     positions: "Позиции издания",
     selectAll: "Выбрать все позиции этого издания",
     selectTrack: "Выбрать {track}",
-    columns: [
-      "№",
-      "Композиция",
-      "Параметры",
-      "Есть аудио",
-      "Связей с исходниками",
-      "Публикация",
-    ],
-    yes: "Да",
-    no: "Нет",
+    columns: ["№", "Композиция", "Параметры", "Исходники", "Публикация"],
+    sourceAvailabilityHint: "Доступно / всего связано",
     untitled: "Без названия",
     empty: "Позиции не добавлены.",
     newRecording: "Новая запись",
@@ -79,8 +64,10 @@ export type LibraryArtistReleaseTrackRow = {
   href: string;
   durationMs?: number | null;
   properties?: string;
-  hasAudio?: boolean;
+  /** Number of linked source variants, regardless of their number of copies. */
   sourceCount: number;
+  /** Linked variants with an available copy, when the host knows it. */
+  availableSourceCount?: number;
   publication?: Publication;
   isNewRecording?: boolean;
   fileEvidence?: { state?: string; rootAvailable?: boolean | null };
@@ -92,7 +79,7 @@ export type LibraryArtistReleaseTrackRow = {
 };
 
 const tableClass =
-  "min-w-0 max-w-full overflow-auto rounded-lg border border-[var(--line)] [&_table]:w-full [&_table]:min-w-[700px] [&_table]:border-collapse [&_table]:text-xs [&_th]:px-2 [&_th]:py-[7px] [&_td]:px-2 [&_td]:py-[7px] [&_th]:border-b [&_th]:border-[var(--line)] [&_td]:border-b [&_td]:border-[var(--line)] [&_th]:text-left [&_td]:text-left [&_th]:align-middle [&_td]:align-top [&_th]:wrap-anywhere [&_td]:wrap-anywhere [&_th]:bg-[var(--raised)] [&_th]:text-[var(--muted)] [&_th]:font-semibold [&_tr:last-child>*]:border-b-0";
+  "min-w-0 max-w-full overflow-auto rounded-lg border border-[var(--line)] [&_table]:w-full [&_table]:min-w-[620px] [&_table]:border-collapse [&_table]:text-xs [&_th]:px-2 [&_th]:py-[7px] [&_td]:px-2 [&_td]:py-[7px] [&_th]:border-b [&_th]:border-[var(--line)] [&_td]:border-b [&_td]:border-[var(--line)] [&_th]:text-left [&_td]:text-left [&_th]:align-middle [&_td]:align-top [&_th]:wrap-anywhere [&_td]:wrap-anywhere [&_th]:bg-[var(--raised)] [&_th]:text-[var(--muted)] [&_th]:font-semibold [&_tr:last-child>*]:border-b-0";
 const secondary =
   "mt-[3px] block text-xs font-normal text-[var(--muted)] wrap-anywhere";
 const selectionCell =
@@ -169,7 +156,7 @@ export function LibraryArtistReleaseTracksView({
   const showSelection =
     releaseSelection || tracks.some((track) => track.selection);
   return (
-    <div className={tableClass}>
+    <div className={`relative ${tableClass}`}>
       <table
         aria-label={`${text.positions} · ${releaseTitle || text.untitled}`}
       >
@@ -193,6 +180,10 @@ export function LibraryArtistReleaseTracksView({
         <tbody>
           {tracks.map((track) => {
             const title = track.title || text.untitled;
+            const sourceAvailability = formatSourceAvailability(
+              track.sourceCount,
+              track.availableSourceCount,
+            );
             return (
               <tr key={track.id} className={track.filterClass}>
                 {showSelection && (
@@ -235,13 +226,13 @@ export function LibraryArtistReleaseTracksView({
                   <MetadataBadge value={track.properties} />
                 </td>
                 <td>
-                  {track.hasAudio === undefined
-                    ? "—"
-                    : track.hasAudio
-                      ? text.yes
-                      : text.no}
+                  <span title={text.sourceAvailabilityHint}>
+                    <span className="sr-only">
+                      {text.sourceAvailabilityHint}:{" "}
+                    </span>
+                    {sourceAvailability}
+                  </span>
                 </td>
-                <td>{track.sourceCount}</td>
                 <td>
                   {publicationText(track.publication, text)}
                   {track.publication?.state === "published" &&

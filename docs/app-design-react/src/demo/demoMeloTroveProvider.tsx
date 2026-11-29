@@ -216,7 +216,10 @@ import {
   initialSourceRoots,
 } from "./providers/sources/SourcesScreen";
 import { useSourceArtifactCleanupDemoExecution } from "./providers/sources/sourceArtifactCleanupDemoProvider";
-import { removeRootFromInventory } from "./providers/sources/sourceInventory";
+import {
+  availableInventorySourceIds,
+  removeRootFromInventory,
+} from "./providers/sources/sourceInventory";
 import {
   initialSourceProcessingState,
   resetSourceProcessingQueue,
@@ -353,6 +356,10 @@ function useDemoMeloTroveState(
   );
   const [sourceProcessing, setSourceProcessing] = useState(() =>
     structuredClone(initialSourceProcessingState),
+  );
+  const availableSourceIds = useMemo(
+    () => availableInventorySourceIds(files, sourceRoots),
+    [files, sourceRoots],
   );
   const sourceScans = useSourceScanDemoProvider({
     files,
@@ -1091,6 +1098,7 @@ function useDemoMeloTroveState(
           artists,
           releases,
           files,
+          availableSourceIds,
           genresLoaded: settings.genresLoaded,
           onLoadGenres: loadGenres,
           selected,
@@ -1106,6 +1114,7 @@ function useDemoMeloTroveState(
         {
           key: artistId,
           selection: {
+            dockSpace: selected.size > 0,
             dock: (
               <SelectionDock
                 selected={selected}
@@ -1173,6 +1182,7 @@ function useDemoMeloTroveState(
       primaryArtistResolution,
       artists,
       files,
+      availableSourceIds,
       onUpdateRelease: (updated) =>
         setReleases((current) =>
           current.map((item) => (item.id === updated.id ? updated : item)),
@@ -1772,6 +1782,7 @@ function useDemoMeloTroveState(
                     })),
                   hasAudio: (track) => hasAudio(track as Track),
                   files,
+                  availableSourceIds,
                   filter,
                   expanded,
                   onToggleAlbum: (id) =>
@@ -1788,6 +1799,7 @@ function useDemoMeloTroveState(
         },
         {
           selection: {
+            dockSpace: selected.size > 0,
             dock: (
               <SelectionDock
                 selected={selected}

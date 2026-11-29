@@ -453,8 +453,30 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(candidates) != 1 || candidates[0].Kind != "source" || candidates[0].RelativePath != "album/source.flac" || candidates[0].RootPath != "/candidate-root" {
+	if len(candidates) != 1 || candidates[0].Kind != "source" || candidates[0].RelativePath != "album/source.flac" || candidates[0].RootPath != "/candidate-root" || candidates[0].VariantID != variantID {
 		t.Fatalf("source candidates = %#v", candidates)
+	}
+	availableSourceVariants := map[uuid.UUID]map[uuid.UUID]bool{
+		// An observed variant that is no longer linked to the position must not
+		// contribute to the count; the linked but unobserved variant must not
+		// either.
+		fixtures[0].position: {variantID: true, uuid.New(): true},
+	}
+	sourceVariantPositions, err := repository.ReadLibraryPositions(ctx, LibraryCatalogRequest{Limit: 50, Publication: "all", AvailableSourceVariantIDs: availableSourceVariants})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sourceVariantPositions.Total != 2 || len(sourceVariantPositions.Items) != 2 {
+		t.Fatalf("source variant positions page = %#v", sourceVariantPositions)
+	}
+	for _, position := range sourceVariantPositions.Items {
+		want := 0
+		if position.ID == fixtures[0].position {
+			want = 1
+		}
+		if position.AvailableSourceVariantCount == nil || *position.AvailableSourceVariantCount != want {
+			t.Fatalf("position %s available source variants = %#v, want %d", position.ID, position.AvailableSourceVariantCount, want)
+		}
 	}
 	candidates, err = repository.ReadLibraryAudioCandidates(ctx, LibraryCatalogRequest{ReleaseID: &fixtures[1].id})
 	if err != nil {

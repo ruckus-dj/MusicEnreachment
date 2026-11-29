@@ -668,6 +668,72 @@ it("marks unknown provider completeness instead of rendering a zero denominator"
   expect(row).not.toHaveTextContent("0 / 0");
 });
 
+it("shows live source counts and selected-source properties in expanded albums", async () => {
+  window.location.hash = "#/library?view=albums";
+  const release = {
+    id: "release-id",
+    title: "Album with sources",
+    artists: [],
+    edition: { labels: [], catalog_numbers: [] },
+    provider_links: [],
+    counts: {
+      position_count: 1,
+      available_position_count: 1,
+      published_position_count: 1,
+    },
+  };
+  server.use(
+    http.post("*/api/library/selection/resolve", () =>
+      HttpResponse.json({ positions: [] }),
+    ),
+    http.get("*/api/library/releases", () =>
+      HttpResponse.json({
+        items: [{ kind: "library_release", library_release: release }],
+        total: 1,
+        limit: 50,
+        offset: 0,
+        summary,
+      }),
+    ),
+    http.get("*/api/library/releases/:releaseId", () =>
+      HttpResponse.json({
+        id: release.id,
+        tracks: [
+          {
+            id: "position-id",
+            title: "Track with sources",
+            medium: 1,
+            position: 1,
+            sources: [
+              { media_variant_id: "live-variant", locations: [] },
+              { media_variant_id: "offline-variant", locations: [] },
+            ],
+            available_source_variant_count: 1,
+            source_audio: { bits_per_sample: 24, sample_rate_hz: 48000 },
+            publication: { container: "m4a", codec: "alac" },
+          },
+        ],
+      }),
+    ),
+  );
+
+  renderScreen(<LibraryCatalogRoute />, "en");
+  const albumRow = await screen.findByRole("row", {
+    name: /Album with sources/,
+  });
+  fireEvent.click(
+    within(albumRow).getByRole("button", { name: release.title }),
+  );
+  const table = await screen.findByRole("table", {
+    name: `Album positions · ${release.title}`,
+  });
+  expect(
+    within(table).getByRole("columnheader", { name: "Sources" }),
+  ).toBeVisible();
+  expect(within(table).getByText("1/2")).toBeVisible();
+  expect(within(table).getByText("24 bit · 48 kHz")).toBeVisible();
+});
+
 it("uses selected covers before archive thumbnails without reading release details", async () => {
   window.location.hash = "#/library?view=albums";
   let releaseDetailRequests = 0;

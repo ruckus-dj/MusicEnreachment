@@ -6,6 +6,12 @@ import type {
   CatalogArtist,
   OriginalRelease,
   OriginalTrack,
+  SourceFiles,
+} from "./catalogData";
+import {
+  originalArtists,
+  originalFiles,
+  originalReleases,
 } from "./catalogData";
 import { useReleaseOverviewDemoModel } from "./useReleaseOverviewDemoModel";
 
@@ -45,6 +51,7 @@ const secondRelease = release("release-two", [track("other", "Other", 1)]);
 
 type HarnessProps = {
   release?: OriginalRelease;
+  files?: SourceFiles;
   selected?: ReadonlySet<string>;
   onSelect?: (ids: string[], value: boolean) => void;
   editionControls?: boolean;
@@ -52,6 +59,7 @@ type HarnessProps = {
 
 function useModel({
   release: modelRelease = firstRelease,
+  files = {},
   selected,
   onSelect,
   editionControls,
@@ -59,7 +67,7 @@ function useModel({
   return useReleaseOverviewDemoModel({
     release: modelRelease,
     artists: [artist],
-    files: {},
+    files,
     selected,
     onSelect,
     editionControls,
@@ -142,5 +150,27 @@ describe("useReleaseOverviewDemoModel selection", () => {
 
     rerender({ selected: new Set(), onSelect });
     expect(rows(result.current)[0].selection?.isSelected).toBe(false);
+  });
+});
+
+describe("useReleaseOverviewDemoModel source facts", () => {
+  it("counts available source variants from inventory locations", () => {
+    const sourceRelease = originalReleases.find((item) => item.id === "north");
+    if (!sourceRelease) throw new Error("Missing demo release");
+    const { result } = renderHook(() =>
+      useReleaseOverviewDemoModel({
+        release: sourceRelease,
+        artists: originalArtists,
+        files: originalFiles,
+      }),
+    );
+
+    const firstRow = rows(result.current)[0];
+    expect(firstRow).toMatchObject({
+      sourceCount: 2,
+      availableSourceCount: 2,
+      properties: "24 bit · 48 kHz",
+    });
+    expect(firstRow).not.toHaveProperty("hasAudio");
   });
 });

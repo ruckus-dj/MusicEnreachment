@@ -4,6 +4,7 @@ import {
   FileFormatBadge,
   MetadataBadge,
 } from "../../components/FileFormatBadge";
+import { formatSourceAvailability } from "./sourceAvailability";
 
 /**
  * Plain selection state supplied by a host. The view owns the checkbox markup
@@ -44,10 +45,10 @@ export interface LibraryAlbumPosition {
   artist?: string | null;
   recordingTitle?: string | null;
   durationMs?: number | null;
-  /** Number of source files attached to this position. Zero is a known value. */
+  /** Number of linked source variants, regardless of their number of copies. */
   sourceCount: number;
-  /** Absent when the host has no explicit audio hint; unknown stays an em dash. */
-  hasAudio?: boolean;
+  /** Linked variants with an available copy, when the host knows it. */
+  availableSourceCount?: number;
   /** Optional codec or format summary shown above the source count. */
   sourceLabel?: string | null;
   sourceSelection?: "unselected" | "missing";
@@ -86,7 +87,8 @@ const copy = {
     number: "No.",
     recording: "Recording",
     duration: "Duration",
-    source: "Source",
+    source: "Sources",
+    sourceAvailabilityHint: "Available / linked sources",
     properties: "Properties",
     filePath: "File path",
     publication: "Publication",
@@ -94,11 +96,8 @@ const copy = {
     empty: "No positions.",
     notPublished: "Not published",
     matchingConfidence: "Match",
-    hasAudio: "Has audio",
-    noAudio: "No audio",
     noSourceSelected: "No source selected",
     noFile: "No file",
-    sourceCount: "Sources: {count}",
     newRecording: "New recording",
     untitled: "Untitled",
   },
@@ -109,7 +108,8 @@ const copy = {
     number: "№",
     recording: "Запись",
     duration: "Длительность",
-    source: "Источник",
+    source: "Исходники",
+    sourceAvailabilityHint: "Доступно / всего связано",
     properties: "Свойства",
     filePath: "Путь к файлу",
     publication: "Публикация",
@@ -117,11 +117,8 @@ const copy = {
     empty: "Нет позиций.",
     notPublished: "Не опубликовано",
     matchingConfidence: "Совпадение",
-    hasAudio: "Есть аудио",
-    noAudio: "Нет аудио",
     noSourceSelected: "Источник не выбран",
     noFile: "Нет файла",
-    sourceCount: "Источников: {count}",
     newRecording: "Новая запись",
     untitled: "Без названия",
   },
@@ -141,7 +138,7 @@ const styles = {
     "m-0 grid min-w-0 grid-cols-[minmax(76px,.7fr)_minmax(0,1.5fr)] gap-2 border-b border-[var(--line)] pb-1.5 last:border-b-0 last:pb-0 [&>dt]:text-xs [&>dt]:text-[var(--muted)] [&>dd]:m-0 [&>dd]:[overflow-wrap:anywhere]",
   desktop: "min-w-0",
   tableWrap:
-    "min-w-0 overflow-auto rounded border border-[var(--line)] bg-[var(--raised)]",
+    "relative min-w-0 overflow-auto rounded border border-[var(--line)] bg-[var(--raised)]",
   table:
     "w-full table-fixed border-collapse text-xs wrap-anywhere [font-variant-numeric:tabular-nums] [&_th]:bg-[var(--surface)] [&_th]:px-2 [&_th]:py-2 [&_th]:text-left [&_th]:font-semibold [&_th]:text-[var(--muted)] [&_td]:border-b [&_td]:border-[var(--line)] [&_th]:border-b [&_th]:border-[var(--line)] [&_td]:px-2 [&_td]:py-1.5 [&_td]:align-top [&_td:nth-child(2)]:align-middle",
   selectCell:
@@ -171,12 +168,6 @@ const columnWidths = [
   "w-[11%]",
   "w-[9%]",
 ] as const;
-
-function fill(message: string, values: Record<string, string | number>) {
-  return message.replace(/\{([^}]+)\}/g, (_, name: string) =>
-    String(values[name] ?? `{${name}}`),
-  );
-}
 
 function formatDuration(durationMs: number | null | undefined) {
   if (durationMs == null || !Number.isFinite(durationMs) || durationMs < 0)
@@ -296,16 +287,21 @@ function SourcePrimary({
       : position.sourceSelection === "missing"
         ? text.noFile
         : undefined;
-  const count = fill(text.sourceCount, { count: position.sourceCount });
-  const summary =
-    position.hasAudio === undefined
-      ? count
-      : `${count} · ${position.hasAudio ? text.hasAudio : text.noAudio}`;
+  const summary = formatSourceAvailability(
+    position.sourceCount,
+    position.availableSourceCount,
+  );
+  const availability = (
+    <span title={text.sourceAvailabilityHint}>
+      <span className="sr-only">{text.sourceAvailabilityHint}: </span>
+      {summary}
+    </span>
+  );
   if (label) {
     return (
       <>
         <FileFormatBadge value={label} />
-        <span className={styles.sub}>{summary}</span>
+        <span className={styles.sub}>{availability}</span>
       </>
     );
   }
@@ -313,11 +309,11 @@ function SourcePrimary({
     return (
       <>
         {state}
-        <span className={styles.sub}>{summary}</span>
+        <span className={styles.sub}>{availability}</span>
       </>
     );
   }
-  return <>{summary}</>;
+  return availability;
 }
 
 function PositionTitle({

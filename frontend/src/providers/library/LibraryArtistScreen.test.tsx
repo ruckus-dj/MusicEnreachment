@@ -261,7 +261,8 @@ it("saves combined artist metadata in one patch while keeping the artist release
             recording_id: null,
             release: { id: releaseId, title: "Filtered release", artists: [] },
             selected_media_variant_id: null,
-            source_variant_count: 0,
+            source_variant_count: 2,
+            available_source_variant_count: 1,
             audio_available: true,
           },
           {
@@ -278,6 +279,7 @@ it("saves combined artist metadata in one patch while keeping the artist release
             release: { id: releaseId, title: "Filtered release", artists: [] },
             selected_media_variant_id: null,
             source_variant_count: 0,
+            available_source_variant_count: 0,
             audio_available: false,
           },
         ],
@@ -359,9 +361,8 @@ it("saves combined artist metadata in one patch while keeping the artist release
   const cells = within(row).getAllByRole("cell");
   expect(cells[0]).toHaveTextContent(/^1\.1$/);
   expect(cells[2]).toHaveTextContent(/^—$/);
-  expect(cells[3]).toHaveTextContent(/^Yes$/);
-  expect(cells[4]).toHaveTextContent(/^0$/);
-  expect(cells[5]).toHaveTextContent(/^flac · FLAC$/);
+  expect(within(cells[3]).getByText("1/2")).toBeVisible();
+  expect(cells[4]).toHaveTextContent(/^flac · FLAC$/);
   expect(within(row).queryByRole("checkbox")).not.toBeInTheDocument();
   expect(
     within(tracks).getByRole("row", { name: /2\.1 Other medium/ }),

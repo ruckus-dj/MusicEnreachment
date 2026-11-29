@@ -72,26 +72,36 @@ type LibraryArtistCreditResponse struct {
 }
 
 type LibraryReleaseTrackResponse struct {
-	ID                        uuid.UUID                               `json:"id"`
-	LocalTrackID              uuid.UUID                               `json:"local_track_id"`
-	RecordingID               *string                                 `json:"recording_id" nullable:"true"`
-	RecordingTitle            *string                                 `json:"recording_title,omitempty"`
-	MediumID                  *uuid.UUID                              `json:"medium_id,omitempty"`
-	Medium                    int                                     `json:"medium"`
-	Position                  int                                     `json:"position"`
-	DurationMS                *int64                                  `json:"duration_ms"`
-	DisplayedNumber           string                                  `json:"displayed_number"`
-	Title                     string                                  `json:"title"`
-	Metadata                  json.RawMessage                         `json:"metadata"`
-	MetadataVersion           int                                     `json:"metadata_version"`
-	MetadataRevision          int64                                   `json:"metadata_revision"`
-	TrackMetadataRevision     int64                                   `json:"track_metadata_revision"`
-	RecordingMetadataRevision *int64                                  `json:"recording_metadata_revision,omitempty"`
-	PrimaryArtist             service.LibraryArtistResolution         `json:"primary_artist"`
-	Artists                   []LibraryArtistCreditResponse           `json:"artists"`
-	Sources                   []LibraryTrackSourceResponse            `json:"sources"`
-	Publication               *LibraryReleaseTrackPublicationResponse `json:"publication,omitempty"`
-	RecordingProviderLinks    []LibraryProviderLinkResponse           `json:"recording_provider_links,omitempty" nullable:"false"`
+	ID                          uuid.UUID                               `json:"id"`
+	LocalTrackID                uuid.UUID                               `json:"local_track_id"`
+	RecordingID                 *string                                 `json:"recording_id" nullable:"true"`
+	RecordingTitle              *string                                 `json:"recording_title,omitempty"`
+	MediumID                    *uuid.UUID                              `json:"medium_id,omitempty"`
+	Medium                      int                                     `json:"medium"`
+	Position                    int                                     `json:"position"`
+	DurationMS                  *int64                                  `json:"duration_ms"`
+	DisplayedNumber             string                                  `json:"displayed_number"`
+	Title                       string                                  `json:"title"`
+	Metadata                    json.RawMessage                         `json:"metadata"`
+	MetadataVersion             int                                     `json:"metadata_version"`
+	MetadataRevision            int64                                   `json:"metadata_revision"`
+	TrackMetadataRevision       int64                                   `json:"track_metadata_revision"`
+	RecordingMetadataRevision   *int64                                  `json:"recording_metadata_revision,omitempty"`
+	PrimaryArtist               service.LibraryArtistResolution         `json:"primary_artist"`
+	Artists                     []LibraryArtistCreditResponse           `json:"artists"`
+	Sources                     []LibraryTrackSourceResponse            `json:"sources"`
+	SourceAudio                 *LibrarySourceAudioResponse             `json:"source_audio,omitempty"`
+	AvailableSourceVariantCount *int                                    `json:"available_source_variant_count,omitempty"`
+	Publication                 *LibraryReleaseTrackPublicationResponse `json:"publication,omitempty"`
+	RecordingProviderLinks      []LibraryProviderLinkResponse           `json:"recording_provider_links,omitempty" nullable:"false"`
+}
+
+// LibrarySourceAudioResponse carries the selected source's stored audio stream
+// facts. Every value is optional; an unknown fact is omitted rather than zero.
+type LibrarySourceAudioResponse struct {
+	BitsPerSample *int64 `json:"bits_per_sample,omitempty"`
+	SampleRateHz  *int64 `json:"sample_rate_hz,omitempty"`
+	BitRate       *int64 `json:"bit_rate,omitempty"`
 }
 
 type LibraryReleaseTrackPublicationResponse struct {
@@ -219,6 +229,17 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 			Artists:                make([]LibraryArtistCreditResponse, 0, len(track.Artists)),
 			Sources:                make([]LibraryTrackSourceResponse, 0, len(track.Sources)),
 			RecordingProviderLinks: libraryProviderLinks(track.RecordingProviderLinks),
+		}
+		if track.SourceAudio != nil {
+			item.SourceAudio = &LibrarySourceAudioResponse{
+				BitsPerSample: track.SourceAudio.BitsPerSample,
+				SampleRateHz:  track.SourceAudio.SampleRateHz,
+				BitRate:       track.SourceAudio.BitRate,
+			}
+		}
+		if track.AvailableSourceVariantCount != nil {
+			count := *track.AvailableSourceVariantCount
+			item.AvailableSourceVariantCount = &count
 		}
 		for _, artist := range track.Artists {
 			item.Artists = append(item.Artists, libraryArtistCreditResponse(artist))

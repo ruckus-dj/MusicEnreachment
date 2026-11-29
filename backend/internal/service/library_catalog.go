@@ -182,21 +182,24 @@ type LibraryCatalogPublication struct {
 }
 
 type LibraryCatalogPosition struct {
-	ID                     uuid.UUID                     `json:"id"`
-	LocalTrackID           uuid.UUID                     `json:"local_track_id"`
-	RecordingID            *uuid.UUID                    `json:"recording_id"`
-	Release                LibraryCatalogPositionRelease `json:"release"`
-	Medium                 int                           `json:"medium"`
-	Position               int                           `json:"position"`
-	DisplayedNumber        string                        `json:"displayed_number"`
-	Title                  string                        `json:"title"`
-	Artists                []LibraryCatalogCredit        `json:"artists"`
-	ProviderDurationMS     *int64                        `json:"provider_duration_ms"`
-	SourceVariantCount     int                           `json:"source_variant_count"`
-	AudioAvailable         bool                          `json:"audio_available"`
-	SelectedMediaVariantID *uuid.UUID                    `json:"selected_media_variant_id"`
-	Publication            *LibraryCatalogPublication    `json:"publication"`
-	RecordingProviderLinks []LibraryCatalogProviderLink  `json:"recording_provider_links"`
+	ID                 uuid.UUID                     `json:"id"`
+	LocalTrackID       uuid.UUID                     `json:"local_track_id"`
+	RecordingID        *uuid.UUID                    `json:"recording_id"`
+	Release            LibraryCatalogPositionRelease `json:"release"`
+	Medium             int                           `json:"medium"`
+	Position           int                           `json:"position"`
+	DisplayedNumber    string                        `json:"displayed_number"`
+	Title              string                        `json:"title"`
+	Artists            []LibraryCatalogCredit        `json:"artists"`
+	ProviderDurationMS *int64                        `json:"provider_duration_ms"`
+	SourceVariantCount int                           `json:"source_variant_count"`
+	// AvailableSourceVariantCount is optional because the shared position shape
+	// is also used where the caller does not observe source variants.
+	AvailableSourceVariantCount *int                         `json:"available_source_variant_count,omitempty"`
+	AudioAvailable              bool                         `json:"audio_available"`
+	SelectedMediaVariantID      *uuid.UUID                   `json:"selected_media_variant_id"`
+	Publication                 *LibraryCatalogPublication   `json:"publication"`
+	RecordingProviderLinks      []LibraryCatalogProviderLink `json:"recording_provider_links"`
 }
 
 type LibraryCatalogPage[T any] struct {
@@ -342,7 +345,7 @@ func (catalog *LibraryCatalog) Positions(ctx context.Context, filter LibraryCata
 	if err != nil {
 		return LibraryCatalogPage[LibraryCatalogPosition]{}, err
 	}
-	request, err := catalog.observedRequest(ctx, filter)
+	request, err := catalog.observedPositionRequest(ctx, filter)
 	if err != nil {
 		return LibraryCatalogPage[LibraryCatalogPosition]{}, err
 	}
@@ -518,7 +521,7 @@ func mapLibraryCatalogPosition(value persistence.LibraryCatalogPosition) Library
 	return LibraryCatalogPosition{ID: value.ID, LocalTrackID: value.LocalTrackID, RecordingID: value.RecordingID,
 		Release: LibraryCatalogPositionRelease{ID: value.Release.ID, Title: value.Release.Title, Artists: mapLibraryCatalogCredits(value.Release.Artists)},
 		Medium:  value.Medium, Position: value.Position, DisplayedNumber: value.DisplayedNumber, Title: value.Title, Artists: mapLibraryCatalogCredits(value.Artists),
-		ProviderDurationMS: value.ProviderDurationMS, SourceVariantCount: value.SourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: value.SelectedMediaVariantID, Publication: publication,
+		ProviderDurationMS: value.ProviderDurationMS, SourceVariantCount: value.SourceVariantCount, AvailableSourceVariantCount: value.AvailableSourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: value.SelectedMediaVariantID, Publication: publication,
 		RecordingProviderLinks: mapLibraryProviderLinks(value.RecordingProviderLinks)}
 }
 

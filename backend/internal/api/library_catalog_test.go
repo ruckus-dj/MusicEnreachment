@@ -59,6 +59,7 @@ func TestLibraryCatalogAPIEmitsConcreteModelsAndNullableFields(t *testing.T) {
 	id, trackID := uuid.New(), uuid.New()
 	release := persistence.LibraryCatalogRelease{ID: id, Title: "Album"}
 	groupDate := "1999"
+	availableSourceVariantCount := 2
 	repository := &libraryCatalogAPIRepository{
 		releases: persistence.LibraryCatalogReleasePage{Items: []persistence.LibraryCatalogReleaseItem{
 			{Kind: "library_release", LibraryRelease: &release},
@@ -67,7 +68,8 @@ func TestLibraryCatalogAPIEmitsConcreteModelsAndNullableFields(t *testing.T) {
 		positions: persistence.LibraryCatalogPositionPage{
 			Items: []persistence.LibraryCatalogPosition{{
 				ID: uuid.New(), LocalTrackID: trackID, ReleaseID: id, ReleaseTitle: "Album", Medium: 1, Position: 2, Title: "Track", Total: 44,
-				RecordingProviderLinks: []persistence.LibraryCatalogProviderLink{{ProviderCode: "musicbrainz", ProviderKey: "recording-key", Method: "manual"}},
+				AvailableSourceVariantCount: &availableSourceVariantCount,
+				RecordingProviderLinks:      []persistence.LibraryCatalogProviderLink{{ProviderCode: "musicbrainz", ProviderKey: "recording-key", Method: "manual"}},
 			}},
 			Total: 1,
 		},
@@ -97,6 +99,9 @@ func TestLibraryCatalogAPIEmitsConcreteModelsAndNullableFields(t *testing.T) {
 	}
 	if value, exists := item["audio_available"]; !exists || value != false {
 		t.Errorf("audio_available = %#v (exists %t), expected false", value, exists)
+	}
+	if value, exists := item["available_source_variant_count"]; !exists || value != float64(availableSourceVariantCount) {
+		t.Errorf("available_source_variant_count = %#v (exists %t), expected %d", value, exists, availableSourceVariantCount)
 	}
 	links, ok := item["recording_provider_links"].([]any)
 	if !ok || len(links) != 1 || links[0].(map[string]any)["provider_key"] != "recording-key" || links[0].(map[string]any)["method"] != "manual" {

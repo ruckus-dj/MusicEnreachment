@@ -74,6 +74,71 @@ func TestObserveCatalogAudioSourceAndPublication(t *testing.T) {
 	}
 }
 
+func TestObserveCatalogAudioAvailabilityCountsConfirmedSourceVariants(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "root")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, data string) (int64, int64) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size(), sourceScanMtime(info.ModTime()).UnixNano()
+	}
+	primarySize, primaryMtime := write("primary", "primary")
+	secondarySize, secondaryMtime := write("secondary", "secondary")
+	write("published", "published")
+
+	positionID, publishedPositionID, missingPositionID := uuid.New(), uuid.New(), uuid.New()
+	primaryVariant, secondaryVariant, publishedVariant, missingVariant := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	candidates := []persistence.LibraryCatalogAudioCandidate{
+		{PositionID: positionID, VariantID: primaryVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTimeNS: primaryMtime},
+		{PositionID: positionID, VariantID: primaryVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTimeNS: primaryMtime},
+		{PositionID: positionID, VariantID: secondaryVariant, RootPath: root, RelativePath: "secondary", Kind: "source", SizeBytes: secondarySize, MTimeNS: secondaryMtime},
+		{PositionID: positionID, VariantID: missingVariant, RootPath: root, RelativePath: "absent", Kind: "source"},
+		// A publication makes the position available first. The linked source
+		// variant must still be confirmed and counted.
+		{PositionID: publishedPositionID, RootPath: root, RelativePath: "published", Kind: "publication"},
+		{PositionID: publishedPositionID, VariantID: publishedVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTimeNS: primaryMtime},
+		{PositionID: missingPositionID, VariantID: missingVariant, RootPath: root, RelativePath: "absent", Kind: "source"},
+	}
+	ids, variants, err := observeCatalogAudioAvailability(context.Background(), sourcefs.NewOpener(), candidates, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || !containsPositionID(ids, positionID) || !containsPositionID(ids, publishedPositionID) {
+		t.Fatalf("available IDs = %v", ids)
+	}
+	if len(variants[positionID]) != 2 || !variants[positionID][primaryVariant] || !variants[positionID][secondaryVariant] {
+		t.Fatalf("position source variants = %v", variants[positionID])
+	}
+	if len(variants[publishedPositionID]) != 1 || !variants[publishedPositionID][publishedVariant] {
+		t.Fatalf("publication source variants = %v", variants[publishedPositionID])
+	}
+	if len(variants[missingPositionID]) != 0 {
+		t.Fatalf("missing position source variants = %v", variants[missingPositionID])
+	}
+}
+
+func containsPositionID(ids []uuid.UUID, want uuid.UUID) bool {
+	for _, id := range ids {
+		if id == want {
+			return true
+		}
+	}
+	return false
+}
+
 func TestObserveCatalogAudioUsesInventoryMtimePrecision(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "root")
 	if err := os.Mkdir(root, 0o700); err != nil {

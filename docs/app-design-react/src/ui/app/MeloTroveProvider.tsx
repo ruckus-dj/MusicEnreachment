@@ -106,6 +106,7 @@ export function bindMeloTroveRoute<Props extends object>(
   options?: {
     key?: string;
     selection?: {
+      dockSpace: boolean;
       dock?: ReactNode;
       preview?: LibrarySelectionPreviewViewProps;
     };
@@ -122,7 +123,7 @@ export function bindMeloTroveRoute<Props extends object>(
     );
     const selection = options?.selection;
     return selection ? (
-      <LibrarySelectionScreenFrame>
+      <LibrarySelectionScreenFrame dockSpace={selection.dockSpace}>
         {screen}
         {selection.dock}
         {selection.preview && (

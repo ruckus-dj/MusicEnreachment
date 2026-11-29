@@ -158,22 +158,52 @@ func TestLibraryCatalogAvailabilityFiltersForwardObservedIDs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "audio"), []byte("audio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	repository := &libraryCatalogRepositoryFixture{artist: artist, audio: []persistence.LibraryCatalogAudioCandidate{{PositionID: id, RootPath: root, RelativePath: "audio", Kind: "publication"}}}
-	_, err = NewLibraryCatalog(repository).Positions(context.Background(), LibraryCatalogFilter{Limit: 10, Availability: "available"})
+	info, err := os.Stat(filepath.Join(root, "audio"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	variantID := uuid.New()
+	releaseID := uuid.New()
+	repository := &libraryCatalogRepositoryFixture{artist: artist, audio: []persistence.LibraryCatalogAudioCandidate{
+		{PositionID: id, RootPath: root, RelativePath: "audio", Kind: "publication"},
+		{PositionID: id, VariantID: variantID, RootPath: root, RelativePath: "audio", Kind: "source", SizeBytes: info.Size(), MTimeNS: sourceScanMtime(info.ModTime()).UnixNano()},
+	}}
+	catalog := NewLibraryCatalog(repository)
+	// The general catalogue only needs position-level availability and keeps the
+	// historical early stop without collecting source variant identities.
+	_, err = catalog.Positions(context.Background(), LibraryCatalogFilter{Limit: 10, Availability: "available"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if repository.request.Availability != "available" || len(repository.request.AvailablePositionIDs) != 1 || repository.request.AvailablePositionIDs[0] != id {
 		t.Fatalf("forwarded request = %#v", repository.request)
 	}
-	// Artist detail derives its availability count from the complete observed ID set.
-	repository.audio = []persistence.LibraryCatalogAudioCandidate{{PositionID: id, RootPath: root, RelativePath: "audio", Kind: "publication"}}
-	result, err := NewLibraryCatalog(repository).Artist(context.Background(), artistID)
+	if repository.request.AvailableSourceVariantIDs != nil {
+		t.Fatalf("general catalogue collected source variants = %#v", repository.request.AvailableSourceVariantIDs)
+	}
+	// Release-scoped position pages (artist expanded editions) expose the
+	// optional confirmed source variant count.
+	_, err = catalog.Positions(context.Background(), LibraryCatalogFilter{Limit: 10, Availability: "available", ReleaseID: &releaseID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repository.request.AvailablePositionIDs) != 1 || repository.request.AvailablePositionIDs[0] != id {
+		t.Fatalf("release-scoped forwarded request = %#v", repository.request)
+	}
+	if len(repository.request.AvailableSourceVariantIDs[id]) != 1 || !repository.request.AvailableSourceVariantIDs[id][variantID] {
+		t.Fatalf("forwarded source variants = %#v", repository.request.AvailableSourceVariantIDs)
+	}
+	// Artist detail derives its availability count from the complete observed ID set
+	// and keeps the historical position-level observer without variant collection.
+	result, err := catalog.Artist(context.Background(), artistID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.AvailablePositionCount != 1 {
 		t.Fatalf("available count = %d", result.AvailablePositionCount)
+	}
+	if repository.request.AvailableSourceVariantIDs != nil {
+		t.Fatalf("artist detail collected source variants = %#v", repository.request.AvailableSourceVariantIDs)
 	}
 }
 
