@@ -27,6 +27,10 @@ import {
 } from "../../ui/features/library/libraryDetailRoute";
 import { isUuid, libraryArtistRouteHref } from "./libraryRoute";
 import { useMissingReleaseGroupEditions } from "./MissingReleaseGroupRow";
+import {
+  musicBrainzProviderHref,
+  useMusicBrainzBaseURL,
+} from "./musicBrainzLinks";
 import { exactMusicBrainzReleaseArtworkURL } from "./providerArtwork";
 import type { LibrarySelectionScope } from "./useLibrarySelection";
 
@@ -89,6 +93,7 @@ function releaseGroupArtwork(group: MissingReleaseGroupSummary | undefined) {
 function albumEntry(
   item: LibraryReleaseItem,
   selectionControl: SelectionControl,
+  musicBrainzBaseURL: string,
 ): AlbumEntry | null {
   const release = item.library_release;
   const group = item.missing_release_group;
@@ -119,6 +124,18 @@ function albumEntry(
       providerPositionCount: release?.counts.provider_position_count ?? null,
       publishedCount: release?.counts.published_position_count ?? null,
       provider: musicbrainz ? "musicbrainz" : "local",
+      providerHref: release
+        ? musicBrainzProviderHref(
+            musicBrainzBaseURL,
+            "release",
+            release.provider_links,
+          )
+        : musicBrainzProviderHref(musicBrainzBaseURL, "release-group", [
+            {
+              provider_code: group?.provider_code ?? "",
+              provider_key: group?.provider_key ?? "",
+            },
+          ]),
       coverSrc:
         release && coverGeneration
           ? getGetLibraryReleaseCoverThumbnailUrl(release.id, coverGeneration)
@@ -215,11 +232,12 @@ export function ProductionLibraryAlbumRowsProvider({
   children: ReactNode;
 }) {
   const data = useContext(AlbumRowsDataContext);
+  const musicBrainzBaseURL = useMusicBrainzBaseURL();
   if (!data) throw new Error("missing library album rows data");
   const { items, selectionControl } = data;
   const [expanded, setExpanded] = useState<string | null>(null);
   const entries = items.flatMap((item) => {
-    const entry = albumEntry(item, selectionControl);
+    const entry = albumEntry(item, selectionControl, musicBrainzBaseURL);
     return entry ? [entry] : [];
   });
   const expandedEntry =

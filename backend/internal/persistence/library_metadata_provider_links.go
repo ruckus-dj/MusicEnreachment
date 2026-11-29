@@ -15,14 +15,51 @@ import (
 // readProviderRecordingLinks reads exact local-recording provider bindings. A
 // recording link is never inferred from a release or track binding.
 func readProviderRecordingLinks(ctx context.Context, tx bun.Tx, recordingID uuid.UUID) ([]LibraryCatalogProviderLink, error) {
-	links := make([]LibraryCatalogProviderLink, 0)
-	if err := tx.NewRaw(`SELECT provider.code AS provider_code,projection.provider_key,binding.method
+	links, err := readProviderRecordingLinksBatch(ctx, tx, []uuid.UUID{recordingID})
+	if err != nil {
+		return nil, err
+	}
+	if result, ok := links[recordingID]; ok {
+		return result, nil
+	}
+	return []LibraryCatalogProviderLink{}, nil
+}
+
+// readProviderRecordingLinksBatch reads exact local-recording provider bindings
+// for many recordings in one query. Each requested recording maps to a non-nil
+// slice ordered by provider code and projection key. A recording link is never
+// inferred from a release, track or native identity.
+func readProviderRecordingLinksBatch(ctx context.Context, tx bun.IDB, recordingIDs []uuid.UUID) (map[uuid.UUID][]LibraryCatalogProviderLink, error) {
+	links := make(map[uuid.UUID][]LibraryCatalogProviderLink, len(recordingIDs))
+	ids := make([]uuid.UUID, 0, len(recordingIDs))
+	for _, id := range recordingIDs {
+		if id == uuid.Nil {
+			continue
+		}
+		if _, exists := links[id]; exists {
+			continue
+		}
+		links[id] = make([]LibraryCatalogProviderLink, 0)
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return links, nil
+	}
+	type row struct {
+		RecordingID uuid.UUID `bun:"local_recording_id,type:uuid"`
+		LibraryCatalogProviderLink
+	}
+	var rows []row
+	if err := tx.NewRaw(`SELECT binding.local_recording_id,provider.code AS provider_code,projection.provider_key,binding.method
 		FROM provider_local_recording binding
 		JOIN provider_recording projection ON projection.id=binding.provider_recording_id AND projection.provider_id=binding.provider_id
 		JOIN provider ON provider.id=binding.provider_id
-		WHERE binding.local_recording_id=?
-		ORDER BY provider.code,projection.provider_key`, recordingID).Scan(ctx, &links); err != nil {
+		WHERE binding.local_recording_id IN (?)
+		ORDER BY binding.local_recording_id,provider.code,projection.provider_key`, bun.List(ids)).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("read library recording provider links: %w", err)
+	}
+	for _, value := range rows {
+		links[value.RecordingID] = append(links[value.RecordingID], value.LibraryCatalogProviderLink)
 	}
 	return links, nil
 }

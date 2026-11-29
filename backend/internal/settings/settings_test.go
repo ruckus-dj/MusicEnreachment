@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -455,14 +456,52 @@ func TestMusicBrainzConfigValidation(t *testing.T) {
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "invalid-url"); err == nil {
 		t.Fatal("accepted invalid self-hosted URL")
 	}
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://mb.example.com/ws/2"); err == nil {
+		t.Fatal("accepted API path in self-hosted website URL")
+	}
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://mb.example.com/music/ws/2/"); err == nil {
+		t.Fatal("accepted API path in self-hosted website path prefix")
+	}
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://mb.example.com/ws/2/legacy"); err == nil {
+		t.Fatal("accepted API segment inside self-hosted website path")
+	}
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://mb.example.com?"); err == nil {
+		t.Fatal("accepted empty query in self-hosted website URL")
+	}
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://mb.example.com/#"); err == nil {
+		t.Fatal("accepted empty fragment in self-hosted website URL")
+	}
 
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://mb.example.com"); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://mb.example.com/musicbrainz"); err != nil {
 		t.Fatalf("set self-hosted mode: %v", err)
 	}
 
 	config, err = registry.GetMusicBrainzConfig(ctx)
-	if err != nil || config.Mode != "self-hosted" || config.BaseURL != "https://mb.example.com" {
+	if err != nil || config.Mode != "self-hosted" || config.BaseURL != "https://mb.example.com/musicbrainz" {
 		t.Fatalf("self-hosted config: %+v, %v", config, err)
+	}
+}
+
+func TestMusicBrainzConfigReadsLegacyAPIPathForCorrection(t *testing.T) {
+	store := newMemoryStore()
+	store.data[settings.MusicBrainzModeKey] = "self-hosted"
+	store.data[settings.MusicBrainzBaseURLKey] = "https://mb.example.com/ws/2"
+	store.data[settings.MusicBrainzConfigIdentityKey] = uuid.NewString()
+	registry := settings.New(store, nil)
+
+	config, err := registry.GetMusicBrainzConfig(context.Background())
+	if err != nil {
+		t.Fatalf("legacy saved value was unreadable: %v", err)
+	}
+	if config.BaseURL != "https://mb.example.com/ws/2" {
+		t.Fatalf("legacy saved value = %q, want it exposed for correction", config.BaseURL)
+	}
+	runtimeSettings, err := registry.ReadRuntimeSettings(context.Background())
+	if err != nil {
+		t.Fatalf("legacy saved value broke the runtime settings snapshot: %v", err)
+	}
+	if runtimeSettings.MusicBrainzBaseURL != "https://mb.example.com/ws/2" {
+		t.Fatalf("runtime snapshot value = %q, want the saved value exposed for correction", runtimeSettings.MusicBrainzBaseURL)
 	}
 }
 

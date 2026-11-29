@@ -142,7 +142,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	}))
 	defer server.Close()
 	registry := settings.New(persistence.NewSettingsRepository(fixture.db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/ws/2"); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
 		t.Fatalf("save provider config: %v", err)
 	}
 	config, err := registry.GetMusicBrainzConfig(ctx)
@@ -150,7 +150,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		t.Fatalf("read provider config: %v", err)
 	}
 	cache := persistence.NewProviderCacheRepository(fixture.db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, config.BaseURL, config.Identity)
+	source, err := cache.ResolveMusicBrainzSource(ctx, musicbrainz.APIEndpoint(config.BaseURL), config.Identity)
 	if err != nil {
 		t.Fatalf("resolve provider source: %v", err)
 	}

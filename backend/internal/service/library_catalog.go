@@ -196,6 +196,7 @@ type LibraryCatalogPosition struct {
 	AudioAvailable         bool                          `json:"audio_available"`
 	SelectedMediaVariantID *uuid.UUID                    `json:"selected_media_variant_id"`
 	Publication            *LibraryCatalogPublication    `json:"publication"`
+	RecordingProviderLinks []LibraryCatalogProviderLink  `json:"recording_provider_links"`
 }
 
 type LibraryCatalogPage[T any] struct {
@@ -517,7 +518,8 @@ func mapLibraryCatalogPosition(value persistence.LibraryCatalogPosition) Library
 	return LibraryCatalogPosition{ID: value.ID, LocalTrackID: value.LocalTrackID, RecordingID: value.RecordingID,
 		Release: LibraryCatalogPositionRelease{ID: value.Release.ID, Title: value.Release.Title, Artists: mapLibraryCatalogCredits(value.Release.Artists)},
 		Medium:  value.Medium, Position: value.Position, DisplayedNumber: value.DisplayedNumber, Title: value.Title, Artists: mapLibraryCatalogCredits(value.Artists),
-		ProviderDurationMS: value.ProviderDurationMS, SourceVariantCount: value.SourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: value.SelectedMediaVariantID, Publication: publication}
+		ProviderDurationMS: value.ProviderDurationMS, SourceVariantCount: value.SourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: value.SelectedMediaVariantID, Publication: publication,
+		RecordingProviderLinks: mapLibraryProviderLinks(value.RecordingProviderLinks)}
 }
 
 func nonNilCatalogStrings(values []string) []string {

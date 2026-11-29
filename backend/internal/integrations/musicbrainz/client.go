@@ -3,6 +3,7 @@ package musicbrainz
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,10 +13,64 @@ import (
 )
 
 const (
-	OfficialEndpoint = "https://musicbrainz.org/ws/2"
+	// OfficialWebsite is the public MusicBrainz website address. Saved
+	// self-hosted addresses follow the same shape: an HTTP(S) origin with an
+	// optional path prefix, never the /ws/2 API segment.
+	OfficialWebsite = "https://musicbrainz.org"
+	// OfficialEndpoint is the public MusicBrainz JSON API base.
+	OfficialEndpoint = OfficialWebsite + "/ws/2"
 	RequestTimeout   = 10 * time.Second
 	MaxResponseSize  = 1 << 20
 )
+
+// APIEndpoint derives the MusicBrainz JSON API base from a saved website
+// address. The /ws/2 segment belongs only to HTTP calls, so it is appended here
+// rather than persisted. The website address is validated with the same rules
+// as saved settings; an invalid value yields an empty endpoint so callers never
+// transport to a doubled or malformed path.
+func APIEndpoint(websiteBaseURL string) string {
+	base := strings.TrimSpace(websiteBaseURL)
+	if ValidateWebsiteBaseURL(base) != nil {
+		return ""
+	}
+	return strings.TrimRight(base, "/") + "/ws/2"
+}
+
+var (
+	errWebsiteBaseURL        = errors.New("invalid base URL: must be HTTP or HTTPS")
+	errWebsiteBaseURLAPIPath = errors.New("invalid base URL: must be the website address without /ws/2")
+)
+
+// ValidateWebsiteBaseURL enforces the saved provider address shape: an HTTP(S)
+// origin with an optional path prefix. Query and fragment markers are rejected
+// even when empty, and the /ws/2 API segment is not allowed in the path.
+// The API segment belongs to HTTP calls so a saved value cannot double it.
+func ValidateWebsiteBaseURL(value string) error {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#\\") {
+		return errWebsiteBaseURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" || parsed.User != nil {
+		return errWebsiteBaseURL
+	}
+	if websiteBaseURLHasAPIPath(parsed.Path) {
+		return errWebsiteBaseURLAPIPath
+	}
+	return nil
+}
+
+func websiteBaseURLHasAPIPath(path string) bool {
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	for index := 0; index+1 < len(segments); index++ {
+		if strings.EqualFold(segments[index], "ws") && segments[index+1] == "2" {
+			return true
+		}
+	}
+	return false
+}
 
 type CheckResult struct {
 	Success bool
@@ -63,11 +118,10 @@ func (c *Client) CheckConnectivity(ctx context.Context, mode, baseURL string) Ch
 		if baseURL == "" {
 			return CheckResult{Success: false, Error: "self-hosted mode requires base URL"}
 		}
-		parsed, err := url.Parse(baseURL)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-			return CheckResult{Success: false, Error: "invalid base URL: must be HTTP or HTTPS"}
+		if err := ValidateWebsiteBaseURL(baseURL); err != nil {
+			return CheckResult{Success: false, Error: err.Error()}
 		}
-		endpoint = strings.TrimSuffix(baseURL, "/")
+		endpoint = APIEndpoint(baseURL)
 	}
 
 	checkURL := fmt.Sprintf("%s/artist/5b11f4ce-a62d-471e-81fc-a69a8278c7da?fmt=json", endpoint)

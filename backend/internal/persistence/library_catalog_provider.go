@@ -8,11 +8,10 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/uptrace/bun"
 )
-
-const libraryCatalogMusicBrainzEndpoint = "https://musicbrainz.org/ws/2"
 
 type catalogProviderSource struct {
 	ID                    uuid.UUID `bun:"id,type:uuid"`
@@ -142,6 +141,32 @@ func enrichLibraryCatalogPositionProvider(ctx context.Context, tx bun.Tx, rows [
 	return nil
 }
 
+// enrichLibraryCatalogPositionRecordingLinks attaches exact local-recording
+// provider bindings to each selected position. It never infers a recording link
+// from the position's local track, provider track or native identifiers.
+func enrichLibraryCatalogPositionRecordingLinks(ctx context.Context, tx bun.Tx, rows []LibraryCatalogPosition) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	recordingIDs := make([]uuid.UUID, 0, len(rows))
+	for i := range rows {
+		rows[i].RecordingProviderLinks = make([]LibraryCatalogProviderLink, 0)
+		if rows[i].RecordingID != nil {
+			recordingIDs = append(recordingIDs, *rows[i].RecordingID)
+		}
+	}
+	links, err := readProviderRecordingLinksBatch(ctx, tx, recordingIDs)
+	if err != nil {
+		return err
+	}
+	for i := range rows {
+		if recordingID := rows[i].RecordingID; recordingID != nil {
+			rows[i].RecordingProviderLinks = append(rows[i].RecordingProviderLinks, links[*recordingID]...)
+		}
+	}
+	return nil
+}
+
 func catalogMusicBrainzSource(ctx context.Context, tx bun.IDB) (catalogProviderSource, bool, error) {
 	var config struct {
 		Mode     string `bun:"mode"`
@@ -157,9 +182,9 @@ func catalogMusicBrainzSource(ctx context.Context, tx bun.IDB) (catalogProviderS
 		}
 		return catalogProviderSource{}, false, fmt.Errorf("read configured MusicBrainz source: %w", err)
 	}
-	endpoint := config.BaseURL
+	endpoint := musicbrainz.APIEndpoint(config.BaseURL)
 	if config.Mode == "public" {
-		endpoint = libraryCatalogMusicBrainzEndpoint
+		endpoint = musicbrainz.OfficialEndpoint
 	}
 	if config.Identity == "" || endpoint == "" {
 		return catalogProviderSource{}, false, nil

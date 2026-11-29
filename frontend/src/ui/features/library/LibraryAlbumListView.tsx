@@ -17,6 +17,7 @@ import {
   LibraryMissingEditionView,
   type LibraryMissingEditionViewProps,
 } from "./LibraryMissingEditionView";
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
 /**
  * Plain selection state supplied by a host. The view owns the checkbox markup
@@ -68,6 +69,8 @@ export interface LibraryAlbumRow {
   /** Local coverage may have a different denominator than cached audio totals. */
   publicationCoverage?: { total: number; complete: boolean };
   provider: "musicbrainz" | "local";
+  /** Provider release/group page supplied by the host; absent hides the link. */
+  providerHref?: string | null;
   /**
    * Cover thumbnail URL supplied by the host. The shared artwork tile
    * shows the title initial when this is absent or the image fails to load.
@@ -143,11 +146,17 @@ const widths = [
   "w-[11%]",
 ];
 const tableClass =
-  "w-full table-fixed border-separate border-spacing-0 text-sm wrap-anywhere [font-variant-numeric:tabular-nums] [&_.react-aria-Column]:border-b [&_.react-aria-Column]:border-[var(--line)] [&_.react-aria-Column]:bg-[var(--raised)] [&_.react-aria-Column]:px-4 [&_.react-aria-Column]:py-2.5 [&_.react-aria-Column]:text-left [&_.react-aria-Column]:text-xs [&_.react-aria-Column]:font-medium [&_.react-aria-Column]:text-[var(--muted)] [&_.react-aria-Row]:bg-[var(--surface)] [&_.react-aria-Row:hover]:bg-[var(--raised)] [&_.react-aria-Row+.react-aria-Row_.react-aria-Cell]:border-t [&_.react-aria-Row+.react-aria-Row_.react-aria-Cell]:border-[var(--line)] [&_.react-aria-Cell]:px-4 [&_.react-aria-Cell]:py-3 [&_.react-aria-Cell]:align-middle [&_.react-aria-Cell:first-child]:px-0";
+  "w-full table-fixed border-separate border-spacing-0 text-sm wrap-anywhere [font-variant-numeric:tabular-nums] [&_.react-aria-Column]:border-b [&_.react-aria-Column]:border-[var(--line)] [&_.react-aria-Column]:bg-[var(--raised)] [&_.react-aria-Column]:px-1.5 [&_.react-aria-Column]:py-2.5 [&_.react-aria-Column]:text-left [&_.react-aria-Column]:text-xs [&_.react-aria-Column]:font-medium [&_.react-aria-Column]:text-[var(--muted)] [&_.react-aria-Row]:bg-[var(--surface)] [&_.react-aria-Row:hover]:bg-[var(--raised)] [&_.react-aria-Row+.react-aria-Row_.react-aria-Cell]:border-t [&_.react-aria-Row+.react-aria-Row_.react-aria-Cell]:border-[var(--line)] [&_.react-aria-Cell]:px-1.5 [&_.react-aria-Cell]:py-3 [&_.react-aria-Cell]:align-middle [&_.react-aria-Cell:first-child]:px-0 min-[1200px]:[&_.react-aria-Column]:px-4 min-[1200px]:[&_.react-aria-Cell]:px-4";
 const detailClass =
   "min-w-0 rounded-lg border border-[var(--line)] bg-[var(--raised)]";
 const cardClass =
   "grid min-w-0 gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4 text-sm wrap-anywhere";
+const mobileAlbumClass =
+  "min-w-0 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)] text-sm wrap-anywhere";
+const mobileMediaClass =
+  "relative isolate h-40 w-full overflow-hidden bg-[linear-gradient(to_bottom,color-mix(in_srgb,#a9765a_10%,var(--raised)),var(--surface))]";
+const albumWashClass =
+  "pointer-events-none absolute -inset-x-1.5 -inset-y-1.5 rounded-lg bg-[linear-gradient(100deg,color-mix(in_srgb,#a9765a_8%,transparent),transparent_64%)]";
 const subClass = "block text-xs text-[var(--muted)]";
 const linkClass = "font-medium text-[var(--accent-strong)] hover:underline";
 const expanderClass =
@@ -222,11 +231,24 @@ function albumTitle(album: LibraryAlbumRow, text: Text) {
   return album.title || text.untitled;
 }
 
-function AlbumArtwork({ album, text }: { album: LibraryAlbumRow; text: Text }) {
+function AlbumArtwork({
+  album,
+  text,
+  size = "row",
+  backdrop = false,
+}: {
+  album: LibraryAlbumRow;
+  text: Text;
+  size?: "row" | "hero";
+  backdrop?: boolean;
+}) {
   return (
     <LibraryEditionArtwork
       title={albumTitle(album, text)}
       imageSrc={album.coverSrc ?? undefined}
+      size={size}
+      fit="contain"
+      backdrop={backdrop}
     />
   );
 }
@@ -318,7 +340,11 @@ function publicationField(album: LibraryAlbumRow, text: Text) {
   );
 }
 
-function fields(album: LibraryAlbumRow, text: Text) {
+function fields(
+  album: LibraryAlbumRow,
+  text: Text,
+  locale: LibraryAlbumListViewProps["locale"],
+) {
   return [
     albumArtist(album, text),
     editionField(album),
@@ -326,14 +352,20 @@ function fields(album: LibraryAlbumRow, text: Text) {
     album.sourceCount ?? "—",
     audioField(album, text),
     publicationField(album, text),
-    album.provider === "musicbrainz" ? (
-      <span key="provider" className="whitespace-nowrap">
-        MusicBrainz
+    album.providerHref ? (
+      <MusicBrainzSourceLink
+        key="provider"
+        href={album.providerHref}
+        locale={locale}
+      />
+    ) : album.provider === "musicbrainz" ? (
+      <span key="provider">
+        Music
+        <wbr />
+        Brainz
       </span>
     ) : (
-      <span key="provider" className="whitespace-nowrap">
-        {text.local}
-      </span>
+      <span key="provider">{text.local}</span>
     ),
   ];
 }
@@ -516,28 +548,38 @@ export function LibraryAlbumListView({
           </div>
         )}
         {albums.map((album) => (
-          <article className={cardClass} key={album.id}>
-            <div className="flex min-w-0 items-start gap-2">
-              {checkbox(album)}
-              <AlbumArtwork album={album} text={text} />
-              <div className="min-w-0">{heading(album)}</div>
+          <article className={mobileAlbumClass} key={album.id}>
+            <div className={mobileMediaClass}>
+              <div className="flex h-full items-center justify-center px-4">
+                <AlbumArtwork album={album} text={text} size="hero" backdrop />
+              </div>
+              {album.selection && (
+                <span className="absolute right-3 top-3 z-[2] grid place-items-center rounded-lg border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-[0_1px_2px_rgb(0_0_0/0.16)]">
+                  {checkbox(album)}
+                </span>
+              )}
             </div>
-            <dl className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-3 gap-y-1">
-              {fields(album, text).map((field, index) => (
-                <div className="contents" key={headings[index + 2]}>
-                  <dt className="text-[var(--muted)]">{headings[index + 2]}</dt>
-                  <dd>{field}</dd>
-                </div>
-              ))}
-            </dl>
-            {expandedId === album.id && expandedDetail && (
-              <AlbumDetail
-                detail={expandedDetail}
-                text={text}
-                locale={locale}
-                mobile
-              />
-            )}
+            <div className="grid min-w-0 gap-2.5 p-4 pt-3">
+              <div className="min-w-0">{heading(album)}</div>
+              <dl className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-3 gap-y-1">
+                {fields(album, text, locale).map((field, index) => (
+                  <div className="contents" key={headings[index + 2]}>
+                    <dt className="text-[var(--muted)]">
+                      {headings[index + 2]}
+                    </dt>
+                    <dd>{field}</dd>
+                  </div>
+                ))}
+              </dl>
+              {expandedId === album.id && expandedDetail && (
+                <AlbumDetail
+                  detail={expandedDetail}
+                  text={text}
+                  locale={locale}
+                  mobile
+                />
+              )}
+            </div>
           </article>
         ))}
       </div>
@@ -598,14 +640,15 @@ export function LibraryAlbumListView({
                 >
                   <Cell className={selectColumn}>{checkbox(album)}</Cell>
                   <Cell>
-                    <div className="flex min-w-0 items-center gap-3">
-                      <AlbumArtwork album={album} text={text} />
-                      <div className="grid min-w-0 gap-0.5">
+                    <div className="relative flex min-w-0 flex-col items-start gap-2 min-[1200px]:flex-row min-[1200px]:items-center min-[1200px]:gap-3">
+                      <span aria-hidden="true" className={albumWashClass} />
+                      <AlbumArtwork album={album} text={text} size="row" />
+                      <div className="relative grid min-w-0 gap-0.5">
                         {heading(album)}
                       </div>
                     </div>
                   </Cell>
-                  {fields(album, text).map((field, index) => (
+                  {fields(album, text, locale).map((field, index) => (
                     <Cell key={headings[index + 2]}>{field}</Cell>
                   ))}
                 </Row>

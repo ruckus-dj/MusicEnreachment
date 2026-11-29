@@ -470,6 +470,38 @@ describe("SettingsScreen", () => {
     ).toBe("not-a-number");
   });
 
+  it("rejects an API path in a self-hosted MusicBrainz website address", async () => {
+    server.use(
+      http.get("/api/settings", () =>
+        json({
+          ...settings,
+          settings: {
+            ...settings.settings,
+            musicbrainz_mode: "self-hosted",
+            musicbrainz_base_url: "https://saved.musicbrainz.test",
+          },
+        }),
+      ),
+    );
+
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    const field = await screen.findByRole("textbox", {
+      name: "Базовый URL MusicBrainz",
+    });
+    fireEvent.change(field, {
+      target: { value: "https://saved.musicbrainz.test/music/ws/2" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(
+      await screen.findByText(
+        "Сначала задайте корректный базовый URL MusicBrainz.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("loads the staged work directory independently of the output directory", async () => {
     const workDirectory = "/srv/staging-work";
     server.use(

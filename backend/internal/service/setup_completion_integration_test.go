@@ -94,7 +94,7 @@ func TestInitialOutputResetDirectoriesDoNotBlockSetupCompletion(t *testing.T) {
 	defer server.Close()
 
 	ctx := t.Context()
-	setup, registry, catalog := completionFixture(t, database, server.URL+"/ws/2", time.Now)
+	setup, registry, catalog := completionFixture(t, database, server.URL, time.Now)
 	state, err := setup.State(ctx)
 	if err != nil || !state.ConfigurationHealth.Healthy {
 		t.Fatalf("initial output reset made configuration unhealthy: %#v, %v", state.ConfigurationHealth, err)

@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import { type ReactElement, useId, useState } from "react";
 import { Checkbox } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
 import { AppIcon } from "../../components/AppIcon";
@@ -14,14 +14,18 @@ import {
   LibraryPrimaryArtistControl,
   type LibraryPrimaryArtistModel,
 } from "./LibraryPrimaryArtistControl";
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 import {
   ReleaseMetadataEditorOutlet,
   type ReleaseMetadataEditorSource,
 } from "./metadata/ReleaseMetadataEditorOutlet";
 import {
+  ReleaseCoverEditorDialog,
   ReleaseCoverEditorOutlet,
   type ReleaseCoverEditorSource,
+  ReleaseCoverEditorTrigger,
 } from "./ReleaseCoverEditorOutlet";
+import { ReleasePublicationPreviewDialog } from "./ReleasePublicationPreviewDialog";
 
 export type ReleaseOverviewSelection = {
   isSelected: boolean;
@@ -39,6 +43,8 @@ export type ReleaseOverviewHeading = {
   catalog?: string | null;
   /** Provider attribution text, already resolved by the host. */
   providerText?: string | null;
+  /** Exact provider page for the release, when the host can validate it. */
+  providerHref?: string | null;
   palette?: string;
   artwork: {
     imageSrc?: string;
@@ -83,12 +89,11 @@ type ReleaseOverviewContent = {
   unassignedTracks?: readonly LibraryArtistReleaseTrackRow[];
   /** Narrow slots for the existing management actors. */
   metadataEditor?: ReleaseMetadataEditorSource;
-  /** Whether the retained metadata editor is on the active surface. */
   publication?: ReactElement;
   deletion?: ReactElement;
-  /** Real-only release cover management; not bound by the prototype. */
+  /** Release cover management; the shell binds the trigger and dialog. */
   cover?: ReleaseCoverEditorSource;
-  /** Real-only provider refresh; not bound by the prototype. */
+  /** Provider refresh and extra management, inside the collapsed details. */
   providerRefresh?: ReactElement;
   primaryArtist?: LibraryPrimaryArtistModel;
   primaryArtistResolution?: {
@@ -101,6 +106,7 @@ type ReleaseOverviewContent = {
 export type ReleaseOverviewViewProps = {
   locale: Locale;
   libraryHref: string;
+  /** Whether the retained metadata editor is on the active surface. */
   metadataEditorVisible?: boolean;
 } & (
   | {
@@ -124,6 +130,12 @@ const selectionBox =
 const sectionHeading = "m-0 text-base leading-[22px] font-[650] wrap-anywhere";
 const subHeading = "m-0 text-sm font-semibold wrap-anywhere";
 const meta = "m-0 text-sm text-[var(--muted)] wrap-anywhere";
+const detailsClass =
+  "min-w-0 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)]";
+const detailsTriggerClass =
+  "flex w-full cursor-pointer items-center justify-between gap-3 bg-transparent px-4 py-3 text-left font-medium text-[var(--ink)] hover:bg-[var(--raised)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:-outline-offset-2 pointer-coarse:min-h-11";
+const detailsPanelClass =
+  "grid min-w-0 gap-4 border-t border-[var(--line)] p-4";
 
 /**
  * Copy that belongs to the exact release destination only. The paired
@@ -136,12 +148,12 @@ const exactReleaseCopy = {
     backToArtist: "Artist",
     releaseArtists: "Release artists",
     releaseMedia: "Media and positions",
+    details: "Details",
     medium: "Medium",
     mediaUntitled: "Untitled",
     mediaUnspecified: "Not specified",
     mediaPositionsUnspecified: "No positions specified",
     mediaNotSaved: "Media information has not been saved.",
-    releasePositions: "Release positions:",
     positionsWithoutMedia: "Positions without saved media information:",
   },
   ru: {
@@ -150,12 +162,12 @@ const exactReleaseCopy = {
     backToArtist: "К артисту",
     releaseArtists: "Исполнители релиза",
     releaseMedia: "Носители и позиции",
+    details: "Сведения",
     medium: "Носитель",
     mediaUntitled: "Без названия",
     mediaUnspecified: "Не указан",
     mediaPositionsUnspecified: "Позиции не указаны",
     mediaNotSaved: "Сведения о носителях не сохранены.",
-    releasePositions: "Позиции релиза:",
     positionsWithoutMedia: "Позиции без сведений о носителе:",
   },
 } as const;
@@ -177,7 +189,7 @@ function CreditList({
   credits: readonly ReleaseOverviewCredit[];
 }) {
   const m = (key: CatalogueMessage) => catalogueMessage(locale, key);
-  if (!credits.length) return <p className={meta}>{m("notSpecified")}</p>;
+  if (!credits.length) return <span className={meta}>{m("notSpecified")}</span>;
   const occurrences = new Map<string, number>();
   const keyedCredits = credits.map((credit) => {
     const identity = JSON.stringify(credit);
@@ -186,12 +198,12 @@ function CreditList({
     return { credit, key: `${identity}:${occurrence}` };
   });
   return (
-    <ul className="my-1 flex list-none flex-wrap gap-x-4 gap-y-2 p-0">
+    <ul className="m-0 flex list-none flex-wrap items-baseline gap-x-3 gap-y-1 p-0">
       {keyedCredits.map(({ credit, key }, index) => (
-        <li key={key}>
+        <li key={key} className="min-w-0">
           {credit.href ? (
             <a
-              className="text-[var(--accent)] hover:underline"
+              className="text-[var(--accent-strong)] underline-offset-2 hover:underline"
               href={credit.href}
             >
               {credit.name}
@@ -213,16 +225,19 @@ function CreditList({
 }
 
 /**
- * Copy-ready focused release composition. The host resolves all release facts,
+ * Copy-ready focused release composition. The host resolves release facts,
  * selection and workflow state; management editors and publication/deletion
- * dialogs cross the boundary as narrow element slots. Cover and provider
- * refresh remain real-only capabilities, deliberately unbound here.
+ * dialogs cross the boundary as narrow element slots. The artwork is the cover
+ * editor trigger, tracks stay immediately available, and metadata plus
+ * provider refinement live in one collapsed details disclosure.
  */
 export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
   const { locale, libraryHref } = props;
   const m = (key: CatalogueMessage, values?: Record<string, string | number>) =>
     catalogueMessage(locale, key, values);
   const t = (key: ExactReleaseMessage) => exactReleaseCopy[locale][key];
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const detailsPanelId = useId();
 
   if (props.heading === null) {
     const { unavailable } = props;
@@ -277,9 +292,25 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
   const selected = Boolean(selection?.isSelected);
   const mixed = Boolean(selection?.isIndeterminate);
   const duration = totalDuration(heading.durationSeconds, m("durationUnknown"));
+  const hasArtwork = Boolean(heading.artwork.imageSrc);
+  const hasDetails = Boolean(metadataEditor || providerRefresh || deletion);
+  const publicationCount = publication
+    ? new Set(
+        [
+          ...media.flatMap((medium) => medium.tracks),
+          ...(fallbackTracks ?? []),
+          ...(unassignedTracks ?? []),
+        ]
+          .filter((track) => track.selection?.isSelected)
+          .map((track) => track.id),
+      ).size
+    : 0;
 
-  return (
-    <section className={catalogueStyles.object} aria-labelledby="release-title">
+  const content = (
+    <section
+      className={`${catalogueStyles.object} ${publicationCount ? "pb-24" : ""}`}
+      aria-labelledby="release-title"
+    >
       <nav className={catalogueStyles.heroBack} aria-label={m("navigation")}>
         <a href={libraryHref}>{m("backToLibrary")}</a>
         {artistHref && (
@@ -290,13 +321,37 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
         )}
       </nav>
       <header className="grid min-w-0 gap-3 border-b border-[var(--line)] pb-4">
-        <div className="flex min-w-0 items-center gap-[13px] max-[600px]:gap-[9px]">
-          <LibraryEditionArtwork
-            title={heading.title}
-            palette={heading.palette}
-            imageSrc={heading.artwork.imageSrc}
-            imageAlt={heading.artwork.imageAlt}
-          />
+        <div
+          className={
+            hasArtwork
+              ? "grid min-w-0 items-center gap-4 sm:grid-cols-[160px_minmax(0,1fr)] sm:gap-5"
+              : "flex min-w-0 items-center gap-3"
+          }
+        >
+          {cover ? (
+            <ReleaseCoverEditorTrigger
+              locale={locale}
+              title={heading.title}
+              palette={heading.palette}
+              artwork={heading.artwork}
+              size={hasArtwork ? "feature" : "compact"}
+              fit={hasArtwork ? "contain" : "cover"}
+            />
+          ) : hasArtwork ? (
+            <LibraryEditionArtwork
+              title={heading.title}
+              palette={heading.palette}
+              imageSrc={heading.artwork.imageSrc}
+              imageAlt={heading.artwork.imageAlt}
+              size="feature"
+              fit="contain"
+            />
+          ) : (
+            <LibraryEditionArtwork
+              title={heading.title}
+              palette={heading.palette}
+            />
+          )}
           <div className="grid min-w-0 gap-1 wrap-anywhere">
             <h1
               id="release-title"
@@ -317,9 +372,18 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
                 {heading.label || "—"} · {heading.catalog || "—"}
               </p>
             )}
-            {heading.providerText && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 text-sm">
+              <span className="text-[var(--muted)]">{t("releaseArtists")}</span>
+              <CreditList locale={locale} credits={credentials} />
+            </div>
+            {heading.providerHref ? (
+              <MusicBrainzSourceLink
+                href={heading.providerHref}
+                locale={locale}
+              />
+            ) : heading.providerText ? (
               <p className={meta}>{heading.providerText}</p>
-            )}
+            ) : null}
             <p className={meta}>
               {formatter.format(heading.counts.positions)} {m("positionsCount")}{" "}
               · {formatter.format(heading.counts.published)}{" "}
@@ -330,58 +394,31 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
             </p>
           </div>
         </div>
-        {(selection || deletion) && (
-          <div className="flex flex-wrap items-center gap-2">
-            {selection && (
-              <Checkbox
-                aria-label={m("selectAllEditionPositions")}
-                className={selectionClass}
-                isSelected={selected}
-                isIndeterminate={mixed}
-                isDisabled={selection.isDisabled || !selection.onChange}
-                onChange={selection.onChange}
-              >
-                <span aria-hidden="true" className={selectionBox}>
-                  {selected ? (
-                    <AppIcon name="check" className="size-3" />
-                  ) : mixed ? (
-                    <span className="h-0.5 w-2 rounded bg-current" />
-                  ) : null}
-                </span>
-                <span>{m("selectAllEditionPositions")}</span>
-              </Checkbox>
-            )}
-            {deletion}
-          </div>
-        )}
       </header>
-      <section
-        className="grid min-w-0 gap-1"
-        aria-labelledby="release-credentials-heading"
-      >
-        <h2 id="release-credentials-heading" className={subHeading}>
-          {t("releaseArtists")}
-        </h2>
-        <CreditList locale={locale} credits={credentials} />
-        {primaryArtist && (
-          <div
-            className={
-              primaryArtistResolution
-                ? "mt-2 grid gap-2 rounded-lg border border-[var(--line)] bg-[var(--raised)] p-3"
-                : undefined
-            }
-          >
-            {primaryArtistResolution && (
-              <p className={meta} role="status">
-                {primaryArtistResolution.ready
-                  ? locale === "ru"
-                    ? "Основной исполнитель сохранён. Теперь можно открыть предпросмотр публикации."
-                    : "Primary artist saved. You can now preview publication."
-                  : locale === "ru"
-                    ? "Выберите основного исполнителя для пути публикации. Состав исполнителей релиза не изменится."
-                    : "Choose the primary artist for the publication path. The release credits will not change."}
-              </p>
-            )}
+      {(primaryArtist || primaryArtistResolution) && (
+        <section
+          className={
+            primaryArtistResolution
+              ? "grid min-w-0 gap-2 rounded-lg border border-[var(--line)] bg-[var(--raised)] p-3"
+              : "grid min-w-0 gap-1"
+          }
+          aria-labelledby="release-primary-artist-heading"
+        >
+          <h2 id="release-primary-artist-heading" className="sr-only">
+            {locale === "ru" ? "Основной исполнитель" : "Primary artist"}
+          </h2>
+          {primaryArtistResolution && (
+            <p className={meta} role="status">
+              {primaryArtistResolution.ready
+                ? locale === "ru"
+                  ? "Основной исполнитель сохранён. Теперь можно открыть предпросмотр публикации."
+                  : "Primary artist saved. You can now preview publication."
+                : locale === "ru"
+                  ? "Выберите основного исполнителя для пути публикации. Состав исполнителей релиза не изменится."
+                  : "Choose the primary artist for the publication path. The release credits will not change."}
+            </p>
+          )}
+          {primaryArtist && (
             <LibraryPrimaryArtistControl
               locale={locale}
               model={primaryArtist}
@@ -390,47 +427,90 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
                 metadataEditorVisible !== false
               }
             />
-            {primaryArtistResolution && (
-              <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
-                {primaryArtistResolution.ready && (
-                  <a
-                    className="inline-flex min-h-9 items-center font-semibold text-[var(--accent-strong)] underline"
-                    href={primaryArtistResolution.trackHref}
-                  >
-                    {locale === "ru"
-                      ? "К публикации трека"
-                      : "Open track publication"}
-                  </a>
-                )}
+          )}
+          {primaryArtistResolution && (
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+              {primaryArtistResolution.ready && (
                 <a
-                  className="inline-flex min-h-9 items-center text-[var(--accent-strong)] underline"
-                  href={primaryArtistResolution.backHref}
+                  className="inline-flex min-h-9 items-center font-semibold text-[var(--accent-strong)] underline"
+                  href={primaryArtistResolution.trackHref}
                 >
                   {locale === "ru"
-                    ? "Назад к очереди публикации"
-                    : "Back to publication queue"}
+                    ? "К публикации трека"
+                    : "Open track publication"}
                 </a>
-              </div>
+              )}
+              <a
+                className="inline-flex min-h-9 items-center text-[var(--accent-strong)] underline"
+                href={primaryArtistResolution.backHref}
+              >
+                {locale === "ru"
+                  ? "Назад к очереди публикации"
+                  : "Back to publication queue"}
+              </a>
+            </div>
+          )}
+        </section>
+      )}
+      {hasDetails && (
+        <section className={detailsClass} aria-label={t("details")}>
+          <button
+            type="button"
+            className={detailsTriggerClass}
+            aria-expanded={detailsOpen}
+            aria-controls={detailsPanelId}
+            onClick={() => setDetailsOpen((open) => !open)}
+          >
+            <span>{t("details")}</span>
+            <AppIcon
+              name="chevronRight"
+              className={`size-4 text-[var(--muted)] transition-transform motion-safe:duration-150 ${detailsOpen ? "rotate-90" : ""}`}
+            />
+          </button>
+          <div
+            id={detailsPanelId}
+            hidden={!detailsOpen}
+            className={detailsPanelClass}
+          >
+            {providerRefresh}
+            {metadataEditor && (
+              <ReleaseMetadataEditorOutlet
+                source={metadataEditor}
+                visible={metadataEditorVisible !== false && detailsOpen}
+              />
             )}
+            {deletion && <div className="justify-self-start">{deletion}</div>}
           </div>
-        )}
-      </section>
-      {providerRefresh}
-      {metadataEditor && (
-        <div className="grid min-w-0 gap-3">
-          <ReleaseMetadataEditorOutlet
-            source={metadataEditor}
-            visible={metadataEditorVisible ?? true}
-          />
-        </div>
+        </section>
       )}
       <section
         className="grid min-w-0 gap-3"
         aria-labelledby="release-media-heading"
       >
-        <h2 id="release-media-heading" className={sectionHeading}>
-          {t("releaseMedia")}
-        </h2>
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <h2 id="release-media-heading" className={sectionHeading}>
+            {t("releaseMedia")}
+          </h2>
+          {selection && (
+            <Checkbox
+              aria-label={m("selectAllEditionPositions")}
+              className={selectionClass}
+              isSelected={selected}
+              isIndeterminate={mixed}
+              isDisabled={selection.isDisabled || !selection.onChange}
+              onChange={selection.onChange}
+            >
+              <span aria-hidden="true" className={selectionBox}>
+                {selected ? (
+                  <AppIcon name="check" className="size-3" />
+                ) : mixed ? (
+                  <span className="h-0.5 w-2 rounded bg-current" />
+                ) : null}
+              </span>
+              <span>{m("selectAllEditionPositions")}</span>
+            </Checkbox>
+          )}
+        </div>
         {media.length ? (
           media.map((medium) => {
             const label = `${t("medium")} ${medium.number} · ${
@@ -456,7 +536,6 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
         )}
         {!media.length && fallbackTracks?.length ? (
           <div className="min-w-0">
-            <p className={meta}>{t("releasePositions")}</p>
             <LibraryArtistReleaseTracksView
               locale={locale}
               releaseTitle={heading.title}
@@ -475,8 +554,28 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
           </div>
         ) : null}
       </section>
-      {publication}
-      {cover && <ReleaseCoverEditorOutlet locale={locale} source={cover} />}
+      {publication && (
+        <ReleasePublicationPreviewDialog
+          locale={locale}
+          count={publicationCount}
+        >
+          {publication}
+        </ReleasePublicationPreviewDialog>
+      )}
+      {cover && (
+        <ReleaseCoverEditorDialog
+          locale={locale}
+          releaseTitle={heading.title}
+        />
+      )}
     </section>
+  );
+
+  return cover ? (
+    <ReleaseCoverEditorOutlet source={cover}>
+      {content}
+    </ReleaseCoverEditorOutlet>
+  ) : (
+    content
   );
 }

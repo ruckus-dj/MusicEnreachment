@@ -154,7 +154,7 @@ func TestReadFirstPublicationProviderGenresUsesCurrentSourceAndBindingsPostgreSQ
 	assertAcceptedRefreshWakesPendingGraph(t, ctx, fixture)
 	for name, value := range map[string]string{
 		"musicbrainz_mode":            "custom",
-		"musicbrainz_base_url":        fixture.source.Endpoint,
+		"musicbrainz_base_url":        pendingGraphMusicBrainzWebsite,
 		"musicbrainz_config_identity": pendingGraphTestIdentity,
 	} {
 		if _, err := fixture.f.db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES(?,?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, name, value).Exec(ctx); err != nil {

@@ -2,12 +2,50 @@ import { cleanup } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll } from "vitest";
-import type { SourceArtifactCleanupCandidatesBody } from "../api/generated/client.schemas";
+import type {
+  SetupStateBody,
+  SourceArtifactCleanupCandidatesBody,
+} from "../api/generated/client.schemas";
 
 // Baseline handlers live on the shared server so resetHandlers() restores them
 // after every test. Suites that need other behavior call server.use(...), which
 // takes priority for that test only.
+const defaultSettings: SetupStateBody = {
+  completed: true,
+  musicbrainz_configuration_identity: "",
+  genre_catalog: { ready: true, status: "ready", count: 0 },
+  platform: {
+    diagnostic: false,
+    goos: "linux",
+    goarch: "amd64",
+    supported: true,
+  },
+  settings: {
+    tools_directory: "",
+    output_directory: "",
+    work_directory: "",
+    publication_format: "mka",
+    publication_path_template: "{ALBUM_NAME}",
+    publication_remove_sources: false,
+    publication_auto_complete_albums: false,
+    musicbrainz_mode: "public",
+    musicbrainz_base_url: "",
+    musicbrainz_self_hosted_throttle: false,
+    musicbrainz_self_hosted_delay_seconds: 0.5,
+    lrclib_enabled: true,
+    sha256_enabled: true,
+    log_level: "info",
+    source_file_concurrency: 4,
+    matching_pair_threshold: 0.7,
+    has_acoustid_application_key: false,
+    has_github_token: false,
+  },
+  configuration_health: { healthy: true, problems: [] },
+};
+
 const defaultHandlers = [
+  // Library surfaces resolve the accepted MusicBrainz website base lazily.
+  http.get("/api/settings", () => HttpResponse.json(defaultSettings)),
   http.post(
     "/api/library/releases/:releaseId/cover/prepare",
     () => new HttpResponse(null, { status: 204 }),

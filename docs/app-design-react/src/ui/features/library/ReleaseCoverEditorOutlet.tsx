@@ -153,7 +153,8 @@ export function ReleaseCoverEditorDialog({
         if (open) openState.setOpen(true);
         else dismiss();
       }}
-      isDismissable
+      isDismissable={!model.busy}
+      isKeyboardDismissDisabled={model.busy}
       className="fixed inset-0 z-50 grid place-items-start justify-center overflow-y-auto bg-[rgb(0_0_0/0.5)] p-3 sm:place-items-center sm:p-6"
     >
       <Modal className="max-h-[min(88dvh,900px)] w-full max-w-3xl overflow-y-auto rounded-[var(--radius)] border border-[var(--line)] bg-[var(--surface)] p-0 text-[var(--ink)] shadow-[0_24px_64px_rgb(0_0_0/0.26)]">
@@ -176,15 +177,12 @@ export function ReleaseCoverEditorDialog({
 /**
  * Mounts the host cover controller around the whole release composition so
  * the header trigger and the dialog share one cover model and one open state.
- * `locale` stays in the signature for existing hosts; the shell supplies it to
- * the trigger and dialog directly.
  */
 export function ReleaseCoverEditorOutlet({
   source,
   children,
 }: {
   source: ReleaseCoverEditorSource;
-  locale: Locale;
   children: ReactNode;
 }) {
   const [isOpen, setOpen] = useState(false);

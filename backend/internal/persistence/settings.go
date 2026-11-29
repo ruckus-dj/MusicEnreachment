@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -366,12 +367,12 @@ func readOptionalSetting(ctx context.Context, tx bun.Tx, name string) (*string, 
 	return &value, nil
 }
 
-func musicBrainzProviderTarget(mode, endpoint string) string {
+func musicBrainzProviderTarget(mode, baseURL string) string {
 	switch mode {
 	case "public":
-		return NormalizeMusicBrainzEndpoint("https://musicbrainz.org/ws/2")
+		return NormalizeMusicBrainzEndpoint(musicbrainz.OfficialEndpoint)
 	case "self-hosted":
-		return NormalizeMusicBrainzEndpoint(endpoint)
+		return NormalizeMusicBrainzEndpoint(musicbrainz.APIEndpoint(baseURL))
 	default:
 		return ""
 	}
@@ -449,11 +450,11 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 }
 
 func syncMusicBrainzProviderSource(ctx context.Context, tx bun.Tx) error {
-	var mode, endpoint, identity string
+	var mode, baseURL, identity string
 	for _, field := range []struct {
 		name string
 		dest *string
-	}{{"musicbrainz_mode", &mode}, {"musicbrainz_base_url", &endpoint}, {"musicbrainz_config_identity", &identity}} {
+	}{{"musicbrainz_mode", &mode}, {"musicbrainz_base_url", &baseURL}, {"musicbrainz_config_identity", &identity}} {
 		if err := tx.NewRaw("SELECT setting_value FROM app_setting WHERE setting_name = ?", field.name).Scan(ctx, field.dest); err != nil && err != sql.ErrNoRows {
 			return err
 		}
@@ -461,11 +462,13 @@ func syncMusicBrainzProviderSource(ctx context.Context, tx bun.Tx) error {
 	if identity == "" {
 		return nil
 	}
+	var endpoint string
 	switch mode {
 	case "public":
-		endpoint = "https://musicbrainz.org/ws/2"
+		endpoint = musicbrainz.OfficialEndpoint
 	case "self-hosted":
-		if strings.TrimSpace(endpoint) == "" {
+		endpoint = musicbrainz.APIEndpoint(baseURL)
+		if endpoint == "" {
 			return nil
 		}
 	default:

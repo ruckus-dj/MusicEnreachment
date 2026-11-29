@@ -9,7 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
-import { useEffect } from "react";
+import { type ReactNode, useEffect } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type {
   LibraryMetadataResponse,
@@ -76,13 +76,35 @@ vi.mock("./FirstPublicationPreview", () => ({
     );
   },
 }));
+vi.mock("./musicBrainzLinks", () => {
+  const href = (
+    baseURL: string | null | undefined,
+    kind: string,
+    links?: readonly { provider_code: string; provider_key: string }[] | null,
+  ) => {
+    const ids = new Set(
+      (links ?? [])
+        .filter((link) => link.provider_code.toLowerCase() === "musicbrainz")
+        .map((link) => link.provider_key.toLowerCase()),
+    );
+    return ids.size === 1 ? `${baseURL}/${kind}/${[...ids][0]}` : undefined;
+  };
+  return {
+    useMusicBrainzBaseURL: () => "https://mb.example",
+    musicBrainzProviderHref: href,
+  };
+});
 vi.mock("./newReleaseCoverEditor", () => ({
   ReleaseCoverEditor: ({
     releaseId,
     onCoverSnapshot,
+    onAuthorityConflict,
+    children,
   }: {
     releaseId: string;
     onCoverSnapshot?: (releaseID: string, generation?: string) => void;
+    onAuthorityConflict?: () => void;
+    children?: ReactNode;
   }) => {
     if (
       coverEditorMockState.releaseID &&
@@ -119,6 +141,14 @@ vi.mock("./newReleaseCoverEditor", () => ({
         >
           Emit stale cover
         </button>
+        <button
+          type="button"
+          data-testid="emit-authority-conflict"
+          onClick={() => onAuthorityConflict?.()}
+        >
+          Emit authority conflict
+        </button>
+        {children}
       </div>
     );
   },
@@ -298,11 +328,50 @@ function installHandlers(published: boolean) {
   );
 }
 
+function installReleaseHandlers(detail: LibraryReleaseDetailResponse) {
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () =>
+      HttpResponse.json(detail),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/metadata",
+      () => HttpResponse.json(metadata),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/publication",
+      () => HttpResponse.json(publication(false)),
+    ),
+  );
+}
+
 const publicationTabName = {
   en: "Files and publication",
   ru: "Файлы и публикация",
 } as const;
 const metadataTabName = { en: "Metadata", ru: "Метаданные" } as const;
+
+function releaseScreenTree(
+  releaseId: string,
+  positionId: string | undefined,
+  client: QueryClient,
+  options: {
+    tab?: "overview" | "publication" | "metadata";
+    from?: "publication-queue";
+    resolvePrimaryArtist?: boolean;
+  } = {},
+) {
+  return (
+    <I18nProvider>
+      <QueryClientProvider client={client}>
+        <LibraryReleaseScreen
+          releaseId={releaseId}
+          positionId={positionId}
+          {...options}
+        />
+      </QueryClientProvider>
+    </I18nProvider>
+  );
+}
 
 function renderScreen(
   releaseId: string,
@@ -319,17 +388,7 @@ function renderScreen(
   const storage = createMemoryStorage();
   storage.setItem("melotrove-language", "en");
   vi.stubGlobal("localStorage", storage);
-  return render(
-    <I18nProvider>
-      <QueryClientProvider client={client}>
-        <LibraryReleaseScreen
-          releaseId={releaseId}
-          positionId={positionId}
-          {...options}
-        />
-      </QueryClientProvider>
-    </I18nProvider>,
-  );
+  return render(releaseScreenTree(releaseId, positionId, client, options));
 }
 
 async function openPositionTab(
@@ -681,6 +740,7 @@ it("invalidates preview context immediately even if release detail refresh fails
   ).toBeNull();
   expect(screen.queryByRole("region", { name: "Publication" })).toBeNull();
   const initialToken = preview.getAttribute("data-refresh-token");
+  fireEvent.click(screen.getByRole("button", { name: "Details" }));
   const card = within(
     await screen.findByRole("region", {
       name: "Release metadata",
@@ -1200,11 +1260,31 @@ it("keeps overview positions linked and publication controllers registered witho
       .getAllByTestId("publication-preview")
       .map((preview) => preview.getAttribute("data-position-id")),
   ).toEqual([positionID, "position-2"]);
+  fireEvent.click(
+    screen.getByRole("checkbox", {
+      name: "Select all positions in this edition",
+    }),
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: /Publication preview, 2 selected/ }),
+  );
+  const publicationDialog = await screen.findByRole("dialog");
   await waitFor(() =>
     expect(
-      screen.getByRole("button", { name: "Prepare preview" }),
+      within(publicationDialog).getByRole("button", {
+        name: "Prepare preview",
+      }),
     ).toBeEnabled(),
   );
+  expect(
+    within(publicationDialog).queryByRole("checkbox", {
+      name: /Include position/,
+    }),
+  ).toBeNull();
+  fireEvent.click(
+    within(publicationDialog).getByRole("button", { name: "Close" }),
+  );
+  expect(screen.queryByRole("dialog")).toBeNull();
   expect(
     screen.queryByRole("region", { name: "Current publication" }),
   ).toBeNull();
@@ -1269,6 +1349,111 @@ it("keeps overview positions linked and publication controllers registered witho
   expect(coverEditorControl).toBeVisible();
   expect(firstPreview).toHaveAttribute("data-aggregate-managed", "true");
   expect(secondPreview).toHaveAttribute("data-aggregate-managed", "true");
+});
+
+it("keeps one release-scoped table selection across edition and position routes", async () => {
+  installReleaseHandlers(twoPositionRelease());
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const view = renderScreen(releaseID, undefined, client);
+
+  const firstRow = await screen.findByRole("checkbox", {
+    name: "Select Position One",
+  });
+  fireEvent.click(firstRow);
+  expect(
+    screen.getByRole("checkbox", { name: "Select Position One" }),
+  ).toBeChecked();
+  const floating = screen.getByRole("button", {
+    name: /Publication preview, 1 selected/,
+  });
+  fireEvent.click(floating);
+  const dialog = await screen.findByRole("dialog");
+  expect(
+    within(dialog).getByRole("button", { name: "1. Position One" }),
+  ).toBeInTheDocument();
+  expect(
+    within(dialog).queryByRole("button", { name: "2. Position Two" }),
+  ).toBeNull();
+  expect(
+    within(dialog).queryByRole("checkbox", { name: /Include position/ }),
+  ).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  view.rerender(releaseScreenTree(releaseID, positionID, client));
+  view.rerender(releaseScreenTree(releaseID, undefined, client));
+
+  expect(
+    await screen.findByRole("checkbox", { name: "Select Position One" }),
+  ).toBeChecked();
+  expect(
+    screen.getByRole("checkbox", { name: "Select Position Two" }),
+  ).not.toBeChecked();
+  expect(
+    screen.getByRole("button", { name: /Publication preview, 1 selected/ }),
+  ).toBeInTheDocument();
+});
+
+it("links the release heading and recording rows to the configured MusicBrainz website", async () => {
+  const releaseMBID = "11111111-1111-4111-8111-111111111111";
+  const recordingMBID = "22222222-2222-4222-8222-222222222222";
+  const linked = twoPositionRelease();
+  linked.provider_links = [
+    {
+      method: "manual",
+      provider_code: "musicbrainz",
+      provider_key: releaseMBID,
+    },
+  ];
+  if (linked.tracks?.[0])
+    linked.tracks[0].recording_provider_links = [
+      {
+        method: "manual",
+        provider_code: "musicbrainz",
+        provider_key: recordingMBID,
+      },
+    ];
+  installReleaseHandlers(linked);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const view = renderScreen(releaseID, undefined, client);
+
+  await waitFor(() =>
+    expect(screen.getAllByRole("link", { name: "MusicBrainz" })).toHaveLength(
+      2,
+    ),
+  );
+  const releaseLink = screen.getAllByRole("link", {
+    name: "MusicBrainz",
+  })[0];
+  expect(releaseLink).toHaveAttribute(
+    "href",
+    `https://mb.example/release/${releaseMBID}`,
+  );
+  expect(await screen.findByAltText("Contextual Release")).toHaveAttribute(
+    "src",
+    `/api/library/provider-artwork/releases/${releaseMBID}/front`,
+  );
+  const media = await screen.findByRole("region", {
+    name: "Media and positions",
+  });
+  expect(
+    within(media).getByRole("link", { name: "MusicBrainz" }),
+  ).toHaveAttribute("href", `https://mb.example/recording/${recordingMBID}`);
+
+  view.rerender(releaseScreenTree(releaseID, positionID, client));
+  const positionLinks = await screen.findAllByRole("link", {
+    name: "MusicBrainz",
+  });
+  expect(positionLinks).toHaveLength(1);
+  expect(positionLinks[0]).toHaveAttribute(
+    "href",
+    `https://mb.example/recording/${recordingMBID}`,
+  );
+  view.rerender(releaseScreenTree(releaseID, undefined, client));
 });
 
 it("opens the position tab and publication queue context from the parsed route", async () => {
@@ -1399,20 +1584,54 @@ it("resolves the release primary artist from the publication queue deep link", a
   );
 });
 
-it("shows only the selected cover snapshot in the compact release header", async () => {
+it("shows only the current cover snapshot in the compact release header", async () => {
   installHandlers(false);
   renderScreen(releaseID);
   await screen.findByRole("heading", { name: "Contextual Release" });
 
   fireEvent.click(screen.getByTestId("emit-pending-cover"));
   expect(
-    screen.queryByRole("img", { name: "Selected release cover" }),
+    screen.queryByRole("img", { name: "Current release cover" }),
   ).toBeNull();
   fireEvent.click(screen.getByTestId("emit-selected-cover"));
 
   expect(
-    await screen.findByRole("img", { name: "Selected release cover" }),
+    await screen.findByRole("img", { name: "Current release cover" }),
   ).toHaveAttribute("src", expect.stringContaining("selected-generation"));
+});
+
+it("refreshes release publication authority after a cover conflict", async () => {
+  let releaseReads = 0;
+  let publicationReads = 0;
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () => {
+      releaseReads += 1;
+      return HttpResponse.json(release(false));
+    }),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/metadata",
+      () => HttpResponse.json(metadata),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/publication",
+      () => {
+        publicationReads += 1;
+        return HttpResponse.json(publication(false));
+      },
+    ),
+  );
+  renderScreen(releaseID);
+  await screen.findByRole("heading", { name: "Contextual Release" });
+  await waitFor(() => expect(publicationReads).toBe(1));
+  const releaseBefore = releaseReads;
+  const publicationBefore = publicationReads;
+
+  fireEvent.click(screen.getByTestId("emit-authority-conflict"));
+
+  await waitFor(() => expect(releaseReads).toBeGreaterThan(releaseBefore));
+  await waitFor(() =>
+    expect(publicationReads).toBeGreaterThan(publicationBefore),
+  );
 });
 
 it("ignores a late cover snapshot from the previous release scope", async () => {
@@ -1421,7 +1640,7 @@ it("ignores a late cover snapshot from the previous release scope", async () => 
   await screen.findByRole("heading", { name: "Contextual Release" });
   fireEvent.click(screen.getByTestId("emit-selected-cover"));
   expect(
-    await screen.findByRole("img", { name: "Selected release cover" }),
+    await screen.findByRole("img", { name: "Current release cover" }),
   ).toBeInTheDocument();
 
   server.use(
@@ -1442,10 +1661,10 @@ it("ignores a late cover snapshot from the previous release scope", async () => 
   );
   await screen.findByRole("heading", { name: "Second Release" });
   expect(
-    screen.queryByRole("img", { name: "Selected release cover" }),
+    screen.queryByRole("img", { name: "Current release cover" }),
   ).toBeNull();
   fireEvent.click(screen.getByTestId("emit-stale-cover"));
   expect(
-    screen.queryByRole("img", { name: "Selected release cover" }),
+    screen.queryByRole("img", { name: "Current release cover" }),
   ).toBeNull();
 });

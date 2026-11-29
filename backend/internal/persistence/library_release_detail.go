@@ -28,6 +28,7 @@ type LibraryReleaseDetail struct {
 	Artists                 []LibraryArtistCredit
 	Media                   []LibraryReleaseMediumDetail
 	Tracks                  []LibraryReleaseTrackDetail
+	ProviderLinks           []LibraryCatalogProviderLink
 }
 
 type LibraryReleaseMediumDetail struct {
@@ -67,6 +68,7 @@ type LibraryReleaseTrackDetail struct {
 	Artists                   []LibraryArtistCredit
 	Sources                   []LibraryTrackSourceDetail
 	Publication               *LibraryPositionPublication
+	RecordingProviderLinks    []LibraryCatalogProviderLink
 }
 
 type LibraryPositionPublication struct {
@@ -162,6 +164,10 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 			return fmt.Errorf("read library MusicBrainz release binding: %w", bindingErr)
 		}
 		result.CanRefreshMusicBrainz = mbid != ""
+		result.ProviderLinks, err = readProviderReleaseLinks(ctx, tx, id)
+		if err != nil {
+			return err
+		}
 		result.Media = make([]LibraryReleaseMediumDetail, 0)
 		if err := tx.NewRaw(`SELECT id,medium,title,format FROM release_medium WHERE release_id=? ORDER BY medium`, id).Scan(ctx, &result.Media); err != nil {
 			return fmt.Errorf("read library release media: %w", err)
@@ -196,12 +202,26 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 			return nil
 		}
 		trackIDs := make([]uuid.UUID, 0, len(result.Tracks))
+		recordingIDs := make([]uuid.UUID, 0, len(result.Tracks))
 		for i := range result.Tracks {
 			trackIDs = append(trackIDs, result.Tracks[i].LocalTrackID)
 			result.Tracks[i].Medium++
 			result.Tracks[i].Position++
 			result.Tracks[i].Artists = make([]LibraryArtistCredit, 0)
 			result.Tracks[i].Sources = make([]LibraryTrackSourceDetail, 0)
+			result.Tracks[i].RecordingProviderLinks = make([]LibraryCatalogProviderLink, 0)
+			if result.Tracks[i].RecordingID != nil {
+				recordingIDs = append(recordingIDs, *result.Tracks[i].RecordingID)
+			}
+		}
+		recordingLinks, err := readProviderRecordingLinksBatch(ctx, tx, recordingIDs)
+		if err != nil {
+			return err
+		}
+		for i := range result.Tracks {
+			if recordingID := result.Tracks[i].RecordingID; recordingID != nil {
+				result.Tracks[i].RecordingProviderLinks = append(result.Tracks[i].RecordingProviderLinks, recordingLinks[*recordingID]...)
+			}
 		}
 		positionIndex := make(map[uuid.UUID]int, len(result.Tracks))
 		for i := range result.Tracks {

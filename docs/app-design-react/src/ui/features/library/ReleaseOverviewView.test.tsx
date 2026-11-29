@@ -97,13 +97,16 @@ function content(
 }
 
 describe("ReleaseOverviewView", () => {
-  it("retains the publication workflow supplied by a host without table selection", () => {
+  it("keeps publication out of the overview until tracks are selected", () => {
     render(
       <ReleaseOverviewView
         {...content({ publication: <button type="button">Prepare</button> })}
       />,
     );
-    expect(screen.getByRole("button", { name: "Prepare" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Prepare" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /publication preview/i }),
+    ).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 

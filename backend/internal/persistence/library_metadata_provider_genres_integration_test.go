@@ -34,7 +34,7 @@ func TestReadMetadataDisplayProviderGenreScopesPostgreSQL(t *testing.T) {
 		}
 	}
 	// Configure the exact source identity consumed by the catalog reader.
-	if _, err := fixture.f.db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_mode','self-hosted'),('musicbrainz_base_url',?),('musicbrainz_config_identity',?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, fixture.source.Endpoint, pendingGraphTestIdentity).Exec(ctx); err != nil {
+	if _, err := fixture.f.db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_mode','self-hosted'),('musicbrainz_base_url',?),('musicbrainz_config_identity',?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, pendingGraphMusicBrainzWebsite, pendingGraphTestIdentity).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	updated, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET
@@ -274,7 +274,7 @@ func TestReadMetadataDisplayRejectsMalformedProviderGenreEvidencePostgreSQL(t *t
 	assertAcceptedRefreshWakesPendingGraph(t, ctx, fixture)
 	artists, _ := seedProviderTagGenreAuthority(t, ctx, fixture)
 	setTestArtistGenreFetchOrder(t, ctx, fixture, artists[0])
-	if _, err := fixture.f.db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_mode','self-hosted'),('musicbrainz_base_url',?),('musicbrainz_config_identity',?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, fixture.source.Endpoint, pendingGraphTestIdentity).Exec(ctx); err != nil {
+	if _, err := fixture.f.db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_mode','self-hosted'),('musicbrainz_base_url',?),('musicbrainz_config_identity',?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, pendingGraphMusicBrainzWebsite, pendingGraphTestIdentity).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	baseline, err := NewLibraryRepository(fixture.f.db).ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artists[0])

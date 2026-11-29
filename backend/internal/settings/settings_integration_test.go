@@ -278,7 +278,7 @@ func TestReadRuntimeSettingsWaitsForMusicBrainzConfigLockAndReadsCommittedRevisi
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = now()`,
 		settings.PublicationFormatKey, "mka",
 		settings.MusicBrainzModeKey, "self-hosted",
-		settings.MusicBrainzBaseURLKey, "https://mb.example.test/ws/2",
+		settings.MusicBrainzBaseURLKey, "https://mb.example.test",
 		settings.MusicBrainzConfigIdentityKey, revisionIdentity,
 		settings.MusicBrainzVerifiedAtKey, "2026-11-23T12:00:00Z",
 		settings.AcoustIDApplicationKey, acoustidSentinel,
@@ -307,7 +307,7 @@ func TestReadRuntimeSettingsWaitsForMusicBrainzConfigLockAndReadsCommittedRevisi
 			after.runtimeSettings.PublicationFormat)
 	}
 	if after.runtimeSettings.MusicBrainzMode != "self-hosted" ||
-		after.runtimeSettings.MusicBrainzBaseURL != "https://mb.example.test/ws/2" {
+		after.runtimeSettings.MusicBrainzBaseURL != "https://mb.example.test" {
 		t.Fatalf("MusicBrainz configuration after the lock = %q/%q, want self-hosted/revised URL",
 			after.runtimeSettings.MusicBrainzMode, after.runtimeSettings.MusicBrainzBaseURL)
 	}

@@ -2,7 +2,7 @@ import {
   getGetLibraryArtistPhotoQueryKey,
   getLibraryArtistPhoto,
 } from "../../api/generated/client";
-import type { LibraryArtistPhoto } from "../../ui/features/library/LibraryArtistCards";
+import type { LibraryArtistPhoto } from "../../ui/features/library/LibraryArtistPhoto";
 
 export const libraryArtistPhotoQueryKey = getGetLibraryArtistPhotoQueryKey;
 

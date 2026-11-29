@@ -42,7 +42,7 @@ func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *test
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
 	stopRiverClient(t, fixture.client)
 
-	if err := fixture.registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://127.0.0.1:9/ws/2"); err != nil {
+	if err := fixture.registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://127.0.0.1:9"); err != nil {
 		t.Fatalf("save MusicBrainz provider configuration: %v", err)
 	}
 	groupingRepository := persistence.NewIncomingGroupingRepository(fixture.database)

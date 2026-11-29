@@ -43,9 +43,11 @@ func TestLibraryReleaseDetailHTTP(t *testing.T) {
 	serviceReader := service.NewLibraryReleaseDetails(libraryReleaseDetailRepositoryFixture{detail: &persistence.LibraryReleaseDetail{
 		ID: releaseID, Title: "Album", Metadata: json.RawMessage(`{"year":2024}`), MetadataVersion: 2,
 		PrimaryArtistID: &artistID, PrimaryArtistCandidates: []uuid.UUID{artistID}, PrimaryArtistMBIDs: map[uuid.UUID]*uuid.UUID{artistID: &artistMBID},
-		Artists: []persistence.LibraryArtistCredit{{ArtistID: artistID, ArtistName: &artistName, CreditName: "Credit", JoinPhrase: " feat. "}},
+		Artists:       []persistence.LibraryArtistCredit{{ArtistID: artistID, ArtistName: &artistName, CreditName: "Credit", JoinPhrase: " feat. "}},
+		ProviderLinks: []persistence.LibraryCatalogProviderLink{{ProviderCode: "musicbrainz", ProviderKey: "release-key", Method: "manual"}},
 		Tracks: []persistence.LibraryReleaseTrackDetail{{
 			ID: positionID, LocalTrackID: trackID, Medium: 1, Position: 2, Title: "Song", Metadata: json.RawMessage(`{}`), MetadataVersion: 3,
+			RecordingProviderLinks: []persistence.LibraryCatalogProviderLink{{ProviderCode: "musicbrainz", ProviderKey: "recording-key", Method: "automatic"}},
 			Publication: &persistence.LibraryPositionPublication{
 				RelativePath: "Artist/Album/01-02 - Song.mka", Generation: uuid.New(),
 				ValidatedAt: "2026-11-05T12:30:00Z", ActualAudio: json.RawMessage(`{"facts":{"codec":"FLAC","container":"MKA"}}`),
@@ -71,13 +73,20 @@ func TestLibraryReleaseDetailHTTP(t *testing.T) {
 			CreditName string    `json:"credit_name"`
 			JoinPhrase string    `json:"join_phrase"`
 		} `json:"artists"`
-		Tracks []LibraryReleaseTrackResponse `json:"tracks"`
+		ProviderLinks []LibraryProviderLinkResponse `json:"provider_links"`
+		Tracks        []LibraryReleaseTrackResponse `json:"tracks"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
 	if body.ID != releaseID || body.PrimaryArtist.Status != string(service.LibraryArtistExplicit) || body.PrimaryArtist.EffectiveArtistID == nil || *body.PrimaryArtist.EffectiveArtistID != artistID || body.PrimaryArtist.EffectiveArtistMBID == nil || *body.PrimaryArtist.EffectiveArtistMBID != artistMBID || len(body.Artists) != 1 || body.Artists[0].ArtistID != artistID || body.Artists[0].CreditName != "Credit" || len(body.Tracks) != 1 || body.Tracks[0].ID != positionID || body.Tracks[0].Medium != 1 || body.Tracks[0].Position != 2 {
 		t.Fatalf("release detail body = %+v", body)
+	}
+	if len(body.ProviderLinks) != 1 || body.ProviderLinks[0].ProviderKey != "release-key" || body.ProviderLinks[0].Method != "manual" {
+		t.Fatalf("release provider links = %+v", body.ProviderLinks)
+	}
+	if len(body.Tracks[0].RecordingProviderLinks) != 1 || body.Tracks[0].RecordingProviderLinks[0].ProviderKey != "recording-key" || body.Tracks[0].RecordingProviderLinks[0].Method != "automatic" {
+		t.Fatalf("track recording provider links = %+v", body.Tracks[0].RecordingProviderLinks)
 	}
 	publication := body.Tracks[0].Publication
 	if publication == nil || publication.RelativePath != "Artist/Album/01-02 - Song.mka" || publication.Codec != "FLAC" || publication.Container != "MKA" || publication.ValidatedAt != "2026-11-05T12:30:00Z" {

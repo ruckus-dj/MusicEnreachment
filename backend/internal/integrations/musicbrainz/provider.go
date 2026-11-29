@@ -21,7 +21,9 @@ import (
 const providerUserAgent = "MeloTrove/0.1.0 (https://github.com/ruckus/MusicEnreachment)"
 
 // ProviderOptions controls endpoint and optional self-hosted request spacing.
-// Public requests always use the shared one-request-per-second gate.
+// BaseURL is the MusicBrainz website address with an optional path prefix; the
+// /ws/2 API segment is appended by the adapter and is never taken from saved
+// values. Public requests always use the shared one-request-per-second gate.
 type ProviderOptions struct {
 	BaseURL                string
 	PublicGate             *PublicRateGate
@@ -34,7 +36,7 @@ type ProviderOptions struct {
 type Provider struct {
 	client     *mb.Client
 	httpClient *http.Client
-	base       string
+	endpoint   string
 	gate       *PublicRateGate
 }
 
@@ -63,8 +65,9 @@ type SearchResult struct {
 	Raw     json.RawMessage `json:"-"`
 }
 
-// Endpoint returns the immutable endpoint this adapter was configured with.
-func (p *Provider) Endpoint() string { return p.base }
+// Endpoint returns the immutable JSON API base this adapter was configured
+// with, including the derived /ws/2 segment.
+func (p *Provider) Endpoint() string { return p.endpoint }
 
 type LookupResult struct {
 	Entity Entity          `json:"entity"`
@@ -72,13 +75,12 @@ type LookupResult struct {
 }
 
 func NewProvider(options ProviderOptions) (*Provider, error) {
-	base := strings.TrimSuffix(options.BaseURL, "/")
-	if base == "" {
-		base = OfficialEndpoint
-	}
-	parsed, err := url.Parse(base)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, errors.New("invalid musicbrainz base URL")
+	endpoint := OfficialEndpoint
+	if base := strings.TrimRight(strings.TrimSpace(options.BaseURL), "/"); base != "" {
+		if err := ValidateWebsiteBaseURL(base); err != nil {
+			return nil, errors.New("invalid musicbrainz base URL")
+		}
+		endpoint = APIEndpoint(base)
 	}
 	if math.IsNaN(options.SelfHostedDelaySeconds) || math.IsInf(options.SelfHostedDelaySeconds, 0) || options.SelfHostedDelaySeconds < 0 || options.SelfHostedDelaySeconds > 60 {
 		return nil, errors.New("self-hosted musicbrainz delay must be between 0 and 60 seconds")
@@ -113,7 +115,7 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 		copyClient.Timeout = RequestTimeout
 		httpClient = &copyClient
 	}
-	if options.SelfHostedThrottle && !isPublicMusicBrainzHost(parsed.Hostname()) {
+	if options.SelfHostedThrottle && !isPublicMusicBrainzHost(endpointHost(endpoint)) {
 		copyClient := *httpClient
 		baseTransport := copyClient.Transport
 		var selfHostGate *selfHostedGate
@@ -133,8 +135,16 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 	httpClient = NewClientWithHTTPClient(httpClient).httpClient
 	client := mb.NewWithHTTPClient(mb.AppInfo{Name: "MeloTrove", Version: "0.1.0", URL: "https://github.com/ruckus/MusicEnreachment"}, httpClient)
 	client.SetUserAgent(providerUserAgent)
-	client.SetBaseURL(base)
-	return &Provider{client: client, httpClient: httpClient, base: base, gate: gate}, nil
+	client.SetBaseURL(endpoint)
+	return &Provider{client: client, httpClient: httpClient, endpoint: endpoint, gate: gate}, nil
+}
+
+func endpointHost(endpoint string) string {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return ""
+	}
+	return parsed.Hostname()
 }
 
 var errMusicBrainzRequestDeadline = errors.New("musicbrainz request deadline")
@@ -299,7 +309,7 @@ func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (GenrePage,
 	}
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
-	endpoint, err := url.Parse(p.base + "/genre/all")
+	endpoint, err := url.Parse(p.endpoint + "/genre/all")
 	if err != nil {
 		return GenrePage{}, errors.New("invalid musicbrainz genre endpoint")
 	}

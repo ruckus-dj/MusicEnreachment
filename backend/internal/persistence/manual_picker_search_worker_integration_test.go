@@ -59,7 +59,7 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	cache := persistence.NewProviderCacheRepository(db)
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	endpoint := server.URL + "/ws/2"
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
 		t.Fatal(err)
 	}
 	config, err := registry.GetMusicBrainzConfig(ctx)

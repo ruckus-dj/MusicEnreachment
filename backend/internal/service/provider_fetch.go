@@ -625,7 +625,7 @@ func fetchProviderResponse[T any](service *ProviderFetchService, ctx context.Con
 
 func musicBrainzEndpoint(config settings.MusicBrainzConfig) string {
 	if config.Mode == "self-hosted" {
-		return persistence.NormalizeMusicBrainzEndpoint(config.BaseURL)
+		return persistence.NormalizeMusicBrainzEndpoint(musicbrainz.APIEndpoint(config.BaseURL))
 	}
 	return musicbrainz.OfficialEndpoint
 }

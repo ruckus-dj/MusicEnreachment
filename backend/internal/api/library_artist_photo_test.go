@@ -88,7 +88,7 @@ func libraryArtistPhotoService(t *testing.T, binding persistence.LibraryArtistPh
 
 func libraryArtistPhotoServiceWithRepository(t *testing.T, repository *libraryArtistPhotoRepositoryFixture, resolver *libraryArtistPhotoResolverFixture) *service.LibraryArtistPhotos {
 	t.Helper()
-	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: musicbrainz.OfficialEndpoint})
+	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: musicbrainz.OfficialWebsite})
 	if err != nil {
 		t.Fatalf("create MusicBrainz provider: %v", err)
 	}

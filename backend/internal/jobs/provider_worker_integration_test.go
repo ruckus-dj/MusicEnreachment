@@ -58,7 +58,7 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		_, _ = w.Write([]byte(body))
 	}))
 	defer server.Close()
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/ws/2"); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
 		t.Fatal(err)
 	}
 	factory := service.NewProviderFactory(registry, nil, nil, &http.Client{Timeout: 3 * time.Second}, nil)

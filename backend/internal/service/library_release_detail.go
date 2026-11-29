@@ -32,6 +32,7 @@ type LibraryReleaseDetail struct {
 	Artists               []LibraryArtistCredit
 	Media                 []LibraryReleaseMediumDetail
 	Tracks                []LibraryReleaseTrackDetail
+	ProviderLinks         []LibraryCatalogProviderLink
 }
 
 type LibraryReleaseMediumDetail struct {
@@ -69,6 +70,7 @@ type LibraryReleaseTrackDetail struct {
 	Artists                   []LibraryArtistCredit
 	Sources                   []LibraryTrackSourceDetail
 	Publication               *LibraryPositionPublication
+	RecordingProviderLinks    []LibraryCatalogProviderLink
 }
 
 type LibraryPositionPublication struct {
@@ -142,6 +144,7 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 		CanRefreshMusicBrainz: detail.CanRefreshMusicBrainz,
 		PrimaryArtist:         resolveLibraryArtist(detail.PrimaryArtistID, detail.PrimaryArtistCandidates, detail.PrimaryArtistMBIDs),
 		Artists:               make([]LibraryArtistCredit, 0, len(detail.Artists)), Media: make([]LibraryReleaseMediumDetail, 0, len(detail.Media)), Tracks: make([]LibraryReleaseTrackDetail, 0, len(detail.Tracks)),
+		ProviderLinks: mapLibraryProviderLinks(detail.ProviderLinks),
 	}
 	for _, medium := range detail.Media {
 		result.Media = append(result.Media, LibraryReleaseMediumDetail{ID: medium.ID, Medium: medium.Medium + 1, Title: medium.Title, Format: medium.Format})
@@ -161,6 +164,7 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 			PrimaryArtist:             resolveLibraryArtist(track.PrimaryArtistID, track.PrimaryArtistCandidates, track.PrimaryArtistMBIDs),
 			Artists:                   make([]LibraryArtistCredit, 0, len(track.Artists)),
 			Sources:                   make([]LibraryTrackSourceDetail, 0, len(track.Sources)),
+			RecordingProviderLinks:    mapLibraryProviderLinks(track.RecordingProviderLinks),
 		}
 		for _, artist := range track.Artists {
 			item.Artists = append(item.Artists, libraryArtistCredit(artist))
@@ -250,4 +254,12 @@ func libraryArtistCredit(artist persistence.LibraryArtistCredit) LibraryArtistCr
 	return LibraryArtistCredit{
 		ArtistID: artist.ArtistID, ArtistName: artist.ArtistName, CreditName: artist.CreditName, JoinPhrase: artist.JoinPhrase, Role: artist.Role,
 	}
+}
+
+func mapLibraryProviderLinks(links []persistence.LibraryCatalogProviderLink) []LibraryCatalogProviderLink {
+	result := make([]LibraryCatalogProviderLink, 0, len(links))
+	for _, link := range links {
+		result = append(result, LibraryCatalogProviderLink{ProviderCode: link.ProviderCode, ProviderKey: link.ProviderKey, Method: link.Method})
+	}
+	return result
 }

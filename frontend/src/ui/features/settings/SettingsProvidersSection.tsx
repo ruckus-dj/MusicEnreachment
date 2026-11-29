@@ -21,7 +21,9 @@ const english = {
   selfHosted: "Self-hosted",
   musicBrainzBaseURL: "MusicBrainz base URL",
   musicBrainzBaseURLHelp:
-    "Enter the API address, not the website homepage. Example: https://musicbrainz.example.org/ws/2",
+    "Enter the website address, not the /ws/2 API endpoint. Example: https://musicbrainz.example.org",
+  musicBrainzSourceLinksHelp:
+    "Source links open the saved server's MusicBrainz pages; the API path is not part of those links.",
   throttleMusicBrainz: "Throttle requests to self-hosted MusicBrainz",
   throttleHelp: "Saves automatically on an already saved server.",
   requestInterval: "Request interval (seconds)",
@@ -64,7 +66,9 @@ const russian: SettingsProvidersCopy = {
   selfHosted: "Собственный сервер",
   musicBrainzBaseURL: "Базовый URL MusicBrainz",
   musicBrainzBaseURLHelp:
-    "Укажите адрес API, а не главной страницы сайта. Например: https://musicbrainz.example.org/ws/2",
+    "Укажите адрес сайта, а не endpoint API /ws/2. Например: https://musicbrainz.example.org",
+  musicBrainzSourceLinksHelp:
+    "Ссылки на источник открывают страницы MusicBrainz сохранённого сервера; путь API в них не входит.",
   throttleMusicBrainz:
     "Ограничивать частоту запросов к собственному MusicBrainz",
   throttleHelp: "Сохраняется автоматически для уже сохранённого сервера.",
@@ -407,6 +411,7 @@ export function SettingsProvidersSection({
             copy.notChecked
           )}
         </p>
+        <p className={styles.help}>{copy.musicBrainzSourceLinksHelp}</p>
         {musicBrainz.dirty && (
           <p className={styles.help}>{copy.unsavedMusicBrainz}</p>
         )}

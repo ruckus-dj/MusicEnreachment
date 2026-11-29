@@ -13,7 +13,10 @@ import type { LibraryFirstPublicationPreviewResponse } from "../../api/generated
 import { I18nProvider } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { ContextPublicationPreviewOutlet } from "../../ui/features/publication/ContextPublicationPreview";
-import { AggregatePublicationPreview } from "./AggregatePublicationPreview";
+import {
+  AggregatePublicationPreview,
+  useReleasePublicationPreviewState,
+} from "./AggregatePublicationPreview";
 
 const api = vi.hoisted(() => ({
   getLibraryFirstPublicationPreview: vi.fn(),
@@ -83,6 +86,12 @@ function AggregatePreviewFixture() {
   >({});
   const controllers = useRef(new Map<string, PublicationPreviewController>());
   const [, setControllerVersion] = useState(0);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(
+    () => new Set(["first", "current"]),
+  );
+  const [mounted, setMounted] = useState(true);
+  const [authority, setAuthority] = useState("authority-1");
+  const preview = useReleasePublicationPreviewState("release-1");
   const register = useCallback(
     (positionID: string, controller: PublicationPreviewController | null) => {
       if (controller) controllers.current.set(positionID, controller);
@@ -118,14 +127,51 @@ function AggregatePreviewFixture() {
 
   return (
     <>
-      <AggregatePublicationPreview
-        positions={[
-          { id: "first", label: "First position", current: false },
-          { id: "current", label: "Current position", current: true },
-        ]}
-        controllers={controllers.current}
-        states={states}
-      />
+      <button type="button" onClick={() => setSelected(new Set(["first"]))}>
+        Select first only
+      </button>
+      <button type="button" onClick={() => setMounted(false)}>
+        Close preview
+      </button>
+      <button type="button" onClick={() => setMounted(true)}>
+        Open preview
+      </button>
+      <button type="button" onClick={() => setAuthority("authority-2")}>
+        Change authority
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          setStates((current) => {
+            const state = current.first;
+            if (!state?.identity) return current;
+            return {
+              ...current,
+              first: {
+                ...state,
+                identity: { ...state.identity, digest: "unrelated-digest" },
+              },
+            };
+          })
+        }
+      >
+        Change snapshot
+      </button>
+      {mounted && (
+        <section aria-label="Aggregate preview">
+          <AggregatePublicationPreview
+            positions={[
+              { id: "first", label: "First position", current: false },
+              { id: "current", label: "Current position", current: true },
+            ]}
+            selectedIds={selected}
+            preview={preview}
+            authority={authority}
+            controllers={controllers.current}
+            states={states}
+          />
+        </section>
+      )}
       <FirstPublicationPreview
         releaseId="release-1"
         positionId="first"
@@ -349,7 +395,7 @@ it("prepares and confirms through the aggregate controller using its frozen iden
   );
 });
 
-it("requires a fresh aggregate prepare after mode changes and allows explicit exclusion of unchanged CURRENT", async () => {
+it("requires a fresh aggregate prepare after mode, selection or authority changes and keeps it across dialog mounts", async () => {
   let currentPreviewCount = 0;
   const sourceCandidates = [
     {
@@ -440,41 +486,35 @@ it("requires a fresh aggregate prepare after mode changes and allows explicit ex
     </I18nProvider>,
   );
 
-  const confirm = screen.getByRole("button", {
-    name: "Подтвердить готовые публикации",
-  });
+  const aggregate = () =>
+    screen.getByRole("region", { name: "Aggregate preview" });
+  const confirm = () =>
+    screen.getByRole("button", { name: "Подтвердить готовые публикации" });
+  const prepare = () =>
+    screen.getByRole("button", { name: "Подготовить предпросмотр" });
+  expect(confirm()).toBeDisabled();
+
   fireEvent.click(screen.getByRole("radio", { name: "Принудительная" }));
-  fireEvent.click(
-    screen.getByRole("button", { name: "Подготовить предпросмотр" }),
-  );
+  fireEvent.click(prepare());
   await waitFor(() =>
     expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(2),
   );
-  const aggregate = screen.getByRole("region", {
-    name: "Общий предпросмотр публикации",
-  });
-  await waitFor(() => expect(aggregate).toHaveTextContent(/Обновить\s*1/));
-  expect(aggregate).not.toHaveTextContent(/Создать\s*1/);
+  await waitFor(() => expect(aggregate()).toHaveTextContent(/Обновить\s*1/));
+  expect(aggregate()).not.toHaveTextContent(/Создать\s*1/);
   fireEvent.click(screen.getByRole("button", { name: "First position" }));
-  expect(aggregate).toHaveTextContent("Нет исходной публикации CURRENT");
-  expect(aggregate).toHaveTextContent('[" Track ","Second"]');
-  const candidateOne = screen.getByRole("radio", { name: /Candidate One/ });
-  fireEvent.click(candidateOne);
+  expect(aggregate()).toHaveTextContent("Нет исходной публикации CURRENT");
+  expect(aggregate()).toHaveTextContent('[" Track ","Second"]');
+  fireEvent.click(screen.getByRole("radio", { name: /Candidate One/ }));
   await waitFor(() =>
     expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(3),
   );
-  await waitFor(() => expect(aggregate).toHaveTextContent(/Создать\s*1/));
   await waitFor(() =>
     expect(screen.getByRole("radio", { name: /Candidate One/ })).toBeChecked(),
   );
+  await waitFor(() => expect(aggregate()).toHaveTextContent(/Создать\s*1/));
   fireEvent.click(screen.getByRole("button", { name: "Current position" }));
-  fireEvent.click(screen.getByRole("button", { name: "First position" }));
-  expect(screen.getByRole("radio", { name: /Candidate One/ })).toBeChecked();
-  expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(3);
-  await waitFor(() => expect(confirm).toBeEnabled());
-  fireEvent.click(screen.getByRole("button", { name: "Current position" }));
-  expect(aggregate).toHaveTextContent('["Track","First"]');
-  expect(aggregate).toHaveTextContent("отсутствует");
+  expect(aggregate()).toHaveTextContent('["Track","First"]');
+  expect(aggregate()).toHaveTextContent("отсутствует");
   expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(3);
   expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledWith(
     "release-1",
@@ -491,47 +531,129 @@ it("requires a fresh aggregate prepare after mode changes and allows explicit ex
   expect(api.prepareLibraryReleaseCover).not.toHaveBeenCalledWith("release-1", {
     position_id: "current",
   });
+  await waitFor(() => expect(confirm()).toBeEnabled());
 
-  fireEvent.click(screen.getByRole("radio", { name: "Обычная" }));
-  expect(confirm).toBeDisabled();
-  fireEvent.click(screen.getByRole("radio", { name: "Принудительная" }));
-  fireEvent.click(
-    screen.getByRole("button", { name: "Подготовить предпросмотр" }),
-  );
+  // The enclosing dialog closes and reopens without losing the prepared set.
+  fireEvent.click(screen.getByRole("button", { name: "Close preview" }));
+  expect(
+    screen.queryByRole("region", { name: "Aggregate preview" }),
+  ).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Open preview" }));
+  expect(
+    within(aggregate()).getByRole("radio", { name: "Принудительная" }),
+  ).toBeChecked();
+  expect(confirm()).toBeEnabled();
+  expect(aggregate()).toHaveTextContent(/Обновить\s*1/);
+  expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(3);
+
+  // A changed release authority invalidates the prepared snapshot.
+  fireEvent.click(screen.getByRole("button", { name: "Change authority" }));
+  await waitFor(() => expect(confirm()).toBeDisabled());
+  expect(aggregate()).not.toHaveTextContent(/Обновить\s*1/);
+  expect(aggregate()).toHaveTextContent("Предпросмотр не подготовлен");
+  fireEvent.click(prepare());
   await waitFor(() =>
     expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(5),
   );
-  fireEvent.click(
-    screen.getByRole("checkbox", {
-      name: "Включить позицию: Current position",
-    }),
+  await waitFor(() => expect(aggregate()).toHaveTextContent(/Создать\s*1/));
+  await waitFor(() =>
+    expect(aggregate()).toHaveTextContent(/Без изменений\s*1/),
   );
-  await waitFor(() => expect(aggregate).toHaveTextContent(/Пропущено\s*1/));
-  fireEvent.click(screen.getByRole("button", { name: "Current position" }));
-  expect(aggregate).toHaveTextContent("[]");
-  expect(aggregate).toHaveTextContent("отсутствует");
-  expect(aggregate).toHaveTextContent(/Пропущено\s*1/);
-  expect(aggregate).toHaveTextContent(
-    "Выбранный источник не изменит текущую публикацию; действие недоступно.",
+
+  // Excluding a position in the release table invalidates the prepared set.
+  fireEvent.click(screen.getByRole("button", { name: "Select first only" }));
+  await waitFor(() => expect(confirm()).toBeDisabled());
+  expect(aggregate()).not.toHaveTextContent("Current position");
+  expect(aggregate()).not.toHaveTextContent(/Создать\s*1/);
+  fireEvent.click(prepare());
+  await waitFor(() =>
+    expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(6),
   );
-  expect(confirm).toBeEnabled();
-  fireEvent.click(
-    screen.getByRole("checkbox", {
-      name: "Включить позицию: Current position",
-    }),
+  await waitFor(() => expect(aggregate()).toHaveTextContent(/Создать\s*1/));
+  expect(aggregate()).not.toHaveTextContent(/Без изменений\s*1/);
+
+  // A mode change invalidates the prepared set even for one position.
+  fireEvent.click(screen.getByRole("radio", { name: "Обычная" }));
+  await waitFor(() => expect(confirm()).toBeDisabled());
+  fireEvent.click(prepare());
+  await waitFor(() =>
+    expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(7),
   );
-  expect(confirm).toBeEnabled();
-  expect(within(aggregate).getAllByText("Без изменений")).toHaveLength(2);
-  fireEvent.click(confirm);
+  await waitFor(() => expect(confirm()).toBeEnabled());
+
+  fireEvent.click(confirm());
   await waitFor(() =>
     expect(api.startLibraryFirstPublication).toHaveBeenCalledTimes(1),
   );
-  await waitFor(() => expect(confirm).toBeDisabled());
+  await waitFor(() => expect(confirm()).toBeDisabled());
   expect(api.startLibraryFirstPublication).toHaveBeenCalledWith(
     "release-1",
     "first",
     expect.objectContaining({ preview_digest: "frozen-digest" }),
   );
+});
+
+it("invalidates the prepared aggregate when an unrelated identity snapshot changes", async () => {
+  api.getLibraryFirstPublicationPreview.mockResolvedValue({
+    status: 200,
+    data: preview,
+  });
+  render(
+    <I18nProvider>
+      <AggregatePreviewFixture />
+    </I18nProvider>,
+  );
+  const aggregate = () =>
+    screen.getByRole("region", { name: "Aggregate preview" });
+  const confirm = () =>
+    screen.getByRole("button", { name: "Подтвердить готовые публикации" });
+
+  fireEvent.click(screen.getByRole("button", { name: "Select first only" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Принудительная" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Подготовить предпросмотр" }),
+  );
+  await waitFor(() => expect(aggregate()).toHaveTextContent(/Создать\s*1/));
+  await waitFor(() => expect(confirm()).toBeEnabled());
+
+  // The changed digest did not come from this dialog's prepare or replan, so
+  // the frozen prepared set is no longer authoritative.
+  fireEvent.click(screen.getByRole("button", { name: "Change snapshot" }));
+  await waitFor(() => expect(confirm()).toBeDisabled());
+  expect(aggregate()).not.toHaveTextContent(/Создать\s*1/);
+  expect(aggregate()).toHaveTextContent("Предпросмотр не подготовлен");
+
+  fireEvent.click(
+    screen.getByRole("button", { name: "Подготовить предпросмотр" }),
+  );
+  await waitFor(() => expect(confirm()).toBeEnabled());
+});
+
+it("exposes a failed aggregate prepare without leaving the preview pending", async () => {
+  api.getLibraryFirstPublicationPreview.mockResolvedValue({
+    status: 500,
+    data: {},
+  });
+  render(
+    <I18nProvider>
+      <AggregatePreviewFixture />
+    </I18nProvider>,
+  );
+  const aggregate = () =>
+    screen.getByRole("region", { name: "Aggregate preview" });
+  fireEvent.click(screen.getByRole("button", { name: "Select first only" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Подготовить предпросмотр" }),
+  );
+  await waitFor(() =>
+    expect(aggregate()).toHaveTextContent("Запрос не выполнен (HTTP 500)."),
+  );
+  expect(
+    screen.getByRole("button", { name: "Подтвердить готовые публикации" }),
+  ).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Подготовить предпросмотр" }),
+  ).toBeEnabled();
 });
 
 it("retains the disabled fence after an uncertain admission when metadata refreshes", async () => {

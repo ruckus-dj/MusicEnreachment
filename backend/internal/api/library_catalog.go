@@ -182,6 +182,7 @@ type LibraryPositionSummary struct {
 	AudioAvailable         bool                                `json:"audio_available"`
 	SelectedMediaVariantID *string                             `json:"selected_media_variant_id" nullable:"true"`
 	Publication            *LibraryPositionPublicationResponse `json:"publication"`
+	RecordingProviderLinks []LibraryProviderLinkResponse       `json:"recording_provider_links,omitempty" nullable:"false"`
 }
 
 type libraryArtistsOutput struct {
@@ -549,7 +550,8 @@ func libraryPosition(value service.LibraryCatalogPosition) LibraryPositionSummar
 	return LibraryPositionSummary{ID: value.ID, LocalTrackID: value.LocalTrackID, RecordingID: apiUUIDString(value.RecordingID),
 		Release: LibraryPositionReleaseResponse{ID: value.Release.ID, Title: value.Release.Title, Artists: libraryCredits(value.Release.Artists)}, Medium: value.Medium, Position: value.Position,
 		DisplayedNumber: value.DisplayedNumber, Title: value.Title, Artists: libraryCredits(value.Artists), ProviderDurationMS: value.ProviderDurationMS,
-		SourceVariantCount: value.SourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: apiUUIDString(value.SelectedMediaVariantID), Publication: publication}
+		SourceVariantCount: value.SourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: apiUUIDString(value.SelectedMediaVariantID), Publication: publication,
+		RecordingProviderLinks: libraryProviderLinks(value.RecordingProviderLinks)}
 }
 
 func apiUUIDString(value *uuid.UUID) *string {

@@ -30,6 +30,7 @@ import {
   MeloTroveReleaseBinder,
   MeloTroveReleaseContent,
 } from "../../ui/app/MeloTroveProvider";
+import type { LibraryArtistReleaseTrackRow } from "../../ui/features/library/LibraryArtistReleaseTracksView";
 import type {
   LibraryReleaseOverviewModel,
   LibraryReleasePositionEntry,
@@ -62,7 +63,10 @@ import type {
   TrackScreenTechnicalView,
 } from "../../ui/features/library/TrackScreenView";
 import type { ContextPublicationPreviewSource } from "../../ui/features/publication/ContextPublicationPreview";
-import { AggregatePublicationPreview } from "./AggregatePublicationPreview";
+import {
+  AggregatePublicationPreview,
+  useReleasePublicationPreviewState,
+} from "./AggregatePublicationPreview";
 import {
   FirstPublicationPreview,
   type FirstPublicationPreviewBinderProps,
@@ -79,7 +83,12 @@ import {
   releaseOverviewMedia,
 } from "./LibraryReleaseFacts";
 import { libraryArtistRouteHref } from "./libraryRoute";
+import {
+  musicBrainzProviderHref,
+  useMusicBrainzBaseURL,
+} from "./musicBrainzLinks";
 import { ReleaseCoverEditor } from "./newReleaseCoverEditor";
+import { exactMusicBrainzReleaseArtworkURL } from "./providerArtwork";
 import {
   ReleaseMetadataEditor,
   ScopedLibraryMetadataEditor,
@@ -165,10 +174,20 @@ export function LibraryReleaseScreen({
   ) => libraryReleaseMessage(locale, key, values);
   const displayText = (value: LibraryReleaseText) =>
     renderLibraryReleaseText(locale, value);
+  const musicBrainzBaseURL = useMusicBrainzBaseURL();
   const scope = useRef({ releaseId, generation: 0 });
   if (scope.current.releaseId !== releaseId) {
     scope.current = { releaseId, generation: scope.current.generation + 1 };
   }
+  const [selectedPositions, setSelectedPositions] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const [selectionReleaseID, setSelectionReleaseID] = useState(releaseId);
+  if (selectionReleaseID !== releaseId) {
+    setSelectionReleaseID(releaseId);
+    setSelectedPositions(new Set());
+  }
+  const publicationPreview = useReleasePublicationPreviewState(releaseId);
   const [release, setRelease] = useState<LibraryReleaseDetailResponse>();
   const [loadedReleaseID, setLoadedReleaseID] = useState("");
   const [positions, setPositions] = useState<Record<string, PositionData>>({});
@@ -393,6 +412,20 @@ export function LibraryReleaseScreen({
       aggregateCallbacks.current.set(positionID, callbacks);
     }
     return callbacks;
+  }
+
+  function changePositionSelection(
+    positionIDs: readonly string[],
+    selected: boolean,
+  ) {
+    setSelectedPositions((current) => {
+      const next = new Set(current);
+      for (const positionID of positionIDs) {
+        if (selected) next.add(positionID);
+        else next.delete(positionID);
+      }
+      return next;
+    });
   }
 
   function acquirePositionWrite(positionId: string) {
@@ -954,13 +987,17 @@ export function LibraryReleaseScreen({
               continue;
             }
             void refreshPosition(positionID)
-              .then(() => {
+              .then((refreshed) => {
                 if (
                   !mounted.current ||
                   currentReleaseID.current !== releaseId ||
                   scope.current !== requestScope
                 )
                   return;
+                // A superseded read proves nothing about the terminal
+                // operation. Keep the operation unretired so the retained
+                // position can still reconcile on the next authoritative read.
+                if (!refreshed) return;
                 if (
                   ["succeeded", "failed", "cancelled"].includes(snapshot.state)
                 ) {
@@ -1681,8 +1718,24 @@ export function LibraryReleaseScreen({
       : undefined,
     genreError: genreRefreshError ? displayText(genreRefreshError) : undefined,
   };
-  const overviewMedia = releaseOverviewMedia(release);
+  const overviewMedia = releaseOverviewMedia(release, musicBrainzBaseURL);
   const overviewTracks = release.tracks ?? [];
+  const everyPositionSelected =
+    overviewTracks.length > 0 &&
+    overviewTracks.every((track) => selectedPositions.has(track.id));
+  const somePositionSelected = overviewTracks.some((track) =>
+    selectedPositions.has(track.id),
+  );
+  const positionSelection = (positionID: string) => ({
+    isSelected: selectedPositions.has(positionID),
+    onChange: (selected: boolean) =>
+      changePositionSelection([positionID], selected),
+  });
+  // The release table is the one selection surface; every row carries the same
+  // release-scoped state so edition and position routes share it.
+  const linkedTracks = (
+    rows: readonly LibraryArtistReleaseTrackRow[] | undefined,
+  ) => rows?.map((row) => ({ ...row, selection: positionSelection(row.id) }));
   const overviewDurationSeconds =
     overviewTracks.length > 0 &&
     overviewTracks.every((track) => track.duration_ms != null)
@@ -1719,11 +1772,22 @@ export function LibraryReleaseScreen({
       : undefined;
   const overviewHeading: ReleaseOverviewHeading = {
     title: release.title,
+    providerHref: musicBrainzProviderHref(
+      musicBrainzBaseURL,
+      "release",
+      release.provider_links,
+    ),
     artwork: {
+      // The chosen original cover stays authoritative. Without one, the exact
+      // same-origin cached provider front can stand in; it never selects or
+      // applies an artwork for publication and the editor trigger stays usable.
       imageSrc: selectedCoverGeneration
         ? getGetLibraryReleaseCoverImageUrl(releaseId, selectedCoverGeneration)
-        : undefined,
-      imageAlt: releaseCoverEditorCopy[locale].selectedCoverAlt,
+        : (exactMusicBrainzReleaseArtworkURL(release.provider_links) ??
+          undefined),
+      imageAlt: selectedCoverGeneration
+        ? releaseCoverEditorCopy[locale].selectedCoverAlt
+        : release.title,
     },
     counts: {
       positions: overviewTracks.length,
@@ -1731,6 +1795,16 @@ export function LibraryReleaseScreen({
         .length,
     },
     durationSeconds: overviewDurationSeconds,
+    selection: {
+      isSelected: everyPositionSelected,
+      isIndeterminate: somePositionSelected && !everyPositionSelected,
+      isDisabled: !overviewTracks.length,
+      onChange: (selected) =>
+        changePositionSelection(
+          overviewTracks.map((track) => track.id),
+          selected,
+        ),
+    },
   };
   const overviewPrimaryArtist =
     (release.artists?.length ?? 0) > 1
@@ -1747,6 +1821,13 @@ export function LibraryReleaseScreen({
             : undefined,
         }
       : undefined;
+  const publicationAuthority = [
+    release.metadata_revision,
+    genreContextGeneration,
+    ...overviewTracks.map(
+      (track) => positions[track.id]?.publication?.current_generation ?? "",
+    ),
+  ].join(":");
   const overviewPublication = !positionId ? (
     <AggregatePublicationPreview
       key={releaseId}
@@ -1758,6 +1839,9 @@ export function LibraryReleaseScreen({
             positions[track.id]?.publication?.current_generation,
         ),
       }))}
+      selectedIds={selectedPositions}
+      preview={publicationPreview}
+      authority={publicationAuthority}
       controllers={aggregateControllers.current}
       states={aggregateStates}
     />
@@ -1789,9 +1873,12 @@ export function LibraryReleaseScreen({
     heading: overviewHeading,
     artistHref: overviewArtistHref,
     credentials: releaseOverviewCredits(release.artists),
-    media: overviewMedia.media,
-    fallbackTracks: overviewMedia.fallbackTracks,
-    unassignedTracks: overviewMedia.unassignedTracks,
+    media: overviewMedia.media.map((medium) => ({
+      ...medium,
+      tracks: linkedTracks(medium.tracks) ?? medium.tracks,
+    })),
+    fallbackTracks: linkedTracks(overviewMedia.fallbackTracks),
+    unassignedTracks: linkedTracks(overviewMedia.unassignedTracks),
     primaryArtist: overviewPrimaryArtist,
     primaryArtistResolution: overviewPrimaryArtistResolution,
     metadataEditor: {
@@ -1818,9 +1905,22 @@ export function LibraryReleaseScreen({
             )?.publication?.active_epoch
           }
           onOperationsAdmitted={(operations) => {
-            const requestScope = scope.current;
+            // The callback belongs to the release scope that rendered this
+            // editor. A late 202 from a previous release must not mark
+            // positions in the new release; same-release modal-close
+            // admissions keep the same scope and still apply.
+            if (
+              !mounted.current ||
+              scope.current !== releaseRenderScope ||
+              currentReleaseID.current !== releaseId
+            )
+              return;
             setPositions((current) => {
-              if (!mounted.current || scope.current !== requestScope)
+              if (
+                !mounted.current ||
+                scope.current !== releaseRenderScope ||
+                currentReleaseID.current !== releaseId
+              )
                 return current;
               const next = { ...current };
               for (const operation of operations) {
@@ -1833,6 +1933,30 @@ export function LibraryReleaseScreen({
               }
               return next;
             });
+          }}
+          onAuthorityConflict={() => {
+            // An apply/retry conflict means the frozen publication epoch is
+            // stale. Re-read the release and its publications for this exact
+            // scope; the editor already surfaces the conflict, so a failed
+            // refresh must not become an unhandled rejection.
+            void (async () => {
+              try {
+                const detail = await refreshReleaseDetail(releaseRenderScope);
+                if (
+                  !detail ||
+                  !mounted.current ||
+                  scope.current !== releaseRenderScope
+                )
+                  return;
+                await Promise.all(
+                  (detail.tracks ?? []).map((track) =>
+                    refreshPosition(track.id).catch(() => undefined),
+                  ),
+                );
+              } catch {
+                // Keep the existing conflict notice; a later retry re-reads.
+              }
+            })();
           }}
           onCoverSnapshot={(snapshotReleaseID, generation) => {
             if (
@@ -2151,6 +2275,11 @@ export function LibraryReleaseScreen({
                     releaseTitle: release.title,
                     releaseHref: libraryReleaseHref(release.id),
                     libraryHref: "#/library",
+                    providerHref: musicBrainzProviderHref(
+                      musicBrainzBaseURL,
+                      "recording",
+                      track.recording_provider_links,
+                    ),
                   }
                 : undefined,
               sources: showWorkspace

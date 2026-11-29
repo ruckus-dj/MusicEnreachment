@@ -131,6 +131,19 @@ func TestLibraryCatalogMapsPersistenceRowsToCleanServiceDTOs(t *testing.T) {
 	if strings.Contains(string(encoded), "private\":\"metadata") || strings.Contains(string(encoded), "position_count_db") {
 		t.Fatalf("service DTO leaked persistence fields: %s", encoded)
 	}
+
+	position := persistence.LibraryCatalogPosition{
+		ID: uuid.New(), LocalTrackID: uuid.New(), ReleaseID: release.ID, ReleaseTitle: release.Title, Title: "Track",
+		RecordingProviderLinks: []persistence.LibraryCatalogProviderLink{{ProviderCode: "musicbrainz", ProviderKey: "recording-key", Method: "manual"}},
+	}
+	repository.positions = persistence.LibraryCatalogPositionPage{Items: []persistence.LibraryCatalogPosition{position}}
+	positionPage, err := NewLibraryCatalog(repository).Positions(context.Background(), LibraryCatalogFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(positionPage.Items) != 1 || len(positionPage.Items[0].RecordingProviderLinks) != 1 || positionPage.Items[0].RecordingProviderLinks[0].ProviderKey != "recording-key" {
+		t.Fatalf("position recording provider links = %#v", positionPage.Items)
+	}
 }
 
 func TestLibraryCatalogAvailabilityFiltersForwardObservedIDs(t *testing.T) {

@@ -28,7 +28,7 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 	assertAcceptedRefreshWakesPendingGraph(t, ctx, fixture)
 	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES
 		('musicbrainz_mode','self-hosted'),('musicbrainz_base_url',?),('musicbrainz_config_identity',?)
-		ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, fixture.source.Endpoint, pendingGraphTestIdentity)
+		ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, pendingGraphMusicBrainzWebsite, pendingGraphTestIdentity)
 	repo := NewLibraryRepository(db)
 	read := func() LibraryTagComparison {
 		t.Helper()

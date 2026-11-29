@@ -53,6 +53,7 @@ type LibraryReleaseDetailResponse struct {
 	Artists               []LibraryArtistCreditResponse   `json:"artists"`
 	Media                 []LibraryReleaseMediumResponse  `json:"media,omitempty"`
 	Tracks                []LibraryReleaseTrackResponse   `json:"tracks"`
+	ProviderLinks         []LibraryProviderLinkResponse   `json:"provider_links,omitempty" nullable:"false"`
 }
 
 type LibraryReleaseMediumResponse struct {
@@ -90,6 +91,7 @@ type LibraryReleaseTrackResponse struct {
 	Artists                   []LibraryArtistCreditResponse           `json:"artists"`
 	Sources                   []LibraryTrackSourceResponse            `json:"sources"`
 	Publication               *LibraryReleaseTrackPublicationResponse `json:"publication,omitempty"`
+	RecordingProviderLinks    []LibraryProviderLinkResponse           `json:"recording_provider_links,omitempty" nullable:"false"`
 }
 
 type LibraryReleaseTrackPublicationResponse struct {
@@ -198,6 +200,7 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 		Artists:               make([]LibraryArtistCreditResponse, 0, len(detail.Artists)),
 		Media:                 make([]LibraryReleaseMediumResponse, 0, len(detail.Media)),
 		Tracks:                make([]LibraryReleaseTrackResponse, 0, len(detail.Tracks)),
+		ProviderLinks:         libraryProviderLinks(detail.ProviderLinks),
 	}
 	for _, medium := range detail.Media {
 		response.Media = append(response.Media, LibraryReleaseMediumResponse{ID: medium.ID, Medium: medium.Medium, Title: medium.Title, Format: medium.Format})
@@ -213,8 +216,9 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 			Title: track.Title, Metadata: track.Metadata, MetadataVersion: track.MetadataVersion,
 			MetadataRevision: track.MetadataRevision, TrackMetadataRevision: track.TrackMetadataRevision,
 			RecordingMetadataRevision: track.RecordingMetadataRevision, PrimaryArtist: track.PrimaryArtist,
-			Artists: make([]LibraryArtistCreditResponse, 0, len(track.Artists)),
-			Sources: make([]LibraryTrackSourceResponse, 0, len(track.Sources)),
+			Artists:                make([]LibraryArtistCreditResponse, 0, len(track.Artists)),
+			Sources:                make([]LibraryTrackSourceResponse, 0, len(track.Sources)),
+			RecordingProviderLinks: libraryProviderLinks(track.RecordingProviderLinks),
 		}
 		for _, artist := range track.Artists {
 			item.Artists = append(item.Artists, libraryArtistCreditResponse(artist))

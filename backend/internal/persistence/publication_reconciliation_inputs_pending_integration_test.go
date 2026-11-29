@@ -13,6 +13,7 @@ import (
 )
 
 const pendingGraphTestIdentity = "publication-reconciliation-pending-graph"
+const pendingGraphMusicBrainzWebsite = "https://musicbrainz.example"
 const pendingGraphTestReleaseKey = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
 type pendingGraphFixture struct {
@@ -49,7 +50,7 @@ func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 	if err := cache.CreateProvider(ctx, &provider); err != nil {
 		t.Fatal(err)
 	}
-	source := ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: pendingGraphTestIdentity, Endpoint: "https://musicbrainz.example/ws/2", ConfigurationIdentity: pendingGraphTestIdentity}
+	source := ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: pendingGraphTestIdentity, Endpoint: pendingGraphMusicBrainzWebsite + "/ws/2", ConfigurationIdentity: pendingGraphTestIdentity}
 	if err := cache.CreateProviderSource(ctx, &source); err != nil {
 		t.Fatal(err)
 	}

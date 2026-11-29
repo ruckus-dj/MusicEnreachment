@@ -510,7 +510,7 @@ describe("SetupManager", () => {
 
   it("clears the failed MusicBrainz check after a corrected URL loads genres", async () => {
     const homepage = "https://musicbrainz.example.org";
-    const apiURL = `${homepage}/ws/2`;
+    const wrongHomepage = "https://wrong.musicbrainz.example.org";
     const connectivityError =
       "MusicBrainz connectivity check failed. Retry the check.";
     const localizedError =
@@ -519,7 +519,7 @@ describe("SetupManager", () => {
     let current = state({
       ...installed,
       musicbrainz_mode: "self-hosted",
-      musicbrainz_base_url: homepage,
+      musicbrainz_base_url: wrongHomepage,
     });
     const operation = catalogOperation("catalog-after-retry", "succeeded");
     const checks = vi.fn();
@@ -536,7 +536,7 @@ describe("SetupManager", () => {
       }),
       http.post("/api/setup/musicbrainz/check", () => {
         checks();
-        if (current.settings.musicbrainz_base_url !== apiURL)
+        if (current.settings.musicbrainz_base_url !== homepage)
           return HttpResponse.json({
             success: false,
             error: connectivityError,
@@ -563,7 +563,7 @@ describe("SetupManager", () => {
     await waitFor(() => expect(field).toHaveAttribute("aria-invalid", "true"));
     expect(field).toHaveAccessibleDescription(localizedError);
     expect(screen.queryByText(connectivityError)).not.toBeInTheDocument();
-    fireEvent.change(field, { target: { value: apiURL } });
+    fireEvent.change(field, { target: { value: homepage } });
     expect(field).not.toHaveAttribute("aria-invalid", "true");
     expect(
       screen.getByRole("button", { name: "Загрузить каталог" }),
@@ -588,7 +588,7 @@ describe("SetupManager", () => {
     let current = state({
       ...installed,
       musicbrainz_mode: "self-hosted",
-      musicbrainz_base_url: "https://musicbrainz.example.org/ws/2",
+      musicbrainz_base_url: "https://musicbrainz.example.org",
     });
     const saved = vi.fn();
     const checked = vi.fn();
@@ -797,7 +797,7 @@ describe("SetupManager", () => {
     const url = screen.getByRole("textbox", {
       name: "Базовый URL MusicBrainz",
     });
-    const draftURL = "https://musicbrainz.example.org/ws/2";
+    const draftURL = "https://musicbrainz.example.org/music";
     fireEvent.change(url, { target: { value: draftURL } });
     fireEvent.click(screen.getByRole("radio", { name: "M4A" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "LRCLIB включён" }));
@@ -896,7 +896,7 @@ describe("SetupManager", () => {
     setSetupHash("publication");
     const secret = "acoustid-secret-value-93f2";
     const password = "musicbrainz-url-password-93f2";
-    const endpoint = "https://musicbrainz.example.org/ws/2";
+    const endpoint = "https://musicbrainz.example.org";
 
     const first = renderSetup(current);
     fireEvent.change(screen.getByLabelText("Ключ приложения AcoustID"), {
@@ -907,7 +907,7 @@ describe("SetupManager", () => {
       name: "Базовый URL MusicBrainz",
     });
     for (const value of [
-      `https://listener:${password}@musicbrainz.example.org/ws/2`,
+      `https://listener:${password}@musicbrainz.example.org`,
       `${endpoint}?token=${password}`,
       `${endpoint}#${password}`,
     ]) {

@@ -75,7 +75,7 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 		}
 	}))
 	defer server.Close()
-	if err := fixture.registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/ws/2"); err != nil {
+	if err := fixture.registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
 		t.Fatal(err)
 	}
 	db := fixture.database

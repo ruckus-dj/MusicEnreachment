@@ -59,7 +59,7 @@ func (f *ProviderFactory) musicBrainzForConfig(ctx context.Context, config setti
 		return nil, fmt.Errorf("self-hosted MusicBrainz base URL is not configured")
 	}
 	if config.Mode != "self-hosted" {
-		baseURL = musicbrainz.OfficialEndpoint
+		baseURL = musicbrainz.OfficialWebsite
 	}
 	if config.Mode == "self-hosted" && throttle && f.selfHostedGate != nil {
 		f.selfHostedGate.Configure(delay)

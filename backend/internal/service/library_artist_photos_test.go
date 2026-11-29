@@ -202,7 +202,7 @@ func (fixture *artistPhotoResolverFixture) callCount() int {
 
 func testArtistPhotoProvider(t *testing.T) *musicbrainz.Provider {
 	t.Helper()
-	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: musicbrainz.OfficialEndpoint})
+	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: musicbrainz.OfficialWebsite})
 	if err != nil {
 		t.Fatalf("create MusicBrainz provider: %v", err)
 	}

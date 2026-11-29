@@ -73,7 +73,7 @@ func TestSearchReleasesPreservesRawUnknownFieldsAndScorePresence(t *testing.T) {
 
 func TestSearchArtistsValidatesAndPreservesRawArtistProjection(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/artist/" || r.URL.Query().Get("query") != "artist:test" || r.URL.Query().Get("offset") != "25" || r.URL.Query().Get("limit") != "10" {
+		if r.URL.Path != "/ws/2/artist/" || r.URL.Query().Get("query") != "artist:test" || r.URL.Query().Get("offset") != "25" || r.URL.Query().Get("limit") != "10" {
 			t.Errorf("request = %s?%s", r.URL.Path, r.URL.RawQuery)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -99,7 +99,7 @@ func TestSearchArtistsValidatesAndPreservesRawArtistProjection(t *testing.T) {
 func TestBrowseReleasesByArtistValidatesBrowseEnvelopeAndDoesNotRequestTracks(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		if r.URL.Path != "/release/" || query.Get("artist") != "11111111-1111-4111-8111-111111111111" || query.Get("offset") != "50" || query.Get("limit") != "25" {
+		if r.URL.Path != "/ws/2/release/" || query.Get("artist") != "11111111-1111-4111-8111-111111111111" || query.Get("offset") != "50" || query.Get("limit") != "25" {
 			t.Errorf("request = %s?%s", r.URL.Path, r.URL.RawQuery)
 		}
 		expectedIncludes := map[string]bool{"artist-credits": true, "labels": true, "release-groups": true}
@@ -296,7 +296,7 @@ func TestLookupReleaseRequestsGenresAndRetainsRawGenres(t *testing.T) {
 	const releaseID = "11111111-1111-4111-8111-111111111111"
 	var inc string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/release/"+releaseID {
+		if r.URL.Path != "/ws/2/release/"+releaseID {
 			t.Errorf("request path = %q", r.URL.Path)
 		}
 		inc = r.URL.Query().Get("inc")
@@ -327,7 +327,7 @@ func TestLookupRecordingRequestsGenresAndRetainsRawGenres(t *testing.T) {
 	const recordingID = "22222222-2222-4222-8222-222222222222"
 	var inc string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/recording/"+recordingID {
+		if r.URL.Path != "/ws/2/recording/"+recordingID {
 			t.Errorf("request path = %q", r.URL.Path)
 		}
 		inc = r.URL.Query().Get("inc")
@@ -454,13 +454,62 @@ func TestSearchContextCancellationIsBounded(t *testing.T) {
 
 func TestProviderRejectsUnsafeEndpointAndDelay(t *testing.T) {
 	for _, options := range []musicbrainz.ProviderOptions{
-		{BaseURL: "https://user:pass@example.test/ws/2"},
-		{BaseURL: "https://example.test/ws/2?token=x"},
-		{BaseURL: "https://example.test/ws/2", SelfHostedDelaySeconds: 60.1},
+		{BaseURL: "https://user:pass@example.test"},
+		{BaseURL: "https://example.test?token=x"},
+		{BaseURL: "https://example.test?"},
+		{BaseURL: "https://example.test/#"},
+		{BaseURL: "https://example.test/ws/2"},
+		{BaseURL: "https://example.test/music/ws/2/"},
+		{BaseURL: "https://example.test/ws/2/legacy"},
+		{BaseURL: "https://example.test", SelfHostedDelaySeconds: 60.1},
 	} {
 		if _, err := musicbrainz.NewProvider(options); err == nil {
 			t.Fatalf("accepted unsafe options: %#v", options)
 		}
+	}
+}
+
+func TestAPIEndpointDerivesFromWebsitePathPrefix(t *testing.T) {
+	for _, test := range []struct{ value, want string }{
+		{"", ""},
+		{"https://mb.example.test/", "https://mb.example.test/ws/2"},
+		{"https://mb.example.test/music/", "https://mb.example.test/music/ws/2"},
+		{"https://mb.example.test?", ""},
+		{"https://mb.example.test/#", ""},
+		{"https://mb.example.test/ws/2", ""},
+		{"https://mb.example.test/music/ws/2/legacy", ""},
+		{"https://mb.example.test/music/%77s/2", ""},
+		{"https://mb.example.test/music/ws%2F2", ""},
+		{`https://mb.example.test/music\mirror`, ""},
+		{"https://:8080", ""},
+		{"https://user:pass@mb.example.test", ""},
+	} {
+		if got := musicbrainz.APIEndpoint(test.value); got != test.want {
+			t.Errorf("APIEndpoint(%q) = %q, want %q", test.value, got, test.want)
+		}
+	}
+}
+
+func TestProviderAppendsAPISegmentToWebsitePathPrefix(t *testing.T) {
+	var path string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"count":0,"offset":0,"created":"2020-01-01T00:00:00Z","releases":[]}`))
+	}))
+	defer server.Close()
+	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL + "/musicbrainz/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.SearchReleases(context.Background(), "query", 0, 25); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/musicbrainz/ws/2/release/" {
+		t.Fatalf("request path = %q, want website path prefix plus API segment", path)
+	}
+	if provider.Endpoint() != server.URL+"/musicbrainz/ws/2" {
+		t.Fatalf("endpoint = %q", provider.Endpoint())
 	}
 }
 

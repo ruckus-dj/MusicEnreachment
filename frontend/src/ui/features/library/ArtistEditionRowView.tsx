@@ -15,17 +15,27 @@ import { type CatalogueMessage, catalogueMessage } from "./catalogueMessages";
 import { catalogueStyles } from "./catalogueStyles";
 import { LibraryEditionArtwork } from "./LibraryEditionArtwork";
 import { libraryRowsMessage } from "./libraryRowsMessages";
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
 const headerClass =
-  "flex min-h-[80px] min-w-0 cursor-pointer flex-wrap items-center gap-3 px-4 py-3 text-left transition-colors motion-safe:duration-100 hover:bg-[var(--raised)] group-data-[expanded]:bg-[var(--accent-soft)] max-[600px]:items-start max-[600px]:gap-3 max-[600px]:px-3";
-const controlsClass = "flex flex-none items-center gap-2";
-const actionsClass = "ml-auto flex flex-wrap items-center justify-end gap-2";
+  "grid min-w-0 cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-3 py-2 text-left transition-colors motion-safe:duration-100 hover:bg-[var(--raised)] group-data-[expanded]:bg-[var(--accent-soft)] sm:flex sm:flex-wrap sm:items-center sm:gap-3 sm:px-4";
+const controlsClass =
+  "col-start-1 row-start-2 flex flex-none items-center gap-2 self-center";
+const actionsClass =
+  "col-start-2 row-start-2 flex flex-wrap items-center justify-end gap-2 sm:ml-auto";
 const chevronButton =
   "grid size-7 min-h-7 min-w-7 shrink-0 place-items-center rounded-md border border-[var(--line)] bg-[var(--surface)] p-0! text-[var(--muted)] hover:border-[var(--control)] hover:bg-[var(--raised)] data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--focus)] data-[focus-visible]:outline-offset-2";
 const openLinkClass =
   "inline-flex min-h-9 items-center justify-center gap-2 rounded-[var(--control-radius)] border border-[var(--line)] bg-[var(--surface)] px-3 text-sm font-medium text-[var(--ink)] no-underline hover:border-[var(--control)] hover:bg-[var(--raised)] focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:outline-offset-2";
 const cardCheckboxFocus =
   "data-[focus-visible]:outline-2 data-[focus-visible]:outline-offset-2 data-[focus-visible]:outline-[var(--focus)]";
+const summaryArtworkWash =
+  "pointer-events-none absolute inset-y-0 -inset-x-1 rounded-xl bg-[linear-gradient(110deg,color-mix(in_srgb,#a9765a_8%,transparent),transparent_72%)]";
+
+/** The host may attach a provider release page without widening the shared model. */
+export type ArtistEditionRowModel = ArtistEditionModel & {
+  providerHref?: string | null;
+};
 
 /** Defers mounting a lazy slot until its disclosure is actually expanded. */
 function ExpandedOnly({ children }: { children: ReactElement }) {
@@ -68,7 +78,7 @@ function EditionCard({
   tagFocus,
 }: {
   locale: Locale;
-  edition: ArtistEditionModel;
+  edition: ArtistEditionRowModel;
   tagFocus?: ArtistTagFocus;
 }) {
   const state = useContext(DisclosureStateContext);
@@ -106,13 +116,20 @@ function EditionCard({
           </AppButton>
           <EditionCheckbox locale={locale} edition={edition} />
         </div>
-        <LibraryEditionArtwork
-          palette={edition.artwork.palette}
-          title={edition.artwork.title}
-          imageSrc={edition.artwork.imageSrc}
-          imageAlt={edition.artwork.imageAlt}
-        />
-        <div className={`${catalogueStyles.albumCopy} flex-1`}>
+        <span className="relative col-start-1 row-start-1 flex-none self-center">
+          <span aria-hidden="true" className={summaryArtworkWash} />
+          <LibraryEditionArtwork
+            palette={edition.artwork.palette}
+            title={edition.artwork.title}
+            imageSrc={edition.artwork.imageSrc}
+            imageAlt={edition.artwork.imageAlt}
+            size="summary"
+            fit="contain"
+          />
+        </span>
+        <div
+          className={`${catalogueStyles.albumCopy} col-start-2 row-start-1 flex-1`}
+        >
           <Heading level={2} className="min-w-0" data-library-edition-title>
             <strong>{edition.title}</strong>
           </Heading>
@@ -134,7 +151,18 @@ function EditionCard({
           <span className={catalogueStyles.albumMeta}>
             {edition.country || m("countryUnspecified")} ·{" "}
             {edition.label || m("local")} · {edition.catalog || "—"}
-            {edition.providerText ? ` · ${edition.providerText}` : ""}
+            {!edition.providerHref && edition.providerText
+              ? ` · ${edition.providerText}`
+              : ""}
+            {edition.providerHref && (
+              <>
+                {" · "}
+                <MusicBrainzSourceLink
+                  href={edition.providerHref}
+                  locale={locale}
+                />
+              </>
+            )}
           </span>
           <span className={catalogueStyles.albumMeta}>
             {edition.providerTrackCount !== null
@@ -203,7 +231,7 @@ export function ArtistEditionRowView({
   tagFocus,
 }: {
   locale: Locale;
-  edition: ArtistEditionModel;
+  edition: ArtistEditionRowModel;
   tagFocus?: ArtistTagFocus;
 }) {
   return (

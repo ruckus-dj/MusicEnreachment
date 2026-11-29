@@ -7,6 +7,7 @@ import {
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
 import { libraryArtistRouteHref } from "./libraryRoute";
+import { musicBrainzProviderHref } from "./musicBrainzLinks";
 import type { LibrarySelectionScope } from "./useLibrarySelection";
 
 type SelectionControl = (
@@ -38,8 +39,10 @@ export function libraryPositionRowsModel({
   items,
   selectionControl,
   locale,
+  musicBrainzBaseURL = "",
 }: LibraryPositionRowsProps & {
   locale: "en" | "ru";
+  musicBrainzBaseURL?: string;
 }): LibraryCatalogTrackResults {
   const rows: LibraryTrackRow[] = items.map((position) => {
     const title = position.title || untitledTitle[locale];
@@ -54,6 +57,11 @@ export function libraryPositionRowsModel({
       positionLabel: `${position.medium} · ${position.displayed_number || position.position}`,
       hasAudio: position.audio_available,
       variantCount: position.source_variant_count,
+      providerHref: musicBrainzProviderHref(
+        musicBrainzBaseURL,
+        "recording",
+        position.recording_provider_links,
+      ),
       published: Boolean(position.publication),
       selection: selectionControl({
         kind: "position",

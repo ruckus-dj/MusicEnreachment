@@ -1,4 +1,4 @@
-import { type RefObject, useId, useState } from "react";
+import { type RefObject, useEffect, useId, useRef } from "react";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
 import {
@@ -26,6 +26,8 @@ export type ReleaseCoverCandidatesModel = {
   items: readonly ReleaseCoverCandidateChoice[];
   error?: string;
   selectingId?: string;
+  /** Candidate staged as the pending cover, when known. */
+  stagedId?: string;
   disabled?: boolean;
   onReveal: () => void;
   onRetry: () => void;
@@ -34,6 +36,8 @@ export type ReleaseCoverCandidatesModel = {
 
 export type ReleaseCoverEditorViewProps = {
   locale: Locale;
+  /** Exact release the cover belongs to, for the dialog description. */
+  releaseTitle?: string;
   releaseId: string;
   selected?: ReleaseCoverEditorImage;
   pending?: ReleaseCoverEditorImage;
@@ -46,6 +50,8 @@ export type ReleaseCoverEditorViewProps = {
   onSavePending: () => void;
   onApply: () => void;
   onRetry: () => void;
+  /** Closing the dialog; never mutates the current cover. */
+  onCancel?: () => void;
   candidates?: ReleaseCoverCandidatesModel;
   warning?: string;
   notice?: string;
@@ -65,6 +71,11 @@ const candidateTypeCopyKeys: Record<string, keyof CoverEditorCopy> = {
   poster: "candidatePoster",
   other: "candidateOther",
 };
+
+const secondaryButtonClass =
+  "min-h-9 cursor-pointer rounded-[var(--control-radius)] border border-[var(--line)] bg-[var(--surface)] px-3 text-sm font-medium text-[var(--ink)] hover:border-[var(--control)] hover:bg-[var(--raised)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2 pointer-coarse:min-h-10";
+const primaryButtonClass =
+  "min-h-9 cursor-pointer rounded-[var(--control-radius)] border border-transparent bg-[var(--button)] px-3 text-sm font-medium text-[var(--button-text)] hover:bg-[var(--button-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2 pointer-coarse:min-h-10 disabled:cursor-not-allowed disabled:border-[var(--line)] disabled:bg-[var(--raised)] disabled:text-[var(--muted)]";
 
 function candidateTypeLabel(type: string, text: CoverEditorCopy): string {
   const key = candidateTypeCopyKeys[type.trim().toLocaleLowerCase()];
@@ -143,19 +154,22 @@ function CoverCandidateList({
     return <p className="text-[var(--muted)]">{text.candidatesEmpty}</p>;
   return (
     <ul
-      className="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,240px),1fr))] gap-3 p-0"
+      className="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(min(100%,220px),1fr))] gap-3 p-0"
       aria-busy={candidates.selectingId !== undefined || undefined}
     >
       {candidates.items.map((candidate) => {
         const chips = candidateChips(candidate, text);
         const selecting = candidates.selectingId === candidate.id;
+        const staged = candidates.stagedId === candidate.id;
         return (
           <li key={candidate.id} className="min-w-0">
             <button
               type="button"
-              className="flex min-h-9 w-full min-w-0 items-start gap-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2 text-left text-[var(--ink)] hover:enabled:border-[var(--control)] hover:enabled:bg-[var(--raised)] disabled:cursor-default disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2"
+              className="flex min-h-9 w-full min-w-0 items-start gap-3 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2 text-left text-[var(--ink)] hover:enabled:border-[var(--control)] hover:enabled:bg-[var(--raised)] disabled:cursor-default disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2 data-[staged]:border-[var(--accent)] data-[staged]:bg-[var(--accent-soft)]"
               aria-label={candidateLabel(candidate, text)}
+              aria-pressed={staged}
               aria-busy={selecting || undefined}
+              data-staged={staged ? "" : undefined}
               disabled={Boolean(candidates.disabled || candidates.selectingId)}
               onClick={() => candidates.onSelect(candidate.id)}
             >
@@ -194,6 +208,12 @@ function CoverCandidateList({
                     {text.candidateSelecting}
                   </span>
                 )}
+                {staged && !selecting && (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent-strong)]">
+                    <AppIcon name="check" className="size-3.5" />
+                    {text.candidateSelected}
+                  </span>
+                )}
               </span>
             </button>
           </li>
@@ -203,46 +223,60 @@ function CoverCandidateList({
   );
 }
 
-function CoverCandidateDisclosure({
-  candidates,
+function CoverPreview({
+  heading,
+  image,
+  alt,
   locale,
+  headingId,
 }: {
-  candidates: ReleaseCoverCandidatesModel;
+  heading: string;
+  image?: ReleaseCoverEditorImage;
+  alt: string;
   locale: Locale;
+  headingId: string;
 }) {
-  const [open, setOpen] = useState(false);
-  const contentID = useId();
   const text = releaseCoverEditorCopy[locale];
   return (
-    <section className="min-w-0 rounded-[var(--control-radius)] border border-[var(--line)] bg-[var(--surface)] p-3">
-      <button
-        type="button"
-        className="flex min-h-9 w-full items-center justify-between gap-2 text-left text-sm font-semibold text-[var(--accent-strong)] hover:underline focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2"
-        aria-expanded={open}
-        aria-controls={contentID}
-        onClick={() => {
-          const next = !open;
-          setOpen(next);
-          if (next) candidates.onReveal();
-        }}
-      >
-        {text.candidatesSummary}
-        <AppIcon
-          name="chevronDown"
-          className={`size-4 flex-none transition-transform ${open ? "rotate-180" : ""}`}
-        />
-      </button>
-      {open && (
-        <div id={contentID} className="mt-3">
-          <CoverCandidateList candidates={candidates} locale={locale} />
-        </div>
+    <section
+      className="grid min-w-0 content-start gap-2"
+      aria-labelledby={headingId}
+    >
+      <h3 id={headingId} className="m-0 text-sm font-semibold">
+        {heading}
+      </h3>
+      {image?.imageSrc ? (
+        <>
+          <img
+            className="aspect-square w-full max-w-40 rounded-lg border border-[var(--line)] bg-[var(--raised)] object-contain sm:max-w-[224px]"
+            alt={alt}
+            src={image.imageSrc}
+            referrerPolicy="no-referrer"
+          />
+          {image.checksum && (
+            <p className="m-0 text-xs text-[var(--muted)] [overflow-wrap:anywhere]">
+              {text.checksum}: {image.checksum}
+            </p>
+          )}
+        </>
+      ) : (
+        <p className="m-0 text-sm text-[var(--muted)]">
+          {text.noSelectedCover}
+        </p>
       )}
     </section>
   );
 }
 
+/**
+ * Cover editing surface rendered inside the accessible dialog. The host owns
+ * cover authority, candidates and upload actions; this view never mutates the
+ * selected cover by itself. `onCancel` only closes the dialog, while Apply is
+ * the single explicit commit action.
+ */
 export function ReleaseCoverEditorView({
   locale,
+  releaseTitle,
   releaseId,
   selected,
   pending,
@@ -255,94 +289,103 @@ export function ReleaseCoverEditorView({
   onSavePending,
   onApply,
   onRetry,
+  onCancel,
   candidates,
   warning,
   notice,
   error,
 }: ReleaseCoverEditorViewProps) {
   const text = releaseCoverEditorCopy[locale];
+  const descriptionId = useId();
+  const availableHeadingId = useId();
+  const revealed = useRef(false);
+
+  useEffect(() => {
+    if (revealed.current) return;
+    revealed.current = true;
+    candidates?.onReveal();
+  }, [candidates?.onReveal]);
+
   return (
     <section
       aria-labelledby="release-cover-title"
-      className="space-y-3 rounded border border-[var(--line)] bg-surface p-4"
+      aria-describedby={descriptionId}
+      className="grid min-w-0 gap-5 p-4 sm:p-6"
     >
-      <h2
-        id="release-cover-title"
-        className="text-base leading-[22px] font-semibold"
-      >
-        {text.title}
-      </h2>
-      {selected ? (
-        <div>
-          <p>{text.selectedCover}</p>
-          <img
-            className="max-h-48"
+      <header className="grid min-w-0 gap-1">
+        <h2
+          id="release-cover-title"
+          className="m-0 text-xl font-semibold tracking-[-.01em] wrap-anywhere"
+        >
+          {text.title}
+        </h2>
+        {releaseTitle && (
+          <p className="m-0 text-sm font-medium text-[var(--ink)] wrap-anywhere">
+            {releaseTitle}
+          </p>
+        )}
+        <p id={descriptionId} className="m-0 text-sm text-[var(--muted)]">
+          {text.description}
+        </p>
+      </header>
+      <div className="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,240px)_minmax(0,1fr)]">
+        <div
+          className={`grid min-w-0 content-start gap-4 ${pending?.imageSrc ? "grid-cols-2 lg:grid-cols-1" : ""}`}
+        >
+          <CoverPreview
+            heading={text.selectedCover}
+            headingId={`${releaseId}-selected-cover-heading`}
+            image={selected}
             alt={text.selectedCoverAlt}
-            src={selected.imageSrc}
+            locale={locale}
           />
-          <p className="[overflow-wrap:anywhere]">
-            SHA-256: {selected.checksum ?? text.unspecified}
-          </p>
+          {pending?.imageSrc && (
+            <CoverPreview
+              heading={text.pendingCover}
+              headingId={`${releaseId}-pending-cover-heading`}
+              image={pending}
+              alt={text.pendingCoverAlt}
+              locale={locale}
+            />
+          )}
         </div>
-      ) : (
-        <p>{text.noSelectedCover}</p>
-      )}
-      {pending && (
-        <div>
-          <p>{text.pendingCover}</p>
-          <img
-            className="max-h-48"
-            alt={text.pendingCoverAlt}
-            src={pending.imageSrc}
-          />
-          <p className="[overflow-wrap:anywhere]">
-            SHA-256: {pending.checksum ?? text.unspecified}
-          </p>
+        <div className="grid min-w-0 content-start gap-5">
+          {candidates && (
+            <section
+              className="grid min-w-0 gap-2"
+              aria-labelledby={availableHeadingId}
+            >
+              <h3 id={availableHeadingId} className="m-0 text-sm font-semibold">
+                {text.availableCovers}
+              </h3>
+              <CoverCandidateList candidates={candidates} locale={locale} />
+            </section>
+          )}
+          <section className="grid min-w-0 justify-items-start gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface)] p-3">
+            <h3 className="m-0 text-sm font-semibold">{text.ownCover}</h3>
+            <label className="grid min-w-0 gap-1 text-sm">
+              {text.choosePngJpeg}
+              <input
+                key={releaseId}
+                ref={fileInput}
+                type="file"
+                className="max-w-full rounded bg-[var(--raised)] text-[var(--ink)] max-[599px]:min-h-10"
+                accept="image/png,image/jpeg"
+                disabled={busy}
+                onChange={(event) => onFileChange(event.target.files?.[0])}
+              />
+            </label>
+            <button
+              type="button"
+              className={secondaryButtonClass}
+              disabled={savePendingDisabled}
+              onClick={onSavePending}
+            >
+              {text.uploadCover}
+            </button>
+          </section>
         </div>
-      )}
-      {candidates && (
-        <CoverCandidateDisclosure
-          key={releaseId}
-          candidates={candidates}
-          locale={locale}
-        />
-      )}
-      <label className="block">
-        {text.choosePngJpeg}
-        <input
-          key={releaseId}
-          ref={fileInput}
-          type="file"
-          className="max-w-full rounded bg-raised text-ink max-[599px]:min-h-10"
-          accept="image/png,image/jpeg"
-          disabled={busy}
-          onChange={(event) => onFileChange(event.target.files?.[0])}
-        />
-      </label>
-      <button
-        type="button"
-        className={releaseControlButtonClass}
-        disabled={savePendingDisabled}
-        onClick={onSavePending}
-      >
-        {text.savePendingCover}
-      </button>
-      <button
-        type="button"
-        className={releaseControlButtonClass}
-        disabled={applyDisabled}
-        onClick={onApply}
-      >
-        {text.applyCoverToTracks}
-      </button>
-      <button
-        type="button"
-        className={releaseControlButtonClass}
-        disabled={retryDisabled}
-        onClick={onRetry}
-      >
-        {text.retrySelectedCover}
-      </button>
+      </div>
       {warning && (
         <p role="alert" className={releaseControlAlertClass}>
           {warning}
@@ -354,6 +397,33 @@ export function ReleaseCoverEditorView({
           {error}
         </p>
       )}
+      {!retryDisabled && (
+        <button
+          type="button"
+          className={`${secondaryButtonClass} justify-self-start`}
+          onClick={onRetry}
+        >
+          {text.retrySelectedCover}
+        </button>
+      )}
+      <footer className="sticky bottom-0 z-10 -mx-4 -mb-4 flex flex-wrap items-center justify-end gap-2 border-t border-[var(--line)] bg-[var(--surface)] p-4 sm:-mx-6 sm:-mb-6 sm:px-6">
+        <button
+          type="button"
+          className={secondaryButtonClass}
+          disabled={busy}
+          onClick={onCancel}
+        >
+          {text.cancel}
+        </button>
+        <button
+          type="button"
+          className={primaryButtonClass}
+          disabled={applyDisabled}
+          onClick={onApply}
+        >
+          {text.applyCoverToTracks}
+        </button>
+      </footer>
     </section>
   );
 }

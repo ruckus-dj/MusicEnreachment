@@ -313,6 +313,15 @@ export function AggregatePublicationPreviewView({
     if (isNarrow) setMobileInspectorOpen(true);
   }
 
+  function runAction(action: () => void) {
+    // Starting a request can disable the focused action button. Keep focus
+    // inside the modal so keyboard navigation and Escape still work.
+    if (inlineInspector) {
+      inlineInspectorHeading.current?.focus({ preventScroll: true });
+    }
+    action();
+  }
+
   const fileChoice =
     inspector.kind === "publication" ? inspector.fileChoice : undefined;
   const inspectorContent =
@@ -461,7 +470,9 @@ export function AggregatePublicationPreviewView({
                           }
                         >
                           {status}
-                          {isIncluded && diagnostic ? ` · ${diagnostic}` : ""}
+                          {isIncluded && diagnostic && diagnostic !== status
+                            ? ` · ${diagnostic}`
+                            : ""}
                         </span>
                       </button>
                       {onToggleInclude && (
@@ -537,7 +548,7 @@ export function AggregatePublicationPreviewView({
                   : undefined
               }
               disabled={!canPrepare || preparing}
-              onClick={onPrepare}
+              onClick={() => runAction(onPrepare)}
             >
               {prepareLabel ?? text.prepare}
             </button>
@@ -551,7 +562,7 @@ export function AggregatePublicationPreviewView({
                   : undefined
               }
               disabled={!canConfirm}
-              onClick={onConfirm}
+              onClick={() => runAction(onConfirm)}
             >
               {confirmLabel ?? text.confirm}
             </button>

@@ -442,7 +442,7 @@ func TestMusicBrainzSettingsUpdateIsPresenceAwareAndRejectsStaleProviderBaseline
 	}
 	throttleExpected := false
 	first, err := json.Marshal(map[string]any{
-		"mode": "self-hosted", "base_url": "https://mb.example.org/ws/2", "self_hosted_throttle": true,
+		"mode": "self-hosted", "base_url": "https://mb.example.org", "self_hosted_throttle": true,
 		"expected": map[string]any{"mode": "public", "base_url": "", "self_hosted_throttle": throttleExpected},
 	})
 	if err != nil {

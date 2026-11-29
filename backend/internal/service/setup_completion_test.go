@@ -73,7 +73,7 @@ func TestCompleteHTTPRequiresCurrentMusicBrainzResponse(t *testing.T) {
 				}
 			}))
 			defer upstream.Close()
-			setup, registry, store := mockCompletionFixture(t, upstream.URL+"/ws/2", time.Now)
+			setup, registry, store := mockCompletionFixture(t, upstream.URL, time.Now)
 			config, err := registry.GetMusicBrainzConfig(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -139,7 +139,7 @@ func TestOutputProbeSerializesConcurrentSetupOperations(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	setup, registry, _ := mockCompletionFixture(t, server.URL+"/ws/2", time.Now)
+	setup, registry, _ := mockCompletionFixture(t, server.URL, time.Now)
 	config, err := registry.GetMusicBrainzConfig(ctx)
 	if err != nil {
 		t.Fatal(err)

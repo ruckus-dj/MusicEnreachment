@@ -8,7 +8,12 @@ import {
   type Selection,
   Text,
 } from "react-aria-components";
+import {
+  ArtistPhotoCredit,
+  type LibraryArtistPhoto,
+} from "./LibraryArtistPhoto";
 import { libraryArtistCardStyles as catalogueStyles } from "./libraryArtistCardStyles";
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
 const copyByLocale = {
   en: {
@@ -23,8 +28,6 @@ const copyByLocale = {
     positionsOnlyHelp: "Selection applies to positions, not artist records.",
     noArtists: "No artists found.",
     photoThumbnail: "Cropped thumbnail",
-    photoCredit: "Photo",
-    photoSource: "Wikimedia Commons",
   },
   ru: {
     artistsLibrary: "Артисты медиатеки",
@@ -38,8 +41,6 @@ const copyByLocale = {
     positionsOnlyHelp: "Выбор относится к позициям, а не к записям артистов.",
     noArtists: "Артисты не найдены.",
     photoThumbnail: "Кадрированное превью",
-    photoCredit: "Фото",
-    photoSource: "Wikimedia Commons",
   },
 } as const;
 
@@ -57,20 +58,6 @@ const selectionGlyph = (
     <path d="m3 8 3 3 7-7" />
   </svg>
 );
-
-/** Attribution-bearing photo supplied by the host for one artist card. */
-export interface LibraryArtistPhoto {
-  /** Wikimedia thumbnail URL. */
-  src: string;
-  /** Wikimedia Commons file page; omitted only when the host lacks it. */
-  sourceUrl?: string | null;
-  /** Author credit supplied by the source. */
-  author?: string | null;
-  /** Human-readable license name. */
-  license?: string | null;
-  /** License deed/machine-readable URL when the source provides one. */
-  licenseUrl?: string | null;
-}
 
 /** Display data for one artist card; counts are resolved by the host. */
 export interface LibraryArtistCard {
@@ -99,6 +86,8 @@ export interface LibraryArtistCard {
   photoEligible?: boolean;
   /** Plain per-card selection state and action, derived by the host. */
   selection: ArtistCardSelectionControl;
+  /** Provider artist page supplied by the host; absent keeps the link hidden. */
+  providerHref?: string | null;
 }
 
 /** Raw page-scoped selection supplied by hosts that allow selecting card positions. */
@@ -138,53 +127,13 @@ function ArtistArt({
           loading="lazy"
           referrerPolicy="no-referrer"
           onError={onPhotoError}
-          className="absolute inset-0 size-full bg-[var(--raised)] object-cover"
+          className={catalogueStyles.artistArtImage}
         />
       ) : (
         artist.monogram
       )}
+      <span className={catalogueStyles.artistArtScrim} />
     </span>
-  );
-}
-
-function ArtistPhotoCredit({
-  locale,
-  photo,
-}: {
-  locale: "en" | "ru";
-  photo: LibraryArtistPhoto;
-}) {
-  const copy = copyByLocale[locale];
-  return (
-    <p className={catalogueStyles.artistPhotoCredit}>
-      {copy.photoThumbnail}
-      {photo.author ? (
-        <>
-          {" · "}
-          {copy.photoCredit}: {photo.author}
-        </>
-      ) : null}
-      {photo.license ? (
-        <>
-          {" · "}
-          {photo.licenseUrl ? (
-            <a href={photo.licenseUrl} target="_blank" rel="noreferrer">
-              {photo.license}
-            </a>
-          ) : (
-            photo.license
-          )}
-        </>
-      ) : null}
-      {photo.sourceUrl ? (
-        <>
-          {" · "}
-          <a href={photo.sourceUrl} target="_blank" rel="noreferrer">
-            {copy.photoSource}
-          </a>
-        </>
-      ) : null}
-    </p>
   );
 }
 
@@ -232,19 +181,17 @@ function ArtistCardContent({
           aria-label={copy.selectArtist}
           aria-describedby={selectionHelpId}
           isIndeterminate={artist.selection.isIndeterminate}
-          className="grid size-5 cursor-pointer place-items-center rounded border border-[var(--control)] bg-[var(--surface)] text-[var(--surface)] data-[indeterminate]:border-[var(--accent)] data-[indeterminate]:bg-[var(--accent)] group-data-[selected]:border-[var(--accent)] group-data-[selected]:bg-[var(--accent)] group-data-[focus-visible]:outline-2 group-data-[focus-visible]:outline-[var(--accent)] group-data-[focus-visible]:outline-offset-2"
+          className="group/check grid size-9 cursor-pointer place-items-center rounded-lg bg-[var(--surface)] text-[var(--surface)] shadow-[0_1px_2px_rgb(0_0_0/0.16)] data-[focus-visible]:ring-2 data-[focus-visible]:ring-[var(--surface)] data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--accent)] data-[focus-visible]:outline-offset-2"
         >
           <span
             aria-hidden="true"
-            className={
-              artist.selection.isIndeterminate
-                ? "h-0.5 w-2 rounded bg-current"
-                : artist.selection.isSelected
-                  ? "block"
-                  : "hidden"
-            }
+            className="grid size-5 place-items-center rounded border border-[var(--control)] bg-[var(--surface)] text-[var(--surface)] group-data-[indeterminate]/check:border-[var(--accent)] group-data-[indeterminate]/check:bg-[var(--accent)] group-data-[selected]/check:border-[var(--accent)] group-data-[selected]/check:bg-[var(--accent)]"
           >
-            {artist.selection.isIndeterminate ? null : selectionGlyph}
+            {artist.selection.isIndeterminate ? (
+              <span className="h-0.5 w-2 rounded bg-current" />
+            ) : artist.selection.isSelected ? (
+              selectionGlyph
+            ) : null}
           </span>
         </Checkbox>
       </span>
@@ -254,13 +201,15 @@ function ArtistCardContent({
       <div
         ref={setPhotoTarget}
         data-library-artist-id={artist.id}
-        className="flex min-w-0 items-center gap-3 pr-7"
+        className={catalogueStyles.artistMedia}
       >
         <ArtistArt
           artist={artist}
           photo={photo}
           onPhotoError={markPhotoFailed}
         />
+      </div>
+      <div className={catalogueStyles.artistBody}>
         <span className={catalogueStyles.artistCopy}>
           <Link
             href={artist.href}
@@ -274,27 +223,37 @@ function ArtistCardContent({
           >
             {artist.genres.join(" · ") || copy.performer}
           </Text>
+          {artist.providerHref && (
+            <MusicBrainzSourceLink href={artist.providerHref} locale={locale} />
+          )}
         </span>
+        <dl className={catalogueStyles.artistStats}>
+          <div>
+            <dt>{copy.audio}</dt>
+            <dd>
+              <strong>
+                {artist.availableCount} / {artist.positionCount}
+              </strong>
+            </dd>
+          </div>
+          <div>
+            <dt>{copy.published}</dt>
+            <dd>
+              <strong>
+                {artist.publishedCount} / {artist.positionCount}
+              </strong>
+            </dd>
+          </div>
+        </dl>
+        {photo ? (
+          <ArtistPhotoCredit
+            locale={locale}
+            photo={photo}
+            fallbackCaption={copy.photoThumbnail}
+            className={catalogueStyles.artistPhotoCredit}
+          />
+        ) : null}
       </div>
-      <dl className={catalogueStyles.artistStats}>
-        <div>
-          <dt>{copy.audio}</dt>
-          <dd>
-            <strong>
-              {artist.availableCount} / {artist.positionCount}
-            </strong>
-          </dd>
-        </div>
-        <div>
-          <dt>{copy.published}</dt>
-          <dd>
-            <strong>
-              {artist.publishedCount} / {artist.positionCount}
-            </strong>
-          </dd>
-        </div>
-      </dl>
-      {photo ? <ArtistPhotoCredit locale={locale} photo={photo} /> : null}
     </>
   );
 }

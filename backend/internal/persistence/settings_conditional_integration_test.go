@@ -70,13 +70,13 @@ func TestConditionalRuntimeUpdateRejectsStaleBaselineAndPreservesOtherSettings(t
 	initialThrottle := false
 	newThrottle := true
 	publicMode, emptyURL := "public", ""
-	selfHostedMode, musicBrainzURL := "self-hosted", "https://mb.example.org/ws/2"
+	selfHostedMode, musicBrainzURL := "self-hosted", "https://mb.example.org"
 	if err := repository.UpdateMusicBrainzSettingsIfCurrent(ctx, settings.MusicBrainzSettingsExpected{
 		Mode: &publicMode, BaseURL: &emptyURL, SelfHostedThrottle: &initialThrottle,
 	}, &selfHostedMode, &musicBrainzURL, &newThrottle, nil); err != nil {
 		t.Fatalf("save MusicBrainz target and throttle against valid baseline: %v", err)
 	}
-	if got, _, err := repository.Get(ctx, settings.MusicBrainzBaseURLKey); err != nil || got != "https://mb.example.org/ws/2" {
+	if got, _, err := repository.Get(ctx, settings.MusicBrainzBaseURLKey); err != nil || got != "https://mb.example.org" {
 		t.Fatalf("MusicBrainz target after update = %q, err=%v", got, err)
 	}
 	if got, _, err := repository.Get(ctx, settings.MusicBrainzSelfHostedThrottleKey); err != nil || got != "true" {
@@ -87,14 +87,14 @@ func TestConditionalRuntimeUpdateRejectsStaleBaselineAndPreservesOtherSettings(t
 	}
 
 	staleThrottle := false
-	otherURL := "https://other.example.org/ws/2"
+	otherURL := "https://other.example.org"
 	err = repository.UpdateMusicBrainzSettingsIfCurrent(ctx, settings.MusicBrainzSettingsExpected{
 		Mode: &selfHostedMode, BaseURL: &musicBrainzURL, SelfHostedThrottle: &staleThrottle,
 	}, &selfHostedMode, &otherURL, &staleThrottle, nil)
 	if !errors.Is(err, settings.ErrSettingsConflict) {
 		t.Fatalf("stale MusicBrainz update error = %v, want settings conflict", err)
 	}
-	if got, _, err := repository.Get(ctx, settings.MusicBrainzBaseURLKey); err != nil || got != "https://mb.example.org/ws/2" {
+	if got, _, err := repository.Get(ctx, settings.MusicBrainzBaseURLKey); err != nil || got != "https://mb.example.org" {
 		t.Fatalf("MusicBrainz target changed on stale update = %q, err=%v", got, err)
 	}
 	if got, _, err := repository.Get(ctx, settings.MusicBrainzSelfHostedThrottleKey); err != nil || got != "true" {

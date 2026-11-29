@@ -125,6 +125,22 @@ func TestProviderFactoryReadsCurrentMusicBrainzConfiguration(t *testing.T) {
 	}
 }
 
+func TestProviderFactoryPublicModeUsesOfficialWebsiteWithDerivedAPISegment(t *testing.T) {
+	ctx := context.Background()
+	registry := settings.New(&providerFactoryStore{values: make(map[string]string)}, nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "public", ""); err != nil {
+		t.Fatal(err)
+	}
+	factory := service.NewProviderFactory(registry, musicbrainz.NewPublicRateGate(), nil, &http.Client{Timeout: 10 * time.Second}, nil)
+	provider, err := factory.MusicBrainz(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := provider.Endpoint(); got != "https://musicbrainz.org/ws/2" {
+		t.Fatalf("endpoint = %q, want the official API base without a doubled segment", got)
+	}
+}
+
 func TestProviderFactoryDoesNotLookupAcoustIDWithoutSavedKey(t *testing.T) {
 	store := &revisionedProviderFactoryStore{
 		providerFactoryStore: &providerFactoryStore{values: make(map[string]string)},

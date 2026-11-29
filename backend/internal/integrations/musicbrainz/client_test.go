@@ -60,6 +60,40 @@ func TestCheckConnectivity_NonHTTPS_SelfHosted(t *testing.T) {
 	}
 }
 
+func TestCheckConnectivity_RejectsAPIPathInSelfHostedWebsiteAddress(t *testing.T) {
+	client := musicbrainz.NewClient()
+	for _, value := range []string{
+		"https://mb.example.test/ws/2",
+		"https://mb.example.test/music/ws/2/",
+		"https://mb.example.test/ws/2/legacy",
+		"https://mb.example.test?",
+		"https://mb.example.test/#",
+	} {
+		result := client.CheckConnectivity(context.Background(), "self-hosted", value)
+		if result.Success {
+			t.Errorf("accepted API path in saved website address %q", value)
+		}
+	}
+}
+
+func TestCheckConnectivity_UsesWebsitePathPrefixPlusAPISegment(t *testing.T) {
+	var path string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": "5b11f4ce-a62d-471e-81fc-a69a8278c7da"})
+	}))
+	defer server.Close()
+
+	result := musicbrainz.NewClient().CheckConnectivity(context.Background(), "self-hosted", server.URL+"/musicbrainz/")
+	if !result.Success {
+		t.Fatalf("connectivity check failed: %s", result.Error)
+	}
+	if path != "/musicbrainz/ws/2/artist/5b11f4ce-a62d-471e-81fc-a69a8278c7da" {
+		t.Fatalf("request path = %q, want website path prefix plus API segment", path)
+	}
+}
+
 func TestCheckConnectivity_InvalidJSON(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -1,7 +1,20 @@
+import { useState } from "react";
 import { Checkbox } from "react-aria-components";
 import { AppIcon } from "../../components/AppIcon";
+import {
+  ArtistPhotoCredit,
+  type LibraryArtistPhoto,
+} from "./LibraryArtistPhoto";
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
 type Locale = "en" | "ru";
+
+const monogramTileClass =
+  "relative grid size-[72px] flex-none place-items-center overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--raised)] text-[var(--muted)] sm:size-24";
+const photoTileClass =
+  "relative size-24 flex-none overflow-hidden rounded-xl sm:size-32";
+const paletteTileClass =
+  "data-[palette=forest]:bg-[color-mix(in_srgb,#486d59_16%,var(--raised))] data-[palette=dusk]:bg-[color-mix(in_srgb,#676e95_16%,var(--raised))] data-[palette=sand]:bg-[color-mix(in_srgb,#aa905f_18%,var(--raised))] data-[palette=slate]:bg-[color-mix(in_srgb,#4c717e_16%,var(--raised))]";
 
 const copy = {
   en: {
@@ -34,6 +47,8 @@ export function LibraryArtistHeadingView({
   disambiguation,
   genres,
   palette = "clay",
+  photo,
+  providerHref,
   count,
   discographyComplete,
   selection,
@@ -43,6 +58,10 @@ export function LibraryArtistHeadingView({
   disambiguation?: string | null;
   genres: readonly string[];
   palette?: string;
+  /** Optional credited portrait; a compact monogram is the fallback. */
+  photo?: LibraryArtistPhoto | null;
+  /** Exact MusicBrainz artist link, when the local artist is linked. */
+  providerHref?: string;
   count: {
     releases: number;
     positions: number;
@@ -58,7 +77,10 @@ export function LibraryArtistHeadingView({
     onChange?: (value: boolean) => void;
   };
 }) {
+  const [failedPhotoSrc, setFailedPhotoSrc] = useState<string>();
   const text = copy[locale];
+  const visiblePhoto =
+    photo && photo.src !== failedPhotoSrc ? photo : undefined;
   const formatter = new Intl.NumberFormat(locale);
   const pluralRules = new Intl.PluralRules(locale);
   const quantity = (
@@ -74,21 +96,39 @@ export function LibraryArtistHeadingView({
   const mixed = Boolean(selection?.selected && !checked);
 
   return (
-    <header className="mb-5 grid min-w-0 grid-cols-[72px_minmax(0,1fr)] gap-4 border-b border-[var(--line)] pb-5 sm:grid-cols-[96px_minmax(0,1fr)]">
+    <header className="relative mb-5 flex min-w-0 items-start gap-4 overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--surface)] px-4 py-4 sm:gap-5 sm:px-5 sm:py-5">
       <div
         data-palette={palette}
-        className="relative isolate grid aspect-square min-w-0 place-items-center overflow-hidden rounded-xl border border-[var(--line)] bg-[var(--raised)] text-[var(--muted)] data-[palette=forest]:bg-[color-mix(in_srgb,#486d59_16%,var(--raised))] data-[palette=dusk]:bg-[color-mix(in_srgb,#676e95_16%,var(--raised))] data-[palette=sand]:bg-[color-mix(in_srgb,#aa905f_18%,var(--raised))] data-[palette=slate]:bg-[color-mix(in_srgb,#4c717e_16%,var(--raised))]"
+        data-artist-portrait={visiblePhoto ? "photo" : "monogram"}
+        className={
+          visiblePhoto
+            ? photoTileClass
+            : `${monogramTileClass} ${paletteTileClass}`
+        }
       >
-        <span
-          aria-hidden="true"
-          className="text-2xl font-semibold uppercase sm:text-3xl"
-        >
-          {name.trim().slice(0, 1).toLocaleUpperCase(locale)}
-        </span>
+        {visiblePhoto ? (
+          <img
+            key={visiblePhoto.src}
+            src={visiblePhoto.src}
+            alt=""
+            aria-hidden="true"
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => setFailedPhotoSrc(visiblePhoto.src)}
+            className="size-full object-cover object-[50%_22%] [mask-image:linear-gradient(to_right,black_84%,transparent)]"
+          />
+        ) : (
+          <span
+            aria-hidden="true"
+            className="text-2xl font-semibold uppercase text-[var(--muted)] sm:text-3xl"
+          >
+            {name.trim().slice(0, 1).toLocaleUpperCase(locale)}
+          </span>
+        )}
         {selection && (
           <Checkbox
             aria-label={text.select(name)}
-            className="group absolute top-1.5 left-1.5 grid size-7 cursor-pointer place-items-center rounded-md bg-[var(--surface)]/90 data-[disabled]:cursor-default data-[disabled]:opacity-45 data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--accent)] data-[focus-visible]:outline-offset-2"
+            className="group absolute top-1.5 left-1.5 z-10 grid size-7 cursor-pointer place-items-center rounded-md border border-[var(--line)] bg-[var(--surface)] shadow-[0_1px_2px_rgb(0_0_0/0.18)] data-[disabled]:cursor-default data-[disabled]:opacity-45 data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--accent)] data-[focus-visible]:outline-offset-2"
             isSelected={checked}
             isIndeterminate={mixed}
             isDisabled={!selection.total || !selection.onChange}
@@ -107,7 +147,7 @@ export function LibraryArtistHeadingView({
           </Checkbox>
         )}
       </div>
-      <div className="grid min-w-0 content-start gap-1.5">
+      <div className="grid min-w-0 flex-1 content-start gap-1.5">
         <h1
           id="artist-title"
           className="m-0 text-[26px]/[1.2] font-semibold tracking-[-.02em] wrap-anywhere"
@@ -133,8 +173,12 @@ export function LibraryArtistHeadingView({
           {count.local !== undefined &&
             ` · ${formatter.format(count.local)} ${text.local}`}
         </p>
+        <MusicBrainzSourceLink href={providerHref} locale={locale} />
         {discographyComplete && (
           <p className="m-0 text-xs text-[var(--muted)]">{text.complete}</p>
+        )}
+        {visiblePhoto && (
+          <ArtistPhotoCredit locale={locale} photo={visiblePhoto} />
         )}
       </div>
     </header>

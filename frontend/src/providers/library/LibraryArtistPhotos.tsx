@@ -1,4 +1,4 @@
-import { useQueries } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import {
   type ComponentProps,
   useCallback,
@@ -7,10 +7,8 @@ import {
   useRef,
   useState,
 } from "react";
-import {
-  LibraryArtistCards,
-  type LibraryArtistPhoto,
-} from "../../ui/features/library/LibraryArtistCards";
+import { LibraryArtistCards } from "../../ui/features/library/LibraryArtistCards";
+import type { LibraryArtistPhoto } from "../../ui/features/library/LibraryArtistPhoto";
 import {
   fetchLibraryArtistPhoto,
   libraryArtistPhotoQueryKey,
@@ -21,6 +19,26 @@ type ArtistCardsProps = ComponentProps<typeof LibraryArtistCards>;
 const PHOTO_QUERY_STALE_TIME = 5 * 60_000;
 const PHOTO_QUERY_CACHE_TIME = 30 * 60_000;
 const PHOTO_VIEWPORT_MARGIN = "200px 0px";
+
+/**
+ * Reads the same optional credited portrait for one artist detail heading.
+ * The caller enables the lookup only for an exact MusicBrainz link; a missing,
+ * empty or failed response keeps the monogram.
+ */
+export function useLibraryArtistPhoto(
+  artistId: string,
+  enabled = true,
+): LibraryArtistPhoto | null {
+  const query = useQuery({
+    queryKey: libraryArtistPhotoQueryKey(artistId),
+    queryFn: ({ signal }) => fetchLibraryArtistPhoto(artistId, signal),
+    enabled: enabled && Boolean(artistId),
+    staleTime: PHOTO_QUERY_STALE_TIME,
+    gcTime: PHOTO_QUERY_CACHE_TIME,
+    retry: false,
+  });
+  return query.data ?? null;
+}
 
 /**
  * Production-only artist leaf wrapper. Cards register their mounted art target

@@ -12,6 +12,7 @@ import {
   FileFormatBadge,
   MetadataBadge,
 } from "../../components/FileFormatBadge";
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
 /**
  * Boolean selection state and action supplied by the host. The view owns the
@@ -75,6 +76,8 @@ export interface LibraryTrackRow {
   /** Track tags route and optional published title. */
   tagsHref?: string | null;
   tagsTitle?: string | null;
+  /** Provider recording page supplied by the host; absent hides the link. */
+  providerHref?: string | null;
   filterState?: "match" | "muted";
   /** Per-row controlled selection state and action. */
   selection: LibraryTrackSelectionControl;
@@ -269,7 +272,15 @@ function MobileField({
   );
 }
 
-function TrackTitle({ row, text }: { row: LibraryTrackRow; text: Text }) {
+function TrackTitle({
+  row,
+  text,
+  locale,
+}: {
+  row: LibraryTrackRow;
+  text: Text;
+  locale: Locale;
+}) {
   return (
     <>
       <a className={styles.link} href={row.href}>
@@ -280,6 +291,11 @@ function TrackTitle({ row, text }: { row: LibraryTrackRow; text: Text }) {
       </span>
       {row.recordingTitle && (
         <span className={styles.sub}>{row.recordingTitle}</span>
+      )}
+      {row.providerHref && (
+        <span className={styles.sub}>
+          <MusicBrainzSourceLink href={row.providerHref} locale={locale} />
+        </span>
       )}
     </>
   );
@@ -431,7 +447,7 @@ export function LibraryTrackListView({
                 />
               </MobileField>
               <MobileField label={text.track}>
-                <TrackTitle row={row} text={text} />
+                <TrackTitle row={row} text={text} locale={locale} />
               </MobileField>
               {showRelease && (
                 <MobileField label={text.release}>
@@ -574,7 +590,7 @@ export function LibraryTrackListView({
                   />
                 </Cell>
                 <Cell key="track">
-                  <TrackTitle row={row} text={text} />
+                  <TrackTitle row={row} text={text} locale={locale} />
                 </Cell>
                 {showRelease && (
                   <Cell key="release">

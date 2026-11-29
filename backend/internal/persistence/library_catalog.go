@@ -145,6 +145,7 @@ type LibraryCatalogPosition struct {
 	SourceVariantCount     int                           `json:"source_variant_count" bun:"-"`
 	SelectedMediaVariantID *uuid.UUID                    `json:"selected_media_variant_id" bun:"-"`
 	Publication            *LibraryCatalogPublication    `json:"publication" bun:"-"`
+	RecordingProviderLinks []LibraryCatalogProviderLink  `json:"recording_provider_links" bun:"-"`
 	AudioAvailable         bool                          `json:"audio_available" bun:"audio_available"`
 	ReleaseID              uuid.UUID                     `json:"-" bun:"release_id"`
 	ReleaseTitle           string                        `json:"-" bun:"release_title"`
@@ -427,6 +428,9 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 			}
 		}
 		if err := enrichLibraryCatalogPositionProvider(ctx, tx, rows); err != nil {
+			return err
+		}
+		if err := enrichLibraryCatalogPositionRecordingLinks(ctx, tx, rows); err != nil {
 			return err
 		}
 		page.Items = rows

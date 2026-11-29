@@ -147,7 +147,13 @@ it("renders server summary, artist cards and preserves search and pagination in 
             name: "A Artist",
             disambiguation: null,
             genres: ["Jazz"],
-            provider_links: [],
+            provider_links: [
+              {
+                method: "direct",
+                provider_code: "musicbrainz",
+                provider_key: artistId,
+              },
+            ],
             release_count: 1,
             position_count: 2,
             available_position_count: 1,
@@ -217,6 +223,9 @@ it("renders server summary, artist cards and preserves search and pagination in 
   const artistCardScope = within(artistCard as HTMLElement);
   expect(artistCardScope.getByText("Аудио")).toBeVisible();
   expect(artistCardScope.getAllByText("1 / 2")).toHaveLength(2);
+  expect(
+    artistCardScope.getByRole("link", { name: "MusicBrainz" }),
+  ).toHaveAttribute("href", `https://musicbrainz.org/artist/${artistId}`);
   expect(
     screen.getByRole("navigation", { name: "Страницы медиатеки" }),
   ).toHaveTextContent("Страница 1 из 2 · Всего: 51");
@@ -749,14 +758,22 @@ it("uses selected covers before archive thumbnails without reading release detai
     `/api/library/provider-artwork/releases/${artistId}/front`,
   );
   expect(
-    screen
-      .getByRole("row", { name: /Archive release group/ })
-      .querySelector("img"),
-  ).toHaveAttribute(
+    within(row).getByRole("link", { name: "MusicBrainz" }),
+  ).toHaveAttribute("href", `https://musicbrainz.org/release/${artistId}`);
+  const groupRow = screen.getByRole("row", {
+    name: /Archive release group/,
+  });
+  expect(groupRow.querySelector("img")).toHaveAttribute(
     "src",
     `https://coverartarchive.org/release-group/${secondArtistId}/front-250`,
   );
-  expect(container.querySelectorAll("img")).toHaveLength(6);
+  expect(
+    within(groupRow).getByRole("link", { name: "MusicBrainz" }),
+  ).toHaveAttribute(
+    "href",
+    `https://musicbrainz.org/release-group/${secondArtistId}`,
+  );
+  expect(container.querySelectorAll("img")).toHaveLength(9);
   expect(releaseDetailRequests).toBe(0);
 });
 
@@ -911,6 +928,42 @@ function position(title: string) {
     source_variant_count: 0,
   };
 }
+
+it("links a track by its exact recording provider evidence", async () => {
+  window.location.hash = "#/library?view=tracks";
+  const recordingID = "323e4567-e89b-42d3-a456-426614174002";
+  server.use(
+    http.get("*/api/library/positions", () =>
+      HttpResponse.json({
+        items: [
+          {
+            ...position("Linked track"),
+            audio_available: true,
+            publication: null,
+            recording_id: recordingID,
+            recording_provider_links: [
+              {
+                method: "direct",
+                provider_code: "musicbrainz",
+                provider_key: recordingID,
+              },
+            ],
+          },
+        ],
+        total: 1,
+        limit: 50,
+        offset: 0,
+        summary,
+      }),
+    ),
+  );
+
+  renderScreen(<LibraryCatalogRoute />, "en");
+  const row = await screen.findByRole("row", { name: /Linked track/ });
+  expect(
+    await within(row).findByRole("link", { name: "MusicBrainz" }),
+  ).toHaveAttribute("href", `https://musicbrainz.org/recording/${recordingID}`);
+});
 
 it("keeps a page selection off-page and previews only the frozen position", async () => {
   window.location.hash = "#/library?view=tracks";

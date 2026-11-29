@@ -15,6 +15,7 @@ import { sourceInventoryStatusLabel } from "../../ui/features/sources/SourceInve
 import { sourceDetailHref } from "../../ui/features/sources/sourcesRoute";
 import { statusLabel } from "../sources/sourcesApi";
 import { libraryArtistRouteHref } from "./libraryRoute";
+import { musicBrainzProviderHref } from "./musicBrainzLinks";
 
 /** Resolve release or track credits into the portable credit presentation. */
 export function releaseCreditViews(
@@ -42,7 +43,10 @@ export function releaseOverviewCredits(
   }));
 }
 
-export function releaseOverviewMedia(release: LibraryReleaseDetailResponse): {
+export function releaseOverviewMedia(
+  release: LibraryReleaseDetailResponse,
+  musicBrainzBaseURL = "",
+): {
   media: ReleaseOverviewMedia[];
   fallbackTracks?: LibraryArtistReleaseTrackRow[];
   unassignedTracks?: LibraryArtistReleaseTrackRow[];
@@ -60,6 +64,11 @@ export function releaseOverviewMedia(release: LibraryReleaseDetailResponse): {
     durationMs: track.duration_ms,
     sourceCount: track.sources?.length ?? 0,
     isNewRecording: !track.recording_id,
+    providerHref: musicBrainzProviderHref(
+      musicBrainzBaseURL,
+      "recording",
+      track.recording_provider_links,
+    ),
     publication: track.publication
       ? {
           state: "published",

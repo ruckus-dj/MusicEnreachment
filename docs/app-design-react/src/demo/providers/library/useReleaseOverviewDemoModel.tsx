@@ -334,7 +334,6 @@ export function buildReleaseOverviewDemoModel({
         preview={publicationPreview}
       />
     ) : undefined,
-    publicationPresentation: "selection-dialog",
     deletion:
       editionControls && onQueueDeletion ? (
         <DeletionRequest

@@ -90,8 +90,6 @@ type ReleaseOverviewContent = {
   /** Narrow slots for the existing management actors. */
   metadataEditor?: ReleaseMetadataEditorSource;
   publication?: ReactElement;
-  /** Hosts using the track table as their publication selection opt in. */
-  publicationPresentation?: "selection-dialog";
   deletion?: ReactElement;
   /** Release cover management; the shell binds the trigger and dialog. */
   cover?: ReleaseCoverEditorSource;
@@ -283,7 +281,6 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
     metadataEditor,
     metadataEditorVisible,
     publication,
-    publicationPresentation,
     deletion,
     cover,
     providerRefresh,
@@ -297,18 +294,17 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
   const duration = totalDuration(heading.durationSeconds, m("durationUnknown"));
   const hasArtwork = Boolean(heading.artwork.imageSrc);
   const hasDetails = Boolean(metadataEditor || providerRefresh || deletion);
-  const publicationCount =
-    publication && publicationPresentation === "selection-dialog"
-      ? new Set(
-          [
-            ...media.flatMap((medium) => medium.tracks),
-            ...(fallbackTracks ?? []),
-            ...(unassignedTracks ?? []),
-          ]
-            .filter((track) => track.selection?.isSelected)
-            .map((track) => track.id),
-        ).size
-      : 0;
+  const publicationCount = publication
+    ? new Set(
+        [
+          ...media.flatMap((medium) => medium.tracks),
+          ...(fallbackTracks ?? []),
+          ...(unassignedTracks ?? []),
+        ]
+          .filter((track) => track.selection?.isSelected)
+          .map((track) => track.id),
+      ).size
+    : 0;
 
   const content = (
     <section
@@ -558,15 +554,13 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
           </div>
         ) : null}
       </section>
-      {publication && publicationPresentation === "selection-dialog" ? (
+      {publication && (
         <ReleasePublicationPreviewDialog
           locale={locale}
           count={publicationCount}
         >
           {publication}
         </ReleasePublicationPreviewDialog>
-      ) : (
-        publication
       )}
       {cover && (
         <ReleaseCoverEditorDialog
@@ -578,7 +572,7 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
   );
 
   return cover ? (
-    <ReleaseCoverEditorOutlet source={cover} locale={locale}>
+    <ReleaseCoverEditorOutlet source={cover}>
       {content}
     </ReleaseCoverEditorOutlet>
   ) : (

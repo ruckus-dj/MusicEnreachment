@@ -15,8 +15,6 @@ import {
 import { libraryArtistCardStyles as catalogueStyles } from "./libraryArtistCardStyles";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
-export type { LibraryArtistPhoto } from "./LibraryArtistPhoto";
-
 const copyByLocale = {
   en: {
     artistsLibrary: "Library artists",

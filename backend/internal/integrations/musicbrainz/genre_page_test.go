@@ -12,7 +12,7 @@ import (
 
 func TestGenrePageRequestsAndDecodesRequestedPage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/genre/all" || r.URL.Query().Get("fmt") != "json" || r.URL.Query().Get("offset") != "100" || r.URL.Query().Get("limit") != "2" {
+		if r.URL.Path != "/ws/2/genre/all" || r.URL.Query().Get("fmt") != "json" || r.URL.Query().Get("offset") != "100" || r.URL.Query().Get("limit") != "2" {
 			t.Errorf("request = %s?%s", r.URL.Path, r.URL.RawQuery)
 		}
 		if r.Header.Get("Accept") != "application/json" || r.Header.Get("User-Agent") == "" {

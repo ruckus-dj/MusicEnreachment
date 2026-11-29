@@ -1,4 +1,4 @@
-import type { LibraryArtistPhoto } from "../../../ui/features/library/LibraryArtistCards";
+import type { LibraryArtistPhoto } from "../../../ui/features/library/LibraryArtistPhoto";
 
 // Public-domain portraits illustrate the layout for fictional catalogue entries.
 const samples: Record<

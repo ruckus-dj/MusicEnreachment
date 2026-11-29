@@ -65,7 +65,10 @@ func TestLibraryCatalogAPIEmitsConcreteModelsAndNullableFields(t *testing.T) {
 			{Kind: "missing_release_group", MissingReleaseGroup: &persistence.LibraryCatalogMissingReleaseGroup{ProviderCode: "musicbrainz", ProviderKey: uuid.NewString(), Title: "Absent", Artists: []persistence.LibraryCatalogCredit{}, OriginalReleaseDate: &groupDate}},
 		}, Total: 2},
 		positions: persistence.LibraryCatalogPositionPage{
-			Items: []persistence.LibraryCatalogPosition{{ID: uuid.New(), LocalTrackID: trackID, ReleaseID: id, ReleaseTitle: "Album", Medium: 1, Position: 2, Title: "Track", Total: 44}},
+			Items: []persistence.LibraryCatalogPosition{{
+				ID: uuid.New(), LocalTrackID: trackID, ReleaseID: id, ReleaseTitle: "Album", Medium: 1, Position: 2, Title: "Track", Total: 44,
+				RecordingProviderLinks: []persistence.LibraryCatalogProviderLink{{ProviderCode: "musicbrainz", ProviderKey: "recording-key", Method: "manual"}},
+			}},
 			Total: 1,
 		},
 	}
@@ -94,6 +97,10 @@ func TestLibraryCatalogAPIEmitsConcreteModelsAndNullableFields(t *testing.T) {
 	}
 	if value, exists := item["audio_available"]; !exists || value != false {
 		t.Errorf("audio_available = %#v (exists %t), expected false", value, exists)
+	}
+	links, ok := item["recording_provider_links"].([]any)
+	if !ok || len(links) != 1 || links[0].(map[string]any)["provider_key"] != "recording-key" || links[0].(map[string]any)["method"] != "manual" {
+		t.Errorf("recording_provider_links = %#v", item["recording_provider_links"])
 	}
 	if !strings.Contains(recorder.Body.String(), `"summary"`) {
 		t.Fatalf("missing summary: %s", recorder.Body.String())

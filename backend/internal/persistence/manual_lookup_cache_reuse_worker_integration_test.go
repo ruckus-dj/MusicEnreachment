@@ -54,7 +54,7 @@ func TestManualLookupCacheReuseRunsProviderWorkerAndSealsExactResponsePostgreSQL
 	repository := persistence.NewSetupManagerRepository(db)
 	cache := persistence.NewProviderCacheRepository(db)
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/ws/2"); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
 		t.Fatal(err)
 	}
 	config, err := registry.GetMusicBrainzConfig(ctx)

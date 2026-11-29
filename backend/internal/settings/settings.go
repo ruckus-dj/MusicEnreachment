@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
 
 // ErrSettingsConflict reports that a browser's expected saved value is stale.
@@ -122,7 +123,7 @@ type PlatformState struct {
 
 type MusicBrainzConfig struct {
 	Mode       string // "public" or "self-hosted"
-	BaseURL    string // empty for public, HTTP(S) URL for self-hosted
+	BaseURL    string // empty for public, HTTP(S) website URL with optional path prefix for self-hosted
 	Identity   string // changes when the effective provider target changes
 	VerifiedAt *time.Time
 }
@@ -858,6 +859,11 @@ func normalizeMusicBrainzTarget(mode, baseURL string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	if mode == "self-hosted" {
+		if err := musicbrainz.ValidateWebsiteBaseURL(baseURL); err != nil {
+			return "", "", fmt.Errorf("self-hosted mode requires the MusicBrainz website URL without /ws/2")
+		}
+	}
 	return mode, baseURL, nil
 }
 
@@ -947,6 +953,11 @@ func (r *Registry) UpdateMusicBrainzSettings(ctx context.Context, expected Music
 		serializedURL, err := serializeSetting(musicBrainzURLSetting, *baseURL)
 		if err != nil {
 			return err
+		}
+		if serializedMode == "self-hosted" {
+			if err := musicbrainz.ValidateWebsiteBaseURL(serializedURL); err != nil {
+				return fmt.Errorf("self-hosted mode requires the MusicBrainz website URL without /ws/2")
+			}
 		}
 		*mode, *baseURL = serializedMode, serializedURL
 		expectedMode, err := serializeSetting(musicBrainzModeSetting, *expected.Mode)

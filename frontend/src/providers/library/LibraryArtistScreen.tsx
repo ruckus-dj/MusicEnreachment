@@ -38,6 +38,7 @@ import {
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
 import { LibraryArtistMetadataCard } from "./LibraryArtistMetadataCard";
+import { useLibraryArtistPhoto } from "./LibraryArtistPhotos";
 import { LibraryDeletionControl } from "./LibraryDeletionControl";
 import {
   type LibraryRoute,
@@ -46,6 +47,10 @@ import {
   parseLibraryArtistRoute,
 } from "./libraryRoute";
 import { useMissingReleaseGroupEditions } from "./MissingReleaseGroupRow";
+import {
+  musicBrainzProviderHref,
+  useMusicBrainzBaseURL,
+} from "./musicBrainzLinks";
 import { exactMusicBrainzReleaseArtworkURL } from "./providerArtwork";
 
 const PAGE_SIZE = 50;
@@ -139,6 +144,7 @@ function useLibraryArtistModel(
     key: Parameters<typeof catalogueMessage>[1],
     values?: Record<string, string | number>,
   ) => catalogueMessage(locale, key, values);
+  const musicBrainzBaseURL = useMusicBrainzBaseURL();
   const queryClient = useQueryClient();
   const hash = useHashLocation();
   const route = parseLibraryArtistRoute(hash) ?? {
@@ -316,6 +322,14 @@ function useLibraryArtistModel(
         : "";
   const releases =
     releasesQuery.data?.status === 200 ? releasesQuery.data.data : undefined;
+  const photo = useLibraryArtistPhoto(
+    artistId,
+    Boolean(
+      artist?.provider_links.some(
+        (link) => link.provider_code === "musicbrainz",
+      ),
+    ),
+  );
 
   if (!artist) {
     return {
@@ -339,6 +353,12 @@ function useLibraryArtistModel(
     name: artist.name,
     disambiguation: artist.disambiguation,
     genres: artist.genres,
+    photo,
+    providerHref: musicBrainzProviderHref(
+      musicBrainzBaseURL,
+      "artist",
+      artist.provider_links,
+    ),
     count: {
       releases: artist.release_count,
       positions: artist.position_count,
@@ -367,7 +387,9 @@ function useLibraryArtistModel(
     />
   );
 
-  function editionModel(release: LibraryReleaseSummary): ArtistEditionModel {
+  function editionModel(
+    release: LibraryReleaseSummary,
+  ): ArtistEditionModel & { providerHref?: string } {
     const title = release.title.trim() ? release.title : copy("unnamedRelease");
     const date =
       release.edition.release_date ??
@@ -393,6 +415,11 @@ function useLibraryArtistModel(
       providerText: provider
         ? `${provider.provider_code} · ${provider.provider_key}`
         : copy("localRelease"),
+      providerHref: musicBrainzProviderHref(
+        musicBrainzBaseURL,
+        "release",
+        release.provider_links,
+      ),
       positionCount: release.counts.position_count,
       availableCount: release.counts.available_position_count,
       publishedCount: release.counts.published_position_count,
@@ -419,6 +446,16 @@ function useLibraryArtistModel(
       artistName: creditNames(group.artists) || copy("unnamedArtist"),
       originalReleaseDate: group.original_release_date,
       providerKey: group.provider_key,
+      providerHref: musicBrainzProviderHref(
+        musicBrainzBaseURL,
+        "release-group",
+        [
+          {
+            provider_code: group.provider_code,
+            provider_key: group.provider_key,
+          },
+        ],
+      ),
       artistCredits: creditLinks(group.artists, copy("unnamedArtist")),
       chooser: <MissingGroupChooser group={group} />,
     };
@@ -526,6 +563,7 @@ function ReleasePositions({
     key: Parameters<typeof catalogueMessage>[1],
     values?: Record<string, string | number>,
   ) => catalogueMessage(locale, key, values);
+  const musicBrainzBaseURL = useMusicBrainzBaseURL();
   const [offset, setOffset] = useState(0);
   const query = useListLibraryPositions({
     release_id: releaseId,
@@ -583,6 +621,11 @@ function ReleasePositions({
                     hasAudio: position.audio_available,
                     sourceCount: position.source_variant_count,
                     isNewRecording: !position.recording_id,
+                    providerHref: musicBrainzProviderHref(
+                      musicBrainzBaseURL,
+                      "recording",
+                      position.recording_provider_links,
+                    ),
                     publication: position.publication
                       ? {
                           state: "published",

@@ -178,7 +178,11 @@ it("opens a publication preview for the tracks selected in the release table", a
     preview.getByRole("button", { name: "Подготовить предпросмотр" }),
   );
   expect(preview.getByText("Создать", { exact: true })).toBeVisible();
-  fireEvent.click(preview.getByRole("button", { name: "Закрыть" }));
+  const inspectorHeading = preview.getByRole("heading", {
+    name: /Morning Room/,
+  });
+  expect(inspectorHeading).toHaveFocus();
+  fireEvent.keyDown(inspectorHeading, { key: "Escape" });
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(morningRoom).toBeChecked();
   expect(northWindow).not.toBeChecked();

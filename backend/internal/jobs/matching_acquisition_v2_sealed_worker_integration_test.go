@@ -98,7 +98,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 
 	repository := persistence.NewSetupManagerRepository(database)
 	registry := settings.New(persistence.NewSettingsRepository(database), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/ws/2"); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
 		t.Fatalf("save MusicBrainz test endpoint: %v", err)
 	}
 	cache := persistence.NewProviderCacheRepository(database)

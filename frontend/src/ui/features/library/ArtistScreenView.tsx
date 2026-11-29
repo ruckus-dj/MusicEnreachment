@@ -1,13 +1,20 @@
 import type { ComponentProps, ReactElement } from "react";
-import { useRef } from "react";
-import { DisclosureGroup, Heading } from "react-aria-components";
+import { useEffect, useRef, useState } from "react";
+import {
+  Disclosure,
+  DisclosureGroup,
+  DisclosurePanel,
+  Heading,
+} from "react-aria-components";
 import { ActiveFilterTags } from "../../components/ActiveFilterTags";
 import { AppButton } from "../../components/AppButton";
+import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
 import { ArtistEditionRowView } from "./ArtistEditionRowView";
 import { type CatalogueMessage, catalogueMessage } from "./catalogueMessages";
 import { catalogueStyles } from "./catalogueStyles";
 import { LibraryArtistHeadingView } from "./LibraryArtistHeadingView";
+import type { LibraryArtistPhoto } from "./LibraryArtistPhoto";
 import type { LibraryArtistReleaseTrackRow } from "./LibraryArtistReleaseTracksView";
 import {
   LibraryCatalogQueryControls,
@@ -19,12 +26,17 @@ import type {
   LibraryAvailabilityFilter,
   LibraryPublicationFilter,
 } from "./libraryDetailRoute";
+import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
 export type ArtistHeadingModel = {
   name: string;
   disambiguation?: string | null;
   genres: readonly string[];
   palette?: string;
+  /** Optional credited portrait; the compact monogram is the fallback. */
+  photo?: LibraryArtistPhoto | null;
+  /** Exact MusicBrainz artist page, rendered as the header source link. */
+  providerHref?: string;
   count: {
     releases: number;
     positions: number;
@@ -108,6 +120,7 @@ export type ArtistMissingGroupModel = {
   artistName: string;
   originalReleaseDate?: string | null;
   providerKey?: string;
+  providerHref?: string;
   artistCredits?: readonly ArtistMissingGroupCredit[];
   /** Independent edition chooser actor for this absent group. */
   chooser: ReactElement;
@@ -195,6 +208,23 @@ export type ArtistScreenViewProps =
 const statePanelClass =
   "grid justify-items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 text-sm [&>h2]:m-0 [&>h2]:text-base [&>h2]:font-semibold [&>p]:m-0 [&>p]:text-[var(--muted)]";
 
+const copy = {
+  en: {
+    details: "Details",
+    releases: "Releases",
+  },
+  ru: {
+    details: "Сведения",
+    releases: "Издания",
+  },
+} as const;
+
+const detailsDisclosureClass = "group mb-5 min-w-0";
+const detailsTriggerClass =
+  "flex w-full items-center justify-between gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-4 py-3 text-left font-medium text-[var(--ink)] hover:bg-[var(--raised)] focus-visible:outline-2 focus-visible:outline-[var(--focus)] focus-visible:outline-offset-2";
+const detailsPanelClass = "mt-3 grid min-w-0 gap-3";
+const detailsDangerClass = `flex flex-wrap items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-4 py-3 ${catalogueStyles.artistDanger}`;
+
 function MissingGroupCredits({
   credits,
 }: {
@@ -236,6 +266,21 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
   const m = (key: CatalogueMessage, values?: Record<string, string | number>) =>
     catalogueMessage(locale, key, values);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const text = copy[locale];
+  const requestedTagFocus = props.heading ? props.tagFocus : undefined;
+  const artistKey = props.heading ? props.editionsKey : undefined;
+  const tagFocusRef =
+    requestedTagFocus?.scope === "artist" ? requestedTagFocus.ref : undefined;
+  const [expandedArtistKey, setExpandedArtistKey] = useState(
+    tagFocusRef ? artistKey : undefined,
+  );
+  const detailsExpanded =
+    artistKey !== undefined && expandedArtistKey === artistKey;
+  useEffect(() => {
+    setExpandedArtistKey((current) =>
+      tagFocusRef || current === artistKey ? artistKey : undefined,
+    );
+  }, [artistKey, tagFocusRef]);
 
   if (!props.heading)
     return (
@@ -285,7 +330,6 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
     editionsKey,
     releases,
     expandedReleaseId,
-    tagFocus,
   } = props;
 
   const activeFilterTags = libraryActiveFilterTags(
@@ -306,138 +350,175 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
         disambiguation={heading.disambiguation}
         genres={heading.genres}
         palette={heading.palette}
+        photo={heading.photo}
+        providerHref={heading.providerHref}
         count={heading.count}
         discographyComplete={heading.discographyComplete}
         selection={heading.selection}
       />
-      <div
-        className={`${catalogueStyles.actions} ${catalogueStyles.artistDanger}`}
+      <Disclosure
+        className={detailsDisclosureClass}
+        isExpanded={detailsExpanded}
+        onExpandedChange={(expanded) =>
+          setExpandedArtistKey(expanded ? artistKey : undefined)
+        }
       >
-        {deletion.kind === "actor" ? (
-          deletion.node
-        ) : (
+        <Heading level={2} className="m-0">
           <AppButton
-            className="border-[color-mix(in_srgb,var(--error)_45%,var(--control))]! bg-transparent! text-[var(--error)]!"
-            isDisabled={deletion.isDisabled}
-            onPress={deletion.onPress}
+            slot="trigger"
+            variant="ghost"
+            className={detailsTriggerClass}
           >
-            {m("deleteArtist")}
+            <span>{text.details}</span>
+            <AppIcon
+              name="chevronRight"
+              className="size-4 text-[var(--muted)] transition-transform group-data-[expanded]:rotate-90 motion-safe:duration-150"
+            />
           </AppButton>
-        )}
-      </div>
-      <div
-        ref={tagFocus?.scope === "artist" ? tagFocus.ref : undefined}
-        tabIndex={tagFocus?.scope === "artist" ? -1 : undefined}
-      >
-        {metadataCard}
-      </div>
-      <div className={catalogueStyles.controls}>
-        <LibraryCatalogQueryControls
-          locale={locale}
-          search={query}
-          onSearch={onQueryChange}
-          filter={filter}
-          onFilter={onFilterChange}
-          inputRef={searchInputRef}
-        />
-        <ActiveFilterTags
-          locale={locale}
-          items={activeFilterTags}
-          focusTargetRef={searchInputRef}
-          onRemove={(id) => {
-            if (id === "search") onQueryChange("");
-            else if (id === "publication") onPublicationChange?.("all");
-            else if (id === "availability") onAvailabilityChange?.("all");
-            else if (id === "status") onFilterChange("all");
-          }}
-          onReset={
-            onResetFilters ??
-            (() => {
-              onQueryChange("");
-              onFilterChange("all");
-            })
-          }
-        />
-      </div>
-      {releases.state === "loading" ? (
-        <p className={statePanelClass} role="status">
-          {releases.message}
-        </p>
-      ) : releases.state === "error" ? (
-        <section
-          className={`${statePanelClass} text-[var(--error)]`}
-          role="alert"
-        >
-          <p>{releases.message}</p>
-          <AppButton onPress={releases.onRetry}>
-            {releases.retryLabel}
-          </AppButton>
-        </section>
-      ) : releases.state === "empty" ? (
-        <>
-          <section className={statePanelClass}>
-            <h2>{releases.title}</h2>
-            <p>{releases.description}</p>
-          </section>
-          {releases.pagination && (
-            <LibraryPaginationControls {...releases.pagination} />
-          )}
-        </>
-      ) : (
-        <>
-          <DisclosureGroup
-            key={editionsKey}
-            className={catalogueStyles.editions}
-            allowsMultipleExpanded
-            defaultExpandedKeys={
-              expandedReleaseId ? new Set([expandedReleaseId]) : undefined
-            }
+        </Heading>
+        <DisclosurePanel className={detailsPanelClass}>
+          <div
+            ref={detailsExpanded ? tagFocusRef : undefined}
+            tabIndex={tagFocusRef ? -1 : undefined}
+            className="grid min-w-0 gap-3"
           >
-            {releases.rows.map((row) =>
-              row.kind === "edition" ? (
-                <ArtistEditionRowView
-                  key={row.edition.key}
-                  locale={locale}
-                  edition={row.edition}
-                  tagFocus={tagFocus}
-                />
-              ) : (
-                <div className={catalogueStyles.albumRow} key={row.group.key}>
-                  <article
-                    className={`${catalogueStyles.albumCard} grid gap-2 p-5`}
-                  >
-                    <Heading level={2} className="m-0 text-base">
-                      {row.group.title}
-                    </Heading>
-                    <span className={catalogueStyles.albumMeta}>
-                      {row.group.originalReleaseDate || m("dateNotSpecified")}
-                      {row.group.artistCredits?.length ? (
-                        <>
-                          {" · "}
-                          <MissingGroupCredits
-                            credits={row.group.artistCredits}
-                          />
-                        </>
-                      ) : row.group.artistName ? (
-                        <> · {row.group.artistName}</>
-                      ) : null}
-                    </span>
-                    {row.group.providerKey && (
-                      <span className={catalogueStyles.albumMeta}>
-                        {m("musicBrainzId")}: {row.group.providerKey}
-                      </span>
-                    )}
-                    {row.group.chooser}
-                  </article>
-                </div>
-              ),
+            {metadataCard}
+          </div>
+          <div className={detailsDangerClass}>
+            {deletion.kind === "actor" ? (
+              deletion.node
+            ) : (
+              <AppButton
+                className="border-[color-mix(in_srgb,var(--error)_45%,var(--control))]! bg-transparent! text-[var(--error)]!"
+                isDisabled={deletion.isDisabled}
+                onPress={deletion.onPress}
+              >
+                {m("deleteArtist")}
+              </AppButton>
             )}
-          </DisclosureGroup>
-          {releases.pagination && (
-            <LibraryPaginationControls {...releases.pagination} />
-          )}
-        </>
-      )}
+          </div>
+        </DisclosurePanel>
+      </Disclosure>
+      <section className="min-w-0" aria-labelledby="artist-releases-title">
+        <h2
+          id="artist-releases-title"
+          className="m-0 mb-3 text-base font-semibold"
+        >
+          {text.releases}
+        </h2>
+        <div className={catalogueStyles.controls}>
+          <LibraryCatalogQueryControls
+            locale={locale}
+            search={query}
+            onSearch={onQueryChange}
+            filter={filter}
+            onFilter={onFilterChange}
+            inputRef={searchInputRef}
+          />
+          <ActiveFilterTags
+            locale={locale}
+            items={activeFilterTags}
+            focusTargetRef={searchInputRef}
+            onRemove={(id) => {
+              if (id === "search") onQueryChange("");
+              else if (id === "publication") onPublicationChange?.("all");
+              else if (id === "availability") onAvailabilityChange?.("all");
+              else if (id === "status") onFilterChange("all");
+            }}
+            onReset={
+              onResetFilters ??
+              (() => {
+                onQueryChange("");
+                onFilterChange("all");
+              })
+            }
+          />
+        </div>
+        {releases.state === "loading" ? (
+          <p className={statePanelClass} role="status">
+            {releases.message}
+          </p>
+        ) : releases.state === "error" ? (
+          <section
+            className={`${statePanelClass} text-[var(--error)]`}
+            role="alert"
+          >
+            <p>{releases.message}</p>
+            <AppButton onPress={releases.onRetry}>
+              {releases.retryLabel}
+            </AppButton>
+          </section>
+        ) : releases.state === "empty" ? (
+          <>
+            <section className={statePanelClass}>
+              <h2>{releases.title}</h2>
+              <p>{releases.description}</p>
+            </section>
+            {releases.pagination && (
+              <LibraryPaginationControls {...releases.pagination} />
+            )}
+          </>
+        ) : (
+          <>
+            <DisclosureGroup
+              key={editionsKey}
+              className={catalogueStyles.editions}
+              allowsMultipleExpanded
+              defaultExpandedKeys={
+                expandedReleaseId ? new Set([expandedReleaseId]) : undefined
+              }
+            >
+              {releases.rows.map((row) =>
+                row.kind === "edition" ? (
+                  <ArtistEditionRowView
+                    key={row.edition.key}
+                    locale={locale}
+                    edition={row.edition}
+                    tagFocus={requestedTagFocus}
+                  />
+                ) : (
+                  <div className={catalogueStyles.albumRow} key={row.group.key}>
+                    <article
+                      className={`${catalogueStyles.albumCard} grid gap-2 p-5`}
+                    >
+                      <Heading level={2} className="m-0 text-base">
+                        {row.group.title}
+                      </Heading>
+                      <span className={catalogueStyles.albumMeta}>
+                        {row.group.originalReleaseDate || m("dateNotSpecified")}
+                        {row.group.artistCredits?.length ? (
+                          <>
+                            {" · "}
+                            <MissingGroupCredits
+                              credits={row.group.artistCredits}
+                            />
+                          </>
+                        ) : row.group.artistName ? (
+                          <> · {row.group.artistName}</>
+                        ) : null}
+                      </span>
+                      {row.group.providerHref ? (
+                        <MusicBrainzSourceLink
+                          href={row.group.providerHref}
+                          locale={locale}
+                        />
+                      ) : row.group.providerKey ? (
+                        <span className={catalogueStyles.albumMeta}>
+                          {m("musicBrainzId")}: {row.group.providerKey}
+                        </span>
+                      ) : null}
+                      {row.group.chooser}
+                    </article>
+                  </div>
+                ),
+              )}
+            </DisclosureGroup>
+            {releases.pagination && (
+              <LibraryPaginationControls {...releases.pagination} />
+            )}
+          </>
+        )}
+      </section>
     </section>
   );
 }

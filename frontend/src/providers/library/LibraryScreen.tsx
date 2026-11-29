@@ -44,6 +44,10 @@ import {
   parseLibraryRoute,
 } from "./libraryRoute";
 import {
+  musicBrainzProviderHref,
+  useMusicBrainzBaseURL,
+} from "./musicBrainzLinks";
+import {
   type LibrarySelectionScope,
   useLibrarySelection,
 } from "./useLibrarySelection";
@@ -150,12 +154,14 @@ function libraryArtistCardsModel({
   items,
   route,
   selectionControl,
+  musicBrainzBaseURL,
 }: {
   items: LibraryArtistPage["items"];
   route: LibraryRoute;
   selectionControl: (
     scope: LibrarySelectionScope,
   ) => ArtistCardSelectionControl;
+  musicBrainzBaseURL: string;
 }): LibraryCatalogArtistResults {
   const artists: LibraryArtistCard[] = items.map((artist) => ({
     id: artist.id,
@@ -170,6 +176,11 @@ function libraryArtistCardsModel({
     publishedCount: artist.published_position_count,
     photoEligible: artist.provider_links.some(
       (link) => link.provider_code === "musicbrainz",
+    ),
+    providerHref: musicBrainzProviderHref(
+      musicBrainzBaseURL,
+      "artist",
+      artist.provider_links,
     ),
     selection: selectionControl({ kind: "artist", id: artist.id }),
   }));
@@ -347,6 +358,7 @@ function useLibraryCatalogModel(): {
   albumRows: LibraryAlbumRowsData | null;
 } {
   const { locale } = useI18n();
+  const musicBrainzBaseURL = useMusicBrainzBaseURL();
   const {
     route,
     view,
@@ -504,6 +516,7 @@ function useLibraryCatalogModel(): {
             items: artistsBody.items,
             route,
             selectionControl: selection.selectionControl,
+            musicBrainzBaseURL,
           }),
           View: ProductionLibraryArtistCards,
         }
@@ -515,6 +528,7 @@ function useLibraryCatalogModel(): {
           items: positionsBody.items,
           selectionControl: selection.selectionControl,
           locale,
+          musicBrainzBaseURL,
         })
       : { rows: [] };
 

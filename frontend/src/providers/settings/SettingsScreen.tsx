@@ -76,6 +76,7 @@ import {
   settingsTabHash,
 } from "../../ui/features/settings/settingsRoute";
 import { browseServerDirectory } from "../components/DirectoryPicker";
+import { normalizeMusicBrainzBaseURL } from "../musicBrainzWebsite";
 import { GitHubTokenFormProvider } from "../tools/GitHubTokenForm";
 import {
   loadManagedToolCatalogs,
@@ -404,18 +405,6 @@ const sameMusicBrainz = (
   left.baseURL === right.baseURL &&
   left.selfHostedThrottle === right.selfHostedThrottle &&
   left.selfHostedDelaySeconds === right.selfHostedDelaySeconds;
-
-function validMusicBrainzBaseURL(value: string) {
-  try {
-    const url = new URL(value);
-    return (
-      (url.protocol === "http:" || url.protocol === "https:") &&
-      url.hostname !== ""
-    );
-  } catch {
-    return false;
-  }
-}
 
 function matchingThresholdNumber(value: string): number | undefined {
   const normalized = value.trim().replace(",", ".");
@@ -2119,7 +2108,7 @@ function useSettingsModel(): SettingsScreenData {
     musicBrainz.update({ ...beforeValue, mode });
     if (
       mode === "self-hosted" &&
-      !validMusicBrainzBaseURL(beforeBaseline.baseURL)
+      !normalizeMusicBrainzBaseURL(beforeBaseline.baseURL)
     )
       return;
     const currentSettings = state?.settings;
@@ -2259,7 +2248,7 @@ function useSettingsModel(): SettingsScreenData {
     if (
       payload.mode === "self-hosted" &&
       targetChanged &&
-      !validMusicBrainzBaseURL(payload.baseURL)
+      !normalizeMusicBrainzBaseURL(payload.baseURL)
     ) {
       setError(settingsNotice("invalidMusicBrainzUrl"));
       return {

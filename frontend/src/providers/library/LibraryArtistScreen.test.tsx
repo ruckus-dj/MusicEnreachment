@@ -33,6 +33,15 @@ const artistSummary = {
   published_position_count: 1,
 };
 
+/** Opens the collapsed details only when it is not already expanded. */
+async function openArtistDetails() {
+  const details = await screen.findByRole("button", { name: "Details" });
+  if (details.getAttribute("aria-expanded") !== "true")
+    fireEvent.click(details);
+  await waitFor(() => expect(details).toHaveAttribute("aria-expanded", "true"));
+  return details;
+}
+
 /** Minimal mounted surface for filter-route tests without edition fixtures. */
 function artistScreenMocks(recordReleaseQuery: (url: URL) => void) {
   return [
@@ -294,6 +303,7 @@ it("saves combined artist metadata in one patch while keeping the artist release
     </QueryClientProvider>,
   );
 
+  await openArtistDetails();
   const metadataCard = await screen.findByRole("region", {
     name: "Artist metadata",
   });
@@ -356,6 +366,177 @@ it("saves combined artist metadata in one patch while keeping the artist release
   expect(
     within(tracks).getByRole("row", { name: /2\.1 Other medium/ }),
   ).toHaveTextContent("Not published");
+});
+
+it("binds the exact artist portrait and MusicBrainz object links", async () => {
+  window.location.hash = `#/library/artists/${artistId}?view=artists&publication=all&availability=all`;
+  const groupId = "223e4567-e89b-42d3-a456-426614174001";
+  const recordingId = "323e4567-e89b-42d3-a456-426614174002";
+  const photoURL = "https://upload.wikimedia.org/artist-linked.jpg";
+  server.use(
+    http.get(`*/api/library/artists/${artistId}`, () =>
+      HttpResponse.json({
+        id: artistId,
+        name: "Linked Artist",
+        disambiguation: null,
+        genres: [],
+        provider_links: [
+          {
+            method: "direct",
+            provider_code: "musicbrainz",
+            provider_key: artistId,
+          },
+        ],
+        release_count: 1,
+        position_count: 1,
+        available_position_count: 1,
+        published_position_count: 0,
+      }),
+    ),
+    http.get(`*/api/library/artists/${artistId}/photo`, () =>
+      HttpResponse.json({
+        photo: {
+          image_url: photoURL,
+          source_url: "https://commons.wikimedia.org/wiki/File:Artist.jpg",
+          author: "Jane Doe",
+          license: "CC BY-SA 4.0",
+          license_url: "https://creativecommons.org/licenses/by-sa/4.0/",
+        },
+      }),
+    ),
+    http.get("*/api/library/releases", () =>
+      HttpResponse.json({
+        items: [
+          {
+            kind: "library_release",
+            missing_release_group: null,
+            library_release: {
+              id: releaseId,
+              title: "Linked release",
+              artists: [],
+              edition: {
+                release_date: null,
+                original_release_date: null,
+                country: null,
+                labels: [],
+                catalog_numbers: [],
+              },
+              provider_links: [
+                {
+                  method: "direct",
+                  provider_code: "musicbrainz",
+                  provider_key: releaseId,
+                },
+              ],
+              cover: null,
+              counts: {
+                position_count: 1,
+                published_position_count: 0,
+                available_position_count: 1,
+                provider_position_count: 1,
+              },
+            },
+          },
+          {
+            kind: "missing_release_group",
+            library_release: null,
+            missing_release_group: {
+              provider_code: "musicbrainz",
+              provider_key: groupId,
+              title: "Linked group",
+              artists: [],
+              original_release_date: null,
+            },
+          },
+        ],
+        total: 2,
+        limit: 50,
+        offset: 0,
+        summary: artistSummary,
+      }),
+    ),
+    http.get("*/api/library/positions", () =>
+      HttpResponse.json({
+        items: [
+          {
+            id: recordingId,
+            title: "Linked track",
+            artists: [],
+            displayed_number: "1",
+            local_track_id: "local-track",
+            medium: 1,
+            position: 1,
+            provider_duration_ms: null,
+            publication: null,
+            recording_id: recordingId,
+            recording_provider_links: [
+              {
+                method: "direct",
+                provider_code: "musicbrainz",
+                provider_key: recordingId,
+              },
+            ],
+            release: {
+              id: releaseId,
+              title: "Linked release",
+              artists: [],
+            },
+            selected_media_variant_id: null,
+            source_variant_count: 0,
+            audio_available: true,
+          },
+        ],
+        total: 1,
+        limit: 50,
+        offset: 0,
+        summary: artistSummary,
+      }),
+    ),
+    ...artistScreenMocks(() => undefined),
+  );
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <LibraryArtistRoute artistId={artistId} />
+    </QueryClientProvider>,
+  );
+
+  const heading = await screen.findByRole("heading", {
+    name: "Linked Artist",
+    level: 1,
+  });
+  await waitFor(() =>
+    expect(document.querySelector(`img[src="${photoURL}"]`)).not.toBeNull(),
+  );
+  const header = heading.closest("header");
+  if (!header) throw new Error("missing artist heading");
+  expect(
+    within(header).getByRole("link", { name: "MusicBrainz" }),
+  ).toHaveAttribute("href", `https://musicbrainz.org/artist/${artistId}`);
+  expect(
+    document.querySelector(
+      `a[href="https://musicbrainz.org/release/${releaseId}"]`,
+    ),
+  ).not.toBeNull();
+  expect(
+    document.querySelector(
+      `a[href="https://musicbrainz.org/release-group/${groupId}"]`,
+    ),
+  ).not.toBeNull();
+
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^Show positions:/ }),
+  );
+  await waitFor(() =>
+    expect(
+      document.querySelector(
+        `a[href="https://musicbrainz.org/recording/${recordingId}"]`,
+      ),
+    ).not.toBeNull(),
+  );
 });
 
 it("keeps both canonical filter axes from a mixed deep link and removes only the touched one", async () => {
@@ -545,6 +726,7 @@ it("preserves a conflicting draft and refreshes a reopened artist after a late s
     </QueryClientProvider>
   );
   const rendered = render(renderScreen(artistId));
+  await openArtistDetails();
   const card = await screen.findByRole("region", { name: "Artist metadata" });
   const edit = within(card).getByRole("button", { name: "Edit" });
   await waitFor(() => expect(edit).toBeEnabled());
@@ -594,9 +776,25 @@ it("preserves a conflicting draft and refreshes a reopened artist after a late s
   expect(
     await screen.findByRole("heading", { name: "Second Artist", level: 1 }),
   ).toBeVisible();
+  const secondDetails = await screen.findByRole("button", {
+    name: "Details",
+  });
+  await waitFor(() =>
+    expect(secondDetails).toHaveAttribute("aria-expanded", "false"),
+  );
 
   window.location.hash = `#/library/artists/${artistId}`;
   rendered.rerender(renderScreen(artistId));
+  const reopenedDetails = await screen.findByRole("button", {
+    name: "Details",
+  });
+  await waitFor(() =>
+    expect(reopenedDetails).toHaveAttribute("aria-expanded", "false"),
+  );
+  fireEvent.click(reopenedDetails);
+  await waitFor(() =>
+    expect(reopenedDetails).toHaveAttribute("aria-expanded", "true"),
+  );
   const reopened = within(
     await screen.findByRole("region", { name: "Artist metadata" }),
   );

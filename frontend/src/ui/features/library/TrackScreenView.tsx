@@ -262,6 +262,8 @@ export type TrackScreenHeadingView = {
   releaseTitle: string;
   releaseHref?: string;
   libraryHref: string;
+  /** Provider recording page supplied by the host; absent hides the link. */
+  providerHref?: string | null;
 };
 
 export type TrackScreenSourcesView = {

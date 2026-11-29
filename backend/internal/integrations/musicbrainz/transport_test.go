@@ -115,7 +115,7 @@ func TestConnectivityAndSDKProviderSharePublicRequestGate(t *testing.T) {
 		t.Fatalf("connectivity check failed: %s", result.Error)
 	}
 	provider, err := NewProvider(ProviderOptions{
-		BaseURL: OfficialEndpoint, PublicGate: gate, HTTPClient: sharedClient,
+		BaseURL: OfficialWebsite, PublicGate: gate, HTTPClient: sharedClient,
 	})
 	if err != nil {
 		t.Fatal(err)

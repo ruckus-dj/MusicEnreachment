@@ -1002,6 +1002,7 @@ export interface LibraryPositionSummary {
   publication: LibraryPositionPublicationResponse | null;
   /** @nullable */
   recording_id: string | null;
+  recording_provider_links?: LibraryProviderLinkResponse[];
   release: LibraryPositionReleaseResponse;
   /** @nullable */
   selected_media_variant_id: string | null;
@@ -1340,6 +1341,7 @@ export interface LibraryReleaseTrackResponse {
   /** @nullable */
   recording_id: string | null;
   recording_metadata_revision?: number;
+  recording_provider_links?: LibraryProviderLinkResponse[];
   recording_title?: string;
   /** @nullable */
   sources: LibraryTrackSourceResponse[] | null;
@@ -1360,6 +1362,7 @@ export interface LibraryReleaseDetailResponse {
   metadata_revision: number;
   metadata_version: number;
   primary_artist: LibraryArtistResolution;
+  provider_links?: LibraryProviderLinkResponse[];
   title: string;
   /** @nullable */
   tracks: LibraryReleaseTrackResponse[] | null;

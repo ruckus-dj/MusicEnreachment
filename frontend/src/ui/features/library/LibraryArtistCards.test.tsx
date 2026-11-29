@@ -3,8 +3,8 @@ import { expect, it } from "vitest";
 import {
   type LibraryArtistCard,
   LibraryArtistCards,
-  type LibraryArtistPhoto,
 } from "./LibraryArtistCards";
+import type { LibraryArtistPhoto } from "./LibraryArtistPhoto";
 
 const photoURL = "https://upload.wikimedia.org/artist-1-thumb.jpg";
 const sourceURL = "https://commons.wikimedia.org/wiki/File:Artist_1.jpg";

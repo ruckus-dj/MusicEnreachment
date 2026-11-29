@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
@@ -541,7 +542,7 @@ func TestMusicBrainzStableSourceIdentityAndConfigurationSwitchback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://local.invalid/ws/2"); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://local.invalid"); err != nil {
 		t.Fatal(err)
 	}
 	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
@@ -553,7 +554,7 @@ func TestMusicBrainzStableSourceIdentityAndConfigurationSwitchback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	local, err := cache.ResolveMusicBrainzSource(ctx, localConfig.BaseURL, localConfig.Identity)
+	local, err := cache.ResolveMusicBrainzSource(ctx, musicbrainz.APIEndpoint(localConfig.BaseURL), localConfig.Identity)
 	if err != nil {
 		t.Fatal(err)
 	}
