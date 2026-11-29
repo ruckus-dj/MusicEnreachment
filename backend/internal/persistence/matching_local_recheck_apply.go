@@ -252,11 +252,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err := deleteLocalAutomaticAlbumGrantTx(ctx, tx, incumbent.LocalApplyOperationID); err != nil {
 			return err
 		}
-		removed, err := tx.NewRaw(`DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, target.ID).Exec(ctx)
-		if err != nil {
-			return err
-		}
-		rows, err := removed.RowsAffected()
+		rows, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, target.ID)
 		if err != nil {
 			return fmt.Errorf("apply Local recheck: count settled obligation: %w", err)
 		}

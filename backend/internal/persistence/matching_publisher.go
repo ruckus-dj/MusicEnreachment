@@ -184,6 +184,9 @@ func (repository *SetupManagerRepository) enqueueEligibleMatchingApplies(ctx con
 		// Only existing uniquely qualified assignments are automatic. Review,
 		// tie, and infeasible partial-layout decisions remain manual work.
 		if outcome.GroupID != group.GroupID || outcome.Outcome != "unique" {
+			if err := recordScanPipelineMatchingReview(ctx, tx, runID, group.GroupID); err != nil {
+				return err
+			}
 			continue
 		}
 		_, err = decodePersistedMatchingDecision(header.Evidence)

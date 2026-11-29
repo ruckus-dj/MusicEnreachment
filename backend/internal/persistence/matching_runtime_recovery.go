@@ -238,6 +238,14 @@ func (repository *SetupManagerRepository) quiesceObsoleteAutomaticMatchingRun(ct
 			WHERE id=? AND quiesced_at IS NULL AND active_river_job_id IS NULL`, runID).Exec(ctx); err != nil {
 			return fmt.Errorf("mark obsolete matching run quiescent: %w", err)
 		}
+		if proof.CurrentRun != nil {
+			if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_match_followup
+				SELECT ?,group_id,reconciliation_generation FROM matching_run_target
+				WHERE run_id=? AND group_id=? AND reconciliation_generation>?
+				ON CONFLICT DO NOTHING`, runID, *proof.CurrentRun, target.GroupID, proof.Request).Exec(ctx); err != nil {
+				return fmt.Errorf("attribute replacement of obsolete matching run: %w", err)
+			}
+		}
 		return nil
 	})
 }

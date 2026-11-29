@@ -242,6 +242,9 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		if stale {
 			return fmt.Errorf("retry matching evaluation: captured groups were superseded")
 		}
+		if err := preserveScanPipelineOperationEnd(ctx, tx, locked); err != nil {
+			return err
+		}
 		result, err := client.InsertTx(ctx, tx.Tx, args, options)
 		if err != nil {
 			return fmt.Errorf("insert matching retry River job: %w", err)

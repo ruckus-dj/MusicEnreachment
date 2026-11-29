@@ -1179,6 +1179,11 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 					WHERE execution_operation_id=? AND state IN ('queued','running')`, *operation.SafeError, operation.ID, operation.ID).Exec(ctx); err != nil {
 					return fmt.Errorf("transition source operation: fail unfinished steps: %w", err)
 				}
+				if operation.SourceAnalysisMode != "" || hasExecution {
+					if err := settleScanPipelineAnalysisOperation(ctx, tx, operation.ID); err != nil {
+						return err
+					}
+				}
 			}
 			if _, err := tx.NewRaw(`UPDATE source_analysis_step SET execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,updated_at=now() WHERE execution_operation_id=?`, operation.ID).Exec(ctx); err != nil {
 				return fmt.Errorf("transition source operation: clear step execution triples: %w", err)
@@ -1199,6 +1204,9 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 		operation.UpdatedAt = time.Now().UTC()
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("transition operation: %w", err)
+		}
+		if operation.Kind == sourceScanOperationKind && operation.FinishedAt != nil {
+			return recordScanPipelineScanFinished(ctx, tx, operation)
 		}
 		return nil
 	})
@@ -1327,6 +1335,11 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 				if moving {
 					return fmt.Errorf("retry operation: another tools root move is active")
 				}
+			}
+		}
+		if locked.ProviderSourceID != nil {
+			if err := preserveScanPipelineOperationEnd(ctx, tx, locked); err != nil {
+				return err
 			}
 		}
 		previousStage := locked.Stage
@@ -1630,6 +1643,11 @@ func (repository *SetupManagerRepository) RequeueMatchingApplyOperation(ctx cont
 			}
 			if err := ValidateMatchingApplyInputSnapshotV2(snapshotV2, seal, calculation, intent.EvaluationRevision, decision); err != nil {
 				return fmt.Errorf("requeue matching apply: published decision differs from sealed snapshot: %w", err)
+			}
+		}
+		if !recoverActive {
+			if err := preserveScanPipelineOperationEnd(ctx, tx, current); err != nil {
+				return err
 			}
 		}
 		inserted, err := client.InsertTx(ctx, tx.Tx, args, options)

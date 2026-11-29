@@ -103,7 +103,7 @@ func TestApplyRejectsUnknownAppliedMigrationWithoutTouchingSchema(t *testing.T) 
 			if err := db.NewRaw(`SELECT count(*) FROM bun_migrations`).Scan(ctx, &historyAfter); err != nil {
 				t.Fatalf("count migration history after Apply: %v", err)
 			}
-			if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, baselineMigrationNames[0]).Scan(ctx, &baselineRows); err != nil {
+			if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, initialSchemaMigration).Scan(ctx, &baselineRows); err != nil {
 				t.Fatalf("check baseline history after Apply: %v", err)
 			}
 			if historyAfter != historyBefore {
@@ -123,7 +123,7 @@ func TestApplyRejectsUnknownAppliedMigrationWithoutTouchingSchema(t *testing.T) 
 func assertBaselineHistory(t *testing.T, db *bun.DB, want int) {
 	t.Helper()
 	var rows int
-	if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, baselineMigrationNames[0]).Scan(context.Background(), &rows); err != nil {
+	if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, initialSchemaMigration).Scan(context.Background(), &rows); err != nil {
 		t.Fatalf("count baseline migration history: %v", err)
 	}
 	if rows != want {

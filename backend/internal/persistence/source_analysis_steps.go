@@ -300,7 +300,7 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("apply source sha256: %w", err)
 		}
-		return nil
+		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepSHA256, true)
 	})
 	if err != nil {
 		return nil, err
@@ -408,7 +408,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("apply source probe: %w", err)
 		}
-		return nil
+		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepProbe, true)
 	})
 	if err != nil {
 		return nil, err
@@ -494,7 +494,7 @@ func (repository *SourceInventoryRepository) ApplySourceFingerprint(ctx context.
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("apply source fingerprint: %w", err)
 		}
-		return nil
+		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepFingerprint, true)
 	})
 	if err != nil {
 		return nil, err
@@ -618,7 +618,7 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("apply source metadata: %w", err)
 		}
-		return nil
+		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepMetadata, true)
 	})
 	if err != nil {
 		return nil, err
@@ -693,7 +693,7 @@ func (repository *SourceInventoryRepository) ReuseSourceFingerprint(ctx context.
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("reuse source fingerprint: %w", err)
 		}
-		return nil
+		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepFingerprint, true)
 	})
 	if err != nil {
 		return nil, err
@@ -764,7 +764,7 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("reuse source probe: %w", err)
 		}
-		return nil
+		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepProbe, true)
 	})
 	if err != nil {
 		return nil, err
@@ -813,7 +813,7 @@ func (repository *SourceInventoryRepository) FailSourceAnalysisStep(ctx context.
 				return fmt.Errorf("fail source analysis step: persist location probe status: %w", err)
 			}
 		}
-		return nil
+		return recordScanPipelineAnalysis(ctx, tx, failure.WorkID, failure.Step, false)
 	})
 }
 

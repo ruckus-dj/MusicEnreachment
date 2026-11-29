@@ -35,6 +35,10 @@ func (repository *SourceInventoryRepository) StartSourceScanDelivery(ctx context
 			if _, err := tx.NewUpdate().Model(operation).Column("state", "started_at", "updated_at").WherePK().Exec(ctx); err != nil {
 				return fmt.Errorf("start source scan delivery: %w", err)
 			}
+			if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_run (scan_operation_id, scan_attempt, started_at)
+				VALUES (?, ?, ?) ON CONFLICT DO NOTHING`, operationID, attempt, startedAt).Exec(ctx); err != nil {
+				return fmt.Errorf("start scan pipeline run: %w", err)
+			}
 		}
 		return nil
 	})
@@ -118,7 +122,7 @@ func (repository *SourceInventoryRepository) FinishSourceScanDelivery(ctx contex
 				return fmt.Errorf("finish source scan delivery: persist matching reconciliation event: %w", err)
 			}
 		}
-		return nil
+		return recordScanPipelineScanFinished(ctx, tx, operation)
 	})
 }
 

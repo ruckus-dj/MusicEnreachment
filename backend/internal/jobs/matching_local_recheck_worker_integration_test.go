@@ -237,6 +237,12 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 			localApplyID).Scan(ctx, &albumWakes, &automaticAlbumWakeID); err != nil || albumWakes != 1 {
 			t.Fatalf("Local automatic album wakes=%d err=%v; want exactly one", albumWakes, err)
 		}
+		var attributedJob int64
+		if err := db.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?`, localApplyID).
+			Scan(ctx, &attributedJob); err != nil || attributedJob != automaticAlbumWakeID {
+			t.Fatalf("Local album request must record its actual River job: id=%d err=%v; want %d",
+				attributedJob, err, automaticAlbumWakeID)
+		}
 		replay, err := candidates.ApplyAutomaticLocalFallback(ctx, fallback.commit)
 		if err != nil || !replay.Replayed || replay.Applied || replay.RecheckID != recheckID {
 			t.Fatalf("exact outage replay did not reuse its committed result: %+v, %v", replay, err)
@@ -276,10 +282,12 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 		if err != nil || album != nil {
 			t.Fatalf("disabled automatic album setting produced a Local grant: %+v, %v", album, err)
 		}
-		var albumRows int
-		if err := db.NewRaw(`SELECT count(*) FROM publication_automatic_album WHERE apply_operation_id=?`, localApplyID).
-			Scan(ctx, &albumRows); err != nil || albumRows != 0 {
-			t.Fatalf("disabled automatic album setting stored rows=%d err=%v", albumRows, err)
+		var albumRows, attributedRows int
+		if err := db.NewRaw(`SELECT
+			(SELECT count(*) FROM publication_automatic_album WHERE apply_operation_id=?),
+			(SELECT count(*) FROM scan_pipeline_album WHERE apply_operation_id=?)`, localApplyID, localApplyID).
+			Scan(ctx, &albumRows, &attributedRows); err != nil || albumRows != 0 || attributedRows != 0 {
+			t.Fatalf("disabled automatic album setting stored %d requests, %d attributed jobs, err=%v", albumRows, attributedRows, err)
 		}
 	}
 	if _, err := db.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=now() WHERE id=?`, recheckID).Exec(ctx); err != nil {

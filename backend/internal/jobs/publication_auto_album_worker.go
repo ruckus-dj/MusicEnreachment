@@ -50,5 +50,5 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	if err != nil && (job.MaxAttempts < 1 || job.Attempt < job.MaxAttempts || ctx.Err() != nil) {
 		return err
 	}
-	return errors.Join(err, worker.repository.CompletePublicationAutoAlbum(ctx, id))
+	return errors.Join(err, worker.repository.CompletePublicationAutoAlbum(ctx, id, err != nil))
 }

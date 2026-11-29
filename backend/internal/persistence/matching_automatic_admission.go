@@ -265,7 +265,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			} else if !errors.Is(getErr, sql.ErrNoRows) {
 				return getErr
 			}
-			return nil
+			return recordScanPipelineMatchingAdmission(ctx, tx, admission.GroupID, admission.RequestGeneration, prior.RunID)
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -366,7 +366,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			return err
 		}
 		result = AutomaticArtistMatchingAdmissionResult{OriginalRunID: admission.Parent.ID, OriginalOperationID: admission.Parent.ID, Operation: admission.Parent}
-		return nil
+		return recordScanPipelineMatchingAdmission(ctx, tx, admission.GroupID, admission.RequestGeneration, admission.Parent.ID)
 	})
 	return result, err
 }

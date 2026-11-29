@@ -434,6 +434,9 @@ func (repository *SetupManagerRepository) failMatchingDelivery(ctx context.Conte
 				if err := RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{target.GroupID}); err != nil {
 					return fmt.Errorf("fail matching delivery: request local fallback: %w", err)
 				}
+				if err := recordScanPipelineMatchingFollowup(ctx, tx, operationID, target.GroupID); err != nil {
+					return err
+				}
 				if _, err := tx.NewRaw(`UPDATE operation SET stage=? WHERE id=?`, matchingLocalFallbackPendingStage, operationID).Exec(ctx); err != nil {
 					return fmt.Errorf("fail matching delivery: record local fallback obligation: %w", err)
 				}
@@ -444,7 +447,7 @@ func (repository *SetupManagerRepository) failMatchingDelivery(ctx context.Conte
 				if target.ReconciliationGeneration != nil && target.RequestedGeneration != *target.ReconciliationGeneration {
 					continue
 				}
-				if err := requestFrozenMatchingRefresh(ctx, tx, target.GroupID); err != nil {
+				if err := requestFrozenMatchingRefresh(ctx, tx, operationID, target.GroupID); err != nil {
 					return fmt.Errorf("fail matching delivery: request fresh artist matching: %w", err)
 				}
 			}

@@ -174,7 +174,7 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 	if err := persistFrozenMatchingLeftoverGroup(ctx, tx, leftover); err != nil {
 		return err
 	}
-	return requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, positions)
+	return requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, evaluation.TargetRunID, positions)
 }
 
 // lockAndValidateMatchingEvaluationProvider revalidates the evaluation's
@@ -789,7 +789,7 @@ func matchingApplyPublicationPositions(ctx context.Context, tx bun.Tx, releaseID
 // gate and invoke this inside the materialization savepoint, so a conflicted
 // apply leaves no intent behind. Replayed receipts never reach materialization
 // and therefore never request a new generation.
-func requestMatchingApplyPublicationReconciliation(ctx context.Context, database *bun.DB, tx bun.Tx, positions []uuid.UUID) error {
+func requestMatchingApplyPublicationReconciliation(ctx context.Context, database *bun.DB, tx bun.Tx, parentRunID uuid.UUID, positions []uuid.UUID) error {
 	if len(positions) == 0 {
 		return nil
 	}
@@ -800,7 +800,10 @@ func requestMatchingApplyPublicationReconciliation(ctx context.Context, database
 	if err := NewSetupManagerRepository(database).RequestPublicationReconciliationWith(ctx, tx, outputEpoch, positions, []string{"automatic_matching"}); err != nil {
 		return fmt.Errorf("apply matching evaluation: request publication reconciliation: %w", err)
 	}
-	return nil
+	if parentRunID == uuid.Nil {
+		return nil
+	}
+	return recordScanPipelinePublicationEvents(ctx, tx, parentRunID, outputEpoch, positions)
 }
 
 func ensureAutomaticLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerReleaseID uuid.UUID, title, policy string) (uuid.UUID, bool, error) {
@@ -1566,7 +1569,7 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 		return false, fmt.Errorf("apply matching operation: validate historical calculation: %w", err)
 	}
 	stale := func(reason string) (bool, error) {
-		if err := requestFrozenMatchingRefresh(ctx, tx, request.GroupID); err != nil {
+		if err := requestFrozenMatchingRefresh(ctx, tx, request.ParentRunID, request.GroupID); err != nil {
 			return false, err
 		}
 		return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", reason)
@@ -1676,7 +1679,7 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 	if err != nil {
 		return false, err
 	}
-	if err := requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, positions); err != nil {
+	if err := requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, request.ParentRunID, positions); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT matching_apply_materialization`); err != nil {

@@ -220,8 +220,11 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 		VALUES (?,?,?,?::jsonb,?::jsonb)`, operationID, outputEpoch, incumbent.LocalReleaseID, string(scopeJSON), string(layoutJSON)).Exec(ctx); err != nil {
 		return fmt.Errorf("store automatic Local album request: %w", err)
 	}
-	_, err = repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: "matching"})
-	return err
+	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: "matching"})
+	if err != nil {
+		return err
+	}
+	return recordScanPipelineAlbum(ctx, tx, operationID, job.Job.ID)
 }
 
 func publicationLocalAlbumSource(source matchingLocalRecheckSnapshotSource) publicationAutoAlbumLocalSource {

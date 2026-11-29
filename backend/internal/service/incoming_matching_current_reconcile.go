@@ -18,6 +18,11 @@ type incomingMatchingCurrentRequestRepository interface {
 	AcknowledgeRemovedActiveCurrentGroup(context.Context, uuid.UUID, int64) (bool, error)
 }
 
+type incomingMatchingPipelineObserver interface {
+	ObserveScanPipelineMatchingBlock(context.Context, uuid.UUID, int64) error
+	AcknowledgeScanPipelineMatchingManual(context.Context, uuid.UUID, int64) error
+}
+
 // acknowledgeInactiveCurrentTarget settles the observed generation when the
 // exact automatic target no longer has an active ready member. Only the
 // coalesced generation changes: the raw group and revision, publication album
@@ -99,6 +104,11 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 			continue
 		}
 		if group.Authority.Mode != "automatic" {
+			if observer, ok := service.currentRequests.(incomingMatchingPipelineObserver); ok {
+				if err := observer.ObserveScanPipelineMatchingBlock(ctx, groupID, request.RequestedGeneration); err != nil {
+					return err
+				}
+			}
 			// Manual ownership is not an automatic admission and remains pending
 			// until an explicit return-to-automatic action issues a new request.
 			continue
@@ -123,6 +133,11 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 			continue
 		}
 		if len(group.Group.UnreadyMembers) > 0 {
+			if observer, ok := service.currentRequests.(incomingMatchingPipelineObserver); ok {
+				if err := observer.ObserveScanPipelineMatchingBlock(ctx, groupID, request.RequestedGeneration); err != nil {
+					return err
+				}
+			}
 			deferred = true
 			continue
 		}

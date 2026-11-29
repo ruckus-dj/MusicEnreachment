@@ -80,11 +80,11 @@ func retireMatchingLocalRechecksForRemovedRoot(ctx context.Context, tx bun.Tx, r
 	if publishing {
 		return fmt.Errorf("matching republication still owns sources in the root: %w", ErrSourceRootActiveScan)
 	}
-	if _, err := tx.NewRaw(`DELETE FROM matching_local_recheck recheck
+	if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck recheck
 		WHERE recheck.state='waiting' AND EXISTS (
 			SELECT 1 FROM matching_local_recheck_source source
 			WHERE source.recheck_id=recheck.id AND source.source_root_id=?
-		)`, rootID).Exec(ctx); err != nil {
+		)`, rootID); err != nil {
 		return fmt.Errorf("retire waiting Local rechecks for removed root: %w", err)
 	}
 	return nil

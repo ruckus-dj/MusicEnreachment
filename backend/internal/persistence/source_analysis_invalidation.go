@@ -80,7 +80,10 @@ func invalidateCurrentSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID
 		}
 		return nil
 	}
-	return resetChangedSourceLocation(ctx, tx, locationID)
+	if err := resetChangedSourceLocation(ctx, tx, locationID); err != nil {
+		return err
+	}
+	return supersedeScanPipelineAnalysis(ctx, tx, workID, true)
 }
 
 func resetChangedSourceLocation(ctx context.Context, tx bun.IDB, locationID uuid.UUID) error {

@@ -353,7 +353,7 @@ func closeMatchingRecheckAfterPublicationReceiptsTx(ctx context.Context, tx bun.
 	if pending {
 		return nil
 	}
-	if _, err := tx.NewRaw(`DELETE FROM matching_local_recheck WHERE id=? AND state='publishing'`, recheckID).Exec(ctx); err != nil {
+	if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='publishing'`, recheckID); err != nil {
 		return fmt.Errorf("commit publication result: close matching recheck: %w", err)
 	}
 	return nil

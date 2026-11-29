@@ -110,11 +110,17 @@ func (repository *SourceInventoryRepository) AcknowledgeCurrentRequestWith(ctx c
 	if tx == nil || groupID == uuid.Nil || observedGeneration < 1 {
 		return fmt.Errorf("acknowledge current incoming matching request: valid transaction, group, and generation are required")
 	}
-	if _, err := tx.NewRaw(`UPDATE incoming_matching_generation
+	result, err := tx.NewRaw(`UPDATE incoming_matching_generation
 		SET reconciled_generation=GREATEST(reconciled_generation, ?), updated_at=now()
 		WHERE group_id=? AND requested_generation >= ? AND reconciled_generation < ?`,
-		observedGeneration, groupID, observedGeneration, observedGeneration).Exec(ctx); err != nil {
+		observedGeneration, groupID, observedGeneration, observedGeneration).Exec(ctx)
+	if err != nil {
 		return fmt.Errorf("acknowledge current incoming matching request for group %s: %w", groupID, err)
+	}
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count != 0 {
+		return acknowledgeScanPipelineMatching(ctx, tx, groupID, observedGeneration)
 	}
 	return nil
 }
@@ -181,6 +187,9 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedCurrentGroup(ctx 
 			return fmt.Errorf("acknowledge removed current incoming group: count acknowledged requests: %w", err)
 		}
 		acknowledged = count == 1
+		if acknowledged {
+			return acknowledgeScanPipelineMatching(ctx, tx, groupID, observedGeneration)
+		}
 		return nil
 	})
 	if err != nil {
@@ -242,6 +251,9 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedActiveCurrentGrou
 			return fmt.Errorf("acknowledge removed active current incoming group: count acknowledged requests: %w", err)
 		}
 		acknowledged = count == 1
+		if acknowledged {
+			return acknowledgeScanPipelineMatching(ctx, tx, groupID, observedGeneration)
+		}
 		return nil
 	})
 	if err != nil {

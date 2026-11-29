@@ -219,6 +219,9 @@ func admitMatchingRecheckMoveTx(
 	if err != nil {
 		return err
 	}
+	if err := recordScanPipelineRecheckPublication(ctx, tx, recheckID, operationID); err != nil {
+		return err
+	}
 	witness, err := matchingRecheckMoveWitness(previous, claim.ID)
 	if err != nil {
 		return err

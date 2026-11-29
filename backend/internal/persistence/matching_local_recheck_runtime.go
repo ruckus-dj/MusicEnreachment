@@ -95,7 +95,7 @@ func (repository *IncomingMatchCandidateRepository) RetireSupersededMatchingLoca
 		if err := deleteLocalAutomaticAlbumGrantTx(ctx, tx, incumbent.LocalApplyOperationID); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, id).Exec(ctx); err != nil {
+		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, id); err != nil {
 			return fmt.Errorf("retire superseded Local matching assignment: %w", err)
 		}
 		return nil
@@ -228,7 +228,7 @@ func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignmen
 		if err := matchingLocalRecheckValidateHeldSourcesTx(ctx, tx, expected.ID, incumbent); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, expected.ID).Exec(ctx); err != nil {
+		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, expected.ID); err != nil {
 			return fmt.Errorf("release Local matching recheck veto: %w", err)
 		}
 		return nil

@@ -217,6 +217,9 @@ func (repository *SetupManagerRepository) admitPreparedPublication(ctx context.C
 		if err != nil || request.reconciliationGuard == nil {
 			return err
 		}
+		if err := recordScanPipelinePublication(ctx, tx, request.reconciliationGuard.OperationID, admittedOperationID); err != nil {
+			return err
+		}
 		if request.validatedAudioUpgrade || request.validatedProviderTags {
 			if err := repository.continuePublicationAudioReconciliationWith(ctx, tx, *request.reconciliationGuard); err != nil {
 				return fmt.Errorf("admit publication: continue current-publication reconciliation: %w", err)
@@ -261,7 +264,7 @@ func (repository *SetupManagerRepository) continuePublicationAudioReconciliation
 	if err := repository.RequestPublicationReconciliationWith(ctx, tx, guard.OutputEpoch, []uuid.UUID{guard.PositionID}, scopes); err != nil {
 		return fmt.Errorf("request successor reconciliation: %w", err)
 	}
-	return nil
+	return recordScanPipelinePublicationEvents(ctx, tx, guard.OperationID, guard.OutputEpoch, []uuid.UUID{guard.PositionID})
 }
 
 // AdmitPublicationWithProviderTags is the private-capability admission path for
@@ -447,7 +450,11 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		}
 		request.NamespaceManifest = manifest
 		if request.firstAdmission.sourceSelection != nil {
-			if err := repository.applyFirstPublicationSourceSelection(ctx, tx, request.PositionID, epoch, *request.Source, *input.Audio, *request.firstAdmission.sourceSelection); err != nil {
+			pipelineParent := uuid.Nil
+			if request.firstAdmission.automaticAlbum != nil {
+				pipelineParent = operationID
+			}
+			if err := repository.applyFirstPublicationSourceSelection(ctx, tx, request.PositionID, epoch, pipelineParent, *request.Source, *input.Audio, *request.firstAdmission.sourceSelection); err != nil {
 				return uuid.Nil, err
 			}
 			if err := validateAndLockPublicationSource(ctx, tx, request.PositionID, *request.Source, *input.Audio); err != nil {
@@ -547,6 +554,11 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	if err := repository.CreateOperationWith(ctx, tx, op); err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: create operation: %w", err)
 	}
+	if request.firstAdmission != nil && request.firstAdmission.automaticAlbum != nil {
+		if err := recordScanPipelinePublication(ctx, tx, request.firstAdmission.automaticAlbum.ApplyOperationID, operationID); err != nil {
+			return uuid.Nil, err
+		}
+	}
 	manifest, _ := json.Marshal(struct {
 		Version int                        `json:"version"`
 		Nodes   []PublicationNamespaceNode `json:"nodes"`
@@ -604,6 +616,11 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		}
 		if err := repository.RequestPublicationReconciliationWith(ctx, tx, epoch, positions, []string{"source_selection"}); err != nil {
 			return uuid.Nil, fmt.Errorf("admit audio upgrade: request source-selection reconciliation: %w", err)
+		}
+		if request.reconciliationGuard != nil {
+			if err := recordScanPipelinePublicationEvents(ctx, tx, operationID, epoch, positions); err != nil {
+				return uuid.Nil, err
+			}
 		}
 	}
 	return operationID, nil

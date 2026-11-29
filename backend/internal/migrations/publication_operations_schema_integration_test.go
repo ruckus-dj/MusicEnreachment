@@ -209,5 +209,5 @@ func TestPublicationOperationContractRollbackRequiresSettlementPostgreSQL(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, baselineMigrationNames, "rolled back publication operation contract")
+	assertMigrationGroup(t, group, currentMigrationNames, "rolled back publication operation contract")
 }

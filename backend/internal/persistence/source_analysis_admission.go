@@ -366,6 +366,12 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 			// transaction; a pending re-queue does not change any published result.
 			invalidateGrouping = invalidateGrouping || row.State == "succeeded"
 		}
+		// Recovery can readmit a batch's individual step as a single-step
+		// delivery. Only open links are rebound; manual retries of terminal
+		// steps must never change their original run's outcome.
+		if err := bindScanPipelineAnalysis(ctx, tx, operation.ID); err != nil {
+			return err
+		}
 		if invalidateGrouping {
 			if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 				return fmt.Errorf("admit source analysis: %w", err)

@@ -109,6 +109,12 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		missingObservedVariantIDs := make([]uuid.UUID, 0)
 		for _, location := range oldLocations {
 			candidate, seen := candidateByPath[location.RelativePath]
+			if !seen || root.Stale() || candidate.SizeBytes != location.SizeBytes ||
+				!sourceAnalysisMtime(candidate.Mtime).Equal(sourceAnalysisMtime(location.Mtime)) {
+				if err := recordScanPipelineAffectedLocation(ctx, tx, operation, location); err != nil {
+					return err
+				}
+			}
 			if !seen && location.MediaVariantID != nil {
 				missingObservedVariantIDs = append(missingObservedVariantIDs, *location.MediaVariantID)
 			}
@@ -208,7 +214,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("apply source enumeration: %w", err)
 		}
-		return nil
+		return recordScanPipelineInventory(ctx, tx, operation, root.ID, generation)
 	})
 }
 

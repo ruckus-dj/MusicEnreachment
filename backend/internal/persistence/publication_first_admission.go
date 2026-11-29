@@ -161,7 +161,7 @@ func cloneFirstPublicationSourceSelection(selection FirstPublicationSourceSelect
 	return result
 }
 
-func (repository *SetupManagerRepository) applyFirstPublicationSourceSelection(ctx context.Context, tx bun.Tx, position, epoch uuid.UUID, source PublicationSourceSelection, frozen PublicationAudioInput, selection FirstPublicationSourceSelection) error {
+func (repository *SetupManagerRepository) applyFirstPublicationSourceSelection(ctx context.Context, tx bun.Tx, position, epoch, pipelineParent uuid.UUID, source PublicationSourceSelection, frozen PublicationAudioInput, selection FirstPublicationSourceSelection) error {
 	trackID, changed, err := applyTrackSourceSelection(ctx, tx, position, source, frozen, selection, "admit first publication")
 	if err != nil || !changed {
 		return err
@@ -172,6 +172,9 @@ func (repository *SetupManagerRepository) applyFirstPublicationSourceSelection(c
 	}
 	if err := repository.RequestPublicationReconciliationWith(ctx, tx, epoch, positions, []string{"source_selection"}); err != nil {
 		return fmt.Errorf("admit first publication: request source-selection reconciliation: %w", err)
+	}
+	if pipelineParent != uuid.Nil {
+		return recordScanPipelinePublicationEvents(ctx, tx, pipelineParent, epoch, positions)
 	}
 	return nil
 }

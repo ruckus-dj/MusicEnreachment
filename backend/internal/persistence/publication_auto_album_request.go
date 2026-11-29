@@ -159,8 +159,11 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	if err != nil {
 		return fmt.Errorf("store automatic album request: %w", err)
 	}
-	_, err = repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: "matching"})
-	return err
+	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: "matching"})
+	if err != nil {
+		return err
+	}
+	return recordScanPipelineAlbum(ctx, tx, operationID, job.Job.ID)
 }
 
 func (repository *SetupManagerRepository) ReadPublicationAutoAlbum(ctx context.Context, applyID uuid.UUID) (*PublicationAutoAlbumRequest, error) {
@@ -288,7 +291,10 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 	return nil
 }
 
-func (repository *SetupManagerRepository) CompletePublicationAutoAlbum(ctx context.Context, applyID uuid.UUID) error {
-	_, err := repository.db.NewRaw(`DELETE FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Exec(ctx)
+func (repository *SetupManagerRepository) CompletePublicationAutoAlbum(ctx context.Context, applyID uuid.UUID, failed bool) error {
+	_, err := repository.db.NewRaw(`WITH request AS (
+		DELETE FROM publication_automatic_album WHERE apply_operation_id=? RETURNING apply_operation_id
+	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?
+	WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, applyID, failed).Exec(ctx)
 	return err
 }

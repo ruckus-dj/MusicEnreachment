@@ -91,6 +91,9 @@ func requestPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch 
 			if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event SET observed_generation=? WHERE operation_id=? AND state='pending'`, generation, pendingOperation).Exec(ctx); err != nil {
 				return fmt.Errorf("coalesce publication reconciliation event: %w", err)
 			}
+			if err := recordScanPipelineParkedPublicationSuccessor(ctx, tx, epoch, position, pendingOperation); err != nil {
+				return err
+			}
 			continue
 		}
 		if lookupErr != sql.ErrNoRows {
@@ -102,6 +105,9 @@ func requestPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch 
 		}
 		if _, err := tx.NewRaw(`INSERT INTO publication_reconciliation_event(id,output_epoch,position_id,operation_id,observed_generation) VALUES (?,?,?,?,?)`, eventID, epoch, position, operationID, generation).Exec(ctx); err != nil {
 			return fmt.Errorf("record publication reconciliation event: %w", err)
+		}
+		if err := recordScanPipelineParkedPublicationSuccessor(ctx, tx, epoch, position, operationID); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -1,0 +1,11 @@
+DROP TABLE scan_pipeline_operation_end;
+DROP TABLE scan_pipeline_publication;
+DROP TABLE scan_pipeline_album;
+DROP TABLE scan_pipeline_recheck_completion;
+DROP TABLE scan_pipeline_match_review;
+DROP TABLE scan_pipeline_match_followup;
+DROP TABLE scan_pipeline_match_admission;
+DROP TABLE scan_pipeline_match_request;
+DROP TABLE scan_pipeline_folder;
+DROP TABLE scan_pipeline_analysis;
+DROP TABLE scan_pipeline_run;

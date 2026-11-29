@@ -16,10 +16,42 @@ import (
 	"github.com/uptrace/bun/migrate"
 )
 
-// A fresh installation starts from a single baseline migration.
-var baselineMigrationNames = []string{"20261127000600"}
+const initialSchemaMigration = "20261127000600"
 
-func TestBaselineMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
+const scanPipelineMigration = "20261129000000"
+
+var currentMigrationNames = []string{initialSchemaMigration, scanPipelineMigration}
+
+func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.Open(t)
+	baseline := migrate.NewMigrations()
+	baseline.Add(loadMigrations(t).Sorted()[0])
+	migrator := migrate.NewMigrator(db, baseline, migrate.WithMarkAppliedOnSuccess(true))
+	if err := migrator.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrator.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.Apply(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if relationName(t, db, "scan_pipeline_run") == nil {
+		t.Fatal("upgrade did not create the scan pipeline table")
+	}
+	group, err := migrations.RollbackLastGroup(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMigrationGroup(t, group, []string{scanPipelineMigration}, "rolled back upgrade")
+	if relationName(t, db, "scan_pipeline_run") != nil || relationName(t, db, "operation") == nil {
+		t.Fatal("rollback should remove only the additive scan pipeline schema")
+	}
+}
+
+func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.Open(t)
 	testpostgres.Reset(t, db)
@@ -31,7 +63,7 @@ func TestBaselineMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) 
 		t.Fatalf("insert River-owned row: %v", err)
 	}
 	collection := loadMigrations(t)
-	assertMigrationInventory(t, collection, baselineMigrationNames)
+	assertMigrationInventory(t, collection, currentMigrationNames)
 
 	migrator := migrate.NewMigrator(db, collection, migrate.WithMarkAppliedOnSuccess(true))
 	if err := migrator.Init(ctx); err != nil {
@@ -41,7 +73,7 @@ func TestBaselineMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) 
 	if err != nil {
 		t.Fatalf("apply baseline migrations: %v", err)
 	}
-	assertMigrationGroup(t, group, baselineMigrationNames, "applied")
+	assertMigrationGroup(t, group, currentMigrationNames, "applied")
 	assertCurrentSchema(t, db)
 	if group, err = migrator.Migrate(ctx); err != nil || group == nil || len(group.Migrations) != 0 {
 		t.Fatalf("reapplying baseline schema = %#v, %v; want an empty migration group", group, err)
@@ -51,7 +83,12 @@ func TestBaselineMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) 
 	if err != nil {
 		t.Fatalf("rollback clean baseline migration group: %v", err)
 	}
-	assertMigrationGroup(t, rolledBack, baselineMigrationNames, "rolled back")
+	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
+	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis"} {
+		if relationName(t, db, table) != nil {
+			t.Errorf("scan attribution table %s remains after rollback", table)
+		}
+	}
 	for _, table := range []string{"app_setting", "operation", "source_root", "media_metadata_result", "release_track", "publication_manual_lyrics_receipt", "collection", "collection_artist", "collection_release"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after baseline rollback", table)
@@ -66,7 +103,7 @@ func TestBaselineMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) 
 	if err != nil {
 		t.Fatalf("reapply baseline migrations after rollback: %v", err)
 	}
-	assertMigrationGroup(t, group, baselineMigrationNames, "reapplied")
+	assertMigrationGroup(t, group, currentMigrationNames, "reapplied")
 	assertCurrentSchema(t, db)
 }
 
@@ -76,7 +113,7 @@ func TestUnsafeBaselineRollbackIsAtomic(t *testing.T) {
 	testpostgres.Reset(t, db)
 	ctx := context.Background()
 	collection := loadMigrations(t)
-	assertMigrationInventory(t, collection, baselineMigrationNames)
+	assertMigrationInventory(t, collection, currentMigrationNames)
 	migrator := migrate.NewMigrator(db, collection, migrate.WithMarkAppliedOnSuccess(true))
 	if err := migrator.Init(ctx); err != nil {
 		t.Fatalf("initialize baseline migrations: %v", err)
@@ -167,7 +204,7 @@ func TestBaselineRollbackRefusesRetainedRecheckOwners(t *testing.T) {
 		t.Fatalf("recheck owner after refused rollback = %d, %v; want it retained", rechecks, err)
 	}
 	var applied int
-	if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, baselineMigrationNames[0]).Scan(ctx, &applied); err != nil || applied != 1 {
+	if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, initialSchemaMigration).Scan(ctx, &applied); err != nil || applied != 1 {
 		t.Fatalf("baseline history after refused rollback = %d, %v; want it retained", applied, err)
 	}
 
@@ -183,7 +220,7 @@ func TestBaselineRollbackRefusesRetainedRecheckOwners(t *testing.T) {
 	if err != nil {
 		t.Fatalf("roll back baseline after clearing retained recheck owners: %v", err)
 	}
-	assertMigrationGroup(t, group, baselineMigrationNames, "rolled back")
+	assertMigrationGroup(t, group, currentMigrationNames, "rolled back")
 }
 
 func TestSourceRepublishCoverPreparationRollbackRetainsOutcome(t *testing.T) {
@@ -325,7 +362,7 @@ func TestBaselineRollbackRefusesFinishedGenreCatalogEvidence(t *testing.T) {
 				}
 			}
 			var history int
-			if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, baselineMigrationNames[0]).Scan(ctx, &history); err != nil || history != 1 {
+			if err := db.NewRaw(`SELECT count(*) FROM bun_migrations WHERE name=?`, initialSchemaMigration).Scan(ctx, &history); err != nil || history != 1 {
 				t.Fatalf("baseline history after refused rollback = %d, %v; want it retained", history, err)
 			}
 			var retained bool

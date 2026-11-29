@@ -502,6 +502,10 @@ func deleteTrackSourcesWithoutLocations(ctx context.Context, tx bun.IDB, variant
 
 func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operationIDs []uuid.UUID) error {
 	if len(workIDs) > 0 {
+		if _, err := tx.NewRaw(`UPDATE scan_pipeline_analysis SET outcome='superseded',settled_at=clock_timestamp()
+			WHERE work_id IN (?) AND outcome IS NULL`, bun.List(workIDs)).Exec(ctx); err != nil {
+			return fmt.Errorf("supersede scan pipeline analysis for removed root: %w", err)
+		}
 		if _, err := tx.NewRaw(`DELETE FROM source_analysis_artifact_cleanup_item item
 		USING source_analysis_artifact artifact
 		WHERE item.artifact_id=artifact.id AND artifact.work_id IN (?)`, bun.List(workIDs)).Exec(ctx); err != nil {

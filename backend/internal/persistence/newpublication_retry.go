@@ -167,6 +167,12 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 				return fmt.Errorf("retry publication: release previous source-hold identity: %w", err)
 			}
 		}
+		if err := preserveScanPipelineOperationEnd(ctx, tx, operation); err != nil {
+			return err
+		}
+		if err := recordScanPipelinePublicationManual(ctx, tx, attempt.Epoch, attempt.PositionID, operation); err != nil {
+			return err
+		}
 		result, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: id}, &river.InsertOpts{Queue: "publication"})
 		if err != nil {
 			return fmt.Errorf("retry publication: insert River job: %w", err)

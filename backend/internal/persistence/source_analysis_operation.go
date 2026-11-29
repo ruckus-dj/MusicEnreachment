@@ -166,6 +166,9 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 				}
 			}
 		}
+		if err := settleScanPipelineAnalysisOperation(ctx, tx, operationID); err != nil {
+			return err
+		}
 		deliveryToRelease := SourceAnalysisOperationDelivery{Attempt: operation.Attempt}
 		if delivery != nil {
 			deliveryToRelease = *delivery

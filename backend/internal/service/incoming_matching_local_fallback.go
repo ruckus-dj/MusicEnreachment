@@ -67,7 +67,11 @@ func (service *IncomingMatchingReconciliation) reconcileOutageFallback(ctx conte
 	if layout.Stage.Decision.Status != MatchingLayoutSelectionSelected {
 		// No usable complete layout for the observed generation. Settle exactly
 		// this generation and leave the group for manual review.
-		if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, requestedGeneration); err != nil {
+		ack := service.currentRequests.AcknowledgeCurrentRequest
+		if observer, ok := service.currentRequests.(incomingMatchingPipelineObserver); ok {
+			ack = observer.AcknowledgeScanPipelineMatchingManual
+		}
+		if err := ack(ctx, groupID, requestedGeneration); err != nil {
 			return true, fmt.Errorf("settle outage fallback layout for group %s: %w", groupID, err)
 		}
 		return true, nil

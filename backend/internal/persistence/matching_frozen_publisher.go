@@ -112,7 +112,7 @@ func (repository *SetupManagerRepository) PublishFrozenMatchingEvaluationForDeli
 			return fmt.Errorf("publish frozen matching evaluation: evaluation CAS group differs from frozen target")
 		}
 		if becameStale {
-			if err := requestFrozenMatchingRefresh(ctx, tx, groupID); err != nil {
+			if err := requestFrozenMatchingRefresh(ctx, tx, runID, groupID); err != nil {
 				return err
 			}
 			if err := settleFrozenEvaluationDelivery(ctx, tx, operation, claim, "stale"); err != nil {
@@ -156,6 +156,8 @@ func (repository *SetupManagerRepository) PublishFrozenMatchingEvaluationForDeli
 			if err := repository.enqueueFrozenMatchingApplyTx(ctx, tx, seal, calculation, evaluationRevision, claim.ExecutionEpoch, decision); err != nil {
 				return err
 			}
+		} else if err := recordScanPipelineMatchingReview(ctx, tx, runID, groupID); err != nil {
+			return err
 		}
 		if err := settleFrozenEvaluationDelivery(ctx, tx, operation, claim, "succeeded"); err != nil {
 			return err
@@ -188,7 +190,7 @@ func recheckFrozenFallbackEvaluation(ctx context.Context, tx bun.Tx, seal Matchi
 	return validateMatchingRunFenceCurrentTarget(ctx, tx, seal.RunID)
 }
 
-func requestFrozenMatchingRefresh(ctx context.Context, tx bun.Tx, groupID uuid.UUID) error {
+func requestFrozenMatchingRefresh(ctx context.Context, tx bun.Tx, parentRunID, groupID uuid.UUID) error {
 	var automatic bool
 	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM incoming_group g
 		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
@@ -198,7 +200,10 @@ func requestFrozenMatchingRefresh(ctx context.Context, tx bun.Tx, groupID uuid.U
 	if !automatic {
 		return nil
 	}
-	return RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{groupID})
+	if err := RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{groupID}); err != nil {
+		return err
+	}
+	return recordScanPipelineMatchingFollowup(ctx, tx, parentRunID, groupID)
 }
 
 func settleFrozenEvaluationDelivery(ctx context.Context, tx bun.Tx, operation *Operation, claim MatchingDeliveryClaim, stage string) error {

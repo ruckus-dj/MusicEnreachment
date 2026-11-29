@@ -639,11 +639,12 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 	if err := tx.QueryRowContext(ctx, `SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(&oldOutputEpoch); err != nil {
 		return fmt.Errorf("read current publication output epoch: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM matching_local_recheck recheck
+	if _, err := tx.ExecContext(ctx, `WITH removed AS (
+		DELETE FROM matching_local_recheck recheck
 		WHERE recheck.state='publishing' AND EXISTS (
 			SELECT 1 FROM matching_local_recheck_publication publication
 			WHERE publication.recheck_id=recheck.id AND publication.output_epoch=$1
-		)`, oldOutputEpoch); err != nil {
+		)`+recordDeletedPipelineRechecksSQL, oldOutputEpoch); err != nil {
 		return fmt.Errorf("retire old-epoch publishing matching rechecks: %w", err)
 	}
 	// Claimed deliveries were refused by the reset gate. Cancel unclaimed work
@@ -783,12 +784,17 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 			AND job.state IN ('available','pending','retryable','scheduled') AND job.attempted_at IS NULL`); err != nil {
 		return fmt.Errorf("cancel queued application jobs: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE source_analysis_step SET
+	if _, err := tx.ExecContext(ctx, `WITH cleared AS (
+		UPDATE source_analysis_step SET
 			state=CASE WHEN state IN ('pending','queued') THEN 'failed' ELSE state END,
 			safe_error=CASE WHEN state IN ('pending','queued') THEN $1 ELSE safe_error END,
 			skip_reason=CASE WHEN state IN ('pending','queued') THEN NULL ELSE skip_reason END,
 			execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,updated_at=now()
-			WHERE state IN ('pending','queued') OR execution_operation_id IN (SELECT id FROM operation WHERE state='queued')`, outputResetSafeError); err != nil {
+			WHERE state IN ('pending','queued') OR execution_operation_id IN (SELECT id FROM operation WHERE state='queued')
+			RETURNING work_id,step,state,safe_error
+		)
+		UPDATE scan_pipeline_analysis link SET outcome='failed',safe_error=cleared.safe_error,settled_at=clock_timestamp() FROM cleared
+		WHERE link.work_id=cleared.work_id AND link.step=cleared.step AND link.outcome IS NULL AND cleared.state='failed'`, outputResetSafeError); err != nil {
 		return fmt.Errorf("clear cancelled source analysis step executions: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM operation_source_work_hold WHERE operation_id IN (SELECT id FROM operation WHERE state='queued')`); err != nil {

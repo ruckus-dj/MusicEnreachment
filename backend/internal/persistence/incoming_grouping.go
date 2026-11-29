@@ -426,6 +426,10 @@ func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Con
 				return fmt.Errorf("fence changed old automatic incoming groups: %w", err)
 			}
 		}
+		previousPipelineTargets, err := readScanPipelineGroupingTargets(ctx, tx)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.NewRaw(`DELETE FROM incoming_group WHERE id IS NOT NULL`).Exec(ctx); err != nil {
 			return fmt.Errorf("replace incoming groups: %w", err)
 		}
@@ -446,10 +450,13 @@ func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Con
 		if err := requestChangedAutomaticIncomingGroupsWith(ctx, tx, changedAutomatic); err != nil {
 			return fmt.Errorf("request changed automatic incoming groups: %w", err)
 		}
+		if err := recordScanPipelineGroupingTargets(ctx, tx, previousPipelineTargets); err != nil {
+			return err
+		}
 		if _, err := tx.NewRaw(`UPDATE incoming_grouping_state SET revision=revision+1, needs_refresh=false, updated_at=now() WHERE singleton=true AND revision=?`, state.Revision).Exec(ctx); err != nil {
 			return fmt.Errorf("advance incoming grouping state: %w", err)
 		}
-		return nil
+		return completeScanPipelineGrouping(ctx, tx)
 	})
 }
 

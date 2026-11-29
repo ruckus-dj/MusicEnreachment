@@ -62,7 +62,7 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 	if len(rechecks) != 0 {
 		// Keep all CURRENT rows (including committed different-path members and
 		// their predecessors); the confirmed removal must not schedule cleanup.
-		if _, err := tx.NewRaw(`DELETE FROM matching_local_recheck WHERE id IN (?)`, bun.List(rechecks)).Exec(ctx); err != nil {
+		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id IN (?)`, bun.List(rechecks)); err != nil {
 			return err
 		}
 	}

@@ -26,10 +26,8 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 	}
 	reused := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if step == SourceStepFingerprint {
-			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-				return fmt.Errorf("reuse pending source analysis cache: lock fingerprint mutations: %w", err)
-			}
+		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			return fmt.Errorf("reuse pending source analysis cache: lock source mutations: %w", err)
 		}
 		// Resolve the location before taking locks, then acquire locks in the same
 		// root -> location -> work order used by source-analysis admission.
@@ -193,6 +191,17 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 			if err := updateSourceLocationProbeStatus(ctx, tx, location.ID, audioStreamCount); err != nil {
 				return fmt.Errorf("reuse pending source analysis cache: persist location probe status: %w", err)
 			}
+		}
+		if reused {
+			// A cache hit can be the final analysis result, with no worker
+			// delivery left to publish the ready identity or invalidate groups.
+			if err := ensureReadySourceWorkVariant(ctx, tx, *work, *location); err != nil {
+				return fmt.Errorf("reuse pending source analysis cache: %w", err)
+			}
+			if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+				return fmt.Errorf("reuse pending source analysis cache: %w", err)
+			}
+			return recordScanPipelineAnalysis(ctx, tx, workID, step, true)
 		}
 		return nil
 	})

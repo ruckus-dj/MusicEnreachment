@@ -169,6 +169,9 @@ func admitMatchingRecheckPublicationsTx(
 		if err := insertMatchingRecheckPublicationReceiptTx(ctx, tx, recheckID, operationID, publication, epoch, predecessor); err != nil {
 			return err
 		}
+		if err := recordScanPipelineRecheckPublication(ctx, tx, recheckID, operationID); err != nil {
+			return err
+		}
 	}
 	updated, err := tx.NewRaw(`UPDATE matching_local_recheck SET state='publishing'
 		WHERE id=? AND state='waiting' AND next_recheck_at=?`,

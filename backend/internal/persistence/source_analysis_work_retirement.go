@@ -30,6 +30,9 @@ func retireSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID uuid.UUID)
 	if held {
 		return fmt.Errorf("retire source analysis work: work has a publication hold")
 	}
+	if err := supersedeScanPipelineAnalysis(ctx, tx, workID, false); err != nil {
+		return err
+	}
 	if _, err := tx.NewRaw(`DELETE FROM source_work_variant_identity WHERE work_id=?`, workID).Exec(ctx); err != nil {
 		return fmt.Errorf("retire source analysis work: delete variant identity: %w", err)
 	}

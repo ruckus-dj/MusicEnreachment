@@ -255,6 +255,9 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if err := repository.requestLocalAutoAlbumPublication(ctx, tx, operationID, commit, generation, incumbent, decisionDigest); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: request automatic album publication: %w", err)
 		}
+		if err := recordScanPipelineMatchingAdmission(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration, operationID); err != nil {
+			return err
+		}
 		if err := NewSourceInventoryRepository(repository.db).AcknowledgeCurrentRequestWith(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: acknowledge observed request: %w", err)
 		}

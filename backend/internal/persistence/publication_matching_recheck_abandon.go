@@ -70,8 +70,7 @@ func (repository *SetupManagerRepository) AbandonMatchingRecheckPublications(
 		if err := verify(ctx, scope.outputRoot, scope.predecessors); err != nil {
 			return fmt.Errorf("verify unchanged matching recheck output: %w", err)
 		}
-		if _, err := tx.NewRaw(`DELETE FROM matching_local_recheck WHERE id=? AND state='publishing'`,
-			scope.recheckID).Exec(ctx); err != nil {
+		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='publishing'`, scope.recheckID); err != nil {
 			return fmt.Errorf("close abandoned matching recheck: %w", err)
 		}
 		for _, member := range scope.pending {

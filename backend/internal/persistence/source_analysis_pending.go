@@ -200,7 +200,10 @@ func (repository *SourceInventoryRepository) FailPendingSourceAnalysisStep(ctx c
 		}
 		count, err := result.RowsAffected()
 		changed = count != 0
-		return err
+		if err != nil || !changed {
+			return err
+		}
+		return recordScanPipelineAnalysis(ctx, tx, workID, step, false)
 	})
 	return changed, err
 }

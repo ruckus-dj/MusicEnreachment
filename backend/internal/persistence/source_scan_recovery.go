@@ -144,6 +144,9 @@ func (repository *SetupManagerRepository) FinishRecoveredSourceScanWithMatchingR
 				return fmt.Errorf("finish recovered source scan: persist matching reconciliation event: %w", err)
 			}
 		}
+		if err := recordScanPipelineScanFinished(ctx, tx, operation); err != nil {
+			return err
+		}
 		finished = true
 		return nil
 	})
