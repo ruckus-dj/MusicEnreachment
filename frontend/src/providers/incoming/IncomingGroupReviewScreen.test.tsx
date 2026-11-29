@@ -253,6 +253,7 @@ function setup(
   counts?: RequestCounts,
   withLocaleToggle = false,
   initialRoute: IncomingGroupsRoute = incomingGroupsListRoute,
+  groupsBody = incomingGroups(),
 ) {
   const storage = createMemoryStorage();
   storage.setItem("melotrove-language", locale);
@@ -271,7 +272,7 @@ function setup(
   server.use(
     http.get("/api/incoming-groups", () => {
       if (counts) counts.groups += 1;
-      return HttpResponse.json(incomingGroups());
+      return HttpResponse.json(groupsBody);
     }),
     http.get("/api/incoming-groups/:groupId/matching", () => {
       if (counts) counts.review += 1;
@@ -534,6 +535,87 @@ it("previews and confirms only the chosen file when creating a new group", async
       incomingGroupMatchingHref("confirmed-remainder"),
     ]),
   );
+});
+
+it("sorts source files before an edition is selected", async () => {
+  const fixture = incomingGroups();
+  const baseFile = fixture.files?.[0];
+  const group = fixture.groups?.[0];
+  const location = baseFile?.locations?.[0];
+  if (!baseFile || !group || !location)
+    throw new Error("Missing group fixture");
+  const files = [
+    {
+      name: "alpha.flac",
+      tags: { DISCNUMBER: ["2"], TRACKNUMBER: ["1"] },
+    },
+    { name: "aaa.flac", tags: { DISCNUMBER: null, TRACKNUMBER: null } },
+    {
+      name: "mike.flac",
+      tags: { DISCNUMBER: ["1"], TRACKNUMBER: ["2"] },
+    },
+    {
+      name: "zulu.flac",
+      tags: { DISCNUMBER: ["1"], TRACKNUMBER: ["1"] },
+    },
+  ].map(({ name, tags }) => ({
+    ...baseFile,
+    variant_id: name,
+    tags,
+    locations: [{ ...location, relative_path: `folder/${name}` }],
+  }));
+  const members = files.map((file) => file.variant_id);
+  const counts: RequestCounts = { groups: 0, review: 0, preview: 0 };
+  setup(
+    review({ members, candidates: [] }),
+    "en",
+    counts,
+    false,
+    { view: "matching", groupId: ids.group },
+    { ...fixture, groups: [{ ...group, members }], files },
+  );
+
+  const sources = within(
+    await screen.findByRole("region", { name: "Source files" }),
+  );
+  const names = () =>
+    sources
+      .getAllByRole("listitem")
+      .map((row) => row.textContent?.match(/[a-z]+\.flac/)?.[0]);
+  const trackOrder = ["zulu.flac", "mike.flac", "alpha.flac", "aaa.flac"];
+  expect(names()).toEqual(trackOrder);
+
+  fireEvent.click(sources.getByRole("button", { name: /sort/i }));
+  fireEvent.click(await screen.findByRole("option", { name: "By file name" }));
+  expect(names()).toEqual(["aaa.flac", "alpha.flac", "mike.flac", "zulu.flac"]);
+
+  fireEvent.click(sources.getByRole("button", { name: /sort/i }));
+  fireEvent.click(
+    await screen.findByRole("option", { name: "By disc and track" }),
+  );
+  expect(names()).toEqual(trackOrder);
+  expect(screen.getByLabelText("Release (manual selection)")).toHaveValue("");
+  expect(window.location.hash).toBe(incomingGroupMatchingHref(ids.group));
+  expect(counts.preview).toBe(0);
+
+  fireEvent.click(sources.getByRole("button", { name: /sort/i }));
+  fireEvent.click(await screen.findByRole("option", { name: "By file name" }));
+  const release = screen.getByLabelText("Release (manual selection)");
+  fireEvent.change(release, { target: { value: ids.releaseOne } });
+  expect(
+    await screen.findByRole("button", { name: /by file name/i }),
+  ).toBeVisible();
+  assignFromRail("folder/zulu.flac", "Disc 1 · track 1 · Открытие", "en");
+
+  fireEvent.change(release, { target: { value: ids.releaseTwo } });
+  await screen.findByRole("heading", { name: "Positions · Второе издание" });
+  expect(screen.getByRole("button", { name: /by file name/i })).toBeVisible();
+
+  fireEvent.change(release, { target: { value: ids.releaseOne } });
+  await screen.findByRole("heading", { name: "Positions · Первое издание" });
+  expectAssigned("folder/zulu.flac", "Disc 1 · track 1 · Открытие", "en");
+  expect(screen.getByRole("button", { name: /by file name/i })).toBeVisible();
+  expect(counts.preview).toBe(0);
 });
 
 it("keeps a direct matching link and rejects an unknown group without another group", async () => {

@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -132,6 +133,45 @@ func TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL(t *testing.T) 
 	for _, location := range staleSelected.Locations {
 		if len(location.Observation) != 0 {
 			t.Fatalf("work with mismatched inventory mtime exposed an observation: %+v", location)
+		}
+	}
+	// Catalog positions load the same selected-source snapshot facts through the
+	// shared batch loader. Reading the release-scoped pages one row at a time
+	// verifies that every page boundary keeps the distinct fresh and stale
+	// selected observations. The selected variant's copies keep their fresh
+	// probe observations (including the offline root), and the stale work item
+	// still has no observation, so source audio parity holds without a per-row
+	// query.
+	catalogPositions := make([]LibraryCatalogPosition, 0, 2)
+	for offset := 0; offset < 2; offset++ {
+		page, err := NewLibraryRepository(db).ReadLibraryPositions(ctx, LibraryCatalogRequest{Limit: 1, Offset: offset, Publication: "all", ReleaseID: &releaseID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != 2 || len(page.Items) != 1 {
+			t.Fatalf("catalog position page %d = %#v", offset, page)
+		}
+		catalogPositions = append(catalogPositions, page.Items[0])
+	}
+	if catalogPositions[0].ID != positionID || catalogPositions[1].ID != stalePositionID {
+		t.Fatalf("catalog position page order = %s, %s", catalogPositions[0].ID, catalogPositions[1].ID)
+	}
+	catalogPosition, catalogStale := catalogPositions[0], catalogPositions[1]
+	if catalogPosition.SelectedMediaVariantID == nil || *catalogPosition.SelectedMediaVariantID != selectedVariantID {
+		t.Fatalf("catalog position selected source = %+v", catalogPosition)
+	}
+	if !reflect.DeepEqual(catalogPosition.SelectedSourceLocations, selected.Locations) {
+		t.Fatalf("catalog position source locations = %+v, release detail = %+v", catalogPosition.SelectedSourceLocations, selected.Locations)
+	}
+	if catalogStale.SelectedMediaVariantID == nil || *catalogStale.SelectedMediaVariantID != staleVariantID {
+		t.Fatalf("catalog stale position selected source = %+v", catalogStale)
+	}
+	if len(catalogStale.SelectedSourceLocations) == 0 {
+		t.Fatal("catalog stale position lost its stored location")
+	}
+	for _, location := range catalogStale.SelectedSourceLocations {
+		if len(location.Observation) != 0 {
+			t.Fatalf("catalog position work with mismatched inventory mtime exposed an observation: %+v", location)
 		}
 	}
 	if len(detail.AudioCandidates) != 2 {

@@ -225,7 +225,7 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 				DecisionMethod: source.DecisionMethod, PolicyVersion: source.PolicyVersion, Metadata: source.Metadata, Locations: locationList,
 			})
 			if source.Selected {
-				item.SourceAudio = librarySelectedSourceAudio(source)
+				item.SourceAudio = librarySelectedSourceAudio(source.Locations)
 			}
 		}
 		count := len(availableSourceVariants[track.ID])
@@ -247,8 +247,8 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 // any other unreadable historical row: it must not hide the release detail.
 // Only the observation's stream bit rate is a fact; the container rate is not
 // substituted for it, matching publicationAudioFactsFromProbe.
-func librarySelectedSourceAudio(source persistence.LibraryTrackSourceDetail) *LibrarySourceAudio {
-	for _, location := range source.Locations {
+func librarySelectedSourceAudio(locations []persistence.LibrarySourceLocationDetail) *LibrarySourceAudio {
+	for _, location := range locations {
 		if len(location.Observation) == 0 {
 			continue
 		}

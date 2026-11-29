@@ -3,6 +3,19 @@ export type SourceFileSort = "track" | "name";
 type TrackOrder = { discNumber?: number; trackNumber?: number };
 type SourceFileOrder = TrackOrder & { name: string };
 
+export function sourceOrderKey(source: {
+	fileName?: string;
+	label: string;
+	discNumber?: number;
+	trackNumber?: number;
+}): SourceFileOrder {
+	return {
+		name: source.fileName ?? source.label,
+		discNumber: source.discNumber,
+		trackNumber: source.trackNumber,
+	};
+}
+
 const discTags = [
 	"DISCNUMBER",
 	"DISC",

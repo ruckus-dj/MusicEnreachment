@@ -160,8 +160,18 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 	if currentRevision != expectedEvaluationRevision {
 		return ErrIncomingMatchConflict
 	}
+	var leftover MatchingApplyInputSnapshotV2
+	if decision.SplitLeftovers {
+		group, leftover, err = prepareArtistMatchingLeftovers(ctx, tx, header, group, decision, fence)
+		if err != nil {
+			return err
+		}
+	}
 	positions, err := applyPersistedMatchingDecision(ctx, tx, group, decision, fence, header.PolicyVersion, capturedMetadata)
 	if err != nil {
+		return err
+	}
+	if err := persistFrozenMatchingLeftoverGroup(ctx, tx, leftover); err != nil {
 		return err
 	}
 	return requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, positions)
@@ -385,7 +395,8 @@ type persistedMatchingDecision struct {
 		ProviderReleaseID  uuid.UUID `json:"provider_release_id"`
 		ProviderReleaseKey string    `json:"provider_release_key"`
 	} `json:"selected_release,omitempty"`
-	Assignments []FrozenMatchingAssignment `json:"assignments"`
+	Assignments    []FrozenMatchingAssignment `json:"assignments"`
+	SplitLeftovers bool                       `json:"split_leftovers,omitempty"`
 }
 
 type persistedMatchingOutcome struct {
@@ -395,6 +406,7 @@ type persistedMatchingOutcome struct {
 	Outcome         string          `json:"outcome"`
 	SelectedRelease json.RawMessage `json:"selected_release,omitempty"`
 	Assignments     json.RawMessage `json:"assignments"`
+	SplitLeftovers  bool            `json:"split_leftovers,omitempty"`
 }
 
 func decodeMatchingApplyOutcome(evidence json.RawMessage) (persistedMatchingOutcome, error) {
@@ -1637,9 +1649,9 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 	if err != nil {
 		return false, fmt.Errorf("apply matching operation: read target activity: %w", err)
 	}
-	memberIDs := make([]uuid.UUID, 0, len(snapshot.Assignments))
-	for _, assignment := range snapshot.Assignments {
-		memberIDs = append(memberIDs, assignment.FileMemberID)
+	memberIDs := make([]uuid.UUID, 0, len(snapshot.Captured))
+	for _, member := range snapshot.Captured {
+		memberIDs = append(memberIDs, member.MemberID)
 	}
 	if err := requireActiveIncomingMembers(activity, memberIDs); err != nil {
 		return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching target is no longer active; review this group manually.")
@@ -1673,6 +1685,11 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 	finished, err := repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "applied", "")
 	if err != nil || !finished {
 		return finished, err
+	}
+	if len(snapshot.Omitted) != 0 {
+		// The leftover members stay in review; automatic full-album publication
+		// is not authorized for a leftover-bearing decision.
+		return true, nil
 	}
 	return true, repository.requestAutoAlbumPublication(ctx, tx, operationID, request.ParentRunID, request.GroupID)
 }
@@ -1756,8 +1773,28 @@ func materializeFrozenMatchingApply(ctx context.Context, tx bun.Tx, snapshot Mat
 	frozen := snapshot.Selected.Projection
 	if frozen.SchemaVersion != 2 || frozen.Release.ID != snapshot.Selected.ProviderReleaseID || frozen.Release.ProviderKey != snapshot.Selected.ProviderKey ||
 		decision.SelectedRelease == nil || decision.SelectedRelease.ProviderReleaseID != frozen.Release.ID ||
-		!strings.EqualFold(decision.SelectedRelease.ProviderReleaseKey, frozen.Release.ProviderKey) || len(snapshot.Assignments) != len(decision.Assignments) {
+		!strings.EqualFold(decision.SelectedRelease.ProviderReleaseKey, frozen.Release.ProviderKey) || len(snapshot.Assignments) != len(decision.Assignments) ||
+		len(snapshot.Assignments)+len(snapshot.Omitted) != len(snapshot.Captured) {
 		return fmt.Errorf("apply matching operation: frozen projection and persisted decision disagree")
+	}
+	partition := make(map[uuid.UUID]bool, len(snapshot.Captured))
+	for _, member := range snapshot.Captured {
+		if member.MemberID == uuid.Nil || partition[member.MemberID] {
+			return fmt.Errorf("apply matching operation: frozen captured member identity is invalid")
+		}
+		partition[member.MemberID] = false
+	}
+	for _, assignment := range snapshot.Assignments {
+		if _, ok := partition[assignment.FileMemberID]; !ok || partition[assignment.FileMemberID] {
+			return fmt.Errorf("apply matching operation: frozen assignment partition is invalid")
+		}
+		partition[assignment.FileMemberID] = true
+	}
+	for _, omitted := range snapshot.Omitted {
+		if _, ok := partition[omitted.FileMemberID]; !ok || partition[omitted.FileMemberID] {
+			return fmt.Errorf("apply matching operation: frozen omitted partition is invalid")
+		}
+		partition[omitted.FileMemberID] = true
 	}
 	var endpoint, configuration string
 	if err := tx.NewRaw(`SELECT endpoint,configuration_identity FROM provider_source WHERE id=? AND provider_id=? FOR UPDATE`, snapshot.Source.ID, snapshot.Source.ProviderID).Scan(ctx, &endpoint, &configuration); err != nil {
@@ -1930,7 +1967,7 @@ func materializeFrozenMatchingApply(ctx context.Context, tx bun.Tx, snapshot Mat
 			}
 		}
 	}
-	return nil
+	return persistFrozenMatchingLeftoverGroup(ctx, tx, snapshot)
 }
 
 // frozenMatchingApplyPublicationPositions resolves the local release and tracks

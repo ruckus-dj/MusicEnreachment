@@ -195,11 +195,14 @@ type LibraryCatalogPosition struct {
 	SourceVariantCount int                           `json:"source_variant_count"`
 	// AvailableSourceVariantCount is optional because the shared position shape
 	// is also used where the caller does not observe source variants.
-	AvailableSourceVariantCount *int                         `json:"available_source_variant_count,omitempty"`
-	AudioAvailable              bool                         `json:"audio_available"`
-	SelectedMediaVariantID      *uuid.UUID                   `json:"selected_media_variant_id"`
-	Publication                 *LibraryCatalogPublication   `json:"publication"`
-	RecordingProviderLinks      []LibraryCatalogProviderLink `json:"recording_provider_links"`
+	AvailableSourceVariantCount *int       `json:"available_source_variant_count,omitempty"`
+	AudioAvailable              bool       `json:"audio_available"`
+	SelectedMediaVariantID      *uuid.UUID `json:"selected_media_variant_id"`
+	// SourceAudio is the selected source's stored audio facts. It is optional
+	// because a position may have no unambiguous stored observation.
+	SourceAudio            *LibrarySourceAudio          `json:"source_audio,omitempty"`
+	Publication            *LibraryCatalogPublication   `json:"publication"`
+	RecordingProviderLinks []LibraryCatalogProviderLink `json:"recording_provider_links"`
 }
 
 type LibraryCatalogPage[T any] struct {
@@ -521,7 +524,7 @@ func mapLibraryCatalogPosition(value persistence.LibraryCatalogPosition) Library
 	return LibraryCatalogPosition{ID: value.ID, LocalTrackID: value.LocalTrackID, RecordingID: value.RecordingID,
 		Release: LibraryCatalogPositionRelease{ID: value.Release.ID, Title: value.Release.Title, Artists: mapLibraryCatalogCredits(value.Release.Artists)},
 		Medium:  value.Medium, Position: value.Position, DisplayedNumber: value.DisplayedNumber, Title: value.Title, Artists: mapLibraryCatalogCredits(value.Artists),
-		ProviderDurationMS: value.ProviderDurationMS, SourceVariantCount: value.SourceVariantCount, AvailableSourceVariantCount: value.AvailableSourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: value.SelectedMediaVariantID, Publication: publication,
+		ProviderDurationMS: value.ProviderDurationMS, SourceVariantCount: value.SourceVariantCount, AvailableSourceVariantCount: value.AvailableSourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: value.SelectedMediaVariantID, SourceAudio: librarySelectedSourceAudio(value.SelectedSourceLocations), Publication: publication,
 		RecordingProviderLinks: mapLibraryProviderLinks(value.RecordingProviderLinks)}
 }
 

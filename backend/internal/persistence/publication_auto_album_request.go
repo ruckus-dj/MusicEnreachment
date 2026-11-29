@@ -82,7 +82,7 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	if err != nil {
 		return err
 	}
-	if decision.Outcome != "unique" || decision.SelectedRelease == nil {
+	if decision.Outcome != "unique" || decision.SelectedRelease == nil || decision.SplitLeftovers {
 		return nil
 	}
 	var releases []MatchingRelease

@@ -154,6 +154,56 @@ func TestLibraryCatalogAPIEmitsConcreteModelsAndNullableFields(t *testing.T) {
 	}
 }
 
+func TestLibraryCatalogAPIPositionsExposeOptionalSourceAudio(t *testing.T) {
+	releaseID := uuid.New()
+	observation := json.RawMessage(`{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"44100","bits_per_raw_sample":"16","bit_rate":"1411200"}]}`)
+	repository := &libraryCatalogAPIRepository{positions: persistence.LibraryCatalogPositionPage{
+		Items: []persistence.LibraryCatalogPosition{
+			{
+				ID: uuid.New(), LocalTrackID: uuid.New(), ReleaseID: releaseID, ReleaseTitle: "Album", Title: "With audio",
+				SelectedSourceLocations: []persistence.LibrarySourceLocationDetail{{Observation: observation}},
+			},
+			{
+				ID: uuid.New(), LocalTrackID: uuid.New(), ReleaseID: releaseID, ReleaseTitle: "Album", Title: "Without audio",
+				Publication: &persistence.LibraryCatalogPublication{
+					Epoch: uuid.New(), Generation: uuid.New(), RelativePath: "Album/Song.mka", ValidatedAt: "2026-11-29T00:00:00Z",
+					Audio: persistence.LibraryCatalogPublicationAudio{Codec: "FLAC", Container: "MKA"},
+				},
+			},
+		},
+		Total: 2,
+	}}
+	handler := libraryCatalogHandler(service.NewLibraryCatalog(repository))
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/library/positions?limit=10", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var body struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Items) != 2 {
+		t.Fatalf("items = %#v", body.Items)
+	}
+	audio, ok := body.Items[0]["source_audio"].(map[string]any)
+	if !ok {
+		t.Fatalf("source_audio = %#v", body.Items[0]["source_audio"])
+	}
+	if audio["bits_per_sample"] != float64(16) || audio["sample_rate_hz"] != float64(44100) || audio["bit_rate"] != float64(1411200) {
+		t.Fatalf("source_audio = %#v", audio)
+	}
+	if _, exists := body.Items[1]["source_audio"]; exists {
+		t.Fatalf("position without an observation exposed source_audio: %#v", body.Items[1])
+	}
+	publication, ok := body.Items[1]["publication"].(map[string]any)
+	if !ok || publication["relative_path"] != "Album/Song.mka" || publication["audio"].(map[string]any)["codec"] != "FLAC" {
+		t.Fatalf("published position without an observation lost its publication: %#v", body.Items[1])
+	}
+}
+
 func TestLibraryCatalogAPIHumaValidationAndIDErrors(t *testing.T) {
 	handler := libraryCatalogHandler(service.NewLibraryCatalog(&libraryCatalogAPIRepository{}))
 	for _, test := range []struct {

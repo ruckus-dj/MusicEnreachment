@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -107,6 +108,41 @@ type artistPhotoDurableResolverFixture struct {
 
 func (fixture *artistPhotoDurableResolverFixture) DownloadImage(ctx context.Context, imageURL string) ([]byte, string, error) {
 	return fixture.download.DownloadImage(ctx, imageURL)
+}
+
+type artistPhotoOriginalResolverFixture struct {
+	artistPhotoResolverFixture
+	download artistPhotoDownloaderFixture
+	original artistPhotoOriginalDownloaderFixture
+}
+
+func (fixture *artistPhotoOriginalResolverFixture) DownloadImage(ctx context.Context, imageURL string) ([]byte, string, error) {
+	return fixture.download.DownloadImage(ctx, imageURL)
+}
+
+func (fixture *artistPhotoOriginalResolverFixture) DownloadOriginal(ctx context.Context, imageURL string) ([]byte, string, error) {
+	return fixture.original.DownloadOriginal(ctx, imageURL)
+}
+
+type artistPhotoOriginalDownloaderFixture struct {
+	mu   sync.Mutex
+	data []byte
+	mime string
+	err  error
+	urls []string
+}
+
+func (fixture *artistPhotoOriginalDownloaderFixture) DownloadOriginal(_ context.Context, imageURL string) ([]byte, string, error) {
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	fixture.urls = append(fixture.urls, imageURL)
+	return append([]byte(nil), fixture.data...), fixture.mime, fixture.err
+}
+
+func (fixture *artistPhotoOriginalDownloaderFixture) callCount() int {
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	return len(fixture.urls)
 }
 
 type artistPhotoDownloaderFixture struct {
@@ -764,6 +800,265 @@ func TestLibraryArtistPhotosRejectsOversizedOrMismatchedDownload(t *testing.T) {
 			}
 			if repository.store.saves != 0 {
 				t.Fatalf("saves = %d, want none", repository.store.saves)
+			}
+		})
+	}
+}
+
+func TestLibraryArtistPhotosPersistsOriginalBytesAndServesLocalThumbnail(t *testing.T) {
+	artistID, mbid := uuid.New(), uuid.NewString()
+	// Like Noize MC, the actual portrait is taller than the old 400 px
+	// display limit, but the browser still only needs a small tile.
+	original := artistPhotoPNG(t, 800, 1000)
+	photo := photoFixture()
+	photo.ImageURL = "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Artist_photo.png/330px-Artist_photo.png"
+	photo.OriginalURL = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Artist_photo.png"
+	repository := &artistPhotoDurableRepositoryFixture{
+		artistPhotoRepositoryFixture: artistPhotoRepositoryFixture{binding: artistPhotoBinding(mbid)},
+	}
+	resolver := &artistPhotoOriginalResolverFixture{
+		artistPhotoResolverFixture: artistPhotoResolverFixture{photos: []*LibraryArtistPhoto{photo}},
+		original:                   artistPhotoOriginalDownloaderFixture{data: original, mime: "image/png"},
+		download:                   artistPhotoDownloaderFixture{err: errors.New("provider thumbnail must not be requested")},
+	}
+	photos := NewLibraryArtistPhotos(
+		repository,
+		&artistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}},
+		&artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)},
+		resolver,
+	)
+
+	result, err := photos.Read(context.Background(), artistID)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if result.Photo == nil || result.Photo.SourceURL != "https://commons.wikimedia.org/wiki/File:Photo.jpg" {
+		t.Fatalf("photo = %#v", result.Photo)
+	}
+	if resolver.original.callCount() != 1 || resolver.download.callCount() != 0 {
+		t.Fatalf("original downloads = %d, thumbnail downloads = %d, want 1 original and no provider thumbnail",
+			resolver.original.callCount(), resolver.download.callCount())
+	}
+	if resolver.original.urls[0] != photo.OriginalURL {
+		t.Fatalf("original URL = %q, want %q", resolver.original.urls[0], photo.OriginalURL)
+	}
+
+	record, ok := repository.store.record("config-1", mbid)
+	if !ok {
+		t.Fatal("original photo was not persisted")
+	}
+	if !bytes.Equal(record.OriginalData, original) {
+		t.Fatal("stored original bytes differ from the downloaded original")
+	}
+	if record.OriginalMIME != "image/png" {
+		t.Fatalf("stored original MIME = %q, want image/png", record.OriginalMIME)
+	}
+	if record.ImageURL != photo.OriginalURL {
+		t.Fatalf("stored image URL = %q, want the original URL %q", record.ImageURL, photo.OriginalURL)
+	}
+	format, width, height, err := artwork.Inspect(record.Data)
+	if err != nil {
+		t.Fatalf("inspect stored thumbnail: %v", err)
+	}
+	if format != "png" || width != 264 || height != 330 {
+		t.Fatalf("stored thumbnail = %s %dx%d, want png 264x330", format, width, height)
+	}
+	if record.Width != width || record.Height != height {
+		t.Fatalf("stored dimensions = %dx%d, want actual derivative %dx%d", record.Width, record.Height, width, height)
+	}
+	if record.MIME != "image/png" {
+		t.Fatalf("stored thumbnail MIME = %q, want image/png", record.MIME)
+	}
+	if bytes.Equal(record.Data, original) {
+		t.Fatal("stored thumbnail is the unbounded original")
+	}
+
+	imageResult, err := photos.Image(context.Background(), artistID)
+	if err != nil {
+		t.Fatalf("image: %v", err)
+	}
+	if imageResult.MIME != "image/png" || !bytes.Equal(imageResult.Data, record.Data) {
+		t.Fatalf("image = %q %d bytes, want the stored derivative", imageResult.MIME, len(imageResult.Data))
+	}
+
+	t.Run("offline after persist", func(t *testing.T) {
+		offlineResolver := &artistPhotoOriginalResolverFixture{
+			artistPhotoResolverFixture: artistPhotoResolverFixture{errs: []error{errors.New("provider offline")}},
+			original:                   artistPhotoOriginalDownloaderFixture{err: errors.New("provider offline")},
+			download:                   artistPhotoDownloaderFixture{err: errors.New("provider offline")},
+		}
+		offline := NewLibraryArtistPhotos(
+			repository,
+			&artistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}},
+			&artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)},
+			offlineResolver,
+		)
+		offlineResult, err := offline.Read(context.Background(), artistID)
+		if err != nil {
+			t.Fatalf("offline read: %v", err)
+		}
+		if offlineResult.Photo == nil || offlineResult.Photo.Author != "Photographer" {
+			t.Fatalf("offline photo = %#v", offlineResult.Photo)
+		}
+		offlineImage, err := offline.Image(context.Background(), artistID)
+		if err != nil {
+			t.Fatalf("offline image: %v", err)
+		}
+		if !bytes.Equal(offlineImage.Data, record.Data) {
+			t.Fatal("offline image differs from the persisted derivative")
+		}
+		if offlineResolver.callCount() != 0 || offlineResolver.original.callCount() != 0 || offlineResolver.download.callCount() != 0 {
+			t.Fatalf("offline provider calls = resolver:%d original:%d thumbnail:%d, want none",
+				offlineResolver.callCount(), offlineResolver.original.callCount(), offlineResolver.download.callCount())
+		}
+	})
+}
+
+func TestLibraryArtistPhotosServesLegacyCachedThumbnailWithoutOriginal(t *testing.T) {
+	artistID, mbid := uuid.New(), uuid.NewString()
+	data := artistPhotoPNG(t, 330, 240)
+	record := artistPhotoRecord(mbid, data, 330, 240)
+	if len(record.OriginalData) != 0 || record.OriginalMIME != "" {
+		t.Fatalf("legacy fixture unexpectedly has original fields: %#v", record)
+	}
+	repository := &artistPhotoDurableRepositoryFixture{
+		artistPhotoRepositoryFixture: artistPhotoRepositoryFixture{binding: artistPhotoBinding(mbid)},
+		store: artistPhotoStoreFixture{records: map[string]persistence.LibraryArtistPhotoRecord{
+			artistPhotoStoreKey("config-1", mbid): record,
+		}},
+	}
+	resolver := &artistPhotoOriginalResolverFixture{
+		artistPhotoResolverFixture: artistPhotoResolverFixture{errs: []error{errors.New("provider must not be called")}},
+		original:                   artistPhotoOriginalDownloaderFixture{err: errors.New("provider must not be called")},
+		download:                   artistPhotoDownloaderFixture{err: errors.New("provider must not be called")},
+	}
+	photos := NewLibraryArtistPhotos(
+		repository,
+		&artistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}},
+		&artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)},
+		resolver,
+	)
+
+	result, err := photos.Read(context.Background(), artistID)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if result.Photo == nil || result.Photo.SourceURL != "https://commons.wikimedia.org/wiki/File:Photo.png" {
+		t.Fatalf("photo = %#v", result.Photo)
+	}
+	imageResult, err := photos.Image(context.Background(), artistID)
+	if err != nil {
+		t.Fatalf("image: %v", err)
+	}
+	if imageResult.MIME != "image/png" || !bytes.Equal(imageResult.Data, data) {
+		t.Fatalf("legacy image = %q %d bytes, want the original cached bytes", imageResult.MIME, len(imageResult.Data))
+	}
+	if resolver.callCount() != 0 || resolver.original.callCount() != 0 || resolver.download.callCount() != 0 {
+		t.Fatalf("provider calls = resolver:%d original:%d thumbnail:%d, want none",
+			resolver.callCount(), resolver.original.callCount(), resolver.download.callCount())
+	}
+}
+
+func TestLibraryArtistPhotosFallsBackToProviderThumbnailWhenOriginalTooLarge(t *testing.T) {
+	tests := []struct {
+		name        string
+		original    []byte
+		originalErr error
+	}{
+		{name: "resolver sentinel", originalErr: ErrArtistPhotoOriginalTooLarge},
+		{name: "actual dimension limit", original: artistPhotoPNG(t, artwork.MaxOriginalDimension+1, 1)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			artistID, mbid := uuid.New(), uuid.NewString()
+			thumbnail := artistPhotoPNG(t, 220, 165)
+			photo := photoFixture()
+			photo.ImageURL = "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Artist_photo.png/330px-Artist_photo.png"
+			photo.OriginalURL = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Artist_photo.png"
+			repository := &artistPhotoDurableRepositoryFixture{
+				artistPhotoRepositoryFixture: artistPhotoRepositoryFixture{binding: artistPhotoBinding(mbid)},
+			}
+			resolver := &artistPhotoOriginalResolverFixture{
+				artistPhotoResolverFixture: artistPhotoResolverFixture{photos: []*LibraryArtistPhoto{photo}},
+				original:                   artistPhotoOriginalDownloaderFixture{data: test.original, mime: "image/png", err: test.originalErr},
+				download:                   artistPhotoDownloaderFixture{data: thumbnail, mime: "image/png"},
+			}
+			photos := NewLibraryArtistPhotos(
+				repository,
+				&artistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}},
+				&artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)},
+				resolver,
+			)
+
+			result, err := photos.Read(context.Background(), artistID)
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if result.Photo == nil || result.Photo.ImageURL != photo.ImageURL {
+				t.Fatalf("photo = %#v, want the provider thumbnail", result.Photo)
+			}
+			record, ok := repository.store.record("config-1", mbid)
+			if !ok {
+				t.Fatal("fallback thumbnail was not persisted")
+			}
+			if len(record.OriginalData) != 0 || record.OriginalMIME != "" {
+				t.Fatalf("fallback stored an original: %#v", record)
+			}
+			if record.ImageURL != photo.ImageURL || record.MIME != "image/png" || !bytes.Equal(record.Data, thumbnail) {
+				t.Fatalf("fallback record = %#v", record)
+			}
+			if resolver.original.callCount() != 1 || resolver.download.callCount() != 1 {
+				t.Fatalf("original downloads = %d, provider thumbnails = %d, want 1 each",
+					resolver.original.callCount(), resolver.download.callCount())
+			}
+		})
+	}
+}
+
+func TestLibraryArtistPhotosRejectsInvalidOriginalWithoutThumbnailFallback(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+		mime string
+		err  error
+	}{
+		{name: "provider error", err: errors.New("provider failure")},
+		{name: "empty", mime: "image/png"},
+		{name: "not an image", data: []byte("not an image"), mime: "image/png"},
+		{name: "mime mismatch", data: artistPhotoPNG(t, 8, 8), mime: "image/jpeg"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			artistID, mbid := uuid.New(), uuid.NewString()
+			photo := photoFixture()
+			photo.ImageURL = "https://thumb.wikimedia.org/wikipedia/commons/thumb/a/ab/Artist_photo.png/330px-Artist_photo.png"
+			photo.OriginalURL = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Artist_photo.png"
+			repository := &artistPhotoDurableRepositoryFixture{
+				artistPhotoRepositoryFixture: artistPhotoRepositoryFixture{binding: artistPhotoBinding(mbid)},
+			}
+			resolver := &artistPhotoOriginalResolverFixture{
+				artistPhotoResolverFixture: artistPhotoResolverFixture{photos: []*LibraryArtistPhoto{photo}},
+				original:                   artistPhotoOriginalDownloaderFixture{data: test.data, mime: test.mime, err: test.err},
+				download:                   artistPhotoDownloaderFixture{data: artistPhotoPNG(t, 4, 4), mime: "image/png"},
+			}
+			photos := NewLibraryArtistPhotos(
+				repository,
+				&artistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}},
+				&artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)},
+				resolver,
+			)
+
+			if _, err := photos.Read(context.Background(), artistID); !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
+				t.Fatalf("error = %v, want unavailable", err)
+			}
+			if repository.store.saves != 0 {
+				t.Fatalf("saves = %d, want none", repository.store.saves)
+			}
+			if resolver.download.callCount() != 0 {
+				t.Fatalf("provider thumbnail downloads = %d, want none", resolver.download.callCount())
+			}
+			if resolver.original.callCount() != 1 {
+				t.Fatalf("original downloads = %d, want 1", resolver.original.callCount())
 			}
 		})
 	}

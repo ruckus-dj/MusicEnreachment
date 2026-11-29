@@ -1,4 +1,4 @@
-import type { Ref } from "react";
+import { type Ref, useMemo, useState } from "react";
 import { Input, Label, TextField } from "react-aria-components";
 import { AppBreadcrumbs } from "../../components/AppBreadcrumbs";
 import { AppButton } from "../../components/AppButton";
@@ -16,6 +16,8 @@ import {
   type MatchingSavedReceiptModel,
   MatchingSavedReceiptView,
 } from "./MatchingSavedReceiptView";
+import { MatchingSourcePathLabel } from "./MatchingSourcePathLabel";
+import { MatchingSourceSortSelect } from "./MatchingSourceSortSelect";
 import {
   MatchingWorkspaceLayout,
   matchingInspectorActions,
@@ -26,10 +28,16 @@ import {
   matchingBoardClass,
   matchingBoardClasses,
 } from "./matchingBoardStyles";
+import {
+  compareSourceFiles,
+  type SourceFileSort,
+  sourceOrderKey,
+} from "./sourceFileOrder";
 import type {
   MatchingWorkspaceCandidate,
   MatchingWorkspaceLocale,
   MatchingWorkspacePosition,
+  MatchingWorkspaceSource,
 } from "./types";
 
 export type MatchingScreenViewAction = {
@@ -156,7 +164,7 @@ export type MatchingScreenViewEmptyBoard = {
   sources: {
     heading: string;
     instruction: string;
-    members: readonly { key: string; label: string }[];
+    members: readonly MatchingWorkspaceSource[];
     emptyText: string;
   };
 };
@@ -451,7 +459,35 @@ function Inspector({
   );
 }
 
-function EmptyBoard({ board }: { board: MatchingScreenViewEmptyBoard }) {
+function EmptyBoard({
+  board,
+  locale,
+  sourceSort,
+  onSourceSortChange,
+  hidden = false,
+}: {
+  board: MatchingScreenViewEmptyBoard;
+  locale: MatchingWorkspaceLocale;
+  sourceSort: SourceFileSort;
+  onSourceSortChange: (sort: SourceFileSort) => void;
+  hidden?: boolean;
+}) {
+  const collator = useMemo(
+    () => new Intl.Collator(locale, { numeric: true, sensitivity: "base" }),
+    [locale],
+  );
+  const sources = useMemo(
+    () =>
+      [...board.sources.members].sort((left, right) =>
+        compareSourceFiles(
+          sourceOrderKey(left),
+          sourceOrderKey(right),
+          sourceSort,
+          collator,
+        ),
+      ),
+    [board.sources.members, collator, sourceSort],
+  );
   return (
     <>
       <section
@@ -490,19 +526,43 @@ function EmptyBoard({ board }: { board: MatchingScreenViewEmptyBoard }) {
         <p className={matchingBoardClass.instructions}>
           {board.sources.instruction}
         </p>
-        {board.sources.members.length ? (
+        <MatchingSourceSortSelect
+          locale={locale}
+          value={sourceSort}
+          onChange={onSourceSortChange}
+          disabled={sources.length < 2}
+          hidden={hidden}
+        />
+        {sources.length ? (
           <ul className={matchingBoardClass.list}>
-            {board.sources.members.map((member) => (
+            {sources.map((member) => (
               <li
-                key={member.key}
+                key={member.id}
                 className={matchingBoardClasses(
                   matchingBoardClass.source,
                   matchingBoardClass.listItem,
                 )}
               >
-                <span className={matchingBoardClass.sourceSelect}>
-                  <strong>{member.label}</strong>
-                </span>
+                {member.path ? (
+                  <details className="min-w-0">
+                    <summary
+                      aria-label={member.path}
+                      className={matchingBoardClasses(
+                        "cursor-pointer rounded text-xs marker:text-[var(--muted)]",
+                        matchingBoardClass.focusRing,
+                      )}
+                    >
+                      <span className="inline-block max-w-[calc(100%_-_1rem)] align-middle">
+                        <MatchingSourcePathLabel source={member} />
+                      </span>
+                    </summary>
+                    <p className="m-0 mt-1 wrap-anywhere text-xs text-[var(--muted)]">
+                      {member.path}
+                    </p>
+                  </details>
+                ) : (
+                  <MatchingSourcePathLabel source={member} />
+                )}
               </li>
             ))}
           </ul>
@@ -581,6 +641,7 @@ export function MatchingScreenView({
 }
 
 function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
+  const [sourceSort, setSourceSort] = useState<SourceFileSort>("track");
   if (model.kind === "loading" || model.kind === "error") {
     return (
       <>
@@ -750,6 +811,8 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
           <MatchingBoard
             {...board}
             hidden={model.hidden}
+            sourceSort={sourceSort}
+            onSourceSortChange={setSourceSort}
             renderPositionMeta={(context) => (
               <>
                 {board.renderPositionMeta?.(context)}
@@ -770,7 +833,13 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
             )}
           />
         ) : model.emptyBoard ? (
-          <EmptyBoard board={model.emptyBoard} />
+          <EmptyBoard
+            board={model.emptyBoard}
+            locale={model.locale}
+            sourceSort={sourceSort}
+            onSourceSortChange={setSourceSort}
+            hidden={model.hidden}
+          />
         ) : null}
         <Inspector locale={model.locale} inspector={inspector} />
       </MatchingWorkspaceLayout>

@@ -104,6 +104,19 @@ type LibrarySourceAudioResponse struct {
 	BitRate       *int64 `json:"bit_rate,omitempty"`
 }
 
+// librarySourceAudioResponse shares the optional stored audio facts shape
+// between release tracks and catalog positions.
+func librarySourceAudioResponse(audio *service.LibrarySourceAudio) *LibrarySourceAudioResponse {
+	if audio == nil {
+		return nil
+	}
+	return &LibrarySourceAudioResponse{
+		BitsPerSample: audio.BitsPerSample,
+		SampleRateHz:  audio.SampleRateHz,
+		BitRate:       audio.BitRate,
+	}
+}
+
 type LibraryReleaseTrackPublicationResponse struct {
 	RelativePath       string    `json:"relative_path"`
 	Generation         uuid.UUID `json:"generation"`
@@ -228,14 +241,8 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 			RecordingMetadataRevision: track.RecordingMetadataRevision, PrimaryArtist: track.PrimaryArtist,
 			Artists:                make([]LibraryArtistCreditResponse, 0, len(track.Artists)),
 			Sources:                make([]LibraryTrackSourceResponse, 0, len(track.Sources)),
+			SourceAudio:            librarySourceAudioResponse(track.SourceAudio),
 			RecordingProviderLinks: libraryProviderLinks(track.RecordingProviderLinks),
-		}
-		if track.SourceAudio != nil {
-			item.SourceAudio = &LibrarySourceAudioResponse{
-				BitsPerSample: track.SourceAudio.BitsPerSample,
-				SampleRateHz:  track.SourceAudio.SampleRateHz,
-				BitRate:       track.SourceAudio.BitRate,
-			}
 		}
 		if track.AvailableSourceVariantCount != nil {
 			count := *track.AvailableSourceVariantCount

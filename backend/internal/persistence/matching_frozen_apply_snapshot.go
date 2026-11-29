@@ -27,6 +27,10 @@ type MatchingApplyInputSnapshotV2 struct {
 	Evaluation    json.RawMessage                      `json:"evaluation_context"`
 	Selected      MatchingApplySnapshotSelectedRelease `json:"selected_release"`
 	Assignments   []MatchingApplySnapshotAssignment    `json:"assignments"`
+	// Omitted is non-empty only for a selected full edition that leaves part of
+	// the captured ready set unassigned. Omitted members are atomically moved to
+	// a separate review-required incoming group instead of being materialized.
+	Omitted []MatchingApplySnapshotOmittedMember `json:"omitted_members,omitempty"`
 }
 
 type MatchingApplySnapshotAuthorityV2 struct {
@@ -76,6 +80,15 @@ type MatchingApplySnapshotAssignment struct {
 	RecordingKey    string    `json:"recording_key"`
 	Medium          int       `json:"medium"`
 	Position        int       `json:"position"`
+}
+
+// MatchingApplySnapshotOmittedMember is one captured ready member that the
+// frozen decision deliberately leaves unassigned. Its full location fence stays
+// in TargetCapture; this record binds the identity and source digest.
+type MatchingApplySnapshotOmittedMember struct {
+	FileMemberID uuid.UUID `json:"file_member_id"`
+	WorkID       uuid.UUID `json:"work_id"`
+	SourceSHA256 string    `json:"source_sha256,omitempty"`
 }
 
 // BuildMatchingApplyInputSnapshotV2 freezes one selected accepted lookup
@@ -146,7 +159,7 @@ func BuildMatchingApplyInputSnapshotV2(
 		providerSnapshot.Releases[0].ID != decision.SelectedRelease.ProviderReleaseID {
 		return result, "", fmt.Errorf("build matching apply snapshot: accepted selected projection is invalid")
 	}
-	assignments, err := snapshotAssignments(seal, providerSnapshot.Releases[0], decision)
+	assignments, omitted, err := snapshotAssignments(seal, providerSnapshot.Releases[0], decision)
 	if err != nil {
 		return result, "", err
 	}
@@ -174,6 +187,7 @@ func BuildMatchingApplyInputSnapshotV2(
 				CacheKey: selectedReceipt.CacheKey, PayloadSHA256: selectedReceipt.PayloadSHA256, ProjectionSHA256: selectedReceipt.ProjectionSHA256},
 			Projection: materialized},
 		Assignments: assignments,
+		Omitted:     omitted,
 	}
 	if err := ValidateMatchingApplyInputSnapshotV2(result, seal, context, evaluationRevision, decision); err != nil {
 		return MatchingApplyInputSnapshotV2{}, "", err
@@ -209,35 +223,8 @@ func ValidateMatchingApplyInputSnapshotV2(snapshot MatchingApplyInputSnapshotV2,
 	if !matchingApplySnapshotCaptureCovers(seal.Target.Capture, seal.CapturedMetadata) {
 		return fmt.Errorf("validate matching apply snapshot: original target capture does not cover captured members")
 	}
-	if decision.GroupID != seal.Target.GroupID || decision.PolicyVersion != seal.Intent.PolicyVersion ||
-		len(decision.Assignments) != len(seal.CapturedMetadata) || len(decision.Assignments) != len(snapshot.Assignments) {
+	if decision.GroupID != seal.Target.GroupID || decision.PolicyVersion != seal.Intent.PolicyVersion || len(decision.Assignments) != len(snapshot.Assignments) {
 		return fmt.Errorf("validate matching apply snapshot: assignment coverage is incomplete")
-	}
-	wanted := make(map[uuid.UUID]struct {
-		track            uuid.UUID
-		medium, position int
-	}, len(decision.Assignments))
-	for _, item := range decision.Assignments {
-		wanted[item.FileMemberID] = struct {
-			track            uuid.UUID
-			medium, position int
-		}{item.ProviderTrackID, item.Medium - 1, item.Position - 1}
-	}
-	seenMembers := make(map[uuid.UUID]bool, len(wanted))
-	for _, assignment := range snapshot.Assignments {
-		expected, exists := wanted[assignment.FileMemberID]
-		captured := capturedMemberByID(seal.CapturedMetadata, assignment.FileMemberID)
-		if !exists || expected.track != assignment.ProviderTrackID || expected.medium != assignment.Medium || expected.position != assignment.Position ||
-			assignment.FileMemberID == uuid.Nil || assignment.WorkID == uuid.Nil || assignment.ProviderTrackID == uuid.Nil || assignment.RecordingKey == "" ||
-			captured == nil || captured.WorkID != assignment.WorkID ||
-			assignment.Medium < 0 || assignment.Position < 0 || seenMembers[assignment.FileMemberID] {
-			return fmt.Errorf("validate matching apply snapshot: assignment is invalid or duplicated")
-		}
-		sourceSHA256, err := memberSourceHash(seal.Target.Capture, assignment.FileMemberID)
-		if err != nil || assignment.SourceSHA256 != sourceSHA256 || (assignment.SourceSHA256 != "" && !validSnapshotDigest(assignment.SourceSHA256)) {
-			return fmt.Errorf("validate matching apply snapshot: assignment source SHA-256 differs from original capture")
-		}
-		seenMembers[assignment.FileMemberID] = true
 	}
 	var selectedReceipt *MatchingFallbackLookupReceipt
 	for _, receipt := range context.LookupReceipts {
@@ -260,8 +247,12 @@ func ValidateMatchingApplyInputSnapshotV2(snapshot MatchingApplyInputSnapshotV2,
 		providerSnapshot.Releases[0].ID != snapshot.Selected.ProviderReleaseID || !strings.EqualFold(providerSnapshot.Releases[0].ProviderKey, snapshot.Selected.ProviderKey) {
 		return fmt.Errorf("validate matching apply snapshot: selected projection differs from original receipt")
 	}
-	expectedAssignments, err := snapshotAssignments(seal, providerSnapshot.Releases[0], decision)
-	if err != nil || !matchingJSONEqual(mustJSON(expectedAssignments), mustJSON(snapshot.Assignments)) {
+	expectedAssignments, expectedOmitted, err := snapshotAssignments(seal, providerSnapshot.Releases[0], decision)
+	if err != nil {
+		return fmt.Errorf("validate matching apply snapshot: assignment coverage is incomplete: %w", err)
+	}
+	if !matchingJSONEqual(mustJSON(expectedAssignments), mustJSON(snapshot.Assignments)) ||
+		!matchingJSONEqual(mustJSON(expectedOmitted), mustJSON(snapshot.Omitted)) {
 		return fmt.Errorf("validate matching apply snapshot: assignments differ from original decision")
 	}
 	expectedProjection, err := acceptedProjectionToMaterialization(providerSnapshot, snapshot.Selected.ProviderKey, frozenAssignments(expectedAssignments, providerSnapshot.Releases[0]))
@@ -344,27 +335,45 @@ func MatchingApplyInputSnapshotV2Digest(snapshot MatchingApplyInputSnapshotV2) (
 	return hex.EncodeToString(digest[:]), nil
 }
 
-func snapshotAssignments(seal MatchingFallbackSealAuthority, release MatchingRelease, decision persistedMatchingDecision) ([]MatchingApplySnapshotAssignment, error) {
+// snapshotAssignments partitions the frozen original capture into exact
+// materialized assignments and omitted leftover members. A decision that assigns
+// every captured member keeps the historical rule, including provider-position
+// reuse across folders. A shorter decision is accepted only when it names every
+// selected release track exactly once; the remaining captured ready members are
+// then the provable leftover set and never receive local associations.
+func snapshotAssignments(seal MatchingFallbackSealAuthority, release MatchingRelease, decision persistedMatchingDecision) ([]MatchingApplySnapshotAssignment, []MatchingApplySnapshotOmittedMember, error) {
 	if decision.SelectedRelease == nil || decision.GroupID != seal.Target.GroupID || decision.PolicyVersion != seal.Intent.PolicyVersion ||
-		len(decision.Assignments) != len(seal.CapturedMetadata) || len(seal.CapturedMetadata) == 0 {
-		return nil, fmt.Errorf("build matching apply snapshot: decision does not cover original group")
+		len(decision.Assignments) > len(seal.CapturedMetadata) || len(seal.CapturedMetadata) == 0 {
+		return nil, nil, fmt.Errorf("build matching apply snapshot: decision does not cover original group")
 	}
 	captured := make(map[uuid.UUID]MatchingAcquisitionCapturedMember, len(seal.CapturedMetadata))
 	for _, member := range seal.CapturedMetadata {
 		if member.MemberID == uuid.Nil || member.WorkID == uuid.Nil {
-			return nil, fmt.Errorf("build matching apply snapshot: captured member identity is invalid")
+			return nil, nil, fmt.Errorf("build matching apply snapshot: captured member identity is invalid")
 		}
 		if _, ok := captured[member.MemberID]; ok {
-			return nil, fmt.Errorf("build matching apply snapshot: captured member is duplicated")
+			return nil, nil, fmt.Errorf("build matching apply snapshot: captured member is duplicated")
 		}
 		captured[member.MemberID] = member
+	}
+	leftover := len(decision.Assignments) < len(captured)
+	if leftover {
+		if !decision.SplitLeftovers {
+			return nil, nil, fmt.Errorf("build matching apply snapshot: leftover split is not explicitly authorized")
+		}
+		if !matchingReleaseAllowsLeftovers(release) {
+			return nil, nil, fmt.Errorf("build matching apply snapshot: leftover split requires an album release with at least two positions")
+		}
+		if err := matchingDecisionCoversWholeSelectedTracklist(decision, release); err != nil {
+			return nil, nil, fmt.Errorf("build matching apply snapshot: %w", err)
+		}
 	}
 	assignments := make([]MatchingApplySnapshotAssignment, 0, len(decision.Assignments))
 	seen := make(map[uuid.UUID]bool)
 	for _, item := range decision.Assignments {
 		member, ok := captured[item.FileMemberID]
 		if !ok || seen[item.FileMemberID] || item.ProviderTrackID == uuid.Nil || item.Medium < 1 || item.Position < 1 {
-			return nil, fmt.Errorf("build matching apply snapshot: foreign or invalid decision assignment")
+			return nil, nil, fmt.Errorf("build matching apply snapshot: foreign or invalid decision assignment")
 		}
 		seen[item.FileMemberID] = true
 		track := MatchingReleaseTrack{}
@@ -376,30 +385,84 @@ func snapshotAssignments(seal MatchingFallbackSealAuthority, release MatchingRel
 				}
 			}
 			if track.ID == uuid.Nil || track.RecordingProviderKey == "" {
-				return nil, fmt.Errorf("build matching apply snapshot: assignment does not match selected release layout")
+				return nil, nil, fmt.Errorf("build matching apply snapshot: assignment does not match selected release layout")
 			}
 		}
 		assignments = append(assignments, MatchingApplySnapshotAssignment{FileMemberID: item.FileMemberID, WorkID: member.WorkID,
 			ProviderTrackID: item.ProviderTrackID,
 			RecordingKey:    track.RecordingProviderKey, Medium: item.Medium - 1, Position: item.Position - 1})
 	}
-	if len(seen) != len(captured) {
-		return nil, fmt.Errorf("build matching apply snapshot: decision omits original group member")
+	if !leftover && len(seen) != len(captured) {
+		return nil, nil, fmt.Errorf("build matching apply snapshot: decision omits original group member")
 	}
 	if err := validateFolderScopedAssignmentInjectivity(seal.Target.Capture, decision, release.ID); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	var omitted []MatchingApplySnapshotOmittedMember
+	if leftover {
+		omitted = make([]MatchingApplySnapshotOmittedMember, 0, len(captured)-len(seen))
+		for memberID, member := range captured {
+			if seen[memberID] {
+				continue
+			}
+			omitted = append(omitted, MatchingApplySnapshotOmittedMember{FileMemberID: memberID, WorkID: member.WorkID})
+		}
+		sort.Slice(omitted, func(i, j int) bool {
+			return omitted[i].FileMemberID.String() < omitted[j].FileMemberID.String()
+		})
+		for index := range omitted {
+			sourceSHA, err := memberSourceHash(seal.Target.Capture, omitted[index].FileMemberID)
+			if err != nil {
+				return nil, nil, fmt.Errorf("build matching apply snapshot: original omitted member source SHA-256 is invalid: %w", err)
+			}
+			omitted[index].SourceSHA256 = sourceSHA
+		}
 	}
 	for index := range assignments {
 		sourceSHA, err := memberSourceHash(seal.Target.Capture, assignments[index].FileMemberID)
 		if err != nil {
-			return nil, fmt.Errorf("build matching apply snapshot: original member source SHA-256 is invalid: %w", err)
+			return nil, nil, fmt.Errorf("build matching apply snapshot: original member source SHA-256 is invalid: %w", err)
 		}
 		assignments[index].SourceSHA256 = sourceSHA
 	}
 	sort.Slice(assignments, func(i, j int) bool {
 		return assignments[i].FileMemberID.String() < assignments[j].FileMemberID.String()
 	})
-	return assignments, nil
+	return assignments, omitted, nil
+}
+
+// matchingDecisionCoversWholeSelectedTracklist proves that a leftover-bearing
+// decision assigns every accepted track of the selected release exactly once.
+// This distinguishes a complete edition plus extra files from a partial layout
+// that must stay in review.
+func matchingDecisionCoversWholeSelectedTracklist(decision persistedMatchingDecision, release MatchingRelease) error {
+	if release.ID == uuid.Nil || release.ProviderKey == "" || !release.Complete || len(release.Tracks) == 0 {
+		return fmt.Errorf("leftover-bearing decision requires a complete selected release tracklist")
+	}
+	tracks := make(map[uuid.UUID]struct{}, len(release.Tracks))
+	for _, track := range release.Tracks {
+		if track.ID == uuid.Nil || track.RecordingProviderKey == "" {
+			return fmt.Errorf("leftover-bearing decision requires valid selected release tracks")
+		}
+		if _, duplicate := tracks[track.ID]; duplicate {
+			return fmt.Errorf("leftover-bearing decision selected release has a duplicate track")
+		}
+		tracks[track.ID] = struct{}{}
+	}
+	assigned := make(map[uuid.UUID]struct{}, len(decision.Assignments))
+	for _, assignment := range decision.Assignments {
+		if _, ok := tracks[assignment.ProviderTrackID]; !ok {
+			return fmt.Errorf("leftover-bearing decision assigns a track outside the selected release")
+		}
+		if _, duplicate := assigned[assignment.ProviderTrackID]; duplicate {
+			return fmt.Errorf("leftover-bearing decision does not assign distinct provider track IDs")
+		}
+		assigned[assignment.ProviderTrackID] = struct{}{}
+	}
+	if len(assigned) != len(tracks) {
+		return fmt.Errorf("leftover-bearing decision must assign every selected release track exactly once")
+	}
+	return nil
 }
 
 // validateFolderScopedAssignmentInjectivity preserves the provider-position
@@ -510,15 +573,6 @@ func cloneCapturedMembers(in []MatchingAcquisitionCapturedMember) []MatchingAcqu
 		out[i].Tags = cloneRawJSON(out[i].Tags)
 	}
 	return out
-}
-
-func capturedMemberByID(members []MatchingAcquisitionCapturedMember, id uuid.UUID) *MatchingAcquisitionCapturedMember {
-	for i := range members {
-		if members[i].MemberID == id {
-			return &members[i]
-		}
-	}
-	return nil
 }
 
 func matchingApplySnapshotCaptureCovers(capture json.RawMessage, members []MatchingAcquisitionCapturedMember) bool {

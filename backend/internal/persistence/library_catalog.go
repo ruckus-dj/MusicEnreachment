@@ -150,14 +150,18 @@ type LibraryCatalogPosition struct {
 	SourceVariantCount int                           `json:"source_variant_count" bun:"-"`
 	// AvailableSourceVariantCount is optional because the shared position shape
 	// is also used where the caller does not observe source variants.
-	AvailableSourceVariantCount *int                         `json:"available_source_variant_count" bun:"-"`
-	SelectedMediaVariantID      *uuid.UUID                   `json:"selected_media_variant_id" bun:"-"`
-	Publication                 *LibraryCatalogPublication   `json:"publication" bun:"-"`
-	RecordingProviderLinks      []LibraryCatalogProviderLink `json:"recording_provider_links" bun:"-"`
-	AudioAvailable              bool                         `json:"audio_available" bun:"audio_available"`
-	ReleaseID                   uuid.UUID                    `json:"-" bun:"release_id"`
-	ReleaseTitle                string                       `json:"-" bun:"release_title"`
-	Total                       int                          `json:"-" bun:"total"`
+	AvailableSourceVariantCount *int       `json:"available_source_variant_count" bun:"-"`
+	SelectedMediaVariantID      *uuid.UUID `json:"selected_media_variant_id" bun:"-"`
+	// SelectedSourceLocations carries the stored locations of the selected
+	// source for callers decoding its fresh probe observation. It is internal
+	// and never serialized.
+	SelectedSourceLocations []LibrarySourceLocationDetail `json:"-" bun:"-"`
+	Publication             *LibraryCatalogPublication    `json:"publication" bun:"-"`
+	RecordingProviderLinks  []LibraryCatalogProviderLink  `json:"recording_provider_links" bun:"-"`
+	AudioAvailable          bool                          `json:"audio_available" bun:"audio_available"`
+	ReleaseID               uuid.UUID                     `json:"-" bun:"release_id"`
+	ReleaseTitle            string                        `json:"-" bun:"release_title"`
+	Total                   int                           `json:"-" bun:"total"`
 }
 
 type LibraryCatalogArtistPage struct {
@@ -426,6 +430,8 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 			for i := range rows {
 				positionIndex[rows[i].ID] = i
 			}
+			selectedVariantIDs := make([]uuid.UUID, 0, len(data))
+			seenSelected := make(map[uuid.UUID]struct{}, len(data))
 			for _, value := range data {
 				i, ok := positionIndex[value.PositionID]
 				if !ok {
@@ -451,6 +457,12 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 					rows[i].AvailableSourceVariantCount = &count
 				}
 				rows[i].SelectedMediaVariantID = value.SelectedID
+				if value.SelectedID != nil {
+					if _, exists := seenSelected[*value.SelectedID]; !exists {
+						seenSelected[*value.SelectedID] = struct{}{}
+						selectedVariantIDs = append(selectedVariantIDs, *value.SelectedID)
+					}
+				}
 				if len(value.Publication) > 0 && string(value.Publication) != "null" {
 					var publication LibraryCatalogPublication
 					if err := json.Unmarshal(value.Publication, &publication); err != nil {
@@ -458,6 +470,16 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 					}
 					rows[i].Publication = &publication
 				}
+			}
+			locationsByVariant, err := readLibrarySourceLocations(ctx, tx, selectedVariantIDs, selectedVariantIDs)
+			if err != nil {
+				return err
+			}
+			for i := range rows {
+				if rows[i].SelectedMediaVariantID == nil {
+					continue
+				}
+				rows[i].SelectedSourceLocations = locationsByVariant[*rows[i].SelectedMediaVariantID]
 			}
 		}
 		if err := enrichLibraryCatalogPositionProvider(ctx, tx, rows); err != nil {

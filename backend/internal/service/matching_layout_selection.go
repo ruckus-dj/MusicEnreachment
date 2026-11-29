@@ -37,6 +37,10 @@ type MatchingLayoutSelection struct {
 	Choices   map[string]string             `json:"choices,omitempty"`
 	Score     float64                       `json:"score"`
 	Reason    string                        `json:"reason,omitempty"`
+	// FullEdition reports that every known position of the selected edition was
+	// covered. Choices may then omit source files, which the caller may split
+	// into a separate incoming group. It is false for the all-members fallback.
+	FullEdition bool `json:"full_edition,omitempty"`
 
 	// exactScore is the unrounded pair sum already proved by the solver. It is
 	// retained only for same-package policy comparisons and is never persisted,

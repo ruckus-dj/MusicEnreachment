@@ -46,4 +46,18 @@ func TestDecodeMatchingDecisionRejectsUnsupportedOrInvalidRecords(t *testing.T) 
 	if err := decode(string(duplicateJSON)); err == nil {
 		t.Fatal("duplicate file member was accepted")
 	}
+	leftover := valid
+	leftover.SplitLeftovers = true
+	leftoverJSON, _ := json.Marshal(leftover)
+	if _, err := DecodeMatchingDecision(json.RawMessage(`{"evaluation_decision":` + string(leftoverJSON) + `}`)); err != nil {
+		t.Fatalf("decode leftover split decision: %v", err)
+	}
+	unauthorized := valid
+	unauthorized.Outcome = MatchingDecisionOutcomeTie
+	unauthorized.Assignments = nil
+	unauthorized.SplitLeftovers = true
+	unauthorizedJSON, _ := json.Marshal(unauthorized)
+	if err := decode(string(unauthorizedJSON)); err == nil {
+		t.Fatal("leftover split without a unique selected release was accepted")
+	}
 }

@@ -853,14 +853,25 @@ func evaluateMatchingGroup(
 	}
 	inputs := make([]MatchingInput, 0)
 	if snapshot.layoutThreshold != nil {
-		stage, err := calculateMatchingLayoutStage(
-			ctx, allCaptures, providerKeys, filtered.Releases, *snapshot.layoutThreshold,
-			func() ([]MatchingInput, error) {
-				var err error
-				inputs, err = BuildLayoutMatchingInputs(allCaptures, filtered, searchKeys, snapshot.acoustIDScores)
-				return inputs, err
-			},
-		)
+		score := func() ([]MatchingInput, error) {
+			var err error
+			inputs, err = BuildLayoutMatchingInputs(allCaptures, filtered, searchKeys, snapshot.acoustIDScores)
+			return inputs, err
+		}
+		var stage MatchingLayoutStage
+		var err error
+		if snapshot.TargetFenceVersion == 2 {
+			// Only the modern accepted-artist target carries the full capture
+			// needed to authorize a leftover subset. Legacy and fallback flows
+			// keep the unchanged all-members layout selector.
+			stage, err = calculateIncomingMatchingLayoutStage(
+				ctx, allCaptures, providerKeys, filtered.Releases, *snapshot.layoutThreshold, score,
+			)
+		} else {
+			stage, err = calculateMatchingLayoutStage(
+				ctx, allCaptures, providerKeys, filtered.Releases, *snapshot.layoutThreshold, score,
+			)
+		}
 		if err != nil {
 			return persistence.IncomingMatchEvaluation{}, "", "", err
 		}
@@ -966,9 +977,21 @@ func renderMatchingGroupResult(
 		}
 	}
 	decisionAssignments := make([]MatchingDecisionAssignment, 0)
+	splitLeftovers := false
 	if layout != nil && decisionOutcome == MatchingDecisionOutcomeUnique {
 		decisionAssignments = matchingLayoutReviewAssignments(snapshot.Provider.Releases, *layout)
-		if len(decisionAssignments) != len(members) {
+		if layout.SplitLeftovers {
+			// The incoming full-edition pass proved exact track coverage by
+			// selection. Keep the historical all-member fence for every other
+			// result and re-prove the subset before persisting it.
+			if len(decisionAssignments) >= len(members) {
+				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("leftover layout split must assign a proper subset of the group")
+			}
+			if err := matchingLayoutAssignmentsCoverSelectedTracklist(snapshot.Provider.Releases, *layout, decisionAssignments); err != nil {
+				return persistence.IncomingMatchEvaluation{}, "", "", err
+			}
+			splitLeftovers = true
+		} else if len(decisionAssignments) != len(members) {
 			return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("layout assignment does not cover every group member")
 		}
 	} else if decisionOutcome == MatchingDecisionOutcomeUnique && assignment.Unique {
@@ -1026,6 +1049,7 @@ func renderMatchingGroupResult(
 	evaluationDecision := MatchingEvaluationDecision{
 		Version: matchingDecisionVersion, GroupID: group.ID, PolicyVersion: MatchingPolicyVersion,
 		Outcome: decisionOutcome, SelectedRelease: selectedReleaseIdentity, Assignments: decisionAssignments,
+		SplitLeftovers: splitLeftovers,
 	}
 
 	groupEval := persistence.IncomingMatchGroupEvaluation{GroupID: group.ID, GroupRevision: group.Revision, Members: members}
@@ -1184,6 +1208,37 @@ func matchingLayoutReviewAssignments(releases []persistence.MatchingRelease, lay
 		})
 	}
 	return assignments
+}
+
+// matchingLayoutAssignmentsCoverSelectedTracklist re-proves a leftover subset at
+// the renderer fence: the selected release must be present, non-empty, and every
+// one of its positions must appear in the decision assignments exactly once.
+func matchingLayoutAssignmentsCoverSelectedTracklist(
+	releases []persistence.MatchingRelease, layout MatchingLayoutStage, assignments []MatchingDecisionAssignment,
+) error {
+	var selected *persistence.MatchingRelease
+	for index := range releases {
+		if releases[index].ProviderKey == layout.Decision.ReleaseID {
+			selected = &releases[index]
+			break
+		}
+	}
+	if selected == nil || len(selected.Tracks) == 0 || len(assignments) != len(selected.Tracks) {
+		return fmt.Errorf("leftover layout split does not name every selected provider track exactly once")
+	}
+	assigned := make(map[uuid.UUID]bool, len(assignments))
+	for _, assignment := range assignments {
+		if assignment.ProviderTrackID == uuid.Nil || assigned[assignment.ProviderTrackID] {
+			return fmt.Errorf("leftover layout split assigns a provider track more than once")
+		}
+		assigned[assignment.ProviderTrackID] = true
+	}
+	for _, track := range selected.Tracks {
+		if track.ID == uuid.Nil || !assigned[track.ID] {
+			return fmt.Errorf("leftover layout split leaves a selected provider track unassigned")
+		}
+	}
+	return nil
 }
 
 // makeMatchingReviewProposal snapshots every group-scoped release layout and saved

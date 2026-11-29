@@ -31,6 +31,11 @@ type MatchingEvaluationDecision struct {
 	Outcome         MatchingEvaluationDecisionOutcome `json:"outcome"`
 	SelectedRelease *MatchingDecisionSelectedRelease  `json:"selected_release,omitempty"`
 	Assignments     []MatchingDecisionAssignment      `json:"assignments"`
+	// SplitLeftovers authorizes materialization of a selected full edition that
+	// leaves captured ready members unassigned. It is set only when the
+	// selection proved exact coverage of the selected release's every position,
+	// and the omitted members become a separate review group.
+	SplitLeftovers bool `json:"split_leftovers,omitempty"`
 }
 
 type MatchingDecisionSelectedRelease struct {
@@ -90,6 +95,11 @@ func validateMatchingEvaluationDecision(decision MatchingEvaluationDecision) err
 	}
 	if decision.Outcome == MatchingDecisionOutcomeUnique && (decision.SelectedRelease == nil || len(decision.Assignments) == 0) {
 		return fmt.Errorf("decode matching evaluation decision: unique outcome requires selected release assignments")
+	}
+	if decision.SplitLeftovers {
+		if decision.Outcome != MatchingDecisionOutcomeUnique || decision.SelectedRelease == nil || len(decision.Assignments) == 0 {
+			return fmt.Errorf("decode matching evaluation decision: leftover split requires a unique selected release")
+		}
 	}
 	seen := make(map[uuid.UUID]struct{}, len(decision.Assignments))
 	for _, assignment := range decision.Assignments {

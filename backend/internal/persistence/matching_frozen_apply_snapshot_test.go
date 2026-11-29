@@ -113,6 +113,48 @@ func TestMatchingApplyInputSnapshotV2RejectsTamperedAuthorityBindings(t *testing
 	}
 }
 
+func TestMatchingApplyInputSnapshotV2RequiresExplicitLeftoverSplit(t *testing.T) {
+	seal, context, decision, release := matchingApplyLeftoverFixture()
+	withoutFlag := decision
+	withoutFlag.SplitLeftovers = false
+	sealApplyFixtureDecision(&seal, withoutFlag)
+	if _, _, err := BuildMatchingApplyInputSnapshotV2(seal, context, "eval-rev", withoutFlag); err == nil {
+		t.Fatal("proper subset without explicit split authorization was accepted")
+	}
+	snapshot, _, err := BuildMatchingApplyInputSnapshotV2(seal, context, "eval-rev", decision)
+	if err != nil {
+		t.Fatalf("explicitly authorized album leftover was rejected: %v", err)
+	}
+	if len(snapshot.Omitted) != 1 || snapshot.Omitted[0].FileMemberID != seal.CapturedMetadata[2].MemberID {
+		t.Fatalf("leftover omitted set = %+v, want member %s", snapshot.Omitted, seal.CapturedMetadata[2].MemberID)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*MatchingRelease)
+	}{
+		{"single", func(value *MatchingRelease) {
+			value.Fields = json.RawMessage(`{"title":"A","release-group":{"primary-type":"Single"}}`)
+		}},
+		{"unknown primary type", func(value *MatchingRelease) {
+			value.Fields = json.RawMessage(`{"title":"A"}`)
+		}},
+		{"one position", func(value *MatchingRelease) {
+			value.Tracks = value.Tracks[:1]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutatedSeal, mutatedContext := seal, context
+			mutated := release
+			mutated.Tracks = append([]MatchingReleaseTrack(nil), release.Tracks...)
+			tc.mutate(&mutated)
+			setMatchingApplySnapshotAcceptedRelease(&mutatedSeal, &mutatedContext, mutated)
+			if _, _, err := BuildMatchingApplyInputSnapshotV2(mutatedSeal, mutatedContext, "eval-rev", decision); err == nil {
+				t.Fatalf("%s release authorized a leftover split", tc.name)
+			}
+		})
+	}
+}
+
 func TestMatchingApplyInputSnapshotV2RejectsInvalidDecisionAssignments(t *testing.T) {
 	seal, context, decision, release, _ := matchingApplySnapshotFixture()
 	projection := ProviderMatchingSnapshot{Source: ProviderSource{ID: seal.SourceID, ProviderID: seal.ProviderID, Endpoint: seal.Endpoint, ConfigurationIdentity: seal.RunProviderConfiguration}, Releases: []MatchingRelease{release}}
@@ -131,11 +173,6 @@ func TestMatchingApplyInputSnapshotV2RejectsInvalidDecisionAssignments(t *testin
 	if _, _, err := BuildMatchingApplyInputSnapshotV2(seal, context, "eval-rev", foreign); err == nil {
 		t.Fatal("foreign member assignment was accepted")
 	}
-	partial := decision
-	partial.Assignments = partial.Assignments[:1]
-	if _, _, err := BuildMatchingApplyInputSnapshotV2(seal, context, "eval-rev", partial); err == nil {
-		t.Fatal("partial group was accepted")
-	}
 	wrongLayout := decision
 	wrongLayout.Assignments = slices.Clone(decision.Assignments)
 	wrongLayout.Assignments[0].Position = 2
@@ -153,7 +190,7 @@ func TestMatchingApplyInputSnapshotV2RejectsInvalidDecisionAssignments(t *testin
 func TestSnapshotAssignmentsEnforcesFolderScopedInjectivity(t *testing.T) {
 	seal, _, decision, release, _ := matchingApplySnapshotFixture()
 	originalCapture := append(json.RawMessage(nil), seal.Target.Capture...)
-	if _, err := snapshotAssignments(seal, release, decision); err != nil {
+	if _, _, err := snapshotAssignments(seal, release, decision); err != nil {
 		t.Fatalf("same provider position in distinct folders should be allowed: %v", err)
 	}
 
@@ -203,7 +240,7 @@ func TestSnapshotAssignmentsEnforcesFolderScopedInjectivity(t *testing.T) {
 			defer func() { _ = json.Unmarshal(original, &target) }()
 			tc.mutate()
 			seal.Target.Capture = testJSON(target)
-			_, err := snapshotAssignments(seal, release, decision)
+			_, _, err := snapshotAssignments(seal, release, decision)
 			if (err != nil) != tc.wantError {
 				t.Fatalf("snapshotAssignments error = %v, wantError %v", err, tc.wantError)
 			}
@@ -216,12 +253,12 @@ func TestSnapshotAssignmentsEnforcesFolderScopedInjectivity(t *testing.T) {
 	extraTrack.ID = uuid.New()
 	extraTrack.Position = 1
 	release.Tracks = append(release.Tracks, extraTrack)
-	if _, err := snapshotAssignments(seal, release, decision); err != nil {
+	if _, _, err := snapshotAssignments(seal, release, decision); err != nil {
 		t.Fatalf("unused provider track should not require assignment: %v", err)
 	}
-	if _, err := snapshotAssignments(seal, release, persistedMatchingDecision{GroupID: decision.GroupID, PolicyVersion: decision.PolicyVersion,
-		SelectedRelease: decision.SelectedRelease, Assignments: decision.Assignments[:1]}); err == nil {
-		t.Fatal("missing group member assignment was accepted")
+	if _, _, err := snapshotAssignments(seal, release, persistedMatchingDecision{GroupID: decision.GroupID, PolicyVersion: decision.PolicyVersion,
+		SelectedRelease: decision.SelectedRelease, Assignments: decision.Assignments[:1], SplitLeftovers: true}); err == nil {
+		t.Fatal("missing complete selected tracklist was accepted as leftover")
 	}
 }
 
@@ -263,11 +300,71 @@ func TestMatchingApplySnapshotAllowsMissingSourceSHAAndBindsPresentSHA(t *testin
 	}
 }
 
+// matchingApplyLeftoverFixture accepts an Album with two positions and three
+// captured ready members: two assignments cover the tracklist, one member is the
+// provable leftover.
+func matchingApplyLeftoverFixture() (MatchingFallbackSealAuthority, MatchingFallbackCalculationContext, persistedMatchingDecision, MatchingRelease) {
+	seal, context, decision, release, _ := matchingApplySnapshotFixture()
+	memberC, workC := uuid.New(), uuid.New()
+	var capture struct {
+		SchemaVersion int               `json:"schema_version"`
+		GroupID       uuid.UUID         `json:"group_id"`
+		Members       []json.RawMessage `json:"members"`
+	}
+	if err := json.Unmarshal(seal.Target.Capture, &capture); err != nil {
+		panic(err)
+	}
+	capture.Members = append(capture.Members, testJSON(struct {
+		VariantID    uuid.UUID `json:"variant_id"`
+		SourceSHA256 string    `json:"source_sha256"`
+		Locations    []struct {
+			RootID       uuid.UUID `json:"root_id"`
+			RelativePath string    `json:"relative_path"`
+		} `json:"locations"`
+	}{VariantID: memberC, SourceSHA256: strings.Repeat("34", 32), Locations: []struct {
+		RootID       uuid.UUID `json:"root_id"`
+		RelativePath string    `json:"relative_path"`
+	}{{RootID: uuid.New(), RelativePath: "three/track.flac"}}}))
+	seal.Target.Capture = testJSON(capture)
+	seal.CapturedMetadata = append(seal.CapturedMetadata, MatchingAcquisitionCapturedMember{MemberID: memberC, WorkID: workC, Tags: json.RawMessage(`{}`)})
+	second := release.Tracks[0]
+	second.ID = uuid.New()
+	second.Position = 1
+	second.RecordingProviderKey = "recording-b"
+	second.RecordingTitle = "Track B"
+	release.Tracks = append(release.Tracks, second)
+	release.Fields = json.RawMessage(`{"title":"A","release-group":{"primary-type":"Album"}}`)
+	release.Complete = true
+	decision.SelectedRelease.ProviderReleaseID = release.ID
+	decision.SelectedRelease.ProviderReleaseKey = release.ProviderKey
+	decision.Assignments = []FrozenMatchingAssignment{
+		{FileMemberID: seal.CapturedMetadata[0].MemberID, ProviderTrackID: release.Tracks[0].ID, Medium: 1, Position: 1},
+		{FileMemberID: seal.CapturedMetadata[1].MemberID, ProviderTrackID: second.ID, Medium: 1, Position: 2},
+	}
+	decision.SplitLeftovers = true
+	sealApplyFixtureDecision(&seal, decision)
+	setMatchingApplySnapshotAcceptedRelease(&seal, &context, release)
+	return seal, context, decision, release
+}
+
+func setMatchingApplySnapshotAcceptedRelease(seal *MatchingFallbackSealAuthority, context *MatchingFallbackCalculationContext, release MatchingRelease) {
+	projection := ProviderMatchingSnapshot{
+		Source:   ProviderSource{ID: seal.SourceID, ProviderID: seal.ProviderID, Endpoint: seal.Endpoint, ConfigurationIdentity: seal.RunProviderConfiguration},
+		Releases: []MatchingRelease{release},
+	}
+	context.LookupReceipts[0].AcceptedProjection = testJSON(projection)
+	context.LookupReceipts[0].ProjectionSHA256 = testDigest(context.LookupReceipts[0].AcceptedProjection)
+	context.Lookups[0].ReleaseID = release.ProviderKey
+	context.Lookups[0].CacheKey = "release-lookup:" + release.ProviderKey
+	context.LookupReceipts[0].CacheKey = context.Lookups[0].CacheKey
+	seal.FullEvaluationContext = testJSON(*context)
+}
+
 func matchingApplySnapshotFixture() (MatchingFallbackSealAuthority, MatchingFallbackCalculationContext, persistedMatchingDecision, MatchingRelease, MatchingRelease) {
 	runID, groupID, sourceID, providerID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	memberA, memberB, workA, workB, trackA, trackB := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	releaseA := MatchingRelease{ID: uuid.New(), ProviderKey: "release-a", Name: "A", Fields: json.RawMessage(`{"title":"A"}`), FieldEvidence: map[string]ProviderFieldEvidence{}, Tracks: []MatchingReleaseTrack{{ID: trackA, Medium: 0, Position: 0, RecordingProviderKey: "recording-a", RecordingTitle: "Track A"}}}
-	releaseB := MatchingRelease{ID: uuid.New(), ProviderKey: "release-b", Name: "B", Fields: json.RawMessage(`{"title":"B"}`), FieldEvidence: map[string]ProviderFieldEvidence{}, Tracks: []MatchingReleaseTrack{{ID: trackB, Medium: 0, Position: 0, RecordingProviderKey: "recording-b", RecordingTitle: "Track B"}}}
+	releaseA := MatchingRelease{ID: uuid.New(), ProviderKey: "release-a", Name: "A", Complete: true, Fields: json.RawMessage(`{"title":"A"}`), FieldEvidence: map[string]ProviderFieldEvidence{}, Tracks: []MatchingReleaseTrack{{ID: trackA, Medium: 0, Position: 0, RecordingProviderKey: "recording-a", RecordingTitle: "Track A"}}}
+	releaseB := MatchingRelease{ID: uuid.New(), ProviderKey: "release-b", Name: "B", Complete: true, Fields: json.RawMessage(`{"title":"B"}`), FieldEvidence: map[string]ProviderFieldEvidence{}, Tracks: []MatchingReleaseTrack{{ID: trackB, Medium: 0, Position: 0, RecordingProviderKey: "recording-b", RecordingTitle: "Track B"}}}
 	seal := MatchingFallbackSealAuthority{SchemaVersion: MatchingFrozenAuthorityVersion, Disposition: "qualified", RunID: runID, WaitRevision: 5,
 		Intent:           MatchingAcquisitionIntent{SchemaVersion: matchingAutomaticFallbackAcquisitionIntentVersion, PolicyVersion: matchingpolicy.CurrentVersion},
 		Target:           MatchingRunFenceSnapshot{Version: 2, GroupID: groupID, GroupRevision: "group-rev", CaptureDigest: strings.Repeat("a", 64), Capture: json.RawMessage(`{"schema_version":2,"group_id":"` + groupID.String() + `","members":[{"variant_id":"` + memberA.String() + `","source_sha256":"` + strings.Repeat("12", 32) + `","locations":[{"root_id":"` + uuid.NewString() + `","relative_path":"one/track.flac"}]},{"variant_id":"` + memberB.String() + `","source_sha256":"` + strings.Repeat("12", 32) + `","locations":[{"root_id":"` + uuid.NewString() + `","relative_path":"two/track.flac"}]}]}`)},

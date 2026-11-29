@@ -207,10 +207,10 @@ it("saves combined artist metadata in one patch while keeping the artist release
               provider_links: [],
               cover: null,
               counts: {
-                position_count: 2,
-                published_position_count: 1,
+                position_count: 3,
+                published_position_count: 2,
                 available_position_count: 1,
-                provider_position_count: 2,
+                provider_position_count: 3,
               },
             },
           },
@@ -221,8 +221,8 @@ it("saves combined artist metadata in one patch while keeping the artist release
         summary: {
           artist_count: 1,
           release_count: 1,
-          position_count: 2,
-          published_position_count: 1,
+          position_count: 3,
+          published_position_count: 2,
         },
       });
     }),
@@ -246,9 +246,12 @@ it("saves combined artist metadata in one patch while keeping the artist release
             publication: {
               audio: {
                 alac_capabilities_verified: false,
+                bit_depth: 16,
+                bitrate: 320000,
                 codec: "FLAC",
                 container: "flac",
                 lossless: true,
+                sample_rate: 44100,
                 stream_index: 0,
                 supported_source_container: true,
               },
@@ -260,9 +263,14 @@ it("saves combined artist metadata in one patch while keeping the artist release
             },
             recording_id: null,
             release: { id: releaseId, title: "Filtered release", artists: [] },
-            selected_media_variant_id: null,
+            selected_media_variant_id: "selected-media-variant-id",
             source_variant_count: 2,
             available_source_variant_count: 1,
+            source_audio: {
+              bits_per_sample: 24,
+              sample_rate_hz: 96000,
+              bit_rate: 2304000,
+            },
             audio_available: true,
           },
           {
@@ -282,15 +290,48 @@ it("saves combined artist metadata in one patch while keeping the artist release
             available_source_variant_count: 0,
             audio_available: false,
           },
+          {
+            id: "third-position-id",
+            title: "Published without source audio",
+            artists: [],
+            displayed_number: "2",
+            local_track_id: "third-track-id",
+            medium: 2,
+            position: 2,
+            provider_duration_ms: null,
+            publication: {
+              audio: {
+                alac_capabilities_verified: false,
+                bit_depth: 16,
+                bitrate: 320000,
+                codec: "MP3",
+                container: "mp3",
+                lossless: false,
+                sample_rate: 44100,
+                stream_index: 0,
+                supported_source_container: true,
+              },
+              epoch: "test-epoch",
+              generation: "test-generation",
+              matching_confidence: null,
+              relative_path: "artist/release/2.mp3",
+              validated_at: "2026-11-22T12:00:00Z",
+            },
+            recording_id: null,
+            release: { id: releaseId, title: "Filtered release", artists: [] },
+            selected_media_variant_id: "selected-media-variant-id",
+            source_variant_count: 4,
+            audio_available: true,
+          },
         ],
-        total: 2,
+        total: 3,
         limit: 50,
         offset: 0,
         summary: {
           artist_count: 1,
           release_count: 1,
-          position_count: 2,
-          published_position_count: 1,
+          position_count: 3,
+          published_position_count: 2,
         },
       });
     }),
@@ -360,13 +401,26 @@ it("saves combined artist metadata in one patch while keeping the artist release
   expect(within(row).getByText("3:03", { exact: true })).toBeVisible();
   const cells = within(row).getAllByRole("cell");
   expect(cells[0]).toHaveTextContent(/^1\.1$/);
-  expect(cells[2]).toHaveTextContent(/^—$/);
+  expect(cells[2]).toHaveTextContent("24 bit · 96 kHz · 2304000 bit/s");
   expect(within(cells[3]).getByText("1/2")).toBeVisible();
   expect(cells[4]).toHaveTextContent(/^flac · FLAC$/);
   expect(within(row).queryByRole("checkbox")).not.toBeInTheDocument();
+  const missingRow = within(tracks).getByRole("row", {
+    name: /2\.1 Other medium/,
+  });
+  expect(missingRow).toHaveTextContent("Not published");
+  expect(within(missingRow).getAllByRole("cell")[2]).toHaveTextContent(/^—$/);
+  const publishedWithoutSourceAudio = within(tracks).getByRole("row", {
+    name: /2\.2 Published without source audio/,
+  });
+  const publishedWithoutSourceAudioCells = within(
+    publishedWithoutSourceAudio,
+  ).getAllByRole("cell");
+  expect(publishedWithoutSourceAudioCells[2]).toHaveTextContent(/^—$/);
   expect(
-    within(tracks).getByRole("row", { name: /2\.1 Other medium/ }),
-  ).toHaveTextContent("Not published");
+    within(publishedWithoutSourceAudioCells[3]).getByText("—/4"),
+  ).toBeVisible();
+  expect(publishedWithoutSourceAudioCells[4]).toHaveTextContent(/^mp3 · MP3$/);
 });
 
 it("binds the exact artist portrait and MusicBrainz object links", async () => {

@@ -23,6 +23,10 @@ const (
 	// MaxLibraryArtistPhotoDimension bounds both stored thumbnail axes. The
 	// provider is asked for a 330-pixel tile; 400 also covers a small original.
 	MaxLibraryArtistPhotoDimension = 400
+	// MaxLibraryArtistPhotoOriginalBytes bounds the optional original artist
+	// image stored beside the thumbnail. It is large enough for a provider
+	// original but still a defensive cap on one row.
+	MaxLibraryArtistPhotoOriginalBytes = 16 << 20
 )
 
 var ErrLibraryArtistPhotoNotFound = errors.New("library artist photo not found")
@@ -45,38 +49,58 @@ type LibraryArtistPhotoRecord struct {
 	SizeBytes      int64
 	Width          int
 	Height         int
-	FetchedAt      time.Time
+	// OriginalData and OriginalMIME carry the provider original when one was
+	// verified. Both are empty for legacy rows and when only the thumbnail is
+	// available; reads deliberately never return the original bytes.
+	OriginalData []byte
+	OriginalMIME string
+	FetchedAt    time.Time
 }
 
 // SaveLibraryArtistPhoto validates and stores one bounded thumbnail together
-// with its verified attribution. Re-saving the same identity replaces the tile
-// and attribution atomically.
+// with its verified attribution and, when present, the provider original.
+// Re-saving the same identity replaces the tile, attribution and original
+// atomically.
 func (repository *LibraryRepository) SaveLibraryArtistPhoto(ctx context.Context, record LibraryArtistPhotoRecord) error {
 	normalized, err := validateLibraryArtistPhotoRecord(record, false)
 	if err != nil {
 		return fmt.Errorf("save library artist photo: %w", err)
 	}
+	var originalData, originalMIME, originalSHA256, originalSizeBytes any
+	if normalized.OriginalData != nil {
+		digest := sha256.Sum256(normalized.OriginalData)
+		originalData = normalized.OriginalData
+		originalMIME = normalized.OriginalMIME
+		originalSHA256 = digest[:]
+		originalSizeBytes = int64(len(normalized.OriginalData))
+	}
 	if _, err := repository.db.NewRaw(`INSERT INTO library_artist_photo
 		(config_identity, artist_mbid, image_url, source_url, author, license, license_url,
-		 image_data, image_mime, image_sha256, image_size_bytes, image_width, image_height, fetched_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+		 image_data, image_mime, image_sha256, image_size_bytes, image_width, image_height,
+		 original_data, original_mime, original_sha256, original_size_bytes, fetched_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
 		ON CONFLICT (config_identity, artist_mbid) DO UPDATE SET
 			image_url=EXCLUDED.image_url, source_url=EXCLUDED.source_url,
 			author=EXCLUDED.author, license=EXCLUDED.license, license_url=EXCLUDED.license_url,
 			image_data=EXCLUDED.image_data, image_mime=EXCLUDED.image_mime,
 			image_sha256=EXCLUDED.image_sha256, image_size_bytes=EXCLUDED.image_size_bytes,
 			image_width=EXCLUDED.image_width, image_height=EXCLUDED.image_height,
+			original_data=EXCLUDED.original_data, original_mime=EXCLUDED.original_mime,
+			original_sha256=EXCLUDED.original_sha256, original_size_bytes=EXCLUDED.original_size_bytes,
 			fetched_at=EXCLUDED.fetched_at, updated_at=now()`,
 		normalized.ConfigIdentity, normalized.ArtistMBID, normalized.ImageURL, normalized.SourceURL,
 		normalized.Author, normalized.License, normalized.LicenseURL,
 		normalized.Data, normalized.MIME, normalized.SHA256, normalized.SizeBytes,
-		normalized.Width, normalized.Height, normalized.FetchedAt).Exec(ctx); err != nil {
+		normalized.Width, normalized.Height, originalData, originalMIME, originalSHA256,
+		originalSizeBytes, normalized.FetchedAt).Exec(ctx); err != nil {
 		return fmt.Errorf("save library artist photo: %w", err)
 	}
 	return nil
 }
 
 // ReadLibraryArtistPhoto returns one stored photo by exact provider identity.
+// It selects only the bounded thumbnail columns, so legacy rows and rows with
+// an original are both served from the same thumbnail path.
 func (repository *LibraryRepository) ReadLibraryArtistPhoto(ctx context.Context, configIdentity, artistMBID string) (LibraryArtistPhotoRecord, error) {
 	identity, err := canonicalArtistPhotoConfigIdentity(configIdentity)
 	if err != nil {
@@ -152,10 +176,8 @@ func validateLibraryArtistPhotoRecord(record LibraryArtistPhotoRecord, verifyDig
 	if record.LicenseURL != nil && !ok {
 		return LibraryArtistPhotoRecord{}, errors.New("license URL is invalid")
 	}
-	mime := strings.ToLower(strings.TrimSpace(record.MIME))
-	switch mime {
-	case "image/png", "image/jpeg", "image/webp", "image/gif":
-	default:
+	mime, ok := canonicalArtistPhotoMIME(record.MIME)
+	if !ok {
 		return LibraryArtistPhotoRecord{}, errors.New("image MIME type is unsupported")
 	}
 	if len(record.Data) == 0 || len(record.Data) > MaxLibraryArtistPhotoBytes {
@@ -164,6 +186,10 @@ func validateLibraryArtistPhotoRecord(record LibraryArtistPhotoRecord, verifyDig
 	if record.Width <= 0 || record.Height <= 0 ||
 		record.Width > MaxLibraryArtistPhotoDimension || record.Height > MaxLibraryArtistPhotoDimension {
 		return LibraryArtistPhotoRecord{}, errors.New("image dimensions are unsupported")
+	}
+	originalMIME, hasOriginal, err := validateLibraryArtistPhotoOriginal(record.OriginalData, record.OriginalMIME)
+	if err != nil {
+		return LibraryArtistPhotoRecord{}, err
 	}
 	digest := sha256.Sum256(record.Data)
 	if verifyDigest {
@@ -184,10 +210,68 @@ func validateLibraryArtistPhotoRecord(record LibraryArtistPhotoRecord, verifyDig
 	normalized.MIME = mime
 	normalized.SHA256 = digest[:]
 	normalized.SizeBytes = int64(len(record.Data))
+	normalized.OriginalData = nil
+	normalized.OriginalMIME = ""
+	if hasOriginal {
+		normalized.OriginalData = record.OriginalData
+		normalized.OriginalMIME = originalMIME
+	}
 	if normalized.FetchedAt.IsZero() {
 		normalized.FetchedAt = time.Now().UTC()
 	}
 	return normalized, nil
+}
+
+// validateLibraryArtistPhotoOriginal accepts the legacy/thumbnail-only state
+// (both fields empty) or a complete original envelope under the same MIME
+// allowlist and 16 MiB cap as the rest of the photo storage.
+func validateLibraryArtistPhotoOriginal(data []byte, mime string) (string, bool, error) {
+	canonicalMIME := strings.ToLower(strings.TrimSpace(mime))
+	if len(data) == 0 && canonicalMIME == "" {
+		return "", false, nil
+	}
+	if len(data) == 0 || canonicalMIME == "" {
+		return "", false, errors.New("original image is incomplete")
+	}
+	if len(data) > MaxLibraryArtistPhotoOriginalBytes {
+		return "", false, errors.New("original image size is unsupported")
+	}
+	canonicalMIME, ok := canonicalArtistPhotoMIME(canonicalMIME)
+	if !ok {
+		return "", false, errors.New("original image MIME type is unsupported")
+	}
+	if !validArtistPhotoOriginalEnvelope(canonicalMIME, data) {
+		return "", false, errors.New("original image envelope is invalid")
+	}
+	return canonicalMIME, true, nil
+}
+
+func canonicalArtistPhotoMIME(value string) (string, bool) {
+	mime := strings.ToLower(strings.TrimSpace(value))
+	switch mime {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return mime, true
+	default:
+		return "", false
+	}
+}
+
+// validArtistPhotoOriginalEnvelope rejects empty or truncated signatures so a
+// corrupt original cannot be committed, without decoding the provider image in
+// the persistence layer.
+func validArtistPhotoOriginalEnvelope(mime string, data []byte) bool {
+	switch mime {
+	case "image/png":
+		return bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n"))
+	case "image/jpeg":
+		return bytes.HasPrefix(data, []byte{0xff, 0xd8, 0xff})
+	case "image/webp":
+		return len(data) >= 12 && bytes.HasPrefix(data, []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP"))
+	case "image/gif":
+		return bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a"))
+	default:
+		return false
+	}
 }
 
 func boundedArtistPhotoText(value string, limit int, required bool) (string, error) {

@@ -246,32 +246,40 @@ func releaseCoverThumbnail(ctx context.Context, data []byte) (ReleaseCoverImage,
 	if len(data) == 0 {
 		return ReleaseCoverImage{}, ErrReleaseCoverInvalid
 	}
-	tempDir, err := os.MkdirTemp("", "melotrove-cover-thumbnail-*")
+	thumbnail, err := renderArtworkThumbnail(ctx, data, releaseCoverThumbnailDimension)
 	if err != nil {
-		return ReleaseCoverImage{}, fmt.Errorf("create private release cover thumbnail directory: %w", err)
+		return ReleaseCoverImage{}, err
+	}
+	return ReleaseCoverImage{MIME: "image/png", Data: thumbnail}, nil
+}
+
+func renderArtworkThumbnail(ctx context.Context, data []byte, maxDimension int) ([]byte, error) {
+	tempDir, err := os.MkdirTemp("", "melotrove-artwork-thumbnail-*")
+	if err != nil {
+		return nil, fmt.Errorf("create private artwork thumbnail directory: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(tempDir) }()
-	input, err := os.CreateTemp(tempDir, "cover-source-*")
+	input, err := os.CreateTemp(tempDir, "artwork-source-*")
 	if err != nil {
-		return ReleaseCoverImage{}, fmt.Errorf("create private release cover thumbnail source: %w", err)
+		return nil, fmt.Errorf("create private artwork thumbnail source: %w", err)
 	}
 	inputPath := input.Name()
 	if _, err := input.Write(data); err != nil {
 		_ = input.Close()
-		return ReleaseCoverImage{}, fmt.Errorf("write private release cover thumbnail source: %w", err)
+		return nil, fmt.Errorf("write private artwork thumbnail source: %w", err)
 	}
 	if err := input.Close(); err != nil {
-		return ReleaseCoverImage{}, fmt.Errorf("close private release cover thumbnail source: %w", err)
+		return nil, fmt.Errorf("close private artwork thumbnail source: %w", err)
 	}
 	outputPath := filepath.Join(tempDir, "thumbnail.png")
-	if err := artwork.ThumbnailSized(ctx, inputPath, outputPath, releaseCoverThumbnailDimension); err != nil {
-		return ReleaseCoverImage{}, fmt.Errorf("create bounded release cover thumbnail: %w", err)
+	if err := artwork.ThumbnailSized(ctx, inputPath, outputPath, maxDimension); err != nil {
+		return nil, fmt.Errorf("create bounded artwork thumbnail: %w", err)
 	}
 	thumbnail, err := os.ReadFile(outputPath)
 	if err != nil {
-		return ReleaseCoverImage{}, fmt.Errorf("read private release cover thumbnail: %w", err)
+		return nil, fmt.Errorf("read private artwork thumbnail: %w", err)
 	}
-	return ReleaseCoverImage{MIME: "image/png", Data: thumbnail}, nil
+	return thumbnail, nil
 }
 
 func releaseCoverPreview(ctx context.Context, mime string, data []byte) (ReleaseCoverImage, error) {

@@ -11,6 +11,28 @@ import {
   trackNumberLabel,
 } from "../providers/library/catalogData";
 
+export function fixtureMatchingSources(
+  memberIds: readonly string[],
+  files: IncomingFiles,
+) {
+  return memberIds.map((id) => {
+    const file = files[id];
+    return file
+      ? {
+          id,
+          label: file.name,
+          path: file.locations?.[0]?.path || file.path,
+          fileName: file.name,
+          ...readSourceTrackOrder(file.tags),
+          detail: [file.tags.ARTIST?.[0], file.tags.TITLE?.[0]]
+            .filter(Boolean)
+            .join(" · "),
+          available: usableFile(file),
+        }
+      : { id, label: id };
+  });
+}
+
 export function fixtureMatchingBoard(
   groupId: string,
   memberIds: readonly string[],
@@ -47,24 +69,7 @@ export function fixtureMatchingBoard(
       positions,
     },
     members: memberIds,
-    sources: memberIds.flatMap((id) => {
-      const file = files[id];
-      return file
-        ? [
-            {
-              id,
-              label: file.name,
-              path: file.locations?.[0]?.path || file.path,
-              fileName: file.name,
-              ...readSourceTrackOrder(file.tags),
-              detail: [file.tags.ARTIST?.[0], file.tags.TITLE?.[0]]
-                .filter(Boolean)
-                .join(" · "),
-              available: usableFile(file),
-            },
-          ]
-        : [];
-    }),
+    sources: fixtureMatchingSources(memberIds, files),
     associations: Object.fromEntries(
       Object.entries(assignments).map(([trackId, assignment]) => [
         trackId,

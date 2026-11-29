@@ -2173,6 +2173,10 @@ CREATE TABLE public.library_artist_photo (
     image_size_bytes bigint NOT NULL,
     image_width integer NOT NULL,
     image_height integer NOT NULL,
+    original_data bytea,
+    original_mime text,
+    original_sha256 bytea,
+    original_size_bytes bigint,
     fetched_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT library_artist_photo_config_identity_check CHECK (((config_identity = btrim(config_identity)) AND (length(config_identity) > 0))),
@@ -2180,6 +2184,7 @@ CREATE TABLE public.library_artist_photo (
     CONSTRAINT library_artist_photo_image_url_check CHECK ((image_url ~ '^https://(upload|thumb)\.wikimedia\.org/wikipedia/commons/'::text)),
     CONSTRAINT library_artist_photo_license_check CHECK (((license = btrim(license)) AND (length(license) > 0))),
     CONSTRAINT library_artist_photo_license_url_check CHECK (((license_url IS NULL) OR (license_url ~ '^https://creativecommons\.org/(licenses|publicdomain)/'::text))),
+    CONSTRAINT library_artist_photo_original_check CHECK ((((original_data IS NULL) AND (original_mime IS NULL) AND (original_sha256 IS NULL) AND (original_size_bytes IS NULL)) OR ((original_data IS NOT NULL) AND (original_mime IS NOT NULL) AND (original_sha256 IS NOT NULL) AND (original_size_bytes IS NOT NULL) AND (octet_length(original_data) > 0) AND (octet_length(original_data) <= 16777216) AND (original_mime = ANY (ARRAY['image/png'::text, 'image/jpeg'::text, 'image/webp'::text, 'image/gif'::text])) AND (octet_length(original_sha256) = 32) AND (original_sha256 = sha256(original_data)) AND (original_size_bytes = octet_length(original_data))))),
     CONSTRAINT library_artist_photo_source_url_check CHECK ((source_url ~ '^https://commons\.wikimedia\.org/wiki/File:'::text))
 );
 

@@ -989,6 +989,12 @@ export interface LibraryPositionReleaseResponse {
   title: string;
 }
 
+export interface LibrarySourceAudioResponse {
+  bit_rate?: number;
+  bits_per_sample?: number;
+  sample_rate_hz?: number;
+}
+
 export interface LibraryPositionSummary {
   artists: LibraryArtistCreditResponse[];
   audio_available: boolean;
@@ -1007,6 +1013,7 @@ export interface LibraryPositionSummary {
   release: LibraryPositionReleaseResponse;
   /** @nullable */
   selected_media_variant_id: string | null;
+  source_audio?: LibrarySourceAudioResponse;
   source_variant_count: number;
   title: string;
 }
@@ -1300,12 +1307,6 @@ export interface LibraryReleaseTrackPublicationResponse {
   matching_confidence: number | null;
   relative_path: string;
   validated_at: string;
-}
-
-export interface LibrarySourceAudioResponse {
-  bit_rate?: number;
-  bits_per_sample?: number;
-  sample_rate_hz?: number;
 }
 
 export interface LibrarySourceLocationResponse {

@@ -146,6 +146,45 @@ func TestLibraryCatalogMapsPersistenceRowsToCleanServiceDTOs(t *testing.T) {
 	}
 }
 
+func TestLibraryCatalogPositionsUseSharedStoredSelectedSourceAudio(t *testing.T) {
+	audio := json.RawMessage(`{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"48000","bits_per_raw_sample":"24","bit_rate":"2304000"}]}`)
+	ambiguous := json.RawMessage(`{"format":{"format_name":"matroska"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac"},{"index":1,"codec_type":"audio","codec_name":"aac"}]}`)
+	malformed := json.RawMessage(`{`)
+	withAudio := persistence.LibraryCatalogPosition{
+		ID: uuid.New(), LocalTrackID: uuid.New(), ReleaseID: uuid.New(), ReleaseTitle: "Album", Title: "Track",
+		SelectedSourceLocations: []persistence.LibrarySourceLocationDetail{{Observation: audio}},
+	}
+	withoutObservation := persistence.LibraryCatalogPosition{
+		ID: uuid.New(), LocalTrackID: uuid.New(), ReleaseID: withAudio.ReleaseID, ReleaseTitle: "Album", Title: "No Observation",
+		SelectedSourceLocations: []persistence.LibrarySourceLocationDetail{{RootID: uuid.New()}},
+	}
+	ambiguousPosition := persistence.LibraryCatalogPosition{
+		ID: uuid.New(), LocalTrackID: uuid.New(), ReleaseID: withAudio.ReleaseID, ReleaseTitle: "Album", Title: "Ambiguous",
+		SelectedSourceLocations: []persistence.LibrarySourceLocationDetail{{Observation: ambiguous}},
+	}
+	malformedPosition := persistence.LibraryCatalogPosition{
+		ID: uuid.New(), LocalTrackID: uuid.New(), ReleaseID: withAudio.ReleaseID, ReleaseTitle: "Album", Title: "Malformed",
+		SelectedSourceLocations: []persistence.LibrarySourceLocationDetail{{Observation: malformed}},
+	}
+	repository := &libraryCatalogRepositoryFixture{positions: persistence.LibraryCatalogPositionPage{Items: []persistence.LibraryCatalogPosition{withAudio, withoutObservation, ambiguousPosition, malformedPosition}}}
+	page, err := NewLibraryCatalog(repository).Positions(context.Background(), LibraryCatalogFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 4 {
+		t.Fatalf("positions = %d, want 4", len(page.Items))
+	}
+	stored := page.Items[0].SourceAudio
+	if stored == nil || stored.BitsPerSample == nil || *stored.BitsPerSample != 24 || stored.SampleRateHz == nil || *stored.SampleRateHz != 48000 || stored.BitRate == nil || *stored.BitRate != 2304000 {
+		t.Fatalf("stored selected source audio = %+v", stored)
+	}
+	for _, item := range page.Items[1:] {
+		if item.SourceAudio != nil {
+			t.Errorf("position %q source audio = %+v, want nil", item.Title, item.SourceAudio)
+		}
+	}
+}
+
 func TestLibraryCatalogAvailabilityFiltersForwardObservedIDs(t *testing.T) {
 	id := uuid.New()
 	artistID := uuid.New()

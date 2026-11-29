@@ -10,7 +10,10 @@ import type {
 import { matchingBoardMessages } from "../../../ui/features/matching/matchingBoardMessages";
 import { matchingLinksCopy } from "../../../ui/features/matching/matchingLinksCopy";
 import { matchingMessage } from "../../../ui/features/matching/matchingWorkspaceMessages";
-import { fixtureMatchingBoard } from "../../fixtures/fixtureMatchingBoard";
+import {
+  fixtureMatchingBoard,
+  fixtureMatchingSources,
+} from "../../fixtures/fixtureMatchingBoard";
 import { useI18n } from "../demoPreferences";
 import { incomingGroupsListHref } from "../incoming/incomingGroupsRoute";
 import {
@@ -362,10 +365,7 @@ export function useMatchingScreenDemoProvider({
         sources: {
           heading: boardCopy.sourcesHeading(group.fileIds.length),
           instruction: boardCopy.sourcesInstructions,
-          members: group.fileIds.map((id) => ({
-            key: id,
-            label: files[id]?.name ?? id,
-          })),
+          members: fixtureMatchingSources(group.fileIds, files),
           emptyText: boardCopy.allAssigned,
         },
       },

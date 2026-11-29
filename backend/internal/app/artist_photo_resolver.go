@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artistphoto"
@@ -26,7 +27,7 @@ func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, provider 
 		return nil, err
 	}
 	result := &service.LibraryArtistPhoto{
-		ImageURL: photo.ImageURL, SourceURL: photo.SourceURL,
+		ImageURL: photo.ImageURL, OriginalURL: photo.OriginalURL, SourceURL: photo.SourceURL,
 		Author: photo.Author, License: photo.License,
 	}
 	if licenseURL := strings.TrimSpace(photo.LicenseURL); licenseURL != "" {
@@ -37,6 +38,17 @@ func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, provider 
 
 func (adapter libraryArtistPhotoResolver) DownloadImage(ctx context.Context, imageURL string) ([]byte, string, error) {
 	image, err := adapter.resolver.DownloadImage(ctx, imageURL)
+	if err != nil {
+		return nil, "", err
+	}
+	return image.Data, image.MIME, nil
+}
+
+func (adapter libraryArtistPhotoResolver) DownloadOriginal(ctx context.Context, imageURL string) ([]byte, string, error) {
+	image, err := adapter.resolver.DownloadOriginal(ctx, imageURL)
+	if errors.Is(err, artistphoto.ErrOriginalTooLarge) {
+		return nil, "", service.ErrArtistPhotoOriginalTooLarge
+	}
 	if err != nil {
 		return nil, "", err
 	}

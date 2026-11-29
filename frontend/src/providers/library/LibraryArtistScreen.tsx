@@ -40,6 +40,7 @@ import {
 import { LibraryArtistMetadataCard } from "./LibraryArtistMetadataCard";
 import { useLibraryArtistPhoto } from "./LibraryArtistPhotos";
 import { LibraryDeletionControl } from "./LibraryDeletionControl";
+import { libraryPositionSourceFacts } from "./libraryPositionSourceFacts";
 import {
   type LibraryRoute,
   libraryArtistRouteHref,
@@ -618,9 +619,7 @@ function ReleasePositions({
                     title: position.title,
                     href: libraryPositionHref(releaseId, position.id),
                     durationMs: position.provider_duration_ms,
-                    availableSourceCount:
-                      position.available_source_variant_count,
-                    sourceCount: position.source_variant_count,
+                    ...libraryPositionSourceFacts(position),
                     isNewRecording: !position.recording_id,
                     providerHref: musicBrainzProviderHref(
                       musicBrainzBaseURL,

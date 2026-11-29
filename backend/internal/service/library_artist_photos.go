@@ -19,6 +19,8 @@ var ErrLibraryArtistPhotoUnavailable = errors.New("library artist photo is tempo
 
 var ErrLibraryArtistPhotoNotFound = errors.New("library artist photo not found")
 
+var ErrArtistPhotoOriginalTooLarge = errors.New("artist photo original exceeds the size limit")
+
 func IsLibraryArtistPhotoUnavailable(err error) bool {
 	return errors.Is(err, ErrLibraryArtistPhotoUnavailable)
 }
@@ -31,23 +33,26 @@ const (
 	// Library artist photos are optional enrichment. Successful and absent
 	// results are cached for hours, while a transient provider failure only
 	// pauses new outbound requests briefly.
-	libraryArtistPhotoSuccessTTL    = 24 * time.Hour
-	libraryArtistPhotoNoPhotoTTL    = 6 * time.Hour
-	libraryArtistPhotoFailurePause  = time.Minute
-	libraryArtistPhotoCacheCapacity = 512
-	libraryArtistPhotoConcurrency   = 2
-	libraryArtistPhotoTimeout       = 15 * time.Second
+	libraryArtistPhotoSuccessTTL     = 24 * time.Hour
+	libraryArtistPhotoNoPhotoTTL     = 6 * time.Hour
+	libraryArtistPhotoFailurePause   = time.Minute
+	libraryArtistPhotoCacheCapacity  = 512
+	libraryArtistPhotoConcurrency    = 2
+	libraryArtistPhotoTimeout        = 15 * time.Second
+	libraryArtistPhotoTileDimension  = 330
+	libraryArtistPhotoOriginalPixels = 36_000_000
 )
 
 // LibraryArtistPhoto is the detached photo projection returned to clients. It
 // is deliberately independent of the resolver implementation so the service can
 // be tested without outbound HTTP.
 type LibraryArtistPhoto struct {
-	ImageURL   string  `json:"image_url"`
-	SourceURL  string  `json:"source_url"`
-	Author     string  `json:"author"`
-	License    string  `json:"license"`
-	LicenseURL *string `json:"license_url,omitempty"`
+	ImageURL    string  `json:"image_url"`
+	OriginalURL string  `json:"-"`
+	SourceURL   string  `json:"source_url"`
+	Author      string  `json:"author"`
+	License     string  `json:"license"`
+	LicenseURL  *string `json:"license_url,omitempty"`
 }
 
 // LibraryArtistPhotoResponse is empty when no verified photo exists. The photo
@@ -68,6 +73,12 @@ type ArtistPhotoResolver interface {
 // following an arbitrary client-supplied address.
 type ArtistPhotoImageDownloader interface {
 	DownloadImage(context.Context, string) ([]byte, string, error)
+}
+
+// ArtistPhotoOriginalDownloader fetches a bounded original from an already
+// validated provider URL. It must independently check the target again.
+type ArtistPhotoOriginalDownloader interface {
+	DownloadOriginal(context.Context, string) ([]byte, string, error)
 }
 
 // LibraryArtistPhotoImage is one durable thumbnail served from the same origin.
@@ -429,7 +440,7 @@ func (service *LibraryArtistPhotos) load(ctx context.Context, config settings.Mu
 	if err := ctx.Err(); err != nil {
 		return libraryArtistPhotoResult{err: err}
 	}
-	if photo == nil || strings.TrimSpace(photo.ImageURL) == "" {
+	if photo == nil || (strings.TrimSpace(photo.ImageURL) == "" && strings.TrimSpace(photo.OriginalURL) == "") {
 		service.cache.put(key, nil, nil, now, libraryArtistPhotoNoPhotoTTL)
 		return libraryArtistPhotoResult{}
 	}
@@ -444,44 +455,46 @@ func (service *LibraryArtistPhotos) load(ctx context.Context, config settings.Mu
 	return libraryArtistPhotoResult{photo: normalized}
 }
 
-// persist downloads the bounded provider thumbnail and records it with the
-// verified attribution under the exact MusicBrainz/config identity. A request
-// that cannot be persisted is not exposed as a photo, because the JSON contract
-// now points clients at the durable same-origin image route.
+// persist records the exact original and a bounded local tile atomically with
+// the verified attribution. If only a provider thumbnail is available, it can
+// still be stored for display. The image endpoint never serves the original.
 func (service *LibraryArtistPhotos) persist(ctx context.Context, config settings.MusicBrainzConfig, mbid string, photo *LibraryArtistPhoto) error {
 	store, ok := service.repository.(libraryArtistPhotoStore)
 	if !ok {
 		return nil
 	}
-	downloader, ok := service.resolver.(ArtistPhotoImageDownloader)
-	if !ok {
-		return nil
+	record := persistence.LibraryArtistPhotoRecord{
+		ConfigIdentity: config.Identity, ImageURL: photo.ImageURL,
+		SourceURL: photo.SourceURL, Author: photo.Author, License: photo.License,
+		LicenseURL: photo.LicenseURL,
 	}
-	data, mime, err := downloader.DownloadImage(ctx, photo.ImageURL)
+	if photo.OriginalURL != "" {
+		err := service.attachArtistPhotoOriginal(ctx, photo.OriginalURL, &record)
+		if err != nil && (!errors.Is(err, ErrArtistPhotoOriginalTooLarge) ||
+			photo.ImageURL == "" || photo.ImageURL == photo.OriginalURL) {
+			return err
+		}
+	}
+	if record.Data == nil {
+		downloader, ok := service.resolver.(ArtistPhotoImageDownloader)
+		if !ok {
+			if photo.OriginalURL != "" {
+				return ErrArtistPhotoOriginalTooLarge
+			}
+			return nil
+		}
+		data, mime, err := downloader.DownloadImage(ctx, photo.ImageURL)
+		if err != nil {
+			return fmt.Errorf("download artist photo: %w", err)
+		}
+		record.Data, record.MIME = data, strings.ToLower(strings.TrimSpace(mime))
+	}
+	width, height, err := validateArtistPhotoImage(record.Data, record.MIME, persistence.MaxLibraryArtistPhotoBytes)
 	if err != nil {
-		return fmt.Errorf("download artist photo: %w", err)
-	}
-	if len(data) == 0 || len(data) > persistence.MaxLibraryArtistPhotoBytes {
-		return errors.New("artist photo exceeds the size limit")
-	}
-	format, width, height, err := artwork.Inspect(data)
-	if err != nil {
-		return fmt.Errorf("inspect artist photo: %w", err)
+		return fmt.Errorf("validate artist photo thumbnail: %w", err)
 	}
 	if width > persistence.MaxLibraryArtistPhotoDimension || height > persistence.MaxLibraryArtistPhotoDimension {
-		return errors.New("artist photo dimensions exceed the limit")
-	}
-	mime = strings.ToLower(strings.TrimSpace(mime))
-	if mime != "image/"+format {
-		return errors.New("artist photo MIME type does not match its bytes")
-	}
-	switch mime {
-	case "image/png", "image/jpeg", "image/webp", "image/gif":
-	default:
-		return errors.New("artist photo MIME type is unsupported")
-	}
-	if err := artwork.ValidateEncoding(data, format); err != nil {
-		return fmt.Errorf("validate artist photo encoding: %w", err)
+		return errors.New("artist photo thumbnail dimensions exceed the limit")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -490,13 +503,68 @@ func (service *LibraryArtistPhotos) persist(ctx context.Context, config settings
 	if err != nil || artistMBID == uuid.Nil {
 		return errors.New("artist MBID is invalid")
 	}
-	return store.SaveLibraryArtistPhoto(ctx, persistence.LibraryArtistPhotoRecord{
-		ConfigIdentity: config.Identity, ArtistMBID: artistMBID,
-		ImageURL: photo.ImageURL, SourceURL: photo.SourceURL,
-		Author: photo.Author, License: photo.License, LicenseURL: photo.LicenseURL,
-		Data: data, MIME: mime, Width: width, Height: height,
-		FetchedAt: service.now(),
-	})
+	record.ArtistMBID, record.Width, record.Height = artistMBID, width, height
+	record.FetchedAt = service.now()
+	if err := store.SaveLibraryArtistPhoto(ctx, record); err != nil {
+		return err
+	}
+	photo.ImageURL = record.ImageURL
+	return nil
+}
+
+func (service *LibraryArtistPhotos) attachArtistPhotoOriginal(ctx context.Context, originalURL string, record *persistence.LibraryArtistPhotoRecord) error {
+	downloader, ok := service.resolver.(ArtistPhotoOriginalDownloader)
+	if !ok {
+		return errors.New("artist photo original downloader is unavailable")
+	}
+	data, mime, err := downloader.DownloadOriginal(ctx, originalURL)
+	if err != nil {
+		return fmt.Errorf("download artist photo original: %w", err)
+	}
+	if len(data) > persistence.MaxLibraryArtistPhotoOriginalBytes {
+		return ErrArtistPhotoOriginalTooLarge
+	}
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	width, height, err := validateArtistPhotoImage(data, mime, persistence.MaxLibraryArtistPhotoOriginalBytes)
+	if errors.Is(err, artwork.ErrDimensionsExceeded) {
+		return ErrArtistPhotoOriginalTooLarge
+	}
+	if err != nil {
+		return fmt.Errorf("validate artist photo original: %w", err)
+	}
+	if int64(width)*int64(height) > libraryArtistPhotoOriginalPixels {
+		return ErrArtistPhotoOriginalTooLarge
+	}
+	thumbnail, err := renderArtworkThumbnail(ctx, data, libraryArtistPhotoTileDimension)
+	if err != nil {
+		return fmt.Errorf("render artist photo thumbnail: %w", err)
+	}
+	record.OriginalData, record.OriginalMIME = data, mime
+	record.Data, record.MIME = thumbnail, "image/png"
+	record.ImageURL = originalURL
+	return nil
+}
+
+func validateArtistPhotoImage(data []byte, mime string, maxBytes int) (width, height int, err error) {
+	if len(data) == 0 || len(data) > maxBytes {
+		return 0, 0, errors.New("artist photo exceeds the size limit")
+	}
+	format, width, height, err := artwork.Inspect(data)
+	if err != nil {
+		return 0, 0, fmt.Errorf("inspect artist photo: %w", err)
+	}
+	if mime != "image/"+format {
+		return 0, 0, errors.New("artist photo MIME type does not match its bytes")
+	}
+	switch mime {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+	default:
+		return 0, 0, errors.New("artist photo MIME type is unsupported")
+	}
+	if err := artwork.ValidateEncoding(data, format); err != nil {
+		return 0, 0, fmt.Errorf("validate artist photo encoding: %w", err)
+	}
+	return width, height, nil
 }
 
 // cacheableArtistPhotoFailure stores a transient failure cooldown unless the
@@ -514,6 +582,7 @@ func normalizedLibraryArtistPhoto(photo *LibraryArtistPhoto) *LibraryArtistPhoto
 	}
 	result := *photo
 	result.ImageURL = strings.TrimSpace(result.ImageURL)
+	result.OriginalURL = strings.TrimSpace(result.OriginalURL)
 	result.SourceURL = strings.TrimSpace(result.SourceURL)
 	result.Author = strings.TrimSpace(result.Author)
 	result.License = strings.TrimSpace(result.License)

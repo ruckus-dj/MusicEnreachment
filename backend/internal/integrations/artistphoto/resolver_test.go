@@ -1,10 +1,15 @@
 package artistphoto
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -82,11 +87,12 @@ func TestResolvePrefersExplicitCommonsImageAndSanitizesAttribution(t *testing.T)
 		t.Fatal(err)
 	}
 	want := Photo{
-		ImageURL:   testOriginalImageURL,
-		SourceURL:  testSourceURL,
-		Author:     "P.B. Rage & friends from USA",
-		License:    "CC BY-SA 2.0",
-		LicenseURL: "https://creativecommons.org/licenses/by-sa/2.0",
+		ImageURL:    testOriginalImageURL,
+		OriginalURL: testOriginalImageURL,
+		SourceURL:   testSourceURL,
+		Author:      "P.B. Rage & friends from USA",
+		License:     "CC BY-SA 2.0",
+		LicenseURL:  "https://creativecommons.org/licenses/by-sa/2.0",
 	}
 	if photo == nil || *photo != want {
 		t.Fatalf("photo = %+v, want %+v", photo, want)
@@ -634,9 +640,11 @@ func TestResolveUsesBoundedOriginalWhenThumbnailIsAbsent(t *testing.T) {
 	}
 }
 
-func TestResolveRejectsUnboundedOriginalFallback(t *testing.T) {
+func TestResolveAcceptsOriginalWithoutUsableThumbnailMetadata(t *testing.T) {
+	const originalURL = "https://upload.wikimedia.org/wikipedia/commons/a/ab/Artist_photo.jpg"
 	cases := []struct {
 		name   string
+		thumb  string
 		width  int
 		height int
 	}{
@@ -644,18 +652,22 @@ func TestResolveRejectsUnboundedOriginalFallback(t *testing.T) {
 		{name: "too tall", width: 300, height: 401},
 		{name: "missing height", width: 400},
 		{name: "missing dimensions"},
+		{name: "unreported thumbnail dimensions", thumb: testImageURL, width: 1500, height: 2000},
+		{name: "invalid thumbnail URL", thumb: "https://example.org/file.jpg", width: 1500, height: 2000},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
 			api := newAPIStub(t,
 				func(w http.ResponseWriter, r *http.Request) {
 					writeJSON(w, commonsPayload(commonsFile{
-						Title:  "File:Artist_photo.jpg",
-						URL:    "https://upload.wikimedia.org/wikipedia/commons/a/ab/Artist_photo.jpg",
-						Source: testSourceURL,
-						MIME:   "image/jpeg",
-						Width:  testCase.width,
-						Height: testCase.height,
+						Title:               "File:Artist_photo.jpg",
+						URL:                 originalURL,
+						Thumb:               testCase.thumb,
+						Source:              testSourceURL,
+						MIME:                "image/jpeg",
+						Width:               testCase.width,
+						Height:              testCase.height,
+						OmitThumbDimensions: true,
 						Metadata: map[string]any{
 							"Artist":           "Author",
 							"LicenseShortName": "CC BY 4.0",
@@ -669,7 +681,7 @@ func TestResolveRejectsUnboundedOriginalFallback(t *testing.T) {
 			})
 
 			photo, err := api.resolver().Resolve(context.Background(), provider, testArtistMBID)
-			if err != nil || photo != nil {
+			if err != nil || photo == nil || photo.OriginalURL != originalURL || photo.ImageURL != originalURL {
 				t.Fatalf("photo = %+v, err = %v", photo, err)
 			}
 		})
@@ -701,6 +713,54 @@ func TestResolveAcceptsLegacyUploadThumbnailURL(t *testing.T) {
 	}
 	if photo == nil || photo.ImageURL != legacyURL {
 		t.Fatalf("photo = %+v", photo)
+	}
+}
+
+func TestResolvePreservesOriginalURLForFullResolutionPortrait(t *testing.T) {
+	const (
+		thumbURL    = "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/fa/Portrait.jpg/264px-Portrait.jpg"
+		originalURL = "https://upload.wikimedia.org/wikipedia/commons/f/fa/Portrait.jpg"
+		sourceURL   = "https://commons.wikimedia.org/wiki/File:Portrait.jpg"
+	)
+	api := newAPIStub(t,
+		func(w http.ResponseWriter, r *http.Request) {
+			if got := r.URL.Query().Get("iiurlwidth"); got != "330" {
+				t.Errorf("commons thumbnail width = %q", got)
+			}
+			writeJSON(w, commonsPayload(commonsFile{
+				Title:       "File:Portrait.jpg",
+				Thumb:       thumbURL,
+				URL:         originalURL,
+				Source:      sourceURL,
+				MIME:        "image/jpeg",
+				Width:       330,
+				Height:      413,
+				ThumbWidth:  264,
+				ThumbHeight: 330,
+				Metadata: map[string]any{
+					"Artist":           "Portrait Author",
+					"LicenseShortName": "CC BY-SA 4.0",
+				},
+			}))
+		},
+		nil,
+	)
+	provider, _ := newTestProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, musicBrainzArtist(relation("image", "https://commons.wikimedia.org/wiki/File:Portrait.jpg")))
+	})
+
+	photo, err := api.resolver().Resolve(context.Background(), provider, testArtistMBID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The reported thumbnail is 264x330, while the original is 330x413. The
+	// thumbnail remains the projection image and the original is retained for
+	// full-resolution acquisition even though it exceeds maxOriginalDimension.
+	if photo == nil || photo.ImageURL != thumbURL || photo.OriginalURL != originalURL {
+		t.Fatalf("photo = %+v", photo)
+	}
+	if photo.Author != "Portrait Author" || photo.License != "CC BY-SA 4.0" {
+		t.Fatalf("attribution = %+v", photo)
 	}
 }
 
@@ -869,10 +929,11 @@ func TestResolveRejectsInvalidMBIDWithoutRequest(t *testing.T) {
 
 func TestPhotoJSONContract(t *testing.T) {
 	data, err := json.Marshal(Photo{
-		ImageURL:  "https://upload.wikimedia.org/wikipedia/commons/a/ab/Photo.jpg",
-		SourceURL: "https://commons.wikimedia.org/wiki/File:Photo.jpg",
-		Author:    "Author",
-		License:   "CC0",
+		ImageURL:    "https://upload.wikimedia.org/wikipedia/commons/a/ab/Photo.jpg",
+		OriginalURL: "https://upload.wikimedia.org/wikipedia/commons/c/cd/Photo_full.jpg",
+		SourceURL:   "https://commons.wikimedia.org/wiki/File:Photo.jpg",
+		Author:      "Author",
+		License:     "CC0",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1065,6 +1126,8 @@ func TestDownloadImageValidatesHostBoundsAndContentType(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if _, err := resolver.DownloadImage(context.Background(), test.url); err == nil {
 				t.Fatal("download succeeded, want an error")
+			} else if errors.Is(err, ErrOriginalTooLarge) {
+				t.Fatalf("thumbnail fallback matched ErrOriginalTooLarge: %v", err)
 			}
 		})
 	}
@@ -1085,6 +1148,108 @@ func TestDownloadImageRejectsCrossHostRedirect(t *testing.T) {
 	if _, err := resolver.DownloadImage(context.Background(), server.URL+"/wikipedia/commons/thumb/a/ab/Photo.png/330px-Photo.png"); err == nil {
 		t.Fatal("cross-host redirect succeeded, want an error")
 	}
+}
+
+func TestDownloadOriginalFetchesFullResolutionOriginal(t *testing.T) {
+	portrait := portraitPNG(t, 330, 413)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wikipedia/commons/f/fa/Portrait.jpg":
+			if got := r.Header.Get("User-Agent"); got != musicbrainz.UserAgent {
+				t.Errorf("user agent = %q", got)
+			}
+			if got := r.Header.Get("Accept"); got != "image/png,image/jpeg,image/webp,image/gif" {
+				t.Errorf("accept = %q", got)
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(portrait)
+		case "/wikipedia/commons/f/fa/Wrong.png":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>"))
+		case "/wikipedia/commons/f/fa/Large.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(make([]byte, MaxOriginalBytes+1))
+		case "/wikipedia/commons/f/fa/LargeAnnounced.png":
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Content-Length", strconv.Itoa(MaxOriginalBytes+1))
+			w.WriteHeader(http.StatusOK)
+		case "/wikipedia/commons/f/fa/Empty.png":
+			w.Header().Set("Content-Type", "image/png")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	resolver := newResolver(server.Client(), "https://example.invalid/commons", "https://example.invalid/wikidata", server.Listener.Addr().String())
+
+	downloaded, err := resolver.DownloadOriginal(context.Background(), server.URL+"/wikipedia/commons/f/fa/Portrait.jpg")
+	if err != nil {
+		t.Fatalf("download original: %v", err)
+	}
+	if downloaded.MIME != "image/png" {
+		t.Fatalf("mime = %q", downloaded.MIME)
+	}
+	config, format, err := image.DecodeConfig(bytes.NewReader(downloaded.Data))
+	if err != nil {
+		t.Fatalf("decode original: %v", err)
+	}
+	if format != "png" || config.Width != 330 || config.Height != 413 {
+		t.Fatalf("original = %s %dx%d", format, config.Width, config.Height)
+	}
+
+	for _, test := range []struct {
+		name         string
+		url          string
+		wantTooLarge bool
+	}{
+		{name: "thumbnail path", url: server.URL + "/wikipedia/commons/thumb/f/fa/Portrait.jpg/264px-Portrait.jpg"},
+		{name: "remote http", url: "http://upload.wikimedia.org/wikipedia/commons/f/fa/Portrait.jpg"},
+		{name: "foreign host", url: "https://example.invalid/wikipedia/commons/f/fa/Portrait.jpg"},
+		{name: "unrelated path", url: server.URL + "/not-a-wikimedia-path.jpg"},
+		{name: "query", url: server.URL + "/wikipedia/commons/f/fa/Portrait.jpg?download=1"},
+		{name: "wrong content type", url: server.URL + "/wikipedia/commons/f/fa/Wrong.png"},
+		{name: "empty", url: server.URL + "/wikipedia/commons/f/fa/Empty.png"},
+		{name: "oversized", url: server.URL + "/wikipedia/commons/f/fa/Large.png", wantTooLarge: true},
+		{name: "announced oversized", url: server.URL + "/wikipedia/commons/f/fa/LargeAnnounced.png", wantTooLarge: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := resolver.DownloadOriginal(context.Background(), test.url)
+			if err == nil {
+				t.Fatal("download succeeded, want an error")
+			}
+			if got := errors.Is(err, ErrOriginalTooLarge); got != test.wantTooLarge {
+				t.Fatalf("ErrOriginalTooLarge = %v, want %v (err = %v)", got, test.wantTooLarge, err)
+			}
+		})
+	}
+}
+
+func TestDownloadOriginalRejectsCrossHostRedirect(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("redirected"))
+	}))
+	t.Cleanup(other.Close)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/wikipedia/commons/a/ab/Target.png", http.StatusFound)
+	}))
+	t.Cleanup(server.Close)
+	resolver := newResolver(server.Client(), "https://example.invalid/commons", "https://example.invalid/wikidata", server.Listener.Addr().String())
+
+	if _, err := resolver.DownloadOriginal(context.Background(), server.URL+"/wikipedia/commons/a/ab/Photo.png"); err == nil {
+		t.Fatal("cross-host redirect succeeded, want an error")
+	} else if errors.Is(err, ErrOriginalTooLarge) {
+		t.Fatalf("redirect failure matched ErrOriginalTooLarge: %v", err)
+	}
+}
+
+func portraitPNG(t *testing.T, width, height int) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	if err := png.Encode(&buffer, image.NewRGBA(image.Rect(0, 0, width, height))); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buffer.Bytes()
 }
 
 func newAPIStub(t *testing.T, commonsHandler, wikidataHandler http.HandlerFunc) *apiStub {

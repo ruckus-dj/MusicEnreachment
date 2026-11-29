@@ -24,7 +24,11 @@ type MatchingLayoutStage struct {
 	Decision          MatchingLayoutSelection    `json:"decision"`
 	ProviderReleaseID *uuid.UUID                 `json:"provider_release_id,omitempty"`
 	Assignments       []MatchingLayoutAssignment `json:"assignments,omitempty"`
-	ScoredPairs       int                        `json:"-"`
+	// SplitLeftovers reports that the selected full edition names every one of
+	// its positions exactly once while the group holds further source files that
+	// remain unassigned. Only the incoming two-pass selector can produce it.
+	SplitLeftovers bool `json:"split_leftovers,omitempty"`
+	ScoredPairs    int  `json:"-"`
 }
 
 type MatchingLayoutAssignment = persistence.MatchingLayoutDecisionAssignment
@@ -103,6 +107,40 @@ func calculateMatchingLayoutStage(
 	threshold float64,
 	score func() ([]MatchingInput, error),
 ) (MatchingLayoutStage, error) {
+	return calculateMatchingLayoutStageWithSelection(ctx, captures, shortlist, releases, threshold, score,
+		func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
+			return SelectMatchingLayout(ctx, input, threshold)
+		})
+}
+
+// calculateIncomingMatchingLayoutStage applies the incoming two-pass selector
+// and derives its conservative split policy from the accepted provider
+// evidence. The stage shape is shared with the recheck and Local selector.
+func calculateIncomingMatchingLayoutStage(
+	ctx context.Context,
+	captures []persistence.IncomingGroupingCapture,
+	shortlist []string,
+	releases []persistence.MatchingRelease,
+	threshold float64,
+	score func() ([]MatchingInput, error),
+) (MatchingLayoutStage, error) {
+	return calculateMatchingLayoutStageWithSelection(ctx, captures, shortlist, releases, threshold, score,
+		func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
+			return SelectIncomingMatchingLayout(ctx, input, threshold, MatchingLayoutSelectionOptions{
+				SplitEligible: matchingLayoutSplitEligible(input.ReleaseLayouts, input.Inputs),
+			})
+		})
+}
+
+func calculateMatchingLayoutStageWithSelection(
+	ctx context.Context,
+	captures []persistence.IncomingGroupingCapture,
+	shortlist []string,
+	releases []persistence.MatchingRelease,
+	threshold float64,
+	score func() ([]MatchingInput, error),
+	selectLayout func(context.Context, MatchingGroupEvaluationInput) (MatchingLayoutSelection, error),
+) (MatchingLayoutStage, error) {
 	if err := ctx.Err(); err != nil {
 		return MatchingLayoutStage{}, err
 	}
@@ -149,10 +187,10 @@ func calculateMatchingLayoutStage(
 		return MatchingLayoutStage{}, err
 	}
 	result.ScoredPairs = len(edges)
-	result.Decision, err = SelectMatchingLayout(ctx, MatchingGroupEvaluationInput{
+	result.Decision, err = selectLayout(ctx, MatchingGroupEvaluationInput{
 		Members: members, Files: view.Files, Inputs: edges, ReleaseLayouts: releases,
 		ConflictingFingerprints: conflicts,
-	}, threshold)
+	})
 	if err != nil {
 		return MatchingLayoutStage{}, err
 	}
@@ -171,15 +209,37 @@ func calculateMatchingLayoutStage(
 	}
 	result.ProviderReleaseID = &release.ID
 	result.Assignments = make([]MatchingLayoutAssignment, 0, len(members))
+	assigned := make(map[uuid.UUID]bool, len(release.Tracks))
+	duplicatePosition := false
+	leftover := false
 	for _, member := range members {
-		choice := result.Decision.Choices[member.FileMemberID.String()]
+		choice, chosen := result.Decision.Choices[member.FileMemberID.String()]
+		if !chosen {
+			// Only the incoming selector's full-edition pass may omit a source
+			// file. Every other result must assign the complete ready group.
+			if !result.Decision.FullEdition {
+				return MatchingLayoutStage{}, fmt.Errorf("selected matching layout has no provider position for file %s", member.FileMemberID)
+			}
+			leftover = true
+			continue
+		}
 		trackID := tracks[choice]
 		if trackID == uuid.Nil {
 			return MatchingLayoutStage{}, fmt.Errorf("selected matching layout has no provider position for file %s", member.FileMemberID)
 		}
+		duplicatePosition = duplicatePosition || assigned[trackID]
+		assigned[trackID] = true
 		result.Assignments = append(result.Assignments, MatchingLayoutAssignment{
 			FileMemberID: member.FileMemberID, ProviderTrackID: trackID,
 		})
+	}
+	if leftover {
+		// A proper subset is authorized only when the selection proved exact
+		// coverage: every position of the selected edition appears once.
+		if len(result.Assignments) != len(release.Tracks) || duplicatePosition || len(assigned) != len(release.Tracks) {
+			return MatchingLayoutStage{}, fmt.Errorf("selected matching layout does not cover every provider position exactly once")
+		}
+		result.SplitLeftovers = true
 	}
 	return result, nil
 }

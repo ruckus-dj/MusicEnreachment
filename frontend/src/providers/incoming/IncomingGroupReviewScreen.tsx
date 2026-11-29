@@ -1223,10 +1223,7 @@ function IncomingGroupReviewContent({
     sources: {
       heading: copy.sourceFilesHeading,
       instruction: copy.sourceInstructions,
-      members: memberIds.map((memberId, index) => ({
-        key: memberId,
-        label: fileLabel(memberId, index),
-      })),
+      members: workspaceSources,
       emptyText: copy.noFilesInGroup,
     },
   };

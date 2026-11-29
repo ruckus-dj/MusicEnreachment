@@ -63,15 +63,19 @@ var rasterExtensions = map[string]bool{
 	".gif":  true,
 }
 
-// Photo is the resolved, client-safe photograph attribution. ImageURL and
-// SourceURL are always HTTPS URLs on fixed Wikimedia hosts. Author and License
-// contain plain text only.
+// Photo is the resolved, client-safe photograph attribution. ImageURL is the
+// bounded thumbnail when a valid one is reported and otherwise the bounded
+// original; it and SourceURL are always HTTPS URLs on fixed Wikimedia hosts.
+// OriginalURL, when present, is a validated HTTPS upload.wikimedia.org
+// original and is kept internal for full-resolution acquisition. Author and
+// License contain plain text only.
 type Photo struct {
-	ImageURL   string `json:"image_url"`
-	SourceURL  string `json:"source_url"`
-	Author     string `json:"author"`
-	License    string `json:"license"`
-	LicenseURL string `json:"license_url,omitempty"`
+	ImageURL    string `json:"image_url"`
+	OriginalURL string `json:"-"`
+	SourceURL   string `json:"source_url"`
+	Author      string `json:"author"`
+	License     string `json:"license"`
+	LicenseURL  string `json:"license_url,omitempty"`
 }
 
 // Resolver resolves exact MusicBrainz artist IDs to Commons photographs. It
@@ -180,21 +184,54 @@ func (r *Resolver) Resolve(ctx context.Context, provider *musicbrainz.Provider, 
 	return nil, nil
 }
 
-// Image is one bounded provider thumbnail with its declared media type. Bytes
-// are never returned from a partially read or oversized response.
+// Image is one bounded provider image with its declared media type. Bytes are
+// never returned from a partially read or oversized response.
 type Image struct {
 	Data []byte
 	MIME string
 }
 
-// DownloadImage fetches one already-resolved Commons thumbnail. The URL is
+// MaxOriginalBytes bounds full-resolution Commons original downloads. Sixteen
+// mebibytes accommodates multi-megapixel portraits while keeping a single
+// response well below process memory pressure.
+const MaxOriginalBytes = 16 << 20
+
+// ErrOriginalTooLarge reports that a Commons original exceeded
+// MaxOriginalBytes. Callers may use it to fall back to the already-resolved
+// bounded thumbnail. Other download failures deliberately do not match it.
+var ErrOriginalTooLarge = errors.New("wikimedia original image exceeds the size limit")
+
+var errImageTooLarge = errors.New("wikimedia image exceeds the size limit")
+
+// DownloadImage fetches one already-resolved Commons image. The URL is
 // re-validated against the fixed Wikimedia hosts and the resolver's redirect
-// policy, and the response is bounded by maxImageBytes.
+// policy, and the response is bounded by maxImageBytes. It remains the
+// compatibility fallback for callers that only need the small projection.
 func (r *Resolver) DownloadImage(ctx context.Context, rawURL string) (Image, error) {
 	target, ok := r.allowedImageURL(rawURL)
 	if !ok {
 		return Image{}, errors.New("invalid wikimedia image URL")
 	}
+	return r.downloadImage(ctx, target, maxImageBytes)
+}
+
+// DownloadOriginal fetches the full-resolution Commons original referenced by
+// a validated Photo.OriginalURL. Thumbnail URLs are rejected. The response is
+// bounded by MaxOriginalBytes and follows the same host and redirect policy as
+// DownloadImage.
+func (r *Resolver) DownloadOriginal(ctx context.Context, rawURL string) (Image, error) {
+	target, ok := r.allowedOriginalURL(rawURL)
+	if !ok {
+		return Image{}, errors.New("invalid wikimedia original image URL")
+	}
+	image, err := r.downloadImage(ctx, target, MaxOriginalBytes)
+	if errors.Is(err, errImageTooLarge) {
+		return Image{}, ErrOriginalTooLarge
+	}
+	return image, err
+}
+
+func (r *Resolver) downloadImage(ctx context.Context, target *url.URL, limit int64) (Image, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return Image{}, errors.New("create wikimedia image request")
@@ -216,15 +253,21 @@ func (r *Resolver) DownloadImage(ctx context.Context, rawURL string) (Image, err
 	if !downloadableMIMEs[mime] {
 		return Image{}, errors.New("wikimedia image returned an unexpected content type")
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, maxImageBytes+1))
+	if response.ContentLength > limit {
+		return Image{}, errImageTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Image{}, ctxErr
 		}
 		return Image{}, errors.New("read wikimedia image response")
 	}
-	if len(data) == 0 || len(data) > maxImageBytes {
-		return Image{}, errors.New("wikimedia image exceeds the size limit")
+	if len(data) == 0 {
+		return Image{}, errors.New("wikimedia image response is empty")
+	}
+	if int64(len(data)) > limit {
+		return Image{}, errImageTooLarge
 	}
 	if err := ctx.Err(); err != nil {
 		return Image{}, err
@@ -270,6 +313,39 @@ func (r *Resolver) allowedImageURL(raw string) (*url.URL, bool) {
 	return nil, false
 }
 
+func (r *Resolver) allowedOriginalURL(raw string) (*url.URL, bool) {
+	value, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || value.User != nil || value.Fragment != "" {
+		return nil, false
+	}
+	query := value.Query()
+	for key := range query {
+		if strings.HasPrefix(strings.ToLower(key), "utm_") {
+			query.Del(key)
+		}
+	}
+	if len(query) != 0 || path.Clean(value.Path) != value.Path || !rasterExtensions[strings.ToLower(path.Ext(value.Path))] {
+		return nil, false
+	}
+	value.RawQuery = ""
+	if !strings.HasPrefix(value.Path, "/wikipedia/commons/") || strings.Contains(value.Path, "/thumb/") {
+		return nil, false
+	}
+	if r.isTestHost(value) {
+		if value.Scheme == "http" || value.Scheme == "https" {
+			return value, true
+		}
+		return nil, false
+	}
+	if value.Scheme != "https" || (value.Port() != "" && value.Port() != "443") {
+		return nil, false
+	}
+	if !strings.EqualFold(value.Hostname(), "upload.wikimedia.org") {
+		return nil, false
+	}
+	return value, true
+}
+
 func (r *Resolver) commonsPhoto(ctx context.Context, fileTitle string) (*Photo, error) {
 	title, ok := normalizeFileTitle(fileTitle)
 	if !ok {
@@ -306,15 +382,22 @@ func (r *Resolver) commonsPhoto(ctx context.Context, fileTitle string) (*Photo, 
 }
 
 func photoFromCommons(info commonsImageInfo) (*Photo, error) {
-	if !rasterMIMEs[strings.ToLower(strings.TrimSpace(info.MIME))] {
+	mime := strings.ToLower(strings.TrimSpace(info.MIME))
+	if !rasterMIMEs[mime] {
 		return nil, nil
 	}
-	imageURL, ok, err := commonsImageURL(info)
-	if err != nil {
-		return nil, err
+	var originalURL string
+	if downloadableMIMEs[mime] {
+		originalURL, _ = normalizeOriginalImageURL(info.URL)
 	}
-	if !ok {
-		return nil, nil
+	imageURL, thumbOK, thumbErr := commonsImageURL(info)
+	if !thumbOK {
+		if originalURL == "" {
+			return nil, thumbErr
+		}
+		// Only the validated original is needed for local resizing; a missing
+		// or unusable provider thumbnail must not disqualify it.
+		imageURL = originalURL
 	}
 	sourceURL, ok := normalizeCommonsSourceURL(info.DescriptionURL)
 	if !ok {
@@ -329,11 +412,12 @@ func photoFromCommons(info commonsImageInfo) (*Photo, error) {
 		return nil, nil
 	}
 	return &Photo{
-		ImageURL:   imageURL,
-		SourceURL:  sourceURL,
-		Author:     author,
-		License:    license,
-		LicenseURL: normalizeLicenseURL(metadataString(info.ExtMetadata, "LicenseUrl")),
+		ImageURL:    imageURL,
+		OriginalURL: originalURL,
+		SourceURL:   sourceURL,
+		Author:      author,
+		License:     license,
+		LicenseURL:  normalizeLicenseURL(metadataString(info.ExtMetadata, "LicenseUrl")),
 	}, nil
 }
 
