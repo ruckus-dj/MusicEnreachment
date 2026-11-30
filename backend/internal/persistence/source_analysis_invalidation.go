@@ -90,7 +90,7 @@ func resetChangedSourceLocation(ctx context.Context, tx bun.IDB, locationID uuid
 	if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=NULL,probe_status='not_analyzed',safe_error=NULL,updated_at=now() WHERE id=?`, locationID).Exec(ctx); err != nil {
 		return fmt.Errorf("reset changed source location identity: %w", err)
 	}
-	if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+	if err := invalidateIncomingGroupingForLocations(ctx, tx, locationID); err != nil {
 		return fmt.Errorf("invalidate incoming grouping for changed source: %w", err)
 	}
 	return nil

@@ -116,6 +116,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 		}
 		type selectedStep struct {
 			WorkID          uuid.UUID       `bun:"work_id,type:uuid"`
+			LocationID      uuid.UUID       `bun:"-"`
 			Step            string          `bun:"step"`
 			State           string          `bun:"state"`
 			LastOperationID *uuid.UUID      `bun:"last_operation_id,type:uuid,nullzero"`
@@ -244,6 +245,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 					return fmt.Errorf("admit source analysis: project %s step input: %w", row.Step, err)
 				}
 				row.ProposedInput = projected
+				row.LocationID = location.ID
 				if row.State == "pending" && len(row.InputSnapshot) != 0 {
 					if !sameSourceAnalysisStepInput(row.InputSnapshot, projected, *work, row.Step) {
 						return fmt.Errorf("admit source analysis: pending step intent differs from its admitted input")
@@ -353,7 +355,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return fmt.Errorf("admit source analysis: hold installation %s: %w", tool.InstallationID, err)
 			}
 		}
-		invalidateGrouping := false
+		var invalidatedLocations []uuid.UUID
 		for _, row := range selected {
 			if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='queued',input_snapshot=?::jsonb,safe_error=NULL,skip_reason=NULL,
 				execution_operation_id=?,execution_operation_attempt=?,execution_job_id=?,updated_at=now()
@@ -364,7 +366,9 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 			// rerun) discards the result the materialized incoming grouping was
 			// built from. Mark the read model stale in this same admission
 			// transaction; a pending re-queue does not change any published result.
-			invalidateGrouping = invalidateGrouping || row.State == "succeeded"
+			if row.State == "succeeded" {
+				invalidatedLocations = append(invalidatedLocations, row.LocationID)
+			}
 		}
 		// Recovery can readmit a batch's individual step as a single-step
 		// delivery. Only open links are rebound; manual retries of terminal
@@ -372,8 +376,8 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 		if err := bindScanPipelineAnalysis(ctx, tx, operation.ID); err != nil {
 			return err
 		}
-		if invalidateGrouping {
-			if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+		if len(invalidatedLocations) != 0 {
+			if err := invalidateIncomingGroupingForLocations(ctx, tx, invalidatedLocations...); err != nil {
 				return fmt.Errorf("admit source analysis: %w", err)
 			}
 		}

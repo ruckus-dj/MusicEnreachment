@@ -20,7 +20,9 @@ const initialSchemaMigration = "20261127000600"
 
 const scanPipelineMigration = "20261129000000"
 
-var currentMigrationNames = []string{initialSchemaMigration, scanPipelineMigration}
+const incomingGroupLocationScopeMigration = "20261130000000"
+
+var currentMigrationNames = []string{initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration}
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
 	t.Parallel()
@@ -41,13 +43,17 @@ func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *te
 	if relationName(t, db, "scan_pipeline_run") == nil {
 		t.Fatal("upgrade did not create the scan pipeline table")
 	}
+	if relationName(t, db, "incoming_group_member_location_location_idx") == nil {
+		t.Fatal("upgrade did not create the scoped invalidation index")
+	}
 	group, err := migrations.RollbackLastGroup(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{scanPipelineMigration}, "rolled back upgrade")
-	if relationName(t, db, "scan_pipeline_run") != nil || relationName(t, db, "operation") == nil {
-		t.Fatal("rollback should remove only the additive scan pipeline schema")
+	assertMigrationGroup(t, group, []string{scanPipelineMigration, incomingGroupLocationScopeMigration}, "rolled back upgrade")
+	if relationName(t, db, "scan_pipeline_run") != nil || relationName(t, db, "incoming_group_member_location_location_idx") != nil ||
+		relationName(t, db, "operation") == nil {
+		t.Fatal("rollback should remove only the additive schema")
 	}
 }
 

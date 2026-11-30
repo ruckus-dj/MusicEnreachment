@@ -198,7 +198,7 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 			if err := ensureReadySourceWorkVariant(ctx, tx, *work, *location); err != nil {
 				return fmt.Errorf("reuse pending source analysis cache: %w", err)
 			}
-			if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+			if err := invalidateIncomingGroupingForLocations(ctx, tx, location.ID); err != nil {
 				return fmt.Errorf("reuse pending source analysis cache: %w", err)
 			}
 			return recordScanPipelineAnalysis(ctx, tx, workID, step, true)

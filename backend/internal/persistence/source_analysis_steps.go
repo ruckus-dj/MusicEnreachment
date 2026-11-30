@@ -280,7 +280,8 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if canonical.SizeBytes != locked.Work.SizeBytes {
 			return fmt.Errorf("apply source sha256: canonical digest has conflicting size")
 		}
-		if err := promoteSourceResults(ctx, tx, locked, canonical); err != nil {
+		shared := incomingSharedAnalysisResults{variant: &canonical.ID}
+		if err := promoteSourceResults(ctx, tx, locked, canonical, &shared); err != nil {
 			return fmt.Errorf("apply source sha256: promote selected results: %w", err)
 		}
 		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, canonical.ID).Scan(ctx, canonical); err != nil {
@@ -297,7 +298,7 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("apply source sha256: %w", err)
 		}
-		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
 			return fmt.Errorf("apply source sha256: %w", err)
 		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepSHA256, true)
@@ -355,6 +356,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 			canonicalID = shaStep.SuccessSHAVariantID
 		}
 		result = new(SourceMediaVariant)
+		var shared incomingSharedAnalysisResults
 		if canonicalID != nil {
 			canonical := new(SourceMediaVariant)
 			if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR UPDATE`, *canonicalID).Scan(ctx, canonical); err != nil {
@@ -368,6 +370,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 				if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, canonical.ID).Scan(ctx, result); err != nil {
 					return fmt.Errorf("apply source probe: read canonical result: %w", err)
 				}
+				shared.probe = &result.ID
 			} else {
 				result, err = insertSourceProbeVariant(ctx, tx, locked.Work.SizeBytes, apply)
 				if err != nil {
@@ -405,7 +408,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("apply source probe: %w", err)
 		}
-		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
 			return fmt.Errorf("apply source probe: %w", err)
 		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepProbe, true)
@@ -491,7 +494,11 @@ func (repository *SourceInventoryRepository) ApplySourceFingerprint(ctx context.
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("apply source fingerprint: %w", err)
 		}
-		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+		var shared incomingSharedAnalysisResults
+		if len(sha) == 32 && selected.WinningResultID == apply.Result.ID {
+			shared.fingerprint = &selected.ID
+		}
+		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
 			return fmt.Errorf("apply source fingerprint: %w", err)
 		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepFingerprint, true)
@@ -615,7 +622,11 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("apply source metadata: %w", err)
 		}
-		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+		var shared incomingSharedAnalysisResults
+		if len(digest) == 32 && selected.WinningResultID == resultID {
+			shared.metadata = &selected.ID
+		}
+		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
 			return fmt.Errorf("apply source metadata: %w", err)
 		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepMetadata, true)
@@ -690,7 +701,7 @@ func (repository *SourceInventoryRepository) ReuseSourceFingerprint(ctx context.
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("reuse source fingerprint: %w", err)
 		}
-		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+		if err := invalidateIncomingGroupingForLocations(ctx, tx, locked.Location.ID); err != nil {
 			return fmt.Errorf("reuse source fingerprint: %w", err)
 		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepFingerprint, true)
@@ -761,7 +772,7 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("reuse source probe: %w", err)
 		}
-		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+		if err := invalidateIncomingGroupingForLocations(ctx, tx, locked.Location.ID); err != nil {
 			return fmt.Errorf("reuse source probe: %w", err)
 		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepProbe, true)
@@ -924,7 +935,7 @@ func registerSourceProbeCache(ctx context.Context, tx bun.IDB, digest []byte, re
 	return nil
 }
 
-func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceStep, canonical *SourceMediaVariant) error {
+func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceStep, canonical *SourceMediaVariant, shared *incomingSharedAnalysisResults) error {
 	var probeStep SourceAnalysisStep
 	if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='probe'`, locked.Work.ID).Scan(ctx, &probeStep); err != nil && err != sql.ErrNoRows {
 		return err
@@ -936,6 +947,7 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 			FROM media_variant src WHERE dst.id=? AND dst.ffprobe_version IS NULL AND src.id=?`, canonical.ID, *probeStep.SuccessProbeVariantID).Exec(ctx); err != nil {
 			return err
 		}
+		shared.probe = &canonical.ID
 	}
 	if probeStep.SuccessProbeVariantID != nil {
 		if err := registerSourceProbeCache(ctx, tx, canonical.SourceSHA256, *probeStep.SuccessProbeVariantID); err != nil {
@@ -957,6 +969,9 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 		current, err := upsertCanonicalFingerprintResult(ctx, tx, canonical.SourceSHA256, *result)
 		if err != nil {
 			return err
+		}
+		if current.ID != result.ID || current.WinningResultID == result.WinningResultID {
+			shared.fingerprint = &current.ID
 		}
 		if current.ID != result.ID {
 			// A digestless result can be shared by other work selections. Move
@@ -981,8 +996,12 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 		if len(canonical.SourceSHA256) != 32 || len(result.SourceSHA256) != 0 && string(result.SourceSHA256) != string(canonical.SourceSHA256) {
 			return fmt.Errorf("selected metadata result belongs to a different SHA identity")
 		}
-		if _, err := upsertCanonicalMetadataResult(ctx, tx, canonical.SourceSHA256, *result); err != nil {
+		current, err := upsertCanonicalMetadataResult(ctx, tx, canonical.SourceSHA256, *result)
+		if err != nil {
 			return fmt.Errorf("promote selected metadata result: %w", err)
+		}
+		if current.WinningResultID == result.WinningResultID {
+			shared.metadata = &current.ID
 		}
 	}
 	return nil

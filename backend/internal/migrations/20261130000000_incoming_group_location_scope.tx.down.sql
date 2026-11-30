@@ -1,0 +1,1 @@
+DROP INDEX incoming_group_member_location_location_idx;

@@ -125,6 +125,79 @@ func TestIncomingGroupingCorrectionsCASAndInvalidationWithPostgreSQL(t *testing.
 	}
 }
 
+func TestAnalysisInvalidationFencesOnlyAffectedMatchingGroupsPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := context.Background()
+	repository := NewIncomingGroupingRepository(db)
+	rootID := uuid.New()
+	newLocation := func(path string) IncomingGroupingMemberLocation {
+		return IncomingGroupingMemberLocation{
+			VariantID: uuid.New(), RootID: rootID, WorkID: uuid.New(), LocationID: uuid.New(),
+			ConfiguredPath: "/source", InventoryPath: "/source", RelativePath: path,
+			SizeBytes: 1, Mtime: time.Now().UTC(),
+		}
+	}
+	changed := newLocation("first/song.flac")
+	unrelated := newLocation("second/song.flac")
+	first := IncomingGroupingGroup{ID: uuid.New(), Revision: "first", Members: []uuid.UUID{changed.VariantID}, Locations: []IncomingGroupingMemberLocation{changed}}
+	second := IncomingGroupingGroup{ID: uuid.New(), Revision: "second", Members: []uuid.UUID{unrelated.VariantID}, Locations: []IncomingGroupingMemberLocation{unrelated}}
+	invalidate := func(location uuid.UUID) {
+		t.Helper()
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+				return err
+			}
+			return invalidateIncomingGroupingForLocations(ctx, tx, location)
+		}); err != nil {
+			t.Fatalf("invalidate source analysis location: %v", err)
+		}
+	}
+	generation := func(group uuid.UUID) int64 {
+		t.Helper()
+		var result int64
+		if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, group).Scan(ctx, &result); err != nil {
+			t.Fatalf("read matching generation: %v", err)
+		}
+		return result
+	}
+	assertPendingWake := func() {
+		t.Helper()
+		var wakes int
+		if err := db.NewRaw(`SELECT count(*) FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &wakes); err != nil || wakes != 1 {
+			t.Fatalf("want one durable current wake, got %d, err=%v", wakes, err)
+		}
+	}
+	refresh := func(groups ...IncomingGroupingGroup) {
+		t.Helper()
+		if err := repository.Refresh(ctx, func([]IncomingGroupingCapture, []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+			return groups, nil
+		}); err != nil {
+			t.Fatalf("refresh grouping: %v", err)
+		}
+	}
+
+	invalidate(uuid.New())
+	assertPendingWake()
+	refresh(first, second)
+	firstGeneration, secondGeneration := generation(first.ID), generation(second.ID)
+	invalidate(changed.LocationID)
+	if state, err := repository.State(ctx); err != nil || !state.NeedsRefresh {
+		t.Fatalf("source analysis must still invalidate grouping: state=%+v err=%v", state, err)
+	}
+	if got := generation(first.ID); got != firstGeneration+1 {
+		t.Errorf("affected group generation = %d, want %d", got, firstGeneration+1)
+	}
+	if got := generation(second.ID); got != secondGeneration {
+		t.Errorf("unrelated group generation = %d, want unchanged %d", got, secondGeneration)
+	}
+	assertPendingWake()
+	refresh(first)
+	if got := generation(second.ID); got != secondGeneration+1 {
+		t.Errorf("removed group generation = %d, want %d", got, secondGeneration+1)
+	}
+}
+
 func TestIncomingGroupingConfirmRetainsUnreadyOnlyManualGroupWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)

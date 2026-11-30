@@ -119,13 +119,80 @@ func NewIncomingGroupingRepository(db *bun.DB) *IncomingGroupingRepository {
 // transaction as the inventory/analysis mutation. Lock order is canonical source
 // row(s), then this grouping state row. It intentionally does not request analysis.
 func InvalidateIncomingGrouping(ctx context.Context, tx bun.IDB) error {
+	if err := markIncomingGroupingStale(ctx, tx); err != nil {
+		return err
+	}
+	// Wide inventory mutations may affect the entire saved partition.
+	if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx, true); err != nil {
+		return fmt.Errorf("invalidate incoming grouping: %w", err)
+	}
+	return nil
+}
+
+func markIncomingGroupingStale(ctx context.Context, tx bun.IDB) error {
 	if _, err := tx.NewRaw(`UPDATE incoming_grouping_state
 		SET revision=revision+1, needs_refresh=true, updated_at=now() WHERE singleton=true`).Exec(ctx); err != nil {
 		return fmt.Errorf("invalidate incoming grouping: %w", err)
 	}
-	// Fence current work for groups that are about to become stale.
-	if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx, true); err != nil {
-		return fmt.Errorf("invalidate incoming grouping: %w", err)
+	return nil
+}
+
+// invalidateIncomingGroupingForLocations invalidates the partition and fences
+// saved matching targets that include the changed analysis locations. Refresh
+// compares the new partition to the saved one and requests changed/new groups.
+// As for InvalidateIncomingGrouping, the caller holds the source mutation gate.
+func invalidateIncomingGroupingForLocations(ctx context.Context, tx bun.IDB, locationIDs ...uuid.UUID) error {
+	return invalidateIncomingGroupingForAnalysis(ctx, tx, locationIDs, incomingSharedAnalysisResults{})
+}
+
+// Canonical results can be changed in place or receive references migrated
+// from a digest-less row. A different location may select the same row.
+type incomingSharedAnalysisResults struct {
+	variant, probe, fingerprint, metadata *uuid.UUID
+}
+
+func invalidateIncomingGroupingForAnalysis(ctx context.Context, tx bun.IDB, locationIDs []uuid.UUID, shared incomingSharedAnalysisResults) error {
+	if err := markIncomingGroupingStale(ctx, tx); err != nil {
+		return err
+	}
+	sharedGroups := ""
+	args := []any{bun.List(locationIDs)}
+	if shared.variant != nil {
+		// This location may only now have joined a digest that was already
+		// grouped in a different folder or root.
+		sharedGroups += ` UNION SELECT group_id FROM incoming_group_member WHERE variant_id=?`
+		args = append(args, *shared.variant)
+	}
+	if shared.probe != nil || shared.fingerprint != nil || shared.metadata != nil {
+		sharedGroups += ` UNION
+			SELECT location.group_id
+			FROM incoming_group_member_location location
+			JOIN source_analysis_step step ON step.work_id=location.work_id
+			WHERE step.state='succeeded' AND (
+				step.success_probe_variant_id=?::uuid OR
+				step.success_fingerprint_result_id=?::uuid OR
+				step.success_metadata_result_id=?::uuid)`
+		args = append(args, shared.probe, shared.fingerprint, shared.metadata)
+	}
+	var groups []uuid.UUID
+	if err := tx.NewRaw(`SELECT DISTINCT groups.id FROM (
+		SELECT group_id FROM incoming_group_member_location WHERE location_id IN (?) `+sharedGroups+`
+		) affected
+		JOIN incoming_group groups ON groups.id=affected.group_id
+		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
+		WHERE groups.manual=false AND COALESCE(authority.mode,'automatic')='automatic'
+		ORDER BY groups.id`, args...).Scan(ctx, &groups); err != nil {
+		return fmt.Errorf("find incoming groups affected by source analysis: %w", err)
+	}
+	if len(groups) == 0 {
+		// A newly ready source may not belong to any saved group yet.
+		return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
+	}
+	if err := RequestIncomingMatchingReconciliationWith(ctx, tx, groups); err != nil {
+		return err
+	}
+	if sharedGroups != "" {
+		return recordScanPipelineSharedAnalysisRequests(ctx, tx, locationIDs, groups)
 	}
 	return nil
 }
@@ -402,15 +469,15 @@ func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Con
 				changedAutomatic = append(changedAutomatic, group.ID)
 			}
 		}
-		if expectedEpoch != nil {
-			for _, group := range current {
-				if group.Manual {
-					continue
-				}
-				replacement, exists := nextByID[group.ID]
-				if !exists || replacement.Revision != group.Revision || replacement.Manual || incomingGroupReadinessChanged(group, replacement) {
-					changedOldAutomatic = append(changedOldAutomatic, group.ID)
-				}
+		for _, group := range current {
+			if group.Manual {
+				continue
+			}
+			replacement, exists := nextByID[group.ID]
+			// A vanished group is not in changedAutomatic. Its old request
+			// still needs reconciliation even under a scoped invalidation.
+			if !exists || expectedEpoch != nil && (replacement.Revision != group.Revision || replacement.Manual || incomingGroupReadinessChanged(group, replacement)) {
+				changedOldAutomatic = append(changedOldAutomatic, group.ID)
 			}
 		}
 		if len(changedOldAutomatic) != 0 {

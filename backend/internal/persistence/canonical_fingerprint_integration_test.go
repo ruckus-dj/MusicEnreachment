@@ -107,14 +107,53 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 			}
 			workID := insertFingerprintPromotionWork(t, ctx, db, candidateID, "promote")
 			otherWorkID := uuid.Nil
+			otherGroupID := uuid.New()
+			scanID := uuid.New()
 			if existingCanonical {
+				if _, err := db.ExecContext(ctx, `UPDATE source_analysis_work SET current_location_id=location_id WHERE id=?`, workID); err != nil {
+					t.Fatalf("attach current source work: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot)
+					VALUES(?,'scan_source','running','scanning','{}')`, scanID); err != nil {
+					t.Fatalf("save scan operation: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at)
+					VALUES(?,1,clock_timestamp())`, scanID); err != nil {
+					t.Fatalf("save scan attempt: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO scan_pipeline_analysis(scan_operation_id,scan_attempt,work_id,step)
+					VALUES(?,1,?,'sha256')`, scanID, workID); err != nil {
+					t.Fatalf("attribute the source work to the scan: %v", err)
+				}
 				otherWorkID = insertFingerprintPromotionWork(t, ctx, db, candidateID, "other")
+				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group(id,manual,revision) VALUES(?,false,'other')`, otherGroupID); err != nil {
+					t.Fatalf("save group referencing the shared fingerprint: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member(group_id,variant_id) VALUES(?,?)`, otherGroupID, otherWorkID); err != nil {
+					t.Fatalf("save other group member: %v", err)
+				}
+				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,work_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
+					SELECT ?,id,source_root_id,id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`,
+					otherGroupID, otherWorkID); err != nil {
+					t.Fatalf("save other group location: %v", err)
+				}
 			}
 
 			locked := &lockedSourceStep{Work: SourceAnalysisWork{ID: workID}}
 			canonical := &SourceMediaVariant{ID: canonicalVariantID, SourceSHA256: digest}
 			if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				return promoteSourceResults(ctx, tx, locked, canonical)
+				if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+					return err
+				}
+				var shared incomingSharedAnalysisResults
+				if err := promoteSourceResults(ctx, tx, locked, canonical, &shared); err != nil {
+					return err
+				}
+				var locationID uuid.UUID
+				if err := tx.NewRaw(`SELECT location_id FROM source_analysis_work WHERE id=?`, workID).Scan(ctx, &locationID); err != nil {
+					return err
+				}
+				return invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locationID}, shared)
 			}); err != nil {
 				t.Fatalf("promote digestless fingerprint after SHA: %v", err)
 			}
@@ -146,6 +185,15 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 				t.Fatalf("canonical selections = %d; want %d", selectedWorkCount, wantSelections)
 			}
 			if existingCanonical {
+				var generation int64
+				if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, otherGroupID).Scan(ctx, &generation); err != nil || generation != 1 {
+					t.Fatalf("group in another root with shared fingerprint generation = %d, %v; want 1", generation, err)
+				}
+				var trackedGeneration int64
+				if err := db.NewRaw(`SELECT generation FROM scan_pipeline_match_request WHERE scan_operation_id=? AND group_id=?`,
+					scanID, otherGroupID).Scan(ctx, &trackedGeneration); err != nil || trackedGeneration != generation {
+					t.Fatalf("scan-attributed shared generation = %d, %v; want %d", trackedGeneration, err, generation)
+				}
 				var discardedExists bool
 				if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, candidateID).Scan(ctx, &discardedExists); err != nil || discardedExists {
 					t.Fatalf("replaced digestless candidate exists = %v, %v; want deleted after remapping all refs", discardedExists, err)

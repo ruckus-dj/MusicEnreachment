@@ -54,6 +54,22 @@ func recordScanPipelineGroupingTargets(ctx context.Context, tx bun.IDB, previous
 	return nil
 }
 
+// Shared analysis evidence can invalidate an existing group in another folder
+// before a refresh has a chance to associate the new location with that group.
+func recordScanPipelineSharedAnalysisRequests(ctx context.Context, tx bun.IDB, locationIDs, groupIDs []uuid.UUID) error {
+	if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_match_request
+		SELECT DISTINCT link.scan_operation_id,link.scan_attempt,generation.group_id,generation.requested_generation,false
+		FROM source_analysis_work work
+		JOIN scan_pipeline_analysis link ON link.work_id=work.id AND link.outcome IS NULL
+		JOIN scan_pipeline_run run USING(scan_operation_id,scan_attempt)
+		CROSS JOIN incoming_matching_generation generation
+		WHERE work.current_location_id IN (?) AND generation.group_id IN (?) AND run.result IS NULL
+		ON CONFLICT DO NOTHING`, bun.List(locationIDs), bun.List(groupIDs)).Exec(ctx); err != nil {
+		return fmt.Errorf("attribute shared analysis matching requests to scan pipeline: %w", err)
+	}
+	return nil
+}
+
 func recordScanPipelineMatchingAdmission(ctx context.Context, tx bun.IDB, groupID uuid.UUID, generation int64, runID uuid.UUID) error {
 	if generation < 1 {
 		return nil
