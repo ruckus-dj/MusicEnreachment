@@ -62,6 +62,13 @@ type publicationArtworkPreparer interface {
 	PrepareForPublication(context.Context, uuid.UUID) error
 }
 
+// publicationArtworkBackgroundPreparer is the optional unattended-delivery
+// variant. Implementations use the caller's worker budget instead of the
+// interactive API deadline.
+type publicationArtworkBackgroundPreparer interface {
+	PrepareForPublicationBackground(context.Context, uuid.UUID) error
+}
+
 // WithPublicationArtwork installs the primary artwork preparation service.
 // ReleaseID is the local library release identity; the implementation decides
 // whether the release is linked to an exact MusicBrainz edition.
@@ -77,7 +84,7 @@ func (service *LibraryPublications) WithPublicationArtwork(artwork interface {
 // provider answer therefore blocks admission instead of silently degrading to
 // the no-cover publication path. Definitive absence is reported by the primary
 // service as success, not as an error.
-func (service *LibraryPublications) preparePublicationArtwork(ctx context.Context, releaseID uuid.UUID) error {
+func (service *LibraryPublications) preparePublicationArtwork(ctx context.Context, releaseID uuid.UUID, background bool) error {
 	if service == nil {
 		return nil
 	}
@@ -88,11 +95,21 @@ func (service *LibraryPublications) preparePublicationArtwork(ctx context.Contex
 		return persistence.ErrPublicationAdmissionConflict
 	}
 	if service.artwork != nil {
-		if err := service.artwork.PrepareForPublication(ctx, releaseID); err != nil {
+		var prepareErr error
+		if background {
+			if backgroundPreparer, ok := service.artwork.(publicationArtworkBackgroundPreparer); ok {
+				prepareErr = backgroundPreparer.PrepareForPublicationBackground(ctx, releaseID)
+			} else {
+				prepareErr = service.artwork.PrepareForPublication(ctx, releaseID)
+			}
+		} else {
+			prepareErr = service.artwork.PrepareForPublication(ctx, releaseID)
+		}
+		if prepareErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			return fmt.Errorf("%w: %w", ErrPublicationArtwork, err)
+			return fmt.Errorf("%w: %w", ErrPublicationArtwork, prepareErr)
 		}
 	}
 	return nil

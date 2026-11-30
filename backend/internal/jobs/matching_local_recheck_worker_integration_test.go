@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -233,8 +234,8 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 			t.Fatalf("Local automatic album rows=%d err=%v; want exactly one", albumRows, err)
 		}
 		if err := db.NewRaw(`SELECT count(*),COALESCE(min(id),0) FROM river_job
-			WHERE kind='publication_auto_album_v1' AND queue='matching' AND (args->>'apply_operation_id')::uuid=?`,
-			localApplyID).Scan(ctx, &albumWakes, &automaticAlbumWakeID); err != nil || albumWakes != 1 {
+			WHERE kind='publication_auto_album_v1' AND queue=? AND (args->>'apply_operation_id')::uuid=?`,
+			persistence.PublicationAutoAlbumQueue, localApplyID).Scan(ctx, &albumWakes, &automaticAlbumWakeID); err != nil || albumWakes != 1 {
 			t.Fatalf("Local automatic album wakes=%d err=%v; want exactly one", albumWakes, err)
 		}
 		var attributedJob int64
@@ -263,8 +264,8 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 			t.Fatalf("exact outage replay regenerated automatic album rows: %d, %v", replayedAlbumRows, err)
 		}
 		if err := db.NewRaw(`SELECT count(*),COALESCE(min(id),0) FROM river_job
-			WHERE kind='publication_auto_album_v1' AND queue='matching' AND (args->>'apply_operation_id')::uuid=?`,
-			localApplyID).Scan(ctx, &replayedAlbumWakes, &replayedAlbumWakeID); err != nil ||
+			WHERE kind='publication_auto_album_v1' AND queue=? AND (args->>'apply_operation_id')::uuid=?`,
+			persistence.PublicationAutoAlbumQueue, localApplyID).Scan(ctx, &replayedAlbumWakes, &replayedAlbumWakeID); err != nil ||
 			replayedAlbumWakes != 1 || replayedAlbumWakeID != automaticAlbumWakeID {
 			t.Fatalf("exact outage replay regenerated automatic album wakes: count=%d id=%d err=%v; want %d",
 				replayedAlbumWakes, replayedAlbumWakeID, err, automaticAlbumWakeID)
@@ -399,9 +400,13 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		t.Fatalf("link the existing primary artist to MusicBrainz: rows=%d err=%v", rows, err)
 	}
+	err = worker.Work(ctx, job)
+	if err == nil || !errors.Is(err, service.ErrPublicationArtistDiscography) || !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
+		t.Fatalf("linked artist without a complete discography returned err=%v, want a genuine temporary provider error", err)
+	}
 	var snooze *river.JobSnoozeError
-	if err := worker.Work(ctx, job); !errors.As(err, &snooze) || inserter.inserts != 1 {
-		t.Fatalf("linked artist without a complete discography did not wait: inserts=%d err=%v", inserter.inserts, err)
+	if errors.As(err, &snooze) {
+		t.Fatal("temporary discography dependency must not use a long snooze on a non-final attempt")
 	}
 	if durable, err := fixture.setup.ReadPublicationAutoAlbum(ctx, album.ApplyOperationID); err != nil || durable == nil {
 		t.Fatalf("discography wait lost the Local album request: request=%+v err=%v", durable, err)

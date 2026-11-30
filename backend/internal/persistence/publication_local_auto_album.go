@@ -64,7 +64,7 @@ type publicationAutoAlbumLocalLayout struct {
 
 // requestLocalAutoAlbumPublication freezes the fresh automatic Local outcome
 // into the existing publication_automatic_album table and wakes the existing
-// publication_auto_album_v1 worker on the matching queue. It deliberately does
+// publication_auto_album_v1 worker. It deliberately does
 // nothing for a replay or when the setting is disabled.
 func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublication(
 	ctx context.Context, tx bun.Tx, operationID uuid.UUID, commit AutomaticLocalFallbackCommit,
@@ -220,7 +220,7 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 		VALUES (?,?,?,?::jsonb,?::jsonb)`, operationID, outputEpoch, incumbent.LocalReleaseID, string(scopeJSON), string(layoutJSON)).Exec(ctx); err != nil {
 		return fmt.Errorf("store automatic Local album request: %w", err)
 	}
-	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: "matching"})
+	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
 	if err != nil {
 		return err
 	}

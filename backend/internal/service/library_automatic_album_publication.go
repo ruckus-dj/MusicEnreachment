@@ -85,7 +85,7 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 	// per-position admission. A pending answer blocks the whole batch and is
 	// snoozed by the worker; it is never converted into a coverless publication.
 	if coverPositionID != uuid.Nil {
-		if _, err := service.prepareFirstCover(ctx, request.ReleaseID, coverPositionID); err != nil {
+		if _, err := service.prepareFirstCover(ctx, request.ReleaseID, coverPositionID, true); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

@@ -21,6 +21,56 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+type artworkDeadlineStore struct {
+	providerArtworkStore
+	deadline    time.Time
+	hasDeadline bool
+	err         error
+}
+
+func (store *artworkDeadlineStore) ReadReleaseMusicBrainzReleaseID(ctx context.Context, _ uuid.UUID) (string, bool, error) {
+	store.deadline, store.hasDeadline = ctx.Deadline()
+	return "", false, store.err
+}
+
+func TestProviderArtworkPreparationBudgets(t *testing.T) {
+	stop := errors.New("stop before provider work")
+	store := &artworkDeadlineStore{err: stop}
+	service := newProviderArtwork(store, nil)
+	if err := service.PrepareForPublication(context.Background(), uuid.New()); !errors.Is(err, stop) {
+		t.Fatalf("interactive preparation error = %v", err)
+	}
+	if !store.hasDeadline {
+		t.Fatal("interactive preparation lost its manual deadline")
+	}
+	if remaining := time.Until(store.deadline); remaining < 19*time.Second || remaining > 21*time.Second {
+		t.Fatalf("interactive preparation deadline = %v, want the 20s manual budget", remaining)
+	}
+
+	store = &artworkDeadlineStore{err: stop}
+	service = newProviderArtwork(store, nil)
+	if err := service.PrepareForPublicationBackground(context.Background(), uuid.New()); !errors.Is(err, stop) {
+		t.Fatalf("background preparation error = %v", err)
+	}
+	if store.hasDeadline {
+		t.Fatal("background preparation added a deadline without a worker budget")
+	}
+
+	store = &artworkDeadlineStore{err: stop}
+	service = newProviderArtwork(store, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := service.PrepareForPublicationBackground(ctx, uuid.New()); !errors.Is(err, stop) {
+		t.Fatalf("bounded background preparation error = %v", err)
+	}
+	if !store.hasDeadline {
+		t.Fatal("background preparation ignored the worker deadline")
+	}
+	if remaining := time.Until(store.deadline); remaining < 50*time.Second || remaining > time.Minute {
+		t.Fatalf("background preparation deadline = %v, want the worker budget", remaining)
+	}
+}
+
 func TestProviderArtworkDoesNotCacheATruncatedJPEG(t *testing.T) {
 	var original bytes.Buffer
 	pixels := image.NewRGBA(image.Rect(0, 0, 96, 96))

@@ -63,6 +63,8 @@ type reconcileCurrentRequestsStub struct {
 	inactiveGroup        bool
 	inactiveAck          []persistence.IncomingMatchingCurrentRequest
 	inactiveAcknowledged bool
+	quiesced             []uuid.UUID
+	quiesceErr           error
 }
 
 func (stub *reconcileCurrentRequestsStub) ReadPendingCurrentRequests(context.Context) ([]persistence.IncomingMatchingCurrentRequest, error) {
@@ -86,6 +88,14 @@ func (stub *reconcileCurrentRequestsStub) CurrentGroupHasActiveMembership(contex
 func (stub *reconcileCurrentRequestsStub) AcknowledgeRemovedActiveCurrentGroup(_ context.Context, groupID uuid.UUID, generation int64) (bool, error) {
 	stub.inactiveAck = append(stub.inactiveAck, persistence.IncomingMatchingCurrentRequest{GroupID: groupID, RequestedGeneration: generation})
 	return stub.inactiveAcknowledged, nil
+}
+
+func (stub *reconcileCurrentRequestsStub) QuiesceObsoleteAutomaticMatchingRunsForGroups(_ context.Context, groupIDs []uuid.UUID) error {
+	if stub.quiesceErr != nil {
+		return stub.quiesceErr
+	}
+	stub.quiesced = append(stub.quiesced, groupIDs...)
+	return nil
 }
 
 func (stub *reconcileAdmissionStub) AdmitAutomaticArtistMatchingRun(_ context.Context, _ persistence.RiverInserter, admission persistence.AutomaticArtistMatchingAdmission) (persistence.AutomaticArtistMatchingAdmissionResult, error) {
@@ -121,9 +131,31 @@ func TestIncomingMatchingCurrentReconciliationPlansAllGroupsAndReplaysAdmissions
 	if err := service.ReconcileCurrent(context.Background(), delivery); err != nil {
 		t.Fatal(err)
 	}
+	quiesced := make(map[uuid.UUID]int, 2)
+	for _, groupID := range requests.quiesced {
+		quiesced[groupID]++
+	}
 	if refresh.calls != 2 || len(provider.queries) != 4 || len(admission.groups) != 4 || len(requests.acked) != 4 ||
+		quiesced[firstID] != 2 || quiesced[secondID] != 2 || len(quiesced) != 2 ||
 		!admission.seen[firstID] || !admission.seen[secondID] {
-		t.Fatalf("refresh=%d queries=%v admitted=%v acknowledged=%v", refresh.calls, provider.queries, admission.groups, requests.acked)
+		t.Fatalf("refresh=%d queries=%v admitted=%v acknowledged=%v quiesced=%v", refresh.calls, provider.queries, admission.groups, requests.acked, requests.quiesced)
+	}
+}
+
+func TestIncomingMatchingCurrentReconciliationCompletesWhenObsoleteQuiescenceFails(t *testing.T) {
+	firstID, secondID := uuid.New(), uuid.New()
+	requests := &reconcileCurrentRequestsStub{
+		requests: []persistence.IncomingMatchingCurrentRequest{
+			{GroupID: firstID, RequestedGeneration: 1},
+			{GroupID: secondID, RequestedGeneration: 1},
+		},
+		quiesceErr: errors.New("simulated quiescence failure"),
+	}
+	admission := &reconcileAdmissionStub{}
+	service := NewIncomingMatchingReconciliation(&reconcileRefreshStub{}, reconcileSnapshotStub{reconcileTestSnapshot(t, map[uuid.UUID]string{firstID: "First", secondID: "Second"}, nil)}, &reconcileProviderStub{}, admission, reconcileRiverStub{}, requests)
+	err := service.ReconcileCurrent(context.Background(), IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 17, RiverAttempt: 2, Epoch: 9})
+	if err != nil || len(admission.groups) != 2 || len(requests.acked) != 2 || len(requests.quiesced) != 0 {
+		t.Fatalf("error=%v admissions=%v acknowledgements=%v quiesced=%v", err, admission.groups, requests.acked, requests.quiesced)
 	}
 }
 
@@ -140,8 +172,9 @@ func TestIncomingMatchingCurrentReconciliationDefersWithoutArtistsAfterProcessin
 	provider, admission := &reconcileProviderStub{}, &reconcileAdmissionStub{}
 	service := NewIncomingMatchingReconciliation(&reconcileRefreshStub{}, reconcileSnapshotStub{snapshot}, provider, admission, reconcileRiverStub{}, requests)
 	err := service.ReconcileCurrent(context.Background(), IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 17, RiverAttempt: 2, Epoch: 9})
-	if !errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || len(admission.groups) != 1 || admission.groups[0] != plannedID || len(requests.acked) != 1 {
-		t.Fatalf("error=%v admissions=%v acknowledgements=%v", err, admission.groups, requests.acked)
+	if !errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || len(admission.groups) != 1 || admission.groups[0] != plannedID || len(requests.acked) != 1 ||
+		len(requests.quiesced) != 1 || requests.quiesced[0] != plannedID {
+		t.Fatalf("error=%v admissions=%v acknowledgements=%v quiesced=%v", err, admission.groups, requests.acked, requests.quiesced)
 	}
 }
 

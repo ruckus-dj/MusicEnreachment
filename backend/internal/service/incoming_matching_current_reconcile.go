@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 
 	"github.com/google/uuid"
@@ -21,6 +22,27 @@ type incomingMatchingCurrentRequestRepository interface {
 type incomingMatchingPipelineObserver interface {
 	ObserveScanPipelineMatchingBlock(context.Context, uuid.UUID, int64) error
 	AcknowledgeScanPipelineMatchingManual(context.Context, uuid.UUID, int64) error
+}
+
+type incomingMatchingObsoleteQuiescer interface {
+	QuiesceObsoleteAutomaticMatchingRunsForGroups(context.Context, []uuid.UUID) error
+}
+
+// quiesceObsoleteMatchingRunsForGroups is an opportunistic group-scoped pass
+// after replacement admissions. It preserves the existing proof: an obsolete
+// run with a live execution owner or a stale grouping is skipped, so a later
+// owner release or concurrent refresh remains work for the hourly runtime
+// recovery sweep rather than being reported as settled here. Callers treat
+// this pass as best-effort and do not let its failure hold back acknowledgments.
+func (service *IncomingMatchingReconciliation) quiesceObsoleteMatchingRunsForGroups(ctx context.Context, groupIDs []uuid.UUID) error {
+	quiescer, ok := service.currentRequests.(incomingMatchingObsoleteQuiescer)
+	if !ok {
+		return nil
+	}
+	if err := quiescer.QuiesceObsoleteAutomaticMatchingRunsForGroups(ctx, groupIDs); err != nil {
+		return fmt.Errorf("quiesce obsolete matching runs: %w", err)
+	}
+	return nil
 }
 
 // acknowledgeInactiveCurrentTarget settles the observed generation when the
@@ -43,6 +65,19 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 		delivery.EventID == uuid.Nil || delivery.RiverJobID < 1 || delivery.RiverAttempt < 1 || delivery.Epoch < 1 {
 		return fmt.Errorf("current incoming matching reconciliation service or delivery is incomplete")
 	}
+	quiescenceGroups := make(map[uuid.UUID]struct{})
+	defer func() {
+		if len(quiescenceGroups) == 0 {
+			return
+		}
+		groupIDs := make([]uuid.UUID, 0, len(quiescenceGroups))
+		for groupID := range quiescenceGroups {
+			groupIDs = append(groupIDs, groupID)
+		}
+		if err := service.quiesceObsoleteMatchingRunsForGroups(ctx, groupIDs); err != nil {
+			slog.WarnContext(ctx, "best-effort obsolete matching quiescence failed", "group_count", len(groupIDs), "error", err)
+		}
+	}()
 	if err := service.groups.RefreshIfNeeded(ctx); err != nil {
 		return fmt.Errorf("refresh persisted incoming grouping: %w", err)
 	}
@@ -171,6 +206,7 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 				}
 				return fmt.Errorf("admit current automatic fallback matching for group %s: %w", groupID, err)
 			}
+			quiescenceGroups[groupID] = struct{}{}
 			if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
 				return fmt.Errorf("acknowledge current automatic fallback matching for group %s: %w", groupID, err)
 			}
@@ -210,6 +246,7 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 			}
 			return fmt.Errorf("admit current automatic artist matching for group %s: %w", groupID, err)
 		}
+		quiescenceGroups[groupID] = struct{}{}
 		if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
 			return fmt.Errorf("acknowledge current automatic artist matching for group %s: %w", groupID, err)
 		}

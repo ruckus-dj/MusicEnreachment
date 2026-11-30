@@ -17,14 +17,16 @@ import (
 // preparation step for read-only previews: preview and admission planning never
 // fetch artwork themselves.
 func (service *LibraryPublications) PrepareFirstCover(ctx context.Context, releaseID, positionID uuid.UUID) error {
-	_, err := service.prepareFirstCover(ctx, releaseID, positionID)
+	_, err := service.prepareFirstCover(ctx, releaseID, positionID, false)
 	return err
 }
 
 // prepareFirstCover captures the position state, prepares artwork outside any
 // admission transaction, then recaptures the context so a caller can plan
-// against the authority it just froze.
-func (service *LibraryPublications) prepareFirstCover(ctx context.Context, releaseID, positionID uuid.UUID) (*persistence.LibraryFirstPublicationContext, error) {
+// against the authority it just froze. background selects the unattended
+// worker budget for automatic album admission instead of the manual API
+// deadline.
+func (service *LibraryPublications) prepareFirstCover(ctx context.Context, releaseID, positionID uuid.UUID, background bool) (*persistence.LibraryFirstPublicationContext, error) {
 	if service == nil || service.repository == nil {
 		return nil, errors.New("first publication cover preparation is unavailable")
 	}
@@ -45,7 +47,7 @@ func (service *LibraryPublications) prepareFirstCover(ctx context.Context, relea
 	if service.artwork == nil || !firstPublicationCoverPreparationEligible(snapshot) {
 		return snapshot, nil
 	}
-	if err := service.preparePublicationArtwork(ctx, releaseID); err != nil {
+	if err := service.preparePublicationArtwork(ctx, releaseID, background); err != nil {
 		return nil, err
 	}
 	refreshed, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)

@@ -132,7 +132,9 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	// temporarily unavailable providers block instead of silently publishing
 	// without a cover. CURRENT rewrites never reach this path.
 	if snapshot.Library.Current == nil && snapshot.Library.ActiveAttempt == nil {
-		if err := service.preparePublicationArtwork(ctx, releaseID); err != nil {
+		// Automatic album admission is the unattended background path; manual
+		// first publication keeps the interactive API deadline.
+		if err := service.preparePublicationArtwork(ctx, releaseID, album != nil); err != nil {
 			return uuid.Nil, err
 		}
 		snapshot, err = repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)

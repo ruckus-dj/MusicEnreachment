@@ -15,6 +15,8 @@ import (
 	"github.com/uptrace/bun"
 )
 
+const PublicationAutoAlbumQueue = "publication-auto-album"
+
 type PublicationAutoAlbumArgs struct {
 	ApplyOperationID uuid.UUID `json:"apply_operation_id"`
 }
@@ -159,7 +161,7 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	if err != nil {
 		return fmt.Errorf("store automatic album request: %w", err)
 	}
-	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: "matching"})
+	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
 	if err != nil {
 		return err
 	}
@@ -207,11 +209,10 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID uuid.UUID
 	if err != nil {
 		return nil, err
 	}
-	// A dirty grouping projection is a temporary deferral: every durable fence
-	// above still matched, so the request must survive until reconciliation and
-	// the worker can snooze instead of completing it. A request that fails any
-	// other fence above is no longer eligible and remains nil so the worker can
-	// complete it.
+	// A dirty grouping projection is a temporary prerequisite: every durable
+	// fence above still matched, so the worker must refresh and revalidate
+	// rather than complete the request. A request that fails any other fence
+	// above is no longer eligible and remains nil.
 	if row.NeedsRefresh {
 		return nil, ErrMatchingTargetNeedsRefresh
 	}

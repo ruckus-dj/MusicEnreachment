@@ -89,33 +89,93 @@ func (repository *SetupManagerRepository) RecoverMatchingRuntime(ctx context.Con
 // deliberately limited to current-state automatic intent generations 2 and 3;
 // malformed, dirty, manually-owned, or merely old runs are not classified.
 func (repository *SetupManagerRepository) QuiesceObsoleteAutomaticMatchingRuns(ctx context.Context) error {
-	var candidates []uuid.UUID
-	if err := repository.db.NewRaw(`SELECT run.id
-		FROM matching_run run
-		JOIN operation parent ON parent.id=run.operation_id
-		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
-		JOIN matching_run_target target ON target.run_id=run.id
-		JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-		WHERE acquisition.intent_version IN (2,3)
-		  AND parent.kind='matching_evaluation_v1' AND parent.state IN ('queued','running','failed')
-		  AND run.state IN ('queued','running','waiting_provider') AND run.quiesced_at IS NULL
-		  AND target.reconciliation_generation IS NOT NULL
-		  AND generation.requested_generation > target.reconciliation_generation
-		  AND generation.high_water > target.target_generation
-		  AND generation.current_run_id IS DISTINCT FROM run.id
-		ORDER BY run.id`).Scan(ctx, &candidates); err != nil {
-		return fmt.Errorf("list potentially obsolete automatic matching runs: %w", err)
+	return quiesceObsoleteAutomaticMatchingRuns(ctx, repository.db, nil)
+}
+
+// QuiesceObsoleteAutomaticMatchingRunsForGroups applies the same proof-based
+// fence only to the supplied groups. A normal reconciliation admission calls it
+// after replacing a group's current run so that group's obsolete deliveries do
+// not wait for the hourly runtime recovery sweep. Matching evaluations also run
+// outside the serial matching queue, so a delivery may become live between
+// admission and this pass. Runs with a live execution owner or a stale grouping
+// are still skipped and remain recovery work rather than being settled as a
+// generic success here.
+func (repository *SourceInventoryRepository) QuiesceObsoleteAutomaticMatchingRunsForGroups(ctx context.Context, groupIDs []uuid.UUID) error {
+	normalized, err := normalizeMatchingQuiescenceGroups(groupIDs)
+	if err != nil {
+		return err
+	}
+	if len(normalized) == 0 {
+		return nil
+	}
+	return quiesceObsoleteAutomaticMatchingRuns(ctx, repository.db, normalized)
+}
+
+func normalizeMatchingQuiescenceGroups(groupIDs []uuid.UUID) ([]uuid.UUID, error) {
+	if len(groupIDs) == 0 {
+		return nil, nil
+	}
+	seen := make(map[uuid.UUID]struct{}, len(groupIDs))
+	normalized := make([]uuid.UUID, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		if groupID == uuid.Nil {
+			return nil, fmt.Errorf("quiesce obsolete automatic matching runs: group identity is required")
+		}
+		if _, duplicate := seen[groupID]; duplicate {
+			continue
+		}
+		seen[groupID] = struct{}{}
+		normalized = append(normalized, groupID)
+	}
+	return normalized, nil
+}
+
+func quiesceObsoleteAutomaticMatchingRuns(ctx context.Context, db bun.IDB, groupIDs []uuid.UUID) error {
+	candidates, err := matchingObsoleteQuiescenceCandidateRunIDs(ctx, db, groupIDs)
+	if err != nil {
+		return err
 	}
 	for _, runID := range candidates {
-		if err := repository.quiesceObsoleteAutomaticMatchingRun(ctx, runID); err != nil {
+		if err := quiesceObsoleteAutomaticMatchingRun(ctx, db, runID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (repository *SetupManagerRepository) quiesceObsoleteAutomaticMatchingRun(ctx context.Context, runID uuid.UUID) error {
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+// matchingObsoleteQuiescenceCandidateRunIDs applies the current-state proof
+// predicates. A non-nil group list restricts the scan to those groups; an empty
+// list preserves the full runtime-recovery sweep.
+func matchingObsoleteQuiescenceCandidateRunIDs(ctx context.Context, db bun.IDB, groupIDs []uuid.UUID) ([]uuid.UUID, error) {
+	query := `SELECT run.id
+		FROM matching_run run
+		JOIN operation parent ON parent.id=run.operation_id
+		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
+		JOIN matching_run_target target ON target.run_id=run.id
+		JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
+		WHERE `
+	args := make([]any, 0, 1)
+	if len(groupIDs) > 0 {
+		query += `target.group_id IN (?) AND `
+		args = append(args, bun.List(groupIDs))
+	}
+	query += `acquisition.intent_version IN (2,3)
+		  AND parent.kind='matching_evaluation_v1' AND parent.state IN ('queued','running','failed')
+		  AND run.state IN ('queued','running','waiting_provider') AND run.quiesced_at IS NULL
+		  AND target.reconciliation_generation IS NOT NULL
+		  AND generation.requested_generation > target.reconciliation_generation
+		  AND generation.high_water > target.target_generation
+		  AND generation.current_run_id IS DISTINCT FROM run.id
+		ORDER BY run.id`
+	var candidates []uuid.UUID
+	if err := db.NewRaw(query, args...).Scan(ctx, &candidates); err != nil {
+		return nil, fmt.Errorf("list potentially obsolete automatic matching runs: %w", err)
+	}
+	return candidates, nil
+}
+
+func quiesceObsoleteAutomaticMatchingRun(ctx context.Context, db bun.IDB, runID uuid.UUID) error {
+	return db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("lock output admission gate: %w", err)
 		}

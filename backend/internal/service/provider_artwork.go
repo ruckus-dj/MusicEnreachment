@@ -212,11 +212,29 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 	return service.store.CompleteCoverArtArchiveGallery(ctx, mbid)
 }
 
+// publicationArtworkPreparationTimeout bounds the interactive cover
+// preparation request. Unattended automatic album deliveries use the worker's
+// own budget instead, because a complete front and gallery download can take
+// longer than this without being a failure.
+const publicationArtworkPreparationTimeout = 20 * time.Second
+
 // PrepareForPublication ensures archive decisions and copies the default cover
 // into existing publication authority. Network work is outside admission SQL.
+// Interactive callers keep the bounded manual API deadline.
 func (service *ProviderArtwork) PrepareForPublication(ctx context.Context, releaseID uuid.UUID) error {
-	bounded, cancel := context.WithTimeout(ctx, 20*time.Second)
+	bounded, cancel := context.WithTimeout(ctx, publicationArtworkPreparationTimeout)
 	defer cancel()
+	return service.prepareForPublication(bounded, releaseID)
+}
+
+// PrepareForPublicationBackground is the automatic-delivery variant. It uses
+// the caller's worker context budget and relies on the existing per-request
+// HTTP and transfer bounds instead of imposing the manual API deadline.
+func (service *ProviderArtwork) PrepareForPublicationBackground(ctx context.Context, releaseID uuid.UUID) error {
+	return service.prepareForPublication(ctx, releaseID)
+}
+
+func (service *ProviderArtwork) prepareForPublication(bounded context.Context, releaseID uuid.UUID) error {
 	mbid, linked, err := service.store.ReadReleaseMusicBrainzReleaseID(bounded, releaseID)
 	if err != nil {
 		return err

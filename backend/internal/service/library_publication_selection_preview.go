@@ -228,7 +228,7 @@ func (service *LibraryPublications) prepareSelectionCovers(ctx context.Context, 
 			continue
 		}
 		prepared[position.ReleaseID] = struct{}{}
-		if _, err := service.prepareFirstCover(ctx, position.ReleaseID, position.PositionID); err != nil {
+		if _, err := service.prepareFirstCover(ctx, position.ReleaseID, position.PositionID, false); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
