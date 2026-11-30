@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/google/uuid"
 	managedtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -68,82 +70,26 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 			if err := lockToolsMoveReaders(ctx, tx); err != nil {
 				return fmt.Errorf("start source analysis delivery: lock tools-root readers: %w", err)
 			}
+			moving, err := activeToolsMoveExists(ctx, tx)
+			if err != nil {
+				return fmt.Errorf("start source analysis delivery: check tools-root move: %w", err)
+			}
+			if moving {
+				return fmt.Errorf("start source analysis delivery: %w", ErrToolsRootMoveActive)
+			}
 			if err := lockPackageSelections(ctx, tx, packageKinds); err != nil {
 				return fmt.Errorf("start source analysis delivery: lock selected packages: %w", err)
 			}
 		}
-		for _, required := range []struct {
-			needed                    bool
-			kind, setting, executable string
-		}{
-			{needsProbe, "ffmpeg", "active_ffmpeg_installation_id", "ffprobe"},
-			{needsFingerprint, "fpcalc", "active_fpcalc_installation_id", "fpcalc"},
-		} {
-			if !required.needed {
-				continue
-			}
-			var rawID string
-			if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`, required.setting).Scan(ctx, &rawID); err != nil {
-				return fmt.Errorf("start source analysis delivery: read current %s selection: %w", required.kind, err)
-			}
-			id, err := uuid.Parse(rawID)
-			if err != nil || id == uuid.Nil {
-				return fmt.Errorf("start source analysis delivery: current %s selection is unavailable", required.kind)
-			}
-			selections = append(selections, SourceAnalysisToolSelection{PackageKind: required.kind, InstallationID: id})
+		resolved, err := configuredSourceAnalysisTools(ctx, tx, sourceAnalysisToolRequirements{
+			probe: needsProbe, fingerprint: needsFingerprint,
+			strict: operation.SourceAnalysisMode == SourceAnalysisModeSingleStep,
+			goos:   platformGOOS, goarch: platformGOARCH,
+		})
+		if err != nil {
+			return err
 		}
-		installationIDs := make([]uuid.UUID, 0, len(selections))
-		for _, selection := range selections {
-			installationIDs = append(installationIDs, selection.InstallationID)
-		}
-		if len(installationIDs) > 0 {
-			if err := lockCompatibleInstallations(ctx, tx, installationIDs); err != nil {
-				return fmt.Errorf("start source analysis delivery: lock current installations: %w", err)
-			}
-		}
-		for _, required := range []struct {
-			needed                    bool
-			kind, setting, executable string
-		}{
-			{needsProbe, "ffmpeg", "active_ffmpeg_installation_id", "ffprobe"},
-			{needsFingerprint, "fpcalc", "active_fpcalc_installation_id", "fpcalc"},
-		} {
-			if !required.needed {
-				continue
-			}
-			selectionIndex := -1
-			for index := range selections {
-				if selections[index].PackageKind == required.kind {
-					selectionIndex = index
-					break
-				}
-			}
-			if selectionIndex < 0 {
-				return fmt.Errorf("start source analysis delivery: current %s selection is unavailable", required.kind)
-			}
-			selection := selections[selectionIndex]
-			id := selection.InstallationID
-			installation := new(ToolInstallation)
-			if err := tx.NewRaw(`SELECT * FROM tool_installation WHERE id=?`, id).Scan(ctx, installation); err != nil {
-				return fmt.Errorf("start source analysis delivery: read current %s installation: %w", required.kind, err)
-			}
-			if installation.PackageKind != required.kind || installation.State != "ready" || installation.PlatformGOOS != platformGOOS || installation.PlatformGOARCH != platformGOARCH || installation.VerifiedAt == nil {
-				return fmt.Errorf("start source analysis delivery: current %s installation is unavailable", required.kind)
-			}
-			var versions map[string]string
-			if err := json.Unmarshal(installation.ExecutableVerificationOutput, &versions); err != nil {
-				return fmt.Errorf("start source analysis delivery: decode current executable versions: %w", err)
-			}
-			banner, ok := managedtools.VerifiedExecutableVersion(versions, managedtools.PackageKind(required.kind), required.executable, installation.PlatformGOOS)
-			if !ok {
-				return fmt.Errorf("start source analysis delivery: current %s executable is not verified", required.kind)
-			}
-			version := installation.Version
-			if version == "" {
-				return fmt.Errorf("start source analysis delivery: current %s version is invalid", required.kind)
-			}
-			selections[selectionIndex] = SourceAnalysisToolSelection{PackageKind: required.kind, InstallationID: id, RelativePath: installation.RelativePath, Executable: required.executable, Version: version, VersionBanner: banner}
-		}
+		selections = resolved
 		root := new(SourceRoot)
 		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, *operation.TargetSourceRootID).Scan(ctx, root); err != nil {
 			return fmt.Errorf("start source analysis delivery: lock source root: %w", err)
@@ -224,4 +170,81 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 		return nil, nil, "", err
 	}
 	return started, selections, processingMode, nil
+}
+
+type sourceAnalysisToolRequirements struct {
+	probe, fingerprint, strict bool
+	goos, goarch               string
+}
+
+// Read Setup's recorded selection and provenance without executing any tools.
+// A missing selection in a batch must not prevent unrelated file steps.
+func configuredSourceAnalysisTools(
+	ctx context.Context, tx bun.Tx, requirements sourceAnalysisToolRequirements,
+) ([]SourceAnalysisToolSelection, error) {
+	unavailable := func(kind string) error {
+		return fmt.Errorf("start source analysis delivery: current %s installation is unavailable", kind)
+	}
+	selected := make([]SourceAnalysisToolSelection, 0, 2)
+	for _, tool := range []struct {
+		needed                    bool
+		kind, setting, executable string
+	}{
+		{needed: requirements.probe, kind: "ffmpeg", setting: "active_ffmpeg_installation_id", executable: "ffprobe"},
+		{needed: requirements.fingerprint, kind: "fpcalc", setting: "active_fpcalc_installation_id", executable: "fpcalc"},
+	} {
+		if !tool.needed {
+			continue
+		}
+		var rawID string
+		err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`, tool.setting).Scan(ctx, &rawID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("start source analysis delivery: read current %s selection: %w", tool.kind, err)
+		}
+		id, parseErr := uuid.Parse(rawID)
+		if parseErr != nil || id == uuid.Nil {
+			if requirements.strict {
+				return nil, unavailable(tool.kind)
+			}
+			continue
+		}
+		selected = append(selected, SourceAnalysisToolSelection{
+			PackageKind: tool.kind, InstallationID: id, Executable: tool.executable,
+		})
+	}
+	sort.Slice(selected, func(i, j int) bool {
+		return selected[i].InstallationID.String() < selected[j].InstallationID.String()
+	})
+	resolved := make([]SourceAnalysisToolSelection, 0, len(selected))
+	for _, selection := range selected {
+		var installation ToolInstallation
+		err := tx.NewSelect().Model(&installation).Where("id=?", selection.InstallationID).For("SHARE").Scan(ctx)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("start source analysis delivery: read current %s installation: %w", selection.PackageKind, err)
+		}
+		usable := err == nil && installation.PackageKind == selection.PackageKind && installation.State == "ready" &&
+			installation.PlatformGOOS == requirements.goos && installation.PlatformGOARCH == requirements.goarch &&
+			installation.VerifiedAt != nil && installation.Version != ""
+		var versions map[string]string
+		if !usable || json.Unmarshal(installation.ExecutableVerificationOutput, &versions) != nil {
+			if requirements.strict {
+				return nil, unavailable(selection.PackageKind)
+			}
+			continue
+		}
+		banner, ok := managedtools.VerifiedExecutableVersion(
+			versions, managedtools.PackageKind(selection.PackageKind), selection.Executable, installation.PlatformGOOS,
+		)
+		if !ok {
+			if requirements.strict {
+				return nil, unavailable(selection.PackageKind)
+			}
+			continue
+		}
+		selection.RelativePath = installation.RelativePath
+		selection.Version = installation.Version
+		selection.VersionBanner = banner
+		resolved = append(resolved, selection)
+	}
+	return resolved, nil
 }

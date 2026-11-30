@@ -203,7 +203,6 @@ func Run(ctx context.Context, config Config) error {
 	if err := outputReset.RecoverOutputReset(ctx); err != nil {
 		return fmt.Errorf("recover output reset: %w", err)
 	}
-	setupManagerRepository.SetRiverInserter(riverSlot)
 	sourceInventory := persistence.NewSourceInventoryRepository(db)
 	incomingGroups := service.NewIncomingGroups(persistence.NewIncomingGroupingRepository(db))
 	incomingTagEncoding := persistence.NewIncomingTagEncodingRepository(db)
@@ -229,7 +228,8 @@ func Run(ctx context.Context, config Config) error {
 	)
 	incomingMatchingReconcileWorker := jobs.NewIncomingMatchingReconcileWorker(sourceInventory, incomingMatchingReconciliation)
 	incomingMatchingReconcileDispatchWorker := jobs.NewIncomingMatchingReconcileDispatchWorker(matchingReconcileDispatcher)
-	sourceAnalysisPendingDispatchWorker := jobs.NewSourceAnalysisPendingDispatchWorker(sourceAnalysis)
+	sourceAnalysisPendingDispatchWorker := jobs.NewSourceAnalysisPendingDispatchWorker(sourceAnalysis).
+		WithTerminalScanRecovery(setupManagerRepository)
 	providerFetchWorker := jobs.NewProviderFetchWorker(providerFetch, operationService)
 	genreCatalogWorker := jobs.NewGenreCatalogWorker(genreCatalog)
 	genreCatalogRefreshDispatchWorker := jobs.NewGenreCatalogRefreshDispatchWorker(genreCatalog)
@@ -325,7 +325,6 @@ func Run(ctx context.Context, config Config) error {
 	)
 	scanWorker.SetIncomingGroupsRefresher(incomingGroups)
 	scanWorker.SetIncomingMatchingReconcileDispatcher(matchingReconcileDispatcher)
-	scanWorker.SetPendingDispatcher(sourceAnalysis)
 	analysisWorker := jobs.NewSourceAnalysisWorker(
 		analysisWorkerRepository{SetupManagerRepository: setupManagerRepository, SourceInventoryRepository: sourceInventory},
 		operationService, registry, registry, platform,
@@ -347,9 +346,8 @@ func Run(ctx context.Context, config Config) error {
 		if !platform.Diagnostic && platform.Platform.Supported() {
 			river.AddWorker(workers, installWorker)
 		}
-		// A queued scan is always registered: the worker re-checks the platform,
-		// the Setup, the root and the managed tools itself, so a scan that can no
-		// longer run fails with a safe reason instead of staying queued forever.
+		// A queued scan is always registered so a no-longer-readable root can
+		// fail with a safe reason instead of staying queued forever.
 		river.AddWorker(workers, scanWorker)
 		// A queued analysis is registered for the same reason; queue concurrency
 		// is initialized from the source-file setting and bounded live by worker.
@@ -387,6 +385,8 @@ func Run(ctx context.Context, config Config) error {
 	}
 	defer riverListenerPool.Close()
 	riverSlot.RiverInserter = riverClient
+	setupManagerRepository.SetRiverInserter(riverClient)
+	scanWorker.SetAnalysisBatchInserter(riverClient)
 	libraryArtworkScheduler.SetInserter(riverClient)
 	if err := genreCatalog.DispatchDueRefresh(ctx); err != nil {
 		return fmt.Errorf("recover genre catalog refresh: %w", err)

@@ -28,9 +28,7 @@ const (
 )
 
 // ErrSourceScanNotReady reports a scan start refused because the first-run
-// Setup is unfinished or the instance platform is not usable. The scan reads
-// its source through the managed tools Setup verifies, so it may not run
-// without them.
+// Setup is unfinished or the instance platform is not usable.
 var ErrSourceScanNotReady = errors.New("source scan requires a completed setup on a supported instance platform")
 
 // ScanSourceSnapshot contains only the identity needed to reload the current
@@ -136,9 +134,6 @@ func (s *SourceScanOperations) Start(ctx context.Context, rootID uuid.UUID) (*pe
 	return operation, nil
 }
 
-// ready refuses a start the instance cannot fulfil: an unusable platform has no
-// managed tools to read a source with, and an unfinished Setup has not verified
-// them yet.
 // recordUnavailableRoot stores the proven inaccessibility of a root whose scan
 // start was refused before its operation existed. The repository refuses the
 // write when the root moved to another path or a newer success landed since this

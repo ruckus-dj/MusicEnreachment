@@ -22,7 +22,7 @@ func TestSourceAnalysisPreparerSHAFailureDoesNotSuppressSiblingRunners(t *testin
 		}), nil
 	}
 	config.FingerprinterFactory = func(string) (SourceAnalysisFingerprinter, error) {
-		return &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+		return &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
 			fingerprints.Add(1)
 			return tools.FPCalcResult{Fingerprint: "fresh"}, nil
 		}}, nil

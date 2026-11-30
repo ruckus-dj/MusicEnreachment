@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/riverqueue/river"
@@ -18,17 +19,31 @@ type sourceAnalysisPendingRootDispatcher interface {
 	DispatchPending(context.Context) error
 }
 
+type terminalScanHandoffRecovery interface {
+	RecoverTerminalSourceScanHandoffs(context.Context) error
+}
+
 type SourceAnalysisPendingDispatchWorker struct {
 	river.WorkerDefaults[SourceAnalysisPendingDispatchArgs]
 	dispatcher sourceAnalysisPendingRootDispatcher
+	recovery   terminalScanHandoffRecovery
 }
 
 func NewSourceAnalysisPendingDispatchWorker(dispatcher sourceAnalysisPendingRootDispatcher) *SourceAnalysisPendingDispatchWorker {
 	return &SourceAnalysisPendingDispatchWorker{dispatcher: dispatcher}
 }
 
+func (worker *SourceAnalysisPendingDispatchWorker) WithTerminalScanRecovery(recovery terminalScanHandoffRecovery) *SourceAnalysisPendingDispatchWorker {
+	worker.recovery = recovery
+	return worker
+}
+
 func (worker *SourceAnalysisPendingDispatchWorker) Work(ctx context.Context, _ *river.Job[SourceAnalysisPendingDispatchArgs]) error {
-	return worker.dispatcher.DispatchPending(ctx)
+	var recoveryErr error
+	if worker.recovery != nil {
+		recoveryErr = worker.recovery.RecoverTerminalSourceScanHandoffs(ctx)
+	}
+	return errors.Join(recoveryErr, worker.dispatcher.DispatchPending(ctx))
 }
 
 func NewSourceAnalysisPendingDispatchPeriodicJob() *river.PeriodicJob {

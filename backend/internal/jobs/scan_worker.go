@@ -60,16 +60,13 @@ type scanSHA256SettingReader interface {
 	GetSHA256Enabled(context.Context) (bool, error)
 }
 
-type sourceAnalysisPendingDispatcher interface {
-	AdmitPending(context.Context, uuid.UUID) (*persistence.Operation, error)
+type scanAnalysisDeliveryRepository interface {
+	FinishSourceScanDeliveryWithAnalysis(context.Context, uuid.UUID, int, int64, string, persistence.RiverBatchInserter) error
 }
 
 // SourceScanWorker runs one queued scan of a source root. The River job carries
-// only the durable operation ID; the worker reloads the snapshot, the root, the
-// platform and the managed tools, so a job never carries an input that could
-// contradict the stored record. Every precondition is re-checked here, after
-// the enqueue that created the operation, because the root can be edited between
-// the two.
+// only the durable operation ID; the worker reloads the snapshot and the root
+// because the root can be edited between enqueue and execution.
 type SourceScanWorker struct {
 	river.WorkerDefaults[service.ScanSourceJobArgs]
 	repository         scanWorkerRepository
@@ -77,15 +74,14 @@ type SourceScanWorker struct {
 	paths              service.SourceScanPathValidator
 	settings           scanSHA256SettingReader
 	platform           settings.PlatformState
-	pending            sourceAnalysisPendingDispatcher
+	analysis           persistence.RiverBatchInserter
 	incomingGroups     incomingGroupsRefresher
 	matchingReconciles incomingMatchingReconcileDispatcher
 }
 
-// SetPendingDispatcher installs the best-effort handoff that starts analysis
-// work made pending by a newly applied scan generation.
-func (worker *SourceScanWorker) SetPendingDispatcher(dispatcher sourceAnalysisPendingDispatcher) {
-	worker.pending = dispatcher
+// SetAnalysisBatchInserter wires transactional per-file enqueue at scan completion.
+func (worker *SourceScanWorker) SetAnalysisBatchInserter(client persistence.RiverBatchInserter) {
+	worker.analysis = client
 }
 
 func (worker *SourceScanWorker) SetIncomingGroupsRefresher(refresher incomingGroupsRefresher) {
@@ -148,7 +144,7 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	// The apply of this operation committed before the process stopped. The
 	// operation's durable root target is sufficient to finish the delivery.
 	if root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operation.ID {
-		return worker.finishApplied(ctx, operation.ID, root.ID)
+		return worker.finishApplied(ctx, operation)
 	}
 	if errors.Is(sourcefs.ValidateRootPathSupport(root.ConfiguredPath), service.ErrUnsupportedSourceRoot) {
 		return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeUnsupported)
@@ -203,38 +199,45 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 		slog.Warn("source enumeration apply failed", "operation", operation.ID.String(), "cause", err)
 		return worker.fail(ctx, operation, service.SourceScanStageApplying, scanSafeApply)
 	}
-	return worker.finishApplied(ctx, operation.ID, root.ID)
+	return worker.finishApplied(ctx, operation)
 }
 
 // finishApplied reloads the outcome committed with the enumeration. An
 // incomplete traversal records its failure without publishing inventory, so
 // recovery must not infer success from that outcome alone.
-func (worker *SourceScanWorker) finishApplied(ctx context.Context, operationID, rootID uuid.UUID) error {
-	operation, err := worker.repository.GetOperation(ctx, operationID)
+func (worker *SourceScanWorker) finishApplied(ctx context.Context, delivery *persistence.Operation) error {
+	operation, err := worker.repository.GetOperation(ctx, delivery.ID)
 	if err != nil {
 		return err
+	}
+	if operation.Attempt != delivery.Attempt || scanOperationJobID(operation) != scanOperationJobID(delivery) {
+		return fmt.Errorf("finish applied source scan: %w", persistence.ErrSourceAnalysisStale)
 	}
 	if operation.SafeError != nil && *operation.SafeError != "" {
 		return worker.fail(ctx, operation, service.SourceScanStageTraversing, *operation.SafeError)
 	}
-	return worker.finishAndDispatch(ctx, operation, rootID)
+	return worker.finishAndDispatch(ctx, operation)
 }
 
-// finishAndDispatch commits the scan's terminal success before it wakes the
-// pending analysis admission of its root. The succeeded operation releases the
-// hold the scan kept on the root, so the pending service can admit the work the
-// apply made pending instead of leaving it stranded behind a still-running
-// operation. The wake is fenced by the success commit: a duplicate delivery
-// whose Succeed fails has not committed the terminal state and never dispatches.
-// A failed wake is logged and never returned, so a committed scan is not failed
-// or rerun over a best-effort handoff.
-func (worker *SourceScanWorker) finishAndDispatch(ctx context.Context, operation *persistence.Operation, rootID uuid.UUID) error {
-	delivery, ok := worker.repository.(scanDeliveryRepository)
-	if !ok {
-		return fmt.Errorf("source scan delivery fencing repository is unavailable")
-	}
-	if err := delivery.FinishSourceScanDelivery(ctx, operation.ID, operation.Attempt, scanOperationJobID(operation), "succeeded", scanSucceededStage, ""); err != nil {
-		return err
+// finishAndDispatch commits scan success and analysis jobs before the
+// best-effort grouping and matching wakes.
+func (worker *SourceScanWorker) finishAndDispatch(ctx context.Context, operation *persistence.Operation) error {
+	if worker.analysis == nil {
+		if err := worker.repository.FinishSourceScanDelivery(
+			ctx, operation.ID, operation.Attempt, scanOperationJobID(operation), "succeeded", scanSucceededStage, "",
+		); err != nil {
+			return err
+		}
+	} else {
+		delivery, ok := worker.repository.(scanAnalysisDeliveryRepository)
+		if !ok {
+			return fmt.Errorf("source scan batch admission repository is unavailable")
+		}
+		if err := delivery.FinishSourceScanDeliveryWithAnalysis(
+			ctx, operation.ID, operation.Attempt, scanOperationJobID(operation), scanSucceededStage, worker.analysis,
+		); err != nil {
+			return err
+		}
 	}
 	if worker.incomingGroups != nil {
 		if err := worker.incomingGroups.RefreshIfNeeded(context.WithoutCancel(ctx)); err != nil {
@@ -244,11 +247,6 @@ func (worker *SourceScanWorker) finishAndDispatch(ctx context.Context, operation
 	if worker.matchingReconciles != nil {
 		if err := worker.matchingReconciles.DispatchPendingMatchingReconciliations(context.WithoutCancel(ctx)); err != nil {
 			slog.Warn("dispatch incoming matching reconciliations after source scan", "operation", operation.ID, "error", err)
-		}
-	}
-	if worker.pending != nil {
-		if _, err := worker.pending.AdmitPending(ctx, rootID); err != nil {
-			slog.Warn("source analysis pending dispatch failed after scan apply", "operation", operation.ID.String(), "cause", err)
 		}
 	}
 	return nil

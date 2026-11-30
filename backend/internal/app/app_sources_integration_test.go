@@ -92,7 +92,7 @@ func newSourceApplicationFixture(t *testing.T, tc testContainer) sourceApplicati
 		scanWorkerRepository{SetupManagerRepository: setupManager, SourceInventoryRepository: inventory},
 		operations, roots, registry, platform,
 	)
-	worker.SetPendingDispatcher(sourceAnalysis)
+	worker.SetAnalysisBatchInserter(tc.riverClient)
 	analysisWorker := jobs.NewSourceAnalysisWorker(
 		analysisWorkerRepository{SetupManagerRepository: setupManager, SourceInventoryRepository: inventory},
 		operations, registry, registry, platform,
@@ -269,6 +269,7 @@ func TestApplicationSourcesEndpointsDriveTheProductionWorker(t *testing.T) {
 	t.Parallel()
 	fixture := newSourceApplicationFixture(t, startSourceApplicationDatabase(t))
 	fixture.provisionManagedFFprobe(t)
+	fixture.provisionManagedFPCalc(t)
 	if err := fixture.registry.CompleteSetup(context.Background()); err != nil {
 		t.Fatalf("complete the first-run setup: %v", err)
 	}
@@ -456,6 +457,47 @@ func (fixture sourceApplicationFixture) provisionManagedFFprobe(t *testing.T) {
 	}
 	if err := fixture.store.Set(ctx, settings.ActiveFFmpegInstallationKey, installation.ID.String()); err != nil {
 		t.Fatalf("activate the managed ffmpeg installation: %v", err)
+	}
+}
+
+func (fixture sourceApplicationFixture) provisionManagedFPCalc(t *testing.T) {
+	t.Helper()
+	ctx := t.Context()
+	const release = "1.6.1"
+	const banner = "fpcalc version " + release
+	root, exists, err := fixture.registry.GetToolsDirectory(ctx)
+	if err != nil || !exists {
+		t.Fatalf("read the managed tools directory: %v, exists=%v", err, exists)
+	}
+	directory := filepath.Join(root, "fpcalc", release)
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source, err := cachedAppAnalysisFPCalc()
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform := fixture.platform.Platform
+	name := tools.ExpectedExecutables(tools.PackageFPCalc, platform.GOOS)[0]
+	if err := copyAppScanProbe(source, filepath.Join(directory, name), nil); err != nil {
+		t.Fatal(err)
+	}
+	versions, err := json.Marshal(map[string]string{name: banner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifiedAt := time.Now().UTC()
+	installation := &persistence.ToolInstallation{
+		ID: uuid.New(), PackageKind: string(tools.PackageFPCalc),
+		PlatformGOOS: platform.GOOS, PlatformGOARCH: platform.GOARCH,
+		SourceName: "chromaprint", ReleaseIdentity: release, RelativePath: testInstallationRelativePath(platform.GOOS, "fpcalc", release),
+		State: "ready", Version: release, ExecutableVerificationOutput: versions, VerifiedAt: &verifiedAt,
+	}
+	if err := fixture.installer.CreateInstallation(ctx, installation); err != nil {
+		t.Fatalf("create the managed fpcalc installation: %v", err)
+	}
+	if err := fixture.store.Set(ctx, settings.ActiveFPCalcInstallationKey, installation.ID.String()); err != nil {
+		t.Fatalf("activate the managed fpcalc installation: %v", err)
 	}
 }
 

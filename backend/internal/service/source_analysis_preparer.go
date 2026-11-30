@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"strings"
 	"time"
 
@@ -40,9 +41,11 @@ type SourceAnalysisProbe interface {
 	ProbeMediaFile(context.Context, sourcefs.RegularFile) ([]byte, error)
 }
 
+// SourceAnalysisFingerprinter analyzes a source file. Tool verification,
+// including the fpcalc -version invocation, belongs to Setup; analysis only
+// records the Setup-persisted version as provenance.
 type SourceAnalysisFingerprinter interface {
 	Fingerprint(context.Context, string) (tools.FPCalcResult, error)
-	Version(context.Context) (tools.FPCalcVersion, error)
 }
 
 type SourceAnalysisMetadataReader interface {
@@ -118,10 +121,12 @@ type SourceAnalysisPreparing interface {
 type SourceAnalysisPreparerConfig struct {
 	ProbeExecutable string
 	// FFProbeVersion is the verified banner for the pinned ffprobe selection.
-	FFProbeVersion       string
-	AnalysisPolicy       int
-	ProbeResult          persistence.SourceMediaVariant
-	FPCalcExecutable     string
+	FFProbeVersion   string
+	AnalysisPolicy   int
+	ProbeResult      persistence.SourceMediaVariant
+	FPCalcExecutable string
+	// FPCalcVersion is the Setup-persisted version selection. New fingerprint
+	// results record it as provenance; analysis never re-runs tool verification.
 	FPCalcVersion        tools.FPCalcVersion
 	FingerprintResult    persistence.SourceFingerprintResult
 	ProbeFactory         func(string) (SourceAnalysisProbe, error)
@@ -327,6 +332,9 @@ func (preparer *SourceAnalysisPreparer) runFingerprint(ctx context.Context, serv
 	if serverPath == "" {
 		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "server source path is unavailable for fingerprint analysis"}}
 	}
+	if preparer.config.FPCalcVersion.Version == "" || preparer.config.FPCalcVersion.Banner == "" {
+		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "verified fpcalc provenance is unavailable"}}
+	}
 	release, err := preparer.acquireHold(ctx, SourceAnalysisFingerprintStep)
 	if err != nil {
 		if errors.Is(err, persistence.ErrToolsRootMoveActive) {
@@ -341,20 +349,13 @@ func (preparer *SourceAnalysisPreparer) runFingerprint(ctx context.Context, serv
 	if err != nil {
 		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "managed fpcalc is unavailable"}}
 	}
-	actualVersion, err := fingerprinter.Version(ctx)
-	if err != nil {
-		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "managed fpcalc version could not be verified"}}
-	}
-	if preparer.config.FPCalcVersion.Version == "" || actualVersion.Version != preparer.config.FPCalcVersion.Version {
-		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: "managed fpcalc version no longer matches the selected installation"}}
-	}
 	calculated, err := fingerprinter.Fingerprint(ctx, serverPath)
 	if err != nil {
 		return SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisFailed, SafeError: safeFingerprintError(err)}}
 	}
 	completed := preparer.config.FingerprintResult
-	completed.FPCalcVersion = actualVersion.Version
-	completed.VersionBanner = actualVersion.Banner
+	completed.FPCalcVersion = preparer.config.FPCalcVersion.Version
+	completed.VersionBanner = preparer.config.FPCalcVersion.Banner
 	completed.AlgorithmID = int16(calculated.Algorithm)
 	completed.Fingerprint = calculated.Fingerprint
 	completed.ReportedDuration = calculated.Duration
@@ -415,12 +416,18 @@ func safeProbeError(err error) string {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return "source technical analysis was canceled"
 	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+		return "managed ffprobe is unavailable"
+	}
 	return "managed ffprobe could not analyze the source file"
 }
 
 func safeFingerprintError(err error) string {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return "source fingerprint analysis was canceled"
+	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+		return "managed fpcalc is unavailable"
 	}
 	return "managed fpcalc could not analyze the source file"
 }

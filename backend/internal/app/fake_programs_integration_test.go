@@ -29,12 +29,24 @@ func cachedAppScanProbe() (string, error) {
 		build := exec.Command("go", "build", "-o", filepath.Join(appFakeProgramDir, "scanningprobe"), "../jobs/testdata/scanningprobe")
 		if output, err := build.CombinedOutput(); err != nil {
 			appFakeProgramErr = fmt.Errorf("build scan probe helper: %w: %s", err, output)
+			return
+		}
+		build = exec.Command("go", "build", "-o", filepath.Join(appFakeProgramDir, "analysisfpcalc"), "../jobs/testdata/analysisfpcalc")
+		if output, err := build.CombinedOutput(); err != nil {
+			appFakeProgramErr = fmt.Errorf("build source fingerprint helper: %w: %s", err, output)
 		}
 	})
 	if appFakeProgramErr != nil {
 		return "", appFakeProgramErr
 	}
 	return filepath.Join(appFakeProgramDir, "scanningprobe"), nil
+}
+
+func cachedAppAnalysisFPCalc() (string, error) {
+	if _, err := cachedAppScanProbe(); err != nil {
+		return "", err
+	}
+	return filepath.Join(appFakeProgramDir, "analysisfpcalc"), nil
 }
 
 func copyAppScanProbe(source, target string, config any) error {

@@ -38,7 +38,7 @@ func TestSourceScanFinishRefreshesAfterSettlementAndIgnoresRefreshError(t *testi
 	refresher := &incomingGroupsRefreshSpy{err: errors.New("refresh failed"), order: &order}
 	worker := &SourceScanWorker{repository: &scanFinishSpy{order: &order}, incomingGroups: refresher}
 	operation := &persistence.Operation{ID: uuid.New(), Attempt: 1}
-	if err := worker.finishAndDispatch(context.Background(), operation, uuid.New()); err != nil {
+	if err := worker.finishAndDispatch(context.Background(), operation); err != nil {
 		t.Fatalf("finishAndDispatch() error = %v", err)
 	}
 	if refresher.calls != 1 {

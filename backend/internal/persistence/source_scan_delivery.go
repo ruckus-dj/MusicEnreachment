@@ -68,6 +68,34 @@ func (repository *SourceInventoryRepository) SetSourceScanDeliveryStage(ctx cont
 // records its terminal state. The attempt/job fence is checked under the same
 // operation lock, so an old delivery cannot affect a retry.
 func (repository *SourceInventoryRepository) FinishSourceScanDelivery(ctx context.Context, operationID uuid.UUID, attempt int, jobID int64, state, stage, safeError string) error {
+	return repository.finishSourceScanDelivery(ctx, operationID, attempt, jobID, state, stage, safeError, nil)
+}
+
+// FinishSourceScanDeliveryWithAnalysis commits a successful scan and the jobs
+// for its new work together. The inventory is already published; a failed
+// handoff leaves the scan running so the same delivery can retry without walking.
+func (repository *SourceInventoryRepository) FinishSourceScanDeliveryWithAnalysis(
+	ctx context.Context,
+	operationID uuid.UUID,
+	attempt int,
+	jobID int64,
+	stage string,
+	client RiverBatchInserter,
+) error {
+	if client == nil {
+		return fmt.Errorf("finish source scan delivery: River batch client is required")
+	}
+	return repository.finishSourceScanDelivery(ctx, operationID, attempt, jobID, "succeeded", stage, "", client)
+}
+
+func (repository *SourceInventoryRepository) finishSourceScanDelivery(
+	ctx context.Context,
+	operationID uuid.UUID,
+	attempt int,
+	jobID int64,
+	state, stage, safeError string,
+	analysis RiverBatchInserter,
+) error {
 	if state != "failed" && state != "succeeded" {
 		return fmt.Errorf("finish source scan delivery: invalid terminal state")
 	}
@@ -75,11 +103,36 @@ func (repository *SourceInventoryRepository) FinishSourceScanDelivery(ctx contex
 		return fmt.Errorf("finish source scan delivery: a safe error is required")
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		var rootID uuid.UUID
+		if analysis != nil {
+			if err := lockScanAnalysisAdmission(ctx, tx); err != nil {
+				return fmt.Errorf("finish source scan delivery: %w", err)
+			}
+			target, err := operationTargetSourceRoot(ctx, tx, operationID)
+			if err != nil {
+				return fmt.Errorf("finish source scan delivery: read target root: %w", err)
+			}
+			if target == nil {
+				return fmt.Errorf("finish source scan delivery: %w", ErrSourceAnalysisStale)
+			}
+			var root SourceRoot
+			if err := tx.NewSelect().Model(&root).Where("id=?", *target).For("UPDATE").Scan(ctx); err != nil {
+				return fmt.Errorf("finish source scan delivery: lock root: %w", err)
+			}
+			if root.LastAppliedOperationID == nil || *root.LastAppliedOperationID != operationID || root.Stale() {
+				return fmt.Errorf("finish source scan delivery: %w", ErrSourceAnalysisStale)
+			}
+			rootID = root.ID
+		}
 		operation, err := scanDeliveryForUpdate(ctx, tx, operationID, attempt, jobID)
 		if err != nil {
 			return err
 		}
 		if operation.State != "queued" && operation.State != "running" {
+			return fmt.Errorf("finish source scan delivery: %w", ErrSourceAnalysisStale)
+		}
+		if analysis != nil && (operation.State != "running" || operation.SafeError != nil ||
+			operation.TargetSourceRootID == nil || *operation.TargetSourceRootID != rootID) {
 			return fmt.Errorf("finish source scan delivery: %w", ErrSourceAnalysisStale)
 		}
 		var hasSuccessfulRetainedAnalysis bool
@@ -122,8 +175,25 @@ func (repository *SourceInventoryRepository) FinishSourceScanDelivery(ctx contex
 				return fmt.Errorf("finish source scan delivery: persist matching reconciliation event: %w", err)
 			}
 		}
+		if analysis != nil {
+			if err := enqueueEnumeratedSourceAnalysis(ctx, tx, rootID, operationID, analysis); err != nil {
+				return fmt.Errorf("finish source scan delivery: %w", err)
+			}
+		}
 		return recordScanPipelineScanFinished(ctx, tx, operation)
 	})
+}
+
+func lockScanAnalysisAdmission(ctx context.Context, tx bun.Tx) error {
+	// A work-directory change checks for queued analysis under the exclusive
+	// gate. Queue admissions only need a shared lock.
+	if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
+		return fmt.Errorf("lock work directory configuration: %w", err)
+	}
+	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+		return fmt.Errorf("lock output admission gate: %w", err)
+	}
+	return nil
 }
 
 // DeleteSourceScanCandidatesForRootDelivery validates the root captured by a

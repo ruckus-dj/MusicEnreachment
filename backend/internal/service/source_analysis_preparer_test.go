@@ -77,12 +77,14 @@ func (recorder *preparerMetadataRecorder) recorded() ([]metadata.ReadRequest, []
 type preparerFingerprinter struct {
 	versionCalls atomic.Int32
 	fingerprint  func(context.Context, string) (tools.FPCalcResult, error)
-	version      tools.FPCalcVersion
 }
 
+// Version is not part of SourceAnalysisFingerprinter. It stays only as a
+// canary for the rule that analysis must never verify the tool version, so the
+// recorded call count has to remain zero.
 func (fingerprinter *preparerFingerprinter) Version(context.Context) (tools.FPCalcVersion, error) {
 	fingerprinter.versionCalls.Add(1)
-	return fingerprinter.version, nil
+	return tools.FPCalcVersion{}, errors.New("analysis must not verify the fpcalc version")
 }
 func (fingerprinter *preparerFingerprinter) Fingerprint(ctx context.Context, path string) (tools.FPCalcResult, error) {
 	return fingerprinter.fingerprint(ctx, path)
@@ -160,7 +162,7 @@ func TestSourceAnalysisPreparerPersistsCompleteTechnicalAnalysis(t *testing.T) {
 	config.ProbeFactory = func(string) (SourceAnalysisProbe, error) {
 		return preparerProbe(func(context.Context, sourcefs.RegularFile) ([]byte, error) { return raw, nil }), nil
 	}
-	fingerprinter := &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+	fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
 		return tools.FPCalcResult{Fingerprint: "fingerprint"}, nil
 	}}
 	config.FingerprinterFactory = func(string) (SourceAnalysisFingerprinter, error) { return fingerprinter, nil }
@@ -203,7 +205,7 @@ func TestSourceAnalysisPreparerAcceptsNoAudioAndFailsMalformedProbeLocally(t *te
 			config.ProbeFactory = func(string) (SourceAnalysisProbe, error) {
 				return preparerProbe(func(context.Context, sourcefs.RegularFile) ([]byte, error) { return []byte(test.raw), nil }), nil
 			}
-			fingerprinter := &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+			fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
 				return tools.FPCalcResult{Fingerprint: "still succeeds"}, nil
 			}}
 			config.FingerprinterFactory = func(string) (SourceAnalysisFingerprinter, error) { return fingerprinter, nil }
@@ -264,7 +266,7 @@ func TestSourceAnalysisPreparerDoesNotStartRunnersBeforeIndependentCacheLookups(
 			return []byte(`{"format":{},"streams":[{"codec_type":"audio"}]}`), nil
 		}), nil
 	}
-	fingerprinter := &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+	fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
 		if cache.probeCalls.Load() != 1 || cache.fingerprintCalls.Load() != 1 {
 			t.Error("fingerprint started before both cache lookups completed")
 		}
@@ -369,7 +371,7 @@ func TestSourceAnalysisPreparerHashFailureDoesNotUseSuppliedDigestOrBlockRunners
 			return []byte(`{"format":{},"streams":[]}`), nil
 		}), nil
 	}
-	fingerprinter := &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+	fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
 		fingerprintCalls.Add(1)
 		return tools.FPCalcResult{Fingerprint: "ok"}, nil
 	}}
@@ -460,7 +462,7 @@ func TestSourceAnalysisPreparerTargetMasksAndFingerprintCacheBypass(t *testing.T
 			return []byte(`{"format":{},"streams":[]}`), nil
 		}), nil
 	}
-	fingerprinter := &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+	fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
 		fingerprintCalls.Add(1)
 		return tools.FPCalcResult{Fingerprint: "fresh"}, nil
 	}}
@@ -521,7 +523,7 @@ func TestSourceAnalysisPreparerCacheHitsAreIndependent(t *testing.T) {
 					return []byte(`{"format":{},"streams":[]}`), nil
 				}), nil
 			}
-			fp := &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+			fp := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
 				fingerprintRuns.Add(1)
 				return tools.FPCalcResult{Fingerprint: "fresh"}, nil
 			}}
@@ -564,7 +566,7 @@ func TestSourceAnalysisPreparerCacheLookupFailureIsStepLocal(t *testing.T) {
 			return []byte(`{"format":{},"streams":[]}`), nil
 		}), nil
 	}
-	fingerprinter := &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+	fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
 		fingerprintRuns.Add(1)
 		return tools.FPCalcResult{Fingerprint: "fresh"}, nil
 	}}
@@ -581,7 +583,7 @@ func TestSourceAnalysisPreparerCacheLookupFailureIsStepLocal(t *testing.T) {
 	}
 }
 
-func TestSourceAnalysisPreparerSiblingFailureIsIndependentAndVersionIsPinned(t *testing.T) {
+func TestSourceAnalysisPreparerSiblingFailureIsIndependent(t *testing.T) {
 	file := preparerTestFile(t, "audio")
 	config := preparerConfig()
 	config.ProbeFactory = func(string) (SourceAnalysisProbe, error) {
@@ -589,21 +591,74 @@ func TestSourceAnalysisPreparerSiblingFailureIsIndependentAndVersionIsPinned(t *
 			return nil, errors.New("private ffprobe error")
 		}), nil
 	}
-	var fingerprintCalls atomic.Int32
-	fingerprinter := &preparerFingerprinter{version: tools.FPCalcVersion{Version: "9.9.9"}, fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
-		fingerprintCalls.Add(1)
-		return tools.FPCalcResult{}, errors.New("unexpected fingerprint run")
+	fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+		return tools.FPCalcResult{Algorithm: 1, Fingerprint: "fresh"}, nil
 	}}
 	config.FingerprinterFactory = func(string) (SourceAnalysisFingerprinter, error) { return fingerprinter, nil }
 	result := NewSourceAnalysisPreparer(config).Prepare(context.Background(), SourceAnalysisPrepareRequest{
 		File: file, ServerPath: "/server/file", Targets: SourceAnalysisTargetProbe | SourceAnalysisTargetFingerprint,
 	})
-	if result.Probe.State != SourceAnalysisFailed || result.Probe.SafeError != "managed ffprobe could not analyze the source file" || result.Fingerprint.State != SourceAnalysisFailed || result.Fingerprint.SafeError != "managed fpcalc version no longer matches the selected installation" {
-		t.Fatalf("unexpected failure outcomes: %#v", result)
+	if result.Probe.State != SourceAnalysisFailed || result.Probe.SafeError != "managed ffprobe could not analyze the source file" || result.Fingerprint.State != SourceAnalysisSucceeded {
+		t.Fatalf("unexpected sibling outcomes: %#v", result)
 	}
-	if fingerprintCalls.Load() != 0 {
-		t.Fatal("fingerprint ran after selected-version mismatch")
-	}
+}
+
+// Analysis records the Setup-persisted fpcalc version as provenance and never
+// re-runs tool verification. The cache path preserves the stored provenance and
+// does not construct a fingerprinter at all.
+func TestSourceAnalysisPreparerDoesNotVerifyToolVersion(t *testing.T) {
+	t.Run("actual analysis uses Setup provenance", func(t *testing.T) {
+		file := preparerTestFile(t, "audio")
+		config := preparerConfig()
+		fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+			return tools.FPCalcResult{Algorithm: 1, Fingerprint: "fresh"}, nil
+		}}
+		config.FingerprinterFactory = func(string) (SourceAnalysisFingerprinter, error) { return fingerprinter, nil }
+		result := NewSourceAnalysisPreparer(config).Prepare(context.Background(), SourceAnalysisPrepareRequest{
+			File: file, ServerPath: "/server/audio.flac", Targets: SourceAnalysisTargetFingerprint,
+		})
+		if result.Fingerprint.State != SourceAnalysisSucceeded || result.Fingerprint.Result == nil {
+			t.Fatalf("analysis outcome = %#v", result.Fingerprint)
+		}
+		if result.Fingerprint.Result.FPCalcVersion != "1.2.3" || result.Fingerprint.Result.VersionBanner != "fpcalc version 1.2.3" {
+			t.Errorf("provenance = (%q, %q), want the Setup-persisted version", result.Fingerprint.Result.FPCalcVersion, result.Fingerprint.Result.VersionBanner)
+		}
+		if calls := fingerprinter.versionCalls.Load(); calls != 0 {
+			t.Fatalf("analysis verified the fpcalc version %d time(s)", calls)
+		}
+	})
+
+	t.Run("cache hit keeps cached provenance", func(t *testing.T) {
+		file := preparerTestFile(t, "audio")
+		digest := sha256.Sum256([]byte("audio"))
+		cached := &persistence.SourceFingerprintResult{
+			ID: uuid.New(), SourceSHA256: digest[:], FPCalcVersion: "1.2.2", VersionBanner: "fpcalc version 1.2.2",
+			AlgorithmNamespace: "chromaprint", Fingerprint: "cached",
+		}
+		config := preparerConfig()
+		config.Cache = &preparerCache{
+			fingerprintLookup: func(context.Context, [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+				return cached, true, nil
+			},
+		}
+		fingerprinter := &preparerFingerprinter{fingerprint: func(context.Context, string) (tools.FPCalcResult, error) {
+			return tools.FPCalcResult{}, errors.New("cache hit must not fingerprint")
+		}}
+		var factories atomic.Int32
+		config.FingerprinterFactory = func(string) (SourceAnalysisFingerprinter, error) {
+			factories.Add(1)
+			return fingerprinter, nil
+		}
+		result := NewSourceAnalysisPreparer(config).Prepare(context.Background(), SourceAnalysisPrepareRequest{
+			File: file, ExistingSHA256: &digest, ServerPath: "/server/audio.flac", Targets: SourceAnalysisTargetFingerprint,
+		})
+		if result.Fingerprint.State != SourceAnalysisCacheHit || result.Fingerprint.Result != cached {
+			t.Fatalf("cache outcome = %#v", result.Fingerprint)
+		}
+		if factories.Load() != 0 || fingerprinter.versionCalls.Load() != 0 {
+			t.Fatalf("cache hit used tools: factories=%d version calls=%d", factories.Load(), fingerprinter.versionCalls.Load())
+		}
+	})
 }
 
 func TestSourceAnalysisPreparerCancellationJoinsRunnersAndReleasesHolds(t *testing.T) {
@@ -626,7 +681,7 @@ func TestSourceAnalysisPreparerCancellationJoinsRunnersAndReleasesHolds(t *testi
 			return nil, ctx.Err()
 		}), nil
 	}
-	fingerprinter := &preparerFingerprinter{version: config.FPCalcVersion, fingerprint: func(ctx context.Context, _ string) (tools.FPCalcResult, error) {
+	fingerprinter := &preparerFingerprinter{fingerprint: func(ctx context.Context, _ string) (tools.FPCalcResult, error) {
 		close(fingerprintStarted)
 		<-ctx.Done()
 		<-fingerprintRelease

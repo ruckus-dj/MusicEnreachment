@@ -89,18 +89,17 @@ type sourceAnalysisArtifactRetirer interface {
 
 type SourceAnalysisWorker struct {
 	river.WorkerDefaults[service.SourceAnalysisJobArgs]
-	repository           analysisWorkerRepository
-	operations           *service.Operations
-	toolsDirectory       service.ToolsDirectoryReader
-	runtimeSettings      analysisWorkerSettings
-	platform             settings.PlatformState
-	preparer             service.SourceAnalysisPreparing
-	inputPreparer        service.SourceAnalysisInputPreparing
-	verifyFFProbeVersion func(context.Context, string) (string, error)
-	pendingDispatcher    pendingDispatcher
-	incomingGroups       incomingGroupsRefresher
-	matchingReconciles   incomingMatchingReconcileDispatcher
-	fileLimiter          *sourceFileLimiter
+	repository         analysisWorkerRepository
+	operations         *service.Operations
+	toolsDirectory     service.ToolsDirectoryReader
+	runtimeSettings    analysisWorkerSettings
+	platform           settings.PlatformState
+	preparer           service.SourceAnalysisPreparing
+	inputPreparer      service.SourceAnalysisInputPreparing
+	pendingDispatcher  pendingDispatcher
+	incomingGroups     incomingGroupsRefresher
+	matchingReconciles incomingMatchingReconcileDispatcher
+	fileLimiter        *sourceFileLimiter
 }
 
 // sourceFileLimiter is shared by all River deliveries handled by this worker.
@@ -350,6 +349,9 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 	admittedOperation := operation
 	operation, selections, _, err := worker.repository.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, worker.platform.Platform.GOOS, worker.platform.Platform.GOARCH)
 	if err != nil {
+		if errors.Is(err, persistence.ErrToolsRootMoveActive) {
+			return river.JobSnooze(time.Second)
+		}
 		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
 			// A delivery that still owns the operation fence can become stale
 			// before it acquires its work/root holds (for example, the root was
@@ -974,53 +976,9 @@ func (worker *SourceAnalysisWorker) preparerConfig(ctx context.Context, snapshot
 			}
 			if filepath.IsAbs(executable) && pathInside(root, executable) {
 				config.ProbeExecutable = executable
-				config.ProbeFactory = func(path string) (service.SourceAnalysisProbe, error) {
-					ffmpegPath := filepath.Join(base, "ffmpeg")
-					if worker.platform.Platform.GOOS == "windows" {
-						ffmpegPath += ".exe"
-					}
-					runner := tools.CommandRunner(tools.SystemRunner{})
-					if worker.verifyFFProbeVersion != nil {
-						// Preserve the test seam for probe output while still verifying ffmpeg freshly.
-						probeOutput, err := worker.verifyFFProbeVersion(ctx, path)
-						if err != nil {
-							return nil, fmt.Errorf("verify managed ffprobe version: %w", err)
-						}
-						ffmpegOutput, err := runner.Run(ctx, ffmpegPath, "-version")
-						if err != nil {
-							return nil, fmt.Errorf("verify managed ffmpeg version: %w", err)
-						}
-						evidence := map[string]string{"ffmpeg": string(ffmpegOutput), "ffprobe": probeOutput}
-						if worker.platform.Platform.GOOS == "windows" {
-							evidence["ffmpeg.exe"], evidence["ffprobe.exe"] = evidence["ffmpeg"], evidence["ffprobe"]
-						}
-						verification := tools.VerificationResult{Evidence: evidence}
-						canonical, err := tools.CanonicalPackageVersion(verification.Evidence, tools.PackageFFmpeg, worker.platform.Platform.GOOS)
-						verification.Version = canonical
-						if err != nil || verification.Version != selection.Version {
-							return nil, fmt.Errorf("managed ffmpeg package version does not match pinned selection")
-						}
-					} else {
-						verification := tools.VerificationResult{Evidence: make(map[string]string, 2)}
-						for name, executable := range map[string]string{"ffmpeg": ffmpegPath, "ffprobe": path} {
-							output, err := runner.Run(ctx, executable, "-version")
-							if err != nil {
-								return nil, fmt.Errorf("verify managed %s version: %w", name, err)
-							}
-							key := name
-							if worker.platform.Platform.GOOS == "windows" {
-								key += ".exe"
-							}
-							verification.Evidence[key] = string(output)
-						}
-						canonical, err := tools.CanonicalPackageVersion(verification.Evidence, tools.PackageFFmpeg, worker.platform.Platform.GOOS)
-						verification.Version = canonical
-						if err != nil || verification.Version != selection.Version {
-							return nil, fmt.Errorf("managed ffmpeg package version does not match pinned selection")
-						}
-					}
-					return tools.NewFFProbe(path)
-				}
+				// Installation verification supplies the cache version. Analysis
+				// starts ffprobe only to probe the input.
+				config.ProbeFactory = func(path string) (service.SourceAnalysisProbe, error) { return tools.NewFFProbe(path) }
 			} else if !needsFingerprint {
 				return config, fmt.Errorf("pinned ffprobe path is invalid")
 			}

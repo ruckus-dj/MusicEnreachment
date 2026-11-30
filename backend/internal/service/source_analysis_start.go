@@ -17,8 +17,8 @@ import (
 
 const (
 	SourceAnalysisOperationKind = "analyze_source"
-	SourceAnalysisJobKind       = "analyze_source_v1"
-	SourceAnalysisQueue         = "source_analysis"
+	SourceAnalysisJobKind       = persistence.SourceAnalysisJobKind
+	SourceAnalysisQueue         = persistence.SourceAnalysisQueue
 	SourceAnalysisStageQueued   = "queued"
 	SourceAnalysisStageProbing  = "probing"
 	SourceAnalysisStageApplying = "applying"
@@ -33,13 +33,7 @@ var (
 	ErrSourceLocationNotFound    = persistence.ErrSourceLocationNotFound
 )
 
-// SourceAnalysisJobArgs carries only the durable operation ID. The worker
-// reloads the snapshot and every input from that operation.
-type SourceAnalysisJobArgs struct {
-	OperationID uuid.UUID `json:"operation_id"`
-}
-
-func (SourceAnalysisJobArgs) Kind() string { return SourceAnalysisJobKind }
+type SourceAnalysisJobArgs = persistence.SourceAnalysisJobArgs
 
 type SourceAnalysisStepRequest struct {
 	RootID            uuid.UUID
