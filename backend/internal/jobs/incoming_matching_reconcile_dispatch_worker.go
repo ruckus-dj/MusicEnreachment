@@ -14,6 +14,10 @@ func (IncomingMatchingReconcileDispatchArgs) Kind() string {
 	return IncomingMatchingReconcileDispatchJobKind
 }
 
+type incomingMatchingReconcileDispatcher interface {
+	DispatchPendingMatchingReconciliations(context.Context) error
+}
+
 type IncomingMatchingReconcileDispatchWorker struct {
 	river.WorkerDefaults[IncomingMatchingReconcileDispatchArgs]
 	dispatcher incomingMatchingReconcileDispatcher

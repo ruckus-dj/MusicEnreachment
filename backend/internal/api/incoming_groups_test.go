@@ -22,10 +22,6 @@ type incomingGroupsTestStore struct {
 	groups   []persistence.IncomingGroupingGroup
 }
 
-func (store *incomingGroupsTestStore) State(context.Context) (persistence.IncomingGroupingState, error) {
-	return store.state, nil
-}
-
 func (store *incomingGroupsTestStore) ReadVisibleCount(context.Context) (int, bool, error) {
 	if store.state.NeedsRefresh {
 		return 0, false, nil
@@ -52,6 +48,13 @@ func (store *incomingGroupsTestStore) Refresh(ctx context.Context, compute persi
 		store.state.NeedsRefresh = false
 	}
 	return err
+}
+
+func (store *incomingGroupsTestStore) RefreshIfNeeded(ctx context.Context, compute persistence.IncomingGroupingCompute) error {
+	if !store.state.NeedsRefresh {
+		return nil
+	}
+	return store.Refresh(ctx, compute)
 }
 
 func (store *incomingGroupsTestStore) Confirm(_ context.Context, epoch int64, compute persistence.IncomingGroupingCompute) error {

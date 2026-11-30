@@ -33,6 +33,10 @@ type publicationAutoAlbumAdmitter interface {
 	AdmitAutomaticAlbum(context.Context, persistence.PublicationAutoAlbumRequest) error
 }
 
+type incomingGroupsRefresher interface {
+	RefreshIfNeeded(context.Context) error
+}
+
 type PublicationAutoAlbumWorker struct {
 	river.WorkerDefaults[persistence.PublicationAutoAlbumArgs]
 	repository publicationAutoAlbumRepository

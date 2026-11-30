@@ -411,16 +411,26 @@ type IncomingGroupingCompute func([]IncomingGroupingCapture, []IncomingGroupingG
 // Refresh computes and replaces the read model while fencing it against source
 // mutations. The callback is pure service logic over the fresh persisted snapshot.
 func (repository *IncomingGroupingRepository) Refresh(ctx context.Context, compute IncomingGroupingCompute) error {
-	return repository.runGroupingCompute(ctx, nil, compute)
+	return repository.runGroupingCompute(ctx, nil, false, compute)
+}
+
+// RefreshIfNeeded also checks the marker under the writer lock so overlapping
+// wakes or consumers don't rewrite a revision already covered by a refresh.
+func (repository *IncomingGroupingRepository) RefreshIfNeeded(ctx context.Context, compute IncomingGroupingCompute) error {
+	state, err := repository.State(ctx)
+	if err != nil || !state.NeedsRefresh {
+		return err
+	}
+	return repository.runGroupingCompute(ctx, nil, true, compute)
 }
 
 // Confirm computes an explicitly requested correction against a freshly locked
 // snapshot; no page draft is persisted between preview and this call.
 func (repository *IncomingGroupingRepository) Confirm(ctx context.Context, expectedEpoch int64, compute IncomingGroupingCompute) error {
-	return repository.runGroupingCompute(ctx, &expectedEpoch, compute)
+	return repository.runGroupingCompute(ctx, &expectedEpoch, false, compute)
 }
 
-func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Context, expectedEpoch *int64, compute IncomingGroupingCompute) error {
+func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Context, expectedEpoch *int64, onlyIfDirty bool, compute IncomingGroupingCompute) error {
 	if compute == nil {
 		return fmt.Errorf("incoming grouping computation is required")
 	}
@@ -437,6 +447,9 @@ func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Con
 		}
 		if expectedEpoch != nil && state.Revision != *expectedEpoch {
 			return ErrIncomingGroupingConflict
+		}
+		if onlyIfDirty && !state.NeedsRefresh {
+			return nil
 		}
 		captures, err := loadIncomingGroupingCaptures(ctx, tx)
 		if err != nil {

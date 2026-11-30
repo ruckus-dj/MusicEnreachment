@@ -62,20 +62,12 @@ type sourceFileConcurrencyReader interface {
 	GetSourceFileConcurrency(context.Context) (int, error)
 }
 
-type incomingGroupsRefresher interface {
-	RefreshIfNeeded(context.Context) error
-}
-
 // pendingDispatcher admits the next queued batch for a source root after a
 // normalized analysis settles. The pending service owns the root-exclusive
 // admission; the worker only wakes it after a committed terminal settlement, so
 // the release of the operation's holds never strands pending siblings.
 type pendingDispatcher interface {
 	AdmitPending(context.Context, uuid.UUID) (*persistence.Operation, error)
-}
-
-type incomingMatchingReconcileDispatcher interface {
-	DispatchPendingMatchingReconciliations(context.Context) error
 }
 
 // sourceAnalysisArtifactRetirer is an optional persistence capability. The
@@ -89,17 +81,15 @@ type sourceAnalysisArtifactRetirer interface {
 
 type SourceAnalysisWorker struct {
 	river.WorkerDefaults[service.SourceAnalysisJobArgs]
-	repository         analysisWorkerRepository
-	operations         *service.Operations
-	toolsDirectory     service.ToolsDirectoryReader
-	runtimeSettings    analysisWorkerSettings
-	platform           settings.PlatformState
-	preparer           service.SourceAnalysisPreparing
-	inputPreparer      service.SourceAnalysisInputPreparing
-	pendingDispatcher  pendingDispatcher
-	incomingGroups     incomingGroupsRefresher
-	matchingReconciles incomingMatchingReconcileDispatcher
-	fileLimiter        *sourceFileLimiter
+	repository        analysisWorkerRepository
+	operations        *service.Operations
+	toolsDirectory    service.ToolsDirectoryReader
+	runtimeSettings   analysisWorkerSettings
+	platform          settings.PlatformState
+	preparer          service.SourceAnalysisPreparing
+	inputPreparer     service.SourceAnalysisInputPreparing
+	pendingDispatcher pendingDispatcher
+	fileLimiter       *sourceFileLimiter
 }
 
 // sourceFileLimiter is shared by all River deliveries handled by this worker.
@@ -259,14 +249,6 @@ func (worker *SourceAnalysisWorker) WithInputPreparer(preparer service.SourceAna
 // client.
 func (worker *SourceAnalysisWorker) SetPendingDispatcher(dispatcher pendingDispatcher) {
 	worker.pendingDispatcher = dispatcher
-}
-
-func (worker *SourceAnalysisWorker) SetIncomingGroupsRefresher(refresher incomingGroupsRefresher) {
-	worker.incomingGroups = refresher
-}
-
-func (worker *SourceAnalysisWorker) SetIncomingMatchingReconcileDispatcher(dispatcher incomingMatchingReconcileDispatcher) {
-	worker.matchingReconciles = dispatcher
 }
 
 // RefreshSourceFileConcurrency rereads the configured limit and wakes active
@@ -518,7 +500,6 @@ func (worker *SourceAnalysisWorker) recoverStaleDelivery(ctx context.Context, op
 		return nil
 	}
 	worker.operations.Notify(operation.ID)
-	worker.refreshIncomingGroups(ctx, operation)
 	return nil
 }
 
@@ -1045,27 +1026,7 @@ func (worker *SourceAnalysisWorker) settleDelivery(ctx context.Context, operatio
 
 func (worker *SourceAnalysisWorker) finishNormalizedDelivery(ctx context.Context, operation *persistence.Operation) {
 	worker.operations.Notify(operation.ID)
-	worker.refreshIncomingGroups(ctx, operation)
-	worker.dispatchIncomingMatchingReconciles(ctx, operation)
 	worker.wakePending(ctx, operation)
-}
-
-func (worker *SourceAnalysisWorker) dispatchIncomingMatchingReconciles(ctx context.Context, operation *persistence.Operation) {
-	if worker.matchingReconciles == nil {
-		return
-	}
-	if err := worker.matchingReconciles.DispatchPendingMatchingReconciliations(context.WithoutCancel(ctx)); err != nil {
-		slog.WarnContext(ctx, "dispatch incoming matching reconciliations after source analysis", "operation", operation.ID, "error", err)
-	}
-}
-
-func (worker *SourceAnalysisWorker) refreshIncomingGroups(ctx context.Context, operation *persistence.Operation) {
-	if worker.incomingGroups == nil {
-		return
-	}
-	if err := worker.incomingGroups.RefreshIfNeeded(context.WithoutCancel(ctx)); err != nil {
-		slog.Warn("refresh incoming groups after source analysis", "operation", operation.ID, "error", err)
-	}
 }
 
 // wakePending admits the next pending batch for the operation's root after its

@@ -77,7 +77,9 @@ func wakeCurrentIncomingMatchingReconciliationWith(ctx context.Context, tx bun.I
 		ON CONFLICT (reason) WHERE reason='current' AND state='pending' DO NOTHING`, uuid.New()).Exec(ctx); err != nil {
 		return fmt.Errorf("wake current incoming matching reconciliation: %w", err)
 	}
-	return nil
+	// Even an existing pending event may now cover inputs committed after
+	// the handoff's last grouping read. Signal that newer snapshot too.
+	return notifyIncomingMatchingOnCommit(ctx, tx)
 }
 
 // CurrentGroupHasActiveMembership reports whether the raw persisted group still

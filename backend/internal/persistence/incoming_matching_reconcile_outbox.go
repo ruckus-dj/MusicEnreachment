@@ -14,6 +14,17 @@ import (
 
 const IncomingMatchingReconcileJobKind = "incoming_matching_reconcile_v1"
 
+// IncomingMatchingWakeChannel carries commit notifications, not work. The
+// grouping marker and reconciliation outbox remain the durable source of truth.
+const IncomingMatchingWakeChannel = "melotrove_incoming_matching"
+
+func notifyIncomingMatchingOnCommit(ctx context.Context, tx bun.IDB) error {
+	if _, err := tx.NewRaw(`SELECT pg_notify(?, '')`, IncomingMatchingWakeChannel).Exec(ctx); err != nil {
+		return fmt.Errorf("notify incoming matching handoff: %w", err)
+	}
+	return nil
+}
+
 type IncomingMatchingReconciliationClaimOutcome int
 
 const (
@@ -83,19 +94,34 @@ func (repository *SourceInventoryRepository) GetIncomingMatchingReconciliationEv
 // exact River job identity in the same transaction. A terminal or missing River
 // delivery is replaced while preserving the event and fencing prior claims.
 func (repository *SourceInventoryRepository) DispatchPendingMatchingReconciliations(ctx context.Context, client RiverInserter, loggers ...*slog.Logger) error {
-	if client == nil {
-		return fmt.Errorf("dispatch matching reconciliations: River client is required")
-	}
 	logger := slog.Default()
 	if len(loggers) > 0 && loggers[0] != nil {
 		logger = loggers[0]
 	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		rows := make([]IncomingMatchingReconcileEvent, 0)
-		if err := tx.NewRaw(`SELECT e.* FROM incoming_matching_reconcile_event AS e
+	return repository.dispatchMatchingReconciliations(ctx, client, logger, true)
+}
+
+// DispatchNewMatchingReconciliations dispatches only new outbox
+// events. Delivery replacement is startup/periodic recovery work.
+func (repository *SourceInventoryRepository) DispatchNewMatchingReconciliations(ctx context.Context, client RiverInserter) error {
+	return repository.dispatchMatchingReconciliations(ctx, client, nil, false)
+}
+
+func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx context.Context, client RiverInserter, logger *slog.Logger, recoverDeliveries bool) error {
+	if client == nil {
+		return fmt.Errorf("dispatch matching reconciliations: River client is required")
+	}
+	query := `SELECT e.* FROM incoming_matching_reconcile_event AS e WHERE e.state='pending'
+		ORDER BY e.created_at,e.id FOR UPDATE OF e`
+	if recoverDeliveries {
+		query = `SELECT e.* FROM incoming_matching_reconcile_event AS e
 			LEFT JOIN river_job AS r ON r.id=e.registered_job_id
 			WHERE e.state='pending' OR (e.state='dispatched' AND (r.id IS NULL OR r.state IN ('cancelled','discarded','completed')))
-			ORDER BY e.created_at,e.id FOR UPDATE OF e SKIP LOCKED`).Scan(ctx, &rows); err != nil {
+			ORDER BY e.created_at,e.id FOR UPDATE OF e SKIP LOCKED`
+	}
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		rows := make([]IncomingMatchingReconcileEvent, 0)
+		if err := tx.NewRaw(query).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("dispatch matching reconciliations: lock eligible events: %w", err)
 		}
 		for _, event := range rows {
@@ -112,7 +138,7 @@ func (repository *SourceInventoryRepository) DispatchPendingMatchingReconciliati
 				if err == nil && riverState != "cancelled" && riverState != "discarded" && riverState != "completed" {
 					continue
 				}
-				if err == nil && riverState == "completed" {
+				if err == nil && riverState == "completed" && logger != nil {
 					logger.WarnContext(ctx, "completed River delivery remains dispatched in matching reconciliation outbox",
 						slog.String("event_id", event.ID.String()), slog.Int64("river_job_id", *event.RegisteredJobID))
 				}
@@ -225,11 +251,19 @@ func insertIncomingMatchingReconcileEvent(ctx context.Context, tx bun.IDB, opera
 	if operation == nil || operation.ID == uuid.Nil || operation.Attempt < 1 || (reason != "analysis_success" && reason != "scan_success") {
 		return fmt.Errorf("insert matching reconciliation event: valid source identity and reason are required")
 	}
-	if _, err := tx.NewRaw(`INSERT INTO incoming_matching_reconcile_event
+	result, err := tx.NewRaw(`INSERT INTO incoming_matching_reconcile_event
 		(id,source_operation_id,source_attempt,reason)
 		VALUES (?,?,?,?) ON CONFLICT (source_operation_id,source_attempt,reason) WHERE reason IN ('analysis_success','scan_success') DO NOTHING`,
-		uuid.New(), operation.ID, operation.Attempt, reason).Exec(ctx); err != nil {
+		uuid.New(), operation.ID, operation.Attempt, reason).Exec(ctx)
+	if err != nil {
 		return fmt.Errorf("insert matching reconciliation event: %w", err)
 	}
-	return nil
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count inserted matching reconciliation events: %w", err)
+	}
+	if inserted == 0 {
+		return nil
+	}
+	return notifyIncomingMatchingOnCommit(ctx, tx)
 }

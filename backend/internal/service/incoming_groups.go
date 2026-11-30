@@ -20,10 +20,10 @@ import (
 var ErrIncomingGroupingInvalid = errors.New("incoming grouping correction is invalid")
 
 type incomingGroupingStore interface {
-	State(context.Context) (persistence.IncomingGroupingState, error)
 	ReadVisibleCount(context.Context) (int, bool, error)
 	ReadPartition(context.Context) (persistence.IncomingGroupingPartition, error)
 	Refresh(context.Context, persistence.IncomingGroupingCompute) error
+	RefreshIfNeeded(context.Context, persistence.IncomingGroupingCompute) error
 	Confirm(context.Context, int64, persistence.IncomingGroupingCompute) error
 }
 
@@ -89,7 +89,7 @@ func (groups *IncomingGroups) snapshot(ctx context.Context, refresh bool) (Incom
 		if !refresh {
 			return IncomingGroupingSnapshot{}, ErrMatchingEvaluationDeferred
 		}
-		if err := groups.Refresh(ctx); err != nil {
+		if err := groups.RefreshIfNeeded(ctx); err != nil {
 			return IncomingGroupingSnapshot{}, err
 		}
 		partition, err = groups.store.ReadPartition(ctx)
@@ -121,17 +121,19 @@ func (groups *IncomingGroups) Refresh(ctx context.Context) error {
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")
 	}
-	return groups.store.Refresh(ctx, func(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
-		view, err := incomingFilesFromCaptures(captures)
-		if err != nil {
-			return nil, err
-		}
-		merged, err := reconcileIncomingGroups(view, persisted)
-		if err != nil {
-			return nil, err
-		}
-		return persistableIncomingGroups(merged, view.Locations, view.Files)
-	})
+	return groups.store.Refresh(ctx, computeIncomingGroups)
+}
+
+func computeIncomingGroups(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+	view, err := incomingFilesFromCaptures(captures)
+	if err != nil {
+		return nil, err
+	}
+	merged, err := reconcileIncomingGroups(view, persisted)
+	if err != nil {
+		return nil, err
+	}
+	return persistableIncomingGroups(merged, view.Locations, view.Files)
 }
 
 // RefreshIfNeeded completes a durable invalidation without doing any source IO.
@@ -139,14 +141,7 @@ func (groups *IncomingGroups) RefreshIfNeeded(ctx context.Context) error {
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")
 	}
-	state, err := groups.store.State(ctx)
-	if err != nil {
-		return err
-	}
-	if !state.NeedsRefresh {
-		return nil
-	}
-	return groups.Refresh(ctx)
+	return groups.store.RefreshIfNeeded(ctx, computeIncomingGroups)
 }
 
 func ReplayIncomingGroupingActions(groups []IncomingGroup, baseRevision string, actions []IncomingGroupingAction) (IncomingGroupDraft, error) {

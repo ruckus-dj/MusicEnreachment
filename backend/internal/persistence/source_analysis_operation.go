@@ -223,10 +223,10 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 			return fmt.Errorf("settle source analysis: update terminal operation: %w", err)
 		}
 		if state == "succeeded" {
-			if err := insertIncomingMatchingReconcileEvent(ctx, tx, operation, "analysis_success"); err != nil {
-				return fmt.Errorf("settle source analysis: persist matching reconciliation event: %w", err)
-			}
+			return insertIncomingMatchingReconcileEvent(ctx, tx, operation, "analysis_success")
 		}
-		return nil
+		// A delivery may have committed successful steps before it failed.
+		// Let reconciliation observe the terminal block without waiting for a snooze.
+		return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
 	})
 }

@@ -69,27 +69,17 @@ type scanAnalysisDeliveryRepository interface {
 // because the root can be edited between enqueue and execution.
 type SourceScanWorker struct {
 	river.WorkerDefaults[service.ScanSourceJobArgs]
-	repository         scanWorkerRepository
-	operations         *service.Operations
-	paths              service.SourceScanPathValidator
-	settings           scanSHA256SettingReader
-	platform           settings.PlatformState
-	analysis           persistence.RiverBatchInserter
-	incomingGroups     incomingGroupsRefresher
-	matchingReconciles incomingMatchingReconcileDispatcher
+	repository scanWorkerRepository
+	operations *service.Operations
+	paths      service.SourceScanPathValidator
+	settings   scanSHA256SettingReader
+	platform   settings.PlatformState
+	analysis   persistence.RiverBatchInserter
 }
 
 // SetAnalysisBatchInserter wires transactional per-file enqueue at scan completion.
 func (worker *SourceScanWorker) SetAnalysisBatchInserter(client persistence.RiverBatchInserter) {
 	worker.analysis = client
-}
-
-func (worker *SourceScanWorker) SetIncomingGroupsRefresher(refresher incomingGroupsRefresher) {
-	worker.incomingGroups = refresher
-}
-
-func (worker *SourceScanWorker) SetIncomingMatchingReconcileDispatcher(dispatcher incomingMatchingReconcileDispatcher) {
-	worker.matchingReconciles = dispatcher
 }
 
 func NewSourceScanWorker(repository scanWorkerRepository, operations *service.Operations, paths service.SourceScanPathValidator, runtimeSettings scanSHA256SettingReader, platform settings.PlatformState) *SourceScanWorker {
@@ -216,40 +206,18 @@ func (worker *SourceScanWorker) finishApplied(ctx context.Context, delivery *per
 	if operation.SafeError != nil && *operation.SafeError != "" {
 		return worker.fail(ctx, operation, service.SourceScanStageTraversing, *operation.SafeError)
 	}
-	return worker.finishAndDispatch(ctx, operation)
-}
-
-// finishAndDispatch commits scan success and analysis jobs before the
-// best-effort grouping and matching wakes.
-func (worker *SourceScanWorker) finishAndDispatch(ctx context.Context, operation *persistence.Operation) error {
 	if worker.analysis == nil {
-		if err := worker.repository.FinishSourceScanDelivery(
+		return worker.repository.FinishSourceScanDelivery(
 			ctx, operation.ID, operation.Attempt, scanOperationJobID(operation), "succeeded", scanSucceededStage, "",
-		); err != nil {
-			return err
-		}
-	} else {
-		delivery, ok := worker.repository.(scanAnalysisDeliveryRepository)
-		if !ok {
-			return fmt.Errorf("source scan batch admission repository is unavailable")
-		}
-		if err := delivery.FinishSourceScanDeliveryWithAnalysis(
-			ctx, operation.ID, operation.Attempt, scanOperationJobID(operation), scanSucceededStage, worker.analysis,
-		); err != nil {
-			return err
-		}
+		)
 	}
-	if worker.incomingGroups != nil {
-		if err := worker.incomingGroups.RefreshIfNeeded(context.WithoutCancel(ctx)); err != nil {
-			slog.Warn("refresh incoming groups after source scan", "operation", operation.ID, "error", err)
-		}
+	batch, ok := worker.repository.(scanAnalysisDeliveryRepository)
+	if !ok {
+		return fmt.Errorf("source scan batch admission repository is unavailable")
 	}
-	if worker.matchingReconciles != nil {
-		if err := worker.matchingReconciles.DispatchPendingMatchingReconciliations(context.WithoutCancel(ctx)); err != nil {
-			slog.Warn("dispatch incoming matching reconciliations after source scan", "operation", operation.ID, "error", err)
-		}
-	}
-	return nil
+	return batch.FinishSourceScanDeliveryWithAnalysis(
+		ctx, operation.ID, operation.Attempt, scanOperationJobID(operation), scanSucceededStage, worker.analysis,
+	)
 }
 
 // scanSourceSnapshot decodes the durable snapshot and confirms it describes the

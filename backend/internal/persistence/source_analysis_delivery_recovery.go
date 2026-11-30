@@ -187,6 +187,9 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		).WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("recover source analysis: mark operation recovered: %w", err)
 		}
+		if invalidated {
+			return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
+		}
 		return nil
 	})
 }
