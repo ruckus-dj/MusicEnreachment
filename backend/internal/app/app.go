@@ -41,9 +41,12 @@ type operationRepository interface {
 	RetryOperationAndEnqueue(context.Context, uuid.UUID, persistence.RiverInserter, river.JobArgs, *river.InsertOpts) (*persistence.Operation, error)
 }
 
-type riverClientSlot struct {
+type riverAdmissionClient interface {
 	persistence.RiverInserter
+	persistence.RiverBatchInserter
 }
+
+type riverClientSlot struct{ riverAdmissionClient }
 
 type acoustIDRateWaiter struct{ limiter *rate.Limiter }
 
@@ -391,7 +394,7 @@ func Run(ctx context.Context, config Config) error {
 		return err
 	}
 	defer riverListenerPool.Close()
-	riverSlot.RiverInserter = riverClient
+	riverSlot.riverAdmissionClient = riverClient
 	setupManagerRepository.SetRiverInserter(riverClient)
 	scanWorker.SetAnalysisBatchInserter(riverClient)
 	libraryArtworkScheduler.SetInserter(riverClient)

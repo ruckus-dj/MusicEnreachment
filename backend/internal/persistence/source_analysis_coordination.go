@@ -33,6 +33,18 @@ func lockSourceFingerprintMutations(ctx context.Context, database bun.IDB) error
 	return advisoryXactLock(ctx, database, false, toolsCoordinationNamespace, sourceFingerprintMutationGateKey)
 }
 
+func lockSourceAnalysisAdmissionEnvironment(ctx context.Context, tx bun.Tx) error {
+	// A work-directory change checks for queued analysis under the exclusive
+	// gate. Queue admissions only need a shared lock.
+	if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
+		return fmt.Errorf("lock work directory configuration: %w", err)
+	}
+	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+		return fmt.Errorf("lock output admission gate: %w", err)
+	}
+	return nil
+}
+
 // lockToolsMoveReaders admits operations that only read/use the configured
 // tools root. A root move takes the matching exclusive gate for its duration.
 func lockToolsMoveReaders(ctx context.Context, tx bun.IDB) error {

@@ -60,15 +60,23 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 			return fmt.Errorf("reuse pending source analysis cache: lock work: %w", err)
 		}
 		if root.Stale() || root.InventoryPath == nil || root.ConfiguredPath != work.ConfiguredPath ||
-			*root.InventoryPath != work.InventoryPath || location.RelativePath != work.RelativePath ||
+			*root.InventoryPath != work.InventoryPath || work.InvalidatedAt != nil ||
+			work.CurrentLocationID == nil || *work.CurrentLocationID != locationID || location.RelativePath != work.RelativePath ||
 			location.SizeBytes != work.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
 			return nil
 		}
-		var active bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM operation WHERE target_source_root_id=? AND state IN ('queued','running') AND kind IN ('scan_source','analyze_source'))`, rootID).Scan(ctx, &active); err != nil {
-			return fmt.Errorf("reuse pending source analysis cache: check active root operation: %w", err)
+		_, active, err := activeSourceRootMutationExists(ctx, tx, rootID)
+		if err != nil {
+			return fmt.Errorf("reuse pending source analysis cache: check active scan: %w", err)
 		}
 		if active {
+			return nil
+		}
+		reserved, err := sourceAnalysisWorkReserved(ctx, tx, workID, locationID)
+		if err != nil {
+			return fmt.Errorf("reuse pending source analysis cache: check work reservation: %w", err)
+		}
+		if reserved {
 			return nil
 		}
 		stepRow := new(SourceAnalysisStep)

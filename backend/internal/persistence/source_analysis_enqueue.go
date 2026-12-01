@@ -10,9 +10,7 @@ import (
 
 var (
 	// ErrSourceRootActiveAnalysis reports an analysis start refused because
-	// another analysis of the same root is queued or running. The root
-	// exclusivity rule accepts one root-targeting operation at a time, whether
-	// it is a scan or an analysis.
+	// a queued or running operation already holds the selected work version.
 	ErrSourceRootActiveAnalysis = errors.New("source root has an active analysis")
 	// ErrToolsRootMoveActive reports an analysis start refused because a managed
 	// tools root move is queued or running. A move rewrites the tools directory

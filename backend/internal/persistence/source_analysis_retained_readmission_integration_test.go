@@ -5,6 +5,7 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -58,6 +59,7 @@ func runRetainedSourceAnalysisReadmissionAfterDismissal(t *testing.T, database *
 		t.Fatalf("rejected ordinary admission changed analysis jobs %d -> %d", jobsBefore, jobs)
 	}
 	batch := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, []persistence.SourceAnalysisToolSelection{tool, fpcalcTool})
+	staleBatch := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, []persistence.SourceAnalysisToolSelection{tool, fpcalcTool})
 	if err := enqueueNormalizedAnalysis(t, ctx, repository, client, batch); err != nil {
 		t.Fatalf("initial batch admission of ordinary pending work: %v", err)
 	}
@@ -88,6 +90,12 @@ func runRetainedSourceAnalysisReadmissionAfterDismissal(t *testing.T, database *
 		t.Fatalf("recovery did not preserve pending probe intent without its execution fence: %+v", recoveredProbe)
 	}
 	assertOperationHoldCounts(t, ctx, database, batch.ID, 0, 0)
+	if err := enqueueNormalizedAnalysis(t, ctx, repository, client, staleBatch); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("ordinary admission must not bypass retained recovery, got %v", err)
+	}
+	if jobs := analysisJobs(t, ctx, database); jobs != jobsBefore+1 {
+		t.Fatalf("stale admission queued a job: got %d jobs, want %d", jobs, jobsBefore+1)
+	}
 	retained := string(recoveredProbe.InputSnapshot)
 	if _, err := database.ExecContext(ctx, `DELETE FROM operation WHERE id=?`, batch.ID); err != nil {
 		t.Fatalf("dismiss old operation history: %v", err)

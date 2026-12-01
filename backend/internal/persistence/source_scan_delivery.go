@@ -105,7 +105,7 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var rootID uuid.UUID
 		if analysis != nil {
-			if err := lockScanAnalysisAdmission(ctx, tx); err != nil {
+			if err := lockSourceAnalysisAdmissionEnvironment(ctx, tx); err != nil {
 				return fmt.Errorf("finish source scan delivery: %w", err)
 			}
 			target, err := operationTargetSourceRoot(ctx, tx, operationID)
@@ -182,18 +182,6 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 		}
 		return recordScanPipelineScanFinished(ctx, tx, operation)
 	})
-}
-
-func lockScanAnalysisAdmission(ctx context.Context, tx bun.Tx) error {
-	// A work-directory change checks for queued analysis under the exclusive
-	// gate. Queue admissions only need a shared lock.
-	if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
-		return fmt.Errorf("lock work directory configuration: %w", err)
-	}
-	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-		return fmt.Errorf("lock output admission gate: %w", err)
-	}
-	return nil
 }
 
 // DeleteSourceScanCandidatesForRootDelivery validates the root captured by a

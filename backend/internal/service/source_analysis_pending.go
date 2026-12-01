@@ -25,9 +25,16 @@ type sourceAnalysisPendingCacheRepository interface {
 	ReusePendingSourceAnalysisCache(context.Context, uuid.UUID, uuid.UUID, persistence.SourceStepName, uuid.UUID, string) (bool, error)
 }
 
-// AdmitPending admits the current pending steps of one source root. An
-// empty or already-active root is a no-op; database admission remains the
-// authoritative concurrency fence.
+// sourceAnalysisPendingBatchRepository is the optional batch counterpart of the
+// single-operation admission path. Repositories and River clients that do not
+// implement it keep the per-work fallback.
+type sourceAnalysisPendingBatchRepository interface {
+	CreateNormalizedSourceAnalysisOperationsAndEnqueue(context.Context, []*persistence.Operation, persistence.RiverBatchInserter) ([]*persistence.Operation, error)
+}
+
+// AdmitPending admits current, unreserved pending work for one source root.
+// Admission rechecks the exact version, including work reserved after this
+// snapshot or a scan that started in the meantime.
 func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid.UUID) (*persistence.Operation, error) {
 	if rootID == uuid.Nil {
 		return nil, fmt.Errorf("admit pending source analysis: source root is required")
@@ -187,12 +194,12 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			if selectErr == nil {
 				selections[step] = selection
 				if _, cacheErr := s.reusePendingCache(ctx, cohort, step, selection[0]); cacheErr != nil {
-					return nil, cacheErr
+					return firstOperation, cacheErr
 				}
 				continue
 			}
 			if !errors.Is(selectErr, ErrSourceAnalysisToolUnavailable) {
-				return nil, selectErr
+				return firstOperation, selectErr
 			}
 			for _, pending := range cohort {
 				for _, row := range pending.Steps {
@@ -207,16 +214,22 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 				}
 			}
 		}
+		workIDs := make([]uuid.UUID, 0, len(cohort))
 		for _, candidate := range cohort {
-			freshRows, readErr := repository.ReadPendingSourceAnalysisWorkBatch(ctx, rootID, []uuid.UUID{candidate.Work.ID})
-			if readErr != nil {
-				return firstOperation, fmt.Errorf("reread pending source analysis work: %w", readErr)
-			}
-			freshOrdinary, _, _ := separateRetainedSourceAnalysisSteps(freshRows)
-			if len(freshOrdinary) == 0 {
+			workIDs = append(workIDs, candidate.Work.ID)
+		}
+		freshRows, readErr := repository.ReadPendingSourceAnalysisWorkBatch(ctx, rootID, workIDs)
+		if readErr != nil {
+			return firstOperation, fmt.Errorf("reread pending source analysis work: %w", readErr)
+		}
+		freshOrdinary, _, _ := separateRetainedSourceAnalysisSteps(freshRows)
+		freshByID := pendingWorkMap(freshOrdinary)
+		ordinaryOperations := make([]*persistence.Operation, 0, len(freshOrdinary))
+		for _, candidate := range cohort {
+			fresh, exists := freshByID[candidate.Work.ID]
+			if !exists {
 				continue
 			}
-			fresh := freshOrdinary[0]
 			// Revalidate the exact current size+mtime at the admission boundary:
 			// the initial population snapshot may predate a long cache preflight.
 			if fresh.Work.SHA256Enabled != candidate.Work.SHA256Enabled || !samePendingSourceIdentity(candidate, fresh) || !pendingSourceFileCurrent(ctx, fresh) {
@@ -239,20 +252,57 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			if marshalErr != nil {
 				return firstOperation, fmt.Errorf("encode pending source analysis snapshot: %w", marshalErr)
 			}
-			operation := &persistence.Operation{ID: uuid.New(), Kind: SourceAnalysisOperationKind, State: "queued", Stage: SourceAnalysisStageQueued, InputSnapshot: raw, Attempt: 1, SourceAnalysisMode: snapshot.Mode, TargetSourceRootID: &rootID, ToolsReadRequired: snapshot.ToolsReadRequired, SourceAnalysisTools: snapshot.Tools}
-			operation, admitErr := s.admit(ctx, operation)
-			if errors.Is(admitErr, ErrSourceAnalysisBusy) || errors.Is(admitErr, ErrSourceAnalysisMoveActive) {
-				return firstOperation, nil
-			}
-			if admitErr != nil {
-				return firstOperation, admitErr
-			}
-			if operation != nil && firstOperation == nil {
-				firstOperation = operation
-			}
+			ordinaryOperations = append(ordinaryOperations, &persistence.Operation{ID: uuid.New(), Kind: SourceAnalysisOperationKind, State: "queued", Stage: SourceAnalysisStageQueued, InputSnapshot: raw, Attempt: 1, SourceAnalysisMode: snapshot.Mode, TargetSourceRootID: &rootID, ToolsReadRequired: snapshot.ToolsReadRequired, SourceAnalysisTools: snapshot.Tools})
+		}
+		admitted, admitErr := s.admitOrdinaryPendingBatches(ctx, ordinaryOperations)
+		if firstOperation == nil && len(admitted) != 0 {
+			firstOperation = admitted[0]
+		}
+		if errors.Is(admitErr, ErrSourceAnalysisMoveActive) {
+			return firstOperation, nil
+		}
+		if admitErr != nil {
+			return firstOperation, admitErr
 		}
 	}
 	return firstOperation, nil
+}
+
+// admitOrdinaryPendingBatches uses the repository's batch admission when both
+// the repository and River client support it. Each ordinary work version still
+// becomes its own operation and job; a busy or stale work is skipped inside the
+// batch without suppressing independent work. Older fixtures fall back to one
+// admission per operation.
+func (s *SourceAnalysisOperations) admitOrdinaryPendingBatches(ctx context.Context, operations []*persistence.Operation) ([]*persistence.Operation, error) {
+	if len(operations) == 0 {
+		return nil, nil
+	}
+	batchRepository, repositoryOK := s.repository.(sourceAnalysisPendingBatchRepository)
+	batchRiver, riverOK := s.river.(persistence.RiverBatchInserter)
+	if repositoryOK && riverOK {
+		admitted, err := batchRepository.CreateNormalizedSourceAnalysisOperationsAndEnqueue(ctx, operations, batchRiver)
+		if err != nil {
+			return admitted, sourceAnalysisStartRefusal(err)
+		}
+		return admitted, nil
+	}
+	admitted := make([]*persistence.Operation, 0, len(operations))
+	for _, operation := range operations {
+		admittedOperation, err := s.admit(ctx, operation)
+		if errors.Is(err, ErrSourceAnalysisBusy) {
+			continue
+		}
+		if errors.Is(err, ErrSourceAnalysisMoveActive) {
+			return admitted, nil
+		}
+		if err != nil {
+			return admitted, err
+		}
+		if admittedOperation != nil {
+			admitted = append(admitted, admittedOperation)
+		}
+	}
+	return admitted, nil
 }
 
 func retainedRecoveryOwner(intent retainedSourceAnalysisIntent) uuid.UUID {

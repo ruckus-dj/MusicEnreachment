@@ -5,6 +5,8 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +33,7 @@ func TestNormalizedSourceAnalysisLifecycleScenariosWithPostgreSQL(t *testing.T) 
 		{"operation selectors", runNormalizedSourceAnalysisGuardsOperationSourceSelectorsAfterAdmission},
 		{"terminal hold release", runNormalizedSourceAnalysisTerminalReleasesToolAndWorkHolds},
 		{"concurrent admission", runNormalizedSourceAnalysisConcurrentAdmissionQueuesWorkOnce},
+		{"successor while old delivery runs", runNormalizedSourceAnalysisAdmitsChangedFile},
 		{"stage row serialization", runSourceAnalysisStageTransitionSerializesOnItsOperationRow},
 		{"failure row serialization", runSourceAnalysisFailureSerializesOnItsOperationRow},
 		{"delivery tool holds", runStartNormalizedSourceAnalysisDeliveryReplacesAdmissionToolHolds},
@@ -447,6 +450,18 @@ func runNormalizedSourceAnalysisConcurrentAdmissionQueuesWorkOnce(t *testing.T, 
 		normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil),
 		normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil),
 	}
+	// Ordinary admission must finish even while an unrelated canonical
+	// fingerprint mutation owns the global gate.
+	blocker, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback() }()
+	if _, err := blocker.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, 4)`, 0x4d545256); err != nil {
+		t.Fatalf("hold canonical fingerprint gate: %v", err)
+	}
+	admitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	start := make(chan struct{})
 	errorsByStart := make(chan error, len(operations))
 	var wait sync.WaitGroup
@@ -455,7 +470,7 @@ func runNormalizedSourceAnalysisConcurrentAdmissionQueuesWorkOnce(t *testing.T, 
 		go func(operation *persistence.Operation) {
 			defer wait.Done()
 			<-start
-			errorsByStart <- repository.CreateNormalizedSourceAnalysisOperationAndEnqueue(ctx, operation, client, service.SourceAnalysisJobArgs{OperationID: operation.ID}, nil)
+			errorsByStart <- repository.CreateNormalizedSourceAnalysisOperationAndEnqueue(admitCtx, operation, client, service.SourceAnalysisJobArgs{OperationID: operation.ID}, nil)
 		}(operation)
 	}
 	close(start)
@@ -465,6 +480,8 @@ func runNormalizedSourceAnalysisConcurrentAdmissionQueuesWorkOnce(t *testing.T, 
 	for err := range errorsByStart {
 		if err == nil {
 			succeeded++
+		} else if !errors.Is(err, persistence.ErrSourceRootActiveAnalysis) {
+			t.Fatalf("duplicate admission should have found the existing work hold, got %v", err)
 		}
 	}
 	if succeeded != 1 {
@@ -486,6 +503,81 @@ func runNormalizedSourceAnalysisConcurrentAdmissionQueuesWorkOnce(t *testing.T, 
 	}
 	if holds != 1 {
 		t.Fatalf("concurrent work holds = %d, want exactly one", holds)
+	}
+}
+
+func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
+	t.Helper()
+	ctx := t.Context()
+	fixture := normalizedWorkOperationWithDatabase(t, db, mustFixturePath(t, t.TempDir()), true,
+		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
+	previous := fixture.batchOperation(t)
+	if err := fixture.admit(t, ctx, previous); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE operation SET state='running',started_at=now() WHERE id=?`, previous.ID); err != nil {
+		t.Fatal(err)
+	}
+	claim := persistence.SourceStepClaim{
+		WorkID: fixture.work.ID, OperationID: previous.ID, OperationAttempt: previous.Attempt,
+		JobID: *previous.RiverJobID, Step: persistence.SourceStepSHA256,
+	}
+	stepAttempt, err := fixture.repository.ClaimSourceAnalysisStep(ctx, claim)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	scan := newSourceScanOperation(t, ctx, db, fixture.root, "running")
+	candidate := enumerationCandidate(fixture.location.RelativePath, fixture.location.SizeBytes+1, fixture.location.Mtime.Add(time.Second))
+	if err := fixture.repository.ReplaceSourceScanCandidates(ctx, scan.ID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
+		t.Fatal(err)
+	}
+	apply := enumerationApply(scan, fixture.root, nil)
+	apply.SHA256Enabled = true
+	if err := fixture.repository.ApplySourceEnumeration(ctx, apply); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.repository.FinishSourceScanDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, "succeeded", "finished", ""); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := fixture.repository.ListPendingSourceAnalysisRoots(ctx)
+	if err != nil || !slices.ContainsFunc(roots, func(root persistence.SourceRoot) bool { return root.ID == fixture.root.ID }) {
+		t.Fatalf("recovery should discover the successor while previous delivery still runs: %v", err)
+	}
+	pending, err := fixture.repository.ListPendingSourceAnalysisWork(ctx, fixture.root.ID)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("read successor work: got %d entries, %v", len(pending), err)
+	}
+	next := pending[0]
+	if next.Location.ID != fixture.location.ID || next.Work.ID == fixture.work.ID {
+		t.Fatalf("changed file should keep its location and create a new work version: %+v", next.Work)
+	}
+	if changed, err := fixture.repository.FailPendingSourceAnalysisStep(ctx, fixture.root.ID, next.Work.ID,
+		persistence.SourceStepProbe, "The selected analysis tool is unavailable."); err != nil || !changed {
+		t.Fatalf("a previous delivery must not block a successor's prerequisite check: changed=%v, error=%v", changed, err)
+	}
+	successor := normalizedOperation(t, &next.Root, next.Location, &next.Work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
+	if err := fixture.admit(t, ctx, successor); err != nil {
+		t.Fatalf("admit successor while previous delivery still runs: %v", err)
+	}
+	assertOperationHoldCounts(t, ctx, db, previous.ID, 1, 0)
+	assertOperationHoldCounts(t, ctx, db, successor.ID, 1, 0)
+
+	_, err = fixture.repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+		WorkID: claim.WorkID, OperationID: claim.OperationID, OperationAttempt: claim.OperationAttempt,
+		JobID: claim.JobID, StepAttempt: stepAttempt, SHA256: make([]byte, 32),
+		CalculatedAt: time.Now().UTC(), Algorithm: "SHA-256",
+	})
+	if !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("old delivery attempted to publish after the rescan: %v", err)
+	}
+	var step persistence.SourceAnalysisStep
+	if err := db.NewSelect().Model(&step).Where("work_id=? AND step='sha256'", next.Work.ID).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if step.State != "queued" || step.ExecutionOperationID == nil || *step.ExecutionOperationID != successor.ID ||
+		step.ExecutionJobID == nil || *step.ExecutionJobID != *successor.RiverJobID || step.SuccessSHAVariantID != nil {
+		t.Fatalf("stale delivery changed the successor reservation: %+v", step)
 	}
 }
 

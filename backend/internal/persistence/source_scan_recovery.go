@@ -123,7 +123,7 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 	analysis, _ := repository.riverInserter.(RiverBatchInserter)
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if analysis != nil {
-			if err := lockScanAnalysisAdmission(ctx, tx); err != nil {
+			if err := lockSourceAnalysisAdmissionEnvironment(ctx, tx); err != nil {
 				return fmt.Errorf("finish recovered source scan: %w", err)
 			}
 		}

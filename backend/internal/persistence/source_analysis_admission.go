@@ -17,9 +17,9 @@ import (
 
 // CreateNormalizedSourceAnalysisOperationAndEnqueue admits one normalized
 // operation atomically with its River job, work/tool holds, and queued step
-// execution triples. It follows the shared tools gate/package, root, location,
-// work, installation, operation and step lock order used by the corresponding
-// mutation paths.
+// execution triples. The location identifies the file and the work ID is its
+// input version. The locked work and its unique hold prevent duplicate
+// admission without blocking a successor work version.
 func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOperationAndEnqueue(
 	ctx context.Context,
 	operation *Operation,
@@ -52,22 +52,18 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 	}
 	workIDs := append([]uuid.UUID(nil), snapshot.WorkIDs...)
 	sort.Slice(workIDs, func(i, j int) bool { return strings.Compare(workIDs[i].String(), workIDs[j].String()) < 0 })
-	var configuredRoot string
-	if err := repository.db.NewSelect().Model((*SourceRoot)(nil)).Column("configured_path").Where("id=?", *operation.TargetSourceRootID).Scan(ctx, &configuredRoot); err != nil {
-		if err == sql.ErrNoRows {
-			return fmt.Errorf("admit source analysis: configured root disappeared: %w", ErrSourceAnalysisStale)
-		}
-		return fmt.Errorf("admit source analysis: read configured root for coordination: %w", err)
-	}
+	ordinaryBatch := snapshot.Mode == SourceAnalysisModeBatch && snapshot.RetryFailedOperationID == nil
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockWorkDirectoryGate(ctx, tx); err != nil {
-			return fmt.Errorf("admit source analysis: lock work directory configuration: %w", err)
+		if err := lockSourceAnalysisAdmissionEnvironment(ctx, tx); err != nil {
+			return fmt.Errorf("admit source analysis: %w", err)
 		}
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("admit source analysis: lock output admission gate: %w", err)
-		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("admit source analysis: lock digest-keyed result mutations: %w", err)
+		// Ordinary pending work reserves delivery only. Keep the canonical
+		// result fence for explicit/retained retries and fingerprint reruns;
+		// the latter can withdraw a successful result from the read model.
+		if !ordinaryBatch {
+			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+				return fmt.Errorf("admit source analysis: lock digest-keyed result mutations: %w", err)
+			}
 		}
 		if snapshot.ToolsReadRequired {
 			if err := lockToolsMoveReaders(ctx, tx); err != nil {
@@ -111,7 +107,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return fmt.Errorf("admit source analysis: %w", ErrToolsRootMoveActive)
 			}
 		}
-		if root.ConfiguredPath != configuredRoot || root.Stale() || root.InventoryPath == nil || *root.InventoryPath != root.ConfiguredPath {
+		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != root.ConfiguredPath {
 			return fmt.Errorf("admit source analysis: %w", ErrSourceAnalysisStale)
 		}
 		type selectedStep struct {
@@ -171,7 +167,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 			if activeHold {
 				return fmt.Errorf("admit source analysis: %w", ErrSourceRootActiveAnalysis)
 			}
-			if work.CurrentLocationID == nil || *work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID || work.ConfiguredPath != root.ConfiguredPath || work.InventoryPath != *root.InventoryPath ||
+			if work.InvalidatedAt != nil || work.CurrentLocationID == nil || *work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID || work.ConfiguredPath != root.ConfiguredPath || work.InventoryPath != *root.InventoryPath ||
 				location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes ||
 				!sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
 				return fmt.Errorf("admit source analysis: %w", ErrSourceAnalysisStale)
@@ -226,6 +222,10 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				if row.Step == string(SourceStepSHA256) && !work.SHA256Enabled {
 					return fmt.Errorf("admit source analysis: sha256 is disabled for the selected work")
 				}
+				hasRetainedInput := len(row.InputSnapshot) != 0 && string(row.InputSnapshot) != "null"
+				if ordinaryBatch && hasRetainedInput {
+					return fmt.Errorf("admit source analysis: selected step now requires retained recovery: %w", ErrSourceAnalysisStale)
+				}
 				if snapshot.Mode == SourceAnalysisModeSingleStep {
 					if *snapshot.RerunTarget {
 						if row.Step != string(SourceStepFingerprint) || row.State != "succeeded" &&
@@ -246,7 +246,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				}
 				row.ProposedInput = projected
 				row.LocationID = location.ID
-				if row.State == "pending" && len(row.InputSnapshot) != 0 {
+				if row.State == "pending" && hasRetainedInput {
 					if !sameSourceAnalysisStepInput(row.InputSnapshot, projected, *work, row.Step) {
 						return fmt.Errorf("admit source analysis: pending step intent differs from its admitted input")
 					}
@@ -410,23 +410,29 @@ func sourceRootActiveOperationError(kind string) error {
 }
 
 func validatePinnedInstallations(ctx context.Context, tx bun.Tx, tools []SourceAnalysisToolSelection) error {
-	type executableVersions map[string]string
 	for _, selected := range tools {
 		installation := new(ToolInstallation)
 		if err := tx.NewRaw(`SELECT * FROM tool_installation WHERE id=?`, selected.InstallationID).Scan(ctx, installation); err != nil {
 			return fmt.Errorf("pinned tool installation is unavailable: %w", err)
 		}
-		if installation.PackageKind != selected.PackageKind || installation.State != "ready" || installation.RelativePath != selected.RelativePath {
-			return fmt.Errorf("pinned tool installation metadata changed")
+		if err := validatePinnedSourceAnalysisInstallation(installation, selected); err != nil {
+			return err
 		}
-		var versions executableVersions
-		if err := json.Unmarshal(installation.ExecutableVerificationOutput, &versions); err != nil {
-			return fmt.Errorf("decode verified executable versions: %w", err)
-		}
-		banner, ok := managedtools.VerifiedExecutableVersion(versions, managedtools.PackageKind(selected.PackageKind), selected.Executable, installation.PlatformGOOS)
-		if !ok || banner != selected.VersionBanner || installation.Version == "" || selected.Version != installation.Version {
-			return fmt.Errorf("pinned executable version does not match verified installation metadata")
-		}
+	}
+	return nil
+}
+
+func validatePinnedSourceAnalysisInstallation(installation *ToolInstallation, selected SourceAnalysisToolSelection) error {
+	if installation.PackageKind != selected.PackageKind || installation.State != "ready" || installation.RelativePath != selected.RelativePath {
+		return fmt.Errorf("pinned tool installation metadata changed")
+	}
+	var versions map[string]string
+	if err := json.Unmarshal(installation.ExecutableVerificationOutput, &versions); err != nil {
+		return fmt.Errorf("decode verified executable versions: %w", err)
+	}
+	banner, ok := managedtools.VerifiedExecutableVersion(versions, managedtools.PackageKind(selected.PackageKind), selected.Executable, installation.PlatformGOOS)
+	if !ok || banner != selected.VersionBanner || installation.Version == "" || selected.Version != installation.Version {
+		return fmt.Errorf("pinned executable version does not match verified installation metadata")
 	}
 	return nil
 }

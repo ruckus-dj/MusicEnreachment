@@ -18,17 +18,27 @@ type SourceAnalysisPendingWork struct {
 	Steps    []SourceAnalysisStep
 }
 
-// ListPendingSourceAnalysisRoots returns current roots with pending work and no
-// active normalized analysis. Failed work is deliberately excluded.
+const unreservedSourceAnalysisWork = `
+	NOT EXISTS (SELECT 1 FROM operation_source_work_hold hold WHERE hold.work_id=source_analysis_work.id)
+	AND NOT EXISTS (SELECT 1 FROM source_cleanup_owner owner
+		WHERE owner.work_id=source_analysis_work.id OR owner.source_location_id=source_analysis_work.location_id)`
+
+// ListPendingSourceAnalysisRoots returns current roots with unreserved pending
+// work. An active scan blocks admission, but analysis only holds its own work
+// version. Failed work is deliberately excluded.
 func (repository *SourceInventoryRepository) ListPendingSourceAnalysisRoots(ctx context.Context) ([]SourceRoot, error) {
 	var roots []SourceRoot
 	err := repository.db.NewSelect().Model(&roots).
 		Where("source_root.inventory_path = source_root.configured_path").
-		Where("NOT EXISTS (SELECT 1 FROM operation o WHERE o.target_source_root_id=source_root.id AND o.kind='analyze_source' AND o.state IN ('queued','running'))").
-		Where(`EXISTS (SELECT 1 FROM source_analysis_work w JOIN source_analysis_step s ON s.work_id=w.id
-			WHERE w.source_root_id=source_root.id AND w.configured_path=source_root.configured_path
-			AND w.inventory_path=source_root.inventory_path AND w.current_location_id IS NOT NULL
-			AND w.current_location_id=w.location_id AND s.state='pending')`).
+		Where("NOT EXISTS (SELECT 1 FROM operation o WHERE o.target_source_root_id=source_root.id AND o.kind='scan_source' AND o.state IN ('queued','running'))").
+		Where(`EXISTS (SELECT 1 FROM source_analysis_work
+			JOIN source_analysis_step s ON s.work_id=source_analysis_work.id
+			WHERE source_analysis_work.source_root_id=source_root.id
+			AND source_analysis_work.configured_path=source_root.configured_path
+			AND source_analysis_work.inventory_path=source_root.inventory_path
+			AND source_analysis_work.current_location_id=source_analysis_work.location_id
+			AND source_analysis_work.invalidated_at IS NULL AND s.state='pending'
+			AND ` + unreservedSourceAnalysisWork + `)`).
 		Order("source_root.id").Scan(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list pending source analysis roots: %w", err)
@@ -60,23 +70,23 @@ func (repository *SourceInventoryRepository) readPendingSourceAnalysisWork(ctx c
 		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != root.ConfiguredPath {
 			return nil
 		}
+		newQuery := func(works *[]SourceAnalysisWork) *bun.SelectQuery {
+			return tx.NewSelect().Model(works).Where("source_root_id=?", rootID).
+				Where("configured_path=? AND inventory_path=?", root.ConfiguredPath, *root.InventoryPath).
+				Where("invalidated_at IS NULL AND current_location_id=location_id").
+				Where("EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.work_id=source_analysis_work.id AND s.state='pending')").
+				Where(unreservedSourceAnalysisWork).
+				Order("id")
+		}
 		works := make([]SourceAnalysisWork, 0)
-		query := tx.NewSelect().Model(&works).Where("source_root_id=?", rootID).
-			Where("configured_path=? AND inventory_path=?", root.ConfiguredPath, *root.InventoryPath).
-			Where("current_location_id IS NOT NULL AND current_location_id=location_id").
-			Where("EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.work_id=source_analysis_work.id AND s.state='pending')")
 		if workIDs == nil {
-			if err := query.Order("id").Scan(ctx); err != nil {
+			if err := newQuery(&works).Scan(ctx); err != nil {
 				return fmt.Errorf("list pending source analysis work: %w", err)
 			}
 		} else {
 			for _, chunk := range uuidChunks(workIDs) {
 				batch := make([]SourceAnalysisWork, 0, len(chunk))
-				if err := tx.NewSelect().Model(&batch).Where("source_root_id=?", rootID).
-					Where("configured_path=? AND inventory_path=?", root.ConfiguredPath, *root.InventoryPath).
-					Where("current_location_id IS NOT NULL AND current_location_id=location_id").
-					Where("EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.work_id=source_analysis_work.id AND s.state='pending')").
-					Where("id IN (?)", bun.List(chunk)).Order("id").Scan(ctx); err != nil {
+				if err := newQuery(&batch).Where("id IN (?)", bun.List(chunk)).Scan(ctx); err != nil {
 					return fmt.Errorf("list pending source analysis work: %w", err)
 				}
 				works = append(works, batch...)
@@ -171,9 +181,9 @@ func (repository *SourceInventoryRepository) FailPendingSourceAnalysisStep(ctx c
 		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, rootID).Scan(ctx, root); err != nil {
 			return fmt.Errorf("fail pending source analysis step: lock root: %w", err)
 		}
-		var active bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM operation WHERE target_source_root_id=? AND state IN ('queued','running') AND kind IN ('scan_source','analyze_source'))`, rootID).Scan(ctx, &active); err != nil {
-			return fmt.Errorf("fail pending source analysis step: check active root operation: %w", err)
+		_, active, err := activeSourceRootMutationExists(ctx, tx, rootID)
+		if err != nil {
+			return fmt.Errorf("fail pending source analysis step: check active scan: %w", err)
 		}
 		if active {
 			return nil
@@ -190,7 +200,14 @@ func (repository *SourceInventoryRepository) FailPendingSourceAnalysisStep(ctx c
 		if err := tx.NewRaw(`SELECT * FROM source_analysis_work WHERE id=? AND source_root_id=? FOR UPDATE`, workID, rootID).Scan(ctx, work); err != nil {
 			return fmt.Errorf("fail pending source analysis step: lock work: %w", err)
 		}
-		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != work.InventoryPath || root.ConfiguredPath != work.ConfiguredPath || work.CurrentLocationID == nil || *work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID || location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != work.InventoryPath || root.ConfiguredPath != work.ConfiguredPath || work.InvalidatedAt != nil || work.CurrentLocationID == nil || *work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID || location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
+			return nil
+		}
+		reserved, err := sourceAnalysisWorkReserved(ctx, tx, work.ID, location.ID)
+		if err != nil {
+			return fmt.Errorf("fail pending source analysis step: check work reservation: %w", err)
+		}
+		if reserved {
 			return nil
 		}
 		result, err := tx.NewRaw(`UPDATE source_analysis_step SET state='failed',safe_error=?,skip_reason=NULL,updated_at=now()
@@ -206,4 +223,14 @@ func (repository *SourceInventoryRepository) FailPendingSourceAnalysisStep(ctx c
 		return recordScanPipelineAnalysis(ctx, tx, workID, step, false)
 	})
 	return changed, err
+}
+
+// sourceAnalysisWorkReserved checks ownership under the caller's root and
+// location locks. Analysis reserves a work version; cleanup owns the location.
+func sourceAnalysisWorkReserved(ctx context.Context, tx bun.Tx, workID, locationID uuid.UUID) (bool, error) {
+	var reserved bool
+	err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM operation_source_work_hold WHERE work_id=?)
+		OR EXISTS(SELECT 1 FROM source_cleanup_owner WHERE work_id=? OR source_location_id=?)`, workID, workID, locationID).
+		Scan(ctx, &reserved)
+	return reserved, err
 }
