@@ -165,8 +165,9 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 		),
 		albums AS (
 			SELECT COALESCE(album.completed_at, job.finalized_at) AS settled_at,
-				(album.completed_at IS NULL AND COALESCE(job.state NOT IN ('completed','discarded','cancelled'), request.apply_operation_id IS NOT NULL)) AS pending,
-				(album.failed OR COALESCE(job.state IN ('discarded','cancelled'), false)) AS failed
+				(album.completed_at IS NULL AND (request.discography_owner IS NOT NULL OR
+					COALESCE(job.state NOT IN ('completed','discarded','cancelled'), request.apply_operation_id IS NOT NULL))) AS pending,
+				(album.failed OR (request.discography_owner IS NULL AND COALESCE(job.state IN ('discarded','cancelled'), false))) AS failed
 			FROM work JOIN scan_pipeline_album album ON album.apply_operation_id=work.id
 			LEFT JOIN publication_automatic_album request USING(apply_operation_id)
 			LEFT JOIN river_job job ON job.id=album.job_id

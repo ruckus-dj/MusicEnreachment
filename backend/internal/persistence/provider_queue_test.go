@@ -20,9 +20,13 @@ func TestMusicBrainzFetchOptsUsesCapturedHost(t *testing.T) {
 		{name: "unknown defaults to public", queue: MusicBrainzPublicFetchQueue},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			original := river.InsertOpts{Queue: "caller-queue", MaxAttempts: 7}
-			got := musicBrainzFetchOpts(test.endpoint, &original)
-			if got.Queue != test.queue || got.MaxAttempts != original.MaxAttempts || original.Queue != "caller-queue" {
+			original := river.InsertOpts{
+				Queue: "caller-queue", MaxAttempts: 7, Priority: 3,
+				UniqueOpts: river.UniqueOpts{ByArgs: true},
+			}
+			got := MusicBrainzFetchOpts(test.endpoint, &original)
+			if got.Queue != test.queue || original.Queue != "caller-queue" ||
+				got.MaxAttempts != original.MaxAttempts || got.Priority != original.Priority || !got.UniqueOpts.ByArgs {
 				t.Fatalf("routed options = %+v, original = %+v, want queue %q with options preserved", got, original, test.queue)
 			}
 		})

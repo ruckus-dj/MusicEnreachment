@@ -110,6 +110,11 @@ type LibraryPublicationApplyManualLyricsRequest struct {
 	ExpectedMetadataRevision int64
 }
 
+type publicationArtistDiscography interface {
+	EnsureArtistDiscography(context.Context, string) error
+	ArtistDiscographyComplete(context.Context, string) (bool, error)
+}
+
 type LibraryPublications struct {
 	repository  libraryPublicationRepository
 	settings    libraryPublicationSettings
@@ -121,10 +126,8 @@ type LibraryPublications struct {
 	// artwork is the narrow primary-service boundary for first-publication
 	// artwork preparation.
 	artwork           publicationArtworkPreparer
-	artistDiscography interface {
-		EnsureArtistDiscography(context.Context, string) error
-	}
-	resolveNamespace func(context.Context, *persistence.LibraryFirstPublicationContext, string, string, *FirstPublicationPreview) ([]persistence.PublicationNamespaceNode, error)
+	artistDiscography publicationArtistDiscography
+	resolveNamespace  func(context.Context, *persistence.LibraryFirstPublicationContext, string, string, *FirstPublicationPreview) ([]persistence.PublicationNamespaceNode, error)
 }
 
 func (service *LibraryPublications) WithPublicationCoordinator(coordinator *publication.Coordinator) *LibraryPublications {
@@ -142,9 +145,7 @@ func (service *LibraryPublications) WithLyricsResolver(resolver *PublicationLyri
 	return service
 }
 
-func (service *LibraryPublications) WithArtistDiscography(discography interface {
-	EnsureArtistDiscography(context.Context, string) error
-}) *LibraryPublications {
+func (service *LibraryPublications) WithArtistDiscography(discography publicationArtistDiscography) *LibraryPublications {
 	service.artistDiscography = discography
 	return service
 }

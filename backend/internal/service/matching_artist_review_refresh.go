@@ -357,7 +357,7 @@ func (detector *ArtistMatchingReviewRefreshDetector) prepareRefreshedArtistRevie
 	}
 	// Review refresh may look at newer accepted inputs, but must not write
 	// provider data: ordinary provider fetches can wake publication work.
-	retrieved, err := detector.fetch.retrieveMatchingArtistCatalog(ctx, members, query, true)
+	retrieved, err := detector.fetch.retrieveMatchingArtistCatalog(ctx, members, query, true, nil)
 	if err != nil {
 		return PreparedMatchingEvaluation{}, nil, err
 	}

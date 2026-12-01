@@ -29,6 +29,10 @@ type FirstPublicationAdmissionSnapshot struct {
 // preview/frozen inputs rather than silently replanning them.
 type PrepareFirstPublicationAdmission func(context.Context, FirstPublicationAdmissionSnapshot, PublicationAdmission) ([]PublicationNamespaceNode, error)
 
+// ErrPublicationAlbumDiscographyChanged tells the automatic album worker to
+// replan when the current provider configuration no longer has the receipt it read.
+var ErrPublicationAlbumDiscographyChanged = errors.New("automatic album artist discography is no longer ready")
+
 // PublicationSourceAssociation is the transactionally observed decision row
 // needed to authorize a manual first-publication source change.
 type PublicationSourceAssociation struct {
@@ -316,6 +320,9 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 			return nil, fmt.Errorf("read first publication artist discography: %w", err)
 		}
 		if !complete {
+			if hook.automaticAlbum != nil {
+				return nil, ErrPublicationAlbumDiscographyChanged
+			}
 			return nil, ErrPublicationAdmissionConflict
 		}
 	}

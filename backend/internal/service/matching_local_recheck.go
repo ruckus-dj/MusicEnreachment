@@ -8,13 +8,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 const (
-	// matchingLocalRecheckRunLimit bounds provider work per tick. Later ticks
-	// continue with the next earliest due obligations, so a large backlog never
-	// monopolizes one worker.
+	// matchingLocalRecheckRunLimit bounds dispatched provider work per tick.
+	// Later ticks continue with the next earliest due obligations, so a large
+	// backlog never monopolizes one worker.
 	matchingLocalRecheckRunLimit = 4
 
 	// matchingLocalRecheckOutageDelay asks the provider again soon enough to
@@ -24,7 +26,88 @@ const (
 	// matchingLocalRecheckRetryDelay leaves the exact source veto in place while
 	// accepted evidence cannot decide the comparison.
 	matchingLocalRecheckRetryDelay = time.Hour
+
+	// MatchingLocalRecheckQueue carries scoring and settlement. Provider
+	// retrieval is dispatched to the captured MusicBrainz provider queue.
+	MatchingLocalRecheckQueue = "matching-local-recheck"
 )
+
+const (
+	matchingLocalRecheckFailureOutage     = "outage"
+	matchingLocalRecheckFailureIncomplete = "incomplete"
+)
+
+// MatchingLocalRecheckTargetWitness freezes the mutable comparison inputs that
+// are not part of the recheck row's due version. The incumbent snapshot itself
+// is write-once for a given row. A settlement whose witness no longer matches
+// leaves the obligation due for the next dispatch.
+type MatchingLocalRecheckTargetWitness struct {
+	Threshold   string `json:"threshold"`
+	LocalDigest string `json:"local_digest"`
+}
+
+// MatchingLocalRecheckFetchArgs is the durable provider retrieval for one Local
+// recheck. RecheckID, Due, and the captured source/configuration identify the
+// exact obligation; River uniqueness is keyed by the same values.
+type MatchingLocalRecheckFetchArgs struct {
+	RecheckID             uuid.UUID                         `json:"recheck_id"`
+	Due                   time.Time                         `json:"due"`
+	ProviderSourceID      uuid.UUID                         `json:"provider_source_id"`
+	ProviderID            uuid.UUID                         `json:"provider_id"`
+	Endpoint              string                            `json:"endpoint"`
+	ConfigurationIdentity string                            `json:"configuration_identity"`
+	Target                MatchingLocalRecheckTargetWitness `json:"target"`
+}
+
+func (MatchingLocalRecheckFetchArgs) Kind() string {
+	return persistence.MatchingLocalRecheckFetchJobKind
+}
+
+func (args MatchingLocalRecheckFetchArgs) providerSource() persistence.AutomaticFallbackProviderSource {
+	return persistence.AutomaticFallbackProviderSource{
+		ID: args.ProviderSourceID, ProviderID: args.ProviderID,
+		Endpoint: args.Endpoint, ConfigurationIdentity: args.ConfigurationIdentity,
+	}
+}
+
+// MatchingLocalRecheckRetrievalResult is the bounded, accepted evidence handed
+// from the provider queue to the matching-local-recheck queue. The full provider
+// graph is never serialized: release keys plus exact cache keys reconstruct the
+// snapshot without HTTP.
+type MatchingLocalRecheckRetrievalResult struct {
+	Evidence   []persistence.MatchingProviderLayoutEvidence `json:"evidence,omitempty"`
+	Shortlist  []string                                     `json:"shortlist,omitempty"`
+	CacheKeys  []string                                     `json:"cache_keys,omitempty"`
+	SearchKeys map[uuid.UUID]MatchingSearchKeys             `json:"search_keys,omitempty"`
+	NoResult   bool                                         `json:"no_result,omitempty"`
+	Reason     string                                       `json:"reason,omitempty"`
+}
+
+// MatchingLocalRecheckSettlementArgs resumes scoring and settlement for the
+// exact due version. Failure carries the preserved outage/incomplete delay
+// classification when retrieval could not produce accepted evidence.
+type MatchingLocalRecheckSettlementArgs struct {
+	RecheckID             uuid.UUID                           `json:"recheck_id"`
+	Due                   time.Time                           `json:"due"`
+	ProviderSourceID      uuid.UUID                           `json:"provider_source_id"`
+	ProviderID            uuid.UUID                           `json:"provider_id"`
+	Endpoint              string                              `json:"endpoint"`
+	ConfigurationIdentity string                              `json:"configuration_identity"`
+	Target                MatchingLocalRecheckTargetWitness   `json:"target"`
+	Retrieval             MatchingLocalRecheckRetrievalResult `json:"retrieval"`
+	Failure               string                              `json:"failure,omitempty"`
+}
+
+func (MatchingLocalRecheckSettlementArgs) Kind() string {
+	return persistence.MatchingLocalRecheckSettlementJobKind
+}
+
+func (args MatchingLocalRecheckSettlementArgs) providerSource() persistence.AutomaticFallbackProviderSource {
+	return persistence.AutomaticFallbackProviderSource{
+		ID: args.ProviderSourceID, ProviderID: args.ProviderID,
+		Endpoint: args.Endpoint, ConfigurationIdentity: args.ConfigurationIdentity,
+	}
+}
 
 // matchingLocalRecheckRepository is the persistence boundary for the independent
 // due recheck. Settlement revalidates the exact target, the accepted provider
@@ -39,6 +122,10 @@ type matchingLocalRecheckRepository interface {
 	RetainMatchingLocalAssignment(context.Context, persistence.MatchingLocalRecheckTarget, []persistence.MatchingProviderLayoutEvidence) error
 	PostponeMatchingLocalRecheck(context.Context, persistence.MatchingLocalRecheckTarget, time.Time) error
 	ApplyMatchingLocalRecheck(context.Context, persistence.MatchingLocalRecheckTarget, []persistence.MatchingProviderLayoutEvidence, persistence.MatchingLayoutDecision, persistence.MatchingRecheckPublicationPlan, persistence.RiverInserter) error
+	ReadMatchingLocalRecheckHandoffTarget(context.Context, uuid.UUID, time.Time, persistence.AutomaticFallbackProviderSource) (*persistence.MatchingLocalRecheckTarget, bool, error)
+	MatchingLocalRecheckSettlementPending(context.Context, uuid.UUID, time.Time, string) (bool, error)
+	EnqueueMatchingLocalRecheckRetrieval(context.Context, persistence.MatchingLocalRecheckTarget, persistence.AutomaticFallbackProviderSource, persistence.RiverInserter, river.JobArgs, *river.InsertOpts) (bool, error)
+	EnqueueMatchingLocalRecheckSettlement(context.Context, persistence.MatchingLocalRecheckTarget, persistence.AutomaticFallbackProviderSource, persistence.RiverInserter, river.JobArgs, *river.InsertOpts) (bool, error)
 }
 
 // matchingLocalRecheckPublicationPreparer freezes one bounded source-free
@@ -55,15 +142,19 @@ type matchingLocalRecheckPublicationPreparer interface {
 // MusicBrainz evidence for a saved Local recheck. It performs no writes and
 // never applies a layout.
 type matchingLocalRecheckMusicBrainzRetriever interface {
-	RetrieveMatchingLocalRecheckMusicBrainz(context.Context, []persistence.IncomingGroupingCapture, float64) (MatchingLocalRecheckMusicBrainzRetrieval, error)
+	ResolveCurrentMusicBrainzSource(context.Context) (persistence.AutomaticFallbackProviderSource, error)
+	RetrieveMatchingLocalRecheckMusicBrainzAtSource(context.Context, []persistence.IncomingGroupingCapture, float64, persistence.AutomaticFallbackProviderSource) (MatchingLocalRecheckMusicBrainzRetrieval, error)
+	ResumeMatchingLocalRecheckMusicBrainz(context.Context, persistence.AutomaticFallbackProviderSource, MatchingLocalRecheckRetrievalResult) (MatchingLocalRecheckMusicBrainzRetrieval, error)
 }
 
-// MatchingLocalRecheckService advances due Local matching rechecks. For each
-// obligation it recovers MusicBrainz evidence, compares the exact incumbent
-// Local sum with the new layout on the same saved inputs, and either settles the
-// veto (retain or apply) or postpones it. An outage, a definitive no-result
-// without accepted evidence, an indeterminate provider answer, and a conflict
-// are all distinct from a proved comparison and never release the veto.
+// MatchingLocalRecheckService advances due Local matching rechecks. The
+// matching-local-recheck queue only dispatches and settles; the captured
+// MusicBrainz provider queue performs the bounded retrieval. For each obligation
+// it compares the exact incumbent Local sum with the new layout on the same saved
+// inputs, and either settles the veto (retain or apply) or postpones it. An
+// outage, a definitive no-result without accepted evidence, an indeterminate
+// provider answer, and a conflict are all distinct from a proved comparison and
+// never release the veto.
 type MatchingLocalRecheckService struct {
 	repository   matchingLocalRecheckRepository
 	retriever    matchingLocalRecheckMusicBrainzRetriever
@@ -88,9 +179,9 @@ func (service *MatchingLocalRecheckService) WithPublicationAdmission(preparer ma
 	return service
 }
 
-// RunDueMatchingLocalRechecks processes a bounded batch of due obligations. A
-// broken row does not stop the rest of the batch; unexpected failures are
-// aggregated so the periodic job is retried as a whole.
+// RunDueMatchingLocalRechecks dispatches a bounded batch of due obligations to
+// their captured provider queues. A broken row does not stop the rest of the
+// batch; unexpected failures are aggregated so the periodic job is retried.
 func (service *MatchingLocalRecheckService) RunDueMatchingLocalRechecks(ctx context.Context) error {
 	if service == nil || service.repository == nil || service.retriever == nil {
 		return fmt.Errorf("local matching recheck service is unavailable")
@@ -129,27 +220,170 @@ func (service *MatchingLocalRecheckService) RunDueMatchingLocalRechecks(ctx cont
 		if target == nil {
 			continue // Already settled, postponed or superseded by another writer.
 		}
-		if err := service.recheck(ctx, target); err != nil {
-			problems = append(problems, fmt.Errorf("recheck Local matching assignment %s: %w", id, err))
+		if err := service.dispatch(ctx, target); err != nil {
+			problems = append(problems, fmt.Errorf("dispatch Local matching recheck %s: %w", id, err))
 		}
 	}
 	return errors.Join(problems...)
 }
 
-func (service *MatchingLocalRecheckService) recheck(ctx context.Context, target *persistence.MatchingLocalRecheckTarget) error {
-	retrieval, err := service.retriever.RetrieveMatchingLocalRecheckMusicBrainz(ctx, target.Captures, target.Threshold)
+// dispatch enqueues one bounded retrieval on the provider queue selected by the
+// captured endpoint. No HTTP request is made while holding this queue's slot.
+func (service *MatchingLocalRecheckService) dispatch(ctx context.Context, target *persistence.MatchingLocalRecheckTarget) error {
+	if service.river == nil {
+		return errors.New("local matching recheck dispatch requires a River inserter")
+	}
+	source, err := service.retriever.ResolveCurrentMusicBrainzSource(ctx)
+	if err != nil {
+		if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
+			return service.postpone(ctx, *target, matchingLocalRecheckOutageDelay)
+		}
+		return fmt.Errorf("resolve MusicBrainz provider source: %w", err)
+	}
+	witness, err := matchingLocalRecheckWitness(*target)
+	if err != nil {
+		return fmt.Errorf("capture Local matching recheck target witness: %w", err)
+	}
+	args := MatchingLocalRecheckFetchArgs{
+		RecheckID: target.ID, Due: target.Next.UTC(),
+		ProviderSourceID: source.ID, ProviderID: source.ProviderID,
+		Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
+		Target: witness,
+	}
+	options := persistence.MusicBrainzFetchOpts(source.Endpoint, &river.InsertOpts{
+		MaxAttempts: 1,
+		UniqueOpts:  river.UniqueOpts{ByArgs: true, ByState: matchingLocalRecheckActiveStates()},
+	})
+	if _, err := service.repository.EnqueueMatchingLocalRecheckRetrieval(
+		ctx, *target, source, service.river, args, options,
+	); err != nil {
+		return fmt.Errorf("enqueue MusicBrainz Local recheck retrieval: %w", err)
+	}
+	return nil
+}
+
+// ExecuteMatchingLocalRecheckFetch performs only the captured provider
+// retrieval and hands its bounded accepted evidence to the settlement queue. A
+// stale due version, changed configuration, or already-ready continuation is a
+// safe no-op; an outage or incomplete answer preserves its own retry delay.
+func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckFetch(ctx context.Context, args MatchingLocalRecheckFetchArgs) error {
+	if service == nil || service.repository == nil || service.retriever == nil {
+		return fmt.Errorf("local matching recheck service is unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source := args.providerSource()
+	target, current, err := service.repository.ReadMatchingLocalRecheckHandoffTarget(ctx, args.RecheckID, args.Due, source)
+	if err != nil {
+		return fmt.Errorf("read Local matching recheck retrieval target %s: %w", args.RecheckID, err)
+	}
+	if !current || target == nil {
+		return nil
+	}
+	if !args.Target.matches(target) {
+		return nil // The comparison inputs changed; leave the new due for dispatch.
+	}
+	pending, err := service.repository.MatchingLocalRecheckSettlementPending(ctx, args.RecheckID, args.Due, source.ConfigurationIdentity)
+	if err != nil {
+		return fmt.Errorf("read Local matching recheck continuation: %w", err)
+	}
+	if pending {
+		return nil
+	}
+	retrieval, err := service.retriever.RetrieveMatchingLocalRecheckMusicBrainzAtSource(ctx, target.Captures, target.Threshold, source)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		// A provider outage and an incomplete answer both leave the exact veto in
-		// place; only how soon the provider is asked again differs.
+		if errors.Is(err, errMatchingLocalRecheckProviderChanged) {
+			return nil // The next dispatch captures the new configuration.
+		}
+		failure := matchingLocalRecheckFailureOutage
+		if errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+			failure = matchingLocalRecheckFailureIncomplete
+		}
+		return service.enqueueSettlement(ctx, *target, source, MatchingLocalRecheckRetrievalResult{}, failure)
+	}
+	return service.enqueueSettlement(ctx, *target, source, matchingLocalRecheckRetrievalResult(retrieval), "")
+}
+
+// ExecuteMatchingLocalRecheckSettlement resumes scoring and settlement on the
+// matching-local-recheck queue. The reconstructed snapshot is read from the
+// accepted cache, never fetched over HTTP.
+func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlement(ctx context.Context, args MatchingLocalRecheckSettlementArgs) error {
+	if service == nil || service.repository == nil || service.retriever == nil {
+		return fmt.Errorf("local matching recheck service is unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source := args.providerSource()
+	target, current, err := service.repository.ReadMatchingLocalRecheckHandoffTarget(ctx, args.RecheckID, args.Due, source)
+	if err != nil {
+		return fmt.Errorf("read Local matching recheck settlement target %s: %w", args.RecheckID, err)
+	}
+	if !current || target == nil {
+		return nil
+	}
+	if !args.Target.matches(target) {
+		return nil // The comparison inputs changed; leave the new due for dispatch.
+	}
+	if args.Failure != "" {
+		switch args.Failure {
+		case matchingLocalRecheckFailureOutage:
+			return service.postpone(ctx, *target, matchingLocalRecheckOutageDelay)
+		case matchingLocalRecheckFailureIncomplete:
+			return service.postpone(ctx, *target, matchingLocalRecheckRetryDelay)
+		default:
+			return fmt.Errorf("unknown Local matching recheck retrieval failure %q", args.Failure)
+		}
+	}
+	retrieval, err := service.retriever.ResumeMatchingLocalRecheckMusicBrainz(ctx, source, args.Retrieval)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, errMatchingLocalRecheckProviderChanged) {
+			return nil // The next dispatch captures the new configuration.
+		}
 		delay := matchingLocalRecheckOutageDelay
 		if errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 			delay = matchingLocalRecheckRetryDelay
 		}
-		return errors.Join(fmt.Errorf("retrieve MusicBrainz Local recheck evidence: %w", err), service.postpone(ctx, *target, delay))
+		return errors.Join(fmt.Errorf("reload MusicBrainz Local recheck evidence: %w", err), service.postpone(ctx, *target, delay))
 	}
+	return service.settle(ctx, target, retrieval)
+}
+
+func (service *MatchingLocalRecheckService) enqueueSettlement(ctx context.Context, target persistence.MatchingLocalRecheckTarget, source persistence.AutomaticFallbackProviderSource, retrieval MatchingLocalRecheckRetrievalResult, failure string) error {
+	if service.river == nil {
+		return errors.New("local matching recheck settlement requires a River inserter")
+	}
+	witness, err := matchingLocalRecheckWitness(target)
+	if err != nil {
+		return fmt.Errorf("capture Local matching recheck settlement witness: %w", err)
+	}
+	args := MatchingLocalRecheckSettlementArgs{
+		RecheckID: target.ID, Due: target.Next.UTC(),
+		ProviderSourceID: source.ID, ProviderID: source.ProviderID,
+		Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
+		Target: witness, Retrieval: retrieval, Failure: failure,
+	}
+	options := &river.InsertOpts{
+		Queue:       MatchingLocalRecheckQueue,
+		MaxAttempts: 1,
+		UniqueOpts:  river.UniqueOpts{ByArgs: true, ByState: matchingLocalRecheckActiveStates()},
+	}
+	if _, err := service.repository.EnqueueMatchingLocalRecheckSettlement(
+		ctx, target, source, service.river, args, options,
+	); err != nil {
+		return fmt.Errorf("enqueue Local matching recheck settlement: %w", err)
+	}
+	return nil
+}
+
+func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *persistence.MatchingLocalRecheckTarget, retrieval MatchingLocalRecheckMusicBrainzRetrieval) error {
 	if len(retrieval.Evidence) == 0 {
 		// A no-result without accepted provider evidence cannot retire the veto:
 		// settlement must be able to revalidate that exact evidence later.
@@ -287,4 +521,43 @@ func matchingLocalRecheckMembers(captures []persistence.IncomingGroupingCapture)
 		members = append(members, capture.VariantID)
 	}
 	return members
+}
+
+func matchingLocalRecheckWitness(target persistence.MatchingLocalRecheckTarget) (MatchingLocalRecheckTargetWitness, error) {
+	threshold, err := persistence.CanonicalMatchingLayoutThreshold(target.Threshold)
+	if err != nil {
+		return MatchingLocalRecheckTargetWitness{}, err
+	}
+	return MatchingLocalRecheckTargetWitness{Threshold: threshold, LocalDigest: target.LocalDigest}, nil
+}
+
+// matches reports whether the comparison inputs still equal the witness that
+// produced the retrieved shortlist. A mismatch leaves the obligation untouched.
+func (witness MatchingLocalRecheckTargetWitness) matches(target *persistence.MatchingLocalRecheckTarget) bool {
+	if target == nil {
+		return false
+	}
+	threshold, err := persistence.CanonicalMatchingLayoutThreshold(target.Threshold)
+	return err == nil && witness.Threshold == threshold && witness.LocalDigest == target.LocalDigest
+}
+
+func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrainzRetrieval) MatchingLocalRecheckRetrievalResult {
+	return MatchingLocalRecheckRetrievalResult{
+		Evidence:   retrieval.Evidence,
+		Shortlist:  retrieval.Shortlist,
+		CacheKeys:  retrieval.CacheKeys,
+		SearchKeys: retrieval.SearchKeys,
+		NoResult:   retrieval.NoResult,
+		Reason:     retrieval.Reason,
+	}
+}
+
+func matchingLocalRecheckActiveStates() []rivertype.JobState {
+	return []rivertype.JobState{
+		rivertype.JobStateAvailable,
+		rivertype.JobStatePending,
+		rivertype.JobStateRunning,
+		rivertype.JobStateRetryable,
+		rivertype.JobStateScheduled,
+	}
 }

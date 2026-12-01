@@ -37,6 +37,13 @@ type durableProviderOperationRepository interface {
 	ClaimProviderOperationDelivery(context.Context, uuid.UUID, int, int64) (int64, bool, error)
 }
 
+// automaticAlbumDiscographyRepository owns the album-side handoff and resume
+// transactions for the dedicated discography River worker.
+type automaticAlbumDiscographyRepository interface {
+	DeferAutomaticAlbumDiscography(context.Context, uuid.UUID, persistence.PublicationAlbumDiscographyArgs, persistence.RiverInserter, *river.InsertOpts) (bool, error)
+	CompleteAutomaticAlbumDiscography(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, persistence.RiverInserter, string) (bool, error)
+}
+
 const (
 	ProviderFetchQueue              = persistence.MusicBrainzPublicFetchQueue
 	MusicBrainzSelfHostedFetchQueue = persistence.MusicBrainzSelfHostedFetchQueue
@@ -204,6 +211,127 @@ func (service *ProviderFetchService) StartMusicBrainzReleaseRefresh(ctx context.
 		return nil, err
 	}
 	return operation, nil
+}
+
+// ArtistDiscographyComplete is a cache-only readiness check for automatic
+// album planning. It never starts provider I/O.
+func (service *ProviderFetchService) ArtistDiscographyComplete(ctx context.Context, artistMBID string) (bool, error) {
+	artistID := strings.ToLower(strings.TrimSpace(artistMBID))
+	if !validProviderMBID(artistID) {
+		return false, errors.New("invalid MusicBrainz artist id")
+	}
+	config, err := service.registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read MusicBrainz provider configuration: %w", err)
+	}
+	if config.Identity == "" {
+		return false, ErrMusicBrainzConfigurationMissing
+	}
+	source, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		return false, err
+	}
+	return service.cache.IsArtistDiscographyComplete(ctx, source.ID, config.Identity, artistID)
+}
+
+// DeferArtistDiscography hands one automatic album request to the dedicated
+// provider worker. The album request row owns the handoff; a second handoff
+// while the provider work is active is a no-op.
+func (service *ProviderFetchService) DeferArtistDiscography(ctx context.Context, applyOperationID, albumDelivery uuid.UUID, artistMBID string) error {
+	artistID := strings.ToLower(strings.TrimSpace(artistMBID))
+	if applyOperationID == uuid.Nil || albumDelivery == uuid.Nil || !validProviderMBID(artistID) {
+		return fmt.Errorf("automatic album discography handoff is incomplete")
+	}
+	repository, ok := service.operations.(automaticAlbumDiscographyRepository)
+	if !ok || service.river == nil {
+		return errors.New("automatic album discography handoff is unavailable")
+	}
+	source, err := service.ResolveCurrentMusicBrainzSource(ctx)
+	if err != nil {
+		return err
+	}
+	args := persistence.PublicationAlbumDiscographyArgs{
+		ApplyOperationID: applyOperationID, AlbumDelivery: albumDelivery, ArtistMBID: artistID, Owner: uuid.New(),
+		ConfigurationIdentity: source.ConfigurationIdentity, ProviderSourceID: source.ID,
+	}
+	options := persistence.MusicBrainzFetchOpts(source.Endpoint, nil)
+	_, err = repository.DeferAutomaticAlbumDiscography(ctx, applyOperationID, args, service.river, options)
+	return err
+}
+
+// EnsureArtistDiscographyForDelivery fetches under the captured provider
+// configuration in one read. A saved target that no longer matches is reported
+// as replan instead of switching endpoints mid-fetch.
+func (service *ProviderFetchService) EnsureArtistDiscographyForDelivery(ctx context.Context, args persistence.PublicationAlbumDiscographyArgs) (bool, error) {
+	artistID := strings.ToLower(strings.TrimSpace(args.ArtistMBID))
+	if args.ApplyOperationID == uuid.Nil || args.AlbumDelivery == uuid.Nil || args.Owner == uuid.Nil ||
+		args.ConfigurationIdentity == "" || args.ProviderSourceID == uuid.Nil || !validProviderMBID(artistID) {
+		return false, errors.New("automatic album discography delivery is incomplete")
+	}
+	config, err := service.registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read MusicBrainz provider configuration: %w", err)
+	}
+	if config.Identity == "" || config.Identity != args.ConfigurationIdentity {
+		return true, nil
+	}
+	source, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		if current, readErr := service.registry.GetMusicBrainzConfig(ctx); readErr == nil && current.Identity != args.ConfigurationIdentity {
+			return true, nil
+		}
+		return false, err
+	}
+	if source.ID != args.ProviderSourceID || source.ConfigurationIdentity != args.ConfigurationIdentity {
+		return true, nil
+	}
+	if err := service.ensureArtistDiscographyForConfig(ctx, config, source, artistID); err != nil {
+		changed, checkErr := service.artistDiscographyTargetChanged(ctx, args)
+		if checkErr == nil && changed {
+			return true, nil
+		}
+		return false, err
+	}
+	return false, nil
+}
+
+func (service *ProviderFetchService) artistDiscographyTargetChanged(ctx context.Context, args persistence.PublicationAlbumDiscographyArgs) (bool, error) {
+	config, err := service.registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return false, err
+	}
+	if config.Identity != args.ConfigurationIdentity {
+		return true, nil
+	}
+	source, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		if current, readErr := service.registry.GetMusicBrainzConfig(ctx); readErr == nil && current.Identity != args.ConfigurationIdentity {
+			return true, nil
+		}
+		return false, err
+	}
+	return source.ID != args.ProviderSourceID || source.ConfigurationIdentity != args.ConfigurationIdentity, nil
+}
+
+// CompleteArtistDiscographyHandoff clears the exact provider delivery and
+// inserts the next durable album job. A stale owner or album delivery is a
+// no-op.
+func (service *ProviderFetchService) CompleteArtistDiscographyHandoff(ctx context.Context, args persistence.PublicationAlbumDiscographyArgs) (bool, error) {
+	repository, ok := service.operations.(automaticAlbumDiscographyRepository)
+	if !ok || service.river == nil {
+		return false, errors.New("automatic album discography resume is unavailable")
+	}
+	return repository.CompleteAutomaticAlbumDiscography(ctx, args.ApplyOperationID, args.AlbumDelivery, args.Owner, service.river, "")
+}
+
+// FailArtistDiscographyHandoff resumes the album with a terminal provider
+// failure so the album's ordinary failure policy is preserved.
+func (service *ProviderFetchService) FailArtistDiscographyHandoff(ctx context.Context, args persistence.PublicationAlbumDiscographyArgs, safe string) (bool, error) {
+	repository, ok := service.operations.(automaticAlbumDiscographyRepository)
+	if !ok || service.river == nil {
+		return false, errors.New("automatic album discography resume is unavailable")
+	}
+	return repository.CompleteAutomaticAlbumDiscography(ctx, args.ApplyOperationID, args.AlbumDelivery, args.Owner, service.river, safe)
 }
 
 func validProviderMBID(value string) bool {
@@ -507,6 +635,12 @@ func (service *ProviderFetchService) EnsureArtistDiscography(ctx context.Context
 	if err != nil {
 		return err
 	}
+	return service.ensureArtistDiscographyForConfig(ctx, config, source, artistID)
+}
+
+// ensureArtistDiscographyForConfig is the pinned-configuration discography
+// fetcher used by both the manual admission path and the durable provider job.
+func (service *ProviderFetchService) ensureArtistDiscographyForConfig(ctx context.Context, config settings.MusicBrainzConfig, source persistence.ProviderSource, artistID string) error {
 	complete, err := service.cache.IsArtistDiscographyComplete(ctx, source.ID, config.Identity, artistID)
 	if err != nil {
 		return err
@@ -520,7 +654,7 @@ func (service *ProviderFetchService) EnsureArtistDiscography(ctx context.Context
 	releaseKeys := make([]string, 0)
 	seen := make(map[string]struct{})
 	for {
-		result, err := service.BrowseReleasesByArtist(ctx, artistID, offset, artistDiscographyPageSize)
+		result, err := service.browseReleasesByArtistForConfig(ctx, config, source, artistID, offset, artistDiscographyPageSize)
 		if err != nil {
 			return fmt.Errorf("browse MusicBrainz artist releases at offset %d: %w", offset, err)
 		}
@@ -574,6 +708,19 @@ func (service *ProviderFetchService) EnsureArtistDiscography(ctx context.Context
 	})
 }
 
+func (service *ProviderFetchService) browseReleasesByArtistForConfig(ctx context.Context, config settings.MusicBrainzConfig, source persistence.ProviderSource, artistID string, offset, limit int) (musicbrainz.SearchResult, error) {
+	canonicalID := strings.ToLower(strings.TrimSpace(artistID))
+	return fetchProviderResponseForConfig(service, ctx, config, source, artistReleaseBrowseCacheKey(canonicalID, offset, limit),
+		func(provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
+			result, err := provider.BrowseReleasesByArtist(ctx, canonicalID, offset, limit)
+			if err != nil {
+				return result, persistence.ProviderGraph{}, nil, "", err
+			}
+			graph, err := NormalizeMusicBrainzArtistReleaseBrowse(result)
+			return result, graph, result.Raw, "", err
+		})
+}
+
 func (service *ProviderFetchService) LookupRelease(ctx context.Context, mbid string) (musicbrainz.LookupResult, error) {
 	return fetchProviderResponse(service, ctx, "release-lookup:"+strings.ToLower(mbid), func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
 		result, err := provider.LookupRelease(ctx, mbid)
@@ -624,6 +771,35 @@ func fetchProviderResponse[T any](service *ProviderFetchService, ctx context.Con
 	if err != nil {
 		return zero, err
 	}
+	return fetchProviderResponsePinned(service, ctx, config, source, cacheKey, request)
+}
+
+// fetchProviderResponseForConfig is the reusable pinned-configuration fetch
+// used outside the ordinary request path. It performs no refresh when the
+// captured configuration or source is no longer current.
+func fetchProviderResponseForConfig[T any](service *ProviderFetchService, ctx context.Context,
+	config settings.MusicBrainzConfig, source persistence.ProviderSource, cacheKey string,
+	request func(*musicbrainz.Provider) (T, persistence.ProviderGraph, []byte, string, error),
+) (T, error) {
+	var zero T
+	if config.Identity == "" || source.ID == uuid.Nil {
+		return zero, fmt.Errorf("MusicBrainz pinned provider configuration is incomplete")
+	}
+	current, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		return zero, err
+	}
+	if current.ID != source.ID {
+		return zero, fmt.Errorf("MusicBrainz provider source changed")
+	}
+	return fetchProviderResponsePinned(service, ctx, config, current, cacheKey, request)
+}
+
+func fetchProviderResponsePinned[T any](service *ProviderFetchService, ctx context.Context,
+	config settings.MusicBrainzConfig, source persistence.ProviderSource, cacheKey string,
+	request func(*musicbrainz.Provider) (T, persistence.ProviderGraph, []byte, string, error),
+) (T, error) {
+	var zero T
 	release, err := service.fetchGate.acquire(ctx, providerFetchKey{source.ID, cacheKey})
 	if err != nil {
 		return zero, err

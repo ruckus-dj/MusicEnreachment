@@ -12,9 +12,10 @@ const (
 	MusicBrainzSelfHostedFetchQueue = "provider-musicbrainz-self-hosted"
 )
 
-// Route by the captured provider endpoint, not the current settings. A public
-// host entered as self-hosted still uses the public queue and transport gate.
-func musicBrainzFetchOpts(endpoint string, options *river.InsertOpts) *river.InsertOpts {
+// MusicBrainzFetchOpts routes by the captured provider endpoint, not the
+// current settings. A public host entered as self-hosted still uses the public
+// queue and transport gate.
+func MusicBrainzFetchOpts(endpoint string, options *river.InsertOpts) *river.InsertOpts {
 	var routed river.InsertOpts
 	if options != nil {
 		routed = *options

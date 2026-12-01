@@ -25,8 +25,8 @@ const (
 )
 
 type publicationAutoAlbumRepository interface {
-	ReadPublicationAutoAlbum(context.Context, uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error)
-	CompletePublicationAutoAlbum(context.Context, uuid.UUID, bool) error
+	ReadPublicationAutoAlbumDelivery(context.Context, uuid.UUID, uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error)
+	CompletePublicationAutoAlbumDelivery(context.Context, uuid.UUID, uuid.UUID, bool) error
 }
 
 type publicationAutoAlbumAdmitter interface {
@@ -37,11 +37,16 @@ type incomingGroupsRefresher interface {
 	RefreshIfNeeded(context.Context) error
 }
 
+type publicationAlbumDiscographyDeferrer interface {
+	DeferArtistDiscography(context.Context, uuid.UUID, uuid.UUID, string) error
+}
+
 type PublicationAutoAlbumWorker struct {
 	river.WorkerDefaults[persistence.PublicationAutoAlbumArgs]
-	repository publicationAutoAlbumRepository
-	service    publicationAutoAlbumAdmitter
-	groups     incomingGroupsRefresher
+	repository  publicationAutoAlbumRepository
+	service     publicationAutoAlbumAdmitter
+	groups      incomingGroupsRefresher
+	discography publicationAlbumDiscographyDeferrer
 }
 
 func NewPublicationAutoAlbumWorker(repository publicationAutoAlbumRepository, publications publicationAutoAlbumAdmitter) *PublicationAutoAlbumWorker {
@@ -50,6 +55,10 @@ func NewPublicationAutoAlbumWorker(repository publicationAutoAlbumRepository, pu
 
 func (worker *PublicationAutoAlbumWorker) SetIncomingGroupsRefresher(groups incomingGroupsRefresher) {
 	worker.groups = groups
+}
+
+func (worker *PublicationAutoAlbumWorker) SetDiscographyDeferrer(discography publicationAlbumDiscographyDeferrer) {
+	worker.discography = discography
 }
 
 func (*PublicationAutoAlbumWorker) Timeout(*river.Job[persistence.PublicationAutoAlbumArgs]) time.Duration {
@@ -74,13 +83,43 @@ func (*PublicationAutoAlbumWorker) NextRetry(job *river.Job[persistence.Publicat
 }
 
 func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.Job[persistence.PublicationAutoAlbumArgs]) error {
-	if worker == nil || worker.repository == nil || job == nil || job.Args.ApplyOperationID == uuid.Nil {
+	if worker == nil || worker.repository == nil || job == nil {
 		return nil
 	}
+	if job.Args.ApplyOperationID == uuid.Nil || job.Args.Delivery == uuid.Nil {
+		return river.JobCancel(errors.New("automatic album delivery identity is incomplete"))
+	}
 	id := job.Args.ApplyOperationID
-	err := worker.deliver(ctx, id)
+	var err error
+	if job.Args.DiscographyFailure != "" {
+		err = fmt.Errorf("%w: %s", service.ErrPublicationArtistDiscography, job.Args.DiscographyFailure)
+	} else {
+		err = worker.deliver(ctx, id, job.Args.Delivery)
+	}
 	if err == nil {
-		return worker.settle(ctx, id, false)
+		// A nil exact delivery read is either already settled or no longer
+		// eligible. Settling is idempotent and closes the scan attribution.
+		return worker.settle(ctx, id, job.Args.Delivery, false)
+	}
+	// The dedicated provider worker owns the next durable wake. Keep the album
+	// request and its scan pipeline attribution pending until then.
+	var required *service.PublicationAlbumDiscographyRequiredError
+	if errors.As(err, &required) {
+		if worker.discography == nil {
+			return err
+		}
+		if deferErr := worker.discography.DeferArtistDiscography(ctx, required.ApplyOperationID, job.Args.Delivery, required.ArtistMBID); deferErr == nil {
+			return nil
+		} else {
+			// A failed handoff is ordinary album work: retry it on the normal
+			// cadence and let the final attempt settle it explicitly.
+			err = deferErr
+		}
+	}
+	// A stale job belongs to a replaced album delivery. It must not admit,
+	// defer, or settle the newer request.
+	if errors.Is(err, persistence.ErrPublicationAlbumDeliveryStale) {
+		return nil
 	}
 	// A soft interruption is not a settlement decision. Leave the durable
 	// request in place for the next delivery.
@@ -98,16 +137,16 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	}
 	// Exhausted attempts are an explicit failure, including real artwork or
 	// provider errors. This is never converted into a coverless success.
-	return errors.Join(err, worker.settle(ctx, id, true))
+	return errors.Join(err, worker.settle(ctx, id, job.Args.Delivery, true))
 }
 
-func (worker *PublicationAutoAlbumWorker) deliver(ctx context.Context, id uuid.UUID) error {
-	request, err := worker.repository.ReadPublicationAutoAlbum(ctx, id)
+func (worker *PublicationAutoAlbumWorker) deliver(ctx context.Context, id, delivery uuid.UUID) error {
+	request, err := worker.repository.ReadPublicationAutoAlbumDelivery(ctx, id, delivery)
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) {
 		if err := worker.refreshGroups(ctx); err != nil {
 			return err
 		}
-		request, err = worker.repository.ReadPublicationAutoAlbum(ctx, id)
+		request, err = worker.repository.ReadPublicationAutoAlbumDelivery(ctx, id, delivery)
 	}
 	if err != nil || request == nil {
 		return err
@@ -125,7 +164,7 @@ func (worker *PublicationAutoAlbumWorker) deliver(ctx context.Context, id uuid.U
 	if err := worker.refreshGroups(ctx); err != nil {
 		return err
 	}
-	request, err = worker.repository.ReadPublicationAutoAlbum(ctx, id)
+	request, err = worker.repository.ReadPublicationAutoAlbumDelivery(ctx, id, delivery)
 	if err != nil || request == nil {
 		return err
 	}
@@ -144,17 +183,18 @@ func (worker *PublicationAutoAlbumWorker) refreshGroups(ctx context.Context) err
 	return nil
 }
 
-func (worker *PublicationAutoAlbumWorker) settle(ctx context.Context, id uuid.UUID, failed bool) error {
+func (worker *PublicationAutoAlbumWorker) settle(ctx context.Context, id, delivery uuid.UUID, failed bool) error {
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return worker.repository.CompletePublicationAutoAlbum(settleCtx, id, failed)
+	return worker.repository.CompletePublicationAutoAlbumDelivery(settleCtx, id, delivery, failed)
 }
 
 func transientPublicationAutoAlbum(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, service.ErrProviderArtworkPending) {
+	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, service.ErrProviderArtworkPending) ||
+		errors.Is(err, persistence.ErrPublicationAlbumDiscographyChanged) {
 		return true
 	}
 	return errors.Is(err, service.ErrPublicationArtistDiscography) && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable)

@@ -216,11 +216,12 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 	if err != nil {
 		return fmt.Errorf("encode automatic Local album scope: %w", err)
 	}
-	if _, err := tx.NewRaw(`INSERT INTO publication_automatic_album (apply_operation_id,output_epoch,release_id,scope,local_layout)
-		VALUES (?,?,?,?::jsonb,?::jsonb)`, operationID, outputEpoch, incumbent.LocalReleaseID, string(scopeJSON), string(layoutJSON)).Exec(ctx); err != nil {
+	delivery := uuid.New()
+	if _, err := tx.NewRaw(`INSERT INTO publication_automatic_album (apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
+		VALUES (?,?,?,?,?::jsonb,?::jsonb)`, operationID, delivery, outputEpoch, incumbent.LocalReleaseID, string(scopeJSON), string(layoutJSON)).Exec(ctx); err != nil {
 		return fmt.Errorf("store automatic Local album request: %w", err)
 	}
-	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
+	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID, Delivery: delivery}, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
 	if err != nil {
 		return err
 	}
@@ -390,17 +391,15 @@ func publicationLocalSourceForPosition(
 // outage generation and output epoch still describe it. A retained Local
 // recheck is deliberately not required: its own row is deleted after a proved
 // non-winning comparison while this grant remains valid.
-func readPublicationLocalAutoAlbum(ctx context.Context, db bun.IDB, applyID uuid.UUID) (*PublicationAutoAlbumRequest, error) {
-	if applyID == uuid.Nil {
-		return nil, nil
-	}
+func readPublicationLocalAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery uuid.UUID) (*PublicationAutoAlbumRequest, error) {
 	var request PublicationAutoAlbumRequest
-	query := `SELECT apply_operation_id,output_epoch,release_id,scope,local_layout
-		FROM publication_automatic_album WHERE apply_operation_id=? AND local_layout IS NOT NULL`
+	query := `SELECT apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout
+		FROM publication_automatic_album WHERE apply_operation_id=? AND local_layout IS NOT NULL
+		AND album_delivery=? AND discography_owner IS NULL`
 	if _, locking := db.(bun.Tx); locking {
 		query += ` FOR SHARE`
 	}
-	err := db.NewRaw(query, applyID).Scan(ctx, &request)
+	err := db.NewRaw(query, applyID, delivery).Scan(ctx, &request)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

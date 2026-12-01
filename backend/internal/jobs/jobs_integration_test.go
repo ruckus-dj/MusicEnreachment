@@ -23,19 +23,21 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	started := make(chan pipelineDelivery, 12)
+	started := make(chan pipelineDelivery, 16)
 	release := make(chan struct{})
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, &pipelineQueueProbe[service.ScanSourceJobArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[SourceAnalysisPendingDispatchArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[service.SourceAnalysisJobArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[persistence.IncomingMatchingReconcileJobArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[persistence.PublicationAutoAlbumArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[publication.TrackArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[service.OperationJobArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[service.ProviderFetchOperationArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[CleanupArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[ArtistMatchingReviewRefreshArgs]{started: started, release: release})
-	}, NewCleanupPeriodicJob(), NewArtistMatchingReviewRefreshPeriodicJob())
+		river.AddWorker(workers, &pipelineQueueProbe[MatchingLocalRecheckArgs]{started: started, release: release})
+	}, NewCleanupPeriodicJob(), NewArtistMatchingReviewRefreshPeriodicJob(), NewMatchingLocalRecheckPeriodicJob())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +56,11 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 			queue:   service.SourceAnalysisQueue,
 		},
 		{args: persistence.IncomingMatchingReconcileJobArgs{EventID: uuid.New()}, queue: persistence.MatchingLocalQueue},
+		{
+			args:    persistence.PublicationAutoAlbumArgs{ApplyOperationID: uuid.New(), Delivery: uuid.New()},
+			options: &river.InsertOpts{Queue: persistence.PublicationAutoAlbumQueue},
+			queue:   persistence.PublicationAutoAlbumQueue,
+		},
 		{args: publication.TrackArgs{OperationID: uuid.New()}, queue: publication.Queue},
 		{args: service.OperationJobArgs{OperationID: uuid.New()}, queue: service.ToolsOperationQueue},
 		{args: service.ProviderFetchOperationArgs{OperationID: uuid.New()}, queue: service.ProviderFetchQueue},
@@ -94,6 +101,7 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 	periodic := map[string]string{
 		(CleanupArgs{}).Kind():                     persistence.MaintenanceQueue,
 		(ArtistMatchingReviewRefreshArgs{}).Kind(): MatchingReviewQueue,
+		(MatchingLocalRecheckArgs{}).Kind():        MatchingLocalRecheckQueue,
 	}
 	// All lanes must start before any lane can finish.
 	for len(queued)+len(periodic) > 0 {
@@ -198,7 +206,7 @@ func TestAutomaticAlbumRetryYieldsToReadyWork(t *testing.T) {
 	}
 	defer listener.Close()
 	for _, id := range []uuid.UUID{first, second} {
-		if _, err := client.Insert(ctx, persistence.PublicationAutoAlbumArgs{ApplyOperationID: id},
+		if _, err := client.Insert(ctx, persistence.PublicationAutoAlbumArgs{ApplyOperationID: id, Delivery: uuid.New()},
 			&river.InsertOpts{Queue: persistence.PublicationAutoAlbumQueue, MaxAttempts: 2}); err != nil {
 			t.Fatal(err)
 		}
@@ -225,11 +233,11 @@ type serialAlbumFixture struct {
 	attempts chan uuid.UUID
 }
 
-func (*serialAlbumFixture) ReadPublicationAutoAlbum(_ context.Context, id uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error) {
-	return &persistence.PublicationAutoAlbumRequest{ApplyOperationID: id}, nil
+func (*serialAlbumFixture) ReadPublicationAutoAlbumDelivery(_ context.Context, id, delivery uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error) {
+	return &persistence.PublicationAutoAlbumRequest{ApplyOperationID: id, Delivery: delivery}, nil
 }
 
-func (*serialAlbumFixture) CompletePublicationAutoAlbum(context.Context, uuid.UUID, bool) error {
+func (*serialAlbumFixture) CompletePublicationAutoAlbumDelivery(context.Context, uuid.UUID, uuid.UUID, bool) error {
 	return nil
 }
 

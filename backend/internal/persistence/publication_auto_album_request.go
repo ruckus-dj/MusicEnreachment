@@ -19,7 +19,18 @@ const PublicationAutoAlbumQueue = "publication-auto-album"
 
 type PublicationAutoAlbumArgs struct {
 	ApplyOperationID uuid.UUID `json:"apply_operation_id"`
+	// Delivery identifies the exact current album job. A new provider handoff
+	// resume receives a fresh delivery so River active uniqueness and the
+	// album request CAS never point at the predecessor.
+	Delivery uuid.UUID `json:"delivery"`
+	// DiscographyFailure carries a terminal provider failure into the album's
+	// ordinary bounded retry and settlement policy.
+	DiscographyFailure string `json:"discography_failure,omitempty"`
 }
+
+// ErrPublicationAlbumDeliveryStale means the durable album request belongs to a
+// newer album job. The stale delivery must neither admit nor settle it.
+var ErrPublicationAlbumDeliveryStale = errors.New("automatic album delivery is stale")
 
 func (PublicationAutoAlbumArgs) Kind() string { return "publication_auto_album_v1" }
 
@@ -31,6 +42,7 @@ type PublicationAutoAlbumPosition struct {
 
 type PublicationAutoAlbumRequest struct {
 	ApplyOperationID uuid.UUID                      `bun:"apply_operation_id"`
+	Delivery         uuid.UUID                      `bun:"album_delivery"`
 	OutputEpoch      uuid.UUID                      `bun:"output_epoch"`
 	ReleaseID        uuid.UUID                      `bun:"release_id"`
 	Scope            []PublicationAutoAlbumPosition `bun:"scope,type:jsonb"`
@@ -156,20 +168,24 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	if err != nil {
 		return err
 	}
-	_, err = tx.NewRaw(`INSERT INTO publication_automatic_album (apply_operation_id,output_epoch,release_id,scope)
-		VALUES (?,?,?,?::jsonb)`, operationID, request.OutputEpoch, request.ReleaseID, string(payload)).Exec(ctx)
+	delivery := uuid.New()
+	_, err = tx.NewRaw(`INSERT INTO publication_automatic_album (apply_operation_id,album_delivery,output_epoch,release_id,scope)
+		VALUES (?,?,?,?,?::jsonb)`, operationID, delivery, request.OutputEpoch, request.ReleaseID, string(payload)).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("store automatic album request: %w", err)
 	}
-	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID}, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
+	job, err := repository.riverInserter.InsertTx(ctx, tx.Tx, PublicationAutoAlbumArgs{ApplyOperationID: operationID, Delivery: delivery}, &river.InsertOpts{Queue: PublicationAutoAlbumQueue})
 	if err != nil {
 		return err
 	}
 	return recordScanPipelineAlbum(ctx, tx, operationID, job.Job.ID)
 }
 
-func (repository *SetupManagerRepository) ReadPublicationAutoAlbum(ctx context.Context, applyID uuid.UUID) (*PublicationAutoAlbumRequest, error) {
-	return readPublicationAutoAlbum(ctx, repository.db, applyID)
+// ReadPublicationAutoAlbumDelivery loads only the exact current album job. A
+// request owned by another delivery is reported as stale, never nil, so the
+// worker cannot settle newer work.
+func (repository *SetupManagerRepository) ReadPublicationAutoAlbumDelivery(ctx context.Context, applyID, delivery uuid.UUID) (*PublicationAutoAlbumRequest, error) {
+	return readPublicationAutoAlbum(ctx, repository.db, applyID, delivery)
 }
 
 // publicationAutoAlbumRead keeps the transient grouping freshness flag separate
@@ -180,12 +196,15 @@ type publicationAutoAlbumRead struct {
 	NeedsRefresh                bool `bun:"needs_refresh"`
 }
 
-func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID uuid.UUID) (*PublicationAutoAlbumRequest, error) {
-	if local, err := readPublicationLocalAutoAlbum(ctx, db, applyID); err != nil || local != nil {
+func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery uuid.UUID) (*PublicationAutoAlbumRequest, error) {
+	if applyID == uuid.Nil || delivery == uuid.Nil {
+		return nil, ErrPublicationAlbumDeliveryStale
+	}
+	if local, err := readPublicationLocalAutoAlbum(ctx, db, applyID, delivery); err != nil || local != nil {
 		return local, err
 	}
 	var row publicationAutoAlbumRead
-	query := `SELECT album.apply_operation_id,album.output_epoch,album.release_id,album.scope,grouping.needs_refresh
+	query := `SELECT album.apply_operation_id,album.album_delivery,album.output_epoch,album.release_id,album.scope,grouping.needs_refresh
 		FROM publication_automatic_album album
 		JOIN publication_namespace_state state ON state.singleton AND state.output_epoch=album.output_epoch
 		JOIN matching_apply_receipt receipt ON receipt.apply_operation_id=album.apply_operation_id AND receipt.outcome='applied'
@@ -198,12 +217,22 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID uuid.UUID
 		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=target.group_id
 		WHERE album.apply_operation_id=? AND album.local_layout IS NULL AND COALESCE(authority.mode,'automatic')='automatic'
 		AND COALESCE(authority.revision,0)=target.authority_revision
+		AND album.album_delivery=? AND album.discography_owner IS NULL
 		AND EXISTS (SELECT 1 FROM app_setting WHERE setting_name='publication_auto_complete_albums' AND setting_value='true')`
 	if _, locking := db.(bun.Tx); locking {
 		query += ` FOR SHARE OF album, current_group, grouping, generation, evaluation`
 	}
-	err := db.NewRaw(query, applyID).Scan(ctx, &row)
+	err := db.NewRaw(query, applyID, delivery).Scan(ctx, &row)
 	if errors.Is(err, sql.ErrNoRows) {
+		var stale bool
+		if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_automatic_album
+			WHERE apply_operation_id=? AND (album_delivery<>? OR discography_owner IS NOT NULL))`,
+			applyID, delivery).Scan(ctx, &stale); err != nil {
+			return nil, err
+		}
+		if stale {
+			return nil, ErrPublicationAlbumDeliveryStale
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -224,11 +253,14 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		expected.ReleaseID != admission.ExpectedReleaseID || expected.OutputEpoch != admission.ExpectedEpoch {
 		return ErrPublicationAdmissionConflict
 	}
-	current, err := readPublicationAutoAlbum(ctx, tx, expected.ApplyOperationID)
+	current, err := readPublicationAutoAlbum(ctx, tx, expected.ApplyOperationID, expected.Delivery)
+	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
+		return ErrPublicationAdmissionConflict
+	}
 	if err != nil {
 		return err
 	}
-	if current == nil || !reflect.DeepEqual(current, expected) {
+	if !reflect.DeepEqual(current, expected) {
 		return ErrPublicationAdmissionConflict
 	}
 	if expected.LocalLayout != nil {
@@ -292,10 +324,17 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 	return nil
 }
 
-func (repository *SetupManagerRepository) CompletePublicationAutoAlbum(ctx context.Context, applyID uuid.UUID, failed bool) error {
+// CompletePublicationAutoAlbumDelivery settles only the exact current album
+// job. A stale predecessor delivery cannot delete newer work or complete the
+// scan pipeline attribution.
+func (repository *SetupManagerRepository) CompletePublicationAutoAlbumDelivery(ctx context.Context, applyID, delivery uuid.UUID, failed bool) error {
+	if applyID == uuid.Nil || delivery == uuid.Nil {
+		return ErrPublicationAlbumDeliveryStale
+	}
 	_, err := repository.db.NewRaw(`WITH request AS (
-		DELETE FROM publication_automatic_album WHERE apply_operation_id=? RETURNING apply_operation_id
+		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL
+		RETURNING apply_operation_id
 	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?
-	WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, applyID, failed).Exec(ctx)
+	WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, applyID, delivery, failed).Exec(ctx)
 	return err
 }

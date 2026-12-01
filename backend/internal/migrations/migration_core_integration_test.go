@@ -24,7 +24,12 @@ const incomingGroupLocationScopeMigration = "20261130000000"
 
 const publicationPreparedLyricsMigration = "20261201000000"
 
-var currentMigrationNames = []string{initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration, publicationPreparedLyricsMigration}
+const publicationAlbumHandoffMigration = "20261201010000"
+
+var currentMigrationNames = []string{
+	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
+	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration,
+}
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
 	t.Parallel()
@@ -52,9 +57,10 @@ func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{scanPipelineMigration, incomingGroupLocationScopeMigration, publicationPreparedLyricsMigration}, "rolled back upgrade")
+	assertMigrationGroup(t, group, currentMigrationNames[1:], "rolled back upgrade")
 	if relationName(t, db, "scan_pipeline_run") != nil || relationName(t, db, "incoming_group_member_location_location_idx") != nil ||
-		relationName(t, db, "operation") == nil || columnExists(t, db, "track_publication_attempt", "prepared_lyrics") {
+		relationName(t, db, "operation") == nil || columnExists(t, db, "track_publication_attempt", "prepared_lyrics") ||
+		columnExists(t, db, "publication_automatic_album", "album_delivery") {
 		t.Fatal("rollback should remove only the additive schema")
 	}
 }
@@ -113,6 +119,61 @@ func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
 	}
 	assertMigrationGroup(t, group, currentMigrationNames, "reapplied")
 	assertCurrentSchema(t, db)
+}
+
+func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.Open(t)
+	prior := migrate.NewMigrations()
+	for _, migration := range loadMigrations(t).Sorted()[:len(currentMigrationNames)-1] {
+		prior.Add(migration)
+	}
+	migrator := migrate.NewMigrator(db, prior, migrate.WithMarkAppliedOnSuccess(true))
+	if err := migrator.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrator.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := migrations.Apply(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+
+	id, delivery, owner := uuid.New(), uuid.New(), uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// Only the pending request matters to the rollback guard. Don't build
+		// a full matching receipt just to give this row its foreign key.
+		if _, err := tx.ExecContext(ctx, `SET LOCAL session_replication_role=replica`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO publication_automatic_album
+			(apply_operation_id,output_epoch,release_id,scope,album_delivery,discography_owner)
+			VALUES (?,?,?,'[{}]',?,?)`, id, uuid.New(), uuid.New(), delivery, owner)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := migrations.RollbackLastGroup(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), "finish pending automatic album work before rolling back") {
+		t.Fatalf("rollback with a provider-owned request = %v; want a refusal", err)
+	}
+	var retainedDelivery, retainedOwner uuid.UUID
+	err = db.NewRaw(`SELECT album_delivery,discography_owner FROM publication_automatic_album WHERE apply_operation_id=?`, id).
+		Scan(ctx, &retainedDelivery, &retainedOwner)
+	if err != nil || retainedDelivery != delivery || retainedOwner != owner {
+		t.Fatalf("rollback changed the delivery or owner: %s %s, %v", retainedDelivery, retainedOwner, err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM publication_automatic_album WHERE apply_operation_id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	group, err := migrations.RollbackLastGroup(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMigrationGroup(t, group, []string{publicationAlbumHandoffMigration}, "rolled back album handoff")
 }
 
 func TestUnsafeBaselineRollbackIsAtomic(t *testing.T) {

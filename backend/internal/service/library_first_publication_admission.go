@@ -31,6 +31,18 @@ type FirstPublicationConfirmation struct {
 
 var ErrPublicationArtistDiscography = errors.New("complete release artist discography is unavailable")
 
+// PublicationAlbumDiscographyRequiredError tells the automatic album worker to
+// hand the durable request to the dedicated discography provider worker. It is
+// not an admission failure and must not settle the album request.
+type PublicationAlbumDiscographyRequiredError struct {
+	ApplyOperationID uuid.UUID
+	ArtistMBID       string
+}
+
+func (err *PublicationAlbumDiscographyRequiredError) Error() string {
+	return "automatic album publication is waiting for artist discography"
+}
+
 type firstPublicationAdmissionRepository interface {
 	firstPublicationContextReader
 	GetInstallation(context.Context, uuid.UUID) (*persistence.ToolInstallation, error)
@@ -229,7 +241,11 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			return uuid.Nil, err
 		}
 		if discographyArtist != "" {
-			if err := service.artistDiscography.EnsureArtistDiscography(ctx, discographyArtist); err != nil {
+			if album != nil {
+				if err := service.prepareAutomaticAlbumDiscography(ctx, album.ApplyOperationID, discographyArtist); err != nil {
+					return uuid.Nil, err
+				}
+			} else if err := service.artistDiscography.EnsureArtistDiscography(ctx, discographyArtist); err != nil {
 				return uuid.Nil, fmt.Errorf("%w: %w", ErrPublicationArtistDiscography, err)
 			}
 		}
@@ -403,6 +419,22 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		return automaticRepository.AdmitDefaultFirstPublicationFromPreview(ctx, first, service.river)
 	}
 	return repository.AdmitFirstPublicationFromPreview(ctx, first, service.river)
+}
+
+// prepareAutomaticAlbumDiscography hands automatic album discography to the
+// provider worker. Manual and receipt admissions keep the synchronous path.
+func (service *LibraryPublications) prepareAutomaticAlbumDiscography(ctx context.Context, applyOperationID uuid.UUID, artistMBID string) error {
+	complete, err := service.artistDiscography.ArtistDiscographyComplete(ctx, artistMBID)
+	if err != nil {
+		if errors.Is(err, ErrPublicationArtistDiscography) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrPublicationArtistDiscography, err)
+	}
+	if !complete {
+		return &PublicationAlbumDiscographyRequiredError{ApplyOperationID: applyOperationID, ArtistMBID: artistMBID}
+	}
+	return nil
 }
 
 func firstPublicationDiscographyArtist(snapshot *persistence.LibraryFirstPublicationContext) (string, error) {

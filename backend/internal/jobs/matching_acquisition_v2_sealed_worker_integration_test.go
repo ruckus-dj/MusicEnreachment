@@ -535,14 +535,15 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	if err := database.NewRaw(`SELECT outcome FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?`, apply.OperationID, group.ID).Scan(ctx, &receiptOutcome); err != nil || receiptOutcome != "applied" {
 		t.Fatalf("matching apply receipt outcome=%q err=%v; want applied", receiptOutcome, err)
 	}
-	album, err := repository.ReadPublicationAutoAlbum(ctx, apply.OperationID)
+	albumDelivery := scheduledAutomaticAlbumDelivery(t, ctx, database, apply.OperationID)
+	album, err := repository.ReadPublicationAutoAlbumDelivery(ctx, apply.OperationID, albumDelivery)
 	if err != nil || album == nil || len(album.Scope) != 1 || len(album.Scope[0].WorkIDs) != 1 {
 		t.Fatalf("complete edition did not yield the exact automatic album handoff: value=%+v err=%v", album, err)
 	}
 	if _, err := database.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=true WHERE singleton=true`).Exec(ctx); err != nil {
 		t.Fatalf("mark incoming grouping dirty: %v", err)
 	}
-	if dirty, err := repository.ReadPublicationAutoAlbum(ctx, apply.OperationID); !errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || dirty != nil {
+	if dirty, err := repository.ReadPublicationAutoAlbumDelivery(ctx, apply.OperationID, albumDelivery); !errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || dirty != nil {
 		t.Fatalf("dirty grouping album read=%+v err=%v; want deferred request", dirty, err)
 	}
 	if _, err := database.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton=true`).Exec(ctx); err != nil {

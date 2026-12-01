@@ -79,7 +79,7 @@ func (dispatcher publicationSourceCleanupRequestDispatcher) DispatchPendingPubli
 
 func (dispatcher publicationReconciliationDispatcher) DispatchPendingPublicationReconciliations(ctx context.Context) error {
 	_, err := dispatcher.repository.DispatchPendingPublicationReconciliations(ctx, dispatcher.river)
-	return err
+	return errors.Join(err, dispatcher.repository.RecoverAutomaticAlbumDiscography(ctx, dispatcher.river))
 }
 
 func (dispatcher incomingMatchingReconcileDispatcher) DispatchPendingMatchingReconciliations(ctx context.Context) error {
@@ -329,6 +329,7 @@ func Run(ctx context.Context, config Config) error {
 	publicationReconciliationWorker := jobs.NewPublicationReconciliationWorker(setupManagerRepository, libraryPublications, operationService)
 	publicationAutoAlbumWorker := jobs.NewPublicationAutoAlbumWorker(setupManagerRepository, libraryPublications)
 	publicationAutoAlbumWorker.SetIncomingGroupsRefresher(incomingGroups)
+	publicationAutoAlbumWorker.SetDiscographyDeferrer(providerFetch)
 	publicationReconciliationDispatcher := publicationReconciliationDispatcher{repository: setupManagerRepository, river: riverSlot}
 	publicationReconciliationDispatchWorker := jobs.NewPublicationReconciliationDispatchWorker(publicationReconciliationDispatcher)
 	publicationSourceCleanupRequestDispatcher := publicationSourceCleanupRequestDispatcher{repository: setupManagerRepository, river: riverSlot}
@@ -383,12 +384,15 @@ func Run(ctx context.Context, config Config) error {
 		registerPublicationSourceCleanupWorkers(workers, publicationSourceCleanupWorkers)
 		river.AddWorker(workers, providerFetchWorker)
 		river.AddWorker(workers, publicationAutoAlbumWorker)
+		river.AddWorker(workers, jobs.NewPublicationAlbumDiscographyWorker(providerFetch))
 		river.AddWorker(workers, genreCatalogWorker)
 		river.AddWorker(workers, genreCatalogRefreshDispatchWorker)
 		river.AddWorker(workers, matchingEvaluationWorker)
 		river.AddWorker(workers, matchingApplyWorker)
 		river.AddWorker(workers, artistMatchingReviewRefreshWorker)
 		river.AddWorker(workers, localRecheckWorker)
+		river.AddWorker(workers, jobs.NewMatchingLocalRecheckFetchWorker(localRecheck))
+		river.AddWorker(workers, jobs.NewMatchingLocalRecheckSettlementWorker(localRecheck))
 		river.AddWorker(workers, publicationWorker)
 		river.AddWorker(workers, publicationAssetWorker)
 		registerLibraryDeletionWorker(workers, libraryDeletionWorker)

@@ -24,6 +24,9 @@ type MatchingLocalRecheckTarget struct {
 	Assignments []MatchingLayoutDecisionAssignment
 	Captures    []IncomingGroupingCapture
 	Threshold   float64
+	// ProviderConfigurationIdentity fences postponement by a provider delivery.
+	// An empty value is only current while no MusicBrainz configuration is saved.
+	ProviderConfigurationIdentity string
 }
 
 func (repository *IncomingMatchCandidateRepository) ListDueMatchingLocalRechecks(ctx context.Context, limit int) ([]uuid.UUID, error) {
@@ -31,9 +34,20 @@ func (repository *IncomingMatchCandidateRepository) ListDueMatchingLocalRechecks
 		return nil, errors.New("local recheck limit must be between 1 and 16")
 	}
 	ids := make([]uuid.UUID, 0, limit)
-	err := repository.db.NewRaw(`SELECT id FROM matching_local_recheck
-		WHERE state='waiting' AND next_recheck_at<=now()
-		ORDER BY next_recheck_at,id LIMIT ?`, limit).Scan(ctx, &ids)
+	// A batch of active provider or settlement jobs must not hide other due
+	// obligations. Ignore deliveries from an obsolete provider configuration.
+	err := repository.db.NewRaw(`SELECT recheck.id FROM matching_local_recheck recheck
+		WHERE recheck.state='waiting' AND recheck.next_recheck_at<=now()
+		AND NOT EXISTS (
+			SELECT 1 FROM river_job job WHERE job.kind IN (?,?) AND job.state IN (?)
+			AND job.args->>'recheck_id'=recheck.id::text
+			AND (job.args->>'due')::timestamptz=recheck.next_recheck_at
+			AND job.args->>'configuration_identity'=(SELECT setting_value FROM app_setting
+				WHERE setting_name='musicbrainz_config_identity')
+		)
+		ORDER BY recheck.next_recheck_at,recheck.id LIMIT ?`,
+		MatchingLocalRecheckFetchJobKind, MatchingLocalRecheckSettlementJobKind,
+		bun.List(matchingLocalRecheckActiveJobStates), limit).Scan(ctx, &ids)
 	return ids, err
 }
 
@@ -92,15 +106,19 @@ func (repository *IncomingMatchCandidateRepository) RetireSupersededMatchingLoca
 		if !retired {
 			return nil
 		}
-		if err := deleteLocalAutomaticAlbumGrantTx(ctx, tx, incumbent.LocalApplyOperationID); err != nil {
-			return err
-		}
-		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, id); err != nil {
-			return fmt.Errorf("retire superseded Local matching assignment: %w", err)
-		}
-		return nil
+		return retireMatchingLocalRecheckTx(ctx, tx, id, incumbent.LocalApplyOperationID)
 	})
 	return retired && err == nil, err
+}
+
+func retireMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, id, applyID uuid.UUID) error {
+	if err := deleteLocalAutomaticAlbumGrantTx(ctx, tx, applyID); err != nil {
+		return err
+	}
+	if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, id); err != nil {
+		return fmt.Errorf("retire superseded Local matching assignment: %w", err)
+	}
+	return nil
 }
 
 func matchingLocalRecheckAssignmentSuperseded(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot) (bool, error) {
@@ -205,10 +223,17 @@ func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID
 // MusicBrainz is unavailable or its result is indeterminate. An old delivery
 // cannot postpone a newer obligation.
 func (repository *IncomingMatchCandidateRepository) PostponeMatchingLocalRecheck(ctx context.Context, target MatchingLocalRecheckTarget, next time.Time) error {
-	_, err := repository.db.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=?
-		WHERE id=? AND next_recheck_at=? AND state='waiting' AND next_recheck_at<?`,
-		next, target.ID, target.Next, next).Exec(ctx)
-	return err
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return fmt.Errorf("postpone Local matching recheck: lock provider configuration: %w", err)
+		}
+		_, err := tx.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=?
+			WHERE id=? AND next_recheck_at=? AND state='waiting' AND next_recheck_at<?
+			AND COALESCE((SELECT setting_value FROM app_setting
+				WHERE setting_name='musicbrainz_config_identity'),'')=?`,
+			next, target.ID, target.Next, next, target.ProviderConfigurationIdentity).Exec(ctx)
+		return err
+	})
 }
 
 // RetainMatchingLocalAssignment settles a proved non-winning comparison.
@@ -226,6 +251,13 @@ func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignmen
 			return err
 		}
 		if err := matchingLocalRecheckValidateHeldSourcesTx(ctx, tx, expected.ID, incumbent); err != nil {
+			return err
+		}
+		err = lockMatchingRecheckManualAuthority(ctx, tx, incumbent)
+		if errors.Is(err, ErrMatchingManualProtection) {
+			return retireMatchingLocalRecheckTx(ctx, tx, expected.ID, incumbent.LocalApplyOperationID)
+		}
+		if err != nil {
 			return err
 		}
 		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, expected.ID); err != nil {
