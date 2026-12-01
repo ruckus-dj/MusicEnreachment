@@ -48,6 +48,10 @@ type providerArtworkClient interface {
 	DownloadImage(context.Context, string, string, io.Writer) (coverart.Result, error)
 }
 
+type releaseArtworkRequester interface {
+	RequestEdition(context.Context, string) error
+}
+
 type providerArtworkFlight struct {
 	done chan struct{}
 	err  error
@@ -59,14 +63,16 @@ type ProviderArtwork struct {
 	store       providerArtworkStore
 	client      providerArtworkClient
 	acquisition *ReleaseCoverAcquisition
+	editions    releaseArtworkRequester
 	transfers   chan struct{}
 	previews    chan struct{}
 	mu          sync.Mutex
 	flights     map[string]*providerArtworkFlight
 }
 
-func NewProviderArtwork(repository *persistence.LibraryRepository, client *coverart.Client) *ProviderArtwork {
+func NewProviderArtwork(repository *persistence.LibraryRepository, client *coverart.Client, editions *ReleaseArtworkScheduler) *ProviderArtwork {
 	service := newProviderArtwork(repository, client)
+	service.editions = editions
 	service.acquisition = NewReleaseCoverAcquisition(repository, NewReleaseCoverResolver(repository, service))
 	return service
 }
@@ -214,22 +220,19 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 
 // publicationArtworkPreparationTimeout bounds the interactive cover
 // preparation request. Unattended automatic album deliveries use the worker's
-// own budget instead, because a complete front and gallery download can take
-// longer than this without being a failure.
+// own budget for local preparation.
 const publicationArtworkPreparationTimeout = 20 * time.Second
 
-// PrepareForPublication ensures archive decisions and copies the default cover
-// into existing publication authority. Network work is outside admission SQL.
-// Interactive callers keep the bounded manual API deadline.
+// PrepareForPublication requests any missing exact-edition artwork without
+// waiting for the download. It selects a default only from saved artwork.
 func (service *ProviderArtwork) PrepareForPublication(ctx context.Context, releaseID uuid.UUID) error {
 	bounded, cancel := context.WithTimeout(ctx, publicationArtworkPreparationTimeout)
 	defer cancel()
 	return service.prepareForPublication(bounded, releaseID)
 }
 
-// PrepareForPublicationBackground is the automatic-delivery variant. It uses
-// the caller's worker context budget and relies on the existing per-request
-// HTTP and transfer bounds instead of imposing the manual API deadline.
+// PrepareForPublicationBackground uses the automatic delivery's context
+// budget. It never waits for the cover worker.
 func (service *ProviderArtwork) PrepareForPublicationBackground(ctx context.Context, releaseID uuid.UUID) error {
 	return service.prepareForPublication(ctx, releaseID)
 }
@@ -240,12 +243,6 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 		return err
 	}
 	if linked {
-		if err := service.EnsureFront(bounded, mbid); err != nil {
-			return fmt.Errorf("%w: %w", ErrProviderArtworkPending, err)
-		}
-		if err := service.EnsureGallery(bounded, mbid); err != nil {
-			return fmt.Errorf("%w: %w", ErrProviderArtworkPending, err)
-		}
 		state, err := service.store.ReadCoverArtArchiveRelease(bounded, mbid)
 		if err != nil {
 			return err
@@ -254,8 +251,14 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 		if err != nil {
 			return err
 		}
-		if state.FrontStatus == persistence.CoverArtArchiveUnchecked ||
+		if shouldCheckProviderFront(state, time.Now()) ||
 			eligible && state.GalleryStatus != persistence.CoverArtArchiveGalleryComplete {
+			if service.editions == nil {
+				return errors.New("release artwork scheduler is unavailable")
+			}
+			if err := service.editions.RequestEdition(bounded, mbid); err != nil {
+				return fmt.Errorf("request release artwork: %w", err)
+			}
 			return ErrProviderArtworkPending
 		}
 	}

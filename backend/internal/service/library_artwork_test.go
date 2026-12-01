@@ -70,8 +70,8 @@ func TestLibraryArtworkSchedulerDispatchPageEnqueuesOnlyExactIdentities(t *testi
 	if err := scheduler.DispatchPage(context.Background(), 0); err != nil {
 		t.Fatalf("DispatchPage() error = %v", err)
 	}
-	if len(capture.args) != 1 {
-		t.Fatalf("enqueued args = %d, want 1 exact artist", len(capture.args))
+	if len(capture.args) != 2 {
+		t.Fatalf("enqueued args = %d, want one exact artist and one photo", len(capture.args))
 	}
 	args, ok := capture.args[0].(LibraryArtistArtworkArgs)
 	if !ok || args.ArtistID != first || args.ArtistMBID != firstMBID {
@@ -83,6 +83,17 @@ func TestLibraryArtworkSchedulerDispatchPageEnqueuesOnlyExactIdentities(t *testi
 	}
 	if !options.UniqueOpts.ByArgs || options.UniqueOpts.ByPeriod != libraryArtistArtworkPeriod {
 		t.Fatalf("artist unique options = %+v, want args and %s period", options.UniqueOpts, libraryArtistArtworkPeriod)
+	}
+	photoArgs, ok := capture.args[1].(LibraryArtistPhotoArgs)
+	if !ok || photoArgs.ArtistID != first || photoArgs.ArtistMBID != firstMBID {
+		t.Fatalf("enqueued photo args = %#v, want %s/%s", capture.args[1], first, firstMBID)
+	}
+	photoOptions := capture.options[1]
+	if photoOptions == nil || photoOptions.Queue != LibraryArtistPhotoQueue || photoOptions.MaxAttempts != 5 {
+		t.Fatalf("photo insert options = %+v, want queue %q and 5 attempts", photoOptions, LibraryArtistPhotoQueue)
+	}
+	if !photoOptions.UniqueOpts.ByArgs || photoOptions.UniqueOpts.ByPeriod != libraryArtistPhotoPeriod {
+		t.Fatalf("photo unique options = %+v, want args and %s period", photoOptions.UniqueOpts, libraryArtistPhotoPeriod)
 	}
 }
 
@@ -104,14 +115,14 @@ func TestLibraryArtworkSchedulerDispatchPageContinuesDurably(t *testing.T) {
 	if err := scheduler.DispatchPage(context.Background(), 0); err != nil {
 		t.Fatalf("DispatchPage() error = %v", err)
 	}
-	if len(capture.args) != 2 {
-		t.Fatalf("enqueued args = %d, want artist and next page", len(capture.args))
+	if len(capture.args) != 3 {
+		t.Fatalf("enqueued args = %d, want artist, photo, and next page", len(capture.args))
 	}
-	next, ok := capture.args[1].(LibraryArtworkDispatchArgs)
+	next, ok := capture.args[2].(LibraryArtworkDispatchArgs)
 	if !ok || next.Offset != 1 {
-		t.Fatalf("next page args = %#v, want offset 1", capture.args[1])
+		t.Fatalf("next page args = %#v, want offset 1", capture.args[2])
 	}
-	options := capture.options[1]
+	options := capture.options[2]
 	if options == nil || options.Queue != LibraryArtworkQueue || !options.UniqueOpts.ByArgs ||
 		options.UniqueOpts.ByPeriod != libraryArtworkDispatchPeriod {
 		t.Fatalf("next page insert options = %+v, want unique dispatch page", options)
@@ -123,32 +134,34 @@ func TestLibraryArtworkSchedulerRejectsInvalidArgsAndRequiresInserter(t *testing
 	if err := scheduler.EnqueueArtist(context.Background(), uuid.Nil, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"); err == nil {
 		t.Fatal("EnqueueArtist() accepted a nil artist ID")
 	}
-	if err := scheduler.EnqueueEdition(context.Background(), uuid.New(), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "not-an-mbid"); err == nil {
-		t.Fatal("EnqueueEdition() accepted a malformed release MBID")
+	if err := scheduler.EnqueueArtistPhoto(context.Background(), uuid.Nil, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"); err == nil {
+		t.Fatal("EnqueueArtistPhoto() accepted a nil artist ID")
 	}
 	scheduler.SetInserter(&libraryArtworkInsertCapture{})
 	if err := scheduler.EnqueueArtist(context.Background(), uuid.New(), "not-an-mbid"); err == nil {
 		t.Fatal("EnqueueArtist() accepted a malformed artist MBID")
 	}
+	if err := scheduler.EnqueueArtistPhoto(context.Background(), uuid.New(), "not-an-mbid"); err == nil {
+		t.Fatal("EnqueueArtistPhoto() accepted a malformed artist MBID")
+	}
 }
 
-func TestLibraryArtworkSchedulerEnqueueEditionUsesExactArgs(t *testing.T) {
+func TestLibraryArtworkSchedulerEnqueueArtistPhotoUsesExactArgs(t *testing.T) {
 	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
 	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	releaseMBID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	capture := &libraryArtworkInsertCapture{}
 	scheduler := NewLibraryArtworkScheduler(&libraryArtworkPageFixture{})
 	scheduler.SetInserter(capture)
-	if err := scheduler.EnqueueEdition(context.Background(), artistID, artistMBID, releaseMBID); err != nil {
-		t.Fatalf("EnqueueEdition() error = %v", err)
+	if err := scheduler.EnqueueArtistPhoto(context.Background(), artistID, artistMBID); err != nil {
+		t.Fatalf("EnqueueArtistPhoto() error = %v", err)
 	}
-	args, ok := capture.args[0].(LibraryEditionArtworkArgs)
-	if !ok || args.ArtistID != artistID || args.ArtistMBID != artistMBID || args.ReleaseMBID != releaseMBID {
-		t.Fatalf("edition args = %#v, want exact identities", capture.args[0])
+	args, ok := capture.args[0].(LibraryArtistPhotoArgs)
+	if !ok || args.ArtistID != artistID || args.ArtistMBID != artistMBID {
+		t.Fatalf("photo args = %#v, want exact identities", capture.args[0])
 	}
 	options := capture.options[0]
-	if options == nil || options.Queue != LibraryArtworkQueue ||
-		!options.UniqueOpts.ByArgs || options.UniqueOpts.ByPeriod != libraryEditionArtworkPeriod {
-		t.Fatalf("edition insert options = %+v, want unique exact edition", options)
+	if options == nil || options.Queue != LibraryArtistPhotoQueue ||
+		!options.UniqueOpts.ByArgs || options.UniqueOpts.ByPeriod != libraryArtistPhotoPeriod {
+		t.Fatalf("photo insert options = %+v, want unique exact artist in %q", options, LibraryArtistPhotoQueue)
 	}
 }

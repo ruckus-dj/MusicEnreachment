@@ -54,10 +54,9 @@ func PublicationArtworkStatusFromError(err error) LibraryPublicationArtworkStatu
 }
 
 // publicationArtworkPreparer is the narrow primary-service contract used before
-// first publication. The primary service resolves the exact source-linked
-// MusicBrainz edition, caches gallery originals, and then runs the default
-// acquisition from the persisted front or saved local source. It never performs
-// remote work inside an admission transaction.
+// first publication. The primary service requests missing exact-edition
+// artwork and returns pending without waiting. Once the cache is ready, it
+// acquires the default from the persisted front or saved local source.
 type publicationArtworkPreparer interface {
 	PrepareForPublication(context.Context, uuid.UUID) error
 }

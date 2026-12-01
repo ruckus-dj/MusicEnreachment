@@ -163,6 +163,15 @@ func (store *artworkPublicationStoreFixture) RecordAutomaticReleaseCoverSelectio
 	return store.cover, nil
 }
 
+type artworkRequestCapture struct {
+	mbids []string
+}
+
+func (capture *artworkRequestCapture) RequestEdition(_ context.Context, mbid string) error {
+	capture.mbids = append(capture.mbids, mbid)
+	return nil
+}
+
 func TestProviderArtworkPreparesFirstPublicationOnlyAfterDefinitiveArchiveResult(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -199,12 +208,34 @@ func TestProviderArtworkPreparesFirstPublicationOnlyAfterDefinitiveArchiveResult
 			}
 			client.setImage("7", back)
 			service := newProviderArtwork(store, client)
+			requests := &artworkRequestCapture{}
+			service.editions = requests
 			service.acquisition = NewReleaseCoverAcquisition(store, NewReleaseCoverResolver(store, service))
 
-			err := service.PrepareForPublication(ctx, releaseID)
+			if err := service.PrepareForPublication(ctx, releaseID); !errors.Is(err, ErrProviderArtworkPending) {
+				t.Fatalf("unchecked artwork did not report pending: %v", err)
+			}
+			if len(requests.mbids) != 1 || requests.mbids[0] != mbid {
+				t.Fatalf("requested editions = %v, want %s", requests.mbids, mbid)
+			}
+			if client.frontCallCount() != 0 || client.listCallCount() != 0 {
+				t.Fatal("publication preparation contacted the archive")
+			}
+			// Only the dedicated delivery contacts the archive. Successful
+			// cache writes must be usable by the next publication preparation.
+			if err := service.EnsureFront(ctx, mbid); (err != nil) != tc.frontFail {
+				t.Fatalf("front delivery: %v", err)
+			}
+			if err := service.EnsureGallery(ctx, mbid); (err != nil) != tc.imageFail {
+				t.Fatalf("gallery delivery: %v", err)
+			}
+			err := service.PrepareForPublicationBackground(ctx, releaseID)
 			if tc.frontFail || tc.imageFail {
 				if !errors.Is(err, ErrProviderArtworkPending) || store.cover.SelectedGeneration != nil || store.cover.Revision != 1 {
 					t.Fatalf("temporary failure advanced cover authority: %+v, %v", store.cover, err)
+				}
+				if len(requests.mbids) != 2 || requests.mbids[1] != mbid {
+					t.Fatalf("background preparation did not request the same edition: %v", requests.mbids)
 				}
 				return
 			}
@@ -216,6 +247,9 @@ func TestProviderArtworkPreparesFirstPublicationOnlyAfterDefinitiveArchiveResult
 			}
 			if err := service.PrepareForPublication(ctx, releaseID); err != nil {
 				t.Fatal(err)
+			}
+			if len(requests.mbids) != 1 {
+				t.Fatalf("prepared edition was requested again: %v", requests.mbids)
 			}
 			if calls := client.imageCallsSnapshot(); len(calls) != 1 || calls[0] != "7" {
 				t.Fatalf("gallery was downloaded again: %v", calls)

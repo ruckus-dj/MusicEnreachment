@@ -89,10 +89,8 @@ type libraryArtworkEditionEnqueuerFixture struct {
 	err  error
 }
 
-func (fixture *libraryArtworkEditionEnqueuerFixture) EnqueueEdition(_ context.Context, artistID uuid.UUID, artistMBID, releaseMBID string) error {
-	fixture.args = append(fixture.args, service.LibraryEditionArtworkArgs{
-		ArtistID: artistID, ArtistMBID: artistMBID, ReleaseMBID: releaseMBID,
-	})
+func (fixture *libraryArtworkEditionEnqueuerFixture) EnqueueEdition(_ context.Context, releaseMBID string) error {
+	fixture.args = append(fixture.args, service.LibraryEditionArtworkArgs{ReleaseMBID: releaseMBID})
 	return fixture.err
 }
 
@@ -121,7 +119,7 @@ func visibleArtworkArtist(id uuid.UUID, mbid string) *persistence.LibraryCatalog
 	}
 }
 
-func TestLibraryArtistArtworkWorkerWarmsDiscographyPhotoAndNeededEditions(t *testing.T) {
+func TestLibraryArtistArtworkWorkerWarmsDiscographyAndNeededEditions(t *testing.T) {
 	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
 	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	frontNeeded := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -138,9 +136,8 @@ func TestLibraryArtistArtworkWorkerWarmsDiscographyPhotoAndNeededEditions(t *tes
 		gallery: map[string]bool{galleryNeeded: true},
 	}
 	discography := &libraryArtworkDiscographyFixture{}
-	photos := &libraryArtworkPhotoFixture{}
 	editions := &libraryArtworkEditionEnqueuerFixture{}
-	worker := NewLibraryArtistArtworkWorker(projection, discography, photos, editions)
+	worker := NewLibraryArtistArtworkWorker(projection, discography, editions)
 
 	job := &river.Job[service.LibraryArtistArtworkArgs]{Args: service.LibraryArtistArtworkArgs{
 		ArtistID: artistID, ArtistMBID: artistMBID,
@@ -151,19 +148,11 @@ func TestLibraryArtistArtworkWorkerWarmsDiscographyPhotoAndNeededEditions(t *tes
 	if !reflect.DeepEqual(discography.mbids, []string{artistMBID}) {
 		t.Fatalf("discography calls = %v, want %s", discography.mbids, artistMBID)
 	}
-	if !reflect.DeepEqual(photos.artistIDs, []uuid.UUID{artistID}) {
-		t.Fatalf("photo calls = %v, want %s", photos.artistIDs, artistID)
-	}
 	if len(editions.args) != 2 || editions.args[0].ReleaseMBID != frontNeeded || editions.args[1].ReleaseMBID != galleryNeeded {
 		t.Fatalf("edition enqueues = %+v, want front-needed and gallery-needed only", editions.args)
 	}
 	if !reflect.DeepEqual(projection.galleryCalls, []string{galleryNeeded}) {
 		t.Fatalf("gallery eligibility calls = %v, want only the incomplete eligible edition", projection.galleryCalls)
-	}
-	for _, args := range editions.args {
-		if args.ArtistID != artistID || args.ArtistMBID != artistMBID {
-			t.Fatalf("edition args lost exact artist identity: %+v", args)
-		}
 	}
 }
 
@@ -177,45 +166,74 @@ func TestLibraryArtistArtworkWorkerSkipsRemovedOrRelinkedArtist(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			discography := &libraryArtworkDiscographyFixture{}
-			photos := &libraryArtworkPhotoFixture{}
 			editions := &libraryArtworkEditionEnqueuerFixture{}
-			worker := NewLibraryArtistArtworkWorker(projection, discography, photos, editions)
+			worker := NewLibraryArtistArtworkWorker(projection, discography, editions)
 			job := &river.Job[service.LibraryArtistArtworkArgs]{Args: service.LibraryArtistArtworkArgs{
 				ArtistID: artistID, ArtistMBID: artistMBID,
 			}}
 			if err := worker.Work(context.Background(), job); err != nil {
 				t.Fatalf("Work() error = %v", err)
 			}
-			if len(discography.mbids) != 0 || len(photos.artistIDs) != 0 || len(editions.args) != 0 {
-				t.Fatalf("ineligible artist performed work: discography=%v photos=%v editions=%v",
-					discography.mbids, photos.artistIDs, editions.args)
+			if len(discography.mbids) != 0 || len(editions.args) != 0 {
+				t.Fatalf("ineligible artist performed work: discography=%v editions=%v",
+					discography.mbids, editions.args)
 			}
 		})
 	}
 }
 
-func TestLibraryArtistArtworkWorkerKeepsEditionWorkAfterTransientPhotoFailure(t *testing.T) {
+func TestLibraryArtistPhotoWorkerResolvesExactCurrentArtist(t *testing.T) {
 	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
 	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	releaseMBID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	projection := &libraryArtworkProjectionFixture{
-		artist:       visibleArtworkArtist(artistID, artistMBID),
-		releaseMBIDs: []string{releaseMBID},
-		releaseStates: map[string]persistence.CoverArtArchiveRelease{
-			releaseMBID: {FrontStatus: persistence.CoverArtArchiveUnchecked},
-		},
+	projection := &libraryArtworkProjectionFixture{artist: visibleArtworkArtist(artistID, artistMBID)}
+	photos := &libraryArtworkPhotoFixture{}
+	worker := NewLibraryArtistPhotoWorker(projection, photos)
+	job := &river.Job[service.LibraryArtistPhotoArgs]{Args: service.LibraryArtistPhotoArgs{
+		ArtistID: artistID, ArtistMBID: artistMBID,
+	}}
+	if err := worker.Work(context.Background(), job); err != nil {
+		t.Fatalf("Work() error = %v", err)
 	}
+	if !reflect.DeepEqual(photos.artistIDs, []uuid.UUID{artistID}) {
+		t.Fatalf("photo calls = %v, want %s", photos.artistIDs, artistID)
+	}
+}
+
+func TestLibraryArtistPhotoWorkerSkipsRemovedOrRelinkedArtist(t *testing.T) {
+	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	for name, projection := range map[string]*libraryArtworkProjectionFixture{
+		"removed":  {artist: nil},
+		"relinked": {artist: visibleArtworkArtist(artistID, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")},
+		"hidden":   {artist: &persistence.LibraryCatalogArtist{ID: artistID}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			photos := &libraryArtworkPhotoFixture{}
+			worker := NewLibraryArtistPhotoWorker(projection, photos)
+			job := &river.Job[service.LibraryArtistPhotoArgs]{Args: service.LibraryArtistPhotoArgs{
+				ArtistID: artistID, ArtistMBID: artistMBID,
+			}}
+			if err := worker.Work(context.Background(), job); err != nil {
+				t.Fatalf("Work() error = %v", err)
+			}
+			if len(photos.artistIDs) != 0 {
+				t.Fatalf("ineligible artist resolved a photo: %v", photos.artistIDs)
+			}
+		})
+	}
+}
+
+func TestLibraryArtistPhotoWorkerPropagatesTransientFailure(t *testing.T) {
+	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
+	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	projection := &libraryArtworkProjectionFixture{artist: visibleArtworkArtist(artistID, artistMBID)}
 	photos := &libraryArtworkPhotoFixture{err: errors.Join(service.ErrLibraryArtistPhotoUnavailable, errors.New("temporary"))}
-	editions := &libraryArtworkEditionEnqueuerFixture{}
-	worker := NewLibraryArtistArtworkWorker(projection, &libraryArtworkDiscographyFixture{}, photos, editions)
-	job := &river.Job[service.LibraryArtistArtworkArgs]{Args: service.LibraryArtistArtworkArgs{
+	worker := NewLibraryArtistPhotoWorker(projection, photos)
+	job := &river.Job[service.LibraryArtistPhotoArgs]{Args: service.LibraryArtistPhotoArgs{
 		ArtistID: artistID, ArtistMBID: artistMBID,
 	}}
 	if err := worker.Work(context.Background(), job); err == nil {
 		t.Fatal("Work() hid a transient photo failure")
-	}
-	if len(editions.args) != 1 || editions.args[0].ReleaseMBID != releaseMBID {
-		t.Fatalf("edition enqueues = %+v, want front-needed edition despite photo failure", editions.args)
 	}
 }
 
@@ -231,38 +249,25 @@ func TestLibraryArtistArtworkWorkerKeepsLocalEditionWorkAfterDiscographyFailure(
 		},
 	}
 	discography := &libraryArtworkDiscographyFixture{err: errors.New("temporary provider failure")}
-	photos := &libraryArtworkPhotoFixture{}
 	editions := &libraryArtworkEditionEnqueuerFixture{}
-	worker := NewLibraryArtistArtworkWorker(projection, discography, photos, editions)
+	worker := NewLibraryArtistArtworkWorker(projection, discography, editions)
 	job := &river.Job[service.LibraryArtistArtworkArgs]{Args: service.LibraryArtistArtworkArgs{
 		ArtistID: artistID, ArtistMBID: artistMBID,
 	}}
 	if err := worker.Work(context.Background(), job); err == nil {
 		t.Fatal("Work() hid the discography failure")
 	}
-	if len(photos.artistIDs) != 1 {
-		t.Fatalf("photo calls = %v, want the artist even after discography failure", photos.artistIDs)
-	}
 	if len(editions.args) != 1 || editions.args[0].ReleaseMBID != releaseMBID {
 		t.Fatalf("edition enqueues = %+v, want known local edition", editions.args)
 	}
 }
 
-func TestLibraryEditionArtworkWorkerRechecksEligibilityAndIndependentStatus(t *testing.T) {
-	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
-	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+func TestLibraryEditionArtworkWorkerUsesExactEdition(t *testing.T) {
 	releaseMBID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	projection := &libraryArtworkProjectionFixture{
-		artist: visibleArtworkArtist(artistID, artistMBID),
-		releaseStates: map[string]persistence.CoverArtArchiveRelease{
-			releaseMBID: {FrontStatus: persistence.CoverArtArchiveUnchecked, GalleryStatus: persistence.CoverArtArchiveUnchecked},
-		},
-		gallery: map[string]bool{releaseMBID: true},
-	}
 	artwork := &libraryArtworkProviderFixture{}
-	worker := NewLibraryEditionArtworkWorker(projection, artwork)
+	worker := NewLibraryEditionArtworkWorker(artwork)
 	job := &river.Job[service.LibraryEditionArtworkArgs]{Args: service.LibraryEditionArtworkArgs{
-		ArtistID: artistID, ArtistMBID: artistMBID, ReleaseMBID: releaseMBID,
+		ReleaseMBID: releaseMBID,
 	}}
 	if err := worker.Work(context.Background(), job); err != nil {
 		t.Fatalf("Work() error = %v", err)
@@ -272,72 +277,31 @@ func TestLibraryEditionArtworkWorkerRechecksEligibilityAndIndependentStatus(t *t
 	}
 }
 
-func TestLibraryEditionArtworkWorkerSkipsCompletedOrIneligibleEditions(t *testing.T) {
-	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
-	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	releaseMBID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	for name, test := range map[string]struct {
-		projection *libraryArtworkProjectionFixture
-		args       service.LibraryEditionArtworkArgs
-	}{
-		"removed artist": {
-			projection: &libraryArtworkProjectionFixture{artist: nil},
-			args:       service.LibraryEditionArtworkArgs{ArtistID: artistID, ArtistMBID: artistMBID, ReleaseMBID: releaseMBID},
-		},
-		"relinked artist": {
-			projection: &libraryArtworkProjectionFixture{artist: visibleArtworkArtist(artistID, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")},
-			args:       service.LibraryEditionArtworkArgs{ArtistID: artistID, ArtistMBID: artistMBID, ReleaseMBID: releaseMBID},
-		},
-		"front and gallery complete": {
-			projection: &libraryArtworkProjectionFixture{
-				artist: visibleArtworkArtist(artistID, artistMBID),
-				releaseStates: map[string]persistence.CoverArtArchiveRelease{
-					releaseMBID: {FrontStatus: persistence.CoverArtArchiveFrontPresent, GalleryStatus: persistence.CoverArtArchiveGalleryComplete},
-				},
-				gallery: map[string]bool{releaseMBID: true},
-			},
-			args: service.LibraryEditionArtworkArgs{ArtistID: artistID, ArtistMBID: artistMBID, ReleaseMBID: releaseMBID},
-		},
-		"gallery ineligible": {
-			projection: &libraryArtworkProjectionFixture{
-				artist: visibleArtworkArtist(artistID, artistMBID),
-				releaseStates: map[string]persistence.CoverArtArchiveRelease{
-					releaseMBID: {FrontStatus: persistence.CoverArtArchiveFrontPresent, GalleryStatus: persistence.CoverArtArchiveUnchecked},
-				},
-				gallery: map[string]bool{releaseMBID: false},
-			},
-			args: service.LibraryEditionArtworkArgs{ArtistID: artistID, ArtistMBID: artistMBID, ReleaseMBID: releaseMBID},
-		},
+func TestLibraryEditionArtworkWorkerCancelsInvalidEditionBeforeProviderWork(t *testing.T) {
+	for name, mbid := range map[string]string{
+		"missing": "", "malformed": "not-an-mbid", "noncanonical": "BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",
 	} {
 		t.Run(name, func(t *testing.T) {
 			artwork := &libraryArtworkProviderFixture{}
-			worker := NewLibraryEditionArtworkWorker(test.projection, artwork)
-			job := &river.Job[service.LibraryEditionArtworkArgs]{Args: test.args}
-			if err := worker.Work(context.Background(), job); err != nil {
-				t.Fatalf("Work() error = %v", err)
+			worker := NewLibraryEditionArtworkWorker(artwork)
+			job := &river.Job[service.LibraryEditionArtworkArgs]{Args: service.LibraryEditionArtworkArgs{ReleaseMBID: mbid}}
+			var cancelled *river.JobCancelError
+			if err := worker.Work(context.Background(), job); !errors.As(err, &cancelled) {
+				t.Fatalf("Work() error = %v, want cancellation", err)
 			}
 			if len(artwork.front) != 0 || len(artwork.gallery) != 0 {
-				t.Fatalf("ineligible edition performed provider work: front=%v gallery=%v", artwork.front, artwork.gallery)
+				t.Fatalf("invalid edition performed provider work: front=%v gallery=%v", artwork.front, artwork.gallery)
 			}
 		})
 	}
 }
 
 func TestLibraryEditionArtworkWorkerStillCachesGalleryAfterFrontFailure(t *testing.T) {
-	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
-	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	releaseMBID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	projection := &libraryArtworkProjectionFixture{
-		artist: visibleArtworkArtist(artistID, artistMBID),
-		releaseStates: map[string]persistence.CoverArtArchiveRelease{
-			releaseMBID: {FrontStatus: persistence.CoverArtArchiveUnchecked, GalleryStatus: persistence.CoverArtArchiveUnchecked},
-		},
-		gallery: map[string]bool{releaseMBID: true},
-	}
 	artwork := &libraryArtworkProviderFixture{err: errors.New("temporary")}
-	worker := NewLibraryEditionArtworkWorker(projection, artwork)
+	worker := NewLibraryEditionArtworkWorker(artwork)
 	job := &river.Job[service.LibraryEditionArtworkArgs]{Args: service.LibraryEditionArtworkArgs{
-		ArtistID: artistID, ArtistMBID: artistMBID, ReleaseMBID: releaseMBID,
+		ReleaseMBID: releaseMBID,
 	}}
 	if err := worker.Work(context.Background(), job); err == nil {
 		t.Fatal("Work() hid provider errors")
@@ -379,4 +343,5 @@ func TestLibraryArtworkDispatchPeriodicJobSchedule(t *testing.T) {
 
 var _ river.JobArgs = service.LibraryArtworkDispatchArgs{}
 var _ river.JobArgs = service.LibraryArtistArtworkArgs{}
+var _ river.JobArgs = service.LibraryArtistPhotoArgs{}
 var _ river.JobArgs = service.LibraryEditionArtworkArgs{}

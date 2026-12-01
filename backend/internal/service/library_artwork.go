@@ -14,10 +14,15 @@ import (
 )
 
 const (
-	// LibraryArtworkQueue is a dedicated bounded queue. MusicBrainz browse and
-	// Cover Art Archive transfers must not compete with matching or publication
-	// work for a shared worker slot.
+	// LibraryArtworkQueue is a dedicated bounded queue for artist discography
+	// discovery and the backfill sweep. MusicBrainz browse must not compete with
+	// matching or publication work for a shared worker slot.
 	LibraryArtworkQueue = "library-artwork"
+
+	// LibraryArtistPhotoQueue isolates provider photo resolution from the
+	// discography sweep. A slow or failing photo lookup therefore cannot hold
+	// the artist discovery slot or prevent the next backfill page.
+	LibraryArtistPhotoQueue = "library-artist-photo"
 
 	// libraryArtworkDispatchPageSize bounds one DB-derived reconciliation page.
 	// A sweep continues through its next offset, so a larger library is still
@@ -25,7 +30,7 @@ const (
 	libraryArtworkDispatchPageSize = 50
 
 	// LibraryArtworkDispatchInterval is how often a fresh sweep may start.
-	// Artist and edition jobs are unique for their own longer periods, so a
+	// Artist and photo jobs are unique for their own longer periods, so a
 	// frequent root tick costs reads but cannot create duplicate background work.
 	LibraryArtworkDispatchInterval = time.Minute
 	// libraryArtworkDispatchPeriod keeps one complete paged sweep from being
@@ -34,12 +39,12 @@ const (
 	libraryArtworkDispatchPeriod = 5 * time.Minute
 
 	// libraryArtistArtworkPeriod bounds how often one artist's complete
-	// discography, photo, and derived editions are re-enqueued. This is recovery
-	// and backfill, not a provider polling loop.
+	// discography and derived editions are re-enqueued. This is recovery and
+	// backfill, not a provider polling loop.
 	libraryArtistArtworkPeriod = 6 * time.Hour
-	// libraryEditionArtworkPeriod bounds edition re-enqueued after completion so
-	// a lost cache or provider recovery is eventually revisited.
-	libraryEditionArtworkPeriod = 24 * time.Hour
+	// Revisit a confirmed miss when the negative photo cache may have expired.
+	// Stored photos are reused by the worker without contacting providers.
+	libraryArtistPhotoPeriod = libraryArtistPhotoNoPhotoTTL
 )
 
 // LibraryArtworkDispatchArgs is one page of the durable DB-derived artwork
@@ -61,16 +66,16 @@ type LibraryArtistArtworkArgs struct {
 
 func (LibraryArtistArtworkArgs) Kind() string { return "library_artist_artwork_v1" }
 
-// LibraryEditionArtworkArgs names one exact MusicBrainz release edition derived
-// from an artist's durable discography. Front and gallery status are re-read at
-// delivery rather than frozen into the args.
-type LibraryEditionArtworkArgs struct {
-	ArtistID    uuid.UUID `json:"artist_id" river:"unique"`
-	ArtistMBID  string    `json:"artist_mbid" river:"unique"`
-	ReleaseMBID string    `json:"release_mbid" river:"unique"`
+// LibraryArtistPhotoArgs names the exact local artist and canonical MusicBrainz
+// identity whose background photo lookup is requested. The worker re-reads the
+// current artist binding before any provider request, so a relinked artist does
+// not receive a photo for its previous identity.
+type LibraryArtistPhotoArgs struct {
+	ArtistID   uuid.UUID `json:"artist_id" river:"unique"`
+	ArtistMBID string    `json:"artist_mbid" river:"unique"`
 }
 
-func (LibraryEditionArtworkArgs) Kind() string { return "library_edition_artwork_v1" }
+func (LibraryArtistPhotoArgs) Kind() string { return "library_artist_photo_v1" }
 
 type libraryArtworkArtistPageReader interface {
 	ReadLibraryArtists(context.Context, persistence.LibraryCatalogRequest) (persistence.LibraryCatalogArtistPage, error)
@@ -80,10 +85,9 @@ type libraryArtworkJobInserter interface {
 	Insert(context.Context, river.JobArgs, *river.InsertOpts) (*rivertype.JobInsertResult, error)
 }
 
-// LibraryArtworkScheduler admits durable artist and edition artwork work and
-// paginates the backfill sweep. It never performs provider or filesystem I/O.
-// River insertion is wired after the client exists; workers only call the
-// scheduler at delivery time.
+// LibraryArtworkScheduler paginates the backfill sweep and admits artist
+// discovery and photo work. It never performs provider or filesystem I/O.
+// River insertion is wired after the client exists.
 type LibraryArtworkScheduler struct {
 	repository libraryArtworkArtistPageReader
 	inserter   libraryArtworkJobInserter
@@ -103,9 +107,11 @@ func (scheduler *LibraryArtworkScheduler) SetInserter(inserter libraryArtworkJob
 }
 
 // DispatchPage reads one DB page of visible library artists and enqueues only
-// exact, unambiguous MusicBrainz identities. The next offset is durable: if the
-// process stops after this page, the in-flight page job is retried, and a new
-// root sweep restarts the backfill after the dispatch period.
+// exact, unambiguous MusicBrainz identities. Discovery and photo work are
+// admitted independently so a failing photo insertion cannot suppress the
+// discography or edition branch. The next offset is durable: if the process
+// stops after this page, the in-flight page job is retried, and a new root sweep
+// restarts the backfill after the dispatch period.
 func (scheduler *LibraryArtworkScheduler) DispatchPage(ctx context.Context, offset int) error {
 	if scheduler == nil || scheduler.repository == nil {
 		return errors.New("library artwork scheduler is unavailable")
@@ -137,6 +143,9 @@ func (scheduler *LibraryArtworkScheduler) DispatchPage(ctx context.Context, offs
 		if err := scheduler.EnqueueArtist(ctx, artist.ID, mbid); err != nil {
 			problems = append(problems, fmt.Errorf("enqueue artist %s artwork: %w", artist.ID, err))
 		}
+		if err := scheduler.EnqueueArtistPhoto(ctx, artist.ID, mbid); err != nil {
+			problems = append(problems, fmt.Errorf("enqueue artist %s photo: %w", artist.ID, err))
+		}
 	}
 	next := offset + len(page.Items)
 	if len(page.Items) > 0 && next < page.Total {
@@ -164,10 +173,10 @@ func (scheduler *LibraryArtworkScheduler) EnqueueArtist(ctx context.Context, art
 	return scheduler.enqueue(ctx, LibraryArtistArtworkArgs{ArtistID: artistID, ArtistMBID: mbid}, libraryArtistArtworkInsertOptions())
 }
 
-// EnqueueEdition admits one exact edition derived from an artist discography.
-// Eligibility and existing front/gallery state are deliberately not frozen into
-// the args; the edition worker reads them again at delivery.
-func (scheduler *LibraryArtworkScheduler) EnqueueEdition(ctx context.Context, artistID uuid.UUID, artistMBID, releaseMBID string) error {
+// EnqueueArtistPhoto admits one exact artist's background photo lookup. The
+// args remain stable across retries so River can collapse duplicate deliveries
+// while the lookup is active or still inside its refresh period.
+func (scheduler *LibraryArtworkScheduler) EnqueueArtistPhoto(ctx context.Context, artistID uuid.UUID, artistMBID string) error {
 	if scheduler == nil || scheduler.inserter == nil {
 		return errors.New("library artwork scheduler is unavailable")
 	}
@@ -178,13 +187,7 @@ func (scheduler *LibraryArtworkScheduler) EnqueueEdition(ctx context.Context, ar
 	if mbid == "" {
 		return errors.New("library artwork artist MBID is invalid")
 	}
-	release, ok := CanonicalMusicBrainzReleaseMBID(releaseMBID)
-	if !ok {
-		return errors.New("library artwork release MBID is invalid")
-	}
-	return scheduler.enqueue(ctx, LibraryEditionArtworkArgs{
-		ArtistID: artistID, ArtistMBID: mbid, ReleaseMBID: release,
-	}, libraryEditionArtworkInsertOptions())
+	return scheduler.enqueue(ctx, LibraryArtistPhotoArgs{ArtistID: artistID, ArtistMBID: mbid}, libraryArtistPhotoInsertOptions())
 }
 
 func (scheduler *LibraryArtworkScheduler) enqueue(ctx context.Context, args river.JobArgs, options *river.InsertOpts) error {
@@ -219,11 +222,11 @@ func libraryArtistArtworkInsertOptions() *river.InsertOpts {
 	}
 }
 
-func libraryEditionArtworkInsertOptions() *river.InsertOpts {
+func libraryArtistPhotoInsertOptions() *river.InsertOpts {
 	return &river.InsertOpts{
-		Queue: LibraryArtworkQueue, MaxAttempts: 5,
+		Queue: LibraryArtistPhotoQueue, MaxAttempts: 5,
 		UniqueOpts: river.UniqueOpts{
-			ByArgs: true, ByPeriod: libraryEditionArtworkPeriod,
+			ByArgs: true, ByPeriod: libraryArtistPhotoPeriod,
 			ByState: libraryArtworkUniqueStates(),
 		},
 	}
@@ -231,7 +234,7 @@ func libraryEditionArtworkInsertOptions() *river.InsertOpts {
 
 func libraryArtworkUniqueStates() []rivertype.JobState {
 	// Completed is deliberate: the period must suppress re-enqueueing an
-	// artist or edition whose previous delivery finished successfully.
+	// page or artist whose previous delivery finished successfully.
 	return []rivertype.JobState{
 		rivertype.JobStateAvailable,
 		rivertype.JobStateCompleted,

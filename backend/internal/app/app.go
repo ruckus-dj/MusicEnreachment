@@ -268,7 +268,8 @@ func Run(ctx context.Context, config Config) error {
 		tools.Platform{GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH},
 	)
 	coverArtClient := coverart.NewClient(nil)
-	providerArtwork := service.NewProviderArtwork(libraryRepository, coverArtClient)
+	releaseArtworkScheduler := service.NewReleaseArtworkScheduler(libraryRepository, riverSlot)
+	providerArtwork := service.NewProviderArtwork(libraryRepository, coverArtClient, releaseArtworkScheduler)
 	libraryReleaseCoverCandidates := service.NewReleaseCoverCandidates(libraryRepository, providerArtwork, libraryReleaseCovers)
 	lyricsTransport := lrclib.NewPublicTransport(nil)
 	lyricsClient, err := lrclib.NewClient(&http.Client{Transport: lyricsTransport, Timeout: 10 * time.Second})
@@ -365,9 +366,10 @@ func Run(ctx context.Context, config Config) error {
 	analysisWorker.SetPendingDispatcher(sourceAnalysis)
 	artifactCleanupWorker := jobs.NewSourceAnalysisArtifactCleanupWorker(setupManagerRepository, operationService)
 	libraryArtistArtworkWorker := jobs.NewLibraryArtistArtworkWorker(
-		libraryRepository, providerFetch, libraryArtistPhotos, libraryArtworkScheduler,
+		libraryRepository, providerFetch, releaseArtworkScheduler,
 	)
-	libraryEditionArtworkWorker := jobs.NewLibraryEditionArtworkWorker(libraryRepository, providerArtwork)
+	libraryArtistPhotoWorker := jobs.NewLibraryArtistPhotoWorker(libraryRepository, libraryArtistPhotos)
+	libraryEditionArtworkWorker := jobs.NewLibraryEditionArtworkWorker(providerArtwork)
 	libraryArtworkDispatchWorker := jobs.NewLibraryArtworkDispatchWorker(libraryArtworkScheduler)
 
 	registerWorkers := func(workers *river.Workers) {
@@ -404,6 +406,7 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, incomingMatchingReconcileDispatchWorker)
 		river.AddWorker(workers, sourceAnalysisPendingDispatchWorker)
 		river.AddWorker(workers, libraryArtistArtworkWorker)
+		river.AddWorker(workers, libraryArtistPhotoWorker)
 		river.AddWorker(workers, libraryEditionArtworkWorker)
 		river.AddWorker(workers, libraryArtworkDispatchWorker)
 		river.AddWorker(workers, jobs.NewCleanupWorker(setupManagerRepository))

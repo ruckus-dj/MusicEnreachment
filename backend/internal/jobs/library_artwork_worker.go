@@ -18,7 +18,6 @@ import (
 type libraryArtworkArtistProjection interface {
 	ReadLibraryArtist(context.Context, uuid.UUID) (*persistence.LibraryCatalogArtist, error)
 	ReadLibraryArtistCoverArtReleaseMBIDs(context.Context, uuid.UUID) ([]string, error)
-	ReadCoverArtArchiveRelease(context.Context, string) (persistence.CoverArtArchiveRelease, error)
 	ReadCoverArtArchiveReleaseStatuses(context.Context, []string) (map[string]persistence.CoverArtArchiveRelease, error)
 	CoverArtArchiveGalleryEligible(context.Context, string) (bool, error)
 }
@@ -32,7 +31,7 @@ type libraryArtistPhotoReader interface {
 }
 
 type libraryArtistEditionEnqueuer interface {
-	EnqueueEdition(context.Context, uuid.UUID, string, string) error
+	EnqueueEdition(context.Context, string) error
 }
 
 type libraryArtworkEditionProvider interface {
@@ -66,24 +65,23 @@ func (worker *LibraryArtworkDispatchWorker) Work(ctx context.Context, job *river
 var _ river.Worker[service.LibraryArtworkDispatchArgs] = (*LibraryArtworkDispatchWorker)(nil)
 
 // LibraryArtistArtworkWorker warms one exact artist: complete MusicBrainz
-// discography, durable photo, then only the edition work whose status still
-// needs a provider answer.
+// discography, then only the edition work whose status still needs a provider
+// answer. Photo resolution runs as a separate job so a slow or failing provider
+// lookup cannot hold the discovery slot.
 type LibraryArtistArtworkWorker struct {
 	river.WorkerDefaults[service.LibraryArtistArtworkArgs]
 	projection  libraryArtworkArtistProjection
 	discography libraryArtistDiscographyEnsurer
-	photos      libraryArtistPhotoReader
 	editions    libraryArtistEditionEnqueuer
 }
 
 func NewLibraryArtistArtworkWorker(
 	projection libraryArtworkArtistProjection,
 	discography libraryArtistDiscographyEnsurer,
-	photos libraryArtistPhotoReader,
 	editions libraryArtistEditionEnqueuer,
 ) *LibraryArtistArtworkWorker {
 	return &LibraryArtistArtworkWorker{
-		projection: projection, discography: discography, photos: photos, editions: editions,
+		projection: projection, discography: discography, editions: editions,
 	}
 }
 
@@ -95,7 +93,7 @@ func (*LibraryArtistArtworkWorker) Timeout(*river.Job[service.LibraryArtistArtwo
 
 func (worker *LibraryArtistArtworkWorker) Work(ctx context.Context, job *river.Job[service.LibraryArtistArtworkArgs]) error {
 	if worker == nil || worker.projection == nil || worker.discography == nil ||
-		worker.photos == nil || worker.editions == nil || job == nil {
+		worker.editions == nil || job == nil {
 		return fmt.Errorf("library artist artwork worker is unavailable")
 	}
 	args := job.Args
@@ -121,13 +119,6 @@ func (worker *LibraryArtistArtworkWorker) Work(ctx context.Context, job *river.J
 		// the provider discography is incomplete. Keep that work moving and let
 		// the joined error retry only the failed provider branch.
 		problems = append(problems, fmt.Errorf("ensure library artist discography: %w", err))
-	}
-	if _, err := worker.photos.Read(ctx, args.ArtistID); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		// Any photo failure must not hide otherwise usable edition work.
-		problems = append(problems, fmt.Errorf("read library artist photo: %w", err))
 	}
 	releaseMBIDs, err := worker.projection.ReadLibraryArtistCoverArtReleaseMBIDs(ctx, args.ArtistID)
 	if err != nil {
@@ -174,7 +165,7 @@ func (worker *LibraryArtistArtworkWorker) Work(ctx context.Context, job *river.J
 		if !needsWork {
 			continue
 		}
-		if err := worker.editions.EnqueueEdition(ctx, args.ArtistID, args.ArtistMBID, releaseMBID); err != nil {
+		if err := worker.editions.EnqueueEdition(ctx, releaseMBID); err != nil {
 			problems = append(problems, fmt.Errorf("enqueue edition %s artwork: %w", releaseMBID, err))
 		}
 	}
@@ -183,20 +174,61 @@ func (worker *LibraryArtistArtworkWorker) Work(ctx context.Context, job *river.J
 
 var _ river.Worker[service.LibraryArtistArtworkArgs] = (*LibraryArtistArtworkWorker)(nil)
 
-// LibraryEditionArtworkWorker re-checks the exact artist identity and the
-// per-MBID front/gallery state before any provider request. Front and gallery
+// LibraryArtistPhotoWorker resolves one exact artist's background photo on a
+// dedicated queue. It re-checks the current artist binding at delivery so a
+// removed or relinked artist never receives a photo for a stale identity.
+type LibraryArtistPhotoWorker struct {
+	river.WorkerDefaults[service.LibraryArtistPhotoArgs]
+	projection libraryArtworkArtistProjection
+	photos     libraryArtistPhotoReader
+}
+
+func NewLibraryArtistPhotoWorker(
+	projection libraryArtworkArtistProjection,
+	photos libraryArtistPhotoReader,
+) *LibraryArtistPhotoWorker {
+	return &LibraryArtistPhotoWorker{projection: projection, photos: photos}
+}
+
+func (worker *LibraryArtistPhotoWorker) Work(ctx context.Context, job *river.Job[service.LibraryArtistPhotoArgs]) error {
+	if worker == nil || worker.projection == nil || worker.photos == nil || job == nil {
+		return fmt.Errorf("library artist photo worker is unavailable")
+	}
+	args := job.Args
+	if args.ArtistID == uuid.Nil || args.ArtistMBID == "" {
+		return fmt.Errorf("library artist photo args are invalid")
+	}
+	artist, err := worker.projection.ReadLibraryArtist(ctx, args.ArtistID)
+	if err != nil {
+		return fmt.Errorf("read library artist photo eligibility: %w", err)
+	}
+	if artist == nil {
+		return nil // Removed or hidden since enqueue.
+	}
+	if got := service.CanonicalMusicBrainzArtistMBIDFromLinks(artist.ProviderLinks); got == "" || got != args.ArtistMBID {
+		return nil // The exact identity changed; the new sweep will enqueue it.
+	}
+	if _, err := worker.photos.Read(ctx, args.ArtistID); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("read library artist photo: %w", err)
+	}
+	return nil
+}
+
+var _ river.Worker[service.LibraryArtistPhotoArgs] = (*LibraryArtistPhotoWorker)(nil)
+
+// LibraryEditionArtworkWorker downloads artwork for one exact edition, shared
+// by background discovery and active publication workflows. Front and gallery
 // are independent: one failure never hides the other's progress.
 type LibraryEditionArtworkWorker struct {
 	river.WorkerDefaults[service.LibraryEditionArtworkArgs]
-	projection libraryArtworkArtistProjection
-	artwork    libraryArtworkEditionProvider
+	artwork libraryArtworkEditionProvider
 }
 
-func NewLibraryEditionArtworkWorker(
-	projection libraryArtworkArtistProjection,
-	artwork libraryArtworkEditionProvider,
-) *LibraryEditionArtworkWorker {
-	return &LibraryEditionArtworkWorker{projection: projection, artwork: artwork}
+func NewLibraryEditionArtworkWorker(artwork libraryArtworkEditionProvider) *LibraryEditionArtworkWorker {
+	return &LibraryEditionArtworkWorker{artwork: artwork}
 }
 
 // A complete gallery can contain hundreds of originals. River shutdown and
@@ -206,54 +238,28 @@ func (*LibraryEditionArtworkWorker) Timeout(*river.Job[service.LibraryEditionArt
 }
 
 func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.Job[service.LibraryEditionArtworkArgs]) error {
-	if worker == nil || worker.projection == nil || worker.artwork == nil || job == nil {
+	if worker == nil || worker.artwork == nil || job == nil {
 		return fmt.Errorf("library edition artwork worker is unavailable")
 	}
-	args := job.Args
-	if args.ArtistID == uuid.Nil || args.ArtistMBID == "" || args.ReleaseMBID == "" {
-		return fmt.Errorf("library edition artwork args are invalid")
+	releaseMBID, ok := service.CanonicalMusicBrainzReleaseMBID(job.Args.ReleaseMBID)
+	if !ok || releaseMBID != job.Args.ReleaseMBID {
+		return river.JobCancel(errors.New("library edition artwork release MBID is invalid"))
 	}
-	artist, err := worker.projection.ReadLibraryArtist(ctx, args.ArtistID)
-	if err != nil {
-		return fmt.Errorf("read library edition artwork eligibility: %w", err)
+	frontErr := worker.artwork.EnsureFront(ctx, releaseMBID)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if artist == nil {
-		return nil
+	galleryErr := worker.artwork.EnsureGallery(ctx, releaseMBID)
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if got := service.CanonicalMusicBrainzArtistMBIDFromLinks(artist.ProviderLinks); got == "" || got != args.ArtistMBID {
-		return nil
+	if frontErr != nil {
+		frontErr = fmt.Errorf("ensure edition %s front: %w", releaseMBID, frontErr)
 	}
-	releaseMBID, ok := service.CanonicalMusicBrainzReleaseMBID(args.ReleaseMBID)
-	if !ok || releaseMBID != args.ReleaseMBID {
-		return nil
+	if galleryErr != nil {
+		galleryErr = fmt.Errorf("ensure edition %s gallery: %w", releaseMBID, galleryErr)
 	}
-	state, err := worker.projection.ReadCoverArtArchiveRelease(ctx, releaseMBID)
-	if err != nil {
-		return fmt.Errorf("read library edition artwork status: %w", err)
-	}
-	problems := make([]error, 0)
-	if state.FrontStatus == persistence.CoverArtArchiveUnchecked {
-		if err := worker.artwork.EnsureFront(ctx, releaseMBID); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			problems = append(problems, fmt.Errorf("ensure edition %s front: %w", releaseMBID, err))
-		}
-	}
-	eligible, err := worker.projection.CoverArtArchiveGalleryEligible(ctx, releaseMBID)
-	if err != nil {
-		problems = append(problems, fmt.Errorf("read edition %s gallery eligibility: %w", releaseMBID, err))
-		return errors.Join(problems...)
-	}
-	if eligible && state.GalleryStatus != persistence.CoverArtArchiveGalleryComplete {
-		if err := worker.artwork.EnsureGallery(ctx, releaseMBID); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			problems = append(problems, fmt.Errorf("ensure edition %s gallery: %w", releaseMBID, err))
-		}
-	}
-	return errors.Join(problems...)
+	return errors.Join(frontErr, galleryErr)
 }
 
 var _ river.Worker[service.LibraryEditionArtworkArgs] = (*LibraryEditionArtworkWorker)(nil)

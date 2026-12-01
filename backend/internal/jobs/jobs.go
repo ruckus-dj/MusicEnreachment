@@ -152,6 +152,8 @@ func prepareWithWorkers(ctx context.Context, databaseURL string, database *sql.D
 		publication.AssetsQueue:                 {MaxWorkers: 1},
 		persistence.PublicationAutoAlbumQueue:   {MaxWorkers: 1},
 		service.LibraryArtworkQueue:             {MaxWorkers: 1},
+		service.LibraryArtistPhotoQueue:         {MaxWorkers: 2},
+		service.LibraryReleaseCoversQueue:       {MaxWorkers: 1},
 		service.ProviderFetchQueue:              {MaxWorkers: 1},
 		service.MusicBrainzSelfHostedFetchQueue: {MaxWorkers: capacity.MusicBrainzSelfHosted},
 		service.AcoustIDFetchQueue:              {MaxWorkers: 1},
