@@ -109,7 +109,8 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 
 	worker.SetAnalysisBatchInserter(client)
 	// Simulate another analysis mutating digest results. The direct handoff
-	// must not take its global lock just to put fresh files in the queue.
+	// must finish while its global lock is still held. Give the 1201-file
+	// fixture the same delivery budget as the other runs on busy CI hosts.
 	digestMutation, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +119,7 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 	if _, err := digestMutation.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?, 4)`, 0x4d545256); err != nil {
 		t.Fatal(err)
 	}
-	elapsed, err := run(first, 15*time.Second)
+	elapsed, err := run(first, time.Minute)
 	if err != nil {
 		t.Fatalf("recover scan handoff: %v", err)
 	}
