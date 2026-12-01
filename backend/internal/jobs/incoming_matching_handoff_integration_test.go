@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -186,20 +187,35 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	if err := invalidate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// A stale automatic result must never be written. Its random member makes
+	// the result identifiable if a failed CAS still left it in the projection.
+	stale := persistence.IncomingGroupingGroup{
+		ID: uuid.New(), Revision: "stale-grouping-pass", Members: []uuid.UUID{uuid.New()},
+	}
 	computing, releaseCompute := make(chan struct{}), make(chan struct{})
 	firstGrouped, releaseHandoff := make(chan struct{}), make(chan struct{})
-	passes := make(chan struct{}, 3)
-	var refreshes int // Only the handoff goroutine runs or reads the compute count.
+	passes := make(chan struct{}, 8)
+	var refreshes atomic.Int32
+	var staleSeenInFreshPass atomic.Bool
+	drainedOnce := false
 	startMatchingHandoffForTest(t, ctx, testpostgres.URL(t, db), func(ctx context.Context) error {
-		first := refreshes == 0
 		err := grouping.RefreshIfNeeded(ctx, func(_ []persistence.IncomingGroupingCapture, current []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
-			refreshes++
-			if first {
+			call := refreshes.Add(1)
+			if call == 1 {
 				close(computing)
 				select {
 				case <-releaseCompute:
 				case <-ctx.Done():
 					return nil, ctx.Err()
+				}
+				// This result is computed from the pre-invalidation snapshot.
+				// The invalidating commit lands before the write, so the CAS
+				// must discard it and recompute from a fresh snapshot.
+				return []persistence.IncomingGroupingGroup{stale}, nil
+			}
+			for _, group := range current {
+				if group.ID == stale.ID {
+					staleSeenInFreshPass.Store(true)
 				}
 			}
 			return current, nil
@@ -207,7 +223,8 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 		if err != nil {
 			return err
 		}
-		if first {
+		if !drainedOnce {
+			drainedOnce = true
 			close(firstGrouped)
 			select {
 			case <-releaseHandoff:
@@ -235,28 +252,63 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 		})
 	}()
 	waitMatchingHandoff(t, ctx, secondStarted, "second invalidation transaction")
-	close(releaseCompute)
-	waitMatchingHandoff(t, ctx, firstGrouped, "first grouping commit")
+	// The grouping calculation is still blocked here. The invalidation must
+	// commit without waiting for the compute to finish.
 	select {
 	case err := <-secondCommitted:
 		if err != nil {
-			t.Fatalf("commit second invalidation: %v", err)
+			t.Fatalf("commit second invalidation while grouping computes: %v", err)
 		}
 	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+		t.Fatalf("second invalidation did not commit while grouping was blocked: %v", ctx.Err())
 	}
 	dirty, err := grouping.State(ctx)
-	if err != nil || !dirty.NeedsRefresh {
-		t.Fatalf("new invalidation state = %+v, %v; want dirty", dirty, err)
+	if err != nil || !dirty.NeedsRefresh || dirty.Revision != 2 {
+		t.Fatalf("new invalidation state = %+v, %v; want dirty revision 2", dirty, err)
+	}
+	if got := refreshes.Load(); got != 1 {
+		t.Fatalf("grouping computations before release = %d; want the blocked first pass only", got)
+	}
+	close(releaseCompute)
+	waitMatchingHandoff(t, ctx, firstGrouped, "first grouping commit")
+	if got := refreshes.Load(); got < 2 {
+		t.Fatalf("grouping computations after revision mismatch = %d; want a fresh recompute", got)
+	}
+	if staleSeenInFreshPass.Load() {
+		t.Fatal("the stale computation was visible to the fresh recompute; the lost CAS was not fully discarded")
 	}
 	close(releaseHandoff)
 	waitMatchingHandoff(t, ctx, passes, "first drain to finish")
 	waitMatchingHandoff(t, ctx, passes, "new signal to trigger another drain")
-	if state, err := grouping.State(ctx); err != nil || state.NeedsRefresh || state.Revision != dirty.Revision+1 {
+	state, err := grouping.State(ctx)
+	if err != nil || state.NeedsRefresh || state.Revision != dirty.Revision+1 {
 		t.Fatalf("new signal state = %+v, %v; want clean revision %d", state, err, dirty.Revision+1)
+	}
+	if groups, err := grouping.List(ctx); err != nil || len(groups) != 0 {
+		t.Fatalf("groups after the fresh recompute = %+v, %v; want the stale result discarded", groups, err)
 	}
 	if jobs := countMatchingHandoffJobs(t, ctx, db); jobs != 1 {
 		t.Fatalf("River reconciliation deliveries = %d; want one for both invalidations", jobs)
+	}
+
+	readCounts := func() (persistence.IncomingGroupingState, int) {
+		t.Helper()
+		state, err := grouping.State(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state, countMatchingHandoffJobs(t, ctx, db)
+	}
+	before, beforeJobs := readCounts()
+	for range 3 {
+		if _, err := db.NewRaw(`SELECT pg_notify(?, '')`, persistence.IncomingMatchingWakeChannel).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitMatchingHandoff(t, ctx, passes, "duplicate signal handoff")
+	if after, afterJobs := readCounts(); before != after || beforeJobs != afterJobs {
+		t.Fatalf("duplicate signals changed grouping or deliveries: before=(%+v, %d) after=(%+v, %d)",
+			before, beforeJobs, after, afterJobs)
 	}
 }
 

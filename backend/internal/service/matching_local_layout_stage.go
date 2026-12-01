@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -18,48 +19,52 @@ type MatchingLocalLayoutStage struct {
 	LayoutDigest string
 }
 
-// CalculateLayout ranks only headers, then hydrates at most the common
-// shortlist limit. It neither changes the catalog nor grants write authority.
+// CalculateLayout ranks headers and hydrates at most the shortlist limit from
+// one read-only snapshot. Layout scoring runs after that transaction closes.
 func (service *MatchingLocalCatalogSnapshotService) CalculateLayout(
 	ctx context.Context, captures []persistence.IncomingGroupingCapture, threshold float64,
 ) (MatchingLocalLayoutStage, error) {
+	if service == nil || service.repository == nil {
+		return MatchingLocalLayoutStage{}, errors.New("local matching selection is unavailable")
+	}
 	members, err := MatchingLayoutRetrievalMembers(captures)
 	if err != nil {
 		return MatchingLocalLayoutStage{}, err
 	}
-	catalog, err := service.Headers(ctx)
-	if err != nil {
-		return MatchingLocalLayoutStage{}, err
-	}
-	shortlist, err := RankMatchingReleaseShortlist(members, catalog.ShortlistHeaders())
-	if err != nil {
-		return MatchingLocalLayoutStage{}, err
-	}
-	releaseByKey := make(map[string]uuid.UUID, len(catalog.Releases))
-	for _, release := range catalog.Releases {
-		releaseByKey[release.ID] = release.ReleaseID
-	}
-	releaseIDs := make([]uuid.UUID, len(shortlist))
-	for i, key := range shortlist {
-		releaseIDs[i] = releaseByKey[key]
-		if releaseIDs[i] == uuid.Nil {
-			return MatchingLocalLayoutStage{}, fmt.Errorf("shortlisted Local edition %q has no provider identity", key)
+	var shortlist []string
+	var releaseIDs []uuid.UUID
+	selection, err := service.repository.ReadMatchingLocalSelection(ctx, func(headers []persistence.MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
+		rankHeaders := make([]MatchingReleaseHeader, 0, len(headers))
+		releaseByKey := make(map[string]uuid.UUID, len(headers))
+		for _, header := range headers {
+			rankHeaders = append(rankHeaders, localShortlistHeader(header))
+			releaseByKey[header.ProviderKey] = header.ReleaseID
 		}
-	}
-	var layouts MatchingLocalSelectionLayouts
-	if len(releaseIDs) != 0 {
-		layouts, err = service.Hydrate(ctx, releaseIDs)
+		ranked, err := RankMatchingReleaseShortlist(members, rankHeaders)
 		if err != nil {
-			return MatchingLocalLayoutStage{}, err
+			return nil, err
 		}
+		ids := make([]uuid.UUID, 0, len(ranked))
+		for _, key := range ranked {
+			id := releaseByKey[key]
+			if id == uuid.Nil {
+				return nil, fmt.Errorf("shortlisted Local edition %q has no provider identity", key)
+			}
+			ids = append(ids, id)
+		}
+		shortlist, releaseIDs = ranked, ids
+		return ids, nil
+	})
+	if err != nil {
+		return MatchingLocalLayoutStage{}, err
 	}
 	stage, err := CalculateMatchingLayoutStage(
-		ctx, captures, shortlist, persistence.ProviderMatchingSnapshot{Releases: layouts.Releases}, nil, nil, threshold,
+		ctx, captures, shortlist, persistence.ProviderMatchingSnapshot{Releases: selection.Layouts.Releases}, nil, nil, threshold,
 	)
 	if err != nil {
 		return MatchingLocalLayoutStage{}, err
 	}
 	return MatchingLocalLayoutStage{
-		Stage: stage, HeaderDigest: catalog.Digest, ReleaseIDs: releaseIDs, LayoutDigest: layouts.Digest,
+		Stage: stage, HeaderDigest: selection.HeaderDigest, ReleaseIDs: releaseIDs, LayoutDigest: selection.Layouts.Digest,
 	}, nil
 }

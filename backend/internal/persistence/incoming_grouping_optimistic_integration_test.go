@@ -1,0 +1,160 @@
+//go:build integration
+
+package persistence
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/uptrace/bun"
+)
+
+// TestIncomingGroupingAutomaticRefreshDoesNotOverwriteConcurrentManualGroupingPostgreSQL
+// pauses an automatic refresh after it captured its snapshot. A manual
+// correction commits while the compute is blocked, so the automatic write must
+// lose its CAS, discard the stale result, and recompute from the fresh
+// snapshot. The manual group must survive unchanged.
+func TestIncomingGroupingAutomaticRefreshDoesNotOverwriteConcurrentManualGroupingPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	repository := NewIncomingGroupingRepository(db)
+
+	initial, err := repository.State(ctx)
+	if err != nil || !initial.NeedsRefresh {
+		t.Fatalf("initial grouping state = %+v, %v; want dirty", initial, err)
+	}
+
+	manual := IncomingGroupingGroup{
+		ID: uuid.New(), Manual: true, Revision: "manual-correction",
+		Members: []uuid.UUID{uuid.New()},
+	}
+	stale := IncomingGroupingGroup{
+		ID: uuid.New(), Revision: "stale-automatic",
+		Members: []uuid.UUID{uuid.New()},
+	}
+
+	computing, releaseCompute := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	var freshSawManual atomic.Bool
+	refreshDone := make(chan error, 1)
+	go func() {
+		refreshDone <- repository.Refresh(ctx, func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+			if calls.Add(1) == 1 {
+				close(computing)
+				select {
+				case <-releaseCompute:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				// This result was computed before the manual correction. Writing
+				// it would delete the manual group, so the CAS must reject it.
+				return []IncomingGroupingGroup{stale}, nil
+			}
+			for _, group := range current {
+				if group.ID == manual.ID {
+					freshSawManual.Store(true)
+				}
+			}
+			return current, nil
+		})
+	}()
+
+	waitGroupingTestSignal(t, ctx, computing, "automatic grouping snapshot")
+	if err := repository.Confirm(ctx, initial.Revision, func(_ []IncomingGroupingCapture, _ []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+		return []IncomingGroupingGroup{manual}, nil
+	}); err != nil {
+		t.Fatalf("confirm concurrent manual grouping: %v", err)
+	}
+	confirmed, err := repository.State(ctx)
+	if err != nil || confirmed.NeedsRefresh || confirmed.Revision != initial.Revision+1 {
+		t.Fatalf("state after manual confirmation = %+v, %v; want clean revision %d", confirmed, err, initial.Revision+1)
+	}
+	close(releaseCompute)
+	select {
+	case err := <-refreshDone:
+		if err != nil {
+			t.Fatalf("automatic refresh after concurrent manual grouping: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("automatic refresh did not finish: %v", ctx.Err())
+	}
+	if got := calls.Load(); got < 2 {
+		t.Fatalf("automatic grouping computations = %d; want a retry from the fresh snapshot", got)
+	}
+	if !freshSawManual.Load() {
+		t.Fatal("fresh automatic recompute did not observe the concurrent manual grouping")
+	}
+	final, err := repository.State(ctx)
+	if err != nil || final.NeedsRefresh || final.Revision != initial.Revision+2 {
+		t.Fatalf("final grouping state = %+v, %v; want clean revision %d", final, err, initial.Revision+2)
+	}
+	groups, err := repository.List(ctx)
+	if err != nil || len(groups) != 1 || groups[0].ID != manual.ID || !groups[0].Manual {
+		t.Fatalf("groups after automatic refresh = %+v, %v; want the manual group preserved", groups, err)
+	}
+}
+
+func TestIncomingGroupingRefreshFallsBackAfterRepeatedInvalidationPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	repository := NewIncomingGroupingRepository(db)
+	initial, err := repository.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stale := IncomingGroupingGroup{ID: uuid.New(), Revision: "stale", Members: []uuid.UUID{uuid.New()}}
+	fresh := IncomingGroupingGroup{ID: uuid.New(), Revision: "fresh", Members: []uuid.UUID{uuid.New()}}
+	var calls int
+	err = repository.RefreshIfNeeded(ctx, func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+		calls++
+		if len(current) != 0 {
+			return nil, errors.New("a stale replacement was persisted")
+		}
+		if calls <= 2 {
+			// A separate transaction can invalidate both speculative inputs.
+			if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+					return err
+				}
+				return InvalidateIncomingGrouping(ctx, tx)
+			}); err != nil {
+				return nil, err
+			}
+			if calls == 1 {
+				return nil, errors.New("error from the superseded snapshot")
+			}
+			return []IncomingGroupingGroup{stale}, nil
+		}
+		return []IncomingGroupingGroup{fresh}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := repository.State(ctx)
+	if err != nil || calls != 3 || state.NeedsRefresh || state.Revision != initial.Revision+3 {
+		t.Fatalf("grouping state = %+v after %d computations, %v; want clean revision %d after 3 computations", state, calls, err, initial.Revision+3)
+	}
+	groups, err := repository.List(ctx)
+	if err != nil || len(groups) != 1 || groups[0].ID != fresh.ID {
+		t.Fatalf("persisted groups = %+v, %v; want fresh group only", groups, err)
+	}
+}
+
+func waitGroupingTestSignal(t *testing.T, ctx context.Context, signal <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-ctx.Done():
+		t.Fatalf("wait for %s: %v", what, ctx.Err())
+	}
+}

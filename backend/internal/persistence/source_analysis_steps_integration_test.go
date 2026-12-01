@@ -77,6 +77,20 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 	if duplicate, err := repository.ApplySourceProbe(ctx, probe); err != nil || duplicate.ID != probeResult.ID {
 		t.Fatalf("idempotent probe apply = %v, %v; want result %s", duplicate, err, probeResult.ID)
 	}
+	grouping := persistence.NewIncomingGroupingRepository(database)
+	beforeRepair, err := grouping.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.NewRaw(`UPDATE source_location SET probe_status='no_audio' WHERE id=?`, location.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ApplySourceProbe(ctx, probe); err != nil {
+		t.Fatalf("repair probe status by replay: %v", err)
+	}
+	if afterRepair, err := grouping.State(ctx); err != nil || !afterRepair.NeedsRefresh || afterRepair.Revision != beforeRepair.Revision+1 {
+		t.Fatalf("grouping after probe status repair = %+v, %v; want dirty revision %d", afterRepair, err, beforeRepair.Revision+1)
+	}
 	changedProbe := probe
 	changedProbe.FFProbeVersion = "different"
 	if _, err := repository.ApplySourceProbe(ctx, changedProbe); !errors.Is(err, persistence.ErrSourceAnalysisStale) {

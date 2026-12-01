@@ -189,6 +189,10 @@ func (repository *workerInputRepository) GetSourceRoot(context.Context, uuid.UUI
 	return repository.root, nil
 }
 
+func (repository *workerInputRepository) GetSourceAnalysisInputSnapshot(context.Context, uuid.UUID) (*persistence.SourceAnalysisWork, *persistence.SourceLocation, *persistence.SourceRoot, error) {
+	return repository.work, repository.location, repository.root, nil
+}
+
 type stagedArtifactRepository struct {
 	workID             uuid.UUID
 	rootID             uuid.UUID
@@ -287,7 +291,7 @@ func newWorkerGroup(t *testing.T, repo *workerInputRepository, runner service.So
 	}
 	rootID, workID, locationID := uuid.New(), uuid.New(), uuid.New()
 	repo.mode = "in_place"
-	repo.work = &persistence.SourceAnalysisWork{ID: workID, LocationID: locationID, SourceRootID: rootID,
+	repo.work = &persistence.SourceAnalysisWork{ID: workID, LocationID: locationID, CurrentLocationID: &locationID, SourceRootID: rootID,
 		ConfiguredPath: rootPath, InventoryPath: rootPath, RelativePath: filepath.Base(path), SizeBytes: info.Size(), Mtime: info.ModTime()}
 	repo.location = &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: filepath.Base(path), SizeBytes: info.Size(), Mtime: info.ModTime()}
 	repo.root = &persistence.SourceRoot{ID: rootID, ConfiguredPath: rootPath, InventoryPath: &rootPath}
@@ -530,6 +534,28 @@ func TestSourceAnalysisWorkerFailsClosedWithoutInputPreparerForRegisteredExecuti
 	err := worker.runWorkGroup(context.Background(), operation, persistence.SourceAnalysisOperationSnapshot{}, 9, executions[:1])
 	if err == nil || err.Error() != "source analysis input preparer is unavailable" {
 		t.Fatalf("missing input preparer error = %v", err)
+	}
+}
+
+type staleSourceAnalysisInputPreparer struct{}
+
+func (staleSourceAnalysisInputPreparer) PrepareMode(context.Context, persistence.SourceAnalysisArtifactFence, string) (*service.SourceAnalysisPreparedInput, error) {
+	return nil, persistence.ErrSourceAnalysisStale
+}
+
+func TestSourceAnalysisWorkerPropagatesStalePreparedInputForRecovery(t *testing.T) {
+	repo := &workerInputRepository{}
+	worker, snapshot, operation, executions, _ := newWorkerGroup(t, repo, workerGroupPreparingFunc(func(context.Context, service.SourceAnalysisPrepareRequest) service.SourceAnalysisPreparation {
+		t.Fatal("analysis runner called for stale prepared input")
+		return service.SourceAnalysisPreparation{}
+	}))
+	worker.inputPreparer = staleSourceAnalysisInputPreparer{}
+	err := worker.runWorkGroup(context.Background(), operation, snapshot, 9, executions[:1])
+	if !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("run work group error = %v, want ErrSourceAnalysisStale", err)
+	}
+	if len(repo.failures) != 0 {
+		t.Fatalf("stale prepared input failed steps: %+v", repo.failures)
 	}
 }
 

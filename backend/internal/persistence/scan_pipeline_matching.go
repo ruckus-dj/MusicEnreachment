@@ -154,15 +154,13 @@ func (repository *SourceInventoryRepository) ObserveScanPipelineMatchingBlock(ct
 	return nil
 }
 
-func (repository *SourceInventoryRepository) AcknowledgeScanPipelineMatchingManual(ctx context.Context, groupID uuid.UUID, generation int64) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := repository.AcknowledgeCurrentRequestWith(ctx, tx, groupID, generation); err != nil {
-			return err
-		}
-		if _, err := tx.NewRaw(`UPDATE scan_pipeline_match_admission SET manual=true
-			WHERE group_id=? AND generation=? AND run_id IS NULL`, groupID, generation).Exec(ctx); err != nil {
-			return fmt.Errorf("record manual fallback disposition: %w", err)
-		}
-		return nil
-	})
+// recordScanPipelineMatchingManualDisposition marks an already acknowledged
+// generation as manual review. It must run in the caller's acknowledgement
+// transaction so the disposition and the generation settle together.
+func recordScanPipelineMatchingManualDisposition(ctx context.Context, tx bun.IDB, groupID uuid.UUID, generation int64) error {
+	if _, err := tx.NewRaw(`UPDATE scan_pipeline_match_admission SET manual=true
+		WHERE group_id=? AND generation=? AND run_id IS NULL`, groupID, generation).Exec(ctx); err != nil {
+		return fmt.Errorf("record manual fallback disposition: %w", err)
+	}
+	return nil
 }

@@ -16,6 +16,7 @@ type incomingMatchingOutageFallbackRepository interface {
 	CurrentMatchingMusicBrainzOutageFallback(context.Context, uuid.UUID, int64) (uuid.UUID, error)
 	CaptureMatchingLayoutTarget(context.Context, uuid.UUID, string) (persistence.MatchingLayoutTarget, error)
 	ApplyAutomaticLocalFallback(context.Context, persistence.AutomaticLocalFallbackCommit) (persistence.AutomaticLocalFallbackResult, error)
+	SettleAutomaticLocalFallbackManual(context.Context, persistence.AutomaticLocalFallbackSettlement) error
 }
 
 // incomingMatchingLocalLayoutCalculator is the shared whole-layout calculation
@@ -65,13 +66,23 @@ func (service *IncomingMatchingReconciliation) reconcileOutageFallback(ctx conte
 		return true, fmt.Errorf("calculate outage fallback layout: %w", err)
 	}
 	if layout.Stage.Decision.Status != MatchingLayoutSelectionSelected {
-		// No usable complete layout for the observed generation. Settle exactly
-		// this generation and leave the group for manual review.
-		ack := service.currentRequests.AcknowledgeCurrentRequest
-		if observer, ok := service.currentRequests.(incomingMatchingPipelineObserver); ok {
-			ack = observer.AcknowledgeScanPipelineMatchingManual
-		}
-		if err := ack(ctx, groupID, requestedGeneration); err != nil {
+		// No usable complete layout for the observed generation. The settlement
+		// transaction rechecks the frozen target and catalog evidence before it
+		// acknowledges this generation as manual review.
+		err := service.localFallback.SettleAutomaticLocalFallbackManual(ctx, persistence.AutomaticLocalFallbackSettlement{
+			GroupID:                   groupID,
+			OutageRunID:               outageRunID,
+			ObservedRequestGeneration: requestedGeneration,
+			LayoutTarget:              target.Evidence,
+			HeaderDigest:              layout.HeaderDigest,
+			ReleaseIDs:                layout.ReleaseIDs,
+			LayoutDigest:              layout.LayoutDigest,
+		})
+		if err != nil {
+			if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, persistence.ErrIncomingMatchConflict) ||
+				errors.Is(err, persistence.ErrMatchingLocalCatalogLocked) {
+				return true, ErrIncomingMatchingReconciliationDeferred
+			}
 			return true, fmt.Errorf("settle outage fallback layout for group %s: %w", groupID, err)
 		}
 		return true, nil
@@ -95,7 +106,8 @@ func (service *IncomingMatchingReconciliation) reconcileOutageFallback(ctx conte
 		LayoutDigest:              layout.LayoutDigest,
 	})
 	if err != nil {
-		if errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, persistence.ErrIncomingMatchConflict) ||
+			errors.Is(err, persistence.ErrMatchingLocalCatalogLocked) {
 			return true, ErrIncomingMatchingReconciliationDeferred
 		}
 		return true, fmt.Errorf("apply automatic Local fallback for group %s: %w", groupID, err)

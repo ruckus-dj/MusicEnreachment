@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
@@ -14,7 +15,7 @@ import (
 
 func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
 	repository := NewMatchingLocalCatalogRepository(db)
 	validate := func(headerDigest string, releaseIDs []uuid.UUID, layoutDigest string) error {
@@ -24,14 +25,16 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		})
 	}
 
-	emptyCatalog, err := repository.ListMatchingLocalSelectionHeaders(ctx)
+	emptySelection, err := repository.ReadMatchingLocalSelection(ctx, func(headers []MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
+		if len(headers) != 0 {
+			t.Errorf("expected empty local catalog, got %d headers", len(headers))
+		}
+		return nil, nil
+	})
 	if err != nil {
 		t.Fatalf("read empty local catalog: %v", err)
 	}
-	if len(emptyCatalog.Headers) != 0 {
-		t.Fatalf("expected empty local catalog, got %d headers", len(emptyCatalog.Headers))
-	}
-	if err := validate(emptyCatalog.Digest, nil, ""); err != nil {
+	if err := validate(emptySelection.HeaderDigest, nil, emptySelection.Layouts.Digest); err != nil {
 		t.Fatalf("validate empty local catalog proof: %v", err)
 	}
 
@@ -52,18 +55,32 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	catalog, err := repository.ListMatchingLocalSelectionHeaders(ctx)
+	releaseIDs := []uuid.UUID{releaseID}
+	selection, err := repository.ReadMatchingLocalSelection(ctx, func(headers []MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
+		if len(headers) != 1 || headers[0].ReleaseID != releaseID || headers[0].Title != "Release" {
+			t.Errorf("unexpected local headers: %+v", headers)
+		}
+		// Commit on a separate connection between the two snapshot reads.
+		// Hydration must still see the title that was used for ranking.
+		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, err := db.ExecContext(writeCtx, `UPDATE provider_release SET title=? WHERE id=?`, "New Release", releaseID)
+		return releaseIDs, err
+	})
 	if err != nil {
-		t.Fatalf("read local catalog headers: %v", err)
+		t.Fatalf("read local selection: %v", err)
 	}
-	snapshot, err := repository.HydrateMatchingLocalSelection(ctx, []uuid.UUID{releaseID})
-	if err != nil {
-		t.Fatalf("hydrate local selection: %v", err)
+	layouts := selection.Layouts
+	if len(layouts.Releases) != 1 || layouts.Releases[0].Name != "Release" {
+		t.Fatalf("hydration did not use the header snapshot: %+v", layouts.Releases)
 	}
-	if len(snapshot.Releases) != 1 {
-		t.Fatalf("hydrated releases = %d, want 1", len(snapshot.Releases))
+	if err := validate(selection.HeaderDigest, releaseIDs, layouts.Digest); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("stale snapshot error = %v, want %v", err, ErrIncomingMatchConflict)
 	}
-	if err := validate(catalog.Digest, []uuid.UUID{releaseID}, snapshot.Digest); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE provider_release SET title=? WHERE id=?`, "Release", releaseID); err != nil {
+		t.Fatal(err)
+	}
+	if err := validate(selection.HeaderDigest, releaseIDs, layouts.Digest); err != nil {
 		t.Fatalf("validate current local evidence: %v", err)
 	}
 
@@ -72,13 +89,13 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE provider_recording SET title=? WHERE id=?`, "Changed Recording", recordingID); err != nil {
 		t.Fatal(err)
 	}
-	if err := validate(catalog.Digest, []uuid.UUID{releaseID}, snapshot.Digest); !errors.Is(err, ErrIncomingMatchConflict) {
+	if err := validate(selection.HeaderDigest, releaseIDs, layouts.Digest); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("layout mutation error = %v, want %v", err, ErrIncomingMatchConflict)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE provider_recording SET title=? WHERE id=?`, "Recording", recordingID); err != nil {
 		t.Fatal(err)
 	}
-	if err := validate(catalog.Digest, []uuid.UUID{releaseID}, snapshot.Digest); err != nil {
+	if err := validate(selection.HeaderDigest, releaseIDs, layouts.Digest); err != nil {
 		t.Fatalf("validate restored local evidence: %v", err)
 	}
 
@@ -88,10 +105,10 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES(?,?,?,?)`, phantomID, localProviderID, uuid.NewString(), "Phantom"); err != nil {
 		t.Fatal(err)
 	}
-	if err := validate(catalog.Digest, []uuid.UUID{releaseID}, snapshot.Digest); !errors.Is(err, ErrIncomingMatchConflict) {
+	if err := validate(selection.HeaderDigest, releaseIDs, layouts.Digest); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("phantom header error = %v, want %v", err, ErrIncomingMatchConflict)
 	}
-	if err := validate(emptyCatalog.Digest, nil, ""); !errors.Is(err, ErrIncomingMatchConflict) {
+	if err := validate(emptySelection.HeaderDigest, nil, emptySelection.Layouts.Digest); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("empty proof after phantom error = %v, want %v", err, ErrIncomingMatchConflict)
 	}
 }

@@ -352,6 +352,9 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 	// expands to newly-pending steps and never revisits source scans.
 	executions, err := worker.repository.ListNormalizedSourceAnalysisExecution(ctx, operation.ID, operation.Attempt, job.ID)
 	if err != nil {
+		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
+			return worker.recoverStaleDelivery(ctx, operation, delivery)
+		}
 		return err
 	}
 	if len(executions) == 0 {
@@ -548,6 +551,12 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 	if err != nil {
 		if errors.Is(err, service.ErrSourceAnalysisInputChanged) {
 			return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
+		}
+		// A superseded work identity is a delivery fence failure, not a step
+		// outcome. Let the worker recover this delivery instead of writing a
+		// failure into a work version that is no longer current.
+		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
+			return err
 		}
 		return worker.failClaimedSteps(ctx, operation, jobID, executions, claims, "The source file could not be prepared for analysis.")
 	}

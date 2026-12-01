@@ -23,8 +23,7 @@ const sourceAnalysisCopyBufferSize = 128 * 1024
 var ErrSourceAnalysisInputChanged = errors.New("source analysis input changed")
 
 type sourceAnalysisInputRepository interface {
-	GetNormalizedSourceAnalysisWork(context.Context, uuid.UUID) (*persistence.SourceAnalysisWork, *persistence.SourceLocation, error)
-	GetSourceRoot(context.Context, uuid.UUID) (*persistence.SourceRoot, error)
+	GetSourceAnalysisInputSnapshot(context.Context, uuid.UUID) (*persistence.SourceAnalysisWork, *persistence.SourceLocation, *persistence.SourceRoot, error)
 }
 
 type sourceAnalysisArtifactRepository interface {
@@ -107,22 +106,20 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	if fence.WorkID == uuid.Nil || fence.OperationID == uuid.Nil || fence.OperationAttempt <= 0 || fence.JobID <= 0 {
 		return nil, fmt.Errorf("prepare source analysis input: valid delivery fence is required")
 	}
-	work, location, err := preparer.repository.GetNormalizedSourceAnalysisWork(ctx, fence.WorkID)
+	work, location, root, err := preparer.readInputSnapshot(ctx, fence.WorkID)
 	if err != nil {
-		return nil, fmt.Errorf("prepare source analysis input: read work and location: %w", err)
+		return nil, fmt.Errorf("prepare source analysis input: %w", err)
 	}
-	if work == nil || location == nil || work.ID != fence.WorkID {
-		return nil, fmt.Errorf("prepare source analysis input: current work and location are required")
+	if work == nil || location == nil || root == nil || work.ID != fence.WorkID ||
+		work.InvalidatedAt != nil || work.CurrentLocationID == nil ||
+		*work.CurrentLocationID != work.LocationID || *work.CurrentLocationID != location.ID {
+		return nil, fmt.Errorf("prepare source analysis input: source work is not current: %w", persistence.ErrSourceAnalysisStale)
 	}
-	root, err := preparer.repository.GetSourceRoot(ctx, work.SourceRootID)
-	if err != nil {
-		return nil, fmt.Errorf("prepare source analysis input: read source root: %w", err)
-	}
-	if root == nil || root.Stale() || root.InventoryPath == nil ||
+	if root.Stale() || root.InventoryPath == nil ||
 		*root.InventoryPath != root.ConfiguredPath || work.ConfiguredPath != root.ConfiguredPath || work.InventoryPath != *root.InventoryPath ||
-		work.SourceRootID != root.ID || location.ID != work.LocationID || location.SourceRootID != root.ID ||
+		work.SourceRootID != root.ID || location.SourceRootID != root.ID ||
 		location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !sameSourceMtime(location.Mtime, work.Mtime) {
-		return nil, fmt.Errorf("prepare source analysis input: source work is not current")
+		return nil, fmt.Errorf("prepare source analysis input: source work identity is stale: %w", persistence.ErrSourceAnalysisStale)
 	}
 	if mode == "in_place" {
 		pinnedRoot, openErr := preparer.sourceOpen.OpenRoot(ctx, work.InventoryPath)
@@ -394,6 +391,16 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		return verifyOutputFileNamespace(ctx, preparer.sourceOpen, outputPath, artifact.RelativeOutputPath, destinationInfo)
 	}
 	return input, nil
+}
+
+// readInputSnapshot must perform no file IO and take no write lock. The source
+// file is opened and validated only after all identities were captured together.
+func (preparer *SourceAnalysisInputPreparer) readInputSnapshot(ctx context.Context, workID uuid.UUID) (*persistence.SourceAnalysisWork, *persistence.SourceLocation, *persistence.SourceRoot, error) {
+	work, location, root, err := preparer.repository.GetSourceAnalysisInputSnapshot(ctx, workID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read work, location, and source root: %w", err)
+	}
+	return work, location, root, nil
 }
 
 type outputReadAdapter struct{ sourcefs.OutputFile }

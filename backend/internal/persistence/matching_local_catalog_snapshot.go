@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
 )
 
@@ -19,6 +20,10 @@ import (
 // deliberately targeted: callers may request only the small set they ranked,
 // never the whole Local catalog.
 const matchingLocalSelectionMaximumReleases = 10
+
+// ErrMatchingLocalCatalogLocked reports transient contention with a catalog
+// writer. Retry the evidence fence instead of treating its evidence as stale.
+var ErrMatchingLocalCatalogLocked = errors.New("matching local catalog evidence is locked")
 
 // MatchingLocalSelectionHeader is the cheap first-read shape of one Local
 // release. It contains no recording hydration: PositionCount is the number of
@@ -49,6 +54,12 @@ type MatchingLocalSelectionCatalog struct {
 type MatchingLocalSelectionSnapshot struct {
 	Releases []MatchingRelease `json:"releases"`
 	Digest   string            `json:"digest"`
+}
+
+// MatchingLocalSelection is the evidence from one catalog snapshot.
+type MatchingLocalSelection struct {
+	HeaderDigest string
+	Layouts      MatchingLocalSelectionSnapshot
 }
 
 // MatchingLocalCatalogRepository is a narrow read-only Local selection adapter.
@@ -82,44 +93,38 @@ type matchingLocalSelectionKeyRow struct {
 	ProviderKey string    `bun:"provider_key"`
 }
 
-// ListMatchingLocalSelectionHeaders reads one consistent, cheap Local release
-// header list. Release date and catalog number come only from the explicitly
-// saved Local edition fields; missing values remain absent.
-func (repository *MatchingLocalCatalogRepository) ListMatchingLocalSelectionHeaders(ctx context.Context) (MatchingLocalSelectionCatalog, error) {
-	if repository == nil || repository.db == nil {
-		return MatchingLocalSelectionCatalog{}, errors.New("matching local catalog snapshot is unavailable")
+// ReadMatchingLocalSelection reads the headers and hydrates only the shortlist
+// from the same read-only snapshot. selectReleases must do in-memory ranking only.
+func (repository *MatchingLocalCatalogRepository) ReadMatchingLocalSelection(
+	ctx context.Context,
+	selectReleases func([]MatchingLocalSelectionHeader) ([]uuid.UUID, error),
+) (MatchingLocalSelection, error) {
+	if repository == nil || repository.db == nil || selectReleases == nil {
+		return MatchingLocalSelection{}, errors.New("matching local catalog snapshot is unavailable")
 	}
-	var result MatchingLocalSelectionCatalog
+	var result MatchingLocalSelection
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		var err error
-		result, err = readMatchingLocalSelectionHeadersTx(ctx, tx)
+		catalog, err := readMatchingLocalSelectionHeadersTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		releaseIDs, err := selectReleases(catalog.Headers)
+		if err != nil {
+			return err
+		}
+		result.HeaderDigest = catalog.Digest
+		if len(catalog.Headers) == 0 && len(releaseIDs) == 0 {
+			return nil
+		}
+		ids, err := matchingLocalSelectionIDs(releaseIDs)
+		if err != nil {
+			return err
+		}
+		result.Layouts, err = readMatchingLocalSelectionSnapshotTx(ctx, tx, ids)
 		return err
 	})
 	if err != nil {
-		return MatchingLocalSelectionCatalog{}, err
-	}
-	return result, nil
-}
-
-// HydrateMatchingLocalSelection reads only the explicitly selected Local
-// releases in one consistent transaction. Every selected release must still
-// exist; a stale selection is an error rather than a partial layout.
-func (repository *MatchingLocalCatalogRepository) HydrateMatchingLocalSelection(ctx context.Context, releaseIDs []uuid.UUID) (MatchingLocalSelectionSnapshot, error) {
-	if repository == nil || repository.db == nil {
-		return MatchingLocalSelectionSnapshot{}, errors.New("matching local catalog snapshot is unavailable")
-	}
-	ids, err := matchingLocalSelectionIDs(releaseIDs)
-	if err != nil {
-		return MatchingLocalSelectionSnapshot{}, err
-	}
-	var result MatchingLocalSelectionSnapshot
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		var err error
-		result, err = readMatchingLocalSelectionSnapshotTx(ctx, tx, ids)
-		return err
-	})
-	if err != nil {
-		return MatchingLocalSelectionSnapshot{}, err
+		return MatchingLocalSelection{}, err
 	}
 	return result, nil
 }
@@ -357,10 +362,18 @@ func lockMatchingLocalCatalogEvidenceTx(ctx context.Context, tx bun.Tx) error {
 		"provider_release_track",
 	} {
 		if _, err := tx.ExecContext(ctx, "LOCK TABLE "+relation+" IN SHARE MODE NOWAIT"); err != nil {
-			return fmt.Errorf("lock matching local catalog evidence: guard %s: %w", relation, err)
+			return mapMatchingLocalCatalogLockError(fmt.Errorf("lock matching local catalog evidence: guard %s: %w", relation, err))
 		}
 	}
 	return nil
+}
+
+func mapMatchingLocalCatalogLockError(err error) error {
+	var postgresError *pgconn.PgError
+	if errors.As(err, &postgresError) && postgresError.Code == "55P03" { // lock_not_available
+		return errors.Join(ErrMatchingLocalCatalogLocked, err)
+	}
+	return err
 }
 
 func matchingLocalSelectionIDs(values []uuid.UUID) ([]uuid.UUID, error) {

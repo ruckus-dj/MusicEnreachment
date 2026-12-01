@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +14,8 @@ import (
 )
 
 var ErrIncomingGroupingConflict = errors.New("incoming grouping changed")
+
+var errIncomingGroupingSnapshotChanged = errors.New("incoming grouping snapshot changed")
 
 type IncomingGroupingState struct {
 	Revision     int64
@@ -129,6 +130,8 @@ func InvalidateIncomingGrouping(ctx context.Context, tx bun.IDB) error {
 	return nil
 }
 
+// Advance the input revision even if the partition was already dirty. An
+// automatic refresh may have captured the previous dirty revision.
 func markIncomingGroupingStale(ctx context.Context, tx bun.IDB) error {
 	if _, err := tx.NewRaw(`UPDATE incoming_grouping_state
 		SET revision=revision+1, needs_refresh=true, updated_at=now() WHERE singleton=true`).Exec(ctx); err != nil {
@@ -408,10 +411,10 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 
 type IncomingGroupingCompute func([]IncomingGroupingCapture, []IncomingGroupingGroup) ([]IncomingGroupingGroup, error)
 
-// Refresh computes and replaces the read model while fencing it against source
-// mutations. The callback is pure service logic over the fresh persisted snapshot.
+// Refresh computes the read model from a snapshot and replaces it only if the
+// grouping revision is still current.
 func (repository *IncomingGroupingRepository) Refresh(ctx context.Context, compute IncomingGroupingCompute) error {
-	return repository.runGroupingCompute(ctx, nil, false, compute)
+	return repository.refreshGrouping(ctx, false, compute)
 }
 
 // RefreshIfNeeded also checks the marker under the writer lock so overlapping
@@ -421,19 +424,53 @@ func (repository *IncomingGroupingRepository) RefreshIfNeeded(ctx context.Contex
 	if err != nil || !state.NeedsRefresh {
 		return err
 	}
-	return repository.runGroupingCompute(ctx, nil, true, compute)
+	return repository.refreshGrouping(ctx, true, compute)
 }
 
 // Confirm computes an explicitly requested correction against a freshly locked
 // snapshot; no page draft is persisted between preview and this call.
 func (repository *IncomingGroupingRepository) Confirm(ctx context.Context, expectedEpoch int64, compute IncomingGroupingCompute) error {
-	return repository.runGroupingCompute(ctx, &expectedEpoch, false, compute)
+	return repository.computeGroupingLocked(ctx, &expectedEpoch, false, compute)
 }
 
-func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Context, expectedEpoch *int64, onlyIfDirty bool, compute IncomingGroupingCompute) error {
+func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Context, onlyIfDirty bool, compute IncomingGroupingCompute) error {
 	if compute == nil {
 		return fmt.Errorf("incoming grouping computation is required")
 	}
+	for range 2 {
+		partition, err := repository.ReadPartition(ctx)
+		if err != nil {
+			return err
+		}
+		if onlyIfDirty && !partition.State.NeedsRefresh {
+			return nil
+		}
+		replacement, computeErr := prepareIncomingGroupingReplacement(partition.Captures, partition.Groups, false, compute)
+		err = repository.withGroupingWrite(ctx, func(ctx context.Context, tx bun.Tx, state IncomingGroupingState) error {
+			if onlyIfDirty && !state.NeedsRefresh {
+				return nil // Another writer covered this refresh.
+			}
+			if state.Revision != partition.State.Revision {
+				return errIncomingGroupingSnapshotChanged
+			}
+			if computeErr != nil {
+				return computeErr
+			}
+			return replacement.publish(ctx, tx, state.Revision)
+		})
+		if !errors.Is(err, errIncomingGroupingSnapshotChanged) {
+			return err
+		}
+	}
+	// Under sustained invalidation a synchronous reader still needs to make
+	// progress. Recompute from fresh rows under the locks, never publish the
+	// speculative replacement, and keep the same atomic write path.
+	return repository.computeGroupingLocked(ctx, nil, onlyIfDirty, compute)
+}
+
+func (repository *IncomingGroupingRepository) withGroupingWrite(
+	ctx context.Context, write func(context.Context, bun.Tx, IncomingGroupingState) error,
+) error {
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return fmt.Errorf("lock canonical source mutation gate: %w", err)
@@ -445,6 +482,15 @@ func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Con
 		if err := tx.NewRaw(`SELECT revision, needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &state.Revision, &state.NeedsRefresh); err != nil {
 			return fmt.Errorf("lock incoming grouping state: %w", err)
 		}
+		return write(ctx, tx, state)
+	})
+}
+
+func (repository *IncomingGroupingRepository) computeGroupingLocked(ctx context.Context, expectedEpoch *int64, onlyIfDirty bool, compute IncomingGroupingCompute) error {
+	if compute == nil {
+		return fmt.Errorf("incoming grouping computation is required")
+	}
+	return repository.withGroupingWrite(ctx, func(ctx context.Context, tx bun.Tx, state IncomingGroupingState) error {
 		if expectedEpoch != nil && state.Revision != *expectedEpoch {
 			return ErrIncomingGroupingConflict
 		}
@@ -459,85 +505,102 @@ func (repository *IncomingGroupingRepository) runGroupingCompute(ctx context.Con
 		if err != nil {
 			return err
 		}
-		next, err := compute(captures, current)
+		replacement, err := prepareIncomingGroupingReplacement(captures, current, expectedEpoch != nil, compute)
 		if err != nil {
 			return err
 		}
-		currentByID := make(map[uuid.UUID]IncomingGroupingGroup, len(current))
-		for _, group := range current {
-			currentByID[group.ID] = group
+		return replacement.publish(ctx, tx, state.Revision)
+	})
+}
+
+type incomingGroupingReplacement struct {
+	rows                incomingGroupingRows
+	changedAutomatic    []uuid.UUID
+	changedOldAutomatic []uuid.UUID
+}
+
+func prepareIncomingGroupingReplacement(
+	captures []IncomingGroupingCapture, current []IncomingGroupingGroup, manualCorrection bool, compute IncomingGroupingCompute,
+) (incomingGroupingReplacement, error) {
+	next, err := compute(captures, current)
+	if err != nil {
+		return incomingGroupingReplacement{}, err
+	}
+	currentByID := make(map[uuid.UUID]IncomingGroupingGroup, len(current))
+	for _, group := range current {
+		currentByID[group.ID] = group
+	}
+	nextByID := make(map[uuid.UUID]IncomingGroupingGroup, len(next))
+	var replacement incomingGroupingReplacement
+	for _, group := range next {
+		// A manual correction can retain a group whose remaining files lost
+		// their analysis. Automatic groups always require a ready member.
+		unreadyOnly := group.Manual && len(group.UnreadyMembers) > 0
+		if group.ID == uuid.Nil || (len(group.Members) == 0 && !unreadyOnly) {
+			return incomingGroupingReplacement{}, fmt.Errorf("computed incoming group is invalid")
 		}
-		nextByID := make(map[uuid.UUID]IncomingGroupingGroup, len(next))
-		for _, group := range next {
-			nextByID[group.ID] = group
+		nextByID[group.ID] = group
+		if group.Manual {
+			continue
 		}
-		changedAutomatic := make([]uuid.UUID, 0)
-		changedOldAutomatic := make([]uuid.UUID, 0)
-		for _, group := range next {
-			if group.Manual || len(group.Members) == 0 {
-				continue
-			}
-			previous, exists := currentByID[group.ID]
-			if !exists || previous.Manual || previous.Revision != group.Revision || incomingGroupReadinessChanged(previous, group) {
-				changedAutomatic = append(changedAutomatic, group.ID)
-			}
+		previous, exists := currentByID[group.ID]
+		if !exists || previous.Manual || previous.Revision != group.Revision || incomingGroupReadinessChanged(previous, group) {
+			replacement.changedAutomatic = append(replacement.changedAutomatic, group.ID)
 		}
-		for _, group := range current {
-			if group.Manual {
-				continue
-			}
-			replacement, exists := nextByID[group.ID]
-			// A vanished group is not in changedAutomatic. Its old request
-			// still needs reconciliation even under a scoped invalidation.
-			if !exists || expectedEpoch != nil && (replacement.Revision != group.Revision || replacement.Manual || incomingGroupReadinessChanged(group, replacement)) {
-				changedOldAutomatic = append(changedOldAutomatic, group.ID)
-			}
+	}
+	for _, group := range current {
+		if group.Manual {
+			continue
 		}
-		if len(changedOldAutomatic) != 0 {
-			oldIDs := make([]uuid.UUID, 0, len(changedOldAutomatic))
-			if err := tx.NewRaw(`SELECT groups.id FROM incoming_group groups
+		nextGroup, exists := nextByID[group.ID]
+		// Vanished groups aren't in changedAutomatic. Their requests still
+		// need reconciliation even under a scoped invalidation.
+		if !exists || manualCorrection && (nextGroup.Revision != group.Revision || nextGroup.Manual || incomingGroupReadinessChanged(group, nextGroup)) {
+			replacement.changedOldAutomatic = append(replacement.changedOldAutomatic, group.ID)
+		}
+	}
+	replacement.rows, err = prepareIncomingGroupingRows(next)
+	return replacement, err
+}
+
+func (replacement incomingGroupingReplacement) publish(ctx context.Context, tx bun.Tx, revision int64) error {
+	if len(replacement.changedOldAutomatic) != 0 {
+		var oldIDs []uuid.UUID
+		if err := tx.NewRaw(`SELECT groups.id FROM incoming_group groups
 			LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
 			WHERE groups.id IN (?) AND groups.manual=false
 			AND COALESCE(authority.mode, 'automatic')='automatic'
-			ORDER BY groups.id`, bun.List(changedOldAutomatic)).Scan(ctx, &oldIDs); err != nil {
-				return fmt.Errorf("select changed old automatic incoming groups: %w", err)
-			}
-			if err := RequestIncomingMatchingReconciliationWith(ctx, tx, oldIDs); err != nil {
-				return fmt.Errorf("fence changed old automatic incoming groups: %w", err)
-			}
+			ORDER BY groups.id`, bun.List(replacement.changedOldAutomatic)).Scan(ctx, &oldIDs); err != nil {
+			return fmt.Errorf("select changed old automatic incoming groups: %w", err)
 		}
-		previousPipelineTargets, err := readScanPipelineGroupingTargets(ctx, tx)
-		if err != nil {
-			return err
+		if err := RequestIncomingMatchingReconciliationWith(ctx, tx, oldIDs); err != nil {
+			return fmt.Errorf("fence changed old automatic incoming groups: %w", err)
 		}
-		if _, err := tx.NewRaw(`DELETE FROM incoming_group WHERE id IS NOT NULL`).Exec(ctx); err != nil {
-			return fmt.Errorf("replace incoming groups: %w", err)
-		}
-		for _, group := range next {
-			// A manual correction may legitimately retain only unready members,
-			// for example after splitting the ready part away from a group whose
-			// remaining files lost their analysis. Such a group still needs its
-			// identity and unready membership; everything else requires a ready
-			// member.
-			unreadyOnly := group.Manual && len(group.UnreadyMembers) > 0
-			if group.ID == uuid.Nil || (len(group.Members) == 0 && !unreadyOnly) {
-				return fmt.Errorf("computed incoming group is invalid")
-			}
-			if err := insertIncomingGroupingGroup(ctx, tx, group); err != nil {
-				return err
-			}
-		}
-		if err := requestChangedAutomaticIncomingGroupsWith(ctx, tx, changedAutomatic); err != nil {
-			return fmt.Errorf("request changed automatic incoming groups: %w", err)
-		}
-		if err := recordScanPipelineGroupingTargets(ctx, tx, previousPipelineTargets); err != nil {
-			return err
-		}
-		if _, err := tx.NewRaw(`UPDATE incoming_grouping_state SET revision=revision+1, needs_refresh=false, updated_at=now() WHERE singleton=true AND revision=?`, state.Revision).Exec(ctx); err != nil {
-			return fmt.Errorf("advance incoming grouping state: %w", err)
-		}
-		return completeScanPipelineGrouping(ctx, tx)
-	})
+	}
+	previousPipelineTargets, err := readScanPipelineGroupingTargets(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.NewRaw(`DELETE FROM incoming_group WHERE id IS NOT NULL`).Exec(ctx); err != nil {
+		return fmt.Errorf("replace incoming groups: %w", err)
+	}
+	if err := replacement.rows.insert(ctx, tx); err != nil {
+		return err
+	}
+	if err := requestChangedAutomaticIncomingGroupsWith(ctx, tx, replacement.changedAutomatic); err != nil {
+		return fmt.Errorf("request changed automatic incoming groups: %w", err)
+	}
+	if err := recordScanPipelineGroupingTargets(ctx, tx, previousPipelineTargets); err != nil {
+		return err
+	}
+	result, err := tx.NewRaw(`UPDATE incoming_grouping_state SET revision=revision+1, needs_refresh=false, updated_at=now() WHERE singleton=true AND revision=?`, revision).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("advance incoming grouping state: %w", err)
+	}
+	if err := requireRowsAffected(result, 1, "advance incoming grouping state"); err != nil {
+		return err
+	}
+	return completeScanPipelineGrouping(ctx, tx)
 }
 
 func incomingGroupReadinessChanged(previous, next IncomingGroupingGroup) bool {
@@ -586,20 +649,14 @@ func lockCurrentIncomingSourceRows(ctx context.Context, tx bun.Tx) error {
 		table string
 		query string
 	}{
-		{table: "source_root", query: `SELECT id FROM source_root ORDER BY id`},
-		{table: "source_location", query: `SELECT id FROM source_location ORDER BY id`},
-		{table: "source_analysis_work", query: `SELECT id FROM source_analysis_work ORDER BY id`},
+		{table: "source_root", query: `SELECT id FROM source_root ORDER BY id FOR UPDATE`},
+		{table: "source_location", query: `SELECT id FROM source_location ORDER BY id FOR UPDATE`},
+		{table: "source_analysis_work", query: `SELECT id FROM source_analysis_work ORDER BY id FOR UPDATE`},
 	}
 	for _, item := range queries {
 		var ids []uuid.UUID
 		if err := tx.NewRaw(item.query).Scan(ctx, &ids); err != nil {
-			return fmt.Errorf("list %s for incoming grouping locks: %w", item.table, err)
-		}
-		for _, id := range ids {
-			var locked uuid.UUID
-			if err := tx.NewRaw(`SELECT id FROM `+item.table+` WHERE id=? FOR UPDATE`, id).Scan(ctx, &locked); err != nil {
-				return fmt.Errorf("lock %s for incoming grouping: %w", item.table, err)
-			}
+			return fmt.Errorf("lock %s for incoming grouping: %w", item.table, err)
 		}
 	}
 	return nil
@@ -690,34 +747,9 @@ func loadIncomingGroupingGroups(ctx context.Context, database bun.IDB) ([]Incomi
 }
 
 func insertIncomingGroupingGroup(ctx context.Context, tx bun.Tx, group IncomingGroupingGroup) error {
-	if len(group.Diagnostics) == 0 || string(group.Diagnostics) == "null" {
-		group.Diagnostics = json.RawMessage(`[]`)
+	rows, err := prepareIncomingGroupingRows([]IncomingGroupingGroup{group})
+	if err != nil {
+		return err
 	}
-	if _, err := tx.NewRaw(`INSERT INTO incoming_group(id, manual, revision, diagnostics) VALUES (?, ?, ?, ?::jsonb)`, group.ID, group.Manual, group.Revision, string(group.Diagnostics)).Exec(ctx); err != nil {
-		return fmt.Errorf("insert incoming group: %w", err)
-	}
-	members := append([]uuid.UUID(nil), group.Members...)
-	members = append(members, group.UnreadyMembers...)
-	sort.Slice(members, func(i, j int) bool { return members[i].String() < members[j].String() })
-	unready := make(map[uuid.UUID]bool, len(group.UnreadyMembers))
-	for _, member := range group.UnreadyMembers {
-		unready[member] = true
-	}
-	for i, member := range members {
-		if member == uuid.Nil || i > 0 && member == members[i-1] {
-			return fmt.Errorf("incoming group member identity is invalid")
-		}
-		if _, err := tx.NewRaw(`INSERT INTO incoming_group_member(group_id, variant_id, ready) VALUES (?, ?, ?)`, group.ID, member, !unready[member]).Exec(ctx); err != nil {
-			return fmt.Errorf("insert incoming group member: %w", err)
-		}
-	}
-	for _, location := range group.Locations {
-		if location.VariantID == uuid.Nil || location.RootID == uuid.Nil || location.WorkID == uuid.Nil || location.LocationID == uuid.Nil || location.ConfiguredPath == "" || location.InventoryPath == "" || location.RelativePath == "" {
-			return fmt.Errorf("incoming group location fence is invalid")
-		}
-		if _, err := tx.NewRaw(`INSERT INTO incoming_group_member_location(group_id, variant_id, source_root_id, work_id, location_id, configured_path, inventory_path, relative_path, size_bytes, mtime) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, group.ID, location.VariantID, location.RootID, location.WorkID, location.LocationID, location.ConfiguredPath, location.InventoryPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
-			return fmt.Errorf("insert incoming group location fence: %w", err)
-		}
-	}
-	return nil
+	return rows.insert(ctx, tx)
 }

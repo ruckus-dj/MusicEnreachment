@@ -119,8 +119,9 @@ func validSourceStep(step SourceStepName) bool {
 	return step == SourceStepSHA256 || step == SourceStepProbe || step == SourceStepFingerprint || step == SourceStepMetadata
 }
 
-// StoreSourceAnalysisWork records one current immutable work identity and its
-// steps atomically. A caller must use a new UUID after the file stat changes.
+// StoreSourceAnalysisWork seeds one immutable work identity and its steps for
+// fixtures. Runtime scan publication creates work and invalidates grouping
+// atomically instead.
 func (repository *SourceInventoryRepository) StoreSourceAnalysisWork(ctx context.Context, work *SourceAnalysisWork, steps []SourceAnalysisStepInput) error {
 	if work == nil || work.ID == uuid.Nil || work.LocationID == uuid.Nil || work.SourceRootID == uuid.Nil || work.SizeBytes < 0 || work.Mtime.IsZero() || work.ConfiguredPath == "" || work.InventoryPath == "" || work.RelativePath == "" || work.OriginScanOperationID == uuid.Nil {
 		return fmt.Errorf("store source analysis work: valid immutable identity is required")
@@ -332,13 +333,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 				if scanErr := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_variant WHERE id=? AND size_bytes=? AND ffprobe_version=? AND ffprobe_json=?::jsonb AND observed_tags=?::jsonb AND analysis_policy_version=? AND inspected_at=? AND applied_operation_id=? AND audio_stream_count=?)`, id, apply.SizeBytes, apply.FFProbeVersion, apply.FFProbeJSON, apply.ObservedTags, apply.AnalysisPolicy, apply.InspectedAt, apply.OperationID, apply.AudioStreamCount).Scan(ctx, &matches); scanErr == nil && matches {
 					result = new(SourceMediaVariant)
 					if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, id).Scan(ctx, result); err == nil {
-						if err := updateSourceLocationProbeStatus(ctx, tx, locked.Location.ID, apply.AudioStreamCount); err != nil {
-							return fmt.Errorf("apply source probe: persist location probe status: %w", err)
-						}
-						if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
-							return fmt.Errorf("apply source probe: %w", err)
-						}
-						return nil
+						return repairReplayedSourceProbe(ctx, tx, locked, apply.AudioStreamCount)
 					}
 				}
 			}
@@ -525,6 +520,7 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 	if apply.CoverError != "" && (!apply.CoverObserved || len(apply.CoverData) != 0) {
 		return nil, fmt.Errorf("apply source metadata: cover error requires an observed cover without stored bytes")
 	}
+	result := prepareSourceMetadataResult(apply)
 	var selected *SourceMetadataResult
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
@@ -546,7 +542,7 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 							AND cover_observed=? AND cover_data IS NOT DISTINCT FROM ? AND cover_mime IS NOT DISTINCT FROM ?
 							AND cover_error IS NOT DISTINCT FROM ? AND properties IS NOT DISTINCT FROM ?::jsonb
 							AND observed_at=? AND applied_operation_id=?
-						)`, selected.ID, apply.ObservedTags, apply.Provenance, apply.CoverObserved, nullableBytes(apply.CoverData), nullableMetadataString(apply.CoverMIME), nullableMetadataString(apply.CoverError), nullableJSON(apply.Properties), apply.ObservedAt.UTC().Truncate(time.Microsecond), apply.OperationID).Scan(ctx, &sameResult); err != nil {
+						)`, selected.ID, apply.ObservedTags, apply.Provenance, apply.CoverObserved, nullableBytes(apply.CoverData), nullableMetadataString(apply.CoverMIME), nullableMetadataString(apply.CoverError), nullableJSON(apply.Properties), result.ObservedAt, apply.OperationID).Scan(ctx, &sameResult); err != nil {
 					return fmt.Errorf("apply source metadata: validate replay: %w", err)
 				}
 				if !sameResult {
@@ -572,28 +568,7 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 				return fmt.Errorf("apply source metadata: read SHA identity: %w", err)
 			}
 		}
-		observedAt := apply.ObservedAt.UTC().Truncate(time.Microsecond)
-		resultID := uuid.New()
-		var coverMIME *string
-		var coverError *string
-		if apply.CoverError != "" {
-			value := apply.CoverError
-			coverError = &value
-		}
-		var coverSHA256 []byte
-		var coverSize *int64
-		if len(apply.CoverData) > 0 {
-			mime := apply.CoverMIME
-			coverMIME = &mime
-			digest := sha256.Sum256(apply.CoverData)
-			coverSHA256 = digest[:]
-			size := int64(len(apply.CoverData))
-			coverSize = &size
-		}
-		result := &SourceMetadataResult{ID: resultID, SourceSHA256: digest, ObservedTags: apply.ObservedTags, Provenance: apply.Provenance,
-			TagEncoding:   detectSourceTagEncoding(apply.ObservedTags),
-			CoverObserved: apply.CoverObserved, CoverError: coverError, CoverData: append([]byte(nil), apply.CoverData...), CoverMIME: coverMIME, CoverSHA256: coverSHA256, CoverSizeBytes: coverSize,
-			Properties: apply.Properties, ObservedAt: observedAt, WinningResultID: resultID, AppliedOperationID: apply.OperationID}
+		result.SourceSHA256 = digest
 		previousID := locked.Step.SuccessMetadataResultID
 		if len(digest) == 32 {
 			// Stable conflict arbitration prioritizes captures that inspected cover
@@ -623,7 +598,7 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 			return fmt.Errorf("apply source metadata: %w", err)
 		}
 		var shared incomingSharedAnalysisResults
-		if len(digest) == 32 && selected.WinningResultID == resultID {
+		if len(digest) == 32 && selected.WinningResultID == result.ID {
 			shared.metadata = &selected.ID
 		}
 		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
@@ -635,6 +610,31 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 		return nil, err
 	}
 	return selected, nil
+}
+
+// Work on the captured tag bytes and artwork does not need the mutation gate.
+func prepareSourceMetadataResult(apply SourceMetadataApply) *SourceMetadataResult {
+	id := uuid.New()
+	result := &SourceMetadataResult{
+		ID: id, ObservedTags: apply.ObservedTags, Provenance: apply.Provenance,
+		TagEncoding: detectSourceTagEncoding(apply.ObservedTags), CoverObserved: apply.CoverObserved,
+		Properties: apply.Properties,
+		ObservedAt: apply.ObservedAt.UTC().Truncate(time.Microsecond), WinningResultID: id, AppliedOperationID: apply.OperationID,
+	}
+	if apply.CoverError != "" {
+		message := apply.CoverError
+		result.CoverError = &message
+	}
+	if len(apply.CoverData) != 0 {
+		result.CoverData = append([]byte(nil), apply.CoverData...)
+		digest := sha256.Sum256(result.CoverData)
+		size := int64(len(result.CoverData))
+		mime := apply.CoverMIME
+		result.CoverMIME = &mime
+		result.CoverSHA256 = digest[:]
+		result.CoverSizeBytes = &size
+	}
+	return result
 }
 
 func nullableJSON(value json.RawMessage) any {
@@ -748,13 +748,7 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 		}
 		if err := checkSourceStepApplyFence(locked, capturedStepAttempt); err != nil {
 			if locked.Step.State == "succeeded" && locked.Step.StepAttempt == capturedStepAttempt && sameUUID(locked.Step.LastOperationID, claim.OperationID) && sameUUID(locked.Step.SuccessProbeVariantID, resultID) {
-				if err := updateSourceLocationProbeStatus(ctx, tx, locked.Location.ID, *selected.AudioStreamCount); err != nil {
-					return fmt.Errorf("reuse source probe: persist location probe status: %w", err)
-				}
-				if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
-					return fmt.Errorf("reuse source probe: %w", err)
-				}
-				return nil
+				return repairReplayedSourceProbe(ctx, tx, locked, *selected.AudioStreamCount)
 			}
 			return fmt.Errorf("reuse source probe: %w", ErrSourceAnalysisStale)
 		}
@@ -1019,6 +1013,21 @@ func probeStatus(audioStreamCount int) string {
 func updateSourceLocationProbeStatus(ctx context.Context, tx bun.IDB, locationID uuid.UUID, audioStreamCount int) error {
 	_, err := tx.NewRaw(`UPDATE source_location SET probe_status=?,safe_error=NULL,updated_at=now() WHERE id=?`, probeStatus(audioStreamCount), locationID).Exec(ctx)
 	return err
+}
+
+func repairReplayedSourceProbe(ctx context.Context, tx bun.Tx, locked *lockedSourceStep, audioStreamCount int) error {
+	if err := updateSourceLocationProbeStatus(ctx, tx, locked.Location.ID, audioStreamCount); err != nil {
+		return fmt.Errorf("repair replayed source probe status: %w", err)
+	}
+	if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
+		return fmt.Errorf("repair replayed source probe: %w", err)
+	}
+	// No-audio status participates in folder readiness, even when the
+	// selected probe result itself hasn't changed.
+	if (locked.Location.ProbeStatus == SourceProbeStatusNoAudio) != (audioStreamCount == 0) {
+		return invalidateIncomingGroupingForLocations(ctx, tx, locked.Location.ID)
+	}
+	return nil
 }
 
 func sameFingerprintResult(left *SourceFingerprintResult, right SourceFingerprintResult) bool {

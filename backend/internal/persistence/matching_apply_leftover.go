@@ -160,7 +160,7 @@ func persistFrozenMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, snapshot
 	}
 	// The applied group lost members and the new manual group has not yet been
 	// through the grouping projection. Recompute both revisions on the next read.
-	if _, err := tx.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=true, updated_at=now() WHERE singleton=true`).Exec(ctx); err != nil {
+	if err := markIncomingGroupingStale(ctx, tx); err != nil {
 		return fmt.Errorf("persist matching leftover group: mark grouping stale: %w", err)
 	}
 	return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)

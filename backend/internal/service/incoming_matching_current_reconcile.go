@@ -21,7 +21,6 @@ type incomingMatchingCurrentRequestRepository interface {
 
 type incomingMatchingPipelineObserver interface {
 	ObserveScanPipelineMatchingBlock(context.Context, uuid.UUID, int64) error
-	AcknowledgeScanPipelineMatchingManual(context.Context, uuid.UUID, int64) error
 }
 
 type incomingMatchingObsoleteQuiescer interface {

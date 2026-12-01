@@ -229,6 +229,11 @@ func TestPersistFrozenMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
 	fixture := seedLeftoverTestGroup(t, ctx, db, true, true)
+	repository := NewIncomingGroupingRepository(db)
+	before, err := repository.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return persistFrozenMatchingLeftoverGroup(ctx, tx, fixture.snapshot(t))
@@ -296,9 +301,9 @@ func TestPersistFrozenMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t
 		t.Fatalf("review matching authority = %+v; want manual revision 1", authority)
 	}
 
-	state, err := NewIncomingGroupingRepository(db).State(ctx)
-	if err != nil || !state.NeedsRefresh {
-		t.Fatalf("grouping state after detach = %+v, %v; want needs_refresh", state, err)
+	state, err := repository.State(ctx)
+	if err != nil || !state.NeedsRefresh || state.Revision != before.Revision+1 {
+		t.Fatalf("grouping state after detach = %+v, %v; want dirty revision %d", state, err, before.Revision+1)
 	}
 	var wakeCount int
 	if err := db.NewRaw(`SELECT count(*) FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &wakeCount); err != nil || wakeCount != 1 {

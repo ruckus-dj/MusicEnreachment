@@ -192,6 +192,30 @@ func TestSourceAnalysisInputPreparerDoesNotReuseReadyArtifactAfterSourceChanges(
 	}
 }
 
+func TestSourceAnalysisInputPreparerRejectsInvalidatedWorkBeforeFileIO(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	invalidatedAt := time.Now().UTC()
+	fixture.work.InvalidatedAt = &invalidatedAt
+	if _, err := fixture.preparer.Prepare(context.Background(), fixture.fence); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("Prepare invalidated work error = %v, want ErrSourceAnalysisStale", err)
+	}
+	if fixture.source.borrowCount != 0 || fixture.artifacts.acquireCalls != 0 || fixture.artifacts.readyCalls != 0 {
+		t.Fatalf("invalidated work performed IO: borrows=%d acquire=%d ready=%d", fixture.source.borrowCount, fixture.artifacts.acquireCalls, fixture.artifacts.readyCalls)
+	}
+}
+
+func TestSourceAnalysisInputPreparerRejectsNonCurrentWorkBeforeFileIO(t *testing.T) {
+	fixture := newInputPreparerFixture(t, nil)
+	successor := uuid.New()
+	fixture.work.CurrentLocationID = &successor
+	if _, err := fixture.preparer.Prepare(context.Background(), fixture.fence); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("Prepare non-current work error = %v, want ErrSourceAnalysisStale", err)
+	}
+	if fixture.source.borrowCount != 0 || fixture.artifacts.acquireCalls != 0 || fixture.artifacts.readyCalls != 0 {
+		t.Fatalf("non-current work performed IO: borrows=%d acquire=%d ready=%d", fixture.source.borrowCount, fixture.artifacts.acquireCalls, fixture.artifacts.readyCalls)
+	}
+}
+
 func TestSourceAnalysisInputPreparerUsesExecutionModeInsteadOfCurrentRootMode(t *testing.T) {
 	fixture := newInputPreparerFixture(t, nil)
 	// The current root is staged, but this already-running execution was pinned
@@ -605,7 +629,7 @@ func newInputPreparerFixture(t *testing.T, wrap func(sourcefs.OutputFile) source
 	}
 	rootID, workID, locationID := uuid.New(), uuid.New(), uuid.New()
 	inventoryPath := sourcePath
-	work := &persistence.SourceAnalysisWork{ID: workID, LocationID: locationID, SourceRootID: rootID, ConfiguredPath: sourcePath,
+	work := &persistence.SourceAnalysisWork{ID: workID, LocationID: locationID, CurrentLocationID: &locationID, SourceRootID: rootID, ConfiguredPath: sourcePath,
 		InventoryPath: sourcePath, RelativePath: "audio.bin", SizeBytes: info.Size(), Mtime: info.ModTime()}
 	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: work.RelativePath, SizeBytes: info.Size(), Mtime: info.ModTime()}
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: sourcePath, InventoryPath: &inventoryPath, ProcessingMode: "staged"}
@@ -644,6 +668,10 @@ func (repository *inputPreparerRepository) GetNormalizedSourceAnalysisWork(conte
 }
 func (repository *inputPreparerRepository) GetSourceRoot(context.Context, uuid.UUID) (*persistence.SourceRoot, error) {
 	return repository.root, nil
+}
+
+func (repository *inputPreparerRepository) GetSourceAnalysisInputSnapshot(context.Context, uuid.UUID) (*persistence.SourceAnalysisWork, *persistence.SourceLocation, *persistence.SourceRoot, error) {
+	return repository.work, repository.location, repository.root, nil
 }
 
 type inputArtifactRepository struct {

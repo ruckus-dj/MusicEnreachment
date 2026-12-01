@@ -130,43 +130,10 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 	}
 	var result AutomaticLocalFallbackResult
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("apply automatic Local fallback: lock output admission gate: %w", err)
-		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("apply automatic Local fallback: lock source mutation gate: %w", err)
-		}
-		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
-			return fmt.Errorf("apply automatic Local fallback: lock settings gate: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return fmt.Errorf("apply automatic Local fallback: lock MusicBrainz configuration: %w", err)
-		}
-		var sourceID uuid.UUID
-		if err := tx.NewRaw(`SELECT source.id FROM matching_run run JOIN provider_source source ON source.id=run.provider_source_id
-			WHERE run.id=? AND source.configuration_identity=run.provider_configuration_identity
-			FOR UPDATE OF source`, commit.OutageRunID).Scan(ctx, &sourceID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrIncomingMatchConflict
-			}
-			return fmt.Errorf("apply automatic Local fallback: lock outage provider source: %w", err)
-		}
-		generation, err := lockAutomaticLocalFallbackGeneration(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration)
+		generation, err := lockAutomaticLocalFallbackEvidence(ctx, tx, "apply automatic Local fallback",
+			commit.GroupID, commit.OutageRunID, commit.ObservedRequestGeneration)
 		if err != nil {
 			return err
-		}
-		if generation.CurrentRunID == nil || *generation.CurrentRunID != commit.OutageRunID {
-			return fmt.Errorf("apply automatic Local fallback: current run is not the observed outage: %w", ErrIncomingMatchConflict)
-		}
-		// The pending generation must still be the dedicated generation written
-		// by the outage failure, not a later independent request. The marker and
-		// the original-admission-generation relation are both required.
-		outageRunID, err := currentMatchingMusicBrainzOutageFallback(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration)
-		if err != nil {
-			return err
-		}
-		if outageRunID == uuid.Nil || outageRunID != commit.OutageRunID {
-			return fmt.Errorf("apply automatic Local fallback: MusicBrainz outage evidence changed: %w", ErrIncomingMatchConflict)
 		}
 		groupRevision, authorityRevision, err := automaticLocalFallbackTargetRevisions(commit.LayoutTarget)
 		if err != nil {
@@ -288,17 +255,17 @@ type automaticLocalFallbackGeneration struct {
 
 // lockAutomaticLocalFallbackGeneration requires the exact observed request to
 // still be current. A concurrent later request is not silently absorbed.
-func lockAutomaticLocalFallbackGeneration(ctx context.Context, tx bun.Tx, groupID uuid.UUID, observedGeneration int64) (automaticLocalFallbackGeneration, error) {
+func lockAutomaticLocalFallbackGeneration(ctx context.Context, tx bun.Tx, operation string, groupID uuid.UUID, observedGeneration int64) (automaticLocalFallbackGeneration, error) {
 	var generation automaticLocalFallbackGeneration
 	if err := tx.NewRaw(`SELECT high_water,requested_generation,reconciled_generation,current_run_id
 		FROM incoming_matching_generation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &generation); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return generation, fmt.Errorf("apply automatic Local fallback: request generation is missing: %w", ErrIncomingMatchConflict)
+			return generation, fmt.Errorf("%s: request generation is missing: %w", operation, ErrIncomingMatchConflict)
 		}
-		return generation, fmt.Errorf("apply automatic Local fallback: read request generation: %w", err)
+		return generation, fmt.Errorf("%s: read request generation: %w", operation, err)
 	}
 	if generation.RequestedGeneration != observedGeneration || generation.ReconciledGeneration > generation.RequestedGeneration {
-		return generation, fmt.Errorf("apply automatic Local fallback: observed request generation changed: %w", ErrIncomingMatchConflict)
+		return generation, fmt.Errorf("%s: observed request generation changed: %w", operation, ErrIncomingMatchConflict)
 	}
 	return generation, nil
 }

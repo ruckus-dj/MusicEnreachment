@@ -19,22 +19,29 @@ type matchingLocalLayoutStageRepository struct {
 	hydrateCalls int
 }
 
-func (repository *matchingLocalLayoutStageRepository) ListMatchingLocalSelectionHeaders(context.Context) (persistence.MatchingLocalSelectionCatalog, error) {
-	return repository.headers, nil
-}
-
-func (repository *matchingLocalLayoutStageRepository) HydrateMatchingLocalSelection(_ context.Context, releaseIDs []uuid.UUID) (persistence.MatchingLocalSelectionSnapshot, error) {
+func (repository *matchingLocalLayoutStageRepository) ReadMatchingLocalSelection(
+	_ context.Context, selectReleases func([]persistence.MatchingLocalSelectionHeader) ([]uuid.UUID, error),
+) (persistence.MatchingLocalSelection, error) {
+	releaseIDs, err := selectReleases(repository.headers.Headers)
+	if err != nil {
+		return persistence.MatchingLocalSelection{}, err
+	}
+	result := persistence.MatchingLocalSelection{HeaderDigest: repository.headers.Digest}
+	if len(releaseIDs) == 0 {
+		return result, nil
+	}
 	repository.hydrateCalls++
 	repository.hydrated = append([]uuid.UUID(nil), releaseIDs...)
 	releases := make([]persistence.MatchingRelease, 0, len(releaseIDs))
 	for _, releaseID := range releaseIDs {
 		release, ok := repository.layouts[releaseID]
 		if !ok {
-			return persistence.MatchingLocalSelectionSnapshot{}, fmt.Errorf("unexpected Local hydration of %s", releaseID)
+			return persistence.MatchingLocalSelection{}, fmt.Errorf("unexpected Local hydration of %s", releaseID)
 		}
 		releases = append(releases, release)
 	}
-	return persistence.MatchingLocalSelectionSnapshot{Releases: releases, Digest: repository.digest}, nil
+	result.Layouts = persistence.MatchingLocalSelectionSnapshot{Releases: releases, Digest: repository.digest}
+	return result, nil
 }
 
 func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist(t *testing.T) {
