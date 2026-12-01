@@ -23,6 +23,12 @@ func (PublicationReconciliationDispatchArgs) Kind() string {
 	return PublicationReconciliationDispatchJobKind
 }
 
+// InsertOpts keeps the periodic dispatcher off the publication worker. The
+// reconciliation deliveries it admits still run in the publication pool.
+func (PublicationReconciliationDispatchArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: PipelineDispatchQueue}
+}
+
 type publicationReconciliationDispatcher interface {
 	DispatchPendingPublicationReconciliations(context.Context) error
 }

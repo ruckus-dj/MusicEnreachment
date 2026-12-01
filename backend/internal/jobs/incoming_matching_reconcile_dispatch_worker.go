@@ -14,6 +14,12 @@ func (IncomingMatchingReconcileDispatchArgs) Kind() string {
 	return IncomingMatchingReconcileDispatchJobKind
 }
 
+// InsertOpts keeps the periodic dispatcher off every processing pool. It only
+// turns durable outbox events into deliveries.
+func (IncomingMatchingReconcileDispatchArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: PipelineDispatchQueue}
+}
+
 type incomingMatchingReconcileDispatcher interface {
 	DispatchPendingMatchingReconciliations(context.Context) error
 }

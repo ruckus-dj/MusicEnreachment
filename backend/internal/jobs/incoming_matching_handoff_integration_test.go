@@ -66,11 +66,12 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 	}
 	inserter := newMatchingHandoffInserter(t, fixture.database)
 	groups := service.NewIncomingGroups(grouping)
+	groupingPool := NewIncomingGroupingPool(groups.RefreshIfNeeded)
 	factory := service.NewProviderFactory(fixture.registry, nil, nil, nil, nil)
 	cache := persistence.NewProviderCacheRepository(fixture.database)
 	provider := service.NewProviderFetchService(fixture.registry, factory, cache)
 	reconcile := service.NewIncomingMatchingReconciliation(
-		groups,
+		groupingPool,
 		grouping,
 		provider,
 		fixture.setup,
@@ -103,9 +104,6 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 
 	drained := make(chan struct{}, 1)
 	drain := func(ctx context.Context) error {
-		if err := groups.RefreshIfNeeded(ctx); err != nil {
-			return err
-		}
 		if err := fixture.inventory.DispatchNewMatchingReconciliations(ctx, inserter); err != nil {
 			return err
 		}
@@ -115,7 +113,7 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 		}
 		return nil
 	}
-	stopHandoff := startMatchingHandoffForTest(t, ctx, fixture.databaseURL, drain)
+	stopHandoff := startMatchingHandoffForTest(t, ctx, fixture.databaseURL, groupingPool, drain)
 	waitMatchingHandoff(t, ctx, drained, "initial handoff")
 	awaitIncomingMatchingReconcileEventDone(t, ctx, fixture.inventory, eventID)
 	waitMatchingHandoff(t, ctx, matchingStarted, "first folder to start matching")
@@ -136,14 +134,14 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 	if err != nil || original.RegisteredJobID == nil {
 		t.Fatalf("read completed source event = %+v, %v", original, err)
 	}
-	// Restart the listener so its initial clean drain cannot be confused
-	// with a notification left over from the first grouping commit.
+	// Restart only the handoff for a clean replay. No new work is submitted in
+	// this phase; the already-completed event must retain its old delivery.
 	stopHandoff()
 	select {
 	case <-drained:
 	default:
 	}
-	startMatchingHandoffForTest(t, ctx, fixture.databaseURL, drain)
+	startMatchingHandoffForTest(t, ctx, fixture.databaseURL, NewIncomingGroupingPool(groups.RefreshIfNeeded), drain)
 	waitMatchingHandoff(t, ctx, drained, "clean restart handoff")
 	readCounts := func() (persistence.IncomingGroupingState, int) {
 		t.Helper()
@@ -193,12 +191,13 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 		ID: uuid.New(), Revision: "stale-grouping-pass", Members: []uuid.UUID{uuid.New()},
 	}
 	computing, releaseCompute := make(chan struct{}), make(chan struct{})
-	firstGrouped, releaseHandoff := make(chan struct{}), make(chan struct{})
+	firstDispatch, releaseDispatch := make(chan struct{}), make(chan struct{})
+	grouped := make(chan int64, 8)
 	passes := make(chan struct{}, 8)
 	var refreshes atomic.Int32
 	var staleSeenInFreshPass atomic.Bool
 	drainedOnce := false
-	startMatchingHandoffForTest(t, ctx, testpostgres.URL(t, db), func(ctx context.Context) error {
+	pool := NewIncomingGroupingPool(func(ctx context.Context) error {
 		err := grouping.RefreshIfNeeded(ctx, func(_ []persistence.IncomingGroupingCapture, current []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
 			call := refreshes.Add(1)
 			if call == 1 {
@@ -223,11 +222,24 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 		if err != nil {
 			return err
 		}
+		state, err := grouping.State(ctx)
+		if err != nil {
+			return err
+		}
+		if !state.NeedsRefresh {
+			select {
+			case grouped <- state.Revision:
+			default:
+			}
+		}
+		return nil
+	})
+	startMatchingHandoffForTest(t, ctx, testpostgres.URL(t, db), pool, func(ctx context.Context) error {
 		if !drainedOnce {
 			drainedOnce = true
-			close(firstGrouped)
+			close(firstDispatch)
 			select {
-			case <-releaseHandoff:
+			case <-releaseDispatch:
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -270,25 +282,38 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 		t.Fatalf("grouping computations before release = %d; want the blocked first pass only", got)
 	}
 	close(releaseCompute)
-	waitMatchingHandoff(t, ctx, firstGrouped, "first grouping commit")
+	waitMatchingHandoff(t, ctx, firstDispatch, "first dispatch after grouping commit")
 	if got := refreshes.Load(); got < 2 {
 		t.Fatalf("grouping computations after revision mismatch = %d; want a fresh recompute", got)
 	}
 	if staleSeenInFreshPass.Load() {
 		t.Fatal("the stale computation was visible to the fresh recompute; the lost CAS was not fully discarded")
 	}
-	close(releaseHandoff)
+	if err := invalidate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Dispatch is still blocked. A new commit must wake grouping and publish
+	// the next revision without waiting for that earlier dispatch slot.
+	wantRevision := dirty.Revision + 3 // first refresh, new invalidation, second refresh
+	for revision := int64(0); revision < wantRevision; {
+		select {
+		case revision = <-grouped:
+		case <-ctx.Done():
+			t.Fatalf("grouping did not reach revision %d with dispatch blocked: %v", wantRevision, ctx.Err())
+		}
+	}
+	close(releaseDispatch)
 	waitMatchingHandoff(t, ctx, passes, "first drain to finish")
-	waitMatchingHandoff(t, ctx, passes, "new signal to trigger another drain")
+	waitMatchingHandoff(t, ctx, passes, "second grouping commit to trigger another drain")
 	state, err := grouping.State(ctx)
-	if err != nil || state.NeedsRefresh || state.Revision != dirty.Revision+1 {
-		t.Fatalf("new signal state = %+v, %v; want clean revision %d", state, err, dirty.Revision+1)
+	if err != nil || state.NeedsRefresh || state.Revision != wantRevision {
+		t.Fatalf("new signal state = %+v, %v; want clean revision %d", state, err, wantRevision)
 	}
 	if groups, err := grouping.List(ctx); err != nil || len(groups) != 0 {
 		t.Fatalf("groups after the fresh recompute = %+v, %v; want the stale result discarded", groups, err)
 	}
 	if jobs := countMatchingHandoffJobs(t, ctx, db); jobs != 1 {
-		t.Fatalf("River reconciliation deliveries = %d; want one for both invalidations", jobs)
+		t.Fatalf("River reconciliation deliveries = %d; want one for coalesced invalidations", jobs)
 	}
 
 	readCounts := func() (persistence.IncomingGroupingState, int) {
@@ -330,7 +355,7 @@ func countMatchingHandoffJobs(t *testing.T, ctx context.Context, db *bun.DB) int
 	return count
 }
 
-func startMatchingHandoffForTest(t *testing.T, ctx context.Context, databaseURL string, drain func(context.Context) error) func() {
+func startMatchingHandoffForTest(t *testing.T, ctx context.Context, databaseURL string, pool *IncomingGroupingPool, drain func(context.Context) error) func() {
 	t.Helper()
 	config, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
@@ -345,7 +370,7 @@ func startMatchingHandoffForTest(t *testing.T, ctx context.Context, databaseURL 
 	t.Cleanup(stop)
 	go func() {
 		defer close(done)
-		RunIncomingMatchingHandoff(listenerCtx, config, drain, slog.Default())
+		RunIncomingMatchingHandoff(listenerCtx, config, pool, drain, slog.Default())
 	}()
 	return stop
 }

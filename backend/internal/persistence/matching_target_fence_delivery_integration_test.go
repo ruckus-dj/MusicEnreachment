@@ -251,14 +251,18 @@ func TestMatchingEvaluationRetryAdvancesDeliveryWithoutChangingTargetGenerationP
 	}
 
 	client := openScanEnqueueRiver(t, db)
-	retried, err := repository.RetryMatchingEvaluationOperationAndEnqueue(ctx, fixture.runID, client,
-		persistence.MatchingEvaluationWakeArgs{OperationID: fixture.runID}, nil)
+	operations := service.NewOperationsWithRiver(repository, client)
+	retried, err := operations.Retry(ctx, fixture.runID)
 	if err != nil {
 		t.Fatalf("retry failed matching evaluation: %v", err)
 	}
 	if retried == nil || retried.State != "queued" || retried.Stage != "retry:evaluation_failed" ||
 		retried.Attempt != before.Attempt+1 || retried.RiverJobID == nil || *retried.RiverJobID == before.CurrentJobID {
 		t.Fatalf("retried operation = %+v; want queued retry with the next attempt and delivery", retried)
+	}
+	job, err := client.JobGet(ctx, *retried.RiverJobID)
+	if err != nil || job.Queue != persistence.MatchingLocalQueue {
+		t.Fatalf("retry River job = %+v, %v; want queue %q", job, err, persistence.MatchingLocalQueue)
 	}
 
 	var after struct {

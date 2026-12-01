@@ -60,7 +60,6 @@ type analysisConsumerHandle struct {
 
 type incomingMatchingReconcileDispatcher struct {
 	repository      *persistence.SourceInventoryRepository
-	groups          *service.IncomingGroups
 	matchingRuntime *persistence.SetupManagerRepository
 	river           persistence.RiverInserter
 	logger          *slog.Logger
@@ -95,10 +94,7 @@ func (dispatcher incomingMatchingReconcileDispatcher) DispatchPendingMatchingRec
 	return dispatcher.repository.DispatchPendingMatchingReconciliations(ctx, dispatcher.river, dispatcher.logger)
 }
 
-func (dispatcher incomingMatchingReconcileDispatcher) handoff(ctx context.Context) error {
-	if err := dispatcher.groups.RefreshIfNeeded(ctx); err != nil {
-		return fmt.Errorf("refresh incoming grouping: %w", err)
-	}
+func (dispatcher incomingMatchingReconcileDispatcher) dispatchNew(ctx context.Context) error {
 	return dispatcher.repository.DispatchNewMatchingReconciliations(ctx, dispatcher.river)
 }
 
@@ -220,6 +216,8 @@ func Run(ctx context.Context, config Config) error {
 	if err := incomingGroups.RefreshIfNeeded(ctx); err != nil {
 		return fmt.Errorf("recover incoming groups: %w", err)
 	}
+	groupingPool := jobs.NewIncomingGroupingPool(incomingGroups.RefreshIfNeeded)
+	incomingGroups = incomingGroups.WithScheduledRefresh(groupingPool.RefreshIfNeeded)
 	sourceAnalysis := service.NewSourceAnalysisOperations(
 		analysisWorkerRepository{SetupManagerRepository: setupManagerRepository, SourceInventoryRepository: sourceInventory},
 		registry, registry, platform, riverSlot,
@@ -229,7 +227,7 @@ func Run(ctx context.Context, config Config) error {
 	genreCatalog.WithOperations(operationService)
 	providerFetch := service.NewProviderFetchService(registry, providerFactory, persistence.NewProviderCacheRepository(db)).WithDurableOperations(setupManagerRepository, riverSlot)
 	matchingReconcileDispatcher := incomingMatchingReconcileDispatcher{
-		repository: sourceInventory, groups: incomingGroups, matchingRuntime: setupManagerRepository,
+		repository: sourceInventory, matchingRuntime: setupManagerRepository,
 		river: riverSlot, logger: logger,
 	}
 	incomingMatchingReconciliation := service.NewIncomingMatchingReconciliation(
@@ -421,15 +419,6 @@ func Run(ctx context.Context, config Config) error {
 		return fmt.Errorf("dispatch pending publication reconciliations: %w", err)
 	}
 
-	if err := riverClient.Start(ctx); err != nil {
-		return fmt.Errorf("start River: %w", err)
-	}
-	logger.InfoContext(ctx, "River started")
-	defer func() {
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = riverClient.Stop(shutdown)
-	}()
 	handoffContext, stopHandoff := context.WithCancel(ctx)
 	handoffDone := make(chan struct{})
 	defer func() {
@@ -441,9 +430,19 @@ func Run(ctx context.Context, config Config) error {
 		jobs.RunIncomingMatchingHandoff(
 			handoffContext,
 			riverListenerPool.Config().ConnConfig,
-			matchingReconcileDispatcher.handoff,
+			groupingPool,
+			matchingReconcileDispatcher.dispatchNew,
 			logger,
 		)
+	}()
+	if err := riverClient.Start(ctx); err != nil {
+		return fmt.Errorf("start River: %w", err)
+	}
+	logger.InfoContext(ctx, "River started")
+	defer func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = riverClient.Stop(shutdown)
 	}()
 	// Eligible staged artifacts are drained through the same fenced cleanup
 	// deliveries as the explicit endpoint. One bounded batch is admitted at

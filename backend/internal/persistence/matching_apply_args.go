@@ -15,4 +15,11 @@ type MatchingApplyOperationArgs struct {
 
 func (MatchingApplyOperationArgs) Kind() string { return MatchingApplyOperationKind }
 
+// InsertOpts routes every apply admission and retry to the local matching pool.
+// Applying a saved matching result does not produce audio, so it must not take
+// the publication worker.
+func (MatchingApplyOperationArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: MatchingLocalQueue}
+}
+
 var _ river.JobArgs = MatchingApplyOperationArgs{}

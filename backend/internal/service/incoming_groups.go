@@ -46,10 +46,20 @@ type IncomingGroupingAction struct {
 // IncomingGroups provides stateless previews and persisted refresh/confirmation.
 // Draft operations are always calculated from a caller's snapshot; this service
 // never writes page drafts.
-type IncomingGroups struct{ store incomingGroupingStore }
+type IncomingGroups struct {
+	store            incomingGroupingStore
+	scheduledRefresh func(context.Context) error
+}
 
 func NewIncomingGroups(store incomingGroupingStore) *IncomingGroups {
 	return &IncomingGroups{store: store}
+}
+
+// WithScheduledRefresh returns a copy that waits for the grouping worker
+// instead of recomputing a dirty snapshot inline. Explicit corrections still
+// use the store directly.
+func (groups *IncomingGroups) WithScheduledRefresh(refresh func(context.Context) error) *IncomingGroups {
+	return &IncomingGroups{store: groups.store, scheduledRefresh: refresh}
 }
 
 func (groups *IncomingGroups) Snapshot(ctx context.Context) (IncomingGroupingSnapshot, error) {
@@ -140,6 +150,9 @@ func computeIncomingGroups(captures []persistence.IncomingGroupingCapture, persi
 func (groups *IncomingGroups) RefreshIfNeeded(ctx context.Context) error {
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")
+	}
+	if groups.scheduledRefresh != nil {
+		return groups.scheduledRefresh(ctx)
 	}
 	return groups.store.RefreshIfNeeded(ctx, computeIncomingGroups)
 }

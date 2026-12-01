@@ -13,4 +13,13 @@ type TrackArgs struct {
 
 func (TrackArgs) Kind() string { return "publish_track_v1" }
 
+// Queue is the shared publication pool for track installations and publication
+// reconciliation. Both perform audio/output work, so they share one worker
+// limit instead of competing with matching or dispatch work.
+const Queue = "publication"
+
+func (TrackArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: Queue}
+}
+
 var _ river.JobArgs = TrackArgs{}

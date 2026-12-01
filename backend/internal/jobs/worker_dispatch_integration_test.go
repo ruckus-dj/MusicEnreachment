@@ -125,6 +125,10 @@ func TestInstallationWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		*retried.TargetInstallationID != *failed.TargetInstallationID || retried.RiverJobID == nil {
 		t.Fatalf("retry did not preserve operation target and advance attempt: %#v", retried)
 	}
+	retryJob, err := riverClient.JobGet(ctx, *retried.RiverJobID)
+	if err != nil || retryJob.Queue != service.ToolsOperationQueue {
+		t.Fatalf("installation retry job = %+v, %v; want queue %q", retryJob, err, service.ToolsOperationQueue)
+	}
 	awaitRiverCompletion(t, ctx, events, *retried.RiverJobID)
 	assertOperationState(t, ctx, repository, failed.ID, "succeeded")
 	retriedInstallation, err := repository.GetInstallation(ctx, *failed.TargetInstallationID)

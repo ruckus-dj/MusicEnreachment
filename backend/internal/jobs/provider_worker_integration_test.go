@@ -136,6 +136,20 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	// All supported operation kinds dispatch through the same persisted intent
 	// and production worker path; the adapter's captured raw body survives cache.
 	status.Store(http.StatusOK)
+	retried, err := service.NewOperationsWithRiver(repo, client).Retry(ctx, failed.ID)
+	if err != nil {
+		t.Fatalf("retry provider operation: %v", err)
+	}
+	if retried.RiverJobID == nil || *retried.RiverJobID == *failed.RiverJobID {
+		t.Fatalf("provider retry did not get a new delivery: %+v", retried)
+	}
+	retryJob, err := client.JobGet(ctx, *retried.RiverJobID)
+	if err != nil || retryJob.Queue != service.ProviderFetchQueue {
+		t.Fatalf("provider retry job = %+v, %v; want queue %q", retryJob, err, service.ProviderFetchQueue)
+	}
+	awaitRiverCompletion(t, ctx, events, *retried.RiverJobID)
+	assertOperationState(t, ctx, repo, retried.ID, "succeeded")
+
 	for _, tc := range []struct {
 		kind, input, wantRaw, entityKind, entityKey string
 	}{

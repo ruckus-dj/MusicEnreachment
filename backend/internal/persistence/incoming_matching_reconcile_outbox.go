@@ -40,6 +40,14 @@ type IncomingMatchingReconcileJobArgs struct {
 
 func (IncomingMatchingReconcileJobArgs) Kind() string { return IncomingMatchingReconcileJobKind }
 
+// InsertOpts routes event deliveries to the local matching pool. Its worker
+// performs the current-generation reconcile, fallback calculation, layout
+// apply, and settlement; that substantive matching must not occupy a
+// lightweight dispatch slot.
+func (IncomingMatchingReconcileJobArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: MatchingLocalQueue}
+}
+
 type IncomingMatchingReconcileEvent struct {
 	bun.BaseModel          `bun:"table:incoming_matching_reconcile_event"`
 	ID                     uuid.UUID  `bun:"id,pk,type:uuid"`
@@ -143,7 +151,7 @@ func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx
 						slog.String("event_id", event.ID.String()), slog.Int64("river_job_id", *event.RegisteredJobID))
 				}
 			}
-			result, err := client.InsertTx(ctx, tx.Tx, IncomingMatchingReconcileJobArgs{EventID: event.ID}, &river.InsertOpts{Queue: "matching", MaxAttempts: 20})
+			result, err := client.InsertTx(ctx, tx.Tx, IncomingMatchingReconcileJobArgs{EventID: event.ID}, &river.InsertOpts{MaxAttempts: 20})
 			if err != nil {
 				return fmt.Errorf("dispatch matching reconciliation event %s: %w", event.ID, err)
 			}

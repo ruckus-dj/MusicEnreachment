@@ -14,6 +14,12 @@ func (PublicationSourceCleanupDispatchArgs) Kind() string {
 	return PublicationSourceCleanupDispatchJobKind
 }
 
+// InsertOpts keeps the periodic dispatcher off every processing pool. Cleanup
+// deliveries it admits keep their existing route.
+func (PublicationSourceCleanupDispatchArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: PipelineDispatchQueue}
+}
+
 type publicationSourceCleanupRequestDispatcher interface {
 	DispatchPendingPublicationSourceCleanupRequests(context.Context) error
 }

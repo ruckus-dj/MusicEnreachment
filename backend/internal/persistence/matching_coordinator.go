@@ -36,6 +36,13 @@ type MatchingEvaluationWakeArgs struct {
 
 func (MatchingEvaluationWakeArgs) Kind() string { return "matching_evaluation_v1" }
 
+// InsertOpts routes provider-settled wakes and recovery replacements to the
+// same local matching pool as a matching start. The wake shares the kind but
+// not the producer's package.
+func (MatchingEvaluationWakeArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: MatchingLocalQueue}
+}
+
 // captureMatchingAdmissionMetadata captures deterministic per-member metadata.
 // A nil scope captures every raw member of the target groups. A non-nil scope
 // captures exactly those member IDs and still proves that no scoped member is

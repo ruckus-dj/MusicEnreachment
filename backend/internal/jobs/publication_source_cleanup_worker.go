@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -19,6 +20,12 @@ type PublicationSourceCleanupArgs struct {
 }
 
 func (PublicationSourceCleanupArgs) Kind() string { return PublicationSourceCleanupJobKind }
+
+// InsertOpts keeps this package's view of the shared cleanup kind on the same
+// maintenance queue as the persistence admission arguments.
+func (PublicationSourceCleanupArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: persistence.MaintenanceQueue}
+}
 
 type PublicationSourceCleanupExecutor interface {
 	ExecutePublicationSourceCleanupDelivery(context.Context, uuid.UUID, int64, int) (service.PublicationSourceCleanupRunOutcome, error)

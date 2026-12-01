@@ -22,6 +22,12 @@ func (SourceAnalysisArtifactCleanupJobArgs) Kind() string {
 	return SourceAnalysisArtifactCleanupJobKind
 }
 
+// InsertOpts routes artifact cleanup deliveries to the maintenance pool, which
+// also owns the other disk-reclaiming maintenance jobs.
+func (SourceAnalysisArtifactCleanupJobArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: persistence.MaintenanceQueue}
+}
+
 type SourceAnalysisArtifactCleanupRepository interface {
 	ListSourceAnalysisArtifactCleanupCandidates(context.Context, int) ([]persistence.SourceAnalysisArtifactCleanupCandidate, error)
 	AdmitSourceAnalysisArtifactCleanupWithArgsFactory(context.Context, []uuid.UUID, persistence.RiverInserter, func(uuid.UUID) river.JobArgs, *river.InsertOpts) (*persistence.Operation, error)

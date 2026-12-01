@@ -15,6 +15,12 @@ type SourceAnalysisPendingDispatchArgs struct{}
 
 func (SourceAnalysisPendingDispatchArgs) Kind() string { return SourceAnalysisPendingDispatchJobKind }
 
+// InsertOpts keeps the periodic dispatcher off the analysis pool: it only
+// admits recovery work and must not take a worker slot from analysis.
+func (SourceAnalysisPendingDispatchArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: PipelineDispatchQueue}
+}
+
 type sourceAnalysisPendingRootDispatcher interface {
 	DispatchPending(context.Context) error
 }

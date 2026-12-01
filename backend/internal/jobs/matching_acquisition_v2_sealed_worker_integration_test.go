@@ -127,10 +127,9 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	// matching does; no hand-written source rows or provider graph fixtures.
 	analysis := fixture.startWithMetadata(t, ctx)
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
-	// The analysis fixture's River client also consumes the default and matching
-	// queues. Stop it so it cannot claim the provider and matching deliveries this
-	// test drives manually below; the helper is graceful and idempotent, so the
-	// fixture's own cleanup stop and later listener-pool close remain safe.
+	// Stop the analysis fixture's River client so it cannot claim the provider
+	// and matching deliveries driven manually below. The helper is idempotent,
+	// so the fixture can still stop the client and close the pool in cleanup.
 	stopRiverClient(t, fixture.client)
 	grouping := persistence.NewIncomingGroupingRepository(database)
 	groups := service.NewIncomingGroups(grouping)
@@ -223,6 +222,10 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 
 	runMatchingDelivery := func(jobID int64) {
 		t.Helper()
+		job, err := client.JobGet(ctx, jobID)
+		if err != nil || job.Queue != persistence.MatchingLocalQueue {
+			t.Fatalf("matching River job = %+v, %v; want queue %q", job, err, persistence.MatchingLocalQueue)
+		}
 		setMatchingRiverJobRunning(t, ctx, database, jobID)
 		if err := matchingWorker.Work(ctx, &river.Job[service.MatchingEvaluationOperationArgs]{
 			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1},
@@ -435,13 +438,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	if err != nil || !exists || sealed.SchemaVersion != 2 || len(sealed.ReleaseIDs) != len(rankedHydration.ReleaseIDs) || len(sealed.ReleaseLookupCacheKeys) != len(rankedHydration.ReleaseIDs) {
 		t.Fatalf("read persisted evaluation seal: input=%+v exists=%v err=%v", sealed, exists, err)
 	}
-	setMatchingRiverJobRunning(t, ctx, database, evaluationJobID)
-	if err := matchingWorker.Work(ctx, &river.Job[service.MatchingEvaluationOperationArgs]{
-		JobRow: &rivertype.JobRow{ID: evaluationJobID, Attempt: 1},
-		Args:   service.MatchingEvaluationOperationArgs{OperationID: parentID},
-	}); err != nil {
-		t.Fatalf("run sealed matching evaluation delivery: %v", err)
-	}
+	runMatchingDelivery(evaluationJobID)
 	completed, err := repository.GetOperation(ctx, parentID)
 	if err != nil || completed.State != "succeeded" {
 		if completed != nil && completed.SafeError != nil {
@@ -504,6 +501,10 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	}
 	if apply.OperationID == uuid.Nil || apply.RiverJobID < 1 || apply.Attempt < 1 {
 		t.Fatalf("durable matching apply child=%+v; want operation, River delivery, and attempt", apply)
+	}
+	applyJob, err := client.JobGet(ctx, apply.RiverJobID)
+	if err != nil || applyJob.Queue != persistence.MatchingLocalQueue {
+		t.Fatalf("apply River job = %+v, %v; want queue %q", applyJob, err, persistence.MatchingLocalQueue)
 	}
 	runtime, err := registry.ReadRuntimeSettings(ctx)
 	if err != nil {

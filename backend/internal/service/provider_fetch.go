@@ -36,6 +36,9 @@ type durableProviderOperationRepository interface {
 	ClaimProviderOperationDelivery(context.Context, uuid.UUID, int, int64) (int64, bool, error)
 }
 
+// ProviderFetchQueue handles durable provider requests independently of tool work.
+const ProviderFetchQueue = "provider-fetch"
+
 // ProviderFetchOperationArgs intentionally contains no request data or credentials.
 // Workers reload the typed intent and captured source configuration from operation.
 type ProviderFetchOperationArgs struct {
@@ -43,6 +46,10 @@ type ProviderFetchOperationArgs struct {
 }
 
 func (ProviderFetchOperationArgs) Kind() string { return "provider_fetch_v1" }
+
+func (ProviderFetchOperationArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: ProviderFetchQueue}
+}
 
 type providerFetchIntent struct {
 	SchemaVersion int    `json:"schema_version"`

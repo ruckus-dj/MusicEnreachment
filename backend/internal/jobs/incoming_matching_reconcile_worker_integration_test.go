@@ -101,14 +101,22 @@ func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *test
 	worker := NewIncomingMatchingReconcileWorker(fixture.inventory, consumer)
 	_, listenerPool, err := PrepareWithWorkers(ctx, fixture.databaseURL, fixture.database.DB, nil)
 	if err != nil {
-		t.Fatalf("prepare River with actual reconciliation, provider, and matching workers: %v", err)
+		t.Fatalf("prepare River for the reconciliation fixture: %v", err)
 	}
 	driver := riverdatabasesql.NewWithPgxListener(fixture.database.DB, listenerPool)
 	workers := river.NewWorkers()
 	river.AddWorker(workers, worker)
+	matchingStarted := make(chan struct{}, 1)
+	river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[service.MatchingEvaluationOperationArgs]) error {
+		select {
+		case matchingStarted <- struct{}{}:
+		default:
+		}
+		return nil
+	}))
 	client, err := river.NewClient(driver, &river.Config{
 		Workers: workers,
-		Queues:  map[string]river.QueueConfig{"matching": {MaxWorkers: 1}},
+		Queues:  map[string]river.QueueConfig{persistence.MatchingLocalQueue: {MaxWorkers: 1}},
 	})
 	if err != nil {
 		listenerPool.Close()
@@ -155,6 +163,7 @@ func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *test
 		t.Fatalf("start live River matching consumer: %v", err)
 	}
 	awaitIncomingMatchingReconcileEventDone(t, ctx, fixture.inventory, eventID)
+	waitMatchingHandoff(t, ctx, matchingStarted, "admitted evaluation to start on the local matching queue")
 
 	var projectionCounts struct {
 		Parents      int `bun:"parents"`

@@ -127,7 +127,8 @@ func TestHistoricalSourceScanRetryUsesCurrentGenerationPostgreSQL(t *testing.T) 
 	client, listenerPool := startScanDispatchRiver(t, databaseURL, database, worker)
 	defer listenerPool.Close()
 	defer stopRiverClient(t, client)
-	retried, err := manager.RetrySourceScanOperationAndEnqueue(ctx, operation.ID, client, service.ScanSourceJobArgs{OperationID: operation.ID}, nil)
+	operations := service.NewOperationsWithRiver(manager, client)
+	retried, err := operations.Retry(ctx, operation.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,5 +141,9 @@ func TestHistoricalSourceScanRetryUsesCurrentGenerationPostgreSQL(t *testing.T) 
 	}
 	if retried.Attempt != 2 || retried.RiverJobID == nil || retried.State != "queued" {
 		t.Fatalf("retry record = %+v, want queued attempt 2 with its new River job", retried)
+	}
+	job, err := client.JobGet(ctx, *retried.RiverJobID)
+	if err != nil || job.Queue != service.SourceScanQueue {
+		t.Fatalf("retry River job = %+v, %v; want queue %q", job, err, service.SourceScanQueue)
 	}
 }

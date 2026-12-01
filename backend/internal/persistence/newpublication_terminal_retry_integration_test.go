@@ -12,6 +12,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
@@ -115,5 +116,13 @@ func TestConcurrentRetryFailedPublicationHasOneWinner(t *testing.T) {
 	}
 	if succeeded != 1 || failed != 1 || enqueued != 1 {
 		t.Fatalf("concurrent retry outcomes = successes:%d failures:%d jobs:%d", succeeded, failed, enqueued)
+	}
+	retried, err := repository.GetOperation(ctx, f.guard.OperationID)
+	if err != nil || retried.RiverJobID == nil {
+		t.Fatalf("read retry operation = %+v, %v", retried, err)
+	}
+	job, err := client.JobGet(ctx, *retried.RiverJobID)
+	if err != nil || job.Queue != publication.Queue {
+		t.Fatalf("retry River job = %+v, %v; want queue %q", job, err, publication.Queue)
 	}
 }

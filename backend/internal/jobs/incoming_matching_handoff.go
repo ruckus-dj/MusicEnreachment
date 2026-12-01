@@ -4,31 +4,48 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// RunIncomingMatchingHandoff drains committed grouping and matching work until
-// ctx is canceled. Notifications are hints; subscribing before the initial
-// drain (also on reconnect) covers commits made with no listener.
-func RunIncomingMatchingHandoff(ctx context.Context, config *pgx.ConnConfig, drain func(context.Context) error, logger *slog.Logger) {
-	wake := make(chan struct{}, 1)
-	listenerDone := make(chan struct{})
-	go func() {
-		defer close(listenerDone)
+// RunIncomingMatchingHandoff runs the grouping and outbox dispatch pools until
+// ctx is canceled. A successful grouping pass wakes dispatch, but never waits
+// for it. Subscribing before the initial pass also covers missed notifications.
+func RunIncomingMatchingHandoff(
+	ctx context.Context,
+	config *pgx.ConnConfig,
+	grouping *IncomingGroupingPool,
+	dispatch func(context.Context) error,
+	logger *slog.Logger,
+) {
+	dispatchWake := make(chan struct{}, 1)
+	var workers sync.WaitGroup
+	workers.Go(func() {
 		for ctx.Err() == nil {
-			err := listenIncomingMatching(ctx, config, wake, logger)
+			err := listenIncomingMatching(ctx, config, func() { grouping.request(true) }, logger)
 			if ctx.Err() != nil {
 				return
 			}
 			logger.WarnContext(ctx, "listen for incoming matching handoff", "error", err)
 			waitForMatchingHandoffRetry(ctx)
 		}
-	}()
-	defer func() { <-listenerDone }()
+	})
+	workers.Go(func() {
+		runIncomingMatchingDispatch(ctx, dispatchWake, dispatch, logger)
+	})
+	grouping.run(ctx, dispatchWake, logger)
+	workers.Wait()
+}
 
+func runIncomingMatchingDispatch(
+	ctx context.Context,
+	wake <-chan struct{},
+	dispatch func(context.Context) error,
+	logger *slog.Logger,
+) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -38,11 +55,11 @@ func RunIncomingMatchingHandoff(ctx context.Context, config *pgx.ConnConfig, dra
 		// Consume the token before draining. Signals that arrive during this
 		// pass share a successor token; even the last read cannot swallow one.
 		for ctx.Err() == nil {
-			if err := drain(ctx); err != nil {
+			if err := dispatch(ctx); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				logger.WarnContext(ctx, "drain incoming matching handoff", "error", err)
+				logger.WarnContext(ctx, "dispatch incoming matching handoff", "error", err)
 				waitForMatchingHandoffRetry(ctx)
 				continue
 			}
@@ -51,7 +68,7 @@ func RunIncomingMatchingHandoff(ctx context.Context, config *pgx.ConnConfig, dra
 	}
 }
 
-func listenIncomingMatching(ctx context.Context, config *pgx.ConnConfig, wake chan<- struct{}, logger *slog.Logger) error {
+func listenIncomingMatching(ctx context.Context, config *pgx.ConnConfig, wake func(), logger *slog.Logger) error {
 	conn, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
@@ -67,12 +84,12 @@ func listenIncomingMatching(ctx context.Context, config *pgx.ConnConfig, wake ch
 	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.IncomingMatchingWakeChannel}.Sanitize()); err != nil {
 		return fmt.Errorf("subscribe: %w", err)
 	}
-	signalIncomingMatching(wake)
+	wake()
 	for {
 		if _, err := conn.WaitForNotification(ctx); err != nil {
 			return fmt.Errorf("wait for notification: %w", err)
 		}
-		signalIncomingMatching(wake)
+		wake()
 	}
 }
 

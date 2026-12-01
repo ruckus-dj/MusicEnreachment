@@ -26,6 +26,12 @@ type publicationSourceCleanupRetryJobArgs struct {
 
 func (publicationSourceCleanupRetryJobArgs) Kind() string { return "retry_publication_sources_v1" }
 
+// InsertOpts routes explicit source cleanup retries to the maintenance pool
+// alongside the cleanup deliveries they recover.
+func (publicationSourceCleanupRetryJobArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: MaintenanceQueue}
+}
+
 type publicationSourceCleanupRetryOperationSnapshot struct {
 	Version             int       `json:"version"`
 	PositionID          uuid.UUID `json:"position_id"`

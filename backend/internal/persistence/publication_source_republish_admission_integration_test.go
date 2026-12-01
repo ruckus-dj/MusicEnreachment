@@ -337,9 +337,9 @@ func assertSourceRepublishAdmissionCommitted(t *testing.T, ctx context.Context, 
 	if jobID == 0 || operationState != "queued" || operationStage != "queued" {
 		t.Fatalf("source-republish operation state=%s/%s job=%d", operationState, operationStage, jobID)
 	}
-	var riverJobCount int
-	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE id=? AND args->>'operation_id'=?`, jobID, operationID.String()).Scan(ctx, &riverJobCount); err != nil || riverJobCount != 1 {
-		t.Fatalf("real River job count=%d err=%v", riverJobCount, err)
+	var queue string
+	if err := db.NewRaw(`SELECT queue FROM river_job WHERE id=? AND args->>'operation_id'=?`, jobID, operationID.String()).Scan(ctx, &queue); err != nil || queue != publication.Queue {
+		t.Fatalf("admitted River job queue=%q err=%v; want %q", queue, err, publication.Queue)
 	}
 	var attempt TrackPublicationAttempt
 	if err := db.NewSelect().Model(&attempt).Where("operation_id=?", operationID).Scan(ctx); err != nil {

@@ -5,62 +5,157 @@ package jobs
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
 )
 
-func TestPrepareWorkersWakesLegacyAlbumSnoozes(t *testing.T) {
+func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	dbURL := testpostgres.URL(t, db)
-	register := func(workers *river.Workers) {
-		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
-	}
-	client, listener, err := PrepareWithWorkers(ctx, dbURL, db.DB, register)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	started := make(chan pipelineDelivery, 9)
+	release := make(chan struct{})
+	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, &pipelineQueueProbe[service.ScanSourceJobArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[SourceAnalysisPendingDispatchArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[service.SourceAnalysisJobArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[persistence.IncomingMatchingReconcileJobArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[publication.TrackArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[service.OperationJobArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[service.ProviderFetchOperationArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[CleanupArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[ArtistMatchingReviewRefreshArgs]{started: started, release: release})
+	}, NewCleanupPeriodicJob(), NewArtistMatchingReviewRefreshPeriodicJob())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listener.Close()
 
-	later := time.Now().Add(15 * time.Minute)
-	snoozed, err := client.Insert(ctx, persistence.PublicationAutoAlbumArgs{ApplyOperationID: uuid.New()}, &river.InsertOpts{
-		Queue: "matching", ScheduledAt: later, Metadata: []byte(`{"snoozes":2}`),
-	})
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		args    river.JobArgs
+		options *river.InsertOpts
+		queue   string
+	}{
+		{args: service.ScanSourceJobArgs{OperationID: uuid.New()}, queue: service.SourceScanQueue},
+		{args: SourceAnalysisPendingDispatchArgs{}, queue: PipelineDispatchQueue},
+		{
+			args:    service.SourceAnalysisJobArgs{OperationID: uuid.New()},
+			options: &river.InsertOpts{Queue: service.SourceAnalysisQueue},
+			queue:   service.SourceAnalysisQueue,
+		},
+		{args: persistence.IncomingMatchingReconcileJobArgs{EventID: uuid.New()}, queue: persistence.MatchingLocalQueue},
+		{args: publication.TrackArgs{OperationID: uuid.New()}, queue: publication.Queue},
+		{args: service.OperationJobArgs{OperationID: uuid.New()}, queue: service.ToolsOperationQueue},
+		{args: service.ProviderFetchOperationArgs{OperationID: uuid.New()}, queue: service.ProviderFetchQueue},
 	}
-	scheduled, err := client.Insert(ctx, persistence.PublicationAutoAlbumArgs{ApplyOperationID: uuid.New()}, &river.InsertOpts{
-		Queue: "matching", ScheduledAt: later,
-	})
-	if err != nil {
-		t.Fatal(err)
+	queued := make(map[int64]string, len(cases))
+	for _, tt := range cases {
+		inserted, err := client.Insert(ctx, tt.args, tt.options)
+		if err != nil {
+			t.Fatalf("insert %s: %v", tt.args.Kind(), err)
+		}
+		if inserted.Job.Queue != tt.queue {
+			t.Fatalf("insert %s: queue %q, want %q", tt.args.Kind(), inserted.Job.Queue, tt.queue)
+		}
+		queued[inserted.Job.ID] = tt.queue
 	}
 
-	restarted, restartedListener, err := PrepareWithWorkers(ctx, dbURL, db.DB, register)
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer stopRiverClient(t, client)
+	defer close(release)
+	periodic := map[string]string{
+		(CleanupArgs{}).Kind():                     persistence.MaintenanceQueue,
+		(ArtistMatchingReviewRefreshArgs{}).Kind(): MatchingReviewQueue,
+	}
+	// All lanes must start before any lane can finish.
+	for len(queued)+len(periodic) > 0 {
+		select {
+		case job := <-started:
+			if queue, ok := periodic[job.kind]; ok {
+				if job.queue != queue {
+					t.Fatalf("periodic %s started in queue %q, want %q", job.kind, job.queue, queue)
+				}
+				delete(periodic, job.kind)
+				continue
+			}
+			if queue, ok := queued[job.id]; !ok || job.queue != queue {
+				t.Fatalf("unexpected start: ID %d, queue %q; waiting for %v", job.id, job.queue, queued)
+			}
+			delete(queued, job.id)
+		case <-ctx.Done():
+			t.Fatalf("waiting for jobs %v, periodic jobs %v: %v", queued, periodic, ctx.Err())
+		}
+	}
+}
+
+func TestRiverRejectsUnconfiguredQueuesWithoutPartialBatch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[service.ScanSourceJobArgs]) error {
+			return nil
+		}))
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer restartedListener.Close()
-	got, err := restarted.JobGet(ctx, snoozed.Job.ID)
-	if err != nil {
-		t.Fatal(err)
+	defer listener.Close()
+
+	cases := []struct {
+		queue   string
+		options *river.InsertOpts
+	}{
+		{queue: river.QueueDefault},
+		{queue: "unconfigured", options: &river.InsertOpts{Queue: "unconfigured"}},
 	}
-	if got.State != rivertype.JobStateAvailable || !got.ScheduledAt.Before(later) || got.Attempt != snoozed.Job.Attempt {
-		t.Fatalf("snoozed album = state %s, scheduled %v, attempt %d", got.State, got.ScheduledAt, got.Attempt)
+	for _, tt := range cases {
+		t.Run(tt.queue, func(t *testing.T) {
+			_, err := client.InsertMany(ctx, []river.InsertManyParams{
+				{Args: service.ScanSourceJobArgs{OperationID: uuid.New()}},
+				{Args: BootstrapArgs{}, InsertOpts: tt.options},
+			})
+			if err == nil || !strings.Contains(err.Error(), `no River worker pool for job "bootstrap" in queue "`+tt.queue+`"`) {
+				t.Fatalf("batch insert error = %v; want unconfigured queue %q", err, tt.queue)
+			}
+			var count int
+			if err := db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &count); err != nil || count != 0 {
+				t.Fatalf("River jobs after refused insertion = %d, %v; want none", count, err)
+			}
+		})
 	}
-	got, err = restarted.JobGet(ctx, scheduled.Job.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.State != rivertype.JobStateScheduled || !got.ScheduledAt.Equal(scheduled.Job.ScheduledAt) {
-		t.Fatalf("non-snoozed album changed: state %s, scheduled %v", got.State, got.ScheduledAt)
+}
+
+type pipelineDelivery struct {
+	id    int64
+	queue string
+	kind  string
+}
+
+type pipelineQueueProbe[T river.JobArgs] struct {
+	river.WorkerDefaults[T]
+	started chan<- pipelineDelivery
+	release <-chan struct{}
+}
+
+func (worker *pipelineQueueProbe[T]) Work(ctx context.Context, job *river.Job[T]) error {
+	worker.started <- pipelineDelivery{id: job.ID, queue: job.Queue, kind: job.Kind}
+	select {
+	case <-worker.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

@@ -118,6 +118,12 @@ func (ObsoletePublicationOutputCleanupJobArgs) Kind() string {
 	return ObsoletePublicationOutputCleanupJobKind
 }
 
+// InsertOpts routes obsolete output cleanup deliveries to the maintenance pool
+// so filesystem removal does not compete with ordinary publication work.
+func (ObsoletePublicationOutputCleanupJobArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: MaintenanceQueue}
+}
+
 // AdmitObsoletePublicationOutputCleanupTx creates the operation, live cleanup
 // authority, and River job atomically in the caller's transaction. The caller
 // must hold the output-admission gate and pass an args factory that encodes only

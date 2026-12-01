@@ -215,6 +215,12 @@ type LibraryDeletionOperationArgs struct {
 
 func (LibraryDeletionOperationArgs) Kind() string { return LibraryDeletionOperationKind }
 
+// InsertOpts routes deletion deliveries to the maintenance pool so filesystem
+// removal does not compete with ordinary operation work.
+func (LibraryDeletionOperationArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: MaintenanceQueue}
+}
+
 type libraryDeletionRiverArgs = LibraryDeletionOperationArgs
 
 // PreviewLibraryDeletion resolves a stable release/publication scope and hashes

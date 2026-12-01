@@ -15,6 +15,12 @@ type CleanupArgs struct{}
 
 func (CleanupArgs) Kind() string { return "operation_cleanup_v1" }
 
+// InsertOpts routes the periodic cleanup tick to the maintenance queue so it
+// never contends with ordinary operation work.
+func (CleanupArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: persistence.MaintenanceQueue}
+}
+
 type operationCleaner interface {
 	DeleteSucceededBefore(context.Context, time.Time) error
 }

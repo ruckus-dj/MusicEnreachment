@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
@@ -19,6 +20,12 @@ type PublicationReconciliationJobArgs struct {
 }
 
 func (PublicationReconciliationJobArgs) Kind() string { return PublicationReconciliationOperationKind }
+
+// InsertOpts keeps reconciliation deliveries in the publication pool alongside
+// track installation, which is where their output work belongs.
+func (PublicationReconciliationJobArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: publication.Queue}
+}
 
 // This fence authorizes reconciliation database decisions, never filesystem
 // exposure or takeover of an existing publication execution claim.
@@ -149,7 +156,7 @@ func (repository *SetupManagerRepository) DispatchPendingPublicationReconciliati
 			if op.Kind != PublicationReconciliationOperationKind || (op.State != "queued" && op.State != "running" && op.State != "failed") {
 				return fmt.Errorf("publication reconciliation operation is not dispatchable")
 			}
-			inserted, err := client.InsertTx(ctx, tx.Tx, PublicationReconciliationJobArgs{OperationID: event.OperationID}, &river.InsertOpts{Queue: "publication"})
+			inserted, err := client.InsertTx(ctx, tx.Tx, PublicationReconciliationJobArgs{OperationID: event.OperationID}, nil)
 			if err != nil {
 				return fmt.Errorf("enqueue publication reconciliation: %w", err)
 			}

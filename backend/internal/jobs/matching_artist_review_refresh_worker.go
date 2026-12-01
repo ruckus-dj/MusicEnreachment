@@ -49,7 +49,7 @@ var _ river.Worker[ArtistMatchingReviewRefreshArgs] = (*ArtistMatchingReviewRefr
 // so a slow tick adds no duplicate work while the interval still makes newly
 // stale reviews visible promptly.
 func artistMatchingReviewRefreshInsert() (river.JobArgs, *river.InsertOpts) {
-	return ArtistMatchingReviewRefreshArgs{}, &river.InsertOpts{MaxAttempts: 1, UniqueOpts: river.UniqueOpts{
+	return ArtistMatchingReviewRefreshArgs{}, &river.InsertOpts{Queue: MatchingReviewQueue, MaxAttempts: 1, UniqueOpts: river.UniqueOpts{
 		ByArgs: true,
 		ByState: []rivertype.JobState{
 			rivertype.JobStateAvailable,

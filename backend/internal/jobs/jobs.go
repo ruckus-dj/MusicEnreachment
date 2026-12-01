@@ -9,7 +9,9 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivermigrate"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -131,64 +133,49 @@ func prepareWithWorkers(ctx context.Context, databaseURL string, database *sql.D
 	if register != nil {
 		register(workers)
 	}
+	queues := map[string]river.QueueConfig{
+		GenreCatalogQueue:                     {MaxWorkers: 1},
+		MatchingLocalRecheckQueue:             {MaxWorkers: 1},
+		MatchingReviewQueue:                   {MaxWorkers: 1},
+		persistence.MatchingLocalQueue:        {MaxWorkers: 1},
+		persistence.MaintenanceQueue:          {MaxWorkers: 1},
+		PipelineDispatchQueue:                 {MaxWorkers: 1},
+		service.SourceScanQueue:               {MaxWorkers: 1},
+		publication.Queue:                     {MaxWorkers: 1},
+		persistence.PublicationAutoAlbumQueue: {MaxWorkers: 1},
+		service.LibraryArtworkQueue:           {MaxWorkers: 1},
+		service.ProviderFetchQueue:            {MaxWorkers: 1},
+		service.ToolsOperationQueue:           {MaxWorkers: 1},
+		service.SourceAnalysisQueue:           {MaxWorkers: analysisWorkers},
+	}
 	client, err := river.NewClient(driver, &river.Config{
-		Workers: workers,
-		Queues: map[string]river.QueueConfig{
-			river.QueueDefault:                    {MaxWorkers: 1},
-			GenreCatalogQueue:                     {MaxWorkers: 1},
-			MatchingLocalRecheckQueue:             {MaxWorkers: 1},
-			"matching":                            {MaxWorkers: 1},
-			"publication":                         {MaxWorkers: 1},
-			persistence.PublicationAutoAlbumQueue: {MaxWorkers: 1},
-			service.LibraryArtworkQueue:           {MaxWorkers: 1},
-			service.SourceAnalysisQueue:           {MaxWorkers: analysisWorkers},
-		},
+		Workers:      workers,
+		Queues:       queues,
+		Middleware:   []rivertype.Middleware{requireConfiguredQueue(queues)},
 		PeriodicJobs: periodicJobs,
 	})
 	if err != nil {
 		listenerPool.Close()
 		return nil, nil, fmt.Errorf("create River client: %w", err)
 	}
-	if err := wakeSnoozedAutomaticAlbums(ctx, database, client); err != nil {
-		listenerPool.Close()
-		return nil, nil, fmt.Errorf("wake previously snoozed automatic album jobs: %w", err)
-	}
 	return client, listenerPool, nil
 }
 
-// Keep the original job IDs: the scan pipeline tracks album requests by job ID.
-// Only legacy snoozes are eligible, not normal retries or intentionally scheduled jobs.
-func wakeSnoozedAutomaticAlbums(ctx context.Context, database *sql.DB, client *river.Client[*sql.Tx]) error {
-	tx, err := database.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM river_job
-		WHERE kind=$1 AND queue='matching' AND state='scheduled' AND metadata ? 'snoozes'
-		ORDER BY id FOR UPDATE SKIP LOCKED`, (persistence.PublicationAutoAlbumArgs{}).Kind())
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rows.Close() }()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return err
+// River accepts insertions into queues with no consumer. Reject those before
+// writing a job, so missing routing also rolls back the enclosing operation.
+func requireConfiguredQueue(queues map[string]river.QueueConfig) river.JobInsertMiddlewareFunc {
+	return func(
+		ctx context.Context,
+		jobs []*rivertype.JobInsertParams,
+		insert func(context.Context) ([]*rivertype.JobInsertResult, error),
+	) ([]*rivertype.JobInsertResult, error) {
+		for _, job := range jobs {
+			if _, ok := queues[job.Queue]; !ok {
+				return nil, fmt.Errorf("no River worker pool for job %q in queue %q", job.Kind, job.Queue)
+			}
 		}
-		ids = append(ids, id)
+		return insert(ctx)
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if _, err := client.JobRetryTx(ctx, tx, id); err != nil {
-			return fmt.Errorf("make album job %d available: %w", id, err)
-		}
-	}
-	return tx.Commit()
 }
 
 func newListenerConfig(databaseURL string) (*pgxpool.Config, error) {

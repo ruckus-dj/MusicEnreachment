@@ -136,13 +136,20 @@ type sourceAnalysisPendingAdmitter interface {
 	AdmitPending(context.Context, uuid.UUID) (*persistence.Operation, error)
 }
 
-// operationArgs carries only the durable operation ID. Workers always reload
+// ToolsOperationQueue handles tool installations and tools-directory moves.
+const ToolsOperationQueue = "tools"
+
+// OperationJobArgs carries only the durable tool operation ID. Workers reload
 // their immutable inputs from the operation snapshot.
 type OperationJobArgs struct {
 	OperationID uuid.UUID `json:"operation_id"`
 }
 
 func (OperationJobArgs) Kind() string { return "operation_v1" }
+
+func (OperationJobArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: ToolsOperationQueue}
+}
 
 // Operations provides the REST source of truth; Subscribe is only a wake-up
 // signal, so reconnecting clients must re-read the operation snapshot.

@@ -92,14 +92,15 @@ func readScanOperationRow(t *testing.T, ctx context.Context, database *bun.DB, i
 }
 
 type scanJobRow struct {
-	Kind string `bun:"kind"`
-	Args string `bun:"args"`
+	Kind  string `bun:"kind"`
+	Args  string `bun:"args"`
+	Queue string `bun:"queue"`
 }
 
 func readScanJobRow(t *testing.T, ctx context.Context, database *bun.DB, id int64) scanJobRow {
 	t.Helper()
 	row := scanJobRow{}
-	if err := database.NewRaw("SELECT kind, args::text AS args FROM river_job WHERE id = ?", id).Scan(ctx, &row); err != nil {
+	if err := database.NewRaw("SELECT kind, args::text AS args, queue FROM river_job WHERE id = ?", id).Scan(ctx, &row); err != nil {
 		t.Fatalf("read River job %d: %v", id, err)
 	}
 	return row
@@ -189,8 +190,8 @@ func TestSourceScanStartEnqueuesTheOperationAndItsJobWithPostgreSQL(t *testing.T
 	}
 
 	job := readScanJobRow(t, ctx, fixture.database, *row.RiverJobID)
-	if job.Kind != service.SourceScanJobKind {
-		t.Fatalf("stored River job kind = %q, want %q", job.Kind, service.SourceScanJobKind)
+	if job.Kind != service.SourceScanJobKind || job.Queue != service.SourceScanQueue {
+		t.Fatalf("stored River job = %+v, want %q in %q", job, service.SourceScanJobKind, service.SourceScanQueue)
 	}
 	var args map[string]any
 	if err := json.Unmarshal([]byte(job.Args), &args); err != nil {

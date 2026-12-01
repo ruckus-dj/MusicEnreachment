@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -173,7 +172,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		if err := recordScanPipelinePublicationManual(ctx, tx, attempt.Epoch, attempt.PositionID, operation); err != nil {
 			return err
 		}
-		result, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: id}, &river.InsertOpts{Queue: "publication"})
+		result, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: id}, nil)
 		if err != nil {
 			return fmt.Errorf("retry publication: insert River job: %w", err)
 		}

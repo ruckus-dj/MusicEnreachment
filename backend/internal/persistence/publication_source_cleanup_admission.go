@@ -34,6 +34,12 @@ type publicationSourceCleanupJobArgs struct {
 
 func (publicationSourceCleanupJobArgs) Kind() string { return "cleanup_publication_sources_v1" }
 
+// InsertOpts routes source cleanup deliveries to the maintenance pool so
+// filesystem removal does not compete with ordinary publication work.
+func (publicationSourceCleanupJobArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: MaintenanceQueue}
+}
+
 type publicationSourceCleanupOperationSnapshot struct {
 	Version     int       `json:"version"`
 	PositionID  uuid.UUID `json:"position_id"`
