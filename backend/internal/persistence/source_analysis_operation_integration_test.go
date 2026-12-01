@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -508,7 +509,8 @@ func runNormalizedSourceAnalysisConcurrentAdmissionQueuesWorkOnce(t *testing.T, 
 
 func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 	t.Helper()
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), analysisRaceTimeout)
+	defer cancel()
 	fixture := normalizedWorkOperationWithDatabase(t, db, mustFixturePath(t, t.TempDir()), true,
 		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
 	previous := fixture.batchOperation(t)
@@ -527,6 +529,8 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 		t.Fatal(err)
 	}
 
+	// Seed a scan delivery directly to exercise the write fence: the normal
+	// scan-start API rejects a root with an active analysis operation.
 	scan := newSourceScanOperation(t, ctx, db, fixture.root, "running")
 	candidate := enumerationCandidate(fixture.location.RelativePath, fixture.location.SizeBytes+1, fixture.location.Mtime.Add(time.Second))
 	if err := fixture.repository.ReplaceSourceScanCandidates(ctx, scan.ID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
@@ -563,13 +567,14 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 	assertOperationHoldCounts(t, ctx, db, previous.ID, 1, 0)
 	assertOperationHoldCounts(t, ctx, db, successor.ID, 1, 0)
 
-	_, err = fixture.repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+	oldDigest := sha256.Sum256([]byte("previous source analysis fixture"))
+	staleResult := persistence.SourceSHA256Apply{
 		WorkID: claim.WorkID, OperationID: claim.OperationID, OperationAttempt: claim.OperationAttempt,
-		JobID: claim.JobID, StepAttempt: stepAttempt, SHA256: make([]byte, 32),
+		JobID: claim.JobID, StepAttempt: stepAttempt, SHA256: oldDigest[:],
 		CalculatedAt: time.Now().UTC(), Algorithm: "SHA-256",
-	})
-	if !errors.Is(err, persistence.ErrSourceAnalysisStale) {
-		t.Fatalf("old delivery attempted to publish after the rescan: %v", err)
+	}
+	if _, err := fixture.repository.ApplySourceSHA256(ctx, staleResult); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("old delivery attempted to publish while the successor was queued: %v", err)
 	}
 	var step persistence.SourceAnalysisStep
 	if err := db.NewSelect().Model(&step).Where("work_id=? AND step='sha256'", next.Work.ID).Scan(ctx); err != nil {
@@ -578,6 +583,41 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 	if step.State != "queued" || step.ExecutionOperationID == nil || *step.ExecutionOperationID != successor.ID ||
 		step.ExecutionJobID == nil || *step.ExecutionJobID != *successor.RiverJobID || step.SuccessSHAVariantID != nil {
 		t.Fatalf("stale delivery changed the successor reservation: %+v", step)
+	}
+
+	setOperationState(t, ctx, db, successor.ID, "running")
+	nextClaim := persistence.SourceStepClaim{
+		WorkID: next.Work.ID, OperationID: successor.ID, OperationAttempt: successor.Attempt,
+		JobID: *successor.RiverJobID, Step: persistence.SourceStepSHA256,
+	}
+	nextAttempt, err := fixture.repository.ClaimSourceAnalysisStep(ctx, nextClaim)
+	if err != nil {
+		t.Fatalf("claim successor SHA-256 step: %v", err)
+	}
+	newDigest := sha256.Sum256([]byte("changed source analysis fixture"))
+	selected, err := fixture.repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+		WorkID: nextClaim.WorkID, OperationID: nextClaim.OperationID, OperationAttempt: nextClaim.OperationAttempt,
+		JobID: nextClaim.JobID, StepAttempt: nextAttempt, SHA256: newDigest[:],
+		CalculatedAt: time.Now().UTC(), Algorithm: "SHA-256",
+	})
+	if err != nil {
+		t.Fatalf("commit successor SHA-256 while the old delivery is running: %v", err)
+	}
+	if _, err := fixture.repository.ApplySourceSHA256(ctx, staleResult); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("old delivery attempted to publish after the successor committed: %v", err)
+	}
+
+	var preserved bool
+	if err := db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM source_analysis_work w
+		JOIN source_location l ON l.id=w.current_location_id
+		JOIN source_analysis_step s ON s.work_id=w.id AND s.step='sha256'
+		JOIN media_variant v ON v.id=l.media_variant_id AND v.id=s.success_sha_variant_id
+		WHERE l.id=? AND w.id=? AND s.state='succeeded' AND s.last_operation_id=?
+			AND v.id=? AND v.source_sha256=?
+	) AND NOT EXISTS (SELECT 1 FROM media_variant WHERE source_sha256=?)`,
+		fixture.location.ID, next.Work.ID, successor.ID, selected.ID, newDigest[:], oldDigest[:]).Scan(ctx, &preserved); err != nil || !preserved {
+		t.Fatalf("late delivery did not preserve the selected successor SHA-256 or wrote a stale digest: preserved=%t err=%v", preserved, err)
 	}
 }
 

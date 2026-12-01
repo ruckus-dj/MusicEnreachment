@@ -30,7 +30,7 @@ import (
 )
 
 func TestLocalFallbackAndMusicBrainzRecoveryPostgreSQL(t *testing.T) {
-	for _, name := range []string{"without CURRENT", "same position", "different position"} {
+	for _, name := range []string{"without CURRENT", "same position", "different position", "manual decision before apply"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			runLocalFallbackAndMusicBrainzRecovery(t, name)
@@ -46,7 +46,7 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 	analysis := fixture.startWithMetadata(t, ctx)
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
 	stopRiverClient(t, fixture.client)
-	if scenario != "same position" {
+	if scenario != "same position" && scenario != "manual decision before apply" {
 		prepareMatchingPublicationAdmissionFixture(t, ctx, fixture)
 	}
 	path := filepath.Join(fixture.source, "album", "track.flac")
@@ -107,6 +107,12 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 	fetch := service.NewProviderFetchService(fixture.registry, providerFactory, providerCache)
 	candidates := persistence.NewIncomingMatchCandidateRepository(db)
 	fallback := &captureLocalFallbackCommit{IncomingMatchCandidateRepository: candidates}
+	var manualReceipt persistence.MatchingLocalPreview
+	if scenario == "manual decision before apply" {
+		fallback.before = func(ctx context.Context, commit persistence.AutomaticLocalFallbackCommit) {
+			manualReceipt = confirmMatchingLocalFromFallbackCommit(t, ctx, candidates, commit)
+		}
+	}
 	inserter := &incomingMatchingReconcileInserterSlot{}
 	operations := service.NewOperationsWithRiver(fixture.setup, inserter)
 	reconcile := service.NewIncomingMatchingReconciliation(groups, grouping, fetch, fixture.setup, inserter, fixture.inventory).
@@ -133,7 +139,7 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 	candidates.WithAutomaticAlbumPublication(client).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
 	fixture.setup.SetPublicationMatchingScorer(service.ScorePublicationMatchingCapture)
-	deliverReconciliation := func(eventID uuid.UUID) {
+	deliverReconciliation := func(eventID uuid.UUID) error {
 		t.Helper()
 		if err := fixture.inventory.DispatchPendingMatchingReconciliations(ctx, client); err != nil {
 			t.Fatal(err)
@@ -144,11 +150,9 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 		}
 		jobID := *event.RegisteredJobID
 		setMatchingRiverJobRunning(t, ctx, db, jobID)
-		if err := reconcileWorker.Work(ctx, &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
+		return reconcileWorker.Work(ctx, &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
 			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1}, Args: persistence.IncomingMatchingReconcileJobArgs{EventID: eventID},
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
 	}
 	var eventID uuid.UUID
 	if err := db.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='analysis_success' AND source_operation_id=?`,
@@ -162,7 +166,9 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 			t.Fatal(err)
 		}
 	}
-	deliverReconciliation(eventID)
+	if err := deliverReconciliation(eventID); err != nil {
+		t.Fatal(err)
+	}
 	var parentID, childID uuid.UUID
 	var childJob int64
 	if err := db.NewRaw(`SELECT d.parent_run_id,d.request_id,o.river_job_id FROM matching_provider_dependency d
@@ -196,7 +202,18 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 	if err := db.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &eventID); err != nil {
 		t.Fatalf("find terminal outage wake: %v", err)
 	}
-	deliverReconciliation(eventID)
+	deliveryErr := deliverReconciliation(eventID)
+	if scenario == "manual decision before apply" {
+		verifyManualLocalDecisionBeforeFallbackApply(t, ctx, fixture, fallback, manualReceipt, deliveryErr)
+		after, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(before, after) {
+			t.Fatalf("manual decision before the automatic Local fallback modified the original file: %v", err)
+		}
+		return
+	}
+	if deliveryErr != nil {
+		t.Fatal(deliveryErr)
+	}
 	var recheckID, associationID, position, localApplyID, localReleaseID, providerTrackID uuid.UUID
 	if err := db.NewRaw(`SELECT r.id,(r.incumbent_snapshot->'sources'->0->>'track_source_id')::uuid,
 		(r.incumbent_snapshot->'sources'->0->>'release_track_id')::uuid,r.local_apply_operation_id,
@@ -360,6 +377,79 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 	}
 	if result.Local || !result.MusicBrainz || result.Recheck || result.Veto || result.Attempt || result.Published {
 		t.Fatalf("strictly better MusicBrainz result did not transfer the assignment without publishing: %+v", result)
+	}
+}
+
+func verifyManualLocalDecisionBeforeFallbackApply(
+	t *testing.T, ctx context.Context, fixture analysisDispatchFixture,
+	fallback *captureLocalFallbackCommit, receipt persistence.MatchingLocalPreview, deliveryErr error,
+) {
+	t.Helper()
+	if fallback.commit.GroupID == uuid.Nil {
+		t.Fatal("automatic Local fallback was never calculated")
+	}
+	if !errors.Is(fallback.applyErr, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("old automatic Local fallback apply after the manual decision = %v; want %v",
+			fallback.applyErr, persistence.ErrIncomingMatchConflict)
+	}
+	if receipt.LocalReleaseID == nil || len(receipt.ConfirmedSources) == 0 {
+		t.Fatalf("manual Local decision did not commit a layout: %+v", receipt)
+	}
+	if receipt.GroupID != fallback.commit.GroupID || receipt.ProviderReleaseID != fallback.commit.ProviderReleaseID {
+		t.Fatalf("manual Local decision saved a different target: group=%s release=%s; want group=%s release=%s",
+			receipt.GroupID, receipt.ProviderReleaseID, fallback.commit.GroupID, fallback.commit.ProviderReleaseID)
+	}
+	var authority persistence.IncomingGroupMatchingAuthority
+	if err := fixture.database.NewRaw(`SELECT group_id,mode,revision FROM incoming_group_matching_authority WHERE group_id=?`,
+		fallback.commit.GroupID).Scan(ctx, &authority); err != nil {
+		t.Fatalf("read matching authority after the manual decision: %v", err)
+	}
+	if authority.Mode != "manual" || authority.Revision != receipt.AuthorityRevision {
+		t.Fatalf("matching authority after the manual decision = %+v; want manual revision %d", authority, receipt.AuthorityRevision)
+	}
+	for _, source := range receipt.ConfirmedSources {
+		var method string
+		if err := fixture.database.NewRaw(`SELECT source.decision_method FROM track_source source
+			JOIN release_track position ON position.track_id=source.track_id
+			WHERE source.id=? AND source.media_variant_id=? AND position.id=? AND position.release_id=?`,
+			source.TrackSourceID, source.MediaVariantID, source.PositionID, *receipt.LocalReleaseID).
+			Scan(ctx, &method); err != nil || method != "manual" {
+			t.Fatalf("confirmed manual source %s = %q, %v; want the preserved manual association", source.TrackSourceID, method, err)
+		}
+		var automatic int
+		if err := fixture.database.NewRaw(`SELECT count(*) FROM track_source WHERE media_variant_id=? AND decision_method<>'manual'`,
+			source.MediaVariantID).Scan(ctx, &automatic); err != nil || automatic != 0 {
+			t.Fatalf("automatic source associations after the manual decision = %d, %v; want none", automatic, err)
+		}
+	}
+	var persisted struct {
+		Rechecks          int   `bun:"rechecks"`
+		Sources           int   `bun:"sources"`
+		Admissions        int   `bun:"admissions"`
+		AppliedOperations int   `bun:"applied_operations"`
+		Reconciled        int64 `bun:"reconciled"`
+	}
+	if err := fixture.database.NewRaw(`SELECT
+		(SELECT count(*) FROM matching_local_recheck) AS rechecks,
+		(SELECT count(*) FROM matching_local_recheck_source) AS sources,
+		(SELECT count(*) FROM scan_pipeline_match_admission WHERE group_id=? AND generation=?) AS admissions,
+		(SELECT count(*) FROM operation WHERE input_snapshot->>'group_id'=? AND stage='local_fallback_applied') AS applied_operations,
+		(SELECT reconciled_generation FROM incoming_matching_generation WHERE group_id=?) AS reconciled`,
+		fallback.commit.GroupID, fallback.commit.ObservedRequestGeneration,
+		fallback.commit.GroupID.String(), fallback.commit.GroupID).Scan(ctx, &persisted); err != nil {
+		t.Fatalf("read automatic Local fallback persistence: %v", err)
+	}
+	if persisted.Rechecks != 0 || persisted.Sources != 0 || persisted.Admissions != 0 || persisted.AppliedOperations != 0 {
+		t.Fatalf("stale automatic Local fallback persisted rechecks=%d sources=%d admissions=%d operations=%d",
+			persisted.Rechecks, persisted.Sources, persisted.Admissions, persisted.AppliedOperations)
+	}
+	if persisted.Reconciled >= fallback.commit.ObservedRequestGeneration {
+		t.Fatalf("stale automatic Local fallback acknowledged generation %d (reconciled=%d)",
+			fallback.commit.ObservedRequestGeneration, persisted.Reconciled)
+	}
+	var snooze *river.JobSnoozeError
+	if !errors.As(deliveryErr, &snooze) {
+		t.Fatalf("stale automatic Local fallback delivery = %v; want the deferred snooze boundary", deliveryErr)
 	}
 }
 

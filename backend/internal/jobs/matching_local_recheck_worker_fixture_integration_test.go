@@ -66,12 +66,61 @@ type matchingRecheckHashCommands struct{}
 
 type captureLocalFallbackCommit struct {
 	*persistence.IncomingMatchCandidateRepository
-	commit persistence.AutomaticLocalFallbackCommit
+	commit   persistence.AutomaticLocalFallbackCommit
+	before   func(context.Context, persistence.AutomaticLocalFallbackCommit)
+	applyErr error
 }
 
 func (capture *captureLocalFallbackCommit) ApplyAutomaticLocalFallback(ctx context.Context, commit persistence.AutomaticLocalFallbackCommit) (persistence.AutomaticLocalFallbackResult, error) {
 	capture.commit = commit
-	return capture.IncomingMatchCandidateRepository.ApplyAutomaticLocalFallback(ctx, commit)
+	if capture.before != nil {
+		capture.before(ctx, commit)
+	}
+	result, err := capture.IncomingMatchCandidateRepository.ApplyAutomaticLocalFallback(ctx, commit)
+	capture.applyErr = err
+	return result, err
+}
+
+// capturedLocalFallbackTarget is the exact revision evidence the automatic
+// calculator observed. A manual decision made between capture and apply must
+// present the same revisions so it is a real operation on that target rather
+// than a fabricated intent.
+type capturedLocalFallbackTarget struct {
+	Target struct {
+		GroupRevision       string `json:"group_revision"`
+		ActiveGroupRevision string `json:"active_group_revision"`
+		AuthorityRevision   int64  `json:"authority_revision"`
+	} `json:"target"`
+}
+
+func confirmMatchingLocalFromFallbackCommit(
+	t *testing.T, ctx context.Context, candidates *persistence.IncomingMatchCandidateRepository,
+	commit persistence.AutomaticLocalFallbackCommit,
+) persistence.MatchingLocalPreview {
+	t.Helper()
+	var target capturedLocalFallbackTarget
+	if err := json.Unmarshal(commit.LayoutTarget, &target); err != nil {
+		t.Fatalf("decode captured automatic Local target: %v", err)
+	}
+	revision := target.Target.ActiveGroupRevision
+	if revision == "" {
+		revision = target.Target.GroupRevision
+	}
+	intent := persistence.MatchingLocalIntent{
+		ProviderReleaseID:         commit.ProviderReleaseID,
+		ExpectedGroupRevision:     revision,
+		ExpectedAuthorityRevision: target.Target.AuthorityRevision,
+		Assignments:               append([]persistence.MatchingLocalAssignment(nil), commit.Assignments...),
+	}
+	preview, err := candidates.PreviewMatchingLocal(ctx, commit.GroupID, intent)
+	if err != nil {
+		t.Fatalf("preview manual Local decision from the captured automatic intent: %v", err)
+	}
+	receipt, err := candidates.ConfirmMatchingLocal(ctx, commit.GroupID, intent, preview.PreviewDigest, uuid.New())
+	if err != nil {
+		t.Fatalf("confirm manual Local decision from the captured automatic intent: %v", err)
+	}
+	return receipt
 }
 
 const matchingRecheckAudio = `{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"48000","channels":2,"channel_layout":"stereo","bits_per_raw_sample":"24"}`

@@ -4,6 +4,7 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -150,7 +151,8 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 	// Use another root to test terminal-job recovery and rescan independently of the large
 	// root's live analysis operations, which deliberately have no consumer.
 	smallDirectory := t.TempDir()
-	if err := os.WriteFile(filepath.Join(smallDirectory, "new.flac"), []byte("new fixture"), 0o600); err != nil {
+	smallContents := []byte("new fixture")
+	if err := os.WriteFile(filepath.Join(smallDirectory, "new.flac"), smallContents, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	smallRoot, err := roots.Create(ctx, "Handoff recovery", smallDirectory, "in_place")
@@ -223,9 +225,13 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 	if err := analysisWorker.Work(ctx, analysisJob); err != nil {
 		t.Fatalf("analysis with missing tool settings: %v", err)
 	}
-	assertCount(1, `SELECT count(*) FROM source_analysis_step step
+	var workID, shaVariantID uuid.UUID
+	if err := db.NewRaw(`SELECT work.id, step.success_sha_variant_id FROM source_analysis_step step
 		JOIN source_analysis_work work ON work.id=step.work_id
-		WHERE work.source_root_id=? AND step.step='sha256' AND step.state='succeeded'`, smallRoot.ID)
+		WHERE work.source_root_id=? AND step.step='sha256' AND step.state='succeeded'`, smallRoot.ID).
+		Scan(ctx, &workID, &shaVariantID); err != nil {
+		t.Fatalf("read successful analysis result before rescan: %v", err)
+	}
 
 	worker.SetAnalysisBatchInserter(client)
 	unchanged, err := scans.Start(ctx, smallRoot.ID)
@@ -238,6 +244,14 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 	assertOperationStage(t, ctx, setup, unchanged.ID, "succeeded", scanSucceededStage)
 	requireScanDispatchGeneration(t, ctx, inventory, smallRoot.ID, 2)
 	assertCount(files+1, countJobs, service.SourceAnalysisJobKind, service.SourceAnalysisQueue)
+	assertCount(1, `SELECT count(*) FROM source_analysis_work WHERE source_root_id=?`, smallRoot.ID)
+	digest := sha256.Sum256(smallContents)
+	assertCount(1, `SELECT count(*) FROM source_analysis_step step
+		JOIN source_analysis_work work ON work.id=step.work_id
+		JOIN source_location location ON location.id=work.current_location_id
+		JOIN media_variant variant ON variant.id=step.success_sha_variant_id AND variant.id=location.media_variant_id
+		WHERE work.id=? AND location.source_root_id=? AND step.step='sha256' AND step.state='succeeded'
+			AND variant.id=? AND variant.source_sha256=?`, workID, smallRoot.ID, shaVariantID, digest[:])
 }
 
 var errScanBatchInsert = errors.New("injected scan analysis insert failure")
