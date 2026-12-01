@@ -1,0 +1,197 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+)
+
+// prepareAutomaticLyricsRetry resolves the exact automatic lyrics retry against
+// the CURRENT publication without claiming a delivery or retaining output
+// locks, file handles, or transactions across the provider lookup.
+func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
+	ctx context.Context,
+	capture *persistence.PublicationAssetPreparation,
+) (persistence.PublicationPreparedLyrics, error) {
+	var zero persistence.PublicationPreparedLyrics
+	if service == nil || service.repository == nil || service.registry == nil ||
+		!service.platform.Supported() || service.commands == nil || service.lyrics == nil {
+		return zero, errors.New("automatic lyrics retry dependencies are incomplete")
+	}
+	if capture == nil {
+		return zero, errors.New("automatic lyrics retry capture is incomplete")
+	}
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	input := capture.Input
+	if input.AutomaticLyricsRetry == nil || input.Rewrite == nil {
+		return zero, errors.New("automatic lyrics retry input is incomplete")
+	}
+	if err := input.Validate(); err != nil {
+		return zero, fmt.Errorf("validate automatic lyrics retry input: %w", err)
+	}
+	if input.IntentKind != "rewrite" || input.Format != publication.AudioFormatSource ||
+		input.Audio != nil || input.AudioUpgrade != nil || input.ProviderTags != nil ||
+		input.ManualLyrics != nil || input.ManualCover != nil || input.InitialLyrics != nil ||
+		input.SourceRepublish != nil {
+		return zero, errors.New("automatic lyrics retry input is not an exclusive source rewrite")
+	}
+	outputRoot, configured, err := service.registry.GetOutputDirectory(ctx)
+	if err != nil {
+		return zero, fmt.Errorf("read publication output directory: %w", err)
+	}
+	if !configured || !filepath.IsAbs(outputRoot) || filepath.Clean(outputRoot) != outputRoot {
+		return zero, errors.New("publication output directory is unavailable")
+	}
+	toolsRoot, configured, err := service.registry.GetToolsDirectory(ctx)
+	if err != nil {
+		return zero, fmt.Errorf("read publication tools directory: %w", err)
+	}
+	if !configured || !filepath.IsAbs(toolsRoot) || filepath.Clean(toolsRoot) != toolsRoot {
+		return zero, errors.New("publication tools directory is unavailable")
+	}
+
+	commands := newSimplePublicationTrackingRunner(service.commands)
+	tempDir, inspectionPath, err := copyAutomaticLyricsRetryCurrent(ctx, outputRoot, *input.Rewrite)
+	if err != nil {
+		return zero, err
+	}
+	// The private copy is only inspection input. Do not remove it while a
+	// command's quiescence is unknown.
+	defer func() {
+		if !commands.QuiescenceUnknown() {
+			_ = os.RemoveAll(tempDir)
+		}
+	}()
+
+	frozen := input.Tools
+	if len(frozen) != 2 {
+		return zero, errors.New("automatic lyrics retry pinned tools are incomplete")
+	}
+	installation, err := service.repository.GetInstallation(ctx, frozen[0].InstallationID)
+	if err != nil {
+		return zero, fmt.Errorf("read automatic lyrics retry tool installation: %w", err)
+	}
+	resolver := &PublicationPinnedToolsResolver{
+		runner: simplePublicationToolCommands{runner: commands}, platform: service.platform,
+	}
+	executables, valid, err := resolver.resolveHeldSnapshot(ctx, frozen, installation, toolsRoot,
+		func(ctx context.Context) (bool, error) {
+			fresh, err := service.repository.ReadPublicationAssetPreparation(ctx,
+				capture.Guard.OperationID, capture.Guard.RiverJobID, capture.Guard.RiverAttempt)
+			if err != nil {
+				return false, err
+			}
+			return fresh != nil && fresh.Guard == capture.Guard &&
+				sameSimplePublicationInputs(fresh.Input, capture.Input), nil
+		})
+	if err != nil {
+		return zero, fmt.Errorf("verify automatic lyrics retry pinned tools: %w", err)
+	}
+	if !valid {
+		return zero, errors.New("automatic lyrics retry pinned tools are unavailable")
+	}
+
+	probe, probeErr := commands.Run(ctx, executables.FFprobe,
+		"-v", "error", "-show_entries", "format=duration", "-of", "json", inspectionPath)
+	if !probe.QuiescenceEstablished {
+		return zero, errors.Join(probeErr, errors.New("automatic lyrics retry duration probe quiescence was not established"))
+	}
+	if probeErr != nil {
+		return zero, fmt.Errorf("probe current publication duration: %w", probeErr)
+	}
+	var data struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(probe.Output, &data); err != nil {
+		return zero, fmt.Errorf("decode current publication duration: %w", err)
+	}
+	duration, err := strconv.ParseFloat(strings.TrimSpace(data.Format.Duration), 64)
+	if err != nil || duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
+		duration = 0
+	}
+
+	metadataCapture, err := (metadata.Reader{}).Read(ctx, inspectionPath, metadata.ReadRequest{CoverInspection: true})
+	if err != nil {
+		return zero, fmt.Errorf("read current publication metadata: %w", err)
+	}
+	lookupTags, lookupMetadata := automaticLyricsRetryLookupInputs(metadataCapture, duration)
+	resolved, err := service.lyrics.Resolve(ctx, PublicationLyricsResolutionRequest{
+		SelectedSourceTags: lookupTags, Metadata: lookupMetadata,
+	})
+	if err != nil {
+		return zero, fmt.Errorf("resolve current publication lyrics: %w", err)
+	}
+	prepared := persistence.PublicationPreparedLyrics{
+		Source: resolved.Source, Lyrics: resolved.Lyrics,
+		SHA256: resolved.SHA256, WarningCode: resolved.WarningCode,
+	}
+	if err := prepared.Validate(); err != nil {
+		return zero, fmt.Errorf("validate prepared automatic lyrics: %w", err)
+	}
+	return prepared, nil
+}
+
+// copyAutomaticLyricsRetryCurrent verifies the pinned CURRENT publication
+// against its frozen witness and copies it to a private inspection file. It
+// closes every output capability before returning, so no lock or handle is
+// held across the subsequent probe or provider lookup.
+func copyAutomaticLyricsRetryCurrent(
+	ctx context.Context,
+	outputRoot string,
+	rewrite persistence.PublicationRewriteInput,
+) (tempDir, inspectionPath string, resultErr error) {
+	root, err := sourcefs.NewOutputOpener().OpenRoot(ctx, outputRoot)
+	if err != nil {
+		return "", "", fmt.Errorf("open publication output directory: %w", err)
+	}
+	parent, chain, err := openExistingPublicationParent(ctx, root, rewrite.RelativePath)
+	if err != nil {
+		_ = root.Close()
+		return "", "", fmt.Errorf("open current publication parent: %w", err)
+	}
+	mutation, ok := parent.(sourcefs.OutputMutation)
+	if !ok {
+		closeOutputChain(chain)
+		_ = root.Close()
+		return "", "", errors.New("native current publication inspection is unavailable")
+	}
+	file, err := mutation.OpenExistingRegular(ctx, path.Base(rewrite.RelativePath))
+	if err != nil {
+		closeOutputChain(chain)
+		_ = root.Close()
+		return "", "", fmt.Errorf("open current publication: %w", err)
+	}
+	tempDir, err = os.MkdirTemp("", "publication-asset-retry-")
+	if err != nil {
+		_ = file.Close()
+		closeOutputChain(chain)
+		_ = root.Close()
+		return "", "", fmt.Errorf("create private publication inspection directory: %w", err)
+	}
+	inspectionPath = filepath.Join(tempDir, "current"+path.Ext(rewrite.RelativePath))
+	copyErr := copyFrozenAudioUpgradeInspection(ctx, file, rewrite.Ownership, inspectionPath)
+	fileErr := file.Close()
+	closeOutputChain(chain)
+	rootErr := root.Close()
+	if err := errors.Join(copyErr, fileErr, rootErr); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return "", "", err
+	}
+	return tempDir, inspectionPath, nil
+}

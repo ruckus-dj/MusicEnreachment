@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -22,7 +23,7 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	started := make(chan pipelineDelivery, 9)
+	started := make(chan pipelineDelivery, 12)
 	release := make(chan struct{})
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, &pipelineQueueProbe[service.ScanSourceJobArgs]{started: started, release: release})
@@ -56,6 +57,16 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 		{args: publication.TrackArgs{OperationID: uuid.New()}, queue: publication.Queue},
 		{args: service.OperationJobArgs{OperationID: uuid.New()}, queue: service.ToolsOperationQueue},
 		{args: service.ProviderFetchOperationArgs{OperationID: uuid.New()}, queue: service.ProviderFetchQueue},
+		{
+			args:    service.ProviderFetchOperationArgs{OperationID: uuid.New()},
+			options: &river.InsertOpts{Queue: service.MusicBrainzSelfHostedFetchQueue},
+			queue:   service.MusicBrainzSelfHostedFetchQueue,
+		},
+		{
+			args:    service.ProviderFetchOperationArgs{OperationID: uuid.New()},
+			options: &river.InsertOpts{Queue: service.AcoustIDFetchQueue},
+			queue:   service.AcoustIDFetchQueue,
+		},
 	}
 	queued := make(map[int64]string, len(cases))
 	for _, tt := range cases {
@@ -67,6 +78,12 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 			t.Fatalf("insert %s: queue %q, want %q", tt.args.Kind(), inserted.Job.Queue, tt.queue)
 		}
 		queued[inserted.Job.ID] = tt.queue
+	}
+	backlog, err := client.Insert(ctx, service.ProviderFetchOperationArgs{OperationID: uuid.New()}, &river.InsertOpts{
+		Queue: service.ProviderFetchQueue, Priority: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	if err := client.Start(ctx); err != nil {
@@ -96,6 +113,13 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("waiting for jobs %v, periodic jobs %v: %v", queued, periodic, ctx.Err())
 		}
+	}
+	waiting, err := client.JobGet(ctx, backlog.Job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if waiting.State != rivertype.JobStateAvailable || waiting.Attempt != 0 {
+		t.Fatalf("provider backlog changed while its worker was occupied: state=%s attempt=%d", waiting.State, waiting.Attempt)
 	}
 }
 

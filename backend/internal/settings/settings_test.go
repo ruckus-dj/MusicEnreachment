@@ -171,6 +171,33 @@ func TestMusicBrainzSelfHostedThrottleSettingsDefaultAndValidation(t *testing.T)
 	}
 }
 
+func TestMusicBrainzSelfHostedConcurrency(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		stored string
+		want   int
+	}{
+		{name: "default", want: 4},
+		{name: "minimum", stored: "1", want: 1},
+		{name: "maximum", stored: "32", want: 32},
+		{name: "invalid number", stored: "four"},
+		{name: "below minimum", stored: "0"},
+		{name: "above maximum", stored: "33"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newMemoryStore()
+			if test.stored != "" {
+				store.data[settings.MusicBrainzSelfHostedConcurrencyKey] = test.stored
+			}
+			got, err := settings.New(store, nil).GetMusicBrainzSelfHostedConcurrency(t.Context())
+			if got != test.want || (err != nil) != (test.want == 0) {
+				t.Fatalf("concurrency = %d, %v; want %d", got, err, test.want)
+			}
+		})
+	}
+}
+
 func newMemoryStore() *memoryStore {
 	return &memoryStore{data: make(map[string]string)}
 }

@@ -58,17 +58,18 @@ const (
 
 type TrackPublicationAttempt struct {
 	bun.BaseModel       `bun:"table:track_publication_attempt"`
-	OperationID         uuid.UUID       `bun:"operation_id,pk,type:uuid"`
-	PositionID          uuid.UUID       `bun:"position_id,type:uuid"`
-	Epoch               uuid.UUID       `bun:"epoch,type:uuid"`
-	ExpectedGeneration  *uuid.UUID      `bun:"expected_generation,type:uuid,nullzero"`
-	CandidateGeneration uuid.UUID       `bun:"candidate_generation,type:uuid"`
-	IntentKind          string          `bun:"intent_kind"`
-	Phase               string          `bun:"phase"`
-	ResumeMode          string          `bun:"resume_mode,default:'prepare'"`
-	MatchingConfidence  *float64        `bun:"matching_confidence,nullzero"`
-	FrozenInputs        json.RawMessage `bun:"frozen_inputs,type:jsonb,nullzero"`
-	NamespaceManifest   json.RawMessage `bun:"namespace_manifest,type:jsonb"`
+	OperationID         uuid.UUID                  `bun:"operation_id,pk,type:uuid"`
+	PositionID          uuid.UUID                  `bun:"position_id,type:uuid"`
+	Epoch               uuid.UUID                  `bun:"epoch,type:uuid"`
+	ExpectedGeneration  *uuid.UUID                 `bun:"expected_generation,type:uuid,nullzero"`
+	CandidateGeneration uuid.UUID                  `bun:"candidate_generation,type:uuid"`
+	IntentKind          string                     `bun:"intent_kind"`
+	Phase               string                     `bun:"phase"`
+	ResumeMode          string                     `bun:"resume_mode,default:'prepare'"`
+	MatchingConfidence  *float64                   `bun:"matching_confidence,nullzero"`
+	FrozenInputs        json.RawMessage            `bun:"frozen_inputs,type:jsonb,nullzero"`
+	NamespaceManifest   json.RawMessage            `bun:"namespace_manifest,type:jsonb"`
+	PreparedLyrics      *PublicationPreparedLyrics `bun:"prepared_lyrics,type:jsonb,nullzero"`
 }
 
 // PublicationExecutionClaim fences one durable operation delivery.

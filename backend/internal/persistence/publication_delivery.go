@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
@@ -121,9 +122,9 @@ func lockPublicationDeliveryIdentity(ctx context.Context, tx bun.Tx, guard Publi
 		}
 		return fail(fmt.Errorf("%s: lock operation: %w", action, err))
 	}
-	var riverState string
+	var riverKind, riverState string
 	var riverAttempt int
-	if err := tx.NewRaw(`SELECT state, attempt FROM river_job WHERE id=? FOR UPDATE`, guard.RiverJobID).Scan(ctx, &riverState, &riverAttempt); err != nil {
+	if err := tx.NewRaw(`SELECT kind, state, attempt FROM river_job WHERE id=? FOR UPDATE`, guard.RiverJobID).Scan(ctx, &riverKind, &riverState, &riverAttempt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, nil, false, nil
 		}
@@ -137,8 +138,12 @@ func lockPublicationDeliveryIdentity(ctx context.Context, tx bun.Tx, guard Publi
 		return fail(fmt.Errorf("%s: lock claim: %w", action, err))
 	}
 	if op.Kind != "publish_track_v1" || op.State != "running" || op.Attempt != guard.ApplicationAttempt || op.RiverJobID == nil || *op.RiverJobID != guard.RiverJobID ||
-		riverState != "running" || riverAttempt != guard.RiverAttempt || attempt.PositionID != guard.ExpectedPositionID || attempt.Epoch != guard.Epoch ||
+		riverKind != (publication.TrackArgs{}).Kind() || riverState != "running" || riverAttempt != guard.RiverAttempt ||
+		attempt.PositionID != guard.ExpectedPositionID || attempt.Epoch != guard.Epoch ||
 		attempt.CandidateGeneration != guard.CandidateGeneration || !publicationClaimMatches(*claim, guard) {
+		return nil, nil, nil, false, nil
+	}
+	if !publicationAttemptReadyForTrackDelivery(attempt) {
 		return nil, nil, nil, false, nil
 	}
 	return attempt, op, claim, true, nil

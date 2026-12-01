@@ -252,11 +252,14 @@ func grantMatchingMovePredecessorSource(t *testing.T, ctx context.Context, fixtu
 	}
 }
 
-func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, recheck, predecessor uuid.UUID, predecessorHash string) {
+func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, recheck, predecessor uuid.UUID, predecessorHash string) {
 	t.Helper()
-	var admitted bool
-	if err := fixture.database.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM matching_local_recheck r
+	var task struct {
+		OperationID uuid.UUID `bun:"operation_id"`
+		JobID       int64     `bun:"river_job_id"`
+	}
+	if err := fixture.database.NewRaw(`SELECT o.id AS operation_id, o.river_job_id
+		FROM matching_local_recheck r
 		JOIN matching_local_recheck_publication m ON m.recheck_id=r.id
 		JOIN operation o ON o.id=m.operation_id
 		JOIN river_job j ON j.id=o.river_job_id
@@ -270,11 +273,26 @@ func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture anal
 		AND old.ownership->'identity'->>'sha256'=?
 		AND a.position_id=m.position_id AND a.candidate_generation=m.candidate_generation
 		AND a.expected_generation IS NULL AND a.frozen_inputs->>'source_authority_mode'='automatic'
-		AND o.state='queued' AND j.kind='publish_track_v1' AND a.intent_kind='audio'
+		AND o.state='queued' AND j.kind=? AND j.queue=? AND a.intent_kind='audio'
 		AND h.work_id=? AND h.source_location_id=? AND tool.installation_id=?
-		AND NOT EXISTS(SELECT 1 FROM track_publication WHERE position_id=m.position_id)
-	)`, recheck, predecessor, predecessorHash, fixture.work.ID, fixture.track.ID, fixture.installationID).Scan(ctx, &admitted); err != nil || !admitted {
-		t.Fatalf("winning recheck did not atomically admit the moved result and hold: admitted=%t err=%v", admitted, err)
+		AND NOT EXISTS(SELECT 1 FROM track_publication WHERE position_id=m.position_id)`,
+		recheck, predecessor, predecessorHash, (publication.AssetsArgs{}).Kind(), publication.AssetsQueue,
+		fixture.work.ID, fixture.track.ID, fixture.installationID).Scan(ctx, &task); err != nil {
+		t.Fatalf("winning recheck did not atomically admit moved asset preparation and hold: %v", err)
+	}
+	setMatchingRiverJobRunning(t, ctx, fixture.database, task.JobID)
+	preparer := service.NewPublicationAssetPreparer(fixture.setup, client,
+		service.NewPublicationLyricsResolver(fixture.registry, nil), fixture.registry, tools.Platform{}, nil)
+	if err := preparer.PreparePublicationAssets(ctx, task.OperationID, task.JobID, 1); err != nil {
+		t.Fatalf("prepare moved publication: %v", err)
+	}
+	var ready bool
+	if err := fixture.database.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM operation o JOIN river_job j ON j.id=o.river_job_id
+		JOIN publication_source_hold h ON h.operation_id=o.id AND h.river_job_id=j.id
+		WHERE o.id=? AND j.id<>? AND j.kind=? AND j.queue=?)`,
+		task.OperationID, task.JobID, (publication.TrackArgs{}).Kind(), publication.Queue).Scan(ctx, &ready); err != nil || !ready {
+		t.Fatalf("prepared moved publication did not hand off its source hold: %t, %v", ready, err)
 	}
 }
 

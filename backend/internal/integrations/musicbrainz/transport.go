@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 	"golang.org/x/time/rate"
 )
 
@@ -122,6 +123,7 @@ type PublicRateGate struct {
 	waiter        RequestWaiter
 	now           func() time.Time
 	interval      time.Duration
+	bodyPool      *providerpool.Pool
 	mu            sync.Mutex
 	cooldownUntil time.Time
 	lastCompleted time.Time
@@ -153,7 +155,7 @@ func NewPublicRateGateWithWaiter(waiter RequestWaiter, now func() time.Time) *Pu
 	if now == nil {
 		now = time.Now
 	}
-	return &PublicRateGate{waiter: waiter, now: now, interval: gateInterval(waiter)}
+	return &PublicRateGate{waiter: waiter, now: now, interval: gateInterval(waiter), bodyPool: providerpool.New(1, 0)}
 }
 
 func (g *PublicRateGate) wait(ctx context.Context) error {
@@ -283,6 +285,7 @@ type governedTransport struct {
 	gate             *PublicRateGate
 	selfHosted       *selfHostedGate
 	sharedSelfHosted *SelfHostedRateGate
+	selfHostedPool   *providerpool.Pool
 }
 
 func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -290,19 +293,25 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	public := isPublicMusicBrainzHost(req.URL.Hostname())
-	if !public && t.selfHosted != nil {
-		if err := t.selfHosted.wait(req.Context()); err != nil {
-			return nil, err
+	public := IsPublicHost(req.URL.Hostname())
+	requestTransport := base
+	if !public {
+		if t.selfHosted != nil || t.sharedSelfHosted != nil {
+			requestTransport = selfHostedThrottleTransport{base: base, selfHosted: t.selfHosted, shared: t.sharedSelfHosted}
 		}
-	}
-	if !public && t.sharedSelfHosted != nil {
-		if err := t.sharedSelfHosted.Wait(req.Context()); err != nil {
-			return nil, err
+		if t.selfHostedPool != nil {
+			// Acquire the shared concurrency permit before spending the optional
+			// throttle budget so queued requests cannot pass the throttle while
+			// the pool is full and then burst when capacity frees.
+			requestTransport = t.selfHostedPool.Transport(requestTransport)
 		}
+	} else if t.gate != nil && t.gate.bodyPool != nil {
+		requestTransport = t.gate.bodyPool.Transport(base)
 	}
+	dispatched := false
 	roundTrip := func() (*http.Response, error) {
-		response, roundTripErr := base.RoundTrip(req)
+		dispatched = true
+		response, roundTripErr := requestTransport.RoundTrip(req)
 		if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok {
 			status := 0
 			if response != nil {
@@ -328,6 +337,9 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		resp, err = roundTrip()
 	}
 	if err != nil {
+		if !dispatched {
+			closeRequestBody(req)
+		}
 		return nil, err
 	}
 	if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok && resp.Body != nil {
@@ -346,7 +358,40 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return resp, nil
 }
 
-func isPublicMusicBrainzHost(host string) bool {
+func closeRequestBody(req *http.Request) {
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+}
+
+// selfHostedThrottleTransport applies the optional self-hosted delay after the
+// shared pool has admitted the request, so throttle waits never outnumber the
+// pool's available capacity.
+type selfHostedThrottleTransport struct {
+	base       http.RoundTripper
+	selfHosted *selfHostedGate
+	shared     *SelfHostedRateGate
+}
+
+func (t selfHostedThrottleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.selfHosted != nil {
+		if err := t.selfHosted.wait(req.Context()); err != nil {
+			closeRequestBody(req)
+			return nil, err
+		}
+	}
+	if t.shared != nil {
+		if err := t.shared.Wait(req.Context()); err != nil {
+			closeRequestBody(req)
+			return nil, err
+		}
+	}
+	return t.base.RoundTrip(req)
+}
+
+// IsPublicHost reports whether host belongs to the public MusicBrainz service.
+// Self-hosted addresses must never consume the public request budget.
+func IsPublicHost(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	return host == "musicbrainz.org" || strings.HasSuffix(host, ".musicbrainz.org")
 }
@@ -433,5 +478,20 @@ func (g *selfHostedGate) wait(ctx context.Context) error {
 // NewGovernedHTTPClient constructs the shared HTTP transport used by the
 // existing connectivity checker and all SDK adapters.
 func NewGovernedHTTPClient(gate *PublicRateGate) *http.Client {
-	return &http.Client{Transport: &governedTransport{base: http.DefaultTransport, gate: gate}, Timeout: RequestTimeout}
+	return newGovernedHTTPClient(gate, nil)
+}
+
+// NewGovernedHTTPClientWithSelfHostedPool constructs the shared public
+// transport while also applying pool admission to non-public request hosts.
+// Public MusicBrainz hosts keep using gate exclusively, so the self-hosted
+// pool never consumes the public budget.
+func NewGovernedHTTPClientWithSelfHostedPool(gate *PublicRateGate, pool *providerpool.Pool) *http.Client {
+	return newGovernedHTTPClient(gate, pool)
+}
+
+func newGovernedHTTPClient(gate *PublicRateGate, pool *providerpool.Pool) *http.Client {
+	return &http.Client{
+		Transport: &governedTransport{base: http.DefaultTransport, gate: gate, selfHostedPool: pool},
+		Timeout:   RequestTimeout,
+	}
 }

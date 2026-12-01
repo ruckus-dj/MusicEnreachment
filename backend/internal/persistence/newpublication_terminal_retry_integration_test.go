@@ -60,7 +60,8 @@ func TestRetryFailedPublicationRollsBackInsertedRiverJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	var newJobs int
-	if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='publish_track_v1' AND args->>'operation_id'=?`, f.guard.OperationID.String()).Scan(ctx, &newJobs); err != nil {
+	if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind IN ('publish_track_v1','prepare_publication_assets_v1') AND args->>'operation_id'=?::text`,
+		f.guard.OperationID.String()).Scan(ctx, &newJobs); err != nil {
 		t.Fatal(err)
 	}
 	if state != "failed" || attempt != f.guard.ApplicationAttempt || newJobs != 0 {
@@ -111,7 +112,8 @@ func TestConcurrentRetryFailedPublicationHasOneWinner(t *testing.T) {
 		}
 	}
 	var enqueued int
-	if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='publish_track_v1' AND args->>'operation_id'=?`, f.guard.OperationID.String()).Scan(ctx, &enqueued); err != nil {
+	if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind IN ('publish_track_v1','prepare_publication_assets_v1') AND args->>'operation_id'=?::text`,
+		f.guard.OperationID.String()).Scan(ctx, &enqueued); err != nil {
 		t.Fatal(err)
 	}
 	if succeeded != 1 || failed != 1 || enqueued != 1 {
@@ -122,7 +124,7 @@ func TestConcurrentRetryFailedPublicationHasOneWinner(t *testing.T) {
 		t.Fatalf("read retry operation = %+v, %v", retried, err)
 	}
 	job, err := client.JobGet(ctx, *retried.RiverJobID)
-	if err != nil || job.Queue != publication.Queue {
-		t.Fatalf("retry River job = %+v, %v; want queue %q", job, err, publication.Queue)
+	if err != nil || job.Kind != (publication.AssetsArgs{}).Kind() || job.Queue != publication.AssetsQueue {
+		t.Fatalf("retry River job = %+v, %v; want %s on queue %q", job, err, (publication.AssetsArgs{}).Kind(), publication.AssetsQueue)
 	}
 }

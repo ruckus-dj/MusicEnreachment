@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type publicationLyricsSettings interface {
@@ -45,6 +48,17 @@ type PublicationLyricsResolution struct {
 
 func NewPublicationLyricsResolver(settings publicationLyricsSettings, lookup PublicationLyricsLookup) *PublicationLyricsResolver {
 	return &PublicationLyricsResolver{settings: settings, lookup: lookup}
+}
+
+func newPublicationLyricsResolver(registry publicationLyricsSettings) *PublicationLyricsResolver {
+	client, _ := lrclib.NewClient(&http.Client{Timeout: 10 * time.Second})
+	return NewPublicationLyricsResolver(registry, client)
+}
+
+// NewDefaultPublicationLyricsResolver constructs the LRCLIB resolver shared by
+// first-publication planning and durable asset preparation.
+func NewDefaultPublicationLyricsResolver(registry *settings.Registry) *PublicationLyricsResolver {
+	return newPublicationLyricsResolver(registry)
 }
 
 func (resolver *PublicationLyricsResolver) Resolve(ctx context.Context, request PublicationLyricsResolutionRequest) (PublicationLyricsResolution, error) {

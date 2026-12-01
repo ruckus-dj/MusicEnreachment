@@ -1,0 +1,349 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+)
+
+type automaticLyricsRetryRepository struct {
+	mu           sync.Mutex
+	capture      *persistence.PublicationAssetPreparation
+	installation *persistence.ToolInstallation
+	reads        int
+}
+
+func (repository *automaticLyricsRetryRepository) ReadPublicationAssetPreparation(
+	_ context.Context, _ uuid.UUID, _ int64, _ int,
+) (*persistence.PublicationAssetPreparation, error) {
+	repository.mu.Lock()
+	defer repository.mu.Unlock()
+	repository.reads++
+	if repository.capture == nil {
+		return nil, nil
+	}
+	clone := *repository.capture
+	clone.Input = repository.capture.Input.Clone()
+	return &clone, nil
+}
+
+func (*automaticLyricsRetryRepository) CommitPublicationAssetPreparation(
+	context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationPreparedLyrics,
+) (bool, error) {
+	return true, nil
+}
+
+func (repository *automaticLyricsRetryRepository) GetInstallation(
+	_ context.Context, id uuid.UUID,
+) (*persistence.ToolInstallation, error) {
+	if repository.installation == nil || repository.installation.ID != id {
+		return nil, errors.New("tool installation is unavailable")
+	}
+	clone := *repository.installation
+	return &clone, nil
+}
+
+type automaticLyricsRetrySettings struct {
+	output, tools string
+}
+
+func (settings automaticLyricsRetrySettings) GetOutputDirectory(context.Context) (string, bool, error) {
+	return settings.output, settings.output != "", nil
+}
+
+func (settings automaticLyricsRetrySettings) GetToolsDirectory(context.Context) (string, bool, error) {
+	return settings.tools, settings.tools != "", nil
+}
+
+type automaticLyricsRetryLyricsSettings struct{ enabled bool }
+
+func (settings automaticLyricsRetryLyricsSettings) GetLRCLIBEnabled(context.Context) (bool, error) {
+	return settings.enabled, nil
+}
+
+type automaticLyricsRetryLookup struct {
+	mu       sync.Mutex
+	calls    int
+	metadata lrclib.Metadata
+	result   lrclib.LookupResult
+	err      error
+}
+
+func (lookup *automaticLyricsRetryLookup) Lookup(_ context.Context, request lrclib.Metadata) (lrclib.LookupResult, error) {
+	lookup.mu.Lock()
+	defer lookup.mu.Unlock()
+	lookup.calls++
+	lookup.metadata = request
+	return lookup.result, lookup.err
+}
+
+func (lookup *automaticLyricsRetryLookup) callCount() int {
+	lookup.mu.Lock()
+	defer lookup.mu.Unlock()
+	return lookup.calls
+}
+
+type automaticLyricsRetryCommands struct {
+	mu              sync.Mutex
+	quiescence      bool
+	probeQuiescence *bool
+	probeErr        error
+	probeOutput     []byte
+	probeCalls      int
+}
+
+func (commands *automaticLyricsRetryCommands) Run(
+	_ context.Context, name string, args ...string,
+) (PublicationCommandResult, error) {
+	commands.mu.Lock()
+	defer commands.mu.Unlock()
+	if len(args) == 1 && args[0] == "-version" {
+		banner := []byte("ffmpeg version 7.0 build\n")
+		if filepath.Base(name) == "ffprobe" {
+			banner = []byte("ffprobe version 7.0 build\n")
+		}
+		return PublicationCommandResult{Output: banner, QuiescenceEstablished: commands.quiescence}, nil
+	}
+	commands.probeCalls++
+	quiescence := commands.quiescence
+	if commands.probeQuiescence != nil {
+		quiescence = *commands.probeQuiescence
+	}
+	if commands.probeErr != nil {
+		return PublicationCommandResult{QuiescenceEstablished: quiescence}, commands.probeErr
+	}
+	output := commands.probeOutput
+	if output == nil {
+		output = []byte(`{"format":{"duration":"183.375"}}`)
+	}
+	return PublicationCommandResult{Output: output, QuiescenceEstablished: quiescence}, nil
+}
+
+type automaticLyricsRetryFixture struct {
+	service     *PublicationAssetPreparer
+	repository  *automaticLyricsRetryRepository
+	commands    *automaticLyricsRetryCommands
+	lookup      *automaticLyricsRetryLookup
+	currentPath string
+}
+
+func newAutomaticLyricsRetryFixture(t *testing.T) *automaticLyricsRetryFixture {
+	t.Helper()
+	ctx := context.Background()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(base, "output")
+	if err := os.MkdirAll(output, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	toolsRoot, selections, pinned := pinnedToolFixture(t, true)
+	const relative = "Artist/Album/track.flac"
+	currentPath := filepath.Join(output, filepath.FromSlash(relative))
+	if err := os.MkdirAll(filepath.Dir(currentPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile("../integrations/metadata/testdata/eg.flac")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, err = flacFixtureWithoutPictures(contents)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(currentPath, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (metadata.Writer{}).Write(ctx, currentPath, map[string][]string{
+		"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}, "ALBUM": {"Current Album"},
+		"LYRICS": {"[00:01.00]stale current lyrics"},
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadFile(currentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(currentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, mtime := info.Size(), info.ModTime().UnixMicro()
+	digest := sha256.Sum256(written)
+	lossless := true
+	generation := uuid.New()
+	input := persistence.PublicationInputs{
+		Version:              persistence.PublicationInputsVersion,
+		QualityPolicyVersion: publication.QualityPolicyVersion,
+		IntentKind:           "rewrite",
+		Format:               publication.AudioFormatSource,
+		Rewrite: &persistence.PublicationRewriteInput{
+			CurrentGeneration: generation,
+			RelativePath:      relative,
+			Ownership: persistence.PublicationFileIdentity{
+				SizeBytes: &size, MTime: &mtime, SHA256: hex.EncodeToString(digest[:]),
+			},
+			AudioFacts: persistence.PersistedAudioFacts{
+				StreamIndex: 0, Codec: "flac", Lossless: &lossless,
+				Container: "flac", SupportedSourceContainer: true,
+			},
+		},
+		DesiredTags: map[string][]string{
+			"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}, "ALBUM": {"Current Album"},
+		},
+		Tools: selections,
+		AutomaticLyricsRetry: &persistence.PublicationAutomaticLyricsRetryInput{
+			ExpectedMetadataRevision:   1,
+			ConfirmedCurrentGeneration: generation,
+			CurrentAssets: persistence.PublicationAssetOutcomes{
+				Version: persistence.PublicationAssetOutcomesVersion,
+				Cover:   persistence.PublicationCoverOutcome{State: persistence.PublicationAssetAbsent},
+				Lyrics:  persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent},
+			},
+		},
+	}
+	guard := persistence.PublicationDeliveryGuard{
+		OperationID: uuid.New(), ApplicationAttempt: 1, RiverJobID: 42, RiverAttempt: 1,
+		Epoch: uuid.New(), CandidateGeneration: uuid.New(), ExpectedPositionID: uuid.New(),
+	}
+	repository := &automaticLyricsRetryRepository{
+		capture:      &persistence.PublicationAssetPreparation{Input: input, Guard: guard},
+		installation: pinned.installation,
+	}
+	commands := &automaticLyricsRetryCommands{quiescence: true}
+	lookup := &automaticLyricsRetryLookup{result: lrclib.LookupResult{
+		Found: true, Lyrics: "[00:02.00]replacement",
+	}}
+	return &automaticLyricsRetryFixture{
+		currentPath: currentPath,
+		repository:  repository,
+		commands:    commands,
+		lookup:      lookup,
+		service: &PublicationAssetPreparer{
+			repository: repository,
+			lyrics:     NewPublicationLyricsResolver(automaticLyricsRetryLyricsSettings{enabled: true}, lookup),
+			registry:   automaticLyricsRetrySettings{output: output, tools: toolsRoot},
+			platform:   tools.Platform{GOOS: "linux", GOARCH: "amd64"},
+			commands:   commands,
+		},
+	}
+}
+
+func TestPrepareAutomaticLyricsRetryUsesExactCurrentDurationAndStripsLyrics(t *testing.T) {
+	fixture := newAutomaticLyricsRetryFixture(t)
+	prepared, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lyrics := "[00:02.00]replacement"
+	if prepared.Source != "lrclib" || prepared.Lyrics != lyrics || prepared.SHA256 != lyricsSHA256(lyrics) || prepared.WarningCode != "" {
+		t.Fatalf("prepared lyrics = %#v", prepared)
+	}
+	if fixture.lookup.callCount() != 1 {
+		t.Fatalf("lookup calls = %d, want 1", fixture.lookup.callCount())
+	}
+	request := fixture.lookup.metadata
+	if request.Duration != 183.375 || request.Artist != "Current Artist" || request.Title != "Current Title" || request.Album != "Current Album" {
+		t.Fatalf("lookup request = %#v", request)
+	}
+	if fixture.repository.reads < 1 {
+		t.Fatal("capture was not re-read during tool verification")
+	}
+}
+
+func TestPrepareAutomaticLyricsRetryReturnsAbsenceOnProviderMiss(t *testing.T) {
+	fixture := newAutomaticLyricsRetryFixture(t)
+	fixture.lookup.result = lrclib.LookupResult{Found: false}
+	prepared, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Source != "none" || prepared.Lyrics != "" || prepared.SHA256 != "" ||
+		fixture.lookup.callCount() != 1 {
+		t.Fatalf("provider miss prepared = %#v, calls=%d", prepared, fixture.lookup.callCount())
+	}
+}
+
+func TestPrepareAutomaticLyricsRetryRejectsChangedCurrentWitness(t *testing.T) {
+	fixture := newAutomaticLyricsRetryFixture(t)
+	file, err := os.OpenFile(fixture.currentPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write([]byte("tampered")); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture); err == nil {
+		t.Fatal("changed current witness was accepted")
+	}
+	if fixture.lookup.callCount() != 0 {
+		t.Fatal("provider was consulted without a stable local witness")
+	}
+}
+
+func TestPrepareAutomaticLyricsRetryTreatsProbeFailureAsLocalError(t *testing.T) {
+	fixture := newAutomaticLyricsRetryFixture(t)
+	fixture.commands.probeErr = errors.New("probe unavailable")
+	_, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
+	if err == nil || !strings.Contains(err.Error(), "probe current publication duration") {
+		t.Fatalf("probe failure error = %v", err)
+	}
+	if fixture.lookup.callCount() != 0 {
+		t.Fatal("provider was consulted after a local probe failure")
+	}
+}
+
+func TestPrepareAutomaticLyricsRetryTreatsUnknownProbeQuiescenceAsLocalError(t *testing.T) {
+	fixture := newAutomaticLyricsRetryFixture(t)
+	unknown := false
+	fixture.commands.probeQuiescence = &unknown
+	_, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
+	if err == nil || !strings.Contains(err.Error(), "duration probe quiescence") {
+		t.Fatalf("unknown probe quiescence error = %v", err)
+	}
+	if fixture.lookup.callCount() != 0 {
+		t.Fatal("provider was consulted without established probe quiescence")
+	}
+}
+
+func TestPrepareAutomaticLyricsRetryRejectsSupersededCapture(t *testing.T) {
+	fixture := newAutomaticLyricsRetryFixture(t)
+	capture := fixture.repository.capture
+	fixture.repository.capture = nil
+	_, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), capture)
+	if err == nil || !strings.Contains(err.Error(), "pinned tools are unavailable") {
+		t.Fatalf("superseded capture error = %v", err)
+	}
+	if fixture.lookup.callCount() != 0 {
+		t.Fatal("provider was consulted after the capture was superseded")
+	}
+}
+
+func TestPrepareAutomaticLyricsRetryRequiresFrozenRetryInput(t *testing.T) {
+	fixture := newAutomaticLyricsRetryFixture(t)
+	capture := *fixture.repository.capture
+	capture.Input.AutomaticLyricsRetry = nil
+	if _, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), &capture); err == nil {
+		t.Fatal("capture without automatic retry authority was accepted")
+	}
+	if _, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), nil); err == nil {
+		t.Fatal("nil capture was accepted")
+	}
+}

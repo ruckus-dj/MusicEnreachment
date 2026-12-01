@@ -127,6 +127,7 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 		river.AddWorker(workers, matchingWorker)
 		river.AddWorker(workers, providerWorker)
 		river.AddWorker(workers, &PublicationWorker{})
+		river.AddWorker(workers, &PublicationAssetWorker{})
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
 	})
 	if err != nil {
@@ -338,7 +339,7 @@ func runLocalFallbackAndMusicBrainzRecovery(t *testing.T, scenario string) {
 	case "same position":
 		verifyMatchingRecheckSamePositionPublication(t, ctx, fixture, coordinator, recheckID, associationID, position, outputPath, outputHash)
 	case "different position":
-		verifyMatchingMoveAdmission(t, ctx, fixture, recheckID, position, outputHash)
+		verifyMatchingMoveAdmission(t, ctx, fixture, client, recheckID, position, outputHash)
 	}
 	if scenario == "without CURRENT" {
 		// A winning MusicBrainz recheck must invalidate the Local automatic
@@ -525,9 +526,14 @@ type abortLocalAlbumAdmission struct {
 
 func (inserter *abortLocalAlbumAdmission) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
 	result, err := inserter.RiverInserter.InsertTx(ctx, tx, args, opts)
-	if _, isPublication := args.(publication.TrackArgs); err != nil || !isPublication {
+	if err != nil {
 		return result, err
 	}
-	inserter.inserts++
-	return result, inserter.abort
+	switch args.(type) {
+	case publication.AssetsArgs, publication.TrackArgs:
+		inserter.inserts++
+		return result, inserter.abort
+	default:
+		return result, nil
+	}
 }

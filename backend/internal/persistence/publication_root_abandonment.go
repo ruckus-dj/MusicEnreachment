@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
@@ -105,10 +106,10 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 		return err
 	}
 	var jobs []int64
-	if err := tx.NewRaw(`SELECT job.id FROM river_job job WHERE job.kind='publish_track_v1'
+	if err := tx.NewRaw(`SELECT job.id FROM river_job job WHERE job.kind IN (?,?)
 		AND EXISTS (SELECT 1 FROM operation op WHERE op.id IN (?)
 			AND (op.river_job_id=job.id OR job.args->>'operation_id'=op.id::text))
-		ORDER BY job.id FOR UPDATE`, bun.List(operations)).Scan(ctx, &jobs); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		ORDER BY job.id FOR UPDATE`, (publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind(), bun.List(operations)).Scan(ctx, &jobs); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if len(jobs) != 0 {
@@ -204,11 +205,12 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 				State   string `bun:"state"`
 				Attempt int    `bun:"attempt"`
 			}
-			if err := tx.NewRaw(`SELECT id,kind,state,attempt FROM river_job WHERE kind='publish_track_v1'
-				AND (id=? OR args->>'operation_id'=?) ORDER BY id`, *operation.RiverJobID, attempt.OperationID).Scan(ctx, &exactJobs); err != nil {
+			if err := tx.NewRaw(`SELECT id,kind,state,attempt FROM river_job WHERE kind IN (?,?)
+				AND (id=? OR args->>'operation_id'=?) ORDER BY id`, (publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind(),
+				*operation.RiverJobID, attempt.OperationID).Scan(ctx, &exactJobs); err != nil {
 				return fmt.Errorf("read exact interrupted source-republish delivery: %w", err)
 			}
-			if len(exactJobs) != 1 || exactJobs[0].ID != claim.RiverJobID || exactJobs[0].Kind != "publish_track_v1" ||
+			if len(exactJobs) != 1 || exactJobs[0].ID != claim.RiverJobID || exactJobs[0].Kind != (publication.TrackArgs{}).Kind() ||
 				exactJobs[0].Attempt < claim.RiverAttempt || exactJobs[0].ID != *operation.RiverJobID ||
 				(exactJobs[0].State != "completed" && exactJobs[0].State != "cancelled" && exactJobs[0].State != "discarded") {
 				return fmt.Errorf("interrupted source-republish River delivery is not exactly finalized")
@@ -364,9 +366,9 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 		return err
 	}
 	if _, err := tx.NewRaw(`UPDATE river_job job SET state='cancelled',finalized_at=now()
-		WHERE job.kind='publish_track_v1' AND EXISTS (SELECT 1 FROM operation op WHERE op.id IN (?)
+		WHERE job.kind IN (?,?) AND EXISTS (SELECT 1 FROM operation op WHERE op.id IN (?)
 			AND (op.river_job_id=job.id OR job.args->>'operation_id'=op.id::text))
-		AND job.state IN ('available','pending','retryable','scheduled')`, bun.List(operations)).Exec(ctx); err != nil {
+		AND job.state IN ('available','pending','retryable','scheduled')`, (publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind(), bun.List(operations)).Exec(ctx); err != nil {
 		return err
 	}
 	if _, err := tx.NewRaw(`DELETE FROM operation WHERE id IN (?)`, bun.List(operations)).Exec(ctx); err != nil {

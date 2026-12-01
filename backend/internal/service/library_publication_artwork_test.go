@@ -269,8 +269,8 @@ func TestAutomaticAlbumAdmissionUsesBackgroundArtworkBudget(t *testing.T) {
 	_ = service.AdmitAutomaticAlbum(context.Background(), request)
 	// The explicit release-level preparation and the per-position admission
 	// both use the background budget; no call may take the interactive path.
-	if artwork.backgroundCalls != 2 || artwork.calls != 2 {
-		t.Fatalf("background/normal artwork calls = %d/%d, want 2/2", artwork.backgroundCalls, artwork.calls)
+	if artwork.backgroundCalls != 1 || artwork.calls != 1 {
+		t.Fatalf("background/normal artwork calls = %d/%d, want 1/1", artwork.backgroundCalls, artwork.calls)
 	}
 }
 

@@ -66,7 +66,7 @@ func (service *ProviderFetchService) StartAcoustIDLookup(ctx context.Context, wo
 	var operation *persistence.Operation
 	operationID := uuid.New()
 	args := ProviderFetchOperationArgs{OperationID: operationID}
-	if err := service.operations.CreateAcoustIDLookupOperationAndEnqueue(ctx, workID, explicitRefresh, service.river, args, nil, func(capture persistence.AcoustIDLookupCapture) (*persistence.Operation, error) {
+	if err := service.operations.CreateAcoustIDLookupOperationAndEnqueue(ctx, workID, explicitRefresh, service.river, args, acoustIDFetchInsertOpts(), func(capture persistence.AcoustIDLookupCapture) (*persistence.Operation, error) {
 		input := acoustIDLookupInput{
 			WorkID: capture.WorkID, FingerprintRowID: capture.FingerprintRowID, WinningResultID: capture.WinningResultID,
 			WinnerFingerprint: capture.WinnerFingerprint, AlgorithmNamespace: capture.AlgorithmNamespace,
@@ -94,7 +94,7 @@ func (service *ProviderFetchService) StartAcoustIDLookup(ctx context.Context, wo
 		}
 		sourceID, identity := capture.ProviderSourceID, capture.ConfigurationIdentity
 		operation = &persistence.Operation{
-			ID: operationID, Kind: "provider_acoustid_lookup", State: "queued", Stage: "queued", InputSnapshot: snapshot,
+			ID: operationID, Kind: acoustIDLookupOperationKind, State: "queued", Stage: "queued", InputSnapshot: snapshot,
 			ProviderSourceID: &sourceID, ProviderConfigurationIdentity: &identity,
 			ProviderCacheKey: &cacheKey, ProviderExplicitRefresh: explicitRefresh,
 		}

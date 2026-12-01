@@ -274,7 +274,7 @@ func testPublicationSourceExecution(t *testing.T, target string, confirmation ..
 		{PackageKind: "ffmpeg", InstallationID: installationID, RelativePath: "bin/ffmpeg", Executable: "ffmpeg", Version: "ffmpeg 1 + ffprobe 1", VersionBanner: "ffmpeg version 1"},
 		{PackageKind: "ffmpeg", InstallationID: installationID, RelativePath: "bin/ffmpeg", Executable: "ffprobe", Version: "ffmpeg 1 + ffprobe 1", VersionBanner: "ffprobe version 1"},
 	}
-	inputs := persistence.PublicationInputs{Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion, IntentKind: "audio", InitialLyrics: &persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 0}, Format: "source", DesiredTags: map[string][]string{}, Tools: tools, Audio: &persistence.PublicationAudioInput{
+	inputs := persistence.PublicationInputs{Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion, IntentKind: "audio", InitialLyrics: &persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 1}, Format: "source", DesiredTags: map[string][]string{}, Tools: tools, Audio: &persistence.PublicationAudioInput{
 		WorkID: workID, RootID: rootID, LocationID: locationID, MediaVariantID: variantID, ProbeResultID: variantID,
 		ConfiguredRootPath: sourceRoot, InventoryRootPath: sourceRoot, RelativePath: "track.flac", SizeBytes: info.Size(), MTime: oldMTime,
 		AnalysisPolicyVersion: 1, FFProbeVersion: "ffprobe 1", AudioFacts: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: preparationBoolPointer(true), Channels: preparationIntPointer(2), ChannelLayout: "stereo", SampleRate: preparationIntPointer(48000), BitDepth: preparationIntPointer(24), Container: "flac", SupportedSourceContainer: true},
@@ -287,7 +287,9 @@ func testPublicationSourceExecution(t *testing.T, target string, confirmation ..
 	expectedAuthorityMode := ""
 	var scenarioOutput string
 	var riverJobID int64
-	if err := db.NewRaw(`INSERT INTO river_job(kind,args,state,attempt) VALUES ('publish_track_v1','{}','running',1) RETURNING id`).Scan(ctx, &riverJobID); err != nil {
+	if err := db.NewRaw(`INSERT INTO river_job(kind,args,queue,state,attempt)
+		VALUES (?,jsonb_build_object('operation_id', ?::text),?,'available',0) RETURNING id`,
+		(publication.AssetsArgs{}).Kind(), operationID, publication.AssetsQueue).Scan(ctx, &riverJobID); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, _ := json.Marshal(map[string]any{"version": 1, "position_id": positionID, "output_epoch": epoch, "intent_kind": "audio"})
@@ -580,10 +582,8 @@ func testPublicationSourceExecution(t *testing.T, target string, confirmation ..
 				t.Fatalf("read admitted operation = %+v, %v", op, err)
 			}
 			riverJobID = *op.RiverJobID
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, riverJobID); err != nil {
-				t.Fatal(err)
-			}
 		}
+		riverJobID = startPreparedPublicationFixture(t, ctx, db, manager, registry, operationID, riverJobID)
 		var afterToolVersion func()
 		for _, option := range confirmation {
 			if scenario, ok := option.(publicationDeliveryScenario); ok {

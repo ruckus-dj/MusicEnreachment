@@ -126,15 +126,14 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	if snapshot == nil || snapshot.Library == nil || snapshot.Library.ActiveEpoch != expectedEpoch {
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
-	initialReleaseMBID, initialReleaseLinked := firstPublicationArtworkReleaseIdentity(snapshot)
 	// Artwork is prepared before the snapshot used for planning and admission.
 	// The primary service reports definitive absence as success; pending or
 	// temporarily unavailable providers block instead of silently publishing
-	// without a cover. CURRENT rewrites never reach this path.
-	if snapshot.Library.Current == nil && snapshot.Library.ActiveAttempt == nil {
-		// Automatic album admission is the unattended background path; manual
-		// first publication keeps the interactive API deadline.
-		if err := service.preparePublicationArtwork(ctx, releaseID, album != nil); err != nil {
+	// without a cover. The automatic album stage already prepared the release
+	// once, before it began admitting positions; don't fetch from that loop.
+	if album == nil && firstPublicationCoverPreparationEligible(snapshot) {
+		initialReleaseMBID, initialReleaseLinked := firstPublicationArtworkReleaseIdentity(snapshot)
+		if err := service.preparePublicationArtwork(ctx, releaseID, false); err != nil {
 			return uuid.Nil, err
 		}
 		snapshot, err = repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)

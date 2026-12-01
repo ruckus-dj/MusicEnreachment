@@ -27,6 +27,7 @@ type ProviderFetchService struct {
 	now        func() time.Time
 	operations durableProviderOperationRepository
 	river      persistence.RiverInserter
+	fetchGate  providerFetchGate
 }
 
 type durableProviderOperationRepository interface {
@@ -36,8 +37,17 @@ type durableProviderOperationRepository interface {
 	ClaimProviderOperationDelivery(context.Context, uuid.UUID, int, int64) (int64, bool, error)
 }
 
-// ProviderFetchQueue handles durable provider requests independently of tool work.
-const ProviderFetchQueue = "provider-fetch"
+const (
+	ProviderFetchQueue              = persistence.MusicBrainzPublicFetchQueue
+	MusicBrainzSelfHostedFetchQueue = persistence.MusicBrainzSelfHostedFetchQueue
+	AcoustIDFetchQueue              = "provider-acoustid"
+
+	acoustIDLookupOperationKind = "provider_acoustid_lookup"
+)
+
+func acoustIDFetchInsertOpts() *river.InsertOpts {
+	return &river.InsertOpts{Queue: AcoustIDFetchQueue}
+}
 
 // ProviderFetchOperationArgs intentionally contains no request data or credentials.
 // Workers reload the typed intent and captured source configuration from operation.
@@ -211,6 +221,13 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if operation.RiverJobID == nil || *operation.RiverJobID != jobID || operation.State == "succeeded" || operation.State == "failed" {
 		return nil
 	}
+	if operation.Kind != acoustIDLookupOperationKind && operation.ProviderSourceID != nil && operation.ProviderCacheKey != nil {
+		release, err := service.fetchGate.acquire(ctx, providerFetchKey{*operation.ProviderSourceID, *operation.ProviderCacheKey})
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	epoch, claimed, err := service.operations.ClaimProviderOperationDelivery(ctx, id, operation.Attempt, jobID)
 	if err != nil {
 		return err
@@ -218,7 +235,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if !claimed {
 		return fmt.Errorf("provider operation delivery is already claimed")
 	}
-	if operation.Kind == "provider_acoustid_lookup" {
+	if operation.Kind == acoustIDLookupOperationKind {
 		return service.executeAcoustIDOperation(ctx, operations, operation, epoch, jobID)
 	}
 	if operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil || operation.ProviderCacheKey == nil {
@@ -607,6 +624,11 @@ func fetchProviderResponse[T any](service *ProviderFetchService, ctx context.Con
 	if err != nil {
 		return zero, err
 	}
+	release, err := service.fetchGate.acquire(ctx, providerFetchKey{source.ID, cacheKey})
+	if err != nil {
+		return zero, err
+	}
+	defer release()
 	ticket, err := service.cache.BeginRefresh(ctx, source.ID, cacheKey, config.Identity)
 	if err != nil {
 		return zero, err

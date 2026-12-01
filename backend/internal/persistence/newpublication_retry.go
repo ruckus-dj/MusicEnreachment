@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -172,7 +173,12 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		if err := recordScanPipelinePublicationManual(ctx, tx, attempt.Epoch, attempt.PositionID, operation); err != nil {
 			return err
 		}
-		result, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: id}, nil)
+		requiresAssetPreparation := publicationAttemptNeedsPreparedLyrics(attempt.FrozenInputs)
+		var jobArgs river.JobArgs = publication.TrackArgs{OperationID: id}
+		if requiresAssetPreparation {
+			jobArgs = publication.AssetsArgs{OperationID: id}
+		}
+		result, err := client.InsertTx(ctx, tx.Tx, jobArgs, nil)
 		if err != nil {
 			return fmt.Errorf("retry publication: insert River job: %w", err)
 		}
@@ -193,7 +199,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("retry publication: update operation: %w", err)
 		}
-		if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='queued' WHERE operation_id=?`, id).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='queued',prepared_lyrics=NULL WHERE operation_id=?`, id).Exec(ctx); err != nil {
 			return fmt.Errorf("retry publication: queue frozen attempt: %w", err)
 		}
 		if held != nil {

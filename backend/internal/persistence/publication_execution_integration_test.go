@@ -73,9 +73,11 @@ func newPublicationExecutionFixtureWithDatabase(t *testing.T, db *bun.DB, scope 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id) VALUES (?,'publish_track_v1','queued','queued',?::jsonb,1,?)`, operationID, snapshot, jobID); err != nil {
 		t.Fatal(err)
 	}
+	// Audio fixtures carry the preflight settled-absence receipt so executor
+	// tests exercise the admitted track phase rather than an asset job.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication_attempt
-		(operation_id,position_id,epoch,expected_generation,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
-		VALUES (?,?,?,NULL,?,'audio','queued',?::jsonb,'{}')`, operationID, positionID, epoch, candidateID, string(frozenInputs)); err != nil {
+		(operation_id,position_id,epoch,expected_generation,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest,prepared_lyrics)
+		VALUES (?,?,?,NULL,?,'audio','queued',?::jsonb,'{}','{"source":"none","lyrics":"","sha256":"","warning_code":""}'::jsonb)`, operationID, positionID, epoch, candidateID, string(frozenInputs)); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {

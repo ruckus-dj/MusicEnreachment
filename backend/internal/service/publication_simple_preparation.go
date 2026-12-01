@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
@@ -33,8 +31,11 @@ type PublicationSimplePreparation struct {
 	MetadataReader interface {
 		Read(context.Context, string, metadata.ReadRequest) (metadata.Capture, error)
 	}
-	Lyrics     *PublicationLyricsResolver
-	CoverInput *persistence.PublicationAttemptCoverInput
+	// PreparedLyrics is the durable preflight receipt for inputs that require
+	// automatic lyrics resolution. Execution consumes it instead of performing
+	// provider lookups or probing CURRENT itself.
+	PreparedLyrics *persistence.PublicationPreparedLyrics
+	CoverInput     *persistence.PublicationAttemptCoverInput
 }
 
 // PublicationSimplePreparationResult carries read-back evidence and a bounded
@@ -307,8 +308,20 @@ func (preparation PublicationSimplePreparation) Prepare(
 		preparation.Validator == nil || preparation.Metadata == nil || ((input.Format != publication.AudioFormatSource || input.Audio != nil) && preparation.FFmpegPath == "") {
 		return PublicationSimplePreparationResult{}, errors.New("simple publication preparation dependencies or rewrite input are incomplete")
 	}
-	if input.AutomaticLyricsRetry != nil && (preparation.FFprobePath == "" || preparation.MetadataReader == nil) {
-		return PublicationSimplePreparationResult{}, errors.New("optional lyrics preparation requires pinned probing and metadata readers")
+	if input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil {
+		receipt := preparation.PreparedLyrics
+		if receipt == nil {
+			return PublicationSimplePreparationResult{}, errors.New("publication lyrics preflight receipt is unavailable")
+		}
+		if err := receipt.Validate(); err != nil {
+			return PublicationSimplePreparationResult{}, fmt.Errorf("publication lyrics preflight receipt is invalid: %w", err)
+		}
+		if receipt.Lyrics != "" && preparation.MetadataReader == nil {
+			return PublicationSimplePreparationResult{}, errors.New("prepared publication lyrics require a metadata reader for read-back")
+		}
+	}
+	if input.AutomaticLyricsRetry != nil && preparation.MetadataReader == nil {
+		return PublicationSimplePreparationResult{}, errors.New("automatic lyrics retry requires a metadata reader for CURRENT validation")
 	}
 	if input.Audio != nil && preparation.CoverInput != nil && preparation.CoverInput.State == "value" && preparation.MetadataReader == nil {
 		return PublicationSimplePreparationResult{}, errors.New("first-audio cover validation requires a metadata reader")
@@ -385,12 +398,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 		}
 	}
 	if input.InitialLyrics != nil {
-		capture := initialLyricsCapture(input)
-		lookupMetadata := initialLyricsLookupMetadataFromFrozen(input)
-		acquisition, err := resolveInitialPublicationLyrics(ctx, preparation.Lyrics, *input.InitialLyrics, capture.Tags, lookupMetadata)
-		if err != nil {
-			return PublicationSimplePreparationResult{}, fmt.Errorf("resolve initial publication lyrics: %w", err)
-		}
+		acquisition := preparation.PreparedLyrics
 		projection, err := simpleInitialLyricsProjection(input.InitialLyrics.ExpectedMetadataRevision, input.InitialLyrics.Desired, acquisition.Source, acquisition.SHA256, acquisition.WarningCode, persistence.PublicationInitialLyricsNotRequested, "")
 		if err != nil {
 			return PublicationSimplePreparationResult{}, err
@@ -406,35 +414,21 @@ func (preparation PublicationSimplePreparation) Prepare(
 		}
 	}
 	if input.AutomaticLyricsRetry != nil {
-		capture, err := preparation.MetadataReader.Read(ctx, inputPath, metadata.ReadRequest{CoverInspection: true})
+		// The desired tags are the frozen non-lyrics CURRENT metadata captured at
+		// admission. Re-read the private copy of CURRENT so execution cannot
+		// silently overwrite metadata that changed after preflight; the duration
+		// probe and provider lookup intentionally stay in preflight.
+		capture, err := preparation.MetadataReader.Read(ctx, tempInput, metadata.ReadRequest{CoverInspection: true})
 		if err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("read current publication metadata: %w", err)
 		}
-		probe, probeErr := preparation.Commands.Run(ctx, preparation.FFprobePath, "-v", "error", "-show_entries", "format=duration", "-of", "json", inputPath)
-		if !probe.QuiescenceEstablished {
-			return PublicationSimplePreparationResult{}, errors.Join(probeErr, errors.New("publication duration probe quiescence was not established"))
+		currentTags := cloneTagMap(capture.Tags)
+		deleteTag(currentTags, "LYRICS")
+		if !equalTags(currentTags, input.DesiredTags) {
+			return PublicationSimplePreparationResult{}, errors.New("current publication metadata changed before automatic lyrics retry")
 		}
-		if probeErr != nil {
-			return PublicationSimplePreparationResult{}, fmt.Errorf("probe current publication duration: %w", probeErr)
-		}
-		var data struct {
-			Format struct {
-				Duration string `json:"duration"`
-			} `json:"format"`
-		}
-		if err := json.Unmarshal(probe.Output, &data); err != nil {
-			return PublicationSimplePreparationResult{}, fmt.Errorf("decode current publication duration: %w", err)
-		}
-		duration, err := strconv.ParseFloat(strings.TrimSpace(data.Format.Duration), 64)
-		if err != nil || duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
-			duration = 0
-		}
-		lookupTags, lookupMetadata := automaticLyricsRetryLookupInputs(capture, duration)
-		resolved, err := preparation.Lyrics.Resolve(ctx, PublicationLyricsResolutionRequest{SelectedSourceTags: lookupTags, Metadata: lookupMetadata})
-		if err != nil {
-			return PublicationSimplePreparationResult{}, fmt.Errorf("resolve current publication lyrics: %w", err)
-		}
-		prepared.LyricsResolution = &resolved
+		resolved := preparation.PreparedLyrics
+		prepared.LyricsResolution = &PublicationLyricsResolution{Source: resolved.Source, SHA256: resolved.SHA256, WarningCode: resolved.WarningCode}
 		outcome := persistence.PublicationAutomaticLyricsRetryNoResult
 		if resolved.Lyrics != "" {
 			tags["LYRICS"] = []string{resolved.Lyrics}

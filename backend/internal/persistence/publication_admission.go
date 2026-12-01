@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -543,7 +544,11 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 			return uuid.Nil, fmt.Errorf("admit publication: encode frozen manual lyrics input: %w", err)
 		}
 	}
-	result, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: operationID}, nil)
+	var jobArgs river.JobArgs = publication.TrackArgs{OperationID: operationID}
+	if publicationInputsRequireAssetPreparation(input) {
+		jobArgs = publication.AssetsArgs{OperationID: operationID}
+	}
+	result, err := client.InsertTx(ctx, tx.Tx, jobArgs, nil)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: insert River job: %w", err)
 	}

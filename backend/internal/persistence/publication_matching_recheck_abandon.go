@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
@@ -214,19 +215,22 @@ func lockMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, memb
 	}
 	var jobs []struct {
 		ID          int64      `bun:"id"`
+		Kind        string     `bun:"kind"`
 		Attempt     int        `bun:"attempt"`
 		State       string     `bun:"state"`
 		Matches     bool       `bun:"matches"`
 		FinalizedAt *time.Time `bun:"finalized_at"`
 	}
-	if err := tx.NewRaw(`SELECT id,attempt,state,finalized_at,
-			(kind='publish_track_v1' AND args->>'operation_id'=?) IS TRUE AS matches FROM river_job
-		WHERE id=? OR (kind='publish_track_v1' AND args->>'operation_id'=?) ORDER BY id FOR UPDATE`,
-		member.OperationID.String(), *operation.RiverJobID, member.OperationID.String()).Scan(ctx, &jobs); err != nil {
+	if err := tx.NewRaw(`SELECT id,kind,attempt,state,finalized_at,
+			(kind IN (?,?) AND args->>'operation_id'=?) IS TRUE AS matches FROM river_job
+		WHERE id=? OR (kind IN (?,?) AND args->>'operation_id'=?) ORDER BY id FOR UPDATE`,
+		(publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind(), member.OperationID.String(),
+		*operation.RiverJobID, (publication.TrackArgs{}).Kind(), (publication.AssetsArgs{}).Kind(), member.OperationID.String()).Scan(ctx, &jobs); err != nil {
 		return delivery, fmt.Errorf("lock abandoned matching recheck jobs: %w", err)
 	}
 	var jobAttempt int
 	var foundJob bool
+	var assetPreinstall bool
 	for _, job := range jobs {
 		if !job.Matches || job.FinalizedAt == nil || (job.State != "completed" && job.State != "cancelled" && job.State != "discarded") {
 			return delivery, ErrPublicationAdmissionConflict
@@ -234,6 +238,7 @@ func lockMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, memb
 		if job.ID == *operation.RiverJobID {
 			foundJob = true
 			jobAttempt = job.Attempt
+			assetPreinstall = job.Kind == (publication.AssetsArgs{}).Kind()
 		}
 	}
 	delivery.JobID = *operation.RiverJobID
@@ -251,7 +256,10 @@ func lockMatchingRecheckAbandonmentDelivery(ctx context.Context, tx bun.Tx, memb
 			quiescent = true
 		}
 	}
-	if !quiescent && (len(delivery.Claims) != 0 || attempt.Phase != "queued" || operation.StartedAt != nil || jobAttempt != 0) {
+	// A terminal asset delivery whose worker never installed anything is a
+	// pre-install attempt even when River already counted an attempt.
+	if !quiescent && (len(delivery.Claims) != 0 || attempt.Phase != "queued" || operation.StartedAt != nil ||
+		jobAttempt != 0 && !assetPreinstall) {
 		return delivery, ErrPublicationAdmissionConflict
 	}
 	// A pruned job cannot be redelivered. The failed operation plus its exact

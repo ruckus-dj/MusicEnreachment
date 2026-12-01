@@ -1,0 +1,465 @@
+package providerpool_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func testRequest(t *testing.T, ctx context.Context, path string) *http.Request {
+	t.Helper()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://provider.example"+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
+func testResponse(request *http.Request, body io.ReadCloser) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       body,
+		Request:    request,
+	}
+}
+
+func testDo(t *testing.T, client *http.Client, ctx context.Context, path string) chan error {
+	t.Helper()
+	request := testRequest(t, ctx, path)
+	done := make(chan error, 1)
+	go func() {
+		response, err := client.Do(request)
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		done <- err
+	}()
+	return done
+}
+
+func TestPoolLimitsConcurrentRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(2, 0)
+		entered := make(chan string, 3)
+		releases := map[string]chan struct{}{
+			"/one": make(chan struct{}), "/two": make(chan struct{}), "/three": make(chan struct{}),
+		}
+		var mu sync.Mutex
+		inFlight, peak := 0, 0
+		base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			mu.Lock()
+			inFlight++
+			if inFlight > peak {
+				peak = inFlight
+			}
+			mu.Unlock()
+			entered <- request.URL.Path
+			<-releases[request.URL.Path]
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+			return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+		})
+		client := &http.Client{Transport: pool.Transport(base)}
+
+		first := testDo(t, client, context.Background(), "/one")
+		second := testDo(t, client, context.Background(), "/two")
+		if got := <-entered; got != "/one" && got != "/two" {
+			t.Fatalf("unexpected first path %q", got)
+		}
+		if got := <-entered; got != "/one" && got != "/two" {
+			t.Fatalf("unexpected second path %q", got)
+		}
+		third := testDo(t, client, context.Background(), "/three")
+		synctest.Wait()
+		select {
+		case path := <-entered:
+			t.Fatalf("third request %q entered while two were in flight", path)
+		default:
+		}
+
+		close(releases["/one"])
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		if got := <-entered; got != "/three" {
+			t.Fatalf("third request path = %q, want /three", got)
+		}
+		close(releases["/two"])
+		close(releases["/three"])
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-third; err != nil {
+			t.Fatal(err)
+		}
+
+		mu.Lock()
+		got := peak
+		mu.Unlock()
+		if got != 2 {
+			t.Fatalf("peak in-flight requests = %d, want 2", got)
+		}
+	})
+}
+
+func TestPoolHoldsPermitUntilBodyEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(1, 0)
+		entered := make(chan string, 2)
+		pipeReader, pipeWriter := io.Pipe()
+		base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			entered <- request.URL.Path
+			if request.URL.Path == "/held" {
+				return testResponse(request, pipeReader), nil
+			}
+			return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+		})
+		client := &http.Client{Transport: pool.Transport(base)}
+
+		held, err := client.Do(testRequest(t, context.Background(), "/held"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := <-entered; got != "/held" {
+			t.Fatalf("entered path = %q", got)
+		}
+		waiting := testDo(t, client, context.Background(), "/waiting")
+		synctest.Wait()
+		select {
+		case path := <-entered:
+			t.Fatalf("request %q entered before the held body reached EOF", path)
+		default:
+		}
+
+		readDone := make(chan string, 1)
+		go func() {
+			data, _ := io.ReadAll(held.Body)
+			readDone <- string(data)
+		}()
+		if _, err := pipeWriter.Write([]byte("partial")); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case path := <-entered:
+			t.Fatalf("request %q entered before the held body reached EOF", path)
+		default:
+		}
+
+		if err := pipeWriter.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-readDone; got != "partial" {
+			t.Fatalf("read body = %q, want partial", got)
+		}
+		if got := <-entered; got != "/waiting" {
+			t.Fatalf("waiting request path = %q", got)
+		}
+		if err := <-waiting; err != nil {
+			t.Fatal(err)
+		}
+		_ = held.Body.Close()
+	})
+}
+
+func TestPoolReleasesPermitOnBodyClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(1, 0)
+		entered := make(chan string, 2)
+		base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			entered <- request.URL.Path
+			return testResponse(request, io.NopCloser(strings.NewReader("body"))), nil
+		})
+		client := &http.Client{Transport: pool.Transport(base)}
+
+		held, err := client.Do(testRequest(t, context.Background(), "/held"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		waiting := testDo(t, client, context.Background(), "/waiting")
+		synctest.Wait()
+		select {
+		case path := <-entered:
+			t.Fatalf("request %q entered before the held body was closed", path)
+		default:
+		}
+		if err := held.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-entered; got != "/waiting" {
+			t.Fatalf("waiting request path = %q", got)
+		}
+		if err := <-waiting; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPoolReleasesPermitOnRoundTripError(t *testing.T) {
+	pool := providerpool.New(1, 0)
+	var calls int
+	base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("boom")
+		}
+		return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+	})
+	client := &http.Client{Transport: pool.Transport(base)}
+
+	if _, err := client.Do(testRequest(t, context.Background(), "/error")); err == nil {
+		t.Fatal("expected first request error")
+	}
+	response, err := client.Do(testRequest(t, context.Background(), "/retry"))
+	if err != nil {
+		t.Fatalf("permit was not released after round trip error: %v", err)
+	}
+	_ = response.Body.Close()
+}
+
+func TestPoolWaitForPermitIsCancelable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(1, 0)
+		entered := make(chan string, 3)
+		releaseFirst := make(chan struct{})
+		base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			entered <- request.URL.Path
+			if request.URL.Path == "/first" {
+				<-releaseFirst
+			}
+			return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+		})
+		client := &http.Client{Transport: pool.Transport(base)}
+
+		first := testDo(t, client, context.Background(), "/first")
+		if got := <-entered; got != "/first" {
+			t.Fatalf("entered path = %q", got)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		second := testDo(t, client, ctx, "/second")
+		synctest.Wait()
+		cancel()
+		if err := <-second; !errors.Is(err, context.Canceled) {
+			t.Fatalf("second request error = %v, want context.Canceled", err)
+		}
+		select {
+		case path := <-entered:
+			t.Fatalf("canceled request %q reached the base transport", path)
+		default:
+		}
+
+		close(releaseFirst)
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		third := testDo(t, client, context.Background(), "/third")
+		if got := <-entered; got != "/third" {
+			t.Fatalf("third request path = %q", got)
+		}
+		if err := <-third; err != nil {
+			t.Fatalf("permit was not released after cancellation: %v", err)
+		}
+	})
+}
+
+type trackingBody struct {
+	mu     sync.Mutex
+	closed bool
+}
+
+func (b *trackingBody) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (b *trackingBody) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *trackingBody) wasClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+func TestPoolClosesRequestBodyWhenPermitWaitIsCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(1, 0)
+		baseEntered := make(chan struct{}, 1)
+		releaseFirst := make(chan struct{})
+		base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			baseEntered <- struct{}{}
+			<-releaseFirst
+			return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+		})
+		transport := pool.Transport(base)
+
+		firstRequest := testRequest(t, context.Background(), "/first")
+		firstDone := make(chan *http.Response, 1)
+		go func() {
+			response, _ := transport.RoundTrip(firstRequest)
+			firstDone <- response
+		}()
+		<-baseEntered
+
+		body := new(trackingBody)
+		ctx, cancel := context.WithCancel(context.Background())
+		request := testRequest(t, ctx, "/canceled")
+		request.Body = body
+		canceledDone := make(chan error, 1)
+		go func() {
+			_, err := transport.RoundTrip(request)
+			canceledDone <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-canceledDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled request error = %v", err)
+		}
+		if !body.wasClosed() {
+			t.Fatal("canceled request body was not closed")
+		}
+
+		close(releaseFirst)
+		response := <-firstDone
+		if response != nil {
+			_ = response.Body.Close()
+		}
+	})
+}
+
+func TestPoolCanceledSpacingWaitReservesNoSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 100 * time.Millisecond
+		pool := providerpool.New(2, interval)
+		starts := make(chan time.Time, 3)
+		base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			starts <- time.Now()
+			return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+		})
+		client := &http.Client{Transport: pool.Transport(base)}
+
+		held, err := client.Do(testRequest(t, context.Background(), "/first"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstStart := <-starts
+
+		ctx, cancel := context.WithCancel(context.Background())
+		second := testDo(t, client, ctx, "/second")
+		synctest.Wait()
+		cancel()
+		if err := <-second; !errors.Is(err, context.Canceled) {
+			t.Fatalf("second request error = %v, want context.Canceled", err)
+		}
+
+		third := testDo(t, client, context.Background(), "/third")
+		thirdStart := <-starts
+		if got := thirdStart.Sub(firstStart); got != interval {
+			t.Fatalf("third start spacing = %s, want exactly %s", got, interval)
+		}
+		if err := <-third; err != nil {
+			t.Fatal(err)
+		}
+		_ = held.Body.Close()
+	})
+}
+
+func TestPoolZeroIntervalDoesNotSpaceStarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(2, 0)
+		starts := make(chan time.Time, 2)
+		base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			starts <- time.Now()
+			return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+		})
+		client := &http.Client{Transport: pool.Transport(base)}
+
+		first := testDo(t, client, context.Background(), "/first")
+		second := testDo(t, client, context.Background(), "/second")
+		firstStart := <-starts
+		secondStart := <-starts
+		if !firstStart.Equal(secondStart) {
+			t.Fatalf("zero interval introduced spacing: %s vs %s", firstStart, secondStart)
+		}
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPoolsAreIndependent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		firstPool := providerpool.New(1, 0)
+		secondPool := providerpool.New(1, 0)
+		releaseFirst := make(chan struct{})
+		firstEntered := make(chan string, 2)
+		secondEntered := make(chan string, 1)
+		firstBase := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			firstEntered <- request.URL.Path
+			<-releaseFirst
+			return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+		})
+		secondBase := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			secondEntered <- request.URL.Path
+			return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+		})
+		firstClient := &http.Client{Transport: firstPool.Transport(firstBase)}
+		secondClient := &http.Client{Transport: secondPool.Transport(secondBase)}
+
+		blocked := testDo(t, firstClient, context.Background(), "/blocked")
+		<-firstEntered
+		queued := testDo(t, firstClient, context.Background(), "/queued")
+		synctest.Wait()
+		select {
+		case path := <-firstEntered:
+			t.Fatalf("second request %q bypassed the first pool", path)
+		default:
+		}
+
+		independent := testDo(t, secondClient, context.Background(), "/independent")
+		synctest.Wait()
+		select {
+		case got := <-secondEntered:
+			if got != "/independent" {
+				t.Fatalf("second pool entered path = %q", got)
+			}
+		default:
+			t.Fatal("a blocked pool delayed an independent pool")
+		}
+		if err := <-independent; err != nil {
+			t.Fatal(err)
+		}
+
+		close(releaseFirst)
+		if err := <-blocked; err != nil {
+			t.Fatal(err)
+		}
+		if got := <-firstEntered; got != "/queued" {
+			t.Fatalf("queued request path = %q", got)
+		}
+		if err := <-queued; err != nil {
+			t.Fatal(err)
+		}
+	})
+}

@@ -52,6 +52,11 @@ type Client struct {
 	httpClient *http.Client
 	endpoint   string
 	waiter     Waiter
+	// transportTimeout reports that the HTTP transport bounds each admitted
+	// attempt with RequestTimeout. Such a client must leave admission waits
+	// (shared limiter slot or 429 cooldown) to the caller's context instead of
+	// deriving an earlier deadline.
+	transportTimeout bool
 }
 
 // LookupResult is unavailable when no application key was configured.
@@ -77,6 +82,14 @@ func NewClient(client *http.Client, waiter Waiter) *Client {
 	return NewClientWithEndpoint(client, waiter, OfficialEndpoint)
 }
 
+// NewPublicLookupClient returns a client for background durable lookups on the
+// shared AcoustID public budget. Admission follows the caller's context, so a
+// shared cooldown wait is not mistaken for a network timeout; RequestTimeout is
+// applied only after admission and bounds the dispatch and response body.
+func NewPublicLookupClient() *Client {
+	return newPublicLookupClient(OfficialEndpoint, NewPublicTransport(nil))
+}
+
 // NewClientWithEndpoint allows an HTTP test server to exercise this adapter.
 // Production callers should use NewClient and the official endpoint.
 func NewClientWithEndpoint(client *http.Client, waiter Waiter, endpoint string) *Client {
@@ -84,6 +97,14 @@ func NewClientWithEndpoint(client *http.Client, waiter Waiter, endpoint string) 
 		client = &http.Client{Timeout: RequestTimeout}
 	}
 	return &Client{httpClient: client, waiter: waiter, endpoint: endpoint}
+}
+
+func newPublicLookupClient(endpoint string, transport http.RoundTripper) *Client {
+	return &Client{
+		httpClient:       &http.Client{Transport: transport},
+		endpoint:         endpoint,
+		transportTimeout: true,
+	}
 }
 
 // Lookup sends the application key in the form body, never in the URL.
@@ -189,12 +210,20 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 	// blocking limiter cannot hang the request. context.WithTimeout keeps the
 	// caller's earlier deadline when it is sooner, so an existing caller timeout
 	// is preserved rather than extended.
-	timeout := c.httpClient.Timeout
-	if timeout <= 0 {
-		timeout = RequestTimeout
+	//
+	// A client whose transport bounds admitted attempts itself defers admission
+	// entirely to the caller's context, because RequestTimeout starts only after
+	// admission. Otherwise a shared 429 cooldown longer than RequestTimeout
+	// would make the request fail before it could be sent.
+	if !c.transportTimeout {
+		timeout := c.httpClient.Timeout
+		if timeout <= 0 {
+			timeout = RequestTimeout
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 
 	if c.waiter != nil {
 		if err := c.waiter.Wait(ctx); err != nil {
@@ -212,7 +241,7 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 
 	// Do not forward a credential-bearing request through a redirect.
 	transportClient := *c.httpClient
-	if transportClient.Timeout == 0 {
+	if !c.transportTimeout && transportClient.Timeout == 0 {
 		transportClient.Timeout = RequestTimeout
 	}
 	transportClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

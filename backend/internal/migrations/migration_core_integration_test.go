@@ -22,7 +22,9 @@ const scanPipelineMigration = "20261129000000"
 
 const incomingGroupLocationScopeMigration = "20261130000000"
 
-var currentMigrationNames = []string{initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration}
+const publicationPreparedLyricsMigration = "20261201000000"
+
+var currentMigrationNames = []string{initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration, publicationPreparedLyricsMigration}
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
 	t.Parallel()
@@ -50,9 +52,9 @@ func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{scanPipelineMigration, incomingGroupLocationScopeMigration}, "rolled back upgrade")
+	assertMigrationGroup(t, group, []string{scanPipelineMigration, incomingGroupLocationScopeMigration, publicationPreparedLyricsMigration}, "rolled back upgrade")
 	if relationName(t, db, "scan_pipeline_run") != nil || relationName(t, db, "incoming_group_member_location_location_idx") != nil ||
-		relationName(t, db, "operation") == nil {
+		relationName(t, db, "operation") == nil || columnExists(t, db, "track_publication_attempt", "prepared_lyrics") {
 		t.Fatal("rollback should remove only the additive schema")
 	}
 }
@@ -419,7 +421,7 @@ func assertMigrationGroup(t *testing.T, group *migrate.MigrationGroup, want []st
 
 func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	t.Helper()
-	var nativeColumns, nativeConstraints, identityColumns, identityConstraints, positionMetadataColumns, artistMetadataRevision, artistMetadataConstraint, coverObserved, coverConstraint, sourceMetadataReference, coverPreparationDiagnostic, publicationResumeMode, publicationResumeModeConstraint int
+	var nativeColumns, nativeConstraints, identityColumns, identityConstraints, positionMetadataColumns, artistMetadataRevision, artistMetadataConstraint, coverObserved, coverConstraint, sourceMetadataReference, coverPreparationDiagnostic, publicationResumeMode, publicationResumeModeConstraint, publicationPreparedLyricsColumns int
 	var deletionShape, deletionTargetShape, manualReceiptOriginalRelease, manualReceiptRetirementShape, artistCatalogVisibility, artistDeletionScopeShape int
 	var deletionOperationKind, deletionMutationTarget, deletionTargetIdentity, deletionUUIDArrayValidator, manualReceiptRetirementGuard, manualReceiptDeleteGuard, manualReceiptWriteOnce int
 	var tagEncodingColumns, tagEncodingConstraint int
@@ -443,6 +445,7 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.track_publication'::regclass AND conname='track_publication_cover_embedding_projection_check' AND pg_get_constraintdef(oid) LIKE '%unsupported_source%' AND pg_get_constraintdef(oid) LIKE '%decode_failed%' AND pg_get_constraintdef(oid) LIKE '%derivative_failed%' AND pg_get_constraintdef(oid) LIKE '%source_unavailable%'`, &coverPreparationDiagnostic, 1},
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='track_publication_attempt' AND column_name='resume_mode' AND data_type='text' AND is_nullable='NO' AND column_default LIKE '%prepare%'`, &publicationResumeMode, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.track_publication_attempt'::regclass AND conname='track_publication_attempt_resume_mode_check' AND contype='c'`, &publicationResumeModeConstraint, 1},
+		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='track_publication_attempt' AND column_name='prepared_lyrics' AND data_type='jsonb' AND is_nullable='YES'`, &publicationPreparedLyricsColumns, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_library_deletion_shape' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%confirmation_digest%'`, &deletionShape, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_library_deletion_target_shape' AND contype='c'`, &deletionTargetShape, 1},
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='local_artist' AND column_name='catalog_visible' AND data_type='boolean' AND is_nullable='NO' AND column_default='true'`, &artistCatalogVisibility, 1},

@@ -194,6 +194,7 @@ var (
 	defaultTrue                          = true
 	defaultFileConcurrency               = 4
 	defaultSelfHostedDelay               = 0.5
+	defaultSelfHostedConcurrency         = 4
 	defaultMatchingPairThreshold         = 0.70
 	defaultPublicationPathTemplate       = `{ALBUM_PRIMARY_ARTIST} [{ALBUM_PRIMARY_ARTIST_MBID_PART | ALBUM_PRIMARY_ARTIST_ID}]/{ALBUM_TYPE | "Unclassified"}/{ALBUM_YEAR | "Unknown year"} - {ALBUM_NAME} [{ALBUM_MBID_PART | ALBUM_ID}]/{DISC_NUMBER:02}-{TRACK_NUMBER:02} - {TRACK_NAME}.{EXT}`
 	defaultPublicationRemoveSources      = false
@@ -244,6 +245,17 @@ var (
 		}
 		return nil
 	})
+	musicBrainzSelfHostedConcurrencySetting = settingDefinition[int]{
+		name: MusicBrainzSelfHostedConcurrencyKey, kind: "int",
+		parse: strconv.Atoi, serialize: strconv.Itoa,
+		validate: func(value int) error {
+			if value < 1 || value > 32 {
+				return fmt.Errorf("self-hosted MusicBrainz concurrency must be between 1 and 32")
+			}
+			return nil
+		},
+		defaultVal: &defaultSelfHostedConcurrency, mutable: true,
+	}
 	sourceFileConcurrencySetting = settingDefinition[int]{
 		name: SourceFileConcurrencyKey, kind: "int",
 		parse: strconv.Atoi, serialize: strconv.Itoa,
@@ -296,5 +308,6 @@ var registeredSettings = []registeredSetting{
 	musicBrainzVerifiedSetting, lrclibSetting, sha256Setting, logSetting,
 	activeFFmpegSetting, activeFPCalcSetting, sourceFileConcurrencySetting,
 	matchingPairThresholdSetting,
-	musicBrainzSelfHostedThrottleSetting, musicBrainzSelfHostedDelaySetting, setupCompletedSetting,
+	musicBrainzSelfHostedThrottleSetting, musicBrainzSelfHostedDelaySetting,
+	musicBrainzSelfHostedConcurrencySetting, setupCompletedSetting,
 }

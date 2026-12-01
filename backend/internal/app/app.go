@@ -17,12 +17,13 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/riverqueue/river"
-	"golang.org/x/time/rate"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
@@ -47,10 +48,6 @@ type riverAdmissionClient interface {
 }
 
 type riverClientSlot struct{ riverAdmissionClient }
-
-type acoustIDRateWaiter struct{ limiter *rate.Limiter }
-
-func (waiter acoustIDRateWaiter) Wait(ctx context.Context) error { return waiter.limiter.Wait(ctx) }
 
 type analysisConsumerHandle struct {
 	client       *river.Client[*sql.Tx]
@@ -194,19 +191,24 @@ func Run(ctx context.Context, config Config) error {
 	if err := registry.LoadLogLevel(ctx); err != nil {
 		return fmt.Errorf("load runtime log level: %w", err)
 	}
+	selfHostedConcurrency, err := registry.GetMusicBrainzSelfHostedConcurrency(ctx)
+	if err != nil {
+		return fmt.Errorf("load self-hosted MusicBrainz request capacity: %w", err)
+	}
 	publicationCoordinator := publication.NewCoordinator()
 	outputReset := service.NewOutputReset(setupManagerRepository, settings.NewResetFilesystem(), []string{"analysis", "publication", "checks", "media"}).WithPublicationCoordinator(publicationCoordinator)
 	musicBrainzGate := musicbrainz.NewPublicRateGate()
-	governedHTTPClient := musicbrainz.NewGovernedHTTPClient(musicBrainzGate)
+	selfHostedPool := providerpool.New(selfHostedConcurrency, 0)
+	governedHTTPClient := musicbrainz.NewGovernedHTTPClientWithSelfHostedPool(musicBrainzGate, selfHostedPool)
 	connectivityChecker := musicbrainz.NewClientWithHTTPClient(governedHTTPClient)
-	acoustIDHTTPClient := &http.Client{Transport: http.DefaultTransport, Timeout: acoustid.RequestTimeout}
-	acoustIDClient := acoustid.NewClient(acoustIDHTTPClient, acoustIDRateWaiter{limiter: rate.NewLimiter(rate.Limit(3), 3)})
-	providerFactory := service.NewProviderFactory(registry, musicBrainzGate, new(musicbrainz.SelfHostedRateGate), governedHTTPClient, acoustIDClient)
+	acoustIDHTTPClient := &http.Client{Transport: acoustid.NewPublicTransport(nil), Timeout: acoustid.RequestTimeout}
+	acoustIDVerifier := acoustid.NewClient(acoustIDHTTPClient, nil)
+	providerFactory := service.NewProviderFactory(registry, musicBrainzGate, new(musicbrainz.SelfHostedRateGate), governedHTTPClient, acoustid.NewPublicLookupClient())
 	riverSlot := &riverClientSlot{}
 	genreCatalogRepository := persistence.NewGenreCatalogRepository(db, setupManagerRepository)
 	genreCatalog := service.NewGenreCatalogService(genreCatalogRepository, registry, providerFactory).WithRefreshQueue(genreCatalogRepository, jobs.NewGenreCatalogQueueEnqueuer(riverSlot)).WithSetupCompletion(registry)
 	setup := service.NewSetup(settingsRepository, registry, platform, setupManagerRepository, connectivityChecker).
-		WithOutputReset(outputReset).WithGenreCatalog(genreCatalog).WithAcoustIDVerifier(acoustIDClient)
+		WithOutputReset(outputReset).WithGenreCatalog(genreCatalog).WithAcoustIDVerifier(acoustIDVerifier)
 	if err := outputReset.RecoverOutputReset(ctx); err != nil {
 		return fmt.Errorf("recover output reset: %w", err)
 	}
@@ -268,7 +270,19 @@ func Run(ctx context.Context, config Config) error {
 	coverArtClient := coverart.NewClient(nil)
 	providerArtwork := service.NewProviderArtwork(libraryRepository, coverArtClient)
 	libraryReleaseCoverCandidates := service.NewReleaseCoverCandidates(libraryRepository, providerArtwork, libraryReleaseCovers)
-	publicationLyricsResolver := service.NewDefaultPublicationLyricsResolver(registry)
+	lyricsTransport := lrclib.NewPublicTransport(nil)
+	lyricsClient, err := lrclib.NewClient(&http.Client{Transport: lyricsTransport, Timeout: 10 * time.Second})
+	if err != nil {
+		return fmt.Errorf("create LRCLIB client: %w", err)
+	}
+	publicationLyricsResolver := service.NewPublicationLyricsResolver(registry, lyricsClient)
+	// Background preparation waits its turn through server-directed cooldowns
+	// without turning the wait into a missing lyric. The shared transport
+	// restarts the network deadline after admission.
+	preparationLyrics, err := lrclib.NewClient(&http.Client{Transport: lyricsTransport})
+	if err != nil {
+		return fmt.Errorf("create LRCLIB preparation client: %w", err)
+	}
 	libraryPublications := service.NewLibraryPublications(setupManagerRepository, registry, riverSlot, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	}).WithPublicationCoordinator(publicationCoordinator).WithLyricsResolver(publicationLyricsResolver).WithPublicationArtwork(providerArtwork)
@@ -303,8 +317,13 @@ func Run(ctx context.Context, config Config) error {
 		setupManagerRepository, registry,
 		tools.Platform{GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH},
 		publicationCoordinator, publicationBootUUID, publicationCommands,
-	).WithLyricsResolver(publicationLyricsResolver)
+	)
 	publicationWorker := jobs.NewPublicationWorker(publicationExecutor, operationService)
+	publicationAssets := service.NewPublicationAssetPreparer(
+		setupManagerRepository, riverSlot, service.NewPublicationLyricsResolver(registry, preparationLyrics), registry,
+		tools.Platform{GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH}, publicationCommands,
+	)
+	publicationAssetWorker := jobs.NewPublicationAssetWorker(publicationAssets, operationService)
 	obsoleteOutputCleanupRunner := service.NewObsoletePublicationOutputCleanupRunner(setupManagerRepository, registry, publicationCoordinator, nil)
 	obsoleteOutputCleanupWorker := jobs.NewObsoletePublicationOutputCleanupWorker(obsoleteOutputCleanupRunner)
 	publicationReconciliationWorker := jobs.NewPublicationReconciliationWorker(setupManagerRepository, libraryPublications, operationService)
@@ -371,6 +390,7 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, artistMatchingReviewRefreshWorker)
 		river.AddWorker(workers, localRecheckWorker)
 		river.AddWorker(workers, publicationWorker)
+		river.AddWorker(workers, publicationAssetWorker)
 		registerLibraryDeletionWorker(workers, libraryDeletionWorker)
 		river.AddWorker(workers, obsoleteOutputCleanupWorker)
 		river.AddWorker(workers, publicationReconciliationWorker)
@@ -386,8 +406,19 @@ func Run(ctx context.Context, config Config) error {
 	}
 	// Keep exactly one base analysis slot on the main client. Additional River
 	// clients are provisioned only for actual queued/running demand.
-	primaryAnalysisCapacity := 1
-	riverClient, riverListenerPool, err := jobs.PrepareWithWorkersAndAnalysisConcurrency(ctx, config.DatabaseURL, sqldb, registerWorkers, primaryAnalysisCapacity, jobs.NewCleanupPeriodicJob(), jobs.NewIncomingMatchingReconcileDispatchPeriodicJob(), jobs.NewSourceAnalysisPendingDispatchPeriodicJob(), jobs.NewPublicationReconciliationDispatchPeriodicJob(), jobs.NewPublicationSourceCleanupDispatchPeriodicJob(), jobs.NewGenreCatalogRefreshPeriodicJob(), jobs.NewArtistMatchingReviewRefreshPeriodicJob(), jobs.NewMatchingLocalRecheckPeriodicJob(), jobs.NewLibraryArtworkDispatchPeriodicJob())
+	capacity := jobs.WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: selfHostedConcurrency}
+	riverClient, riverListenerPool, err := jobs.PrepareWithWorkersAndCapacity(
+		ctx, config.DatabaseURL, sqldb, registerWorkers, capacity,
+		jobs.NewCleanupPeriodicJob(),
+		jobs.NewIncomingMatchingReconcileDispatchPeriodicJob(),
+		jobs.NewSourceAnalysisPendingDispatchPeriodicJob(),
+		jobs.NewPublicationReconciliationDispatchPeriodicJob(),
+		jobs.NewPublicationSourceCleanupDispatchPeriodicJob(),
+		jobs.NewGenreCatalogRefreshPeriodicJob(),
+		jobs.NewArtistMatchingReviewRefreshPeriodicJob(),
+		jobs.NewMatchingLocalRecheckPeriodicJob(),
+		jobs.NewLibraryArtworkDispatchPeriodicJob(),
+	)
 	if err != nil {
 		return err
 	}
@@ -477,7 +508,7 @@ func Run(ctx context.Context, config Config) error {
 	}()
 	consumerLifetimeContext, cancelConsumerLifetime := context.WithCancel(ctx)
 	defer cancelConsumerLifetime()
-	consumerPool, err := jobs.NewAnalysisConsumerPool(primaryAnalysisCapacity, func(startCtx context.Context, capacity int) (jobs.AnalysisConsumer, error) {
+	consumerPool, err := jobs.NewAnalysisConsumerPool(capacity.SourceAnalysis, func(startCtx context.Context, capacity int) (jobs.AnalysisConsumer, error) {
 		// Consumer clients live for the application lifetime, not for the
 		// controller reconciliation that happened to create them.
 		client, listenerPool, startErr := jobs.StartAnalysisConsumerWithLifetime(startCtx, consumerLifetimeContext, config.DatabaseURL, sqldb, registerWorkers, capacity)
@@ -536,7 +567,7 @@ func Run(ctx context.Context, config Config) error {
 				continue
 			}
 			demand := 0
-			if limit > primaryAnalysisCapacity {
+			if limit > capacity.SourceAnalysis {
 				demand, readErr = setupManagerRepository.RiverQueueDemand(controllerContext, service.SourceAnalysisQueue, limit)
 				if readErr != nil {
 					cancelController()

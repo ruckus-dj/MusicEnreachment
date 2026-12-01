@@ -26,34 +26,35 @@ var ErrSettingsConflict = errors.New("settings conflict")
 var ErrSetupGenreCatalogNotReady = errors.New("genre catalog is not ready for the current MusicBrainz configuration")
 
 const (
-	PlatformGOOSKey                   = "instance.goos"
-	PlatformGOARCHKey                 = "instance.goarch"
-	ToolsDirectoryKey                 = "tools_directory"
-	OutputDirectoryKey                = "output_directory"
-	WorkDirectoryKey                  = "work_directory"
-	OutputCaseSensitiveKey            = "output_case_sensitive"
-	OutputUnicodeNormalizationKey     = "output_unicode_normalization"
-	PublicationFormatKey              = "publication_format"
-	PublicationPathTemplateKey        = "publication_path_template"
-	PublicationRemoveSourcesKey       = "publication_remove_sources"
-	PublicationAutoCompleteAlbumsKey  = "publication_auto_complete_albums"
-	MusicBrainzModeKey                = "musicbrainz_mode"
-	MusicBrainzBaseURLKey             = "musicbrainz_base_url"
-	MusicBrainzConfigIdentityKey      = "musicbrainz_config_identity"
-	MusicBrainzVerifiedAtKey          = "musicbrainz_verified_at"
-	LRCLIBEnabledKey                  = "lrclib_enabled"
-	SHA256EnabledKey                  = "sha256_enabled"
-	MatchingPairThresholdKey          = "matching_pair_threshold"
-	LogLevelKey                       = "log_level"
-	ActiveFFmpegInstallationKey       = "active_ffmpeg_installation_id"
-	ActiveFPCalcInstallationKey       = "active_fpcalc_installation_id"
-	SetupCompletedAtKey               = "setup_completed_at"
-	SourceFileConcurrencyKey          = "source_file_concurrency"
-	AcoustIDApplicationKey            = "acoustid_application_key"
-	AcoustIDApplicationKeyVerifiedKey = "acoustid_application_key_verified"
-	GitHubTokenKey                    = "github_token"
-	MusicBrainzSelfHostedThrottleKey  = "musicbrainz_self_hosted_throttle"
-	MusicBrainzSelfHostedDelayKey     = "musicbrainz_self_hosted_delay_seconds"
+	PlatformGOOSKey                     = "instance.goos"
+	PlatformGOARCHKey                   = "instance.goarch"
+	ToolsDirectoryKey                   = "tools_directory"
+	OutputDirectoryKey                  = "output_directory"
+	WorkDirectoryKey                    = "work_directory"
+	OutputCaseSensitiveKey              = "output_case_sensitive"
+	OutputUnicodeNormalizationKey       = "output_unicode_normalization"
+	PublicationFormatKey                = "publication_format"
+	PublicationPathTemplateKey          = "publication_path_template"
+	PublicationRemoveSourcesKey         = "publication_remove_sources"
+	PublicationAutoCompleteAlbumsKey    = "publication_auto_complete_albums"
+	MusicBrainzModeKey                  = "musicbrainz_mode"
+	MusicBrainzBaseURLKey               = "musicbrainz_base_url"
+	MusicBrainzConfigIdentityKey        = "musicbrainz_config_identity"
+	MusicBrainzVerifiedAtKey            = "musicbrainz_verified_at"
+	LRCLIBEnabledKey                    = "lrclib_enabled"
+	SHA256EnabledKey                    = "sha256_enabled"
+	MatchingPairThresholdKey            = "matching_pair_threshold"
+	LogLevelKey                         = "log_level"
+	ActiveFFmpegInstallationKey         = "active_ffmpeg_installation_id"
+	ActiveFPCalcInstallationKey         = "active_fpcalc_installation_id"
+	SetupCompletedAtKey                 = "setup_completed_at"
+	SourceFileConcurrencyKey            = "source_file_concurrency"
+	AcoustIDApplicationKey              = "acoustid_application_key"
+	AcoustIDApplicationKeyVerifiedKey   = "acoustid_application_key_verified"
+	GitHubTokenKey                      = "github_token"
+	MusicBrainzSelfHostedThrottleKey    = "musicbrainz_self_hosted_throttle"
+	MusicBrainzSelfHostedDelayKey       = "musicbrainz_self_hosted_delay_seconds"
+	MusicBrainzSelfHostedConcurrencyKey = "musicbrainz_self_hosted_concurrency"
 )
 
 type Store interface {
@@ -1305,6 +1306,12 @@ func (r *Registry) GetMusicBrainzProviderSettings(ctx context.Context) (bool, fl
 		return false, 0, err
 	}
 	return throttle, delay, nil
+}
+
+// GetMusicBrainzSelfHostedConcurrency returns the startup request capacity.
+func (r *Registry) GetMusicBrainzSelfHostedConcurrency(ctx context.Context) (int, error) {
+	value, _, err := readSetting(ctx, r.store, musicBrainzSelfHostedConcurrencySetting)
+	return value, err
 }
 
 // SetLRCLIBEnabled stores the LRCLIB integration flag.

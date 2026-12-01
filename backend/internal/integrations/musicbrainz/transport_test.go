@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 	"golang.org/x/time/rate"
 )
 
@@ -348,7 +349,7 @@ func TestPublicHostClassificationIgnoresCaseAndPort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := isPublicMusicBrainzHost(request.URL.Hostname()); got != want {
+		if got := IsPublicHost(request.URL.Hostname()); got != want {
 			t.Errorf("host %q classified as %t, want %t", host, got, want)
 		}
 	}
@@ -473,4 +474,350 @@ func TestProviderConstructionDoesNotReconfigureSharedSelfHostedGate(t *testing.T
 	if interval != 20*time.Millisecond {
 		t.Fatalf("provider construction changed shared interval to %s", interval)
 	}
+}
+
+func governedTestDo(t *testing.T, client *http.Client, ctx context.Context, url string) chan error {
+	t.Helper()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		response, err := client.Do(request)
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		done <- err
+	}()
+	return done
+}
+
+func TestSelfHostedPoolGatesOnlyNonPublicHosts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		waiter := new(countingRequestWaiter)
+		gate := NewPublicRateGateWithWaiter(waiter, time.Now)
+		pool := providerpool.New(1, 0)
+		entered := make(chan string, 4)
+		releaseSelfHosted := make(chan struct{})
+		base := musicBrainzTestRoundTripper(func(request *http.Request) (*http.Response, error) {
+			entered <- request.URL.Host
+			if request.URL.Host == "mb.example.test" {
+				<-releaseSelfHosted
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader("{}")),
+				Request:    request,
+			}, nil
+		})
+		client := &http.Client{
+			Transport: &governedTransport{base: base, gate: gate, selfHostedPool: pool},
+			Timeout:   RequestTimeout,
+		}
+
+		first := governedTestDo(t, client, context.Background(), "https://mb.example.test/ws/2/one")
+		if got := <-entered; got != "mb.example.test" {
+			t.Fatalf("first self-hosted host = %q", got)
+		}
+		second := governedTestDo(t, client, context.Background(), "https://mb.example.test/ws/2/two")
+		synctest.Wait()
+		select {
+		case host := <-entered:
+			t.Fatalf("second self-hosted request %q bypassed the pool", host)
+		default:
+		}
+
+		public := governedTestDo(t, client, context.Background(), "https://musicbrainz.org/ws/2/artist")
+		synctest.Wait()
+		select {
+		case host := <-entered:
+			if host != "musicbrainz.org" {
+				t.Fatalf("public request host = %q", host)
+			}
+		default:
+			t.Fatal("self-hosted pool blocked a public request")
+		}
+
+		close(releaseSelfHosted)
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-public; err != nil {
+			t.Fatal(err)
+		}
+		if got := waiter.calls.Load(); got != 1 {
+			t.Fatalf("public gate waits = %d, want only the public request", got)
+		}
+	})
+}
+
+func TestGovernedHTTPClientWithSelfHostedPoolKeepsClientSettings(t *testing.T) {
+	gate := NewPublicRateGate()
+	pool := providerpool.New(2, time.Second)
+	client := NewGovernedHTTPClientWithSelfHostedPool(gate, pool)
+	transport, ok := client.Transport.(*governedTransport)
+	if !ok {
+		t.Fatalf("transport = %T, want *governedTransport", client.Transport)
+	}
+	if transport.gate != gate || transport.selfHostedPool != pool {
+		t.Fatalf("transport gate or pool was not preserved: %#v", transport)
+	}
+	if client.Timeout != RequestTimeout {
+		t.Fatalf("timeout = %s, want %s", client.Timeout, RequestTimeout)
+	}
+
+	withoutPool := NewGovernedHTTPClientWithSelfHostedPool(gate, nil)
+	plainTransport, ok := withoutPool.Transport.(*governedTransport)
+	if !ok || plainTransport.selfHostedPool != nil || plainTransport.gate != gate {
+		t.Fatalf("nil pool did not preserve the existing client behavior: %#v", plainTransport)
+	}
+}
+
+func TestProviderPreservesSelfHostedPool(t *testing.T) {
+	for _, throttle := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without-delay", true: "with-delay"}[throttle], func(t *testing.T) {
+			gate := NewPublicRateGate()
+			pool := providerpool.New(2, time.Second)
+			client := NewGovernedHTTPClientWithSelfHostedPool(gate, pool)
+			provider, err := NewProvider(ProviderOptions{
+				BaseURL:            "https://mb.example.test",
+				PublicGate:         gate,
+				HTTPClient:         client,
+				SelfHostedThrottle: throttle,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			transport, ok := provider.httpClient.Transport.(*governedTransport)
+			if !ok {
+				t.Fatalf("provider transport = %T, want *governedTransport", provider.httpClient.Transport)
+			}
+			if transport.selfHostedPool != pool {
+				t.Fatal("provider construction dropped the self-hosted pool")
+			}
+		})
+	}
+}
+
+func TestSelfHostedThrottleWaitsAfterPoolAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 100 * time.Millisecond
+		pool := providerpool.New(1, 0)
+		throttle := &selfHostedGate{limiter: rate.NewLimiter(rate.Every(interval), 1)}
+		starts := make(chan time.Time, 3)
+		releaseFirst := make(chan struct{})
+		base := musicBrainzTestRoundTripper(func(request *http.Request) (*http.Response, error) {
+			starts <- time.Now()
+			if strings.HasSuffix(request.URL.Path, "/first") {
+				<-releaseFirst
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader("{}")),
+				Request:    request,
+			}, nil
+		})
+		client := &http.Client{
+			Transport: &governedTransport{base: base, selfHosted: throttle, selfHostedPool: pool},
+			Timeout:   RequestTimeout,
+		}
+
+		first := governedTestDo(t, client, context.Background(), "https://mb.example.test/ws/2/first")
+		<-starts
+		second := governedTestDo(t, client, context.Background(), "https://mb.example.test/ws/2/second")
+		third := governedTestDo(t, client, context.Background(), "https://mb.example.test/ws/2/third")
+		synctest.Wait()
+		// Let every request that escaped the pool in the old ordering finish its
+		// throttle wait while the single in-flight request still holds the pool.
+		time.Sleep(3 * interval)
+		close(releaseFirst)
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+
+		secondStart := <-starts
+		thirdStart := <-starts
+		if err := <-second; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-third; err != nil {
+			t.Fatal(err)
+		}
+		spacing := secondStart.Sub(thirdStart)
+		if spacing < 0 {
+			spacing = -spacing
+		}
+		if spacing < interval {
+			t.Fatalf("queued self-hosted requests started %s apart, want at least %s", spacing, interval)
+		}
+	})
+}
+
+func TestPublicGateHoldsPermitUntilBodyEOF(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewPublicRateGateWithWaiter(rate.NewLimiter(1000, 1), time.Now)
+		entered := make(chan string, 2)
+		pipeReader, pipeWriter := io.Pipe()
+		base := musicBrainzTestRoundTripper(func(request *http.Request) (*http.Response, error) {
+			entered <- request.URL.Path
+			if request.URL.Path == "/ws/2/held" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       pipeReader,
+					Request:    request,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader("{}")),
+				Request:    request,
+			}, nil
+		})
+		client := &http.Client{Transport: &governedTransport{base: base, gate: gate}, Timeout: RequestTimeout}
+
+		held, err := client.Do(mustRequest(t, "https://musicbrainz.org/ws/2/held"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := <-entered; got != "/ws/2/held" {
+			t.Fatalf("held path = %q", got)
+		}
+		waiting := governedTestDo(t, client, context.Background(), "https://musicbrainz.org/ws/2/waiting")
+		synctest.Wait()
+		select {
+		case path := <-entered:
+			t.Fatalf("public request %q entered before the held body reached EOF", path)
+		default:
+		}
+
+		readDone := make(chan string, 1)
+		go func() {
+			data, _ := io.ReadAll(held.Body)
+			readDone <- string(data)
+		}()
+		if err := pipeWriter.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-readDone; got != "" {
+			t.Fatalf("read body = %q", got)
+		}
+		if got := <-entered; got != "/ws/2/waiting" {
+			t.Fatalf("waiting path = %q", got)
+		}
+		if err := <-waiting; err != nil {
+			t.Fatal(err)
+		}
+		_ = held.Body.Close()
+	})
+}
+
+func TestPublicGateClosesRequestBodyWhenAdmissionIsCanceled(t *testing.T) {
+	gate := NewPublicRateGateWithWaiter(new(countingRequestWaiter), time.Now)
+	baseCalled := false
+	base := musicBrainzTestRoundTripper(func(request *http.Request) (*http.Response, error) {
+		baseCalled = true
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader("{}")),
+			Request:    request,
+		}, nil
+	})
+	transport := &governedTransport{base: base, gate: gate}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://musicbrainz.org/ws/2/test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := new(musicBrainzTrackingBody)
+	request.Body = body
+	if _, err := transport.RoundTrip(request); err == nil {
+		t.Fatal("expected canceled admission error")
+	}
+	if baseCalled {
+		t.Fatal("canceled admission reached the base transport")
+	}
+	if !body.closed {
+		t.Fatal("canceled admission did not close the request body")
+	}
+}
+
+type musicBrainzTrackingBody struct {
+	closed bool
+}
+
+func (b *musicBrainzTrackingBody) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (b *musicBrainzTrackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestPublicBodyPermitWaitIsCancelable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := NewPublicRateGateWithWaiter(rate.NewLimiter(1000, 1), time.Now)
+		entered := make(chan string, 3)
+		releaseFirst := make(chan struct{})
+		base := musicBrainzTestRoundTripper(func(request *http.Request) (*http.Response, error) {
+			entered <- request.URL.Path
+			if request.URL.Path == "/ws/2/first" {
+				<-releaseFirst
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader("{}")),
+				Request:    request,
+			}, nil
+		})
+		client := &http.Client{Transport: &governedTransport{base: base, gate: gate}, Timeout: RequestTimeout}
+
+		first := governedTestDo(t, client, context.Background(), "https://musicbrainz.org/ws/2/first")
+		if got := <-entered; got != "/ws/2/first" {
+			t.Fatalf("first path = %q", got)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		second := governedTestDo(t, client, ctx, "https://musicbrainz.org/ws/2/second")
+		synctest.Wait()
+		cancel()
+		if err := <-second; err == nil {
+			t.Fatal("expected canceled body permit wait")
+		}
+		select {
+		case path := <-entered:
+			t.Fatalf("canceled request %q reached the base transport", path)
+		default:
+		}
+
+		close(releaseFirst)
+		if err := <-first; err != nil {
+			t.Fatal(err)
+		}
+		third := governedTestDo(t, client, context.Background(), "https://musicbrainz.org/ws/2/third")
+		if got := <-entered; got != "/ws/2/third" {
+			t.Fatalf("third path = %q", got)
+		}
+		if err := <-third; err != nil {
+			t.Fatalf("body permit was not released after cancellation: %v", err)
+		}
+	})
+}
+
+func mustRequest(t *testing.T, url string) *http.Request {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
 }

@@ -397,10 +397,11 @@ func (repository *SetupManagerRepository) createOperationAndEnqueueTx(ctx contex
 			if operation.ProviderConfigurationIdentity == nil || currentIdentity != *operation.ProviderConfigurationIdentity {
 				return fmt.Errorf("enqueue provider operation: configuration changed")
 			}
-			var sourceIdentity string
-			if operation.ProviderSourceID == nil || tx.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=?`, *operation.ProviderSourceID).Scan(ctx, &sourceIdentity) != nil || sourceIdentity != currentIdentity {
+			var sourceIdentity, endpoint string
+			if operation.ProviderSourceID == nil || tx.NewRaw(`SELECT configuration_identity, endpoint FROM provider_source WHERE id=?`, *operation.ProviderSourceID).Scan(ctx, &sourceIdentity, &endpoint) != nil || sourceIdentity != currentIdentity {
 				return fmt.Errorf("enqueue provider operation: source configuration changed")
 			}
+			options = musicBrainzFetchOpts(endpoint, options)
 		}
 	}
 	if operation != nil && operation.MusicBrainzReleaseBinding != nil {
@@ -1343,7 +1344,15 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 			}
 		}
 		previousStage := locked.Stage
-		result, err := client.InsertTx(ctx, tx.Tx, args, options)
+		retryOptions := options
+		if locked.ProviderSourceID != nil && strings.HasPrefix(locked.Kind, "provider_") && locked.Kind != "provider_acoustid_lookup" {
+			var endpoint string
+			if err := tx.NewRaw(`SELECT endpoint FROM provider_source WHERE id=?`, *locked.ProviderSourceID).Scan(ctx, &endpoint); err != nil {
+				return fmt.Errorf("read captured provider endpoint for retry: %w", err)
+			}
+			retryOptions = musicBrainzFetchOpts(endpoint, options)
+		}
+		result, err := client.InsertTx(ctx, tx.Tx, args, retryOptions)
 		if err != nil {
 			return fmt.Errorf("insert retry River job: %w", err)
 		}

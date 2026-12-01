@@ -199,7 +199,8 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	}
 	preparation := PublicationSimplePreparation{
 		Commands: commands.PublicationCommandRunner(), FFmpegPath: ffmpegPath, FFprobePath: toolPair.FFprobe,
-		Validator: validator, Metadata: writer, MetadataReader: metadata.Reader{}, Lyrics: executor.lyrics, CoverInput: coverInput,
+		Validator: validator, Metadata: writer, MetadataReader: metadata.Reader{},
+		PreparedLyrics: attempt.PreparedLyrics, CoverInput: coverInput,
 	}
 	if input.Audio != nil {
 		privateInputPath := filepath.Join(tempDir, simplePublicationPrivateInputName)

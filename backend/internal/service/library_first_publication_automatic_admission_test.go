@@ -164,11 +164,18 @@ func TestAutomaticAlbumAdmissionPreparesCoverBeforePositionLoop(t *testing.T) {
 	// the per-position loop fails after cover preparation. The failure must not
 	// be the optional cover error.
 	err := service.AdmitAutomaticAlbum(context.Background(), request)
-	if acquisition.calls < 1 || len(acquisition.releases) != acquisition.calls || acquisition.releases[0] != releaseID {
+	if acquisition.calls != 1 || len(acquisition.releases) != 1 || acquisition.releases[0] != releaseID {
 		t.Fatalf("cover acquisition calls/releases = %d/%v", acquisition.calls, acquisition.releases)
 	}
 	if err == nil || errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 		t.Fatalf("automatic album result = %v", err)
+	}
+
+	acquisition = &artworkPreparationFixture{err: ErrProviderArtworkPending}
+	service.WithPublicationArtwork(acquisition)
+	err = service.AdmitAutomaticAlbum(t.Context(), request)
+	if !errors.Is(err, ErrProviderArtworkPending) || acquisition.calls != 1 {
+		t.Fatalf("while artwork is pending: calls=%d, error=%v; want stop before position admission", acquisition.calls, err)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -33,8 +33,17 @@ func (i *publicationAdmissionInserter) InsertTx(ctx context.Context, tx *sql.Tx,
 	if i.fail {
 		return nil, errors.New("injected enqueue failure")
 	}
+	var operationID uuid.UUID
+	switch typed := args.(type) {
+	case publication.TrackArgs:
+		operationID = typed.OperationID
+	case publication.AssetsArgs:
+		operationID = typed.OperationID
+	default:
+		return nil, errors.New("unexpected publication River args")
+	}
 	var id int64
-	err := tx.QueryRowContext(ctx, `INSERT INTO river_job(kind,args,state,attempt) VALUES ($1,$2::jsonb,'available',0) RETURNING id`, args.Kind(), `{"operation_id":"`+args.(publication.TrackArgs).OperationID.String()+`"}`).Scan(&id)
+	err := tx.QueryRowContext(ctx, `INSERT INTO river_job(kind,args,state,attempt) VALUES ($1,$2::jsonb,'available',0) RETURNING id`, args.Kind(), `{"operation_id":"`+operationID.String()+`"}`).Scan(&id)
 	if err != nil {
 		return nil, err
 	}

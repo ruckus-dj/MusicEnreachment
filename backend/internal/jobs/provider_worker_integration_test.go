@@ -7,14 +7,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -93,6 +97,15 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	if first.State != "succeeded" || first.Stage != "provider_response_saved" || requests.Load() != 1 {
 		t.Fatalf("first delivery state=%s/%s HTTP calls=%d", first.State, first.Stage, requests.Load())
 	}
+	// The captured source endpoint is self-hosted, so the initial delivery must
+	// use that provider pool instead of the generic public queue.
+	if first.RiverJobID == nil {
+		t.Fatal("first provider delivery has no River job")
+	}
+	firstJob, err := client.JobGet(ctx, *first.RiverJobID)
+	if err != nil || firstJob.Queue != service.MusicBrainzSelfHostedFetchQueue {
+		t.Fatalf("first provider job queue = %v, %v; want %q", firstJob, err, service.MusicBrainzSelfHostedFetchQueue)
+	}
 	// A duplicate invocation carrying the original durable job identity sees
 	// the terminal operation and must not issue another provider request.
 	if err := worker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{
@@ -144,8 +157,8 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		t.Fatalf("provider retry did not get a new delivery: %+v", retried)
 	}
 	retryJob, err := client.JobGet(ctx, *retried.RiverJobID)
-	if err != nil || retryJob.Queue != service.ProviderFetchQueue {
-		t.Fatalf("provider retry job = %+v, %v; want queue %q", retryJob, err, service.ProviderFetchQueue)
+	if err != nil || retryJob.Queue != service.MusicBrainzSelfHostedFetchQueue {
+		t.Fatalf("provider retry job = %+v, %v; want queue %q", retryJob, err, service.MusicBrainzSelfHostedFetchQueue)
 	}
 	awaitRiverCompletion(t, ctx, events, *retried.RiverJobID)
 	assertOperationState(t, ctx, repo, retried.ID, "succeeded")
@@ -186,5 +199,187 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	repo := persistence.NewSetupManagerRepository(db)
+	inventory := persistence.NewSourceInventoryRepository(db)
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetAcoustIDApplicationKey(ctx, "queue-test-key"); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeScanDispatchFile(t, filepath.Join(dir, "track.flac"), "audio bytes")
+	root, err := service.NewSourceRoots(inventory, registry).Create(ctx, "Source", dir, service.SourceProcessingModeInPlace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	location := registerAnalysisDispatchLocation(t, ctx, db, root, "track.flac", 1)
+	work := persistence.SourceAnalysisWork{
+		ID: uuid.New(), LocationID: location.ID, SourceRootID: root.ID,
+		ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath,
+		RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: location.Mtime,
+		OriginScanOperationID: uuid.New(),
+	}
+	if err := inventory.StoreSourceAnalysisWork(ctx, &work, nil); err != nil {
+		t.Fatal(err)
+	}
+	fingerprintID := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_fingerprint_result
+		(id,fpcalc_version,version_banner,algorithm_namespace,algorithm_id,fingerprint,reported_duration,calculated_at,applied_operation_id,parser_contract_version,winning_result_id)
+		VALUES (?,'1.5.1','fpcalc version 1.5.1','chromaprint',1,'AQAA',180,now(),?,1,?)`, fingerprintID, uuid.New(), fingerprintID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step
+		(work_id,step,state,success_fingerprint_result_id,success_reuse_origin)
+		VALUES (?,'fingerprint','succeeded',?,'executed')`, work.ID, fingerprintID); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok","results":[]}`))
+	}))
+	defer server.Close()
+	factory := service.NewProviderFactory(registry, nil, nil, nil, acoustid.NewClientWithEndpoint(server.Client(), nil, server.URL))
+	fetch := service.NewProviderFetchService(registry, factory, persistence.NewProviderCacheRepository(db))
+	worker := NewProviderFetchWorker(fetch, service.NewOperations(repo))
+	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, worker)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	fetch.WithDurableOperations(repo, client)
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer stopRiverClient(t, client)
+	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
+	defer unsubscribe()
+
+	assertAcoustIDDelivery := func(operation *persistence.Operation, wantState string) {
+		t.Helper()
+		if operation.RiverJobID == nil {
+			t.Fatal("AcoustID operation has no delivery")
+		}
+		job, err := client.JobGet(ctx, *operation.RiverJobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.Queue != service.AcoustIDFetchQueue {
+			t.Fatalf("AcoustID delivery queue = %q; want %q", job.Queue, service.AcoustIDFetchQueue)
+		}
+		awaitRiverCompletion(t, ctx, events, job.ID)
+		assertOperationState(t, ctx, repo, operation.ID, wantState)
+	}
+	first, err := fetch.StartAcoustIDLookup(ctx, work.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAcoustIDDelivery(first, "failed")
+	retry, err := service.NewOperationsWithRiver(repo, client).Retry(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAcoustIDDelivery(retry, "succeeded")
+	if requests.Load() != 2 {
+		t.Fatalf("AcoustID requests = %d; want one per explicit attempt", requests.Load())
+	}
+}
+
+func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	repo := persistence.NewSetupManagerRepository(db)
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	firstStarted, releaseFirst := make(chan struct{}), make(chan struct{})
+	var sameKeyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("query") == "artist:same" && sameKeyRequests.Add(1) == 1 {
+			close(firstStarted)
+			select {
+			case <-releaseFirst:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"count":0,"offset":0,"created":"2026-01-01T00:00:00Z","releases":[]}`))
+	}))
+	defer server.Close()
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	factory := service.NewProviderFactory(registry, nil, nil, server.Client(), nil)
+	fetch := service.NewProviderFetchService(registry, factory, persistence.NewProviderCacheRepository(db))
+	worker := NewProviderFetchWorker(fetch, service.NewOperations(repo))
+	client, listener, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, worker)
+	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	fetch.WithDurableOperations(repo, client)
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer stopRiverClient(t, client)
+	unblock := sync.OnceFunc(func() { close(releaseFirst) })
+	defer unblock()
+	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
+	defer unsubscribe()
+
+	start := func(query string) *persistence.Operation {
+		t.Helper()
+		op, err := fetch.StartProviderOperation(ctx, "release_search", query, 0, 1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op.RiverJobID == nil {
+			t.Fatal("provider operation has no delivery")
+		}
+		return op
+	}
+	first := start("artist:same")
+	select {
+	case <-firstStarted:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	duplicate := start("artist:same")
+	other := start("artist:other")
+	remaining := map[int64]bool{*first.RiverJobID: true, *duplicate.RiverJobID: true, *other.RiverJobID: true}
+	for len(remaining) != 0 {
+		select {
+		case event := <-events:
+			if event.Job.ID == *other.RiverJobID {
+				assertOperationState(t, ctx, repo, other.ID, "succeeded")
+				unblock()
+			} else if remaining[*other.RiverJobID] {
+				t.Fatal("same-key delivery finished before the in-flight response was released")
+			}
+			delete(remaining, event.Job.ID)
+		case <-ctx.Done():
+			t.Fatalf("waiting for provider deliveries %v: %v", remaining, ctx.Err())
+		}
+	}
+	assertOperationState(t, ctx, repo, first.ID, "succeeded")
+	assertOperationState(t, ctx, repo, duplicate.ID, "succeeded")
+	if requests := sameKeyRequests.Load(); requests != 1 {
+		t.Fatalf("HTTP requests for the same key = %d; want one and cache reuse", requests)
 	}
 }

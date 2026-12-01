@@ -41,7 +41,7 @@ func (inserter *fallbackHandoffRiverInserter) InsertTx(ctx context.Context, tx *
 	if _, ok := args.(service.ProviderFetchOperationArgs); ok {
 		inserter.providerFetchInsertions++
 		if inserter.failProviderFetchAt > 0 && inserter.providerFetchInsertions == inserter.failProviderFetchAt {
-			return result, errors.New("injected provider-fetch insertion failure")
+			return result, errors.New("injected provider fetch insertion failure")
 		}
 	}
 	return result, nil

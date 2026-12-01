@@ -1,0 +1,80 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+)
+
+type publicationAssetRepository interface {
+	ReadPublicationAssetPreparation(context.Context, uuid.UUID, int64, int) (*persistence.PublicationAssetPreparation, error)
+	CommitPublicationAssetPreparation(context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationPreparedLyrics) (bool, error)
+	GetInstallation(context.Context, uuid.UUID) (*persistence.ToolInstallation, error)
+}
+
+type publicationAssetSettings interface {
+	GetOutputDirectory(context.Context) (string, bool, error)
+	GetToolsDirectory(context.Context) (string, bool, error)
+}
+
+// PublicationAssetPreparer resolves lyrics outside the installation queue. It
+// never claims a publication delivery or acquires its mutation locks.
+type PublicationAssetPreparer struct {
+	repository publicationAssetRepository
+	river      persistence.RiverInserter
+	lyrics     *PublicationLyricsResolver
+	registry   publicationAssetSettings
+	platform   tools.Platform
+	commands   PublicationCommandRunner
+}
+
+func NewPublicationAssetPreparer(
+	repository publicationAssetRepository, river persistence.RiverInserter, lyrics *PublicationLyricsResolver,
+	registry publicationAssetSettings, platform tools.Platform, commands PublicationCommandRunner,
+) *PublicationAssetPreparer {
+	return &PublicationAssetPreparer{
+		repository: repository, river: river, lyrics: lyrics,
+		registry: registry, platform: platform, commands: commands,
+	}
+}
+
+func (service *PublicationAssetPreparer) PreparePublicationAssets(ctx context.Context, operationID uuid.UUID, jobID int64, attempt int) error {
+	if service == nil || service.repository == nil || service.river == nil || operationID == uuid.Nil || jobID <= 0 || attempt <= 0 {
+		return errors.New("publication asset preparation dependencies or identity are incomplete")
+	}
+	capture, err := service.repository.ReadPublicationAssetPreparation(ctx, operationID, jobID, attempt)
+	if err != nil {
+		return fmt.Errorf("read publication asset preparation: %w", err)
+	}
+	if capture == nil {
+		return nil // Already handed off or superseded.
+	}
+	var result persistence.PublicationPreparedLyrics
+	switch input := capture.Input; {
+	case input.InitialLyrics != nil:
+		acquisition, err := resolveInitialPublicationLyrics(ctx, service.lyrics, *input.InitialLyrics,
+			initialLyricsCapture(input).Tags, initialLyricsLookupMetadataFromFrozen(input))
+		if err != nil {
+			return fmt.Errorf("prepare initial publication lyrics: %w", err)
+		}
+		result = persistence.PublicationPreparedLyrics{
+			Source: acquisition.Source, Lyrics: acquisition.Lyrics,
+			SHA256: acquisition.SHA256, WarningCode: acquisition.WarningCode,
+		}
+	case input.AutomaticLyricsRetry != nil:
+		result, err = service.prepareAutomaticLyricsRetry(ctx, capture)
+		if err != nil {
+			return fmt.Errorf("prepare automatic publication lyrics retry: %w", err)
+		}
+	default:
+		return errors.New("publication does not require lyrics preparation")
+	}
+	if _, err := service.repository.CommitPublicationAssetPreparation(ctx, service.river, capture.Guard, result); err != nil {
+		return fmt.Errorf("handoff prepared publication: %w", err)
+	}
+	return nil
+}

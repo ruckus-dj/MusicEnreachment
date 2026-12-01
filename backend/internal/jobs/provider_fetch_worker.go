@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -17,6 +18,15 @@ type ProviderFetchWorker struct {
 
 func NewProviderFetchWorker(fetch *service.ProviderFetchService, operations *service.Operations) *ProviderFetchWorker {
 	return &ProviderFetchWorker{fetch: fetch, operations: operations}
+}
+
+func (*ProviderFetchWorker) Timeout(job *river.Job[service.ProviderFetchOperationArgs]) time.Duration {
+	if job.Queue == service.AcoustIDFetchQueue {
+		// Leave room for the provider's cooldown, without exceeding the
+		// five-minute provider delivery lease.
+		return 4 * time.Minute
+	}
+	return 0
 }
 
 func (worker *ProviderFetchWorker) Work(ctx context.Context, job *river.Job[service.ProviderFetchOperationArgs]) error {

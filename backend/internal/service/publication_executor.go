@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -25,7 +23,6 @@ type PublicationExecutor struct {
 	coordinator    *publication.Coordinator
 	bootUUID       uuid.UUID
 	commands       PublicationCommandRunner
-	lyrics         *PublicationLyricsResolver
 	stageValidator PublicationStageValidator
 	metadata       PublicationMetadataWriter
 }
@@ -79,25 +76,7 @@ func newPublicationExecutor(
 	return &PublicationExecutor{
 		repository: repository, registry: registry, platform: platform,
 		coordinator: coordinator, bootUUID: bootUUID, commands: commands,
-		lyrics: newPublicationLyricsResolver(registry),
 	}
-}
-
-func newPublicationLyricsResolver(registry publicationLyricsSettings) *PublicationLyricsResolver {
-	client, _ := lrclib.NewClient(&http.Client{Timeout: 10 * time.Second})
-	return NewPublicationLyricsResolver(registry, client)
-}
-
-// NewDefaultPublicationLyricsResolver constructs the LRCLIB resolver shared by
-// first-publication planning and publication execution.
-func NewDefaultPublicationLyricsResolver(registry *settings.Registry) *PublicationLyricsResolver {
-	return newPublicationLyricsResolver(registry)
-}
-
-// WithLyricsResolver supplies the resolver shared with preview planning.
-func (executor *PublicationExecutor) WithLyricsResolver(resolver *PublicationLyricsResolver) *PublicationExecutor {
-	executor.lyrics = resolver
-	return executor
 }
 
 // ExecutePublicationDelivery reloads durable state using the operation ID in

@@ -42,17 +42,24 @@ func StartWithWorkers(ctx context.Context, databaseURL string, database *sql.DB,
 // PrepareWithWorkers constructs an unstarted client so recovery can enqueue
 // durable work before any worker begins consuming it.
 func PrepareWithWorkers(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
-	return prepareWithWorkers(ctx, databaseURL, database, register, 1, periodicJobs...)
+	return PrepareWithWorkersAndCapacity(ctx, databaseURL, database, register, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 1}, periodicJobs...)
 }
 
-// PrepareWithWorkersAndAnalysisConcurrency configures River's source-analysis
-// queue from the runtime setting. A shared in-worker limiter remains the live
-// authority if that setting changes before process restart.
-func PrepareWithWorkersAndAnalysisConcurrency(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), maxWorkers int, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
-	if maxWorkers < 1 {
+// WorkerCapacity configures the consumer counts read from settings at startup.
+// Request and file limits are additionally enforced where the work is done.
+type WorkerCapacity struct {
+	SourceAnalysis        int
+	MusicBrainzSelfHosted int
+}
+
+func PrepareWithWorkersAndCapacity(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), capacity WorkerCapacity, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
+	if capacity.SourceAnalysis < 1 {
 		return nil, nil, fmt.Errorf("source file concurrency must be positive")
 	}
-	return prepareWithWorkers(ctx, databaseURL, database, register, maxWorkers, periodicJobs...)
+	if capacity.MusicBrainzSelfHosted < 1 {
+		return nil, nil, fmt.Errorf("self-hosted MusicBrainz concurrency must be positive")
+	}
+	return prepareWithWorkers(ctx, databaseURL, database, register, capacity, periodicJobs...)
 }
 
 // StartAnalysisConsumer starts an additional River client consuming only the
@@ -106,7 +113,7 @@ func StartAnalysisConsumerWithLifetime(startCtx, lifetimeCtx context.Context, da
 	return client, listenerPool, nil
 }
 
-func prepareWithWorkers(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), analysisWorkers int, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
+func prepareWithWorkers(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), capacity WorkerCapacity, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
 	if database == nil {
 		return nil, nil, fmt.Errorf("start River: database pool is required")
 	}
@@ -134,19 +141,22 @@ func prepareWithWorkers(ctx context.Context, databaseURL string, database *sql.D
 		register(workers)
 	}
 	queues := map[string]river.QueueConfig{
-		GenreCatalogQueue:                     {MaxWorkers: 1},
-		MatchingLocalRecheckQueue:             {MaxWorkers: 1},
-		MatchingReviewQueue:                   {MaxWorkers: 1},
-		persistence.MatchingLocalQueue:        {MaxWorkers: 1},
-		persistence.MaintenanceQueue:          {MaxWorkers: 1},
-		PipelineDispatchQueue:                 {MaxWorkers: 1},
-		service.SourceScanQueue:               {MaxWorkers: 1},
-		publication.Queue:                     {MaxWorkers: 1},
-		persistence.PublicationAutoAlbumQueue: {MaxWorkers: 1},
-		service.LibraryArtworkQueue:           {MaxWorkers: 1},
-		service.ProviderFetchQueue:            {MaxWorkers: 1},
-		service.ToolsOperationQueue:           {MaxWorkers: 1},
-		service.SourceAnalysisQueue:           {MaxWorkers: analysisWorkers},
+		GenreCatalogQueue:                       {MaxWorkers: 1},
+		MatchingLocalRecheckQueue:               {MaxWorkers: 1},
+		MatchingReviewQueue:                     {MaxWorkers: 1},
+		persistence.MatchingLocalQueue:          {MaxWorkers: 1},
+		persistence.MaintenanceQueue:            {MaxWorkers: 1},
+		PipelineDispatchQueue:                   {MaxWorkers: 1},
+		service.SourceScanQueue:                 {MaxWorkers: 1},
+		publication.Queue:                       {MaxWorkers: 1},
+		publication.AssetsQueue:                 {MaxWorkers: 1},
+		persistence.PublicationAutoAlbumQueue:   {MaxWorkers: 1},
+		service.LibraryArtworkQueue:             {MaxWorkers: 1},
+		service.ProviderFetchQueue:              {MaxWorkers: 1},
+		service.MusicBrainzSelfHostedFetchQueue: {MaxWorkers: capacity.MusicBrainzSelfHosted},
+		service.AcoustIDFetchQueue:              {MaxWorkers: 1},
+		service.ToolsOperationQueue:             {MaxWorkers: 1},
+		service.SourceAnalysisQueue:             {MaxWorkers: capacity.SourceAnalysis},
 	}
 	client, err := river.NewClient(driver, &river.Config{
 		Workers:      workers,
