@@ -20,9 +20,12 @@ type Dependencies struct {
 	Installations     *service.Installations
 	MoveTools         *service.MoveTools
 	Operations        *service.Operations
-	SourceRoots       *service.SourceRoots
-	SourceLocations   *service.SourceLocations
-	SourceScan        *service.SourceScanOperations
+	// OperationsPipeline serves the read-only Operations dashboard. It is
+	// optional so existing route tests and diagnostic startup stay usable.
+	OperationsPipeline *service.OperationsPipeline
+	SourceRoots        *service.SourceRoots
+	SourceLocations    *service.SourceLocations
+	SourceScan         *service.SourceScanOperations
 	// SourceAnalysis starts one technical analysis of a source location. A
 	// mutation: it is refused on a diagnostic platform.
 	SourceAnalysis *service.SourceAnalysisOperations

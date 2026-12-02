@@ -622,6 +622,7 @@ function useDemoOperationsModel({
   return {
     locale,
     rows: pageRows.map((row) => row.list),
+    pipeline: provider.pipeline,
     notice: provider.notice ? copy[provider.notice] : undefined,
     onRefresh: provider.refresh,
     isRefreshing: provider.isRefreshing,

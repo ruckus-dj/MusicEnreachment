@@ -31,6 +31,9 @@ func TestIncomingGroupingPoolUsesSuccessorForNewRequests(t *testing.T) {
 		first := make(chan error, 1)
 		go func() { first <- pool.RefreshIfNeeded(caller) }()
 		<-started
+		if status := pool.PipelinePools()[0]; status.Busy != 1 || status.Ready != 0 || len(status.Running) != 1 {
+			t.Fatalf("grouping while running: %+v", status)
+		}
 		cancelCaller()
 		if err := <-first; !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancel first wait: %v", err)
@@ -40,6 +43,9 @@ func TestIncomingGroupingPoolUsesSuccessorForNewRequests(t *testing.T) {
 		go func() { second <- pool.RefreshIfNeeded(ctx) }()
 		go func() { third <- pool.RefreshIfNeeded(ctx) }()
 		synctest.Wait()
+		if status := pool.PipelinePools()[0]; status.Busy != 1 || status.Ready != 1 {
+			t.Fatalf("grouping should coalesce queued work: %+v", status)
+		}
 		release <- nil
 		<-started
 		synctest.Wait()
@@ -50,6 +56,9 @@ func TestIncomingGroupingPoolUsesSuccessorForNewRequests(t *testing.T) {
 		release <- failed
 		if secondErr, thirdErr := <-second, <-third; secondErr != failed || thirdErr != failed {
 			t.Fatalf("coalesced results = %v, %v; want %v", secondErr, thirdErr, failed)
+		}
+		if status := pool.PipelinePools()[0]; status.Busy != 0 || status.Ready != 0 {
+			t.Fatalf("grouping after settlement: %+v", status)
 		}
 	})
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { OperationMessage } from "../../../ui/features/operations/operationMessages";
+import type { OperationsPipelineSnapshot } from "../../../ui/features/operations/pipelineSnapshot";
 import {
   type OriginalTrack,
   originalReleases,
@@ -11,6 +12,10 @@ import type { ManagedPublicationDeletionResult } from "../publication/managedPub
 /** Demo scheduling: admission is visible before the provider settles the work. */
 export const demoOperationStartDelayMs = 400;
 export const demoOperationSettleDelayMs = 800;
+
+/** The demo reads a pipeline snapshot after admission, then advances stages. */
+export const demoPipelineLoadingDelayMs = 250;
+export const demoPipelineStepDelayMs = 1200;
 
 export type DemoOperationStatus = "queued" | "running" | "failed" | "succeeded";
 export type DemoDeletionFailure = "retry" | "conflict" | "stale";
@@ -31,6 +36,369 @@ export interface DemoPublicationJob {
 }
 
 const emptyPublicationJobs: readonly DemoPublicationJob[] = [];
+
+const activeScanId = "5f1c2b7a-9d34-4c8e-8f0a-6b2d1e3c4a55";
+const settledScanId = "1a7d9e42-3b8c-4f6a-9c1d-2e5b7f8a0c33";
+const analysisOperationId = "7c2d9f80-1a4b-4e6c-bd35-9a0f8e7d6602";
+const secondAnalysisOperationId = "e34a6c19-2b7f-4d58-8a06-1c9d5e4b7703";
+const matchingOperationId = "2f8b5d70-4c1a-49e3-8b25-6d0a7c3f8804";
+const publicationOperationId = "9d1e7b42-8a3c-4f60-b7d1-5e2c9a0b9905";
+const musicBrainzOperationId = "6a3c8e15-5d2b-4a97-9c04-7f1e6b2d8806";
+const acoustIdOperationId = "b7e2f4d1-0c6a-4b83-95e7-3a8d1c5f7707";
+const settledAt = "2026-11-30T19:42:00Z";
+
+const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
+  {
+    status: "ready",
+    pools: [
+      {
+        name: "source-scan",
+        busy: 1,
+        limit: 1,
+        ready: 2,
+        running: [{ kind: "scan_source", operationId: activeScanId }],
+      },
+      {
+        name: "source_analysis",
+        busy: 2,
+        limit: 4,
+        ready: 18,
+        running: [
+          { kind: "analyze_source", operationId: analysisOperationId },
+          {
+            kind: "analyze_source",
+            operationId: secondAnalysisOperationId,
+          },
+        ],
+      },
+      {
+        name: "matching-local",
+        busy: 0,
+        limit: 1,
+        ready: 5,
+        running: [],
+      },
+      {
+        name: "publication",
+        busy: 1,
+        limit: 1,
+        ready: 3,
+        running: [
+          { kind: "publish_track_v1", operationId: publicationOperationId },
+        ],
+      },
+      {
+        name: "provider-musicbrainz-public",
+        busy: 1,
+        limit: 1,
+        ready: 2,
+        running: [
+          {
+            kind: "provider_release_lookup",
+            operationId: musicBrainzOperationId,
+            providerState: "waiting_limit",
+          },
+        ],
+      },
+      {
+        name: "provider-acoustid",
+        busy: 1,
+        limit: 1,
+        ready: 0,
+        running: [
+          {
+            kind: "provider_acoustid_lookup",
+            operationId: acoustIdOperationId,
+            providerState: "waiting_response",
+          },
+        ],
+      },
+    ],
+    subprocesses: { busy: 2, limit: 4 },
+    runs: [
+      {
+        scanId: activeScanId,
+        attempt: 2,
+        target: "Входящие",
+        stages: [
+          { name: "scan", pending: 1, errors: 0, manual: 0 },
+          { name: "analysis", pending: 18, errors: 0, manual: 0 },
+          { name: "grouping", pending: 1, errors: 0, manual: 0 },
+          { name: "matching", pending: 5, errors: 0, manual: 0 },
+          { name: "publication", pending: 3, errors: 0, manual: 0 },
+        ],
+      },
+      {
+        scanId: settledScanId,
+        attempt: 1,
+        target: "Музыкальная библиотека",
+        finishedAt: settledAt,
+        stages: [
+          { name: "scan", pending: 0, errors: 0, manual: 0 },
+          { name: "analysis", pending: 0, errors: 1, manual: 0 },
+          { name: "grouping", pending: 0, errors: 0, manual: 0 },
+          { name: "matching", pending: 0, errors: 0, manual: 1 },
+          { name: "publication", pending: 0, errors: 0, manual: 0 },
+        ],
+      },
+    ],
+  },
+  {
+    status: "ready",
+    pools: [
+      {
+        name: "source-scan",
+        busy: 1,
+        limit: 1,
+        ready: 1,
+        running: [{ kind: "scan_source", operationId: activeScanId }],
+      },
+      {
+        name: "source_analysis",
+        busy: 3,
+        limit: 4,
+        ready: 9,
+        running: [
+          { kind: "analyze_source", operationId: analysisOperationId },
+          {
+            kind: "analyze_source",
+            operationId: secondAnalysisOperationId,
+          },
+          { kind: "analyze_source" },
+        ],
+      },
+      {
+        name: "matching-local",
+        busy: 1,
+        limit: 1,
+        ready: 4,
+        running: [
+          { kind: "matching_evaluation_v1", operationId: matchingOperationId },
+        ],
+      },
+      {
+        name: "publication",
+        busy: 1,
+        limit: 1,
+        ready: 2,
+        running: [
+          { kind: "publish_track_v1", operationId: publicationOperationId },
+        ],
+      },
+      {
+        name: "provider-musicbrainz-public",
+        busy: 1,
+        limit: 1,
+        ready: 1,
+        running: [
+          {
+            kind: "provider_release_lookup",
+            operationId: musicBrainzOperationId,
+            providerState: "waiting_response",
+          },
+        ],
+      },
+      {
+        name: "provider-acoustid",
+        busy: 0,
+        limit: 1,
+        ready: 2,
+        running: [],
+      },
+    ],
+    subprocesses: { busy: 3, limit: 4 },
+    runs: [
+      {
+        scanId: activeScanId,
+        attempt: 2,
+        target: "Входящие",
+        stages: [
+          { name: "scan", pending: 1, errors: 0, manual: 0 },
+          { name: "analysis", pending: 9, errors: 0, manual: 0 },
+          { name: "grouping", pending: 1, errors: 0, manual: 0 },
+          { name: "matching", pending: 4, errors: 1, manual: 0 },
+          { name: "publication", pending: 2, errors: 1, manual: 0 },
+        ],
+      },
+      {
+        scanId: settledScanId,
+        attempt: 1,
+        target: "Музыкальная библиотека",
+        finishedAt: settledAt,
+        stages: [
+          { name: "scan", pending: 0, errors: 0, manual: 0 },
+          { name: "analysis", pending: 0, errors: 1, manual: 0 },
+          { name: "grouping", pending: 0, errors: 0, manual: 0 },
+          { name: "matching", pending: 0, errors: 0, manual: 1 },
+          { name: "publication", pending: 0, errors: 0, manual: 0 },
+        ],
+      },
+    ],
+  },
+  {
+    status: "ready",
+    pools: [
+      {
+        name: "source-scan",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "source_analysis",
+        busy: 1,
+        limit: 4,
+        ready: 3,
+        running: [{ kind: "analyze_source" }],
+      },
+      {
+        name: "matching-local",
+        busy: 1,
+        limit: 1,
+        ready: 0,
+        running: [
+          { kind: "matching_evaluation_v1", operationId: matchingOperationId },
+        ],
+      },
+      {
+        name: "publication",
+        busy: 1,
+        limit: 1,
+        ready: 1,
+        running: [
+          { kind: "publish_track_v1", operationId: publicationOperationId },
+        ],
+      },
+      {
+        name: "provider-musicbrainz-public",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "provider-acoustid",
+        busy: 1,
+        limit: 1,
+        ready: 0,
+        running: [
+          {
+            kind: "provider_acoustid_lookup",
+            operationId: acoustIdOperationId,
+            providerState: "waiting_limit",
+          },
+        ],
+      },
+    ],
+    subprocesses: { busy: 1, limit: 4 },
+    runs: [
+      {
+        scanId: activeScanId,
+        attempt: 2,
+        target: "Входящие",
+        stages: [
+          { name: "scan", pending: 0, errors: 0, manual: 0 },
+          { name: "analysis", pending: 3, errors: 0, manual: 0 },
+          { name: "grouping", pending: 1, errors: 0, manual: 0 },
+          { name: "matching", pending: 0, errors: 0, manual: 1 },
+          { name: "publication", pending: 1, errors: 0, manual: 0 },
+        ],
+      },
+      {
+        scanId: settledScanId,
+        attempt: 1,
+        target: "Музыкальная библиотека",
+        finishedAt: settledAt,
+        stages: [
+          { name: "scan", pending: 0, errors: 0, manual: 0 },
+          { name: "analysis", pending: 0, errors: 1, manual: 0 },
+          { name: "grouping", pending: 0, errors: 0, manual: 0 },
+          { name: "matching", pending: 0, errors: 0, manual: 1 },
+          { name: "publication", pending: 0, errors: 0, manual: 0 },
+        ],
+      },
+    ],
+  },
+  {
+    status: "ready",
+    pools: [
+      {
+        name: "source-scan",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "source_analysis",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "matching-local",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "publication",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "provider-musicbrainz-public",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "provider-acoustid",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+    ],
+    subprocesses: { busy: 0, limit: 4 },
+    runs: [
+      {
+        scanId: activeScanId,
+        attempt: 2,
+        target: "Входящие",
+        finishedAt: settledAt,
+        stages: [
+          { name: "scan", pending: 0, errors: 0, manual: 0 },
+          { name: "analysis", pending: 0, errors: 0, manual: 0 },
+          { name: "grouping", pending: 0, errors: 0, manual: 0 },
+          { name: "matching", pending: 0, errors: 0, manual: 1 },
+          { name: "publication", pending: 0, errors: 0, manual: 0 },
+        ],
+      },
+      {
+        scanId: settledScanId,
+        attempt: 1,
+        target: "Музыкальная библиотека",
+        finishedAt: settledAt,
+        stages: [
+          { name: "scan", pending: 0, errors: 0, manual: 0 },
+          { name: "analysis", pending: 0, errors: 1, manual: 0 },
+          { name: "grouping", pending: 0, errors: 0, manual: 0 },
+          { name: "matching", pending: 0, errors: 0, manual: 1 },
+          { name: "publication", pending: 0, errors: 0, manual: 0 },
+        ],
+      },
+    ],
+  },
+];
+
+const initialPipeline: OperationsPipelineSnapshot = { status: "loading" };
 
 export type RecoveredSnapshot = NonNullable<OriginalTrack["published"]>;
 
@@ -61,6 +429,7 @@ export interface OperationsDemoProvider {
   /** Present after publication scheduling starts; tests may build providers without it. */
   publicationStates?: ReadonlyMap<string, DemoOperationStatus>;
   publicationJobs?: readonly DemoPublicationJob[];
+  pipeline: OperationsPipelineSnapshot;
   notice: OperationMessage | "";
   refresh: () => void;
   isRefreshing: boolean;
@@ -113,6 +482,27 @@ export function useOperationsDemoProvider({
   >(() => new Map());
   const [notice, setNotice] = useState<OperationMessage | "">("");
   const [isRefreshing, setRefreshing] = useState(false);
+  const [pipeline, setPipeline] =
+    useState<OperationsPipelineSnapshot>(initialPipeline);
+  const [pipelineStep, setPipelineStep] = useState(0);
+  useEffect(() => {
+    if (pipeline.status !== "loading") return;
+    const timer = setTimeout(
+      () => setPipeline(pipelineSnapshots[0]),
+      demoPipelineLoadingDelayMs,
+    );
+    return () => clearTimeout(timer);
+  }, [pipeline.status]);
+  useEffect(() => {
+    if (pipeline.status !== "ready") return;
+    if (pipelineStep >= pipelineSnapshots.length - 1) return;
+    const timer = setTimeout(() => {
+      const next = pipelineStep + 1;
+      setPipelineStep(next);
+      setPipeline(pipelineSnapshots[next]);
+    }, demoPipelineStepDelayMs);
+    return () => clearTimeout(timer);
+  }, [pipeline.status, pipelineStep]);
   useEffect(() => {
     if (!isRefreshing) return;
     const timer = setTimeout(
@@ -354,6 +744,7 @@ export function useOperationsDemoProvider({
     deletionStates,
     publicationStates,
     publicationJobs,
+    pipeline,
     notice,
     refresh: () => setRefreshing(true),
     isRefreshing,
@@ -362,6 +753,8 @@ export function useOperationsDemoProvider({
       setRecovery("succeeded");
       setDeletionStates(new Map());
       setPublicationStates(new Map());
+      setPipeline(initialPipeline);
+      setPipelineStep(0);
       setNotice("");
       setRefreshing(false);
     },

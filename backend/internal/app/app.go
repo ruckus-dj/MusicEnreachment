@@ -414,6 +414,11 @@ func Run(ctx context.Context, config Config) error {
 		MusicBrainzSelfHosted: load.MusicBrainzSelfHostedConcurrency,
 		QueueWorkers:          load.QueueWorkers,
 	})
+	operationsPipeline := service.NewOperationsPipeline(
+		setupManagerRepository, sourceInventory, queueLimits, tools.HeavySubprocessUsage,
+	).WithCoordinatorPools(groupingPool.PipelinePools)
+	groupingPool.SetPipelineNotifier(operationsPipeline.Notify)
+	defer jobs.WireOperationsPipeline(operationsPipeline, queueLimits, incomingGroups)()
 	registry.WithConcurrencyObserver(queueLimits.SetSourceAnalysis)
 	registry.SetBackgroundLoadObserver(func(next settings.BackgroundLoadSettings) {
 		tools.SetHeavySubprocessLimit(next.SubprocessLimit)
@@ -436,6 +441,19 @@ func Run(ctx context.Context, config Config) error {
 		return err
 	}
 	defer riverListenerPool.Close()
+	if err := jobs.InstallPipelineChangeTrigger(ctx, sqldb); err != nil {
+		return err
+	}
+	operationListenerContext, stopOperationListener := context.WithCancel(ctx)
+	operationListenerDone := make(chan struct{})
+	defer func() {
+		stopOperationListener()
+		<-operationListenerDone
+	}()
+	go func() {
+		defer close(operationListenerDone)
+		jobs.RunOperationChangeListener(operationListenerContext, riverListenerPool.Config().ConnConfig, operationService, operationsPipeline, logger)
+	}()
 	riverSlot.riverAdmissionClient = riverClient
 	setupManagerRepository.SetRiverInserter(riverClient)
 	scanWorker.SetAnalysisBatchInserter(riverClient)
@@ -543,7 +561,7 @@ func Run(ctx context.Context, config Config) error {
 	router.Get("/health/ready", api.Readiness(sqldb, platform))
 	router.Mount("/api", api.HandlerWithDependencies(api.Dependencies{
 		Setup: setup, BackgroundLoad: registry, ProviderFactory: providerFactory, Catalog: toolCatalog, InstallOperations: installOperations,
-		Installations: installations, MoveTools: moveTools, Operations: apiOperations,
+		Installations: installations, MoveTools: moveTools, Operations: apiOperations, OperationsPipeline: operationsPipeline,
 		SourceRoots: sourceRoots, SourceLocations: sourceLocations, SourceScan: sourceScan,
 		SourceAnalysis: sourceAnalysis, SourceLocationDetails: sourceLocationDetails,
 		SourceArtifactCleanup: artifactCleanup, SourceCleanupRetries: sourceCleanupRetries,

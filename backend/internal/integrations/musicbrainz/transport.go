@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"golang.org/x/time/rate"
 )
 
@@ -293,6 +294,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	base = provideractivity.ObserveTransport(base)
 	public := IsPublicHost(req.URL.Hostname())
 	requestTransport := base
 	if !public {

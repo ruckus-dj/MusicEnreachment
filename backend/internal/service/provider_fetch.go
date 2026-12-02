@@ -13,6 +13,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
@@ -413,6 +414,9 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if operation.RiverJobID == nil || *operation.RiverJobID != jobID || operation.State == "succeeded" || operation.State == "failed" {
 		return nil
 	}
+	provideractivity.MarkWaitingLimit(operation.ID)
+	defer provideractivity.Clear(operation.ID)
+	ctx = provideractivity.WithOperation(ctx, operation.ID)
 	if operation.Kind != acoustIDLookupOperationKind && operation.ProviderSourceID != nil && operation.ProviderCacheKey != nil {
 		release, err := service.fetchGate.acquire(ctx, providerFetchKey{*operation.ProviderSourceID, *operation.ProviderCacheKey})
 		if err != nil {

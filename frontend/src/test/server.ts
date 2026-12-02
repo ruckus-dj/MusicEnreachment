@@ -4,6 +4,7 @@ import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll } from "vitest";
 import type {
   BackgroundLoadSettings,
+  OperationsPipelineBody,
   SetupStateBody,
   SourceArtifactCleanupCandidatesBody,
 } from "../api/generated/client.schemas";
@@ -59,6 +60,13 @@ const defaultHandlers = [
       },
       subprocess_limit: 4,
       musicbrainz_self_hosted_concurrency: 4,
+    }),
+  ),
+  http.get("/api/operations/pipeline", () =>
+    HttpResponse.json<OperationsPipelineBody>({
+      pools: [],
+      subprocesses: { busy: 0, limit: 4 },
+      runs: [],
     }),
   ),
   // SourcesScreen mounts SourceArtifactCleanupPanel, which reads candidates on

@@ -10,9 +10,6 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivermigrate"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
-	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 // BootstrapArgs keeps River startable before application jobs are introduced.
@@ -101,26 +98,7 @@ func PrepareWithWorkerLimits(
 	if register != nil {
 		register(workers)
 	}
-	queues := map[string]river.QueueConfig{
-		GenreCatalogQueue:                       {MaxWorkers: 1},
-		MatchingLocalRecheckQueue:               {MaxWorkers: 1},
-		MatchingReviewQueue:                     {MaxWorkers: 1},
-		persistence.MatchingLocalQueue:          {MaxWorkers: 1},
-		persistence.MaintenanceQueue:            {MaxWorkers: 1},
-		PipelineDispatchQueue:                   {MaxWorkers: 1},
-		service.SourceScanQueue:                 {MaxWorkers: 1},
-		publication.Queue:                       {MaxWorkers: 1},
-		publication.AssetsQueue:                 {MaxWorkers: 1},
-		persistence.PublicationAutoAlbumQueue:   {MaxWorkers: 1},
-		service.LibraryArtworkQueue:             {MaxWorkers: 1},
-		service.LibraryArtistPhotoQueue:         {MaxWorkers: 2},
-		service.LibraryReleaseCoversQueue:       {MaxWorkers: 1},
-		service.ProviderFetchQueue:              {MaxWorkers: 1},
-		service.MusicBrainzSelfHostedFetchQueue: {MaxWorkers: 1},
-		service.AcoustIDFetchQueue:              {MaxWorkers: 1},
-		service.ToolsOperationQueue:             {MaxWorkers: 1},
-		service.SourceAnalysisQueue:             {MaxWorkers: 1},
-	}
+	queues := configuredQueues()
 	if err := limits.configureQueues(queues); err != nil {
 		listenerPool.Close()
 		return nil, nil, err

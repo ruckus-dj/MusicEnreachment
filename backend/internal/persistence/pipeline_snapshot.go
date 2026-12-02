@@ -1,0 +1,155 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+// OperationChangeChannel carries committed operation-row changes to the
+// dashboard listener. It is a wake-up only; clients re-read their snapshot.
+const OperationChangeChannel = "operation_changed"
+
+// PipelineChangeChannel carries committed River job inserts and state
+// transitions that own no operation row.
+const PipelineChangeChannel = "pipeline_changed"
+
+// PipelineQueueState is one River pool's current read-only view.
+type PipelineQueueState struct {
+	Name    string
+	Busy    int
+	Ready   int
+	Running []PipelineQueueRunning
+}
+
+// PipelineQueueRunning names one job holding a pool slot. Operation metadata is
+// empty for periodic, dispatch, and other jobs that own no operation row.
+type PipelineQueueRunning struct {
+	Kind           string
+	OperationID    *uuid.UUID
+	OperationKind  string
+	OperationState string
+}
+
+// PipelineScanRunRef identifies one recent scan attempt for the Operations
+// snapshot. Target is the configured root path captured at read time.
+type PipelineScanRunRef struct {
+	ScanID  uuid.UUID
+	Attempt int
+	Target  string
+}
+
+const pipelineRunningDetailLimit = 512
+
+// ReadPipelineQueueStates reads current running and ready counts plus the
+// identities of jobs holding running slots. It never claims, retries, or writes
+// River rows.
+func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Context, queues []string) ([]PipelineQueueState, error) {
+	if len(queues) == 0 {
+		return []PipelineQueueState{}, nil
+	}
+	states := make([]PipelineQueueState, 0, len(queues))
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var counts []struct {
+			Queue string `bun:"queue"`
+			Busy  int    `bun:"busy"`
+			Ready int    `bun:"ready"`
+		}
+		if err := tx.NewRaw(`SELECT queue,
+				count(*) FILTER (WHERE state='running') AS busy,
+				count(*) FILTER (WHERE state='available') AS ready
+			FROM river_job
+			WHERE queue IN (?) AND state IN ('running','available')
+			GROUP BY queue`, bun.List(queues)).Scan(ctx, &counts); err != nil {
+			return fmt.Errorf("read pipeline queue counts: %w", err)
+		}
+		byName := make(map[string]*PipelineQueueState, len(queues))
+		for _, queue := range queues {
+			states = append(states, PipelineQueueState{Name: queue, Running: []PipelineQueueRunning{}})
+			byName[queue] = &states[len(states)-1]
+		}
+		for _, count := range counts {
+			state := byName[count.Queue]
+			if state == nil {
+				continue
+			}
+			state.Busy, state.Ready = count.Busy, count.Ready
+		}
+
+		var running []struct {
+			Queue          string         `bun:"queue"`
+			Kind           string         `bun:"kind"`
+			OperationID    sql.NullString `bun:"operation_id"`
+			OperationKind  sql.NullString `bun:"operation_kind"`
+			OperationState sql.NullString `bun:"operation_state"`
+		}
+		if err := tx.NewRaw(`SELECT job.queue, job.kind, job.args->>'operation_id' AS operation_id,
+				op.kind AS operation_kind, op.state AS operation_state
+			FROM river_job job
+			LEFT JOIN operation op ON op.id = CASE
+				WHEN jsonb_exists(job.args, 'operation_id') AND pg_input_is_valid(job.args->>'operation_id', 'uuid')
+				THEN (job.args->>'operation_id')::uuid
+			END
+			WHERE job.state='running' AND job.queue IN (?)
+			ORDER BY job.queue, job.id
+			LIMIT ?`, bun.List(queues), pipelineRunningDetailLimit).Scan(ctx, &running); err != nil {
+			return fmt.Errorf("read running pipeline jobs: %w", err)
+		}
+		for _, job := range running {
+			state := byName[job.Queue]
+			if state == nil {
+				continue
+			}
+			entry := PipelineQueueRunning{Kind: job.Kind}
+			if job.OperationID.Valid {
+				if id, err := uuid.Parse(job.OperationID.String); err == nil {
+					entry.OperationID = &id
+				}
+			}
+			entry.OperationKind = job.OperationKind.String
+			entry.OperationState = job.OperationState.String
+			state.Running = append(state.Running, entry)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return states, nil
+}
+
+// ListRecentScanPipelineRuns returns a bounded newest-first list of scan
+// attempts. The caller derives each status separately.
+func (repository *SourceInventoryRepository) ListRecentScanPipelineRuns(ctx context.Context, limit int) ([]PipelineScanRunRef, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	var rows []struct {
+		ScanID  uuid.UUID      `bun:"scan_operation_id"`
+		Attempt int            `bun:"scan_attempt"`
+		Target  sql.NullString `bun:"target"`
+	}
+	err := repository.db.NewRaw(`SELECT run.scan_operation_id, run.scan_attempt,
+			root.configured_path AS target
+		FROM scan_pipeline_run run
+		JOIN operation op ON op.id=run.scan_operation_id
+		LEFT JOIN source_root root ON root.id=op.target_source_root_id
+		ORDER BY run.started_at DESC, run.scan_operation_id DESC, run.scan_attempt DESC
+		LIMIT ?`, limit).Scan(ctx, &rows)
+	if err != nil {
+		return nil, fmt.Errorf("list recent scan pipeline runs: %w", err)
+	}
+	runs := make([]PipelineScanRunRef, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, PipelineScanRunRef{
+			ScanID: row.ScanID, Attempt: row.Attempt, Target: row.Target.String,
+		})
+	}
+	return runs, nil
+}

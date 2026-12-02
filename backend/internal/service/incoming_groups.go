@@ -49,17 +49,35 @@ type IncomingGroupingAction struct {
 type IncomingGroups struct {
 	store            incomingGroupingStore
 	scheduledRefresh func(context.Context) error
+	changeObserver   func()
 }
 
 func NewIncomingGroups(store incomingGroupingStore) *IncomingGroups {
 	return &IncomingGroups{store: store}
 }
 
+// SetChangeObserver installs the dashboard wake-up for committed grouping
+// passes and confirmations.
+func (groups *IncomingGroups) SetChangeObserver(observer func()) {
+	if groups == nil {
+		return
+	}
+	groups.changeObserver = observer
+}
+
+func (groups *IncomingGroups) notifyChange() {
+	if groups != nil && groups.changeObserver != nil {
+		groups.changeObserver()
+	}
+}
+
 // WithScheduledRefresh returns a copy that waits for the grouping worker
 // instead of recomputing a dirty snapshot inline. Explicit corrections still
 // use the store directly.
 func (groups *IncomingGroups) WithScheduledRefresh(refresh func(context.Context) error) *IncomingGroups {
-	return &IncomingGroups{store: groups.store, scheduledRefresh: refresh}
+	return &IncomingGroups{
+		store: groups.store, scheduledRefresh: refresh, changeObserver: groups.changeObserver,
+	}
 }
 
 func (groups *IncomingGroups) Snapshot(ctx context.Context) (IncomingGroupingSnapshot, error) {
@@ -131,7 +149,11 @@ func (groups *IncomingGroups) Refresh(ctx context.Context) error {
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")
 	}
-	return groups.store.Refresh(ctx, computeIncomingGroups)
+	if err := groups.store.Refresh(ctx, computeIncomingGroups); err != nil {
+		return err
+	}
+	groups.notifyChange()
+	return nil
 }
 
 func computeIncomingGroups(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
@@ -151,10 +173,17 @@ func (groups *IncomingGroups) RefreshIfNeeded(ctx context.Context) error {
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")
 	}
+	var err error
 	if groups.scheduledRefresh != nil {
-		return groups.scheduledRefresh(ctx)
+		err = groups.scheduledRefresh(ctx)
+	} else {
+		err = groups.store.RefreshIfNeeded(ctx, computeIncomingGroups)
 	}
-	return groups.store.RefreshIfNeeded(ctx, computeIncomingGroups)
+	if err != nil {
+		return err
+	}
+	groups.notifyChange()
+	return nil
 }
 
 func ReplayIncomingGroupingActions(groups []IncomingGroup, baseRevision string, actions []IncomingGroupingAction) (IncomingGroupDraft, error) {
@@ -195,7 +224,7 @@ func (groups *IncomingGroups) Confirm(ctx context.Context, epoch int64, draft In
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")
 	}
-	return groups.store.Confirm(ctx, epoch, func(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+	err := groups.store.Confirm(ctx, epoch, func(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
 		view, err := incomingFilesFromCaptures(captures)
 		if err != nil {
 			return nil, err
@@ -230,13 +259,18 @@ func (groups *IncomingGroups) Confirm(ctx context.Context, epoch int64, draft In
 		confirmed = retainDormantMembers(persisted, view, confirmed)
 		return persistableIncomingGroups(confirmed, view.Locations, view.Files)
 	})
+	if err != nil {
+		return err
+	}
+	groups.notifyChange()
+	return nil
 }
 
 func (groups *IncomingGroups) ConfirmActions(ctx context.Context, epoch int64, baseRevision, draftRevision string, actions []IncomingGroupingAction) error {
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")
 	}
-	return groups.store.Confirm(ctx, epoch, func(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+	err := groups.store.Confirm(ctx, epoch, func(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
 		view, err := incomingFilesFromCaptures(captures)
 		if err != nil {
 			return nil, err
@@ -268,6 +302,11 @@ func (groups *IncomingGroups) ConfirmActions(ctx context.Context, epoch int64, b
 		confirmed = retainDormantMembers(persisted, view, confirmed)
 		return persistableIncomingGroups(confirmed, view.Locations, view.Files)
 	})
+	if err != nil {
+		return err
+	}
+	groups.notifyChange()
+	return nil
 }
 
 type incomingCaptureView struct {

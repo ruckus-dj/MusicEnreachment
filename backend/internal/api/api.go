@@ -44,6 +44,6 @@ func HandlerWithDependencies(dependencies Dependencies) http.Handler {
 	router := chi.NewRouter()
 	api := New(router)
 	RegisterAll(api, dependencies)
-	registerOperationEvents(router, dependencies.Operations)
+	registerOperationEvents(router, dependencies.Operations, dependencies.OperationsPipeline)
 	return router
 }

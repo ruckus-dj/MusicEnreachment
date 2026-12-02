@@ -6,41 +6,71 @@ type OperationSubscriber = {
   disconnected: () => void;
 };
 
+type DashboardSubscriber = {
+  connected: () => void;
+  operationsChanged: () => void;
+  pipelineChanged: () => void;
+};
+
 const subscribers = new Set<OperationSubscriber>();
+const dashboardSubscribers = new Set<DashboardSubscriber>();
 let events: EventSource | undefined;
 let eventsOpen = false;
 
-function refetchAll() {
+function operationsChanged() {
   for (const subscriber of subscribers) subscriber.refetch();
+  for (const subscriber of dashboardSubscribers) subscriber.operationsChanged();
+}
+
+function pipelineChanged() {
+  for (const subscriber of dashboardSubscribers) subscriber.pipelineChanged();
+}
+
+function connected() {
+  eventsOpen = true;
+  for (const subscriber of subscribers) subscriber.refetch();
+  for (const subscriber of dashboardSubscribers) subscriber.connected();
 }
 
 function disconnectedAll() {
+  eventsOpen = false;
   for (const subscriber of subscribers) subscriber.disconnected();
 }
 
 function startEvents() {
   if (events) return;
   events = new EventSource("/api/operations/events");
-  eventsOpen = false;
-  events.addEventListener("open", () => {
-    eventsOpen = true;
-    refetchAll();
-  });
-  events.addEventListener("operation-changed", refetchAll);
-  events.addEventListener("error", () => {
-    eventsOpen = false;
-    disconnectedAll();
-  });
+  events.addEventListener("open", connected);
+  events.addEventListener("operation-changed", operationsChanged);
+  events.addEventListener("pipeline-changed", pipelineChanged);
+  events.addEventListener("error", disconnectedAll);
 }
 
-function stopEvents() {
-  if (!events) return;
-  events.removeEventListener("open", refetchAll);
-  events.removeEventListener("operation-changed", refetchAll);
+function releaseEvents() {
+  if (!events || subscribers.size > 0 || dashboardSubscribers.size > 0) return;
+  events.removeEventListener("open", connected);
+  events.removeEventListener("operation-changed", operationsChanged);
+  events.removeEventListener("pipeline-changed", pipelineChanged);
   events.removeEventListener("error", disconnectedAll);
   events.close();
   events = undefined;
   eventsOpen = false;
+}
+
+// The dashboard reads its initial snapshots over HTTP, independently of SSE.
+// An open event (including a reconnect) closes the gap in that initial read.
+export function subscribeToOperationsDashboard(
+  subscription: DashboardSubscriber,
+) {
+  if (typeof EventSource === "undefined") return () => {};
+  dashboardSubscribers.add(subscription);
+  const alreadyOpen = eventsOpen;
+  startEvents();
+  if (alreadyOpen) subscription.connected();
+  return () => {
+    dashboardSubscribers.delete(subscription);
+    releaseEvents();
+  };
 }
 
 export function subscribeToOperation(
@@ -113,7 +143,7 @@ export function subscribeToOperation(
     dirty = false;
     subscribers.delete(subscription);
     request?.abort();
-    if (subscribers.size === 0) stopEvents();
+    releaseEvents();
   }
 
   const subscription = { refetch, disconnected };

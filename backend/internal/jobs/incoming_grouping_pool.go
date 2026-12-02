@@ -4,6 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 // IncomingGroupingPool runs one automatic grouping pass at a time. Requests
@@ -14,8 +16,12 @@ type IncomingGroupingPool struct {
 	wake    chan struct{}
 	stopped chan struct{}
 
-	mu      sync.Mutex
-	pending *groupingPass
+	mu              sync.Mutex
+	pending         *groupingPass
+	running         bool
+	dispatchWake    <-chan struct{}
+	dispatchRunning bool
+	pipelineNotify  func()
 }
 
 type groupingPass struct {
@@ -30,6 +36,49 @@ func NewIncomingGroupingPool(refresh func(context.Context) error) *IncomingGroup
 		refresh: refresh,
 		wake:    make(chan struct{}, 1),
 		stopped: make(chan struct{}),
+	}
+}
+
+// SetPipelineNotifier observes occupancy changes without scheduling work.
+func (pool *IncomingGroupingPool) SetPipelineNotifier(notify func()) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	pool.pipelineNotify = notify
+}
+
+// PipelinePools reports the two one-slot coordinators in the incoming handoff.
+// As on the River side, Ready counts queued work, not the current pass.
+func (pool *IncomingGroupingPool) PipelinePools() []service.PipelinePool {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	groupingReady := 0
+	if pool.pending != nil {
+		groupingReady = 1
+	}
+	return []service.PipelinePool{
+		coordinatorPipelinePool("incoming-grouping", pool.running, groupingReady),
+		coordinatorPipelinePool("matching-handoff", pool.dispatchRunning, len(pool.dispatchWake)),
+	}
+}
+
+func coordinatorPipelinePool(kind string, running bool, ready int) service.PipelinePool {
+	snapshot := service.PipelinePool{
+		Name: kind, Limit: 1, Ready: ready, Running: []service.PipelineRunning{},
+	}
+	if running {
+		snapshot.Busy = 1
+		snapshot.Running = append(snapshot.Running, service.PipelineRunning{Kind: kind})
+	}
+	return snapshot
+}
+
+func (pool *IncomingGroupingPool) setDispatchRunning(running bool) {
+	pool.mu.Lock()
+	pool.dispatchRunning = running
+	notify := pool.pipelineNotify
+	pool.mu.Unlock()
+	if notify != nil {
+		notify()
 	}
 }
 
@@ -57,13 +106,19 @@ func (pool *IncomingGroupingPool) RefreshIfNeeded(ctx context.Context) error {
 
 func (pool *IncomingGroupingPool) request(handoff bool) *groupingPass {
 	pool.mu.Lock()
-	defer pool.mu.Unlock()
+	var notify func()
 	if pool.pending == nil {
 		pool.pending = &groupingPass{done: make(chan struct{})}
 		pool.wake <- struct{}{}
+		notify = pool.pipelineNotify
 	}
 	pool.pending.handoff = pool.pending.handoff || handoff
-	return pool.pending
+	pass := pool.pending
+	pool.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+	return pass
 }
 
 func (pool *IncomingGroupingPool) run(ctx context.Context, dispatch chan<- struct{}, logger *slog.Logger) {
@@ -77,15 +132,27 @@ func (pool *IncomingGroupingPool) run(ctx context.Context, dispatch chan<- struc
 		pool.mu.Lock()
 		pass := pool.pending
 		pool.pending = nil
+		pool.running = true
+		notify := pool.pipelineNotify
 		pool.mu.Unlock()
+		if notify != nil {
+			notify()
+		}
 
 		pass.err = pool.refresh(ctx)
+		pool.mu.Lock()
+		pool.running = false
+		notify = pool.pipelineNotify
+		pool.mu.Unlock()
 		close(pass.done)
-		if !pass.handoff || ctx.Err() != nil {
-			continue
-		}
-		if pass.err == nil {
+		handoff := pass.handoff && ctx.Err() == nil
+		if handoff && pass.err == nil {
 			signalIncomingMatching(dispatch)
+		}
+		if notify != nil {
+			notify()
+		}
+		if !handoff || pass.err == nil {
 			continue
 		}
 		logger.WarnContext(ctx, "refresh incoming grouping", "error", pass.err)

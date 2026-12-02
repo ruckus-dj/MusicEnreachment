@@ -120,6 +120,7 @@ import type {
   MovePreflightInputBody,
   OperationResponse,
   OperationsBody,
+  OperationsPipelineBody,
   ReleaseCoverBatch,
   ReleaseCoverSummary,
   RerunSourceFingerprintBody,
@@ -8498,6 +8499,133 @@ export function useListCurrentOperations<TData = Awaited<ReturnType<typeof listC
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
 
   const queryOptions = getListCurrentOperationsQueryOptions(params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type getOperationsPipelineResponse200 = {
+  data: OperationsPipelineBody
+  status: 200
+}
+
+export type getOperationsPipelineResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type getOperationsPipelineResponseSuccess = (getOperationsPipelineResponse200) & {
+  headers: Headers;
+};
+export type getOperationsPipelineResponseError = (getOperationsPipelineResponseDefault) & {
+  headers: Headers;
+};
+
+export type getOperationsPipelineResponse = (getOperationsPipelineResponseSuccess | getOperationsPipelineResponseError)
+
+export const getGetOperationsPipelineUrl = () => {
+
+
+
+
+  return `/api/operations/pipeline`
+}
+
+/**
+ * @summary Get the read-only background pipeline snapshot
+ */
+export const getOperationsPipeline = async ( options?: RequestInit): Promise<getOperationsPipelineResponse> => {
+
+  const res = await fetch(getGetOperationsPipelineUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getOperationsPipelineResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getOperationsPipelineResponse
+}
+
+
+
+
+
+export const getGetOperationsPipelineQueryKey = () => {
+    return [
+    `/api/operations/pipeline`
+    ] as const;
+    }
+
+
+export const getGetOperationsPipelineQueryOptions = <TData = Awaited<ReturnType<typeof getOperationsPipeline>>, TError = ErrorModel>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getOperationsPipeline>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetOperationsPipelineQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getOperationsPipeline>>> = ({ signal }) => getOperationsPipeline({ signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getOperationsPipeline>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetOperationsPipelineQueryResult = NonNullable<Awaited<ReturnType<typeof getOperationsPipeline>>>
+export type GetOperationsPipelineQueryError = ErrorModel
+
+
+export function useGetOperationsPipeline<TData = Awaited<ReturnType<typeof getOperationsPipeline>>, TError = ErrorModel>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getOperationsPipeline>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getOperationsPipeline>>,
+          TError,
+          Awaited<ReturnType<typeof getOperationsPipeline>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetOperationsPipeline<TData = Awaited<ReturnType<typeof getOperationsPipeline>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getOperationsPipeline>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getOperationsPipeline>>,
+          TError,
+          Awaited<ReturnType<typeof getOperationsPipeline>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetOperationsPipeline<TData = Awaited<ReturnType<typeof getOperationsPipeline>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getOperationsPipeline>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Get the read-only background pipeline snapshot
+ */
+
+export function useGetOperationsPipeline<TData = Awaited<ReturnType<typeof getOperationsPipeline>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getOperationsPipeline>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetOperationsPipelineQueryOptions(options)
 
   const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 

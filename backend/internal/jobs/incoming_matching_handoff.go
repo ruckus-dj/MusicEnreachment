@@ -22,6 +22,9 @@ func RunIncomingMatchingHandoff(
 	logger *slog.Logger,
 ) {
 	dispatchWake := make(chan struct{}, 1)
+	grouping.mu.Lock()
+	grouping.dispatchWake = dispatchWake
+	grouping.mu.Unlock()
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		for ctx.Err() == nil {
@@ -34,7 +37,7 @@ func RunIncomingMatchingHandoff(
 		}
 	})
 	workers.Go(func() {
-		runIncomingMatchingDispatch(ctx, dispatchWake, dispatch, logger)
+		runIncomingMatchingDispatch(ctx, dispatchWake, dispatch, logger, grouping.setDispatchRunning)
 	})
 	grouping.run(ctx, dispatchWake, logger)
 	workers.Wait()
@@ -45,6 +48,7 @@ func runIncomingMatchingDispatch(
 	wake <-chan struct{},
 	dispatch func(context.Context) error,
 	logger *slog.Logger,
+	onBusy func(bool),
 ) {
 	for {
 		select {
@@ -52,18 +56,24 @@ func runIncomingMatchingDispatch(
 			return
 		case <-wake:
 		}
+		if onBusy != nil {
+			onBusy(true)
+		}
 		// Consume the token before draining. Signals that arrive during this
 		// pass share a successor token; even the last read cannot swallow one.
 		for ctx.Err() == nil {
 			if err := dispatch(ctx); err != nil {
 				if ctx.Err() != nil {
-					return
+					break
 				}
 				logger.WarnContext(ctx, "dispatch incoming matching handoff", "error", err)
 				waitForMatchingHandoffRetry(ctx)
 				continue
 			}
 			break
+		}
+		if onBusy != nil {
+			onBusy(false)
 		}
 	}
 }

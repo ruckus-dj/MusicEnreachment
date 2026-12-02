@@ -31,6 +31,8 @@ import {
 } from "../../components/RowActionMenu";
 import { ui } from "../../components/uiStyles";
 import type { Locale } from "../../i18n/types";
+import { OperationsPipelinePanel } from "./OperationsPipelinePanel";
+import type { OperationsPipelineSnapshot } from "./pipelineSnapshot";
 
 /**
  * Portable operations list.
@@ -154,6 +156,8 @@ export interface OperationsListProps {
 	/** Action feedback for the latest user action. */
 	notice?: string;
 	actionError?: OperationsActionError;
+	/** Live background capacity and scan-run snapshot. */
+	pipeline?: OperationsPipelineSnapshot;
 	headingRef?: Ref<HTMLHeadingElement>;
 	onRefresh?: () => void;
 	isRefreshing?: boolean;
@@ -523,6 +527,7 @@ export function OperationsList({
 	error,
 	notice,
 	actionError,
+	pipeline,
 	headingRef,
 	onRefresh,
 	isRefreshing = false,
@@ -609,6 +614,9 @@ export function OperationsList({
 				>
 					{notice}
 				</p>
+			)}
+			{pipeline && (
+				<OperationsPipelinePanel locale={locale} pipeline={pipeline} />
 			)}
 			{status === "error" && (
 				<div className={`${panelClass} grid gap-3 p-[18px]`} role="alert">

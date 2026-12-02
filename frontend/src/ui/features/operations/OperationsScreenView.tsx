@@ -26,6 +26,7 @@ import {
   type OperationsScreenCopy,
   operationsScreenCopy,
 } from "./operationsScreenCopy";
+import type { OperationsPipelineSnapshot } from "./pipelineSnapshot";
 
 /**
  * Portable operations screen composition.
@@ -33,7 +34,8 @@ import {
  * The list, details dialog and row actions already come from the shared
  * `OperationsList`. This module adds the remaining screen-level presentation
  * both hosts render identically: status/kind filter options, sortable headers,
- * the pagination range label and the matching recheck abandonment modal.
+ * the optional live pipeline summary, the pagination range label and the
+ * matching recheck abandonment modal.
  *
  * Hosts keep their own typed adapters. The application keeps server scope
  * (`status`, `kind`, `q`, `sort`, `direction`, `locale`, `offset`) and server
@@ -81,6 +83,8 @@ export interface OperationsScreenViewProps {
   notice?: string;
   /** Feedback for a failed action. */
   actionError?: OperationsActionError;
+  /** Live background capacity and scan-run snapshot. */
+  pipeline?: OperationsPipelineSnapshot;
   headingRef?: Ref<HTMLHeadingElement>;
   onRefresh?: () => void;
   isRefreshing?: boolean;
@@ -114,6 +118,7 @@ export function OperationsScreenView({
   error,
   notice,
   actionError,
+  pipeline,
   headingRef,
   onRefresh,
   isRefreshing,
@@ -164,6 +169,7 @@ export function OperationsScreenView({
         error={error}
         notice={notice}
         actionError={actionError}
+        pipeline={pipeline}
         headingRef={headingRef}
         onRefresh={onRefresh}
         isRefreshing={isRefreshing}

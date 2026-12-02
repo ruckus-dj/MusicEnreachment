@@ -1,0 +1,255 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
+)
+
+type pipelineQueueFixture struct {
+	states []persistence.PipelineQueueState
+	queues []string
+}
+
+func (fixture *pipelineQueueFixture) ReadPipelineQueueStates(_ context.Context, queues []string) ([]persistence.PipelineQueueState, error) {
+	fixture.queues = append([]string(nil), queues...)
+	return fixture.states, nil
+}
+
+type pipelineRunFixture struct {
+	refs      []persistence.PipelineScanRunRef
+	statuses  map[uuid.UUID]persistence.ScanPipelineStatus
+	statusErr map[uuid.UUID]error
+	readCount map[uuid.UUID]int
+	readOnly  bool
+	limit     int
+}
+
+func (fixture *pipelineRunFixture) ListRecentScanPipelineRuns(_ context.Context, limit int) ([]persistence.PipelineScanRunRef, error) {
+	fixture.limit = limit
+	return fixture.refs, nil
+}
+
+func (fixture *pipelineRunFixture) ReadScanPipelineStatusReadOnly(_ context.Context, scanID uuid.UUID, _ int) (persistence.ScanPipelineStatus, error) {
+	fixture.readOnly = true
+	if fixture.readCount != nil {
+		fixture.readCount[scanID]++
+	}
+	if err := fixture.statusErr[scanID]; err != nil {
+		return persistence.ScanPipelineStatus{}, err
+	}
+	return fixture.statuses[scanID], nil
+}
+
+func TestOperationsPipelineReusesOnlyCompletedRunStatus(t *testing.T) {
+	completed, active := uuid.New(), uuid.New()
+	finished := time.Now()
+	runs := &pipelineRunFixture{
+		refs: []persistence.PipelineScanRunRef{
+			{ScanID: completed, Attempt: 1, Target: "original name"},
+			{ScanID: active, Attempt: 1},
+		},
+		statuses:  map[uuid.UUID]persistence.ScanPipelineStatus{completed: {FinishedAt: &finished}},
+		readCount: make(map[uuid.UUID]int),
+	}
+	pipeline := NewOperationsPipeline(&pipelineQueueFixture{}, runs, pipelineLimitFixture{}, nil)
+	if _, err := pipeline.Read(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	runs.refs[0].Target = "updated name"
+	snapshot, err := pipeline.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runs.readCount[completed] != 1 || runs.readCount[active] != 2 || snapshot.Runs[0].Target != "updated name" {
+		t.Fatalf("run reads = %v, runs = %+v", runs.readCount, snapshot.Runs)
+	}
+	// A retry is a distinct scan run even when its operation ID is reused.
+	runs.refs[0].Attempt = 2
+	if _, err := pipeline.Read(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if runs.readCount[completed] != 2 {
+		t.Fatalf("retry reused terminal status of a different attempt: %v", runs.readCount)
+	}
+}
+
+type pipelineLimitFixture struct {
+	limits []PipelineQueueLimit
+}
+
+func (fixture pipelineLimitFixture) PipelineQueueLimits() []PipelineQueueLimit { return fixture.limits }
+
+func TestOperationsPipelineReadBuildsBoundedSnapshot(t *testing.T) {
+	scanID, providerOperationID := uuid.New(), uuid.New()
+	finished := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	scanError := "configured root is unavailable"
+	queues := &pipelineQueueFixture{states: []persistence.PipelineQueueState{
+		{
+			Name: "provider-musicbrainz-public", Busy: 1, Ready: 2,
+			Running: []persistence.PipelineQueueRunning{{
+				Kind: "provider_fetch_v1", OperationID: &providerOperationID,
+				OperationKind: "provider_release_lookup", OperationState: "queued",
+			}},
+		},
+		{
+			Name: "source_analysis", Busy: 0, Ready: 5,
+			Running: []persistence.PipelineQueueRunning{{
+				Kind: "dispatch_source_analysis_v1",
+			}},
+		},
+	}}
+	runs := &pipelineRunFixture{
+		refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 2, Target: "/music/кис-кис"}},
+		statuses: map[uuid.UUID]persistence.ScanPipelineStatus{
+			scanID: {
+				ScanPipelineAnalysisStatus: persistence.ScanPipelineAnalysisStatus{
+					ScanFinishedAt: &finished, ScanSafeError: &scanError,
+					Pending: 1, Failed: 2, GroupingPending: true,
+				},
+				Matching:    persistence.ScanPipelineStageStatus{Pending: 3, TerminalErrors: 4, ManualRequired: 5},
+				Publication: persistence.ScanPipelineStageStatus{Pending: 6, TerminalErrors: 7, ManualRequired: 8},
+				FinishedAt:  &finished,
+			},
+		},
+	}
+	pipeline := NewOperationsPipeline(queues, runs, pipelineLimitFixture{limits: []PipelineQueueLimit{
+		{Name: "provider-musicbrainz-public", Limit: 1},
+		{Name: "source_analysis", Limit: 4},
+	}}, func() (int, int) { return 2, 6 })
+
+	snapshot, err := pipeline.Read(context.Background())
+	if err != nil {
+		t.Fatalf("read pipeline: %v", err)
+	}
+	if runs.limit != pipelineRecentRuns || !runs.readOnly {
+		t.Fatalf("run read limit=%d readOnly=%v, want %d and true", runs.limit, runs.readOnly, pipelineRecentRuns)
+	}
+	if len(queues.queues) != 2 || queues.queues[0] != "provider-musicbrainz-public" || queues.queues[1] != "source_analysis" {
+		t.Fatalf("queue catalog = %v", queues.queues)
+	}
+	if len(snapshot.Pools) != 2 {
+		t.Fatalf("pools = %#v", snapshot.Pools)
+	}
+	provider := snapshot.Pools[0]
+	if provider.Name != "provider-musicbrainz-public" || provider.Busy != 1 || provider.Ready != 2 || provider.Limit != 1 {
+		t.Fatalf("provider pool = %+v", provider)
+	}
+	if len(provider.Running) != 1 || provider.Running[0].ProviderState != "waiting_limit" ||
+		provider.Running[0].OperationID == nil || *provider.Running[0].OperationID != providerOperationID {
+		t.Fatalf("provider running = %+v", provider.Running)
+	}
+	analysis := snapshot.Pools[1]
+	if len(analysis.Running) != 1 || analysis.Running[0].ProviderState != "" || analysis.Running[0].OperationID != nil {
+		t.Fatalf("non-operation running = %+v", analysis.Running)
+	}
+	if snapshot.Subprocesses != (PipelineSubprocesses{Busy: 2, Limit: 6}) {
+		t.Fatalf("subprocesses = %+v", snapshot.Subprocesses)
+	}
+	if len(snapshot.Runs) != 1 {
+		t.Fatalf("runs = %#v", snapshot.Runs)
+	}
+	run := snapshot.Runs[0]
+	if run.ScanID != scanID || run.Attempt != 2 || run.Target != "/music/кис-кис" ||
+		run.FinishedAt == nil || !run.FinishedAt.Equal(finished) {
+		t.Fatalf("run = %+v", run)
+	}
+	wantStages := []PipelineStage{
+		{Name: "scan", Errors: 1},
+		{Name: "analysis", Pending: 1, Errors: 2},
+		{Name: "grouping", Pending: 1},
+		{Name: "matching", Pending: 3, Errors: 4, Manual: 5},
+		{Name: "publication", Pending: 6, Errors: 7, Manual: 8},
+	}
+	if len(run.Stages) != len(wantStages) {
+		t.Fatalf("stages = %+v", run.Stages)
+	}
+	for index := range wantStages {
+		if run.Stages[index] != wantStages[index] {
+			t.Fatalf("stage %d = %+v, want %+v", index, run.Stages[index], wantStages[index])
+		}
+	}
+}
+
+func TestOperationsPipelineReadReportsProviderResponseWait(t *testing.T) {
+	operationID := uuid.New()
+	provideractivity.MarkWaitingResponseFor(operationID)
+	defer provideractivity.Clear(operationID)
+	queues := &pipelineQueueFixture{states: []persistence.PipelineQueueState{{
+		Name: "provider-musicbrainz-public", Busy: 1,
+		Running: []persistence.PipelineQueueRunning{{
+			Kind: "provider_fetch_v1", OperationID: &operationID,
+			OperationKind: "provider_release_lookup", OperationState: "running",
+		}},
+	}}}
+	runs := &pipelineRunFixture{}
+	pipeline := NewOperationsPipeline(queues, runs, pipelineLimitFixture{limits: []PipelineQueueLimit{
+		{Name: "provider-musicbrainz-public", Limit: 1},
+	}}, nil)
+
+	snapshot, err := pipeline.Read(context.Background())
+	if err != nil {
+		t.Fatalf("read pipeline: %v", err)
+	}
+	if got := snapshot.Pools[0].Running[0].ProviderState; got != "waiting_response" {
+		t.Fatalf("provider state = %q, want waiting_response", got)
+	}
+}
+
+func TestOperationsPipelineReadSkipsDeletedRunAndRejectsUnavailableDependencies(t *testing.T) {
+	deleted := uuid.New()
+	runs := &pipelineRunFixture{
+		refs:      []persistence.PipelineScanRunRef{{ScanID: deleted, Attempt: 1}},
+		statusErr: map[uuid.UUID]error{deleted: sql.ErrNoRows},
+	}
+	pipeline := NewOperationsPipeline(&pipelineQueueFixture{}, runs, pipelineLimitFixture{}, nil)
+	snapshot, err := pipeline.Read(context.Background())
+	if err != nil {
+		t.Fatalf("read pipeline: %v", err)
+	}
+	if len(snapshot.Runs) != 0 || snapshot.Runs == nil {
+		t.Fatalf("runs = %#v, want an empty non-nil list", snapshot.Runs)
+	}
+
+	for name, unavailable := range map[string]*OperationsPipeline{
+		"nil":       nil,
+		"no queues": NewOperationsPipeline(nil, runs, pipelineLimitFixture{}, nil),
+		"no runs":   NewOperationsPipeline(&pipelineQueueFixture{}, nil, pipelineLimitFixture{}, nil),
+		"no limits": NewOperationsPipeline(&pipelineQueueFixture{}, runs, nil, nil),
+	} {
+		if _, err := unavailable.Read(context.Background()); err == nil {
+			t.Fatalf("%s pipeline unexpectedly succeeded", name)
+		}
+	}
+}
+
+func TestOperationsPipelineCoalescesWakeups(t *testing.T) {
+	pipeline := NewOperationsPipeline(nil, nil, nil, nil)
+	wake, cancel := pipeline.Subscribe()
+	defer cancel()
+
+	pipeline.Notify()
+	pipeline.Notify()
+	pipeline.Notify()
+	select {
+	case <-wake:
+	case <-time.After(2 * time.Second):
+		t.Fatal("coalesced pipeline wake did not arrive")
+	}
+	select {
+	case <-wake:
+		t.Fatal("burst produced a duplicate pipeline wake")
+	case <-time.After(3 * pipelineSignalCoalesce):
+	}
+	pipeline.Notify()
+	select {
+	case <-wake:
+	case <-time.After(2 * time.Second):
+		t.Fatal("later pipeline wake did not arrive")
+	}
+}

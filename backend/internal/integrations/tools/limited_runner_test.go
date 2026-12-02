@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -247,5 +248,31 @@ func TestLimitedRunnerSharesBudgetAcrossTools(t *testing.T) {
 	}
 	if got := runner.Waiting(); got != 0 {
 		t.Fatalf("waiting after all tools stopped = %d, want 0", got)
+	}
+}
+
+func TestLimitedRunnerNotifiesUsageChanges(t *testing.T) {
+	runner := NewLimitedRunner(1)
+	var count atomic.Int32
+	runner.SetObserver(func() { count.Add(1) })
+
+	release, err := runner.acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if got := count.Load(); got != 1 {
+		t.Fatalf("observer calls after acquire = %d, want 1", got)
+	}
+	release()
+	release()
+	if got := count.Load(); got != 2 {
+		t.Fatalf("observer calls after one release = %d, want 2", got)
+	}
+	runner.SetLimit(2)
+	if got := count.Load(); got != 3 {
+		t.Fatalf("observer calls after limit change = %d, want 3", got)
+	}
+	if busy, limit := HeavySubprocessUsage(); limit < 1 || busy < 0 {
+		t.Fatalf("heavy subprocess usage = %d/%d", busy, limit)
 	}
 }

@@ -18,7 +18,7 @@ func RegisterAll(api huma.API, dependencies Dependencies) {
 	registerGenreCatalog(api, dependencies.GenreCatalog)
 	registerLocalProviderCatalog(api, dependencies.LocalProviderCatalog)
 	registerTools(api, dependencies, tokens)
-	registerOperations(api, dependencies.Operations, dependencies.Setup, dependencies.SourceArtifactCleanup, dependencies.LibraryDeletion)
+	registerOperations(api, dependencies.Operations, dependencies.OperationsPipeline, dependencies.Setup, dependencies.SourceArtifactCleanup, dependencies.LibraryDeletion)
 	registerMatchingRecheckAbandonment(api, dependencies)
 	registerSourceCleanupRetry(api, dependencies.SourceCleanupRetries, dependencies.Operations)
 	registerSources(api, dependencies)
@@ -52,12 +52,12 @@ func RegisterAll(api huma.API, dependencies Dependencies) {
 	registerLibraryDeletion(api, dependencies)
 }
 
-func registerOperationEvents(router chi.Router, operations *service.Operations) {
-	router.Get("/operations/events", operationEventsHandler(operations, false))
-	router.Get("/operations/{operation_id}/events", operationEventsHandler(operations, true))
+func registerOperationEvents(router chi.Router, operations *service.Operations, pipeline *service.OperationsPipeline) {
+	router.Get("/operations/events", operationEventsHandler(operations, pipeline, false))
+	router.Get("/operations/{operation_id}/events", operationEventsHandler(operations, pipeline, true))
 }
 
-func operationEventsHandler(operations *service.Operations, perOperation bool) http.HandlerFunc {
+func operationEventsHandler(operations *service.Operations, pipeline *service.OperationsPipeline, perOperation bool) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		if operations == nil {
 			http.Error(writer, "operation service is unavailable", http.StatusServiceUnavailable)
@@ -66,6 +66,8 @@ func operationEventsHandler(operations *service.Operations, perOperation bool) h
 		var id uuid.UUID
 		var events <-chan struct{}
 		var cancel func()
+		var pipelineEvents <-chan struct{}
+		var cancelPipeline func()
 		if perOperation {
 			var err error
 			id, err = uuid.Parse(chi.URLParam(request, "operation_id"))
@@ -81,8 +83,14 @@ func operationEventsHandler(operations *service.Operations, perOperation bool) h
 			}
 		} else {
 			events, cancel = operations.SubscribeAll()
+			if pipeline != nil {
+				pipelineEvents, cancelPipeline = pipeline.Subscribe()
+			}
 		}
 		defer cancel()
+		if cancelPipeline != nil {
+			defer cancelPipeline()
+		}
 		flusher, ok := writer.(http.Flusher)
 		if !ok {
 			http.Error(writer, "streaming is unavailable", http.StatusInternalServerError)
@@ -97,12 +105,23 @@ func operationEventsHandler(operations *service.Operations, perOperation bool) h
 			select {
 			case <-request.Context().Done():
 				return
-			case <-events:
+			case _, open := <-events:
+				if !open {
+					return
+				}
 				if perOperation {
 					if _, err := fmt.Fprintf(writer, "event: operation-changed\ndata: %s\n\n", id); err != nil {
 						return
 					}
 				} else if _, err := fmt.Fprint(writer, "event: operation-changed\ndata: {}\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+			case _, open := <-pipelineEvents:
+				if !open {
+					return
+				}
+				if _, err := fmt.Fprint(writer, "event: pipeline-changed\ndata: {}\n\n"); err != nil {
 					return
 				}
 				flusher.Flush()

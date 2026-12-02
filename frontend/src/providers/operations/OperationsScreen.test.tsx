@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -8,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
 import { afterEach, expect, it, vi } from "vitest";
+import { getListCurrentOperationsQueryKey } from "../../api/generated/client";
 import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
@@ -63,6 +65,149 @@ function renderScreen(
 afterEach(() => {
   window.location.hash = "";
   vi.unstubAllGlobals();
+});
+
+it("refreshes only the affected snapshot in batches and reconciles both on reconnect", async () => {
+  const streams: EventTarget[] = [];
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      constructor(readonly url: string) {
+        super();
+        streams.push(this);
+      }
+
+      close() {}
+    },
+  );
+  const visiblePages: URL[] = [];
+  let pipelineReads = 0;
+  let pipelineUnavailable = false;
+  let providerState = "waiting_limit";
+  let target = "Initial source";
+  server.use(
+    http.get("/api/operations/current", ({ request }) => {
+      visiblePages.push(new URL(request.url));
+      return HttpResponse.json({
+        operations: [
+          {
+            id: "running-id",
+            kind: "scan_source",
+            state: "running",
+            stage: "scan_files",
+            bytes_completed: 0,
+            target_label: target,
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:01:00Z",
+          },
+        ],
+        total: 1,
+      });
+    }),
+    http.get("/api/operations/pipeline", () => {
+      pipelineReads += 1;
+      if (pipelineUnavailable) return HttpResponse.error();
+      return HttpResponse.json({
+        pools: [
+          {
+            name: "provider-musicbrainz-public",
+            busy: 1,
+            limit: 1,
+            ready: 3,
+            running: [
+              {
+                kind: "provider_release_lookup",
+                operation_id: "lookup-id",
+                provider_state: providerState,
+              },
+            ],
+          },
+        ],
+        subprocesses: { busy: 2, limit: 4 },
+        runs: [
+          {
+            scan_id: "running-id",
+            attempt: 1,
+            target: "Music folder",
+            stages: [{ name: "matching", pending: 1, errors: 0, manual: 2 }],
+          },
+        ],
+      });
+    }),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const historicalPage = getListCurrentOperationsQueryKey({ offset: 50 });
+  const cachedPage = { status: 200, data: { operations: [], total: 100 } };
+  client.setQueryData(historicalPage, cachedPage);
+  const view = renderScreen(false, client);
+  expect(await screen.findByText("Initial source")).toBeInTheDocument();
+  const pipeline = within(
+    screen.getByRole("region", { name: "Background pipeline" }),
+  );
+  expect(await pipeline.findByText("Waiting for limit")).toBeInTheDocument();
+  expect(pipeline.getByText("2 / 4 in use")).toBeInTheDocument();
+  expect(pipeline.getByText("Music folder")).toBeInTheDocument();
+  expect(pipeline.getByText("2 manual")).toBeInTheDocument();
+  expect(pipelineReads).toBe(1);
+  expect(visiblePages).toHaveLength(1);
+
+  const [stream] = streams;
+  if (!stream) throw new Error("Missing operations SSE connection.");
+  act(() => stream.dispatchEvent(new Event("open")));
+  await waitFor(() => {
+    expect(visiblePages).toHaveLength(2);
+    expect(pipelineReads).toBe(2);
+  });
+
+  providerState = "waiting_response";
+  act(() => {
+    for (let i = 0; i < 10; i += 1) {
+      stream.dispatchEvent(new Event("pipeline-changed"));
+    }
+  });
+  expect(await pipeline.findByText("Waiting for response")).toBeInTheDocument();
+  expect(pipelineReads).toBe(3);
+  expect(visiblePages).toHaveLength(2);
+
+  const query = screen.getByRole("searchbox", { name: "Search operations" });
+  fireEvent.change(query, { target: { value: "source" } });
+  await waitFor(() => expect(visiblePages).toHaveLength(3));
+  target = "Changed source";
+  act(() => {
+    for (let i = 0; i < 10; i += 1) {
+      stream.dispatchEvent(new Event("operation-changed"));
+    }
+  });
+  expect(await screen.findByText("Changed source")).toBeInTheDocument();
+  expect(visiblePages).toHaveLength(4);
+  expect(pipelineReads).toBe(3);
+
+  pipelineUnavailable = true;
+  act(() => stream.dispatchEvent(new Event("pipeline-changed")));
+  expect(
+    await pipeline.findByText("Could not load pipeline state."),
+  ).toBeInTheDocument();
+  expect(pipeline.queryByText("Waiting for response")).not.toBeInTheDocument();
+  expect(pipelineReads).toBe(4);
+  expect(visiblePages).toHaveLength(4);
+
+  act(() => stream.dispatchEvent(new Event("error")));
+  target = "Reconnected source";
+  pipelineUnavailable = false;
+  act(() => stream.dispatchEvent(new Event("open")));
+  expect(await screen.findByText("Reconnected source")).toBeInTheDocument();
+  expect(await pipeline.findByText("Waiting for response")).toBeInTheDocument();
+  expect(pipelineReads).toBe(5);
+  expect(visiblePages).toHaveLength(5);
+  expect(
+    visiblePages.slice(2).map((page) => page.searchParams.get("q")),
+  ).toEqual(["source", "source", "source"]);
+  expect(query).toHaveValue("source");
+  expect(client.getQueryData(historicalPage)).toBe(cachedPage);
+  expect(streams).toHaveLength(1);
+  view.unmount();
 });
 
 it("shows loading then current operations with target links, diagnostics and failed retry", async () => {

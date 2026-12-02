@@ -1,0 +1,65 @@
+/**
+ * Host-neutral snapshot of background pipeline capacity, shared subprocess
+ * use and scan runs.
+ *
+ * The API uses snake_case transport fields; hosts map them to these camelCase
+ * domain fields before binding the Operations screen. Pool names, operation
+ * kinds, stage names and identifiers remain contract values: the view
+ * translates known ones and falls back to the raw value for new queues or
+ * kinds.
+ */
+
+export type OperationsPipelineStatus = "loading" | "ready" | "error";
+
+export type OperationsPipelineProviderState =
+  | "waiting_limit"
+  | "waiting_response";
+
+export interface OperationsPipelineRunningOperation {
+  /** Operation or job kind reported by the pipeline snapshot. */
+  kind: string;
+  /** Present when the running operation is identifiable to the operator. */
+  operationId?: string;
+  /** Present for provider deliveries that are not progressing yet. */
+  providerState?: OperationsPipelineProviderState;
+}
+
+export interface OperationsPipelinePool {
+  /** Queue name from the API, for example `source-scan`. */
+  name: string;
+  busy: number;
+  limit: number;
+  /** Tasks currently available to start. */
+  ready: number;
+  running: OperationsPipelineRunningOperation[];
+}
+
+export interface OperationsPipelineSubprocesses {
+  busy: number;
+  limit: number;
+}
+
+export interface OperationsPipelineStage {
+  /** Stage name from the API, for example `analysis` or `publication`. */
+  name: string;
+  pending: number;
+  errors: number;
+  manual: number;
+}
+
+export interface OperationsPipelineRun {
+  scanId: string;
+  attempt: number;
+  /** User-facing source target when the API resolved one. */
+  target?: string;
+  /** RFC3339 finish time. Absent while automatic work is unfinished. */
+  finishedAt?: string;
+  stages: OperationsPipelineStage[];
+}
+
+export interface OperationsPipelineSnapshot {
+  status: OperationsPipelineStatus;
+  pools?: readonly OperationsPipelinePool[];
+  subprocesses?: OperationsPipelineSubprocesses;
+  runs?: readonly OperationsPipelineRun[];
+}

@@ -1,0 +1,339 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
+)
+
+const (
+	// pipelineRecentRuns bounds the run list the Operations screen reads.
+	pipelineRecentRuns = 10
+	// pipelineSignalCoalesce folds bursts of queue, operation, and worker
+	// changes into one wake-up. The event carries no snapshot data.
+	pipelineSignalCoalesce = 75 * time.Millisecond
+)
+
+// PipelineQueueLimit is one configured River pool and its live admission limit.
+type PipelineQueueLimit struct {
+	Name  string
+	Limit int
+}
+
+// PipelineQueueLimitsSource exposes the live pool catalog. Implementations may
+// change limits at runtime without rebuilding the reader.
+type PipelineQueueLimitsSource interface {
+	PipelineQueueLimits() []PipelineQueueLimit
+}
+
+// PipelineQueueRepository reads current River pool occupancy without claiming
+// or writing jobs.
+type PipelineQueueRepository interface {
+	ReadPipelineQueueStates(context.Context, []string) ([]persistence.PipelineQueueState, error)
+}
+
+// PipelineRunRepository reads recent scan attempts and their read-only status.
+type PipelineRunRepository interface {
+	ListRecentScanPipelineRuns(context.Context, int) ([]persistence.PipelineScanRunRef, error)
+	ReadScanPipelineStatusReadOnly(context.Context, uuid.UUID, int) (persistence.ScanPipelineStatus, error)
+}
+
+// PipelineRunning is one job holding a pool slot.
+type PipelineRunning struct {
+	Kind          string
+	OperationID   *uuid.UUID
+	ProviderState string
+}
+
+// PipelinePool is one River queue's current state.
+type PipelinePool struct {
+	Name    string
+	Busy    int
+	Limit   int
+	Ready   int
+	Running []PipelineRunning
+}
+
+// PipelineSubprocesses is the shared heavy-tool budget.
+type PipelineSubprocesses struct {
+	Busy  int
+	Limit int
+}
+
+// PipelineStage reports one automatic stage of a scan attempt.
+type PipelineStage struct {
+	Name    string
+	Pending int
+	Errors  int
+	Manual  int
+}
+
+// PipelineRun is one recent scan attempt. FinishedAt is set only after the
+// automatic work has settled.
+type PipelineRun struct {
+	ScanID     uuid.UUID
+	Attempt    int
+	Target     string
+	FinishedAt *time.Time
+	Stages     []PipelineStage
+}
+
+// OperationsPipelineSnapshot is the read-only Operations dashboard payload.
+type OperationsPipelineSnapshot struct {
+	Pools        []PipelinePool
+	Subprocesses PipelineSubprocesses
+	Runs         []PipelineRun
+}
+
+type pipelineRunKey struct {
+	scanID  uuid.UUID
+	attempt int
+}
+
+// OperationsPipeline builds the Operations dashboard snapshot and fans out
+// coalesced wake-ups. It owns no polling loop: callers notify it on committed
+// queue, operation, worker, and subprocess changes.
+type OperationsPipeline struct {
+	queues           PipelineQueueRepository
+	runs             PipelineRunRepository
+	limits           PipelineQueueLimitsSource
+	subprocesses     func() (busy, limit int)
+	coordinatorPools func() []PipelinePool
+	recentRuns       int
+	events           *pipelineEvents
+
+	completedMu   sync.Mutex
+	completedRuns map[pipelineRunKey]persistence.ScanPipelineStatus
+}
+
+// WithCoordinatorPools includes the process-local pools alongside River
+// queues. Configure the reader once, before serving requests.
+func (pipeline *OperationsPipeline) WithCoordinatorPools(read func() []PipelinePool) *OperationsPipeline {
+	pipeline.coordinatorPools = read
+	return pipeline
+}
+
+// NewOperationsPipeline constructs the dashboard reader. The subprocess
+// callback reports the shared ffmpeg/ffprobe/fpcalc limiter.
+func NewOperationsPipeline(
+	queues PipelineQueueRepository,
+	runs PipelineRunRepository,
+	limits PipelineQueueLimitsSource,
+	subprocesses func() (busy, limit int),
+) *OperationsPipeline {
+	if subprocesses == nil {
+		subprocesses = func() (int, int) { return 0, 0 }
+	}
+	return &OperationsPipeline{
+		queues: queues, runs: runs, limits: limits, subprocesses: subprocesses,
+		recentRuns: pipelineRecentRuns, events: newPipelineEvents(),
+		completedRuns: make(map[pipelineRunKey]persistence.ScanPipelineStatus),
+	}
+}
+
+// Read returns one bounded, read-only snapshot. It never freezes the scan
+// pipeline ledger or claims River work.
+func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelineSnapshot, error) {
+	if pipeline == nil || pipeline.queues == nil || pipeline.runs == nil || pipeline.limits == nil {
+		return OperationsPipelineSnapshot{}, fmt.Errorf("operations pipeline is unavailable")
+	}
+	limits := pipeline.limits.PipelineQueueLimits()
+	names := make([]string, 0, len(limits))
+	for _, limit := range limits {
+		names = append(names, limit.Name)
+	}
+	states, err := pipeline.queues.ReadPipelineQueueStates(ctx, names)
+	if err != nil {
+		return OperationsPipelineSnapshot{}, err
+	}
+	stateByName := make(map[string]persistence.PipelineQueueState, len(states))
+	for _, state := range states {
+		stateByName[state.Name] = state
+	}
+	pools := make([]PipelinePool, 0, len(limits))
+	for _, limit := range limits {
+		state := stateByName[limit.Name]
+		pool := PipelinePool{
+			Name: limit.Name, Busy: state.Busy, Limit: limit.Limit, Ready: state.Ready,
+			Running: make([]PipelineRunning, 0, len(state.Running)),
+		}
+		for _, job := range state.Running {
+			pool.Running = append(pool.Running, PipelineRunning{
+				Kind: job.Kind, OperationID: job.OperationID,
+				ProviderState: pipelineProviderState(job),
+			})
+		}
+		pools = append(pools, pool)
+	}
+	if pipeline.coordinatorPools != nil {
+		pools = append(pools, pipeline.coordinatorPools()...)
+	}
+
+	busy, limit := pipeline.subprocesses()
+	refs, err := pipeline.runs.ListRecentScanPipelineRuns(ctx, pipeline.recentRuns)
+	if err != nil {
+		return OperationsPipelineSnapshot{}, err
+	}
+	runs := make([]PipelineRun, 0, len(refs))
+	for _, ref := range refs {
+		status, err := pipeline.readRunStatus(ctx, ref.ScanID, ref.Attempt)
+		if errors.Is(err, sql.ErrNoRows) {
+			// A terminal operation may be deleted between the run list and its
+			// status read. It is no longer a current dashboard row.
+			continue
+		}
+		if err != nil {
+			return OperationsPipelineSnapshot{}, err
+		}
+		runs = append(runs, PipelineRun{
+			ScanID: ref.ScanID, Attempt: ref.Attempt, Target: ref.Target,
+			FinishedAt: status.FinishedAt, Stages: pipelineRunStages(status),
+		})
+	}
+	return OperationsPipelineSnapshot{
+		Pools: pools, Subprocesses: PipelineSubprocesses{Busy: busy, Limit: limit}, Runs: runs,
+	}, nil
+}
+
+func (pipeline *OperationsPipeline) readRunStatus(ctx context.Context, scanID uuid.UUID, attempt int) (persistence.ScanPipelineStatus, error) {
+	key := pipelineRunKey{scanID: scanID, attempt: attempt}
+	pipeline.completedMu.Lock()
+	cached, ok := pipeline.completedRuns[key]
+	pipeline.completedMu.Unlock()
+	if ok {
+		return cached, nil
+	}
+
+	status, err := pipeline.runs.ReadScanPipelineStatusReadOnly(ctx, scanID, attempt)
+	if err != nil || status.FinishedAt == nil {
+		return status, err
+	}
+	// A terminal run was already settled. Pool-only wakes need not recompute
+	// its history; never use the cache for the live stages or the target label.
+	pipeline.completedMu.Lock()
+	defer pipeline.completedMu.Unlock()
+	if cached, ok := pipeline.completedRuns[key]; ok {
+		return cached, nil
+	}
+	if len(pipeline.completedRuns) >= 2*pipeline.recentRuns {
+		for evicted := range pipeline.completedRuns {
+			delete(pipeline.completedRuns, evicted)
+			break
+		}
+	}
+	pipeline.completedRuns[key] = status
+	return status, nil
+}
+
+func pipelineRunStages(status persistence.ScanPipelineStatus) []PipelineStage {
+	scanPending, scanErrors := 0, 0
+	if status.ScanFinishedAt == nil {
+		scanPending = 1
+	}
+	if status.ScanSafeError != nil {
+		scanErrors = 1
+	}
+	groupingPending := 0
+	if status.GroupingPending {
+		groupingPending = 1
+	}
+	return []PipelineStage{
+		{Name: "scan", Pending: scanPending, Errors: scanErrors},
+		{Name: "analysis", Pending: status.Pending, Errors: status.Failed},
+		{Name: "grouping", Pending: groupingPending},
+		{Name: "matching", Pending: status.Matching.Pending, Errors: status.Matching.TerminalErrors, Manual: status.Matching.ManualRequired},
+		{Name: "publication", Pending: status.Publication.Pending, Errors: status.Publication.TerminalErrors, Manual: status.Publication.ManualRequired},
+	}
+}
+
+func pipelineProviderState(job persistence.PipelineQueueRunning) string {
+	if job.OperationID == nil || !isPipelineProviderKind(job.OperationKind) {
+		return ""
+	}
+	if state, ok := provideractivity.CurrentState(*job.OperationID); ok {
+		return string(state)
+	}
+	switch job.OperationState {
+	case "queued", "running":
+		// A running delivery may still be waiting for provider admission or
+		// cache work; only the transport marks an actual in-flight response.
+		return string(provideractivity.WaitingLimit)
+	default:
+		return ""
+	}
+}
+
+func isPipelineProviderKind(kind string) bool {
+	return kind == "provider_acoustid_lookup" || strings.HasPrefix(kind, "provider_")
+}
+
+// Notify coalesces a change and wakes every connected dashboard stream. It is
+// safe to call from any goroutine and never blocks on a slow subscriber.
+func (pipeline *OperationsPipeline) Notify() {
+	if pipeline == nil {
+		return
+	}
+	pipeline.events.Notify()
+}
+
+// Subscribe returns a bounded wake-up channel. It carries no snapshot data, so
+// reconnecting clients must re-read the HTTP snapshot.
+func (pipeline *OperationsPipeline) Subscribe() (<-chan struct{}, func()) {
+	if pipeline == nil {
+		return nil, func() {}
+	}
+	return pipeline.events.Subscribe()
+}
+
+type pipelineEvents struct {
+	mu       sync.Mutex
+	watchers map[chan struct{}]struct{}
+	pending  bool
+}
+
+func newPipelineEvents() *pipelineEvents {
+	return &pipelineEvents{watchers: make(map[chan struct{}]struct{})}
+}
+
+func (events *pipelineEvents) Subscribe() (<-chan struct{}, func()) {
+	channel := make(chan struct{}, 1)
+	events.mu.Lock()
+	events.watchers[channel] = struct{}{}
+	events.mu.Unlock()
+	return channel, func() {
+		events.mu.Lock()
+		delete(events.watchers, channel)
+		close(channel)
+		events.mu.Unlock()
+	}
+}
+
+func (events *pipelineEvents) Notify() {
+	events.mu.Lock()
+	defer events.mu.Unlock()
+	if events.pending || len(events.watchers) == 0 {
+		return
+	}
+	events.pending = true
+	time.AfterFunc(pipelineSignalCoalesce, events.flush)
+}
+
+func (events *pipelineEvents) flush() {
+	events.mu.Lock()
+	defer events.mu.Unlock()
+	events.pending = false
+	for channel := range events.watchers {
+		select {
+		case channel <- struct{}{}:
+		default:
+		}
+	}
+}

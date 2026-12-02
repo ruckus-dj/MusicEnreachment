@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 // Options configures a Limiter. Zero values disable the corresponding pacing
@@ -144,7 +145,7 @@ func (l *Limiter) Transport(base http.RoundTripper) http.RoundTripper {
 	if l == nil || l.pool == nil {
 		return base
 	}
-	return l.pool.Transport(&limiterTransport{limiter: l, base: base})
+	return l.pool.Transport(&limiterTransport{limiter: l, base: provideractivity.ObserveTransport(base)})
 }
 
 type limiterTransport struct {
@@ -157,7 +158,6 @@ func (t *limiterTransport) RoundTrip(request *http.Request) (*http.Response, err
 		closeRequestBody(request)
 		return nil, err
 	}
-
 	response, err := t.base.RoundTrip(request)
 	now := t.limiter.now()
 	if err != nil {

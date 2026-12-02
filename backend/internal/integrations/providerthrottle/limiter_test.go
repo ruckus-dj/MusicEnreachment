@@ -11,6 +11,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -392,5 +395,21 @@ func TestParseRetryAfterRejectsInvalidAndOverflowingValues(t *testing.T) {
 		if delay, ok := parseRetryAfter(value, now); ok {
 			t.Fatalf("parseRetryAfter(%q) = %s, true; want ignored", value, delay)
 		}
+	}
+}
+
+func TestLimiterMarksProviderResponseOnlyAfterAdmission(t *testing.T) {
+	operationID := uuid.New()
+	provideractivity.MarkWaitingLimit(operationID)
+	defer provideractivity.Clear(operationID)
+	ctx := provideractivity.WithOperation(context.Background(), operationID)
+	base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if state, ok := provideractivity.CurrentState(operationID); !ok || state != provideractivity.WaitingResponse {
+			t.Fatalf("state at underlying request = %q, %v", state, ok)
+		}
+		return testResponse(request, http.StatusOK, nil, io.NopCloser(strings.NewReader(""))), nil
+	})
+	if err := <-issue(t, NewLimiter(Options{Concurrency: 1}).Transport(base), ctx, "/admitted"); err != nil {
+		t.Fatal(err)
 	}
 }

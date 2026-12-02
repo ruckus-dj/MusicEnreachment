@@ -1,0 +1,92 @@
+package jobs
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+)
+
+// RunOperationChangeListener wakes dashboard consumers for every committed
+// operation-row write and every committed River job insert or state transition.
+// The triggers carry no snapshot data; clients still re-read over HTTP.
+func RunOperationChangeListener(
+	ctx context.Context,
+	config *pgx.ConnConfig,
+	operations *service.Operations,
+	pipeline *service.OperationsPipeline,
+	logger *slog.Logger,
+) {
+	if config == nil {
+		return
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	wake := func(id uuid.UUID, pipelineOnly bool) {
+		if !pipelineOnly && operations != nil {
+			operations.Notify(id)
+		}
+		if pipeline != nil {
+			pipeline.Notify()
+		}
+	}
+	for ctx.Err() == nil {
+		err := listenOperationChanges(ctx, config, wake, logger)
+		if ctx.Err() != nil {
+			return
+		}
+		logger.WarnContext(ctx, "listen for operation changes", "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func listenOperationChanges(ctx context.Context, config *pgx.ConnConfig, wake func(uuid.UUID, bool), logger *slog.Logger) error {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	conn, err := pgx.ConnectConfig(ctx, config)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		if err := conn.Close(closeCtx); err != nil {
+			logger.WarnContext(closeCtx, "close operation change listener", "error", err)
+		}
+	}()
+	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.OperationChangeChannel}.Sanitize()); err != nil {
+		return fmt.Errorf("subscribe to operation changes: %w", err)
+	}
+	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.PipelineChangeChannel}.Sanitize()); err != nil {
+		return fmt.Errorf("subscribe to pipeline changes: %w", err)
+	}
+	// Cover changes committed before LISTEN completed. An unknown ID wakes only
+	// the shared streams.
+	wake(uuid.Nil, false)
+	for {
+		notification, err := conn.WaitForNotification(ctx)
+		if err != nil {
+			return fmt.Errorf("wait for notification: %w", err)
+		}
+		if notification.Channel == persistence.PipelineChangeChannel {
+			wake(uuid.Nil, true)
+			continue
+		}
+		id, parseErr := uuid.Parse(notification.Payload)
+		if parseErr != nil {
+			id = uuid.Nil
+		}
+		wake(id, false)
+	}
+}

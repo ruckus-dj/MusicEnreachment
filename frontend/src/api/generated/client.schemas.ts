@@ -2066,6 +2066,52 @@ export interface OperationsBody {
   operations: OperationResponse[] | null;
 }
 
+export interface OperationsPipelineRunning {
+  kind: string;
+  operation_id?: string;
+  provider_state?: string;
+}
+
+export interface OperationsPipelinePool {
+  busy: number;
+  limit: number;
+  name: string;
+  ready: number;
+  /** @nullable */
+  running: OperationsPipelineRunning[] | null;
+}
+
+export interface OperationsPipelineStage {
+  errors: number;
+  manual: number;
+  name: string;
+  pending: number;
+}
+
+export interface OperationsPipelineRun {
+  attempt: number;
+  finished_at?: string;
+  scan_id: string;
+  /** @nullable */
+  stages: OperationsPipelineStage[] | null;
+  target?: string;
+}
+
+export interface OperationsPipelineSubprocesses {
+  busy: number;
+  limit: number;
+}
+
+export interface OperationsPipelineBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** @nullable */
+  pools: OperationsPipelinePool[] | null;
+  /** @nullable */
+  runs: OperationsPipelineRun[] | null;
+  subprocesses: OperationsPipelineSubprocesses;
+}
+
 export interface ReleaseCoverPositionOperation {
   candidate_generation: string;
   operation_id: string;

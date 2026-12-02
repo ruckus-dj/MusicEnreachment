@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync/atomic"
 
 	"github.com/riverqueue/river"
@@ -18,6 +19,7 @@ type QueueWorkerLimits struct {
 	sourceAnalysis atomic.Int32
 	background     atomic.Pointer[map[string]int]
 	backlogged     map[string]*atomic.Bool
+	change         atomic.Pointer[func()]
 }
 
 func NewQueueWorkerLimits(capacity WorkerCapacity) *QueueWorkerLimits {
@@ -33,6 +35,7 @@ func NewQueueWorkerLimits(capacity WorkerCapacity) *QueueWorkerLimits {
 
 func (l *QueueWorkerLimits) SetSourceAnalysis(limit int) {
 	l.sourceAnalysis.Store(int32(limit))
+	l.signalChange()
 }
 
 func (l *QueueWorkerLimits) ApplyBackgroundLoad(queueWorkers map[string]int, selfHosted int) {
@@ -44,6 +47,45 @@ func (l *QueueWorkerLimits) ApplyBackgroundLoad(queueWorkers map[string]int, sel
 	}
 	limits[service.MusicBrainzSelfHostedFetchQueue] = selfHosted
 	l.background.Store(&limits)
+	l.signalChange()
+}
+
+// SetChangeObserver installs a wake-up for changes to process-local limits.
+func (l *QueueWorkerLimits) SetChangeObserver(observer func()) {
+	if l == nil {
+		return
+	}
+	if observer == nil {
+		l.change.Store(nil)
+		return
+	}
+	l.change.Store(&observer)
+}
+
+func (l *QueueWorkerLimits) signalChange() {
+	if l == nil {
+		return
+	}
+	if observer := l.change.Load(); observer != nil {
+		(*observer)()
+	}
+}
+
+// PipelineQueueLimits returns the live pool catalog in stable queue-name order.
+// It includes pools that are not user-configurable so the dashboard can show
+// every pool this process actually consumes.
+func (l *QueueWorkerLimits) PipelineQueueLimits() []service.PipelineQueueLimit {
+	queues := configuredQueues()
+	limits := make([]service.PipelineQueueLimit, 0, len(queues))
+	for name, config := range queues {
+		limit := config.MaxWorkers
+		if effective, adjustable := l.limit(name); adjustable {
+			limit = effective
+		}
+		limits = append(limits, service.PipelineQueueLimit{Name: name, Limit: limit})
+	}
+	sort.Slice(limits, func(left, right int) bool { return limits[left].Name < limits[right].Name })
+	return limits
 }
 
 func (l *QueueWorkerLimits) limit(queue string) (int, bool) {

@@ -36,8 +36,7 @@ export interface OperationsScreenCopy extends OperationsListCopy {
 export const operationsScreenCopy = {
   en: {
     title: "Current operations",
-    description:
-      "Work in progress and errors that need attention. History is not retained.",
+    description: "Work in progress and errors that need attention.",
     refresh: "Refresh",
     refreshing: "Refreshing…",
     loading: "Loading operations…",
@@ -87,8 +86,7 @@ export const operationsScreenCopy = {
   },
   ru: {
     title: "Текущие операции",
-    description:
-      "Работа в процессе и ошибки, требующие внимания. История не сохраняется.",
+    description: "Работа в процессе и ошибки, требующие внимания.",
     refresh: "Обновить",
     refreshing: "Обновление…",
     loading: "Загрузка операций…",

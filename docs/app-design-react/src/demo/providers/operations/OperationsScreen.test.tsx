@@ -10,6 +10,8 @@ import { DemoOperationsBinder } from "./OperationsScreen";
 import {
   demoOperationSettleDelayMs,
   demoOperationStartDelayMs,
+  demoPipelineLoadingDelayMs,
+  demoPipelineStepDelayMs,
   type OperationsDemoProviderOptions,
   useOperationsDemoProvider,
 } from "./useOperationsDemoProvider";
@@ -222,4 +224,97 @@ it("sorts the whole filtered queue before pagination and returns to page one", (
   expect(first).toHaveTextContent(
     new Date(oldest.createdAt).toLocaleString("en"),
   );
+});
+
+it("shows the background pipeline loading and advancing through live queue and run states", () => {
+  render(
+    <I18nProvider>
+      <OperationsHarness
+        deletions={[]}
+        queue={[]}
+        settleDeletion={() => "completed"}
+        recover={() => false}
+        initialState={{ signals: "succeeded", recovery: "succeeded" }}
+      />
+    </I18nProvider>,
+  );
+
+  const region = screen.getByRole("region", {
+    name: "Background pipeline",
+  });
+  expect(within(region).getByText("Loading pipeline state…")).toBeVisible();
+
+  advance(demoPipelineLoadingDelayMs);
+  const queues = within(region).getByRole("list", { name: "Queues" });
+  const scanPool = within(queues).getAllByText("Source scan")[0].closest("li");
+  if (!scanPool) throw new Error("Missing source scan pool");
+  expect(scanPool).toHaveTextContent("1 / 1 busy");
+  expect(scanPool).toHaveTextContent("2 ready");
+  expect(scanPool).toHaveTextContent("1 running");
+  expect(scanPool).toHaveTextContent("5f1c2b7a…");
+
+  const musicBrainzPool = within(queues)
+    .getByText("Public MusicBrainz")
+    .closest("li");
+  if (!musicBrainzPool) throw new Error("Missing MusicBrainz pool");
+  expect(musicBrainzPool).toHaveTextContent("Waiting for limit");
+  expect(musicBrainzPool).toHaveTextContent("6a3c8e15…");
+
+  expect(region).toHaveTextContent("2 / 4 in use");
+  const runs = within(region).getByRole("list", { name: "Scan runs" });
+  const activeRun = within(runs).getByText("Входящие").closest("li");
+  if (!activeRun) throw new Error("Missing active pipeline run");
+  expect(activeRun).toHaveTextContent("Attempt 2");
+  expect(activeRun).toHaveTextContent("18 pending");
+  expect(activeRun).toHaveTextContent("In progress");
+  const finishedRun = within(runs)
+    .getByText("Музыкальная библиотека")
+    .closest("li");
+  if (!finishedRun) throw new Error("Missing finished pipeline run");
+  expect(finishedRun).toHaveTextContent("Finished");
+  expect(finishedRun).toHaveTextContent("1 error");
+
+  advance(demoPipelineStepDelayMs);
+  expect(musicBrainzPool).toHaveTextContent("Waiting for response");
+  expect(region).toHaveTextContent("3 / 4 in use");
+  const nextActiveRun = within(runs).getByText("Входящие").closest("li");
+  if (!nextActiveRun) throw new Error("Missing next pipeline run");
+  expect(nextActiveRun).toHaveTextContent("9 pending");
+  expect(nextActiveRun).toHaveTextContent("1 error");
+  expect(nextActiveRun).toHaveTextContent("In progress");
+
+  advance(demoPipelineStepDelayMs);
+  advance(demoPipelineStepDelayMs);
+  const settledRun = within(runs).getByText("Входящие").closest("li");
+  if (!settledRun) throw new Error("Missing settled pipeline run");
+  expect(settledRun).toHaveTextContent("Finished");
+  expect(settledRun).not.toHaveTextContent("In progress");
+  expect(region).toHaveTextContent("0 / 4 in use");
+});
+
+it("localizes pipeline headings, queue and stage copy and provider waits", () => {
+  window.localStorage.setItem("music-design-v2-language", "ru");
+  render(
+    <I18nProvider>
+      <OperationsHarness
+        deletions={[]}
+        queue={[]}
+        settleDeletion={() => "completed"}
+        recover={() => false}
+        initialState={{ signals: "succeeded", recovery: "succeeded" }}
+      />
+    </I18nProvider>,
+  );
+
+  const region = screen.getByRole("region", { name: "Фоновая обработка" });
+  advance(demoPipelineLoadingDelayMs);
+  expect(within(region).getByText("Очереди")).toBeVisible();
+  expect(within(region).getByText("Тяжёлые подпроцессы")).toBeVisible();
+  expect(within(region).getByText("2 / 4 используется")).toBeVisible();
+  expect(within(region).getAllByText("Ожидает лимита").length).toBeGreaterThan(
+    0,
+  );
+  expect(within(region).getByText("Ожидает ответа")).toBeVisible();
+  expect(within(region).getByText("Прогоны сканирования")).toBeVisible();
+  expect(within(region).getAllByText(/^Завершён/).length).toBeGreaterThan(0);
 });

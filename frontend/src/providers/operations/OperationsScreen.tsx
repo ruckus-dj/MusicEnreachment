@@ -8,6 +8,7 @@ import {
   type listCurrentOperationsResponse,
   previewMatchingRecheckAbandonment,
   retryOperation,
+  useGetOperationsPipeline,
   useListCurrentOperations,
 } from "../../api/generated/client";
 import type {
@@ -55,10 +56,10 @@ import {
   operationTargetLabel,
   toolInstallProgressBar,
 } from "./operationPresentation";
+import { useOperationsLiveRefresh } from "./operationsLiveRefresh";
 
 const PAGE_SIZE = 50;
 const MAX_QUERY_LENGTH = 200;
-const OPERATIONS_POLL_INTERVAL_MS = 8_000;
 const operationsListQueryKey = getListCurrentOperationsQueryKey();
 
 const DISMISSIBLE_TOOL_KINDS = new Set(["install", "move_tools_root"]);
@@ -387,13 +388,55 @@ function useOperationsModel(): ApplicationOperationsModel {
   const operationsQuery = useListCurrentOperations(params, {
     fetch: { cache: "no-store" },
     query: {
-      // Foreground-only: background tabs must not keep polling. The list stays
-      // bounded, so an empty or failed filter keeps polling too.
-      refetchInterval:
-        pending || abandonPreview ? false : OPERATIONS_POLL_INTERVAL_MS,
-      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
     },
   });
+  const pipelineQuery = useGetOperationsPipeline({
+    fetch: { cache: "no-store" },
+    query: {
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+    },
+  });
+  useOperationsLiveRefresh(
+    queryClient,
+    operationsQuery.queryKey,
+    pipelineQuery.queryKey,
+  );
+
+  const pipelineData =
+    !pipelineQuery.isError && pipelineQuery.data?.status === 200
+      ? pipelineQuery.data.data
+      : undefined;
+  const pipeline: ApplicationOperationsModel["pipeline"] = pipelineData
+    ? {
+        status: "ready",
+        pools: (pipelineData.pools ?? []).map((pool) => ({
+          name: pool.name,
+          busy: pool.busy,
+          limit: pool.limit,
+          ready: pool.ready,
+          running: (pool.running ?? []).map((job) => ({
+            kind: job.kind,
+            operationId: job.operation_id,
+            providerState:
+              job.provider_state === "waiting_limit" ||
+              job.provider_state === "waiting_response"
+                ? job.provider_state
+                : undefined,
+          })),
+        })),
+        subprocesses: pipelineData.subprocesses,
+        runs: (pipelineData.runs ?? []).map((run) => ({
+          scanId: run.scan_id,
+          attempt: run.attempt,
+          target: run.target,
+          finishedAt: run.finished_at,
+          stages: run.stages ?? [],
+        })),
+      }
+    : { status: pipelineQuery.isPending ? "loading" : "error" };
 
   const currentData =
     operationsQuery.data?.status === 200
@@ -626,7 +669,10 @@ function useOperationsModel(): ApplicationOperationsModel {
     manualRefreshGuard.current = true;
     setManualRefreshing(true);
     try {
-      await operationsQuery.refetch({ cancelRefetch: false });
+      await Promise.all([
+        operationsQuery.refetch({ cancelRefetch: false }),
+        pipelineQuery.refetch({ cancelRefetch: false }),
+      ]);
     } finally {
       manualRefreshGuard.current = false;
       setManualRefreshing(false);
@@ -635,6 +681,7 @@ function useOperationsModel(): ApplicationOperationsModel {
 
   return {
     locale,
+    pipeline,
     rows,
     status: listStatus,
     error: loadError,

@@ -10,7 +10,10 @@ import {
 } from "vitest";
 import { server } from "../../test/server";
 import type { OperationResponse } from "../generated/client.schemas";
-import { subscribeToOperation } from "./operations";
+import {
+  subscribeToOperation,
+  subscribeToOperationsDashboard,
+} from "./operations";
 
 const operationId = "76092c63-0e0f-4dc1-af39-674dc1ce037c";
 const snapshot: OperationResponse = {
@@ -75,6 +78,37 @@ function snapshotAfter(watcher: ReturnType<typeof watch>, event: Event) {
 }
 
 describe("operation SSE snapshots", () => {
+  it("shares the stream with the dashboard and separates pipeline wakeups", () => {
+    const watcher = watch();
+    const dashboard = {
+      connected: vi.fn(),
+      operationsChanged: vi.fn(),
+      pipelineChanged: vi.fn(),
+    };
+    const closeDashboard = subscribeToOperationsDashboard(dashboard);
+    onTestFinished(closeDashboard);
+    const source = watcher.source;
+
+    expect(TestEventSource.instances).toHaveLength(1);
+    source.dispatchEvent(new Event("pipeline-changed"));
+    expect(dashboard.pipelineChanged).toHaveBeenCalledTimes(1);
+    expect(dashboard.operationsChanged).not.toHaveBeenCalled();
+
+    watcher.close();
+    expect(source.close).not.toHaveBeenCalled();
+    source.dispatchEvent(new Event("open"));
+    source.dispatchEvent(new Event("operation-changed"));
+    expect(dashboard.connected).toHaveBeenCalledTimes(1);
+    expect(dashboard.operationsChanged).toHaveBeenCalledTimes(1);
+
+    closeDashboard();
+    expect(source.close).toHaveBeenCalledTimes(1);
+    source.dispatchEvent(new Event("open"));
+    source.dispatchEvent(new Event("pipeline-changed"));
+    expect(dashboard.connected).toHaveBeenCalledTimes(1);
+    expect(dashboard.pipelineChanged).toHaveBeenCalledTimes(1);
+  });
+
   it("reads REST on initial open, reconnect, and named wake-ups", async () => {
     let current = snapshot;
     const requests: Request[] = [];

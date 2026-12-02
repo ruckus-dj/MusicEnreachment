@@ -30,8 +30,19 @@ type ScanPipelineStatus struct {
 // ReadScanPipelineStatus reads a consistent snapshot and freezes the first
 // terminal snapshot. No dispatcher or retry behavior depends on this ledger.
 func (repository *SourceInventoryRepository) ReadScanPipelineStatus(ctx context.Context, scanID uuid.UUID, attempt int) (ScanPipelineStatus, error) {
+	return repository.readScanPipelineStatus(ctx, scanID, attempt, true)
+}
+
+// ReadScanPipelineStatusReadOnly derives the same status without freezing it.
+// Read-only callers such as the Operations snapshot must not compete for the
+// single terminal ledger write.
+func (repository *SourceInventoryRepository) ReadScanPipelineStatusReadOnly(ctx context.Context, scanID uuid.UUID, attempt int) (ScanPipelineStatus, error) {
+	return repository.readScanPipelineStatus(ctx, scanID, attempt, false)
+}
+
+func (repository *SourceInventoryRepository) readScanPipelineStatus(ctx context.Context, scanID uuid.UUID, attempt int, freeze bool) (ScanPipelineStatus, error) {
 	var status ScanPipelineStatus
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: !freeze}, func(ctx context.Context, tx bun.Tx) error {
 		var stored sql.NullString
 		if err := tx.NewRaw(`SELECT result::text FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=?`,
 			scanID, attempt).Scan(ctx, &stored); err != nil {
@@ -56,6 +67,9 @@ func (repository *SourceInventoryRepository) ReadScanPipelineStatus(ctx context.
 			return nil
 		}
 		status.FinishedAt = next.LastSettlement
+		if !freeze {
+			return nil
+		}
 		result, err := json.Marshal(status)
 		if err != nil {
 			return err

@@ -1,0 +1,222 @@
+package api_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+)
+
+type apiPipelineQueues struct {
+	states []persistence.PipelineQueueState
+}
+
+func (fixture *apiPipelineQueues) ReadPipelineQueueStates(context.Context, []string) ([]persistence.PipelineQueueState, error) {
+	return fixture.states, nil
+}
+
+type apiPipelineRuns struct {
+	refs     []persistence.PipelineScanRunRef
+	statuses map[uuid.UUID]persistence.ScanPipelineStatus
+}
+
+func (fixture *apiPipelineRuns) ListRecentScanPipelineRuns(context.Context, int) ([]persistence.PipelineScanRunRef, error) {
+	return fixture.refs, nil
+}
+
+func (fixture *apiPipelineRuns) ReadScanPipelineStatusReadOnly(_ context.Context, scanID uuid.UUID, _ int) (persistence.ScanPipelineStatus, error) {
+	return fixture.statuses[scanID], nil
+}
+
+type apiPipelineLimits struct {
+	limits []service.PipelineQueueLimit
+}
+
+func (fixture apiPipelineLimits) PipelineQueueLimits() []service.PipelineQueueLimit {
+	return fixture.limits
+}
+
+func newAPIPipeline(scanID uuid.UUID, providerOperationID uuid.UUID, finished *time.Time) *service.OperationsPipeline {
+	return service.NewOperationsPipeline(
+		&apiPipelineQueues{states: []persistence.PipelineQueueState{{
+			Name: "provider-musicbrainz-public", Busy: 1, Ready: 2,
+			Running: []persistence.PipelineQueueRunning{{
+				Kind: "provider_fetch_v1", OperationID: &providerOperationID,
+				OperationKind: "provider_release_lookup", OperationState: "queued",
+			}},
+		}}},
+		&apiPipelineRuns{
+			refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1, Target: "/music"}},
+			statuses: map[uuid.UUID]persistence.ScanPipelineStatus{
+				scanID: {
+					ScanPipelineAnalysisStatus: persistence.ScanPipelineAnalysisStatus{
+						ScanFinishedAt: finished, Failed: 1,
+					},
+					Matching:    persistence.ScanPipelineStageStatus{Pending: 2, ManualRequired: 1},
+					Publication: persistence.ScanPipelineStageStatus{TerminalErrors: 1},
+					FinishedAt:  finished,
+				},
+			},
+		},
+		apiPipelineLimits{limits: []service.PipelineQueueLimit{
+			{Name: "provider-musicbrainz-public", Limit: 1},
+		}},
+		func() (int, int) { return 2, 4 },
+	)
+}
+
+func TestGetOperationsPipelineReturnsTheBoundedSnapshot(t *testing.T) {
+	scanID, operationID, providerOperationID := uuid.New(), uuid.New(), uuid.New()
+	finished := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	pipeline := newAPIPipeline(scanID, providerOperationID, &finished)
+	router := chi.NewRouter()
+	humaAPI := api.New(router)
+	api.RegisterAll(humaAPI, api.Dependencies{
+		OperationsPipeline: pipeline,
+		Operations:         service.NewOperations(&transitionOperationsRepository{rows: map[uuid.UUID]*persistence.Operation{operationID: {ID: operationID, Kind: "scan_source", State: "running"}}}),
+	})
+
+	response := transitionRequest(t, router, http.MethodGet, "/operations/pipeline", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if got := response.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q", got)
+	}
+	var body struct {
+		Pools []struct {
+			Name    string `json:"name"`
+			Busy    int    `json:"busy"`
+			Limit   int    `json:"limit"`
+			Ready   int    `json:"ready"`
+			Running []struct {
+				Kind          string     `json:"kind"`
+				OperationID   *uuid.UUID `json:"operation_id"`
+				ProviderState string     `json:"provider_state"`
+			} `json:"running"`
+		} `json:"pools"`
+		Subprocesses struct {
+			Busy  int `json:"busy"`
+			Limit int `json:"limit"`
+		} `json:"subprocesses"`
+		Runs []struct {
+			ScanID     uuid.UUID  `json:"scan_id"`
+			Attempt    int        `json:"attempt"`
+			Target     string     `json:"target"`
+			FinishedAt *time.Time `json:"finished_at"`
+			Stages     []struct {
+				Name    string `json:"name"`
+				Pending int    `json:"pending"`
+				Errors  int    `json:"errors"`
+				Manual  int    `json:"manual"`
+			} `json:"stages"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode %q: %v", response.Body.String(), err)
+	}
+	if len(body.Pools) != 1 || body.Pools[0].Name != "provider-musicbrainz-public" ||
+		body.Pools[0].Busy != 1 || body.Pools[0].Limit != 1 || body.Pools[0].Ready != 2 ||
+		len(body.Pools[0].Running) != 1 || body.Pools[0].Running[0].ProviderState != "waiting_limit" ||
+		body.Pools[0].Running[0].OperationID == nil || *body.Pools[0].Running[0].OperationID != providerOperationID {
+		t.Fatalf("pools = %#v", body.Pools)
+	}
+	if body.Subprocesses.Busy != 2 || body.Subprocesses.Limit != 4 {
+		t.Fatalf("subprocesses = %#v", body.Subprocesses)
+	}
+	if len(body.Runs) != 1 || body.Runs[0].ScanID != scanID || body.Runs[0].Target != "/music" ||
+		body.Runs[0].FinishedAt == nil || len(body.Runs[0].Stages) != 5 {
+		t.Fatalf("runs = %#v", body.Runs)
+	}
+	if body.Runs[0].Stages[0].Name != "scan" || body.Runs[0].Stages[0].Pending != 0 ||
+		body.Runs[0].Stages[1].Name != "analysis" || body.Runs[0].Stages[1].Errors != 1 ||
+		body.Runs[0].Stages[3].Name != "matching" || body.Runs[0].Stages[3].Manual != 1 {
+		t.Fatalf("stages = %#v", body.Runs[0].Stages)
+	}
+	spec := humaAPI.OpenAPI()
+	operation := spec.Paths["/operations/pipeline"].Get
+	if operation == nil || operation.OperationID != "getOperationsPipeline" {
+		t.Fatalf("OpenAPI operation = %#v", operation)
+	}
+}
+
+func TestGetOperationsPipelineWithoutDependencyIsUnavailable(t *testing.T) {
+	router := chi.NewRouter()
+	humaAPI := api.New(router)
+	api.RegisterAll(humaAPI, api.Dependencies{})
+	response := transitionRequest(t, router, http.MethodGet, "/operations/pipeline", "")
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestSharedOperationSSEEmitsNamedPipelineWake(t *testing.T) {
+	id := uuid.New()
+	operations := service.NewOperations(&operationRepositoryFixture{operations: map[uuid.UUID]*persistence.Operation{
+		id: {ID: id, Kind: "install", State: "queued", Stage: "queued"},
+	}})
+	pipeline := service.NewOperationsPipeline(nil, nil, nil, nil)
+	server := httptest.NewServer(api.HandlerWithDependencies(api.Dependencies{
+		Operations: operations, OperationsPipeline: pipeline,
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/operations/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+
+	type frame struct{ event, data string }
+	frames := make(chan frame, 4)
+	go func() {
+		scanner := bufio.NewScanner(response.Body)
+		event, data := "", ""
+		for scanner.Scan() {
+			line := scanner.Text()
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				event = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				data = strings.TrimPrefix(line, "data: ")
+			case line == "":
+				frames <- frame{event: event, data: data}
+				event, data = "", ""
+			}
+		}
+	}()
+	if err := operations.Running(ctx, id, "download"); err != nil {
+		t.Fatal(err)
+	}
+	pipeline.Notify()
+
+	seen := map[string]string{}
+	deadline := time.After(2500 * time.Millisecond)
+	for len(seen) < 2 {
+		select {
+		case got := <-frames:
+			seen[got.event] = got.data
+		case <-deadline:
+			t.Fatalf("timed out waiting for both named events; got %#v", seen)
+		}
+	}
+	if seen["operation-changed"] != "{}" || seen["pipeline-changed"] != "{}" {
+		t.Fatalf("SSE frames = %#v", seen)
+	}
+}

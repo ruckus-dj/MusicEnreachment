@@ -51,6 +51,53 @@ type CurrentOperationsBody struct {
 	Total      int                 `json:"total"`
 }
 
+type OperationsPipelineInput struct{}
+
+type OperationsPipelineOutput struct {
+	CacheControl string                 `header:"Cache-Control"`
+	Body         OperationsPipelineBody `json:"body"`
+}
+
+type OperationsPipelineBody struct {
+	Pools        []OperationsPipelinePool       `json:"pools"`
+	Subprocesses OperationsPipelineSubprocesses `json:"subprocesses"`
+	Runs         []OperationsPipelineRun        `json:"runs"`
+}
+
+type OperationsPipelinePool struct {
+	Name    string                      `json:"name"`
+	Busy    int                         `json:"busy"`
+	Limit   int                         `json:"limit"`
+	Ready   int                         `json:"ready"`
+	Running []OperationsPipelineRunning `json:"running"`
+}
+
+type OperationsPipelineRunning struct {
+	Kind          string     `json:"kind"`
+	OperationID   *uuid.UUID `json:"operation_id,omitempty"`
+	ProviderState string     `json:"provider_state,omitempty"`
+}
+
+type OperationsPipelineSubprocesses struct {
+	Busy  int `json:"busy"`
+	Limit int `json:"limit"`
+}
+
+type OperationsPipelineStage struct {
+	Name    string `json:"name"`
+	Pending int    `json:"pending"`
+	Errors  int    `json:"errors"`
+	Manual  int    `json:"manual"`
+}
+
+type OperationsPipelineRun struct {
+	ScanID     uuid.UUID                 `json:"scan_id"`
+	Attempt    int                       `json:"attempt"`
+	Target     string                    `json:"target,omitempty"`
+	FinishedAt *time.Time                `json:"finished_at,omitempty"`
+	Stages     []OperationsPipelineStage `json:"stages"`
+}
+
 type OperationInput struct {
 	ID uuid.UUID `path:"operation_id"`
 }
@@ -81,7 +128,7 @@ type OperationResponse struct {
 	CleanupResults         []service.SourceAnalysisArtifactCleanupItemResult `json:"cleanup_results,omitempty"`
 }
 
-func registerOperations(api huma.API, operations *service.Operations, setup *service.SetupService, cleanup *service.SourceAnalysisArtifactCleanup, libraryDeletion LibraryDeletionAPI) {
+func registerOperations(api huma.API, operations *service.Operations, pipeline *service.OperationsPipeline, setup *service.SetupService, cleanup *service.SourceAnalysisArtifactCleanup, libraryDeletion LibraryDeletionAPI) {
 	huma.Register(api, huma.Operation{
 		OperationID: "list-operations", Method: http.MethodGet, Path: "/operations",
 		Summary: "List current operation snapshots", Tags: []string{"Operations"},
@@ -136,6 +183,54 @@ func registerOperations(api huma.API, operations *service.Operations, setup *ser
 		return &CurrentOperationsOutput{
 			CacheControl: "no-store",
 			Body:         CurrentOperationsBody{Operations: result, Total: total},
+		}, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "getOperationsPipeline", Method: http.MethodGet, Path: "/operations/pipeline",
+		Summary: "Get the read-only background pipeline snapshot", Tags: []string{"Operations"},
+	}, func(ctx context.Context, _ *OperationsPipelineInput) (*OperationsPipelineOutput, error) {
+		if pipeline == nil {
+			return nil, huma.Error503ServiceUnavailable("operations pipeline is unavailable")
+		}
+		snapshot, err := pipeline.Read(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("failed to read the operations pipeline")
+		}
+		pools := make([]OperationsPipelinePool, 0, len(snapshot.Pools))
+		for _, pool := range snapshot.Pools {
+			running := make([]OperationsPipelineRunning, 0, len(pool.Running))
+			for _, job := range pool.Running {
+				running = append(running, OperationsPipelineRunning{
+					Kind: job.Kind, OperationID: job.OperationID, ProviderState: job.ProviderState,
+				})
+			}
+			pools = append(pools, OperationsPipelinePool{
+				Name: pool.Name, Busy: pool.Busy, Limit: pool.Limit, Ready: pool.Ready, Running: running,
+			})
+		}
+		runs := make([]OperationsPipelineRun, 0, len(snapshot.Runs))
+		for _, run := range snapshot.Runs {
+			stages := make([]OperationsPipelineStage, 0, len(run.Stages))
+			for _, stage := range run.Stages {
+				stages = append(stages, OperationsPipelineStage{
+					Name: stage.Name, Pending: stage.Pending, Errors: stage.Errors, Manual: stage.Manual,
+				})
+			}
+			runs = append(runs, OperationsPipelineRun{
+				ScanID: run.ScanID, Attempt: run.Attempt, Target: run.Target,
+				FinishedAt: run.FinishedAt, Stages: stages,
+			})
+		}
+		return &OperationsPipelineOutput{
+			CacheControl: "no-store",
+			Body: OperationsPipelineBody{
+				Pools: pools,
+				Subprocesses: OperationsPipelineSubprocesses{
+					Busy: snapshot.Subprocesses.Busy, Limit: snapshot.Subprocesses.Limit,
+				},
+				Runs: runs,
+			},
 		}, nil
 	})
 

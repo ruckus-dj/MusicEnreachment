@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/capacity"
 )
@@ -19,6 +21,7 @@ var defaultHeavySubprocessRunner = NewLimitedRunner(defaultHeavySubprocessLimit)
 // every tool path so they compete for one process-wide budget.
 type LimitedRunner struct {
 	limiter *capacity.Limiter
+	change  atomic.Pointer[func()]
 }
 
 // NewLimitedRunner constructs a runner admitting at most limit subprocesses at
@@ -36,6 +39,29 @@ func (r *LimitedRunner) SetLimit(limit int) {
 		return
 	}
 	r.limiter.SetLimit(limit)
+	r.notifyChange()
+}
+
+// SetObserver installs a wake-up for slot and limit changes. The observer must
+// be cheap; coalescing belongs to the receiver.
+func (r *LimitedRunner) SetObserver(observer func()) {
+	if r == nil {
+		return
+	}
+	if observer == nil {
+		r.change.Store(nil)
+		return
+	}
+	r.change.Store(&observer)
+}
+
+func (r *LimitedRunner) notifyChange() {
+	if r == nil {
+		return
+	}
+	if observer := r.change.Load(); observer != nil {
+		(*observer)()
+	}
 }
 
 // Limit returns the current subprocess limit.
@@ -66,7 +92,29 @@ func (r *LimitedRunner) acquire(ctx context.Context) (func(), error) {
 	if r == nil || r.limiter == nil {
 		return func() {}, nil
 	}
-	return r.limiter.Acquire(ctx)
+	release, err := r.limiter.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	r.notifyChange()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			release()
+			r.notifyChange()
+		})
+	}, nil
+}
+
+// HeavySubprocessUsage reports the process-wide heavy-tool budget.
+func HeavySubprocessUsage() (busy, limit int) {
+	return defaultHeavySubprocessRunner.InUse(), defaultHeavySubprocessRunner.Limit()
+}
+
+// SetHeavySubprocessObserver installs the dashboard wake-up for slot and limit
+// changes.
+func SetHeavySubprocessObserver(observer func()) {
+	defaultHeavySubprocessRunner.SetObserver(observer)
 }
 
 // SetHeavySubprocessLimit changes the process-wide default limit used by every

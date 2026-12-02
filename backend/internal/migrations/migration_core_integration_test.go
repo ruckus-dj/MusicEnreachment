@@ -30,10 +30,12 @@ const publicationLyricsLookupMigration = "20261202000000"
 
 const publicationAlbumArtworkMigration = "20261202010000"
 
+const operationChangeNotificationsMigration = "20261202020000"
+
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
 	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration, publicationLyricsLookupMigration,
-	publicationAlbumArtworkMigration,
+	publicationAlbumArtworkMigration, operationChangeNotificationsMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -132,7 +134,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.Open(t)
 	prior := migrate.NewMigrations()
-	for _, migration := range loadMigrations(t).Sorted()[:len(currentMigrationNames)-3] {
+	for _, migration := range loadMigrations(t).Sorted()[:len(currentMigrationNames)-4] {
 		prior.Add(migration)
 	}
 	migrator := migrate.NewMigrator(db, prior, migrate.WithMarkAppliedOnSuccess(true))
@@ -193,7 +195,10 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{publicationAlbumHandoffMigration, publicationLyricsLookupMigration, publicationAlbumArtworkMigration}, "rolled back album handoffs and lyrics lookup")
+	assertMigrationGroup(t, group, []string{
+		publicationAlbumHandoffMigration, publicationLyricsLookupMigration, publicationAlbumArtworkMigration,
+		operationChangeNotificationsMigration,
+	}, "rolled back album handoffs and lyrics lookup")
 }
 
 func TestUnsafeBaselineRollbackIsAtomic(t *testing.T) {
@@ -508,6 +513,7 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	var tagEncodingColumns, tagEncodingConstraint int
 	var obsoleteCollectionTables int
 	var lyricsLookupTable, lyricsLookupKeyIndex, lyricsPreparationKind int
+	var operationChangeTrigger int
 	ctx := context.Background()
 	checks := []struct {
 		query  string
@@ -547,6 +553,7 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='publication_lyrics_lookup' AND relkind='r'`, &lyricsLookupTable, 1},
 		{`SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND tablename='publication_lyrics_lookup' AND indexname='publication_lyrics_lookup_operation_id_key'`, &lyricsLookupKeyIndex, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_kind_check' AND pg_get_constraintdef(oid) LIKE '%prepare_publication_lyrics_v1%'`, &lyricsPreparationKind, 1},
+		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.operation'::regclass AND tgname='operation_change_notify' AND NOT tgisinternal`, &operationChangeTrigger, 1},
 	}
 	for _, check := range checks {
 		if err := database.NewRaw(check.query).Scan(ctx, check.result); err != nil {
