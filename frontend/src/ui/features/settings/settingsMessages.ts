@@ -8,6 +8,7 @@ const english = {
   conflictWorkDirectory: "work directory",
   conflictToolsDirectory: "tools directory",
   conflictOutputDirectory: "publication directory",
+  conflictBackgroundLoad: "background load",
   requestFailed: "The request could not be completed.",
   httpError: "The server returned HTTP {status}.",
   settingsConflictRefreshFailed:
@@ -17,8 +18,12 @@ const english = {
   settingsAcceptedRefreshFailed:
     "The server accepted the settings, but they could not be confirmed by reading them: {detail}",
   publicationFormatSaved: "Publication format saved.",
-  concurrencyMustBePositive: "Concurrency must be a positive whole number.",
-  concurrencySaved: "Concurrency saved.",
+  concurrencyMustBePositive:
+    "Analysis concurrency must be a whole number from 1 to 32.",
+  concurrencySaved: "Analysis concurrency saved.",
+  backgroundLoadMustBeInRange:
+    "Background load limits must be whole numbers from 1 to 32.",
+  backgroundLoadSaved: "Background load settings saved.",
   matchingThresholdMustBeInRange:
     "Matching threshold must be a number from 0 to 1.",
   matchingThresholdSaved: "Matching threshold saved.",
@@ -81,6 +86,7 @@ const english = {
     "The settings draft is stored only in this page's memory and cannot be restored after the page is closed.",
   loadingSettings: "Loading settings and server state…",
   loadSettingsError: "Could not load settings and server state:",
+  loadBackgroundLoadError: "Could not load background load limits:",
   retryLoading: "Retry loading",
   healthyConfiguration: "Configuration is healthy.",
   unhealthyConfiguration: "Configuration issues were found.",
@@ -147,6 +153,7 @@ const russian: Record<SettingsMessageKey, string> = {
   conflictWorkDirectory: "рабочая папка",
   conflictToolsDirectory: "каталог инструментов",
   conflictOutputDirectory: "каталог публикации",
+  conflictBackgroundLoad: "фоновая нагрузка",
   requestFailed: "Не удалось выполнить запрос.",
   httpError: "Сервер вернул HTTP {status}.",
   settingsConflictRefreshFailed:
@@ -157,8 +164,11 @@ const russian: Record<SettingsMessageKey, string> = {
     "Настройки приняты сервером, но не удалось подтвердить их чтением: {detail}",
   publicationFormatSaved: "Формат публикации сохранён.",
   concurrencyMustBePositive:
-    "Параллельность должна быть положительным целым числом.",
+    "Параллельность анализа должна быть целым числом от 1 до 32.",
   concurrencySaved: "Параллельность анализа сохранена.",
+  backgroundLoadMustBeInRange:
+    "Лимиты фоновой нагрузки должны быть целыми числами от 1 до 32.",
+  backgroundLoadSaved: "Настройки фоновой нагрузки сохранены.",
   matchingThresholdMustBeInRange:
     "Порог сопоставления должен быть числом от 0 до 1.",
   matchingThresholdSaved: "Порог сопоставления сохранён.",
@@ -220,6 +230,7 @@ const russian: Record<SettingsMessageKey, string> = {
     "Черновик настроек сохранён только в памяти этой страницы; после её закрытия восстановить изменения не удастся.",
   loadingSettings: "Загрузка настроек и состояния сервера…",
   loadSettingsError: "Не удалось загрузить настройки и состояние сервера:",
+  loadBackgroundLoadError: "Не удалось загрузить лимиты фоновой нагрузки:",
   retryLoading: "Повторить загрузку",
   healthyConfiguration: "Конфигурация исправна.",
   unhealthyConfiguration: "Есть проблемы конфигурации.",

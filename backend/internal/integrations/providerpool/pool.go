@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/capacity"
 )
 
 // Pool is safe for concurrent use. It is shared by every transport it creates,
 // so the concurrency and spacing budgets apply across all provider clients.
 type Pool struct {
-	tokens   chan struct{}
+	slots    *capacity.Limiter
 	interval time.Duration
 
 	mu        sync.Mutex
@@ -26,21 +28,19 @@ type Pool struct {
 // interval is positive, request starts are spaced by at least that duration;
 // a non-positive interval disables spacing entirely.
 func New(concurrency int, interval time.Duration) *Pool {
-	if concurrency < 1 {
-		concurrency = 1
-	}
 	if interval < 0 {
 		interval = 0
 	}
-	pool := &Pool{
-		tokens:   make(chan struct{}, concurrency),
+	return &Pool{
+		slots:    capacity.New(concurrency),
 		interval: interval,
 		now:      time.Now,
 	}
-	for range concurrency {
-		pool.tokens <- struct{}{}
-	}
-	return pool
+}
+
+// SetLimit changes admission without stopping existing HTTP responses.
+func (p *Pool) SetLimit(limit int) {
+	p.slots.SetLimit(limit)
 }
 
 // Transport wraps base so each request holds a pool permit until its response
@@ -61,21 +61,21 @@ type transport struct {
 }
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	permit, err := t.pool.acquire(req.Context())
+	release, err := t.pool.acquire(req.Context())
 	if err != nil {
 		closeRequestBody(req)
 		return nil, err
 	}
 	response, err := t.base.RoundTrip(req)
 	if err != nil {
-		permit.release()
+		release()
 		return nil, err
 	}
 	if response == nil || response.Body == nil {
-		permit.release()
+		release()
 		return response, nil
 	}
-	response.Body = &permitBody{ReadCloser: response.Body, release: permit.release}
+	response.Body = &permitBody{ReadCloser: response.Body, release: release}
 	return response, nil
 }
 
@@ -85,24 +85,20 @@ func closeRequestBody(req *http.Request) {
 	}
 }
 
-func (p *Pool) acquire(ctx context.Context) (*permit, error) {
-	if err := ctx.Err(); err != nil {
+func (p *Pool) acquire(ctx context.Context) (func(), error) {
+	release, err := p.slots.Acquire(ctx)
+	if err != nil {
 		return nil, err
-	}
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-p.tokens:
 	}
 	if err := p.waitStart(ctx); err != nil {
-		p.tokens <- struct{}{}
+		release()
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		p.tokens <- struct{}{}
+		release()
 		return nil, err
 	}
-	return &permit{pool: p}, nil
+	return release, nil
 }
 
 // waitStart serializes admissions and advances the next start slot only when a
@@ -134,15 +130,6 @@ func (p *Pool) waitStart(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
-}
-
-type permit struct {
-	pool *Pool
-	once sync.Once
-}
-
-func (p *permit) release() {
-	p.once.Do(func() { p.pool.tokens <- struct{}{} })
 }
 
 type permitBody struct {

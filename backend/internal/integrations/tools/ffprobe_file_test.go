@@ -252,14 +252,19 @@ func TestProbeTechnicalFileCancellationStopsAndWaitsInsideBorrow(t *testing.T) {
 	process := &fileProbeProcess{stdout: reader, stderr: io.NopCloser(strings.NewReader(""))}
 	waited := false
 	process.waitFn = func() error { waited = true; return nil }
-	probe.fileTech = func(context.Context, string, []string, *os.File) (technicalProcess, error) { return process, nil }
+	started := make(chan struct{})
+	var startOnce sync.Once
+	probe.fileTech = func(context.Context, string, []string, *os.File) (technicalProcess, error) {
+		startOnce.Do(func() { close(started) })
+		return process, nil
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { _, err := probe.ProbeTechnicalFile(ctx, fixture); done <- err }()
 	select {
-	case <-fixture.started:
+	case <-started:
 	case <-time.After(time.Second):
-		t.Fatal("probe did not borrow source")
+		t.Fatal("probe did not start its child")
 	}
 	cancel()
 	select {

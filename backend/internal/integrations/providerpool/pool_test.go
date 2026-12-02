@@ -178,6 +178,51 @@ func TestPoolHoldsPermitUntilBodyEOF(t *testing.T) {
 	})
 }
 
+func TestPoolResizeKeepsOpenResponses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(2, 0)
+		client := &http.Client{Transport: pool.Transport(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			return testResponse(request, io.NopCloser(strings.NewReader("body"))), nil
+		}))}
+		open := func(path string) *http.Response {
+			t.Helper()
+			response, err := client.Do(testRequest(t, t.Context(), path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return response
+		}
+		first, second := open("/one"), open("/two")
+		pool.SetLimit(1)
+		pending := testDo(t, client, t.Context(), "/pending")
+		expectBlocked := func() {
+			t.Helper()
+			synctest.Wait()
+			select {
+			case err := <-pending:
+				t.Fatalf("new request finished while at or above the limit: %v", err)
+			default:
+			}
+		}
+		expectBlocked()
+		if err := first.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		expectBlocked()
+
+		pool.SetLimit(2)
+		if err := <-pending; err != nil {
+			t.Fatal(err)
+		}
+		if body, err := io.ReadAll(second.Body); err != nil || string(body) != "body" {
+			t.Fatalf("response after resize: %q, %v", body, err)
+		}
+		if err := second.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestPoolReleasesPermitOnBodyClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := providerpool.New(1, 0)

@@ -1,6 +1,15 @@
 import { type Key, useEffect, useRef, useState } from "react";
 import { navigateHash } from "../../../ui/app/hashLocation";
 import type { BrowseDirectory } from "../../../ui/components/DirectoryPickerView";
+import {
+  type BackgroundLoadFieldID,
+  type BackgroundLoadNumbers,
+  backgroundLoadInvalidFields,
+  backgroundLoadNumbers,
+  backgroundLoadQueueFieldIDs,
+  backgroundLoadQueueIDs,
+  backgroundLoadValues,
+} from "../../../ui/features/settings/backgroundLoadSettings";
 import type {
   ManagedPackageCardModel,
   ManagedPackageInstallation,
@@ -42,10 +51,16 @@ import {
   validDemoPublicationTemplate,
 } from "./publicationTemplateDemo";
 import {
+  backgroundLoadDraftField,
+  backgroundLoadDraftFields,
+  backgroundLoadDraftPatch,
+  backgroundLoadTextFields,
+  backgroundLoadValuesFromDraft,
   getSettingsDraftStorage,
   mergeSettingsDraft,
   readSettingsDraft,
   rebaseSettingsDraft,
+  type SettingsDraftField,
   type SettingsTextDraft,
   settingsDraftConflicts,
   settingsDraftIsDirty,
@@ -114,6 +129,7 @@ export interface DemoSettings {
   lrclibEnabled?: boolean;
   sha256Enabled?: boolean;
   concurrency?: string;
+  backgroundLoad?: BackgroundLoadNumbers;
   matchingPairThreshold?: string;
   logLevel?: "" | "debug" | "info" | "warn" | "error";
   platformMismatch?: boolean;
@@ -128,6 +144,19 @@ export interface DemoSettings {
   setupFailures?: Partial<Record<ManagedToolPackage, string>>;
   outputChecked?: boolean;
 }
+
+export const initialDemoBackgroundLoad: BackgroundLoadNumbers = {
+  queue_workers: {
+    "source-scan": 1,
+    "matching-local": 1,
+    "publication-assets": 1,
+    "library-artist-photo": 2,
+    "library-release-covers": 1,
+    "provider-acoustid": 1,
+  },
+  subprocess_limit: 4,
+  musicbrainz_self_hosted_concurrency: 4,
+};
 
 export const initialDemoSettings: DemoSettings = {
   toolsPath: "/var/lib/melotrove/tools",
@@ -151,6 +180,7 @@ export const initialDemoSettings: DemoSettings = {
   lrclibEnabled: true,
   sha256Enabled: true,
   concurrency: "4",
+  backgroundLoad: initialDemoBackgroundLoad,
   matchingPairThreshold: "0.70",
   logLevel: "info",
   platformMismatch: false,
@@ -208,6 +238,11 @@ function settingsTextBaseline(settings: DemoSettings): SettingsTextDraft {
     musicBrainzMode: settings.musicBrainzMode ?? "",
     musicBrainzURL: settings.musicBrainzURL ?? "",
     musicBrainzDelay: settings.musicBrainzDelay ?? "",
+    ...backgroundLoadDraftPatch(
+      backgroundLoadValues(
+        settings.backgroundLoad ?? initialDemoBackgroundLoad,
+      ),
+    ),
   };
 }
 
@@ -228,7 +263,8 @@ type SettingsConflictGroup =
   | "workDirectory"
   | "outputDirectory"
   | "toolsDirectory"
-  | "musicBrainz";
+  | "musicBrainz"
+  | "backgroundLoad";
 
 const conflictGroups: readonly SettingsConflictGroup[] = [
   "concurrency",
@@ -238,6 +274,7 @@ const conflictGroups: readonly SettingsConflictGroup[] = [
   "outputDirectory",
   "toolsDirectory",
   "musicBrainz",
+  "backgroundLoad",
 ];
 
 const conflictGroupFields: Record<
@@ -251,6 +288,7 @@ const conflictGroupFields: Record<
   outputDirectory: ["outputDirectory"],
   toolsDirectory: ["toolsPath"],
   musicBrainz: ["musicBrainzMode", "musicBrainzURL", "musicBrainzDelay"],
+  backgroundLoad: backgroundLoadTextFields,
 };
 
 const conflictGroupLabelKeys = {
@@ -261,6 +299,7 @@ const conflictGroupLabelKeys = {
   outputDirectory: "conflictOutputDirectory",
   toolsDirectory: "conflictToolsDirectory",
   musicBrainz: "conflictMusicBrainz",
+  backgroundLoad: "conflictBackgroundLoad",
 } as const satisfies Record<
   SettingsConflictGroup,
   keyof (typeof settingsMessages)["en"]
@@ -305,6 +344,15 @@ function conflictGroupValue(
       return displaySettingValue(values.outputDirectory);
     case "toolsDirectory":
       return displaySettingValue(values.toolsPath);
+    case "backgroundLoad":
+      return [
+        ...backgroundLoadQueueIDs.map(
+          (queue) =>
+            `${queue} ${values[backgroundLoadDraftFields.queueWorkers[queue]]}`,
+        ),
+        `subprocesses ${values[backgroundLoadDraftFields.subprocessLimit]}`,
+        `self-hosted MusicBrainz ${values[backgroundLoadDraftFields.selfHostedConcurrency]}`,
+      ].join(", ");
   }
 }
 
@@ -330,7 +378,12 @@ function conflictGroupSignature(
 }
 
 type ValueReplacement = {
-  group: "concurrency" | "matchingThreshold" | "musicBrainz" | "toolsDirectory";
+  group:
+    | "concurrency"
+    | "matchingThreshold"
+    | "musicBrainz"
+    | "toolsDirectory"
+    | "backgroundLoad";
   saved: SettingsTextDraft;
   draft: SettingsTextDraft;
   details: { saved: string; draft: string };
@@ -344,6 +397,7 @@ type NoticeKey =
   | "conflicts"
   | "invalidProvider"
   | "providerSaved"
+  | "backgroundLoadSaved"
   | "musicBrainzChecked"
   | "invalidTemplate"
   | "staleOutput"
@@ -489,6 +543,15 @@ export function useSettingsScreenDemoProvider({
   const [leavePrompt, setLeavePrompt] = useState(false);
   const [leaveValidation, setLeaveValidation] =
     useState<Parameters<typeof settingsMessage>[1]>();
+  const leaveFocusTarget = useRef<
+    Parameters<typeof requestSettingsFocus>[0] | null
+  >(null);
+  useEffect(() => {
+    if (leavePrompt || !leaveFocusTarget.current) return;
+    const target = leaveFocusTarget.current;
+    leaveFocusTarget.current = null;
+    requestSettingsFocus(target);
+  }, [leavePrompt]);
   const pendingHash = useRef<string | null>(null);
   const allowNavigation = useRef(false);
   const previousHash = useRef(
@@ -721,6 +784,19 @@ export function useSettingsScreenDemoProvider({
     if (!validConcurrency(value.concurrency)) errors.concurrency = "invalid";
     if (matchingThresholdNumber(value.matchingPairThreshold) === undefined)
       errors.matchingPairThreshold = "invalid";
+    const backgroundInvalid = backgroundLoadInvalidFields(
+      backgroundLoadValuesFromDraft(value),
+    );
+    const backgroundFieldIDs = [
+      ...backgroundLoadQueueIDs.map(
+        (queue) => backgroundLoadQueueFieldIDs[queue],
+      ),
+      "subprocess_limit" as const,
+      "musicbrainz_self_hosted_concurrency" as const,
+    ];
+    for (const fieldID of backgroundFieldIDs)
+      if (backgroundInvalid[fieldID])
+        errors[backgroundLoadDraftField(fieldID)] = "invalid";
     if (
       providerDirty &&
       value.musicBrainzMode === "self-hosted" &&
@@ -740,16 +816,23 @@ export function useSettingsScreenDemoProvider({
       errors.musicBrainzDelay = copy.invalidDelay;
     setFieldErrors(errors);
     if (Object.keys(errors).length) {
+      const firstBackground = backgroundLoadTextFields.find(
+        (field) => errors[field],
+      );
       const first = errors.concurrency
         ? "concurrency"
-        : errors.matchingPairThreshold
-          ? "matchingThreshold"
-          : errors.musicBrainzMode
-            ? "musicBrainzMode"
-            : errors.musicBrainzURL
-              ? "musicBrainzURL"
-              : "musicBrainzDelay";
-      requestSettingsFocus(first);
+        : firstBackground
+          ? firstBackground
+          : errors.matchingPairThreshold
+            ? "matchingThreshold"
+            : errors.musicBrainzMode
+              ? "musicBrainzMode"
+              : errors.musicBrainzURL
+                ? "musicBrainzURL"
+                : "musicBrainzDelay";
+      const target = first as Parameters<typeof requestSettingsFocus>[0];
+      if (leavePrompt && firstBackground) leaveFocusTarget.current = target;
+      else requestSettingsFocus(target);
       const leaveMessages = {
         concurrency: "concurrencyMustBePositive",
         matchingThreshold: "matchingThresholdMustBeInRange",
@@ -757,7 +840,11 @@ export function useSettingsScreenDemoProvider({
         musicBrainzURL: "invalidMusicBrainzUrl",
         musicBrainzDelay: "invalidMusicBrainzDelay",
       } as const;
-      setLeaveValidation(leaveMessages[first]);
+      setLeaveValidation(
+        firstBackground
+          ? "backgroundLoadMustBeInRange"
+          : leaveMessages[first as keyof typeof leaveMessages],
+      );
     }
     return Object.keys(errors).length === 0;
   };
@@ -801,8 +888,16 @@ export function useSettingsScreenDemoProvider({
       requestSettingsFocus(field);
       return false;
     }
+    const backgroundNumbers = backgroundLoadNumbers(
+      backgroundLoadValuesFromDraft(merged),
+    );
+    if (!backgroundNumbers) return false;
+    const backgroundPatch = backgroundLoadDraftPatch(
+      backgroundLoadValues(backgroundNumbers),
+    );
     const baseline = {
       ...draftState.baseline,
+      ...backgroundPatch,
       concurrency,
       matchingPairThreshold,
       musicBrainzMode,
@@ -813,6 +908,7 @@ export function useSettingsScreenDemoProvider({
     };
     const value = {
       ...draftState.value,
+      ...backgroundPatch,
       concurrency,
       matchingPairThreshold,
       musicBrainzMode,
@@ -822,6 +918,7 @@ export function useSettingsScreenDemoProvider({
     };
     commitSettings({
       ...settings,
+      backgroundLoad: backgroundNumbers,
       concurrency,
       matchingPairThreshold,
       musicBrainzMode,
@@ -871,6 +968,56 @@ export function useSettingsScreenDemoProvider({
     setFieldErrors((current) => ({ ...current, concurrency: undefined }));
     clearConflictDismissal("concurrency");
     setNotice("saved");
+  };
+  const commitBackgroundLoad = (approval?: ValueReplacement) => {
+    const merged = mergeSettingsDraft(
+      draftState,
+      currentDraftValues,
+      backgroundLoadTextFields as SettingsDraftField[],
+    );
+    const values = backgroundLoadValuesFromDraft(merged);
+    const invalid = backgroundLoadInvalidFields(values);
+    const fieldIDs = [
+      ...backgroundLoadQueueIDs.map(
+        (queue) => backgroundLoadQueueFieldIDs[queue],
+      ),
+      "subprocess_limit" as const,
+      "musicbrainz_self_hosted_concurrency" as const,
+    ];
+    const invalidDraftFields = fieldIDs
+      .filter((field) => invalid[field])
+      .map((field) => backgroundLoadDraftField(field));
+    if (invalidDraftFields.length) {
+      setFieldErrors((current) => {
+        const next = { ...current };
+        for (const field of invalidDraftFields) next[field] = "invalid";
+        return next;
+      });
+      requestSettingsFocus(
+        invalidDraftFields[0] as Parameters<typeof requestSettingsFocus>[0],
+      );
+      return;
+    }
+    const numbers = backgroundLoadNumbers(values);
+    if (!numbers) return;
+    if (confirmValueConflict("backgroundLoad", approval)) return;
+    const patch = backgroundLoadDraftPatch(backgroundLoadValues(numbers));
+    commitSettings({
+      ...settings,
+      backgroundLoad: numbers,
+      runtimeSaved: true,
+    });
+    setDraftState((current) => ({
+      baseline: { ...current.baseline, ...patch },
+      value: { ...current.value, ...patch },
+    }));
+    setFieldErrors((current) => {
+      const next = { ...current };
+      for (const field of backgroundLoadTextFields) delete next[field];
+      return next;
+    });
+    clearConflictDismissal("backgroundLoad");
+    setNotice("backgroundLoadSaved");
   };
   const commitMatchingThreshold = (approval?: ValueReplacement) => {
     if (
@@ -1453,15 +1600,17 @@ export function useSettingsScreenDemoProvider({
       ? copy.saved
       : notice === "providerSaved"
         ? copy.providerSaved
-        : notice === "musicBrainzChecked"
-          ? settingsMessage(locale, "musicBrainzChecked")
-          : notice === "invalidProvider"
-            ? copy.invalidProvider
-            : notice === "pathOverlap"
-              ? copy.pathOverlap
-              : notice
-                ? copy[notice]
-                : "";
+        : notice === "backgroundLoadSaved"
+          ? settingsMessage(locale, "backgroundLoadSaved")
+          : notice === "musicBrainzChecked"
+            ? settingsMessage(locale, "musicBrainzChecked")
+            : notice === "invalidProvider"
+              ? copy.invalidProvider
+              : notice === "pathOverlap"
+                ? copy.pathOverlap
+                : notice
+                  ? copy[notice]
+                  : "";
 
   const notices: SettingsNoticeView[] = [];
   if (noticeText) notices.push({ key: "notice", text: noticeText });
@@ -1505,6 +1654,11 @@ export function useSettingsScreenDemoProvider({
   });
   const genreItems = settings.genresLoaded ? genreCatalog : [];
   const genreCount = genreItems.length;
+  const backgroundValues = backgroundLoadValuesFromDraft(draftState.value);
+  const backgroundInvalid = backgroundLoadInvalidFields(backgroundValues);
+  const backgroundDirty = backgroundLoadTextFields.some((field) =>
+    fieldDirty(field),
+  );
   const tabs: SettingsScreenTabsViewProps = {
     selectedKey: activeTab,
     onSelectionChange: selectTab,
@@ -1561,6 +1715,16 @@ export function useSettingsScreenDemoProvider({
         onChange: (publicationAutoCompleteAlbums) =>
           update({ publicationAutoCompleteAlbums }),
       },
+    },
+    backgroundLoad: {
+      locale,
+      values: backgroundValues,
+      invalid: backgroundInvalid,
+      dirty: backgroundDirty,
+      saveDisabled: false,
+      onChange: (field: BackgroundLoadFieldID, value: string) =>
+        updateDraft({ [backgroundLoadDraftField(field)]: value }),
+      onSave: () => commitBackgroundLoad(),
     },
     folders: {
       locale,
@@ -1767,6 +1931,8 @@ export function useSettingsScreenDemoProvider({
                     commitMatchingThreshold(valueReplacement);
                   } else if (valueReplacement?.group === "musicBrainz") {
                     commitProviders(valueReplacement);
+                  } else if (valueReplacement?.group === "backgroundLoad") {
+                    commitBackgroundLoad(valueReplacement);
                   } else if (
                     valueReplacement?.group === "toolsDirectory" &&
                     valueReplacement.opener

@@ -26,6 +26,8 @@ import type {
 import type {
   AbandonMatchingRecheckInputBody,
   ApplyManualLyricsInputBody,
+  BackgroundLoadSettings,
+  BackgroundLoadSettingsUpdate,
   BrowseDirectoriesBody,
   BrowseServerDirectoriesParams,
   CatalogBody,
@@ -11001,6 +11003,267 @@ export const useSetAcoustidApplicationKey = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getSetAcoustidApplicationKeyMutationOptions(options), queryClient);
+    }
+
+export type getBackgroundLoadSettingsResponse200 = {
+  data: BackgroundLoadSettings
+  status: 200
+}
+
+export type getBackgroundLoadSettingsResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type getBackgroundLoadSettingsResponseSuccess = (getBackgroundLoadSettingsResponse200) & {
+  headers: Headers;
+};
+export type getBackgroundLoadSettingsResponseError = (getBackgroundLoadSettingsResponseDefault) & {
+  headers: Headers;
+};
+
+export type getBackgroundLoadSettingsResponse = (getBackgroundLoadSettingsResponseSuccess | getBackgroundLoadSettingsResponseError)
+
+export const getGetBackgroundLoadSettingsUrl = () => {
+
+
+
+
+  return `/api/settings/background-load`
+}
+
+/**
+ * @summary Read background load limits
+ */
+export const getBackgroundLoadSettings = async ( options?: RequestInit): Promise<getBackgroundLoadSettingsResponse> => {
+
+  const res = await fetch(getGetBackgroundLoadSettingsUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getBackgroundLoadSettingsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getBackgroundLoadSettingsResponse
+}
+
+
+
+
+
+export const getGetBackgroundLoadSettingsQueryKey = () => {
+    return [
+    `/api/settings/background-load`
+    ] as const;
+    }
+
+
+export const getGetBackgroundLoadSettingsQueryOptions = <TData = Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError = ErrorModel>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetBackgroundLoadSettingsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getBackgroundLoadSettings>>> = ({ signal }) => getBackgroundLoadSettings({ signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetBackgroundLoadSettingsQueryResult = NonNullable<Awaited<ReturnType<typeof getBackgroundLoadSettings>>>
+export type GetBackgroundLoadSettingsQueryError = ErrorModel
+
+
+export function useGetBackgroundLoadSettings<TData = Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError = ErrorModel>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getBackgroundLoadSettings>>,
+          TError,
+          Awaited<ReturnType<typeof getBackgroundLoadSettings>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetBackgroundLoadSettings<TData = Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getBackgroundLoadSettings>>,
+          TError,
+          Awaited<ReturnType<typeof getBackgroundLoadSettings>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetBackgroundLoadSettings<TData = Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read background load limits
+ */
+
+export function useGetBackgroundLoadSettings<TData = Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBackgroundLoadSettings>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetBackgroundLoadSettingsQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type updateBackgroundLoadSettingsResponse200 = {
+  data: BackgroundLoadSettings
+  status: 200
+}
+
+export type updateBackgroundLoadSettingsResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type updateBackgroundLoadSettingsResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type updateBackgroundLoadSettingsResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type updateBackgroundLoadSettingsResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type updateBackgroundLoadSettingsResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type updateBackgroundLoadSettingsResponseSuccess = (updateBackgroundLoadSettingsResponse200) & {
+  headers: Headers;
+};
+export type updateBackgroundLoadSettingsResponseError = (updateBackgroundLoadSettingsResponse400 | updateBackgroundLoadSettingsResponse409 | updateBackgroundLoadSettingsResponse422 | updateBackgroundLoadSettingsResponse500 | updateBackgroundLoadSettingsResponse503) & {
+  headers: Headers;
+};
+
+export type updateBackgroundLoadSettingsResponse = (updateBackgroundLoadSettingsResponseSuccess | updateBackgroundLoadSettingsResponseError)
+
+export const getUpdateBackgroundLoadSettingsUrl = () => {
+
+
+
+
+  return `/api/settings/background-load`
+}
+
+/**
+ * @summary Apply background load limits without restart
+ */
+export const updateBackgroundLoadSettings = async (backgroundLoadSettingsUpdate: NonReadonly<BackgroundLoadSettingsUpdate>, options?: RequestInit): Promise<updateBackgroundLoadSettingsResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getUpdateBackgroundLoadSettingsUrl(),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(backgroundLoadSettingsUpdate)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: updateBackgroundLoadSettingsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as updateBackgroundLoadSettingsResponse
+}
+
+
+
+
+
+export const getUpdateBackgroundLoadSettingsMutationKey = () => ['updateBackgroundLoadSettings'] as const;
+
+export const getUpdateBackgroundLoadSettingsMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateBackgroundLoadSettings>>, TError,UpdateBackgroundLoadSettingsMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof updateBackgroundLoadSettings>>, TError,UpdateBackgroundLoadSettingsMutationVariables, TContext> => {
+
+const mutationKey = getUpdateBackgroundLoadSettingsMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateBackgroundLoadSettings>>, UpdateBackgroundLoadSettingsMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  updateBackgroundLoadSettings(data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateBackgroundLoadSettingsMutationResult = NonNullable<Awaited<ReturnType<typeof updateBackgroundLoadSettings>>>
+    export type UpdateBackgroundLoadSettingsMutationBody = NonReadonly<BackgroundLoadSettingsUpdate>
+    export type UpdateBackgroundLoadSettingsMutationError = ErrorModel
+    export type UpdateBackgroundLoadSettingsMutationVariables = {data: NonReadonly<BackgroundLoadSettingsUpdate>}
+
+    /**
+ * @summary Apply background load limits without restart
+ */
+export const useUpdateBackgroundLoadSettings = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateBackgroundLoadSettings>>, TError,UpdateBackgroundLoadSettingsMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof updateBackgroundLoadSettings>>,
+        TError,
+        UpdateBackgroundLoadSettingsMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUpdateBackgroundLoadSettingsMutationOptions(options), queryClient);
     }
 
 export type deleteGithubTokenResponse204 = {

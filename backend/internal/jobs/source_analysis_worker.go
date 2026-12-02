@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -58,10 +57,6 @@ type analysisWorkerSettings interface {
 	GetToolsDirectory(context.Context) (string, bool, error)
 }
 
-type sourceFileConcurrencyReader interface {
-	GetSourceFileConcurrency(context.Context) (int, error)
-}
-
 // pendingDispatcher admits the next queued batch for a source root after a
 // normalized analysis settles. The pending service owns the root-exclusive
 // admission; the worker only wakes it after a committed terminal settlement, so
@@ -89,147 +84,11 @@ type SourceAnalysisWorker struct {
 	preparer          service.SourceAnalysisPreparing
 	inputPreparer     service.SourceAnalysisInputPreparing
 	pendingDispatcher pendingDispatcher
-	fileLimiter       *sourceFileLimiter
-}
-
-// sourceFileLimiter is shared by all River deliveries handled by this worker.
-// Refresh updates the persisted limit without canceling already-admitted work.
-type sourceFileLimiter struct {
-	mu         sync.Mutex
-	refreshMu  sync.Mutex
-	readLimit  func(context.Context) (int, error)
-	active     int
-	limit      int
-	generation uint64
-	changed    chan struct{}
-}
-
-func (limiter *sourceFileLimiter) Refresh(ctx context.Context) error {
-	limiter.refreshMu.Lock()
-	defer limiter.refreshMu.Unlock()
-
-	limiter.mu.Lock()
-	limiter.generation++
-	generation := limiter.generation
-	limiter.mu.Unlock()
-
-	limit := 4
-	var err error
-	if limiter.readLimit != nil {
-		limit, err = limiter.readLimit(ctx)
-	}
-	if err != nil {
-		return err
-	}
-	if limit < 1 {
-		return fmt.Errorf("source file concurrency must be positive")
-	}
-
-	limiter.mu.Lock()
-	defer limiter.mu.Unlock()
-	if generation != limiter.generation {
-		return nil
-	}
-	if limiter.limit != limit {
-		limiter.limit = limit
-		limiter.signalLocked()
-	}
-	return nil
-}
-
-func (limiter *sourceFileLimiter) acquire(ctx context.Context) (func(), error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		limiter.mu.Lock()
-		if limiter.active < limiter.currentLimitLocked() {
-			limiter.active++
-			limiter.mu.Unlock()
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					limiter.mu.Lock()
-					limiter.active--
-					limiter.signalLocked()
-					limiter.mu.Unlock()
-				})
-			}, nil
-		}
-		limiter.ensureChangedLocked()
-		changed := limiter.changed
-		limiter.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-changed:
-		}
-	}
-}
-
-func (limiter *sourceFileLimiter) tryAcquire() (func(), bool) {
-	limiter.mu.Lock()
-	defer limiter.mu.Unlock()
-	if limiter.active >= limiter.currentLimitLocked() {
-		return nil, false
-	}
-	limiter.active++
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			limiter.mu.Lock()
-			limiter.active--
-			limiter.signalLocked()
-			limiter.mu.Unlock()
-		})
-	}, true
-}
-
-func (limiter *sourceFileLimiter) currentLimitLocked() int {
-	if limiter.limit < 1 {
-		return 4
-	}
-	return limiter.limit
-}
-
-func (limiter *sourceFileLimiter) ensureChangedLocked() {
-	if limiter.changed == nil {
-		limiter.changed = make(chan struct{})
-	}
-}
-
-func (limiter *sourceFileLimiter) signalLocked() {
-	limiter.ensureChangedLocked()
-	close(limiter.changed)
-	limiter.changed = make(chan struct{})
-}
-
-func (limiter *sourceFileLimiter) limitSnapshot() int {
-	limiter.mu.Lock()
-	defer limiter.mu.Unlock()
-	return limiter.currentLimitLocked()
-}
-
-func (limiter *sourceFileLimiter) changedSnapshot() <-chan struct{} {
-	limiter.mu.Lock()
-	defer limiter.mu.Unlock()
-	limiter.ensureChangedLocked()
-	return limiter.changed
 }
 
 func NewSourceAnalysisWorker(repository analysisWorkerRepository, operations *service.Operations, toolsDirectory service.ToolsDirectoryReader, runtimeSettings analysisWorkerSettings, platform settings.PlatformState) *SourceAnalysisWorker {
-	limiter := &sourceFileLimiter{readLimit: func(ctx context.Context) (int, error) {
-		if reader, ok := runtimeSettings.(sourceFileConcurrencyReader); ok {
-			limit, err := reader.GetSourceFileConcurrency(ctx)
-			if err != nil {
-				return 0, fmt.Errorf("read source file concurrency: %w", err)
-			}
-			return limit, nil
-		}
-		return 4, nil
-	}}
 	return &SourceAnalysisWorker{repository: repository, operations: operations, toolsDirectory: toolsDirectory,
-		runtimeSettings: runtimeSettings, platform: platform, fileLimiter: limiter}
+		runtimeSettings: runtimeSettings, platform: platform}
 }
 
 // WithPreparer makes the step engine replaceable in deterministic worker tests.
@@ -249,12 +108,6 @@ func (worker *SourceAnalysisWorker) WithInputPreparer(preparer service.SourceAna
 // client.
 func (worker *SourceAnalysisWorker) SetPendingDispatcher(dispatcher pendingDispatcher) {
 	worker.pendingDispatcher = dispatcher
-}
-
-// RefreshSourceFileConcurrency rereads the configured limit and wakes active
-// delivery schedulers so they can admit work using the updated capacity.
-func (worker *SourceAnalysisWorker) RefreshSourceFileConcurrency(ctx context.Context) error {
-	return worker.fileLimiter.Refresh(ctx)
 }
 
 func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[service.SourceAnalysisJobArgs]) error {
@@ -315,19 +168,6 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 			return worker.terminalFailure(ctx, operation, job.ID, service.SourceAnalysisStageQueued, analysisSafeNotReady)
 		}
 	}
-	if err := worker.fileLimiter.Refresh(ctx); err != nil {
-		return fmt.Errorf("refresh source file concurrency: %w", err)
-	}
-	reservation, reserved := worker.fileLimiter.tryAcquire()
-	if !reserved {
-		return river.JobSnooze(time.Second)
-	}
-	reservationTransferred := false
-	defer func() {
-		if !reservationTransferred {
-			reservation()
-		}
-	}()
 	admittedOperation := operation
 	operation, selections, _, err := worker.repository.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, worker.platform.Platform.GOOS, worker.platform.Platform.GOARCH)
 	if err != nil {
@@ -357,127 +197,33 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 		}
 		return err
 	}
-	if len(executions) == 0 {
+	executions, err = sourceAnalysisExecutionGroup(executions)
+	if err != nil {
 		return worker.terminalFailure(ctx, operation, job.ID, service.SourceAnalysisStageQueued, analysisSafeInvalidInput)
 	}
+	groupErr := worker.runWorkGroup(ctx, operation, snapshot, job.ID, executions)
 	var singleFailure *sourceAnalysisStepFailure
-	groups := groupSourceAnalysisExecutions(executions)
-	groupErrors, fatalErr := runSourceAnalysisGroups(ctx, worker.fileLimiter, reservation, len(groups), func(groupCtx context.Context, index int) error {
-		return worker.runWorkGroup(groupCtx, operation, snapshot, job.ID, groups[index])
-	})
-	reservationTransferred = true
-	// Every group has exited and released its limiter hold before delivery
-	// recovery can clear the durable work holds.
-	if fatalErr != nil {
-		if errors.Is(fatalErr, service.ErrSourceAnalysisInputChanged) {
+	if groupErr != nil {
+		if errors.Is(groupErr, service.ErrSourceAnalysisInputChanged) {
 			return worker.settleDelivery(ctx, operation, job.ID, "failed", service.SourceAnalysisStageApplying, "The source file changed. Start a new analysis.")
 		}
-		if errors.Is(fatalErr, context.Canceled) || errors.Is(fatalErr, context.DeadlineExceeded) {
-			return fatalErr
+		if errors.Is(groupErr, context.Canceled) || errors.Is(groupErr, context.DeadlineExceeded) {
+			return groupErr
 		}
-		if errors.Is(fatalErr, persistence.ErrSourceAnalysisStale) {
+		if errors.Is(groupErr, persistence.ErrSourceAnalysisStale) {
 			return worker.recoverStaleDelivery(ctx, operation, delivery)
 		}
-		return fatalErr
-	}
-	for index, err := range groupErrors {
-		if err != nil {
-			var stepFailure *sourceAnalysisStepFailure
-			if !errors.As(err, &stepFailure) {
-				continue
-			}
-			if singleFailure == nil {
-				singleFailure = stepFailure
-			}
-			slog.Warn("source analysis work delivery failed", "operation", operation.ID, "work", groups[index][0].Work.ID, "cause", err)
+		if !errors.As(groupErr, &singleFailure) {
+			return groupErr
 		}
-		worker.operations.Notify(operation.ID)
+		slog.Warn("source analysis work delivery failed", "operation", operation.ID, "work", executions[0].Work.ID, "cause", groupErr)
 	}
+	worker.operations.Notify(operation.ID)
 	state, safeError := "succeeded", ""
 	if singleFailure != nil {
 		state, safeError = "failed", singleFailure.safeError
 	}
 	return worker.settleDelivery(ctx, operation, job.ID, state, service.SourceAnalysisStageApplying, safeError)
-}
-
-// runSourceAnalysisGroups is a demand-driven scheduler. Only admitted groups
-// have goroutines; each group owns exactly one limiter permit until it exits.
-func runSourceAnalysisGroups(ctx context.Context, limiter *sourceFileLimiter, reservation func(), count int, run func(context.Context, int) error) ([]error, error) {
-	type groupResult struct {
-		index int
-		err   error
-	}
-	results := make(chan groupResult, count)
-	groupCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errs := make([]error, count)
-	firstReservation := reservation
-	next, active := 0, 0
-	var fatal error
-	for next < count || active > 0 {
-		if fatal != nil && active == 0 {
-			break
-		}
-		capacityChanged := limiter.changedSnapshot()
-		for fatal == nil && next < count {
-			release := firstReservation
-			if release != nil {
-				firstReservation = nil
-			} else {
-				var ok bool
-				release, ok = limiter.tryAcquire()
-				if !ok {
-					break
-				}
-			}
-			index := next
-			next++
-			active++
-			go func() {
-				// Release the permit before publishing the outcome so the
-				// scheduler never observes a completed group while its limiter
-				// hold is still active. The deferred release keeps the panic
-				// path leak-free and is idempotent through the limiter's
-				// sync.Once, so the explicit release is never double-counted.
-				defer release()
-				err := run(groupCtx, index)
-				release()
-				results <- groupResult{index: index, err: err}
-			}()
-		}
-		if active == 0 && next == count {
-			break
-		}
-		select {
-		case result := <-results:
-			active--
-			errs[result.index] = result.err
-			if result.err != nil {
-				var stepFailure *sourceAnalysisStepFailure
-				if errors.Is(result.err, context.Canceled) || errors.Is(result.err, context.DeadlineExceeded) || errors.Is(result.err, persistence.ErrSourceAnalysisStale) || !errors.As(result.err, &stepFailure) {
-					if fatal == nil {
-						fatal = result.err
-						cancel()
-					}
-				}
-			}
-		case <-capacityChanged:
-		case <-groupCtx.Done():
-			if fatal == nil {
-				fatal = groupCtx.Err()
-			}
-			cancel()
-			for active > 0 {
-				result := <-results
-				active--
-				errs[result.index] = result.err
-			}
-		}
-	}
-	if firstReservation != nil {
-		firstReservation()
-	}
-	return errs, fatal
 }
 
 func (worker *SourceAnalysisWorker) recoverStaleDelivery(ctx context.Context, operation *persistence.Operation, delivery persistence.SourceAnalysisOperationDelivery) error {
@@ -867,25 +613,27 @@ func (worker *SourceAnalysisWorker) applyPreparedStep(ctx context.Context, opera
 	return nil, nil
 }
 
-func groupSourceAnalysisExecutions(executions []persistence.SourceAnalysisExecution) [][]persistence.SourceAnalysisExecution {
-	byWork := make(map[uuid.UUID][]persistence.SourceAnalysisExecution)
-	for _, execution := range executions {
-		byWork[execution.Work.ID] = append(byWork[execution.Work.ID], execution)
+// sourceAnalysisExecutionGroup verifies that one delivery owns exactly one
+// file's execution triples and orders its steps for claim and apply. Batch
+// snapshots pin one work item and single-step deliveries pin one target work,
+// so a delivery that spans more than one work is inconsistent and must not run.
+func sourceAnalysisExecutionGroup(executions []persistence.SourceAnalysisExecution) ([]persistence.SourceAnalysisExecution, error) {
+	if len(executions) == 0 {
+		return nil, fmt.Errorf("source analysis delivery has no executions")
 	}
-	ids := make([]uuid.UUID, 0, len(byWork))
-	for id := range byWork {
-		ids = append(ids, id)
+	workID := executions[0].Work.ID
+	if workID == uuid.Nil {
+		return nil, fmt.Errorf("source analysis delivery has no work identity")
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i].String() < ids[j].String() })
-	groups := make([][]persistence.SourceAnalysisExecution, 0, len(ids))
-	for _, id := range ids {
-		group := byWork[id]
-		sort.Slice(group, func(i, j int) bool {
-			return stepOrder(persistence.SourceStepName(group[i].Step.Step)) < stepOrder(persistence.SourceStepName(group[j].Step.Step))
-		})
-		groups = append(groups, group)
+	for _, execution := range executions[1:] {
+		if execution.Work.ID != workID {
+			return nil, fmt.Errorf("source analysis delivery spans multiple work items")
+		}
 	}
-	return groups
+	sort.Slice(executions, func(i, j int) bool {
+		return stepOrder(persistence.SourceStepName(executions[i].Step.Step)) < stepOrder(persistence.SourceStepName(executions[j].Step.Step))
+	})
+	return executions, nil
 }
 
 func stepOrder(step persistence.SourceStepName) int {

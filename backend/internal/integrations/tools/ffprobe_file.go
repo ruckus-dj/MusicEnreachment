@@ -284,6 +284,11 @@ func (p *FFProbe) runFileTechnical(parent context.Context, handle *os.File, args
 type technicalProcessStarter func(context.Context, string, []string) (technicalProcess, error)
 
 func (p *FFProbe) runTechnical(parent context.Context, args []string, start technicalProcessStarter) ([]byte, error) {
+	release, err := p.runner.acquire(parent)
+	if err != nil {
+		return nil, fmt.Errorf("ffprobe did not start: %w", err)
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(parent, p.timeout)
 	defer cancel()
 	process, err := start(ctx, p.executable, args)

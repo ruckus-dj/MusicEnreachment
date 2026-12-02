@@ -45,11 +45,11 @@ func PrepareWithWorkers(ctx context.Context, databaseURL string, database *sql.D
 	return PrepareWithWorkersAndCapacity(ctx, databaseURL, database, register, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 1}, periodicJobs...)
 }
 
-// WorkerCapacity configures the consumer counts read from settings at startup.
-// Request and file limits are additionally enforced where the work is done.
+// WorkerCapacity holds the effective limits loaded before River starts.
 type WorkerCapacity struct {
 	SourceAnalysis        int
 	MusicBrainzSelfHosted int
+	QueueWorkers          map[string]int
 }
 
 func PrepareWithWorkersAndCapacity(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), capacity WorkerCapacity, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
@@ -59,63 +59,24 @@ func PrepareWithWorkersAndCapacity(ctx context.Context, databaseURL string, data
 	if capacity.MusicBrainzSelfHosted < 1 {
 		return nil, nil, fmt.Errorf("self-hosted MusicBrainz concurrency must be positive")
 	}
-	return prepareWithWorkers(ctx, databaseURL, database, register, capacity, periodicJobs...)
+	return PrepareWithWorkerLimits(ctx, databaseURL, database, register, NewQueueWorkerLimits(capacity), periodicJobs...)
 }
 
-// StartAnalysisConsumer starts an additional River client consuming only the
-// source-analysis queue. Each client has an independent River worker limit;
-// callers share the same durable worker registration and admission authority.
-func StartAnalysisConsumer(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), maxWorkers int) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
-	return StartAnalysisConsumerWithLifetime(ctx, ctx, databaseURL, database, register, maxWorkers)
-}
-
-// StartAnalysisConsumerWithLifetime bounds setup by startCtx while keeping a
-// successfully started client's lifetime attached to lifetimeCtx.
-func StartAnalysisConsumerWithLifetime(startCtx, lifetimeCtx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), maxWorkers int) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
-	if maxWorkers < 1 || maxWorkers > 10000 {
-		return nil, nil, fmt.Errorf("source analysis consumer capacity must be between 1 and 10000")
-	}
-	if database == nil {
-		return nil, nil, fmt.Errorf("start River analysis consumer: database pool is required")
-	}
-	listenerConfig, err := newListenerConfig(databaseURL)
-	if err != nil {
-		return nil, nil, err
-	}
-	listenerPool, err := pgxpool.NewWithConfig(startCtx, listenerConfig)
-	if err != nil {
-		return nil, nil, fmt.Errorf("create River analysis listener pool: %w", err)
-	}
-	workers := river.NewWorkers()
-	river.AddWorker(workers, &bootstrapWorker{})
-	if register != nil {
-		register(workers)
-	}
-	driver := riverdatabasesql.NewWithPgxListener(database, listenerPool)
-	client, err := river.NewClient(driver, &river.Config{
-		Workers: workers,
-		Queues:  map[string]river.QueueConfig{service.SourceAnalysisQueue: {MaxWorkers: maxWorkers}},
-		// This partial worker registry does not own infrastructure periodic jobs.
-		LeaderElectionDisabled: true,
-	})
-	if err != nil {
-		listenerPool.Close()
-		return nil, nil, fmt.Errorf("create River analysis consumer: %w", err)
-	}
-	if err := startCtx.Err(); err != nil {
-		listenerPool.Close()
-		return nil, nil, fmt.Errorf("start River analysis consumer: %w", err)
-	}
-	if err := client.Start(lifetimeCtx); err != nil {
-		listenerPool.Close()
-		return nil, nil, fmt.Errorf("start River analysis consumer: %w", err)
-	}
-	return client, listenerPool, nil
-}
-
-func prepareWithWorkers(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), capacity WorkerCapacity, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
+// PrepareWithWorkerLimits uses a single unstarted client with live queue
+// admission limits. The limits must be loaded before starting the client.
+func PrepareWithWorkerLimits(
+	ctx context.Context,
+	databaseURL string,
+	database *sql.DB,
+	register func(*river.Workers),
+	limits *QueueWorkerLimits,
+	periodicJobs ...*river.PeriodicJob,
+) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
 	if database == nil {
 		return nil, nil, fmt.Errorf("start River: database pool is required")
+	}
+	if limits == nil {
+		return nil, nil, fmt.Errorf("start River: worker limits are required")
 	}
 	listenerConfig, err := newListenerConfig(databaseURL)
 	if err != nil {
@@ -125,8 +86,8 @@ func prepareWithWorkers(ctx context.Context, databaseURL string, database *sql.D
 	if err != nil {
 		return nil, nil, fmt.Errorf("create River listener pool: %w", err)
 	}
-	driver := riverdatabasesql.NewWithPgxListener(database, listenerPool)
-	migrator, err := rivermigrate.New(driver, nil)
+	sqlDriver := riverdatabasesql.NewWithPgxListener(database, listenerPool)
+	migrator, err := rivermigrate.New(sqlDriver, nil)
 	if err != nil {
 		listenerPool.Close()
 		return nil, nil, fmt.Errorf("create River migrator: %w", err)
@@ -155,12 +116,17 @@ func prepareWithWorkers(ctx context.Context, databaseURL string, database *sql.D
 		service.LibraryArtistPhotoQueue:         {MaxWorkers: 2},
 		service.LibraryReleaseCoversQueue:       {MaxWorkers: 1},
 		service.ProviderFetchQueue:              {MaxWorkers: 1},
-		service.MusicBrainzSelfHostedFetchQueue: {MaxWorkers: capacity.MusicBrainzSelfHosted},
+		service.MusicBrainzSelfHostedFetchQueue: {MaxWorkers: 1},
 		service.AcoustIDFetchQueue:              {MaxWorkers: 1},
 		service.ToolsOperationQueue:             {MaxWorkers: 1},
-		service.SourceAnalysisQueue:             {MaxWorkers: capacity.SourceAnalysis},
+		service.SourceAnalysisQueue:             {MaxWorkers: 1},
 	}
-	client, err := river.NewClient(driver, &river.Config{
+	if err := limits.configureQueues(queues); err != nil {
+		listenerPool.Close()
+		return nil, nil, err
+	}
+	driver := &queueCapacityDriver{Driver: sqlDriver, limits: limits}
+	client, err := river.NewClient[*sql.Tx](driver, &river.Config{
 		Workers:      workers,
 		Queues:       queues,
 		Middleware:   []rivertype.Middleware{requireConfiguredQueue(queues)},

@@ -267,11 +267,11 @@ func TestSourceFileConcurrencyObserverRunsAfterCommitForBothUpdatePaths(t *testi
 	store := newMemoryStore()
 	registry := settings.New(store, nil)
 	wakeups := 0
-	registry.WithConcurrencyObserver(func() {
+	registry.WithConcurrencyObserver(func(applied int) {
 		wakeups++
 		value, err := registry.GetSourceFileConcurrency(ctx)
-		if err != nil || value != 6 {
-			t.Errorf("observer saw concurrency %d, %v; want committed value 6", value, err)
+		if err != nil || value != 6 || applied != value {
+			t.Errorf("observer applied %d, saw concurrency %d, %v; want committed value 6", applied, value, err)
 		}
 	})
 
@@ -287,6 +287,22 @@ func TestSourceFileConcurrencyObserverRunsAfterCommitForBothUpdatePaths(t *testi
 	}
 	if wakeups != 2 {
 		t.Fatalf("setter wakeups = %d, want 2", wakeups)
+	}
+}
+
+func TestLoadSourceFileConcurrencyClampsUnboundedSavedValue(t *testing.T) {
+	t.Parallel()
+
+	store := newMemoryStore()
+	store.data[settings.SourceFileConcurrencyKey] = "64"
+	registry := settings.New(store, nil)
+	limit, clamped, err := registry.LoadSourceFileConcurrency(t.Context())
+	if err != nil || limit != settings.MaxBackgroundWorkers || !clamped {
+		t.Fatalf("loaded limit = %d, clamped = %t, err = %v", limit, clamped, err)
+	}
+	saved, err := registry.GetSourceFileConcurrency(t.Context())
+	if err != nil || saved != limit {
+		t.Fatalf("saved limit = %d, err = %v; want %d", saved, err, limit)
 	}
 }
 

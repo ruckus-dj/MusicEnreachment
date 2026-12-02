@@ -27,11 +27,10 @@ const english = {
     "M4A keeps AAC and ALAC without transcoding; other lossless formats are encoded to ALAC, and other lossy formats to AAC.",
   concurrentFiles: "Concurrent files",
   concurrencyHelp:
-    "A positive whole number of files to process at once. The value must be represented exactly in the browser.",
-  concurrencyInvalid:
-    "Enter a positive whole number that can be represented exactly in the browser.",
-  concurrencyDirty: "Concurrency has an unsaved change.",
-  saveConcurrency: "Save concurrency",
+    "Whole number from 1 to 32. Sets the source analysis worker limit; analysis steps within a file still run in parallel.",
+  concurrencyInvalid: "Enter a whole number from 1 to 32.",
+  concurrencyDirty: "Analysis concurrency has an unsaved change.",
+  saveConcurrency: "Save analysis concurrency",
   matchingThreshold: "Matching threshold",
   matchingThresholdHint:
     "Each file → position pair in an automatic layout must reach at least this score. Enter a number from 0 to 1; the default is 0.70.",
@@ -85,11 +84,10 @@ const russian: SettingsGeneralCopy = {
     "M4A сохраняет AAC и ALAC без перекодирования; другие lossless кодируются в ALAC, другие lossy — в AAC с потерями.",
   concurrentFiles: "Одновременные файлы",
   concurrencyHelp:
-    "Положительное целое число файлов, обрабатываемых одновременно. Значение должно точно представляться в браузере.",
-  concurrencyInvalid:
-    "Введите положительное целое число, точно представимое в браузере.",
-  concurrencyDirty: "Есть несохранённое изменение параллельности.",
-  saveConcurrency: "Сохранить параллельность",
+    "Целое число от 1 до 32. Задаёт лимит воркеров анализа источников; шаги анализа внутри файла по-прежнему выполняются параллельно.",
+  concurrencyInvalid: "Введите целое число от 1 до 32.",
+  concurrencyDirty: "Есть несохранённое изменение параллельности анализа.",
+  saveConcurrency: "Сохранить параллельность анализа",
   matchingThreshold: "Порог сопоставления",
   matchingThresholdHint:
     "Каждая пара «файл → позиция» в автоматической раскладке должна набрать не меньше этого значения. Введите число от 0 до 1; значение по умолчанию — 0.70.",

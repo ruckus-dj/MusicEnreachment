@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -48,12 +47,6 @@ type riverAdmissionClient interface {
 }
 
 type riverClientSlot struct{ riverAdmissionClient }
-
-type analysisConsumerHandle struct {
-	client       *river.Client[*sql.Tx]
-	listenerPool interface{ Close() }
-	closeOnce    sync.Once
-}
 
 type incomingMatchingReconcileDispatcher struct {
 	repository      *persistence.SourceInventoryRepository
@@ -96,15 +89,6 @@ func (dispatcher incomingMatchingReconcileDispatcher) DispatchPendingMatchingRec
 
 func (dispatcher incomingMatchingReconcileDispatcher) dispatchNew(ctx context.Context) error {
 	return dispatcher.repository.DispatchNewMatchingReconciliations(ctx, dispatcher.river)
-}
-
-func (consumer *analysisConsumerHandle) Stop(ctx context.Context) error {
-	err := consumer.client.Stop(ctx)
-	if err == nil {
-		<-consumer.client.Stopped()
-		consumer.closeOnce.Do(consumer.listenerPool.Close)
-	}
-	return err
 }
 
 // scanWorkerRepository joins the two repositories a scan worker reads: the
@@ -194,14 +178,22 @@ func Run(ctx context.Context, config Config) error {
 	if err := registry.LoadLogLevel(ctx); err != nil {
 		return fmt.Errorf("load runtime log level: %w", err)
 	}
-	selfHostedConcurrency, err := registry.GetMusicBrainzSelfHostedConcurrency(ctx)
+	load, err := registry.ReadBackgroundLoadSettings(ctx)
 	if err != nil {
-		return fmt.Errorf("load self-hosted MusicBrainz request capacity: %w", err)
+		return fmt.Errorf("read background load limits: %w", err)
+	}
+	tools.SetHeavySubprocessLimit(load.SubprocessLimit)
+	sourceFileConcurrency, concurrencyClamped, err := registry.LoadSourceFileConcurrency(ctx)
+	if err != nil {
+		return fmt.Errorf("read source file concurrency: %w", err)
+	}
+	if concurrencyClamped {
+		logger.WarnContext(ctx, "reduced saved source file concurrency to the supported maximum", "limit", sourceFileConcurrency)
 	}
 	publicationCoordinator := publication.NewCoordinator()
 	outputReset := service.NewOutputReset(setupManagerRepository, settings.NewResetFilesystem(), []string{"analysis", "publication", "checks", "media"}).WithPublicationCoordinator(publicationCoordinator)
 	musicBrainzGate := musicbrainz.NewPublicRateGate()
-	selfHostedPool := providerpool.New(selfHostedConcurrency, 0)
+	selfHostedPool := providerpool.New(load.MusicBrainzSelfHostedConcurrency, 0)
 	governedHTTPClient := musicbrainz.NewGovernedHTTPClientWithSelfHostedPool(musicBrainzGate, selfHostedPool)
 	connectivityChecker := musicbrainz.NewClientWithHTTPClient(governedHTTPClient)
 	acoustIDHTTPClient := &http.Client{Transport: acoustid.NewPublicTransport(nil), Timeout: acoustid.RequestTimeout}
@@ -385,8 +377,7 @@ func Run(ctx context.Context, config Config) error {
 		// A queued scan is always registered so a no-longer-readable root can
 		// fail with a safe reason instead of staying queued forever.
 		river.AddWorker(workers, scanWorker)
-		// A queued analysis is registered for the same reason; queue concurrency
-		// is initialized from the source-file setting and bounded live by worker.
+		// A queued analysis is registered for the same reason.
 		river.AddWorker(workers, analysisWorker)
 		river.AddWorker(workers, artifactCleanupWorker)
 		registerPublicationSourceCleanupWorkers(workers, publicationSourceCleanupWorkers)
@@ -418,11 +409,19 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, libraryArtworkDispatchWorker)
 		river.AddWorker(workers, jobs.NewCleanupWorker(setupManagerRepository))
 	}
-	// Keep exactly one base analysis slot on the main client. Additional River
-	// clients are provisioned only for actual queued/running demand.
-	capacity := jobs.WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: selfHostedConcurrency}
-	riverClient, riverListenerPool, err := jobs.PrepareWithWorkersAndCapacity(
-		ctx, config.DatabaseURL, sqldb, registerWorkers, capacity,
+	queueLimits := jobs.NewQueueWorkerLimits(jobs.WorkerCapacity{
+		SourceAnalysis:        sourceFileConcurrency,
+		MusicBrainzSelfHosted: load.MusicBrainzSelfHostedConcurrency,
+		QueueWorkers:          load.QueueWorkers,
+	})
+	registry.WithConcurrencyObserver(queueLimits.SetSourceAnalysis)
+	registry.SetBackgroundLoadObserver(func(next settings.BackgroundLoadSettings) {
+		tools.SetHeavySubprocessLimit(next.SubprocessLimit)
+		selfHostedPool.SetLimit(next.MusicBrainzSelfHostedConcurrency)
+		queueLimits.ApplyBackgroundLoad(next.QueueWorkers, next.MusicBrainzSelfHostedConcurrency)
+	})
+	riverClient, riverListenerPool, err := jobs.PrepareWithWorkerLimits(
+		ctx, config.DatabaseURL, sqldb, registerWorkers, queueLimits,
 		jobs.NewCleanupPeriodicJob(),
 		jobs.NewIncomingMatchingReconcileDispatchPeriodicJob(),
 		jobs.NewSourceAnalysisPendingDispatchPeriodicJob(),
@@ -489,6 +488,7 @@ func Run(ctx context.Context, config Config) error {
 		defer cancel()
 		_ = riverClient.Stop(shutdown)
 	}()
+	defer jobs.StartQueueWorkerWakeups(ctx, riverClient, queueLimits, logger)()
 	// Eligible staged artifacts are drained through the same fenced cleanup
 	// deliveries as the explicit endpoint. One bounded batch is admitted at
 	// startup and after each interval; failures are logged so maintenance can
@@ -520,82 +520,6 @@ func Run(ctx context.Context, config Config) error {
 			}
 		}
 	}()
-	consumerLifetimeContext, cancelConsumerLifetime := context.WithCancel(ctx)
-	defer cancelConsumerLifetime()
-	consumerPool, err := jobs.NewAnalysisConsumerPool(capacity.SourceAnalysis, func(startCtx context.Context, capacity int) (jobs.AnalysisConsumer, error) {
-		// Consumer clients live for the application lifetime, not for the
-		// controller reconciliation that happened to create them.
-		client, listenerPool, startErr := jobs.StartAnalysisConsumerWithLifetime(startCtx, consumerLifetimeContext, config.DatabaseURL, sqldb, registerWorkers, capacity)
-		if startErr != nil {
-			return nil, startErr
-		}
-		return &analysisConsumerHandle{client: client, listenerPool: listenerPool}, nil
-	})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := consumerPool.Stop(shutdown); err != nil {
-			logger.Warn("stop additional River analysis consumers", "error", err)
-		}
-	}()
-	registry.WithConcurrencyObserver(func() {
-		if err := analysisWorker.RefreshSourceFileConcurrency(ctx); err != nil {
-			logger.Warn("refresh source file concurrency after settings update", "error", err)
-		}
-		consumerPool.Wake()
-	})
-	consumerContext, stopConsumerMonitor := context.WithCancel(ctx)
-	consumerMonitorDone := make(chan struct{})
-	defer func() {
-		stopConsumerMonitor()
-		<-consumerMonitorDone
-	}()
-	consumerPool.Wake()
-	go func() {
-		defer close(consumerMonitorDone)
-		// This timer reconciles queue demand as jobs arrive. Settings changes use
-		// the post-commit observer for immediate wakeups rather than polling.
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-consumerContext.Done():
-				return
-			case <-consumerPool.Wakeups():
-			case <-ticker.C:
-			}
-			generation := consumerPool.Generation()
-			controllerContext, cancelController := context.WithCancel(consumerContext)
-			if refreshErr := analysisWorker.RefreshSourceFileConcurrency(controllerContext); refreshErr != nil {
-				cancelController()
-				logger.Warn("refresh source file concurrency for River consumers", "error", refreshErr)
-				continue
-			}
-			limit, readErr := registry.GetSourceFileConcurrency(controllerContext)
-			if readErr != nil {
-				cancelController()
-				logger.Warn("read source file concurrency for River consumers", "error", readErr)
-				continue
-			}
-			demand := 0
-			if limit > capacity.SourceAnalysis {
-				demand, readErr = setupManagerRepository.RiverQueueDemand(controllerContext, service.SourceAnalysisQueue, limit)
-				if readErr != nil {
-					cancelController()
-					logger.Warn("read source analysis queue demand", "error", readErr)
-					continue
-				}
-			}
-			// Reconcile even at base capacity so supplemental consumers retire.
-			if reconcileErr := consumerPool.SetDemandForGeneration(controllerContext, generation, limit, demand); reconcileErr != nil {
-				logger.Warn("reconcile River analysis consumers", "error", reconcileErr)
-			}
-			cancelController()
-		}
-	}()
 	toolCatalog := service.NewCatalogService(catalog, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	})
@@ -618,7 +542,7 @@ func Run(ctx context.Context, config Config) error {
 	router.Get("/health/live", api.Liveness)
 	router.Get("/health/ready", api.Readiness(sqldb, platform))
 	router.Mount("/api", api.HandlerWithDependencies(api.Dependencies{
-		Setup: setup, ProviderFactory: providerFactory, Catalog: toolCatalog, InstallOperations: installOperations,
+		Setup: setup, BackgroundLoad: registry, ProviderFactory: providerFactory, Catalog: toolCatalog, InstallOperations: installOperations,
 		Installations: installations, MoveTools: moveTools, Operations: apiOperations,
 		SourceRoots: sourceRoots, SourceLocations: sourceLocations, SourceScan: sourceScan,
 		SourceAnalysis: sourceAnalysis, SourceLocationDetails: sourceLocationDetails,

@@ -13,6 +13,11 @@ type CommandRunner interface {
 type SystemRunner struct{}
 
 func (SystemRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	release, err := defaultHeavySubprocessRunner.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
 

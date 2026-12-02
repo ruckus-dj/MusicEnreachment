@@ -195,11 +195,16 @@ import {
   fixturePublicationDestination,
   type PublicationDestination,
 } from "./providers/publication/publicationOutput";
+import {
+  readDemoWorkerLimits,
+  writeDemoWorkerLimits,
+} from "./providers/settings/backgroundLoadDemoStorage";
 import { defaultPublicationTemplate } from "./providers/settings/publicationTemplateDemo";
 import {
   DemoSettingsBinder,
   initialDemoSettings,
 } from "./providers/settings/SettingsScreen";
+import { getSettingsDraftStorage } from "./providers/settings/settingsDraft";
 import { DemoMeloTroveSetupBinder } from "./providers/setup/SetupScreen";
 import {
   getSetupDraftStorage,
@@ -284,9 +289,10 @@ function useDemoMeloTroveState(
   const [initialSetupDraft] = useState<SetupDraftSnapshot | null>(() =>
     readSetupDraft(getSetupDraftStorage()),
   );
-  const [initialSetupSettings] = useState(() =>
-    restoreSetupSettings(initialDemoSettings, initialSetupDraft),
-  );
+  const [initialSetupSettings] = useState(() => ({
+    ...restoreSetupSettings(initialDemoSettings, initialSetupDraft),
+    ...readDemoWorkerLimits(getSettingsDraftStorage()),
+  }));
   const setupDraftRef = useRef<SetupDraftSnapshot | null>(initialSetupDraft);
   const [storedSetupStep, setStoredSetupStep] = useState(
     () => initialSetupDraft?.step ?? 0,
@@ -312,6 +318,13 @@ function useDemoMeloTroveState(
     retryMove: retryToolMove,
     dismissMove: dismissToolMove,
   } = useSetupToolDownloadsDemoProvider(initialSetupSettings);
+  const { backgroundLoad, concurrency } = settings;
+  useEffect(() => {
+    writeDemoWorkerLimits(getSettingsDraftStorage(), {
+      backgroundLoad,
+      concurrency,
+    });
+  }, [backgroundLoad, concurrency]);
   const musicBrainzBaseURL = demoMusicBrainzBaseURL(settings);
   const publicationDestination: PublicationDestination = {
     outputDirectory:

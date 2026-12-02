@@ -1,0 +1,122 @@
+package jobs
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
+)
+
+// QueueWorkerLimits is consumed by one River client in this process. It changes
+// the number of jobs claimed, not how many already-claimed jobs may finish.
+type QueueWorkerLimits struct {
+	sourceAnalysis atomic.Int32
+	background     atomic.Pointer[map[string]int]
+	backlogged     map[string]*atomic.Bool
+}
+
+func NewQueueWorkerLimits(capacity WorkerCapacity) *QueueWorkerLimits {
+	limits := &QueueWorkerLimits{backlogged: make(map[string]*atomic.Bool)}
+	limits.SetSourceAnalysis(capacity.SourceAnalysis)
+	limits.ApplyBackgroundLoad(capacity.QueueWorkers, capacity.MusicBrainzSelfHosted)
+	for queue := range *limits.background.Load() {
+		limits.backlogged[queue] = new(atomic.Bool)
+	}
+	limits.backlogged[service.SourceAnalysisQueue] = new(atomic.Bool)
+	return limits
+}
+
+func (l *QueueWorkerLimits) SetSourceAnalysis(limit int) {
+	l.sourceAnalysis.Store(int32(limit))
+}
+
+func (l *QueueWorkerLimits) ApplyBackgroundLoad(queueWorkers map[string]int, selfHosted int) {
+	limits := settings.DefaultBackgroundLoadSettings().QueueWorkers
+	for queue := range limits {
+		if value, ok := queueWorkers[queue]; ok {
+			limits[queue] = value
+		}
+	}
+	limits[service.MusicBrainzSelfHostedFetchQueue] = selfHosted
+	l.background.Store(&limits)
+}
+
+func (l *QueueWorkerLimits) limit(queue string) (int, bool) {
+	if queue == service.SourceAnalysisQueue {
+		return int(l.sourceAnalysis.Load()), true
+	}
+	limit, ok := (*l.background.Load())[queue]
+	return limit, ok
+}
+
+func (l *QueueWorkerLimits) configureQueues(queues map[string]river.QueueConfig) error {
+	setCeiling := func(queue string, limit int) error {
+		config, exists := queues[queue]
+		if !exists || limit < 1 || limit > settings.MaxBackgroundWorkers {
+			return fmt.Errorf("invalid worker limit %d for queue %q", limit, queue)
+		}
+		config.MaxWorkers = settings.MaxBackgroundWorkers
+		queues[queue] = config
+		return nil
+	}
+	if err := setCeiling(service.SourceAnalysisQueue, int(l.sourceAnalysis.Load())); err != nil {
+		return err
+	}
+	for queue, limit := range *l.background.Load() {
+		if err := setCeiling(queue, limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The stock River pilot delegates fetching to its driver executor. Adapt this
+// boundary rather than blocking inside Work: unclaimed jobs stay available in
+// PostgreSQL without attempts, executors, or goroutines.
+type queueCapacityDriver struct {
+	*riverdatabasesql.Driver
+	limits *QueueWorkerLimits
+}
+
+func (d *queueCapacityDriver) GetExecutor() riverdriver.Executor {
+	return &queueCapacityExecutor{Executor: d.Driver.GetExecutor(), limits: d.limits}
+}
+
+type queueCapacityExecutor struct {
+	riverdriver.Executor
+	limits *QueueWorkerLimits
+}
+
+func (e *queueCapacityExecutor) JobGetAvailable(
+	ctx context.Context,
+	params *riverdriver.JobGetAvailableParams,
+) (*riverdriver.JobGetAvailableResult, error) {
+	limit, adjustable := e.limits.limit(params.Queue)
+	if !adjustable {
+		return e.Executor.JobGetAvailable(ctx, params)
+	}
+
+	// River v0.49 sends MaxToLock = producer MaxWorkers - active jobs. This
+	// producer serializes fetches, so the count also accounts for jobs already
+	// admitted but not yet executing. A fetch that read the old limit before
+	// a save may finish; every subsequent fetch sees the new limit. Normal
+	// River notifications and fetch polling wake the queue on an increase.
+	active := settings.MaxBackgroundWorkers - params.MaxToLock
+	free := limit - active
+	if free <= 0 {
+		e.limits.backlogged[params.Queue].Store(true)
+		return &riverdriver.JobGetAvailableResult{}, nil
+	}
+	bounded := *params
+	bounded.MaxToLock = min(params.MaxToLock, free)
+	result, err := e.Executor.JobGetAvailable(ctx, &bounded)
+	if err == nil && result != nil {
+		e.limits.backlogged[params.Queue].Store(len(result.Jobs)+len(result.DecodeErrors) == bounded.MaxToLock)
+	}
+	return result, err
+}

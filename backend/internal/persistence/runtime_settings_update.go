@@ -52,8 +52,8 @@ func validateRuntimeSettingValues(values map[string]string) error {
 			}
 		case "source_file_concurrency":
 			concurrency, err := strconv.Atoi(value)
-			if err != nil || concurrency < 1 {
-				return fmt.Errorf("source file concurrency must be a positive integer")
+			if err != nil || concurrency < 1 || concurrency > appsettings.MaxBackgroundWorkers {
+				return fmt.Errorf("source file concurrency must be an integer between 1 and %d", appsettings.MaxBackgroundWorkers)
 			}
 		case "matching_pair_threshold":
 			threshold, err := strconv.ParseFloat(value, 64)

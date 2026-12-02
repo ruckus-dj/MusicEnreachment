@@ -12,6 +12,19 @@ const settingsFocusSelectors = {
   musicBrainzURL: "#settings-musicBrainzURL",
   musicBrainzDelay: "#settings-musicBrainzDelay",
   publicationTemplate: '[aria-describedby="publication-template-help"]',
+  backgroundQueueSourceScan: "#settings-background-load-source-scan",
+  backgroundQueueMatchingLocal: "#settings-background-load-matching-local",
+  backgroundQueuePublicationAssets:
+    "#settings-background-load-publication-assets",
+  backgroundQueueLibraryArtistPhoto:
+    "#settings-background-load-library-artist-photo",
+  backgroundQueueLibraryReleaseCovers:
+    "#settings-background-load-library-release-covers",
+  backgroundQueueProviderAcoustID:
+    "#settings-background-load-provider-acoustid",
+  backgroundSubprocessLimit: "#settings-background-load-subprocess_limit",
+  backgroundSelfHostedConcurrency:
+    "#settings-background-load-musicbrainz_self_hosted_concurrency",
 } as const;
 
 export type SettingsFocusField = keyof typeof settingsFocusSelectors;

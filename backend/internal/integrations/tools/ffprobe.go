@@ -29,6 +29,7 @@ type FFProbe struct {
 	timeout    time.Duration
 	technical  technicalStarter
 	fileTech   fileTechnicalStarter
+	runner     *LimitedRunner
 }
 
 func NewFFProbe(executable string) (*FFProbe, error) {
@@ -40,6 +41,7 @@ func NewFFProbe(executable string) (*FFProbe, error) {
 		timeout:    probeTimeout,
 		technical:  startTechnicalProcess,
 		fileTech:   startFileTechnicalProcess,
+		runner:     defaultHeavySubprocessRunner,
 	}, nil
 }
 

@@ -34,8 +34,17 @@ type JobCommandResult struct {
 // macOS, quiescence means only that the main process has exited; descendants are
 // not contained. Other platforms without a supported backend fail closed.
 func RunJobCommand(ctx context.Context, request JobCommandRequest) (JobCommandResult, error) {
+	return runJobCommand(ctx, request, defaultHeavySubprocessRunner)
+}
+
+func runJobCommand(ctx context.Context, request JobCommandRequest, runner *LimitedRunner) (JobCommandResult, error) {
 	if request.Input != nil && request.FileInput != nil {
 		return JobCommandResult{QuiescenceEstablished: true}, errors.New("job command cannot use both stdin and file input")
 	}
+	release, err := runner.acquire(ctx)
+	if err != nil {
+		return JobCommandResult{}, err
+	}
+	defer release()
 	return runPlatformJobCommand(ctx, request)
 }

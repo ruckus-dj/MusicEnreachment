@@ -37,6 +37,7 @@ func TestRegistryDefinesEveryTypedSetting(t *testing.T) {
 		MusicBrainzSelfHostedThrottleKey:    {"bool", false, true},
 		MusicBrainzSelfHostedDelayKey:       {"float", true, true},
 		MusicBrainzSelfHostedConcurrencyKey: {"int", true, true},
+		backgroundLoadKey:                   {"json", true, true},
 		SetupCompletedAtKey:                 {"timestamp", false, false},
 	}
 	for _, definition := range registeredSettings {

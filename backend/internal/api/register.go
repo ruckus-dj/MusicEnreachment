@@ -14,6 +14,7 @@ func RegisterAll(api huma.API, dependencies Dependencies) {
 	tokens := newPreflightTokens()
 	RegisterSetup(api, dependencies.Setup)
 	registerSettings(api, dependencies.Setup)
+	registerBackgroundLoadSettings(api, dependencies.Setup, dependencies.BackgroundLoad)
 	registerGenreCatalog(api, dependencies.GenreCatalog)
 	registerLocalProviderCatalog(api, dependencies.LocalProviderCatalog)
 	registerTools(api, dependencies, tokens)

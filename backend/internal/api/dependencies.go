@@ -7,10 +7,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type Dependencies struct {
 	Setup             *service.SetupService
+	BackgroundLoad    *settings.Registry
 	GenreCatalog      *service.GenreCatalogService
 	ProviderFactory   *service.ProviderFactory
 	Catalog           *service.CatalogService

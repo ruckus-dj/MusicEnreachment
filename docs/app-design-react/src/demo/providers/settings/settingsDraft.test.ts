@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  defaultBackgroundLoadTextDraft,
   getSettingsDraftStorage,
   mergeSettingsDraft,
   readSettingsDraft,
@@ -14,6 +15,7 @@ import {
 } from "./settingsDraft";
 
 const baseline = {
+  ...defaultBackgroundLoadTextDraft,
   concurrency: "4",
   matchingPairThreshold: "0.70",
   toolsPath: "/tools",
@@ -216,10 +218,12 @@ describe("settings text drafts", () => {
     );
   });
 
-  it("validates positive safe integer concurrency without normalizing the draft", () => {
+  it("validates whole-number concurrency from 1 to 32 without normalizing the draft", () => {
     expect(validConcurrency("4")).toBe(true);
+    expect(validConcurrency("32")).toBe(true);
     expect(validConcurrency(" 04 ")).toBe(false);
     expect(validConcurrency("0")).toBe(false);
+    expect(validConcurrency("33")).toBe(false);
     expect(validConcurrency("9007199254740992")).toBe(false);
   });
 });

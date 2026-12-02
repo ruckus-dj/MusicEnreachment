@@ -251,11 +251,13 @@ func DefaultRuntimeSettingsExpected() RuntimeSettingsExpected {
 }
 
 type Registry struct {
-	store               Store
-	level               *slog.LevelVar
-	now                 func() time.Time
-	runtimeUpdateMu     sync.Mutex
-	concurrencyObserver func()
+	store                  Store
+	level                  *slog.LevelVar
+	now                    func() time.Time
+	runtimeUpdateMu        sync.Mutex
+	concurrencyObserver    func(int)
+	backgroundLoadMu       sync.Mutex
+	backgroundLoadObserver func(BackgroundLoadSettings)
 }
 
 func New(store Store, level *slog.LevelVar) *Registry {
@@ -630,11 +632,9 @@ func normalizeExpectedPath(value string, definition settingDefinition[string], l
 	return serializeSetting(definition, normalized)
 }
 
-// WithConcurrencyObserver registers a non-blocking wake-up called after source
-// file concurrency is durably updated and before runtime updates are unlocked.
-// Observers should re-read the setting rather than treating the notification as
-// carrying a value.
-func (r *Registry) WithConcurrencyObserver(observer func()) *Registry {
+// WithConcurrencyObserver applies the newly committed analysis limit before
+// the next runtime update can commit.
+func (r *Registry) WithConcurrencyObserver(observer func(int)) *Registry {
 	r.runtimeUpdateMu.Lock()
 	defer r.runtimeUpdateMu.Unlock()
 	r.concurrencyObserver = observer
@@ -642,8 +642,10 @@ func (r *Registry) WithConcurrencyObserver(observer func()) *Registry {
 }
 
 func (r *Registry) notifyConcurrencyUpdate(values map[string]string) {
-	if _, changed := values[SourceFileConcurrencyKey]; changed && r.concurrencyObserver != nil {
-		r.concurrencyObserver()
+	if value, changed := values[SourceFileConcurrencyKey]; changed && r.concurrencyObserver != nil {
+		// All runtime write paths serialize and validate the limit first.
+		limit, _ := strconv.Atoi(value)
+		r.concurrencyObserver(limit)
 	}
 }
 
@@ -1058,6 +1060,23 @@ func (r *Registry) GetSourceFileConcurrency(ctx context.Context) (int, error) {
 	return value, err
 }
 
+// LoadSourceFileConcurrency normalizes an older, unbounded setting before
+// River starts. Other invalid stored values are still configuration errors.
+func (r *Registry) LoadSourceFileConcurrency(ctx context.Context) (limit int, clamped bool, err error) {
+	raw, exists, err := r.store.Get(ctx, SourceFileConcurrencyKey)
+	if err != nil {
+		return 0, false, err
+	}
+	if value, parseErr := strconv.Atoi(raw); exists && parseErr == nil && value > MaxBackgroundWorkers {
+		if err := r.SetSourceFileConcurrency(ctx, MaxBackgroundWorkers); err != nil {
+			return 0, false, err
+		}
+		return MaxBackgroundWorkers, true, nil
+	}
+	value, err := parseSettingValue(sourceFileConcurrencySetting, raw, exists)
+	return value, false, err
+}
+
 // GetMatchingPairThreshold returns the automatic file-to-position matching threshold.
 func (r *Registry) GetMatchingPairThreshold(ctx context.Context) (float64, error) {
 	value, _, err := readSetting(ctx, r.store, matchingPairThresholdSetting)
@@ -1308,7 +1327,7 @@ func (r *Registry) GetMusicBrainzProviderSettings(ctx context.Context) (bool, fl
 	return throttle, delay, nil
 }
 
-// GetMusicBrainzSelfHostedConcurrency returns the startup request capacity.
+// GetMusicBrainzSelfHostedConcurrency returns the saved request capacity.
 func (r *Registry) GetMusicBrainzSelfHostedConcurrency(ctx context.Context) (int, error) {
 	value, _, err := readSetting(ctx, r.store, musicBrainzSelfHostedConcurrencySetting)
 	return value, err

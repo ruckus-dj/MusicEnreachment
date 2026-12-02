@@ -260,8 +260,8 @@ var (
 		name: SourceFileConcurrencyKey, kind: "int",
 		parse: strconv.Atoi, serialize: strconv.Itoa,
 		validate: func(value int) error {
-			if value < 1 {
-				return fmt.Errorf("source file concurrency must be positive")
+			if value < 1 || value > MaxBackgroundWorkers {
+				return fmt.Errorf("source file concurrency must be between 1 and %d", MaxBackgroundWorkers)
 			}
 			return nil
 		},
@@ -309,5 +309,5 @@ var registeredSettings = []registeredSetting{
 	activeFFmpegSetting, activeFPCalcSetting, sourceFileConcurrencySetting,
 	matchingPairThresholdSetting,
 	musicBrainzSelfHostedThrottleSetting, musicBrainzSelfHostedDelaySetting,
-	musicBrainzSelfHostedConcurrencySetting, setupCompletedSetting,
+	musicBrainzSelfHostedConcurrencySetting, backgroundLoadSetting, setupCompletedSetting,
 }

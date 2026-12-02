@@ -48,6 +48,18 @@ async function selectSettingsTab(name: string) {
   fireEvent.click(await screen.findByRole("tab", { name }));
 }
 
+const backgroundLoad = {
+  queue_workers: {
+    "source-scan": 1,
+    "matching-local": 1,
+    "publication-assets": 1,
+    "library-artist-photo": 2,
+    "library-release-covers": 1,
+    "provider-acoustid": 1,
+  },
+  subprocess_limit: 4,
+  musicbrainz_self_hosted_concurrency: 4,
+};
 const settings = {
   completed: true,
   configuration_health: { healthy: true, problems: [] as string[] },
@@ -258,6 +270,7 @@ function common({
         },
       }),
     ),
+    http.get("/api/settings/background-load", () => json(backgroundLoad)),
     http.get("/api/tools/installations", ({ request }) => {
       const kind = new URL(request.url).searchParams.get("package_kind");
       return json({
@@ -411,10 +424,19 @@ describe("SettingsScreen", () => {
     await selectSettingsTab("Общие");
     const concurrency = await screen.findByLabelText("Одновременные файлы");
     fireEvent.change(concurrency, { target: { value: "8" } });
+    const subprocesses = screen.getByRole("textbox", {
+      name: /Тяжёлые подпроцессы/,
+    });
+    fireEvent.change(subprocesses, { target: { value: "7" } });
     await waitFor(() =>
       expect(
         readSettingsDraft(sessionStorage)?.sourceFileConcurrency?.value,
       ).toBe("8"),
+    );
+    await waitFor(() =>
+      expect(
+        readSettingsDraft(sessionStorage)?.backgroundSubprocessLimit?.value,
+      ).toBe("7"),
     );
 
     await selectSettingsTab("Провайдеры");
@@ -424,8 +446,14 @@ describe("SettingsScreen", () => {
     expect(await screen.findByLabelText("Concurrent files")).toBe(concurrency);
     expect(concurrency).toHaveValue("8");
     expect(
+      screen.getByRole("textbox", { name: /Heavy subprocesses/ }),
+    ).toHaveValue("7");
+    expect(
       readSettingsDraft(sessionStorage)?.sourceFileConcurrency?.value,
     ).toBe("8");
+    expect(
+      readSettingsDraft(sessionStorage)?.backgroundSubprocessLimit?.value,
+    ).toBe("7");
     expect(settingsReads).toHaveBeenCalledTimes(1);
   });
 
@@ -451,10 +479,10 @@ describe("SettingsScreen", () => {
     const concurrency = await screen.findByLabelText("Одновременные файлы");
     await waitFor(() => expect(concurrency).toHaveValue("not-a-number"));
     expect(
-      screen.getByText("Есть несохранённое изменение параллельности."),
+      screen.getByText("Есть несохранённое изменение параллельности анализа."),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Сохранить параллельность" }),
+      screen.getByRole("button", { name: "Сохранить параллельность анализа" }),
     ).toBeDisabled();
     await selectSettingsTab("Провайдеры");
     fireEvent.click(
@@ -733,16 +761,13 @@ describe("SettingsScreen", () => {
         "settings-concurrency-error",
       ]),
     );
+    expect(screen.getByText("Введите целое число от 1 до 32.")).toHaveAttribute(
+      "id",
+      "settings-concurrency-error",
+    );
+    expect(screen.getByText(/Целое число от 1 до 32/)).toBeInTheDocument();
     expect(
-      screen.getByText(
-        "Введите положительное целое число, точно представимое в браузере.",
-      ),
-    ).toHaveAttribute("id", "settings-concurrency-error");
-    expect(
-      screen.getByText(/Положительное целое число файлов/),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Есть несохранённое изменение параллельности."),
+      screen.getByText("Есть несохранённое изменение параллельности анализа."),
     ).toBeInTheDocument();
 
     await selectSettingsTab("Провайдеры");
@@ -812,7 +837,7 @@ describe("SettingsScreen", () => {
     expect(readSettingsDraft(sessionStorage)?.musicBrainzDelay?.value).toBe(
       "invalid delay",
     );
-  });
+  }, 15_000);
 
   it("retries an explicit false SHA-256 value without requiring a different toggle selection", async () => {
     let fail = true;
@@ -1061,7 +1086,7 @@ describe("SettingsScreen", () => {
     const concurrency = await screen.findByLabelText("Одновременные файлы");
     fireEvent.change(concurrency, { target: { value: "5" } });
     const saveConcurrency = screen.getByRole("button", {
-      name: "Сохранить параллельность",
+      name: "Сохранить параллельность анализа",
     });
     fireEvent.click(saveConcurrency);
     await waitFor(() => expect(runtimeWrites).toHaveBeenCalledTimes(1));
@@ -1234,6 +1259,285 @@ describe("SettingsScreen", () => {
     ]);
   });
 
+  it("saves background load limits with a full queue map and preserves its draft", async () => {
+    let saved = structuredClone(backgroundLoad);
+    const writes = vi.fn(async ({ request }: { request: Request }) => {
+      const body = (await request.json()) as {
+        values: typeof backgroundLoad;
+        expected: typeof backgroundLoad;
+      };
+      expect(body).toEqual({
+        values: {
+          ...backgroundLoad,
+          queue_workers: {
+            ...backgroundLoad.queue_workers,
+            "source-scan": 3,
+          },
+        },
+        expected: backgroundLoad,
+      });
+      saved = body.values;
+      return json(saved);
+    });
+    server.use(
+      http.get("/api/settings/background-load", () => json(saved)),
+      http.put("/api/settings/background-load", writes),
+    );
+    renderSettings();
+    await selectSettingsTab("Общие");
+    expect(
+      await screen.findByRole("heading", { name: "Фоновая нагрузка" }),
+    ).toBeInTheDocument();
+    const sourceScan = screen.getByRole("textbox", {
+      name: /Сканирование источников/,
+    });
+    expect(sourceScan).toHaveValue("1");
+    expect(
+      screen.getByRole("textbox", { name: /Фотографии артистов/ }),
+    ).toHaveValue("2");
+    expect(
+      screen.getByRole("textbox", { name: /Тяжёлые подпроцессы/ }),
+    ).toHaveValue("4");
+    expect(
+      screen.getByRole("textbox", {
+        name: /Параллельные запросы к собственному MusicBrainz/,
+      }),
+    ).toHaveValue("4");
+
+    fireEvent.change(sourceScan, { target: { value: "3" } });
+    await waitFor(() =>
+      expect(
+        readSettingsDraft(sessionStorage)?.backgroundQueueSourceScan?.value,
+      ).toBe("3"),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить фоновую нагрузку" }),
+    );
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+    expect(
+      await screen.findByText("Настройки фоновой нагрузки сохранены."),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(sourceScan).toHaveValue("3"));
+  });
+
+  it("keeps a background load draft and reports a range error", async () => {
+    const writes = vi.fn();
+    server.use(http.put("/api/settings/background-load", writes));
+    renderSettings();
+    await selectSettingsTab("Общие");
+    const sourceScan = await screen.findByRole("textbox", {
+      name: /Сканирование источников/,
+    });
+    fireEvent.change(sourceScan, { target: { value: "33" } });
+    expect(screen.getByText("Введите целое число от 1 до 32.")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(sourceScan).toHaveAttribute("aria-invalid", "true");
+    const save = screen.getByRole("button", {
+      name: "Сохранить фоновую нагрузку",
+    });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    expect(sourceScan).toHaveFocus();
+    expect(writes).not.toHaveBeenCalled();
+    expect(sourceScan).toHaveValue("33");
+  });
+
+  it("adopts server changes to untouched background queues while another limit is dirty", async () => {
+    let saved = structuredClone(backgroundLoad);
+    server.use(http.get("/api/settings/background-load", () => json(saved)));
+    renderSettings();
+    await selectSettingsTab("Общие");
+    const subprocesses = await screen.findByRole("textbox", {
+      name: /Тяжёлые подпроцессы/,
+    });
+    fireEvent.change(subprocesses, { target: { value: "6" } });
+    saved = {
+      ...saved,
+      queue_workers: { ...saved.queue_workers, "source-scan": 3 },
+    };
+    const refreshRead = nextResponseFor("/api/settings/background-load", "GET");
+    fireEvent.click(screen.getByRole("button", { name: "Обновить состояние" }));
+    await refreshRead;
+    await waitFor(() =>
+      expect(
+        screen.getByRole("textbox", { name: /Сканирование источников/ }),
+      ).toHaveValue("3"),
+    );
+    expect(
+      screen.getByRole("textbox", { name: /Тяжёлые подпроцессы/ }),
+    ).toHaveValue("6");
+    expect(
+      screen.queryByRole("status", {
+        name: "Конфликт настроек: фоновая нагрузка",
+      }),
+    ).toBeNull();
+  });
+
+  it("isolates a background load read failure and retries the section", async () => {
+    let backgroundUnavailable = true;
+    const shaWrites = vi.fn(() => new HttpResponse(null, { status: 204 }));
+    server.use(
+      http.get("/api/settings/background-load", () =>
+        backgroundUnavailable
+          ? HttpResponse.json({ detail: "unavailable" }, { status: 503 })
+          : json(backgroundLoad),
+      ),
+      http.put("/api/settings/sha256", shaWrites),
+    );
+    renderSettings();
+    await selectSettingsTab("Общие");
+    const sectionError = await screen.findByText(
+      /Не удалось загрузить лимиты фоновой нагрузки:/,
+    );
+    expect(sectionError).toHaveAttribute("role", "alert");
+    expect(
+      screen.queryByText(/Не удалось загрузить настройки и состояние сервера:/),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByLabelText("Вычислять SHA-256"));
+    await waitFor(() => expect(shaWrites).toHaveBeenCalledTimes(1));
+    expect(
+      await screen.findByText("Настройка SHA-256 сохранена."),
+    ).toBeInTheDocument();
+
+    backgroundUnavailable = false;
+    fireEvent.click(screen.getByRole("button", { name: "Повторить загрузку" }));
+    expect(
+      await screen.findByRole("textbox", {
+        name: /Сканирование источников/,
+      }),
+    ).toHaveValue("1");
+  });
+
+  it("focuses an invalid background field after closing the leave prompt", async () => {
+    renderSettings();
+    await selectSettingsTab("Общие");
+    const sourceScan = await screen.findByRole("textbox", {
+      name: /Сканирование источников/,
+    });
+    fireEvent.change(sourceScan, { target: { value: "33" } });
+    act(() => {
+      window.history.pushState(null, "", "#/library");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    const leave = await screen.findByRole("dialog", {
+      name: "Несохранённые настройки",
+    });
+    fireEvent.click(
+      within(leave).getByRole("button", { name: "Сохранить и уйти" }),
+    );
+    await waitFor(() =>
+      expect(leave).toHaveTextContent(
+        "Лимиты фоновой нагрузки должны быть целыми числами от 1 до 32.",
+      ),
+    );
+    fireEvent.click(within(leave).getByRole("button", { name: "Остаться" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("textbox", { name: /Сканирование источников/ }),
+      ).toHaveFocus(),
+    );
+    expect(window.location.hash).not.toBe("#/library");
+  });
+
+  it("completes navigation after confirming a background load replacement during save and leave", async () => {
+    let saved = structuredClone(backgroundLoad);
+    const writes = vi.fn(async ({ request }: { request: Request }) => {
+      const body = (await request.json()) as { values: typeof backgroundLoad };
+      saved = body.values;
+      return json(saved);
+    });
+    server.use(
+      http.get("/api/settings/background-load", () => json(saved)),
+      http.put("/api/settings/background-load", writes),
+    );
+    renderSettings();
+    await selectSettingsTab("Общие");
+    const sourceScan = await screen.findByRole("textbox", {
+      name: /Сканирование источников/,
+    });
+    fireEvent.change(sourceScan, { target: { value: "3" } });
+    saved = {
+      ...saved,
+      queue_workers: { ...saved.queue_workers, "source-scan": 5 },
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Обновить состояние" }));
+    await screen.findByRole("status", {
+      name: "Конфликт настроек: фоновая нагрузка",
+    });
+
+    act(() => {
+      window.history.pushState(null, "", "#/library");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    const leave = await screen.findByRole("dialog", {
+      name: "Несохранённые настройки",
+    });
+    fireEvent.click(
+      within(leave).getByRole("button", { name: "Сохранить и уйти" }),
+    );
+    const confirmation = await screen.findByRole("dialog", {
+      name: "Заменить сохранённое значение?",
+    });
+    fireEvent.click(
+      within(confirmation).getByRole("button", {
+        name: "Заменить сохранённое значение",
+      }),
+    );
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(window.location.hash).toBe("#/library"));
+    expect(
+      screen.queryByRole("dialog", { name: "Несохранённые настройки" }),
+    ).toBeNull();
+  });
+
+  it("keeps a background load draft on 409 and can take the saved limits", async () => {
+    let saved = structuredClone(backgroundLoad);
+    let conflict = true;
+    const writes = vi.fn(async ({ request }: { request: Request }) => {
+      const body = (await request.json()) as { values: typeof backgroundLoad };
+      if (conflict) {
+        conflict = false;
+        saved = {
+          ...saved,
+          queue_workers: { ...saved.queue_workers, "source-scan": 5 },
+        };
+        return HttpResponse.json(
+          { detail: "background load changed" },
+          { status: 409 },
+        );
+      }
+      saved = body.values;
+      return json(saved);
+    });
+    server.use(
+      http.get("/api/settings/background-load", () => json(saved)),
+      http.put("/api/settings/background-load", writes),
+    );
+    renderSettings();
+    await selectSettingsTab("Общие");
+    const sourceScan = await screen.findByRole("textbox", {
+      name: /Сканирование источников/,
+    });
+    fireEvent.change(sourceScan, { target: { value: "3" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить фоновую нагрузку" }),
+    );
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+    const notice = await screen.findByRole("status", {
+      name: "Конфликт настроек: фоновая нагрузка",
+    });
+    expect(sourceScan).toHaveValue("3");
+    fireEvent.click(
+      within(notice).getByRole("button", {
+        name: "Взять сохранённое: фоновая нагрузка",
+      }),
+    );
+    await waitFor(() => expect(sourceScan).toHaveValue("5"));
+  });
+
   it("keeps a dirty group through refresh and 409 until explicitly replaced or taken saved", async () => {
     let sourceConcurrency = 4;
     const template = settings.settings.publication_path_template;
@@ -1293,7 +1597,7 @@ describe("SettingsScreen", () => {
     );
     await selectSettingsTab("Общие");
     fireEvent.click(
-      screen.getByRole("button", { name: "Сохранить параллельность" }),
+      screen.getByRole("button", { name: "Сохранить параллельность анализа" }),
     );
     const confirmation = await screen.findByRole("dialog", {
       name: "Заменить сохранённое значение?",

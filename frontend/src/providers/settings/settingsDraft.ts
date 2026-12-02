@@ -10,6 +10,14 @@ const settingsDraftFields = [
   "musicBrainzMode",
   "musicBrainzURL",
   "musicBrainzDelay",
+  "backgroundQueueSourceScan",
+  "backgroundQueueMatchingLocal",
+  "backgroundQueuePublicationAssets",
+  "backgroundQueueLibraryArtistPhoto",
+  "backgroundQueueLibraryReleaseCovers",
+  "backgroundQueueProviderAcoustID",
+  "backgroundSubprocessLimit",
+  "backgroundSelfHostedConcurrency",
 ] as const;
 
 export type SettingsDraftField = (typeof settingsDraftFields)[number];

@@ -12,12 +12,14 @@ import {
   checkSettingsMusicbrainz,
   deleteAcoustidApplicationKey,
   deleteToolInstallation,
+  getBackgroundLoadSettings,
   getSettings,
   listInstallations,
   listOperations,
   preflightToolsRootMove,
   setAcoustidApplicationKey,
   startToolsRootMove,
+  updateBackgroundLoadSettings,
   updateLogLevel,
   updateLrclibSetting,
   updateMusicbrainzSettings,
@@ -25,6 +27,7 @@ import {
   updateSha256Setting,
 } from "../../api/generated/client";
 import type {
+  BackgroundLoadSettings,
   CatalogBody,
   InstallationActionInputBodyPackageKind,
   InstallationResponse,
@@ -51,6 +54,23 @@ import {
   ApplicationSettingsBinder,
   type ApplicationSettingsModel,
 } from "../../ui/app/ApplicationRouteOutlet";
+import {
+  type BackgroundLoadFieldID,
+  type BackgroundLoadNumbers,
+  type BackgroundLoadQueueID,
+  type BackgroundLoadValues,
+  backgroundLoadFieldIDs,
+  backgroundLoadFieldInputID,
+  backgroundLoadInvalidFields,
+  backgroundLoadMaxWorkers,
+  backgroundLoadNumbers,
+  backgroundLoadQueueFieldIDs,
+  backgroundLoadQueueIDs,
+  backgroundLoadValues,
+  backgroundLoadValuesEqual,
+  emptyBackgroundLoadValues,
+  withBackgroundLoadField,
+} from "../../ui/features/settings/backgroundLoadSettings";
 import type { SettingsGeneralFailureModel } from "../../ui/features/settings/SettingsGeneralSection";
 import type {
   ManagedPackageCardModel,
@@ -87,6 +107,7 @@ import { GenreCatalogPanelProvider } from "./GenreCatalogPanel";
 import {
   getSettingsDraftStorage,
   readSettingsDraft,
+  type SettingsDraftField,
   type SettingsDraftSnapshot,
   type SettingsDraftValue,
   settingsDraftIsDirty,
@@ -113,6 +134,7 @@ type ConflictGroup =
   | "matchingThreshold"
   | "publicationTemplate"
   | "musicBrainz"
+  | "backgroundLoad"
   | "workDirectory"
   | "toolsDirectory"
   | "outputDirectory";
@@ -156,6 +178,127 @@ function persistedTextDraft(
   return { value, baseline, revision };
 }
 
+const backgroundLoadDraftFields: {
+  queueWorkers: Record<BackgroundLoadQueueID, SettingsDraftField>;
+  subprocessLimit: SettingsDraftField;
+  selfHostedConcurrency: SettingsDraftField;
+} = {
+  queueWorkers: {
+    "source-scan": "backgroundQueueSourceScan",
+    "matching-local": "backgroundQueueMatchingLocal",
+    "publication-assets": "backgroundQueuePublicationAssets",
+    "library-artist-photo": "backgroundQueueLibraryArtistPhoto",
+    "library-release-covers": "backgroundQueueLibraryReleaseCovers",
+    "provider-acoustid": "backgroundQueueProviderAcoustID",
+  },
+  subprocessLimit: "backgroundSubprocessLimit",
+  selfHostedConcurrency: "backgroundSelfHostedConcurrency",
+};
+
+function backgroundLoadDraftEntries(
+  value: BackgroundLoadValues,
+  baseline: BackgroundLoadValues,
+) {
+  return [
+    ...backgroundLoadQueueIDs.map(
+      (queue) =>
+        [
+          backgroundLoadDraftFields.queueWorkers[queue],
+          backgroundLoadQueueFieldIDs[queue],
+          value.queueWorkers[queue],
+          baseline.queueWorkers[queue],
+        ] as const,
+    ),
+    [
+      backgroundLoadDraftFields.subprocessLimit,
+      "subprocess_limit",
+      value.subprocessLimit,
+      baseline.subprocessLimit,
+    ] as const,
+    [
+      backgroundLoadDraftFields.selfHostedConcurrency,
+      "musicbrainz_self_hosted_concurrency",
+      value.musicBrainzSelfHostedConcurrency,
+      baseline.musicBrainzSelfHostedConcurrency,
+    ] as const,
+  ];
+}
+
+function backgroundLoadDraftSnapshot(
+  value: BackgroundLoadValues | undefined,
+  baseline: BackgroundLoadValues | undefined,
+  revision: number,
+): SettingsDraftSnapshot {
+  if (!value || !baseline) return {};
+  return Object.fromEntries(
+    backgroundLoadDraftEntries(value, baseline).map(
+      ([field, , draftValue, draftBaseline]) => [
+        field,
+        { value: draftValue, baseline: draftBaseline, revision },
+      ],
+    ),
+  ) as SettingsDraftSnapshot;
+}
+
+function restoredBackgroundLoadDraft(snapshot: SettingsDraftSnapshot | null):
+  | {
+      value: BackgroundLoadValues;
+      baseline: BackgroundLoadValues;
+      revision: number;
+    }
+  | undefined {
+  if (!snapshot) return undefined;
+  let value = emptyBackgroundLoadValues();
+  let baseline = emptyBackgroundLoadValues();
+  let revision: number | undefined;
+  for (const queue of backgroundLoadQueueIDs) {
+    const field = backgroundLoadDraftFields.queueWorkers[queue];
+    const entry = snapshot[field];
+    if (!entry) return undefined;
+    if (revision === undefined) revision = entry.revision;
+    const fieldID = backgroundLoadQueueFieldIDs[queue];
+    value = withBackgroundLoadField(value, fieldID, entry.value);
+    baseline = withBackgroundLoadField(baseline, fieldID, entry.baseline);
+  }
+  for (const [field, fieldID] of [
+    [backgroundLoadDraftFields.subprocessLimit, "subprocess_limit"] as const,
+    [
+      backgroundLoadDraftFields.selfHostedConcurrency,
+      "musicbrainz_self_hosted_concurrency",
+    ] as const,
+  ]) {
+    const entry = snapshot[field];
+    if (!entry) return undefined;
+    if (revision === undefined) revision = entry.revision;
+    value = withBackgroundLoadField(value, fieldID, entry.value);
+    baseline = withBackgroundLoadField(baseline, fieldID, entry.baseline);
+  }
+  if (revision === undefined) return undefined;
+  return { value, baseline, revision };
+}
+
+function backgroundLoadConflictText(load: BackgroundLoadSettings) {
+  return [
+    ...backgroundLoadQueueIDs.map(
+      (queue) => `${queue} ${load.queue_workers[queue]}`,
+    ),
+    `subprocesses ${load.subprocess_limit}`,
+    `self-hosted MusicBrainz ${load.musicbrainz_self_hosted_concurrency}`,
+  ].join(", ");
+}
+
+function isBackgroundLoadSettings(
+  value: unknown,
+): value is BackgroundLoadSettings {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "queue_workers" in value &&
+    "subprocess_limit" in value &&
+    "musicbrainz_self_hosted_concurrency" in value
+  );
+}
+
 type SettingsSaveOutcome = {
   status:
     | "saved"
@@ -170,6 +313,7 @@ type SettingsSaveOutcome = {
     | "publicationTemplate"
     | "workDirectory"
     | "musicBrainz"
+    | "backgroundLoad"
     | "outputDirectory"
     | "toolsDirectory"
     | "all";
@@ -201,6 +345,8 @@ function conflictLabel(group: ConflictGroup, locale: "en" | "ru"): string {
       return settingsMessage(locale, "conflictTemplate");
     case "musicBrainz":
       return settingsMessage(locale, "conflictMusicBrainz");
+    case "backgroundLoad":
+      return settingsMessage(locale, "conflictBackgroundLoad");
     case "workDirectory":
       return settingsMessage(locale, "conflictWorkDirectory");
     case "toolsDirectory":
@@ -286,6 +432,45 @@ function useSectionDraft<T>(
             (draftValue as Record<string, unknown>)[key] = (
               value as Record<string, unknown>
             )[key];
+            continue;
+          }
+          const previousValue = (previous.value as Record<string, unknown>)[
+            key
+          ];
+          const previousBaseline = (
+            previous.baseline as Record<string, unknown>
+          )[key];
+          const fresh = (value as Record<string, unknown>)[key];
+          if (
+            typeof previousValue !== "object" ||
+            previousValue === null ||
+            typeof previousBaseline !== "object" ||
+            previousBaseline === null ||
+            typeof fresh !== "object" ||
+            fresh === null
+          )
+            continue;
+          const nestedValue: Record<string, unknown> = {
+            ...(previousValue as Record<string, unknown>),
+          };
+          const nestedBaseline: Record<string, unknown> = {
+            ...(previousBaseline as Record<string, unknown>),
+          };
+          let nestedChanged = false;
+          for (const nestedKey of Object.keys(fresh)) {
+            if (Object.is(nestedValue[nestedKey], nestedBaseline[nestedKey])) {
+              nestedValue[nestedKey] = (fresh as Record<string, unknown>)[
+                nestedKey
+              ];
+              nestedBaseline[nestedKey] = (fresh as Record<string, unknown>)[
+                nestedKey
+              ];
+              nestedChanged = true;
+            }
+          }
+          if (nestedChanged) {
+            (baseline as Record<string, unknown>)[key] = nestedBaseline;
+            (draftValue as Record<string, unknown>)[key] = nestedValue;
           }
         }
       }
@@ -486,6 +671,16 @@ function useSettingsModel(): SettingsScreenData {
     readSettingsDraft(getSettingsDraftStorage()),
   );
   const [state, setState] = useState<SetupStateBody>();
+  const [backgroundLoad, setBackgroundLoad] =
+    useState<BackgroundLoadSettings>();
+  const [backgroundLoadError, setBackgroundLoadError] = useState<
+    SettingsFeedback | ""
+  >("");
+  const [backgroundLoadLoading, setBackgroundLoadLoading] = useState(false);
+  const backgroundLoadRef = useRef<BackgroundLoadSettings | undefined>(
+    undefined,
+  );
+  const backgroundLoadErrorRef = useRef<SettingsFeedback | "">("");
   const [activeSettingsTab, setActiveSettingsTab] = useState<SettingsTabID>(
     () => settingsTabFromHash(hash),
   );
@@ -538,6 +733,10 @@ function useSettingsModel(): SettingsScreenData {
   const sourceFileConcurrency = useSectionDraft<string>(
     Object.is,
     restoredSettingsDraft?.sourceFileConcurrency,
+  );
+  const backgroundLoadDraft = useSectionDraft<BackgroundLoadValues>(
+    backgroundLoadValuesEqual,
+    restoredBackgroundLoadDraft(restoredSettingsDraft),
   );
   const matchingThreshold = useSectionDraft<string>(
     Object.is,
@@ -713,9 +912,13 @@ function useSettingsModel(): SettingsScreenData {
   }
 
   const readSettings = useCallback(() => {
-    const request = settingsQueue.current.then(() =>
-      getSettings({ cache: "no-store" }),
-    );
+    const request = settingsQueue.current.then(async () => {
+      const [settings, backgroundLoad] = await Promise.allSettled([
+        getSettings({ cache: "no-store" }),
+        getBackgroundLoadSettings({ cache: "no-store" }),
+      ]);
+      return { settings, backgroundLoad };
+    });
     settingsQueue.current = request.then(
       () => undefined,
       () => undefined,
@@ -724,9 +927,20 @@ function useSettingsModel(): SettingsScreenData {
   }, []);
 
   const syncForm = useCallback(
-    (fresh: SetupStateBody, ack?: (fresh: SetupStateBody) => void) => {
+    (
+      fresh: SetupStateBody,
+      freshBackgroundLoad?: BackgroundLoadSettings,
+      ack?: (fresh: SetupStateBody) => void,
+    ) => {
       if (!mountedRef.current) return;
       setState(fresh);
+      if (freshBackgroundLoad) {
+        backgroundLoadRef.current = freshBackgroundLoad;
+        setBackgroundLoad(freshBackgroundLoad);
+        backgroundLoadDraft.sync(
+          backgroundLoadValues(freshBackgroundLoad as BackgroundLoadNumbers),
+        );
+      }
       const settings = fresh.settings;
       outputDirectory.sync(settings.output_directory);
       workDirectory.sync(settings.work_directory);
@@ -784,6 +998,7 @@ function useSettingsModel(): SettingsScreenData {
       setMoveDirectoryValue,
       setMoveDirectoryBaseline,
       generalFailures.publicationFormat,
+      backgroundLoadDraft.sync,
       outputDirectory.sync,
       workDirectory.sync,
       publicationFormat.sync,
@@ -809,6 +1024,7 @@ function useSettingsModel(): SettingsScreenData {
       const templateDraft = publicationPathTemplate.persisted();
       const concurrencyDraft = sourceFileConcurrency.persisted();
       const thresholdDraft = matchingThreshold.persisted();
+      const backgroundDraft = backgroundLoadDraft.capture();
       return {
         ...(outputDraft ? { outputDirectory: outputDraft } : {}),
         ...(workDraft ? { workDirectory: workDraft } : {}),
@@ -817,6 +1033,11 @@ function useSettingsModel(): SettingsScreenData {
           ? { sourceFileConcurrency: concurrencyDraft }
           : {}),
         ...(thresholdDraft ? { matchingPairThreshold: thresholdDraft } : {}),
+        ...backgroundLoadDraftSnapshot(
+          backgroundDraft.value,
+          backgroundDraft.baseline,
+          backgroundDraft.revision,
+        ),
         toolsDirectoryCandidate: {
           value: moveDirectoryRef.current,
           baseline: moveDirectoryBaseline.current ?? "",
@@ -849,6 +1070,7 @@ function useSettingsModel(): SettingsScreenData {
       publicationPathTemplate.persisted,
       sourceFileConcurrency.persisted,
       matchingThreshold.persisted,
+      backgroundLoadDraft.capture,
     ]);
 
   const hasUnsavedSettingsTextDrafts = useCallback(
@@ -869,18 +1091,65 @@ function useSettingsModel(): SettingsScreenData {
       isCurrent: () => boolean = () => mountedRef.current,
     ) => {
       const generation = mountGeneration.current;
-      const response = settingsSuccessful(await readSettings(), 200);
+      const { settings: settingsResult, backgroundLoad: loadResult } =
+        await readSettings();
+      if (settingsResult.status === "rejected") throw settingsResult.reason;
+      const response = settingsSuccessful(settingsResult.value, 200);
+      let load: BackgroundLoadSettings | undefined;
+      let loadError: SettingsFeedback | "" = "";
+      if (loadResult.status === "fulfilled") {
+        try {
+          load = settingsSuccessful(loadResult.value, 200).data;
+        } catch (reason) {
+          loadError = message(reason);
+        }
+      } else {
+        loadError = message(loadResult.reason);
+      }
       if (
         !mountedRef.current ||
         mountGeneration.current !== generation ||
         !isCurrent()
       )
         return response.data;
-      syncForm(response.data, ack);
+      backgroundLoadErrorRef.current = loadError;
+      setBackgroundLoadError(loadError);
+      syncForm(response.data, load, ack);
       return response.data;
     },
     [readSettings, syncForm],
   );
+
+  const retryBackgroundLoad = useCallback(async () => {
+    if (!mountedRef.current || backgroundLoadLoading) return;
+    setBackgroundLoadLoading(true);
+    try {
+      const request = settingsQueue.current.then(() =>
+        getBackgroundLoadSettings({ cache: "no-store" }),
+      );
+      settingsQueue.current = request.then(
+        () => undefined,
+        () => undefined,
+      );
+      const response = settingsSuccessful(await request, 200);
+      if (!mountedRef.current) return;
+      const load = response.data;
+      backgroundLoadRef.current = load;
+      setBackgroundLoad(load);
+      backgroundLoadErrorRef.current = "";
+      setBackgroundLoadError("");
+      backgroundLoadDraft.sync(
+        backgroundLoadValues(load as BackgroundLoadNumbers),
+      );
+    } catch (reason) {
+      if (!mountedRef.current) return;
+      const detail = message(reason);
+      backgroundLoadErrorRef.current = detail;
+      setBackgroundLoadError(detail);
+    } finally {
+      if (mountedRef.current) setBackgroundLoadLoading(false);
+    }
+  }, [backgroundLoadLoading, backgroundLoadDraft.sync]);
 
   function confirmConflictingSave(
     group: ConflictGroup,
@@ -1150,6 +1419,8 @@ function useSettingsModel(): SettingsScreenData {
       matchingThreshold.baseline,
       matchingThreshold.revision,
     );
+    const backgroundValue = backgroundLoadDraft.value;
+    const backgroundBaseline = backgroundLoadDraft.baseline;
     const musicValue = musicBrainz.value;
     const musicBaseline = musicBrainz.baseline;
     return {
@@ -1158,6 +1429,11 @@ function useSettingsModel(): SettingsScreenData {
       ...(template ? { publicationPathTemplate: template } : {}),
       ...(concurrency ? { sourceFileConcurrency: concurrency } : {}),
       ...(threshold ? { matchingPairThreshold: threshold } : {}),
+      ...backgroundLoadDraftSnapshot(
+        backgroundValue,
+        backgroundBaseline,
+        backgroundLoadDraft.revision,
+      ),
       toolsDirectoryCandidate: {
         value: moveDirectory,
         baseline:
@@ -1201,6 +1477,9 @@ function useSettingsModel(): SettingsScreenData {
     matchingThreshold.value,
     matchingThreshold.baseline,
     matchingThreshold.revision,
+    backgroundLoadDraft.value,
+    backgroundLoadDraft.baseline,
+    backgroundLoadDraft.revision,
     musicBrainz.value,
     musicBrainz.baseline,
     musicBrainz.revision,
@@ -1525,6 +1804,106 @@ function useSettingsModel(): SettingsScreenData {
     if (confirmationPending)
       return { status: "confirmation_pending", group: "concurrency" };
     return (await attempt) ?? { status: "failed", group: "concurrency" };
+  }
+
+  async function saveBackgroundLoad(): Promise<SettingsSaveOutcome> {
+    if (isEffectivelyBusy())
+      return { status: "failed", group: "backgroundLoad" };
+    const draft = backgroundLoadDraft.capture();
+    const current = backgroundLoadRef.current;
+    if (!draft.value || !draft.baseline || !current)
+      return { status: "failed", group: "backgroundLoad" };
+    if (!backgroundLoadDraft.dirty)
+      return { status: "saved", group: "backgroundLoad" };
+    const submitted = backgroundLoadNumbers(draft.value);
+    const expectedBase = backgroundLoadNumbers(draft.baseline);
+    if (!submitted || !expectedBase) {
+      const invalid = backgroundLoadInvalidFields(draft.value);
+      const first = backgroundLoadFieldIDs.find((field) => invalid[field]);
+      if (first) {
+        const input = document.getElementById(
+          backgroundLoadFieldInputID(first),
+        );
+        if (input) {
+          if (latestNavigationAttempt.current)
+            navigationEditedControl.current = input;
+          else requestSettingsFocus(input);
+        }
+      }
+      return {
+        status: "invalid",
+        group: "backgroundLoad",
+        message: settingsNotice("backgroundLoadMustBeInRange"),
+      };
+    }
+    let attempt: Promise<SettingsSaveOutcome> | undefined;
+    const finalize = (result: SettingsSaveOutcome): SettingsSaveOutcome => {
+      if (result.status === "saved" && backgroundLoadErrorRef.current) {
+        setNotice(null);
+        result = {
+          status: "uncertain",
+          group: "backgroundLoad",
+          message: settingsNotice("settingsAcceptedRefreshFailed", {
+            detail: message(backgroundLoadErrorRef.current),
+          }),
+        };
+      }
+      if (result.status === "saved") {
+        const pendingNavigation = latestNavigationAttempt.current;
+        if (pendingNavigation && !hasUnsavedSettingsTextDrafts())
+          resolveNavigation(pendingNavigation, "leave");
+      } else if (latestNavigationAttempt.current) {
+        setNavigationError(result.message ?? settingsNotice("saveLeaveFailed"));
+      }
+      return result;
+    };
+    const confirmationPending = confirmConflictingSave(
+      "backgroundLoad",
+      current,
+      () => {
+        attempt = mutate(
+          (savedDraft) => {
+            const values = savedDraft.value
+              ? backgroundLoadNumbers(savedDraft.value)
+              : undefined;
+            if (!values)
+              throw new SettingsMessageError(
+                settingsNotice("backgroundLoadMustBeInRange"),
+              );
+            return updateBackgroundLoadSettings({
+              values,
+              expected: expectedForSave<BackgroundLoadNumbers>(
+                "backgroundLoad",
+                expectedBase,
+              ),
+            });
+          },
+          200,
+          settingsNotice("backgroundLoadSaved"),
+          backgroundLoadDraft.capture,
+          (_fresh, revision) => {
+            const saved = backgroundLoadRef.current;
+            if (saved)
+              backgroundLoadDraft.acknowledge(
+                backgroundLoadValues(saved as BackgroundLoadNumbers),
+                revision,
+              );
+          },
+          backgroundLoadDraft.beginSave,
+          backgroundLoadDraft.endSave,
+          draft,
+        ).then((result) => finalize({ ...result, group: "backgroundLoad" }));
+      },
+    );
+    if (confirmationPending)
+      return { status: "confirmation_pending", group: "backgroundLoad" };
+    const result = finalize(
+      (await attempt) ?? {
+        status: "failed",
+        group: "backgroundLoad",
+      },
+    );
+    return result;
   }
 
   async function saveMatchingThreshold(): Promise<SettingsSaveOutcome> {
@@ -2090,9 +2469,9 @@ function useSettingsModel(): SettingsScreenData {
   }
 
   function validConcurrency(value: string) {
+    const trimmed = value.trim();
     return (
-      /^[1-9]\d*$/.test(value.trim()) &&
-      Number.isSafeInteger(Number(value.trim()))
+      /^[1-9]\d*$/.test(trimmed) && Number(trimmed) <= backgroundLoadMaxWorkers
     );
   }
 
@@ -2503,6 +2882,7 @@ function useSettingsModel(): SettingsScreenData {
 
     const textSaves: Array<[boolean, () => Promise<SettingsSaveOutcome>]> = [
       [sourceFileConcurrency.dirty, saveConcurrency],
+      [backgroundLoadDraft.dirty, saveBackgroundLoad],
       [matchingThreshold.dirty, saveMatchingThreshold],
       [publicationPathTemplate.dirty, savePublicationTemplate],
       [workDirectory.dirty, saveWorkDirectory],
@@ -2514,11 +2894,13 @@ function useSettingsModel(): SettingsScreenData {
       const currentDraft =
         outcome.group === "concurrency"
           ? sourceFileConcurrency.capture()
-          : outcome.group === "matchingThreshold"
-            ? matchingThreshold.capture()
-            : outcome.group === "publicationTemplate"
-              ? publicationPathTemplate.capture()
-              : workDirectory.capture();
+          : outcome.group === "backgroundLoad"
+            ? backgroundLoadDraft.capture()
+            : outcome.group === "matchingThreshold"
+              ? matchingThreshold.capture()
+              : outcome.group === "publicationTemplate"
+                ? publicationPathTemplate.capture()
+                : workDirectory.capture();
       const draftStillDirty =
         currentDraft.value !== undefined &&
         currentDraft.baseline !== undefined &&
@@ -2971,6 +3353,7 @@ function useSettingsModel(): SettingsScreenData {
   const workDraft = workDirectory.snapshot();
   const outputDraft = outputDirectory.snapshot();
   const musicDraft = musicBrainz.snapshot();
+  const backgroundDraft = backgroundLoadDraft.snapshot();
   const conflictValues = useMemo(() => {
     const values: Partial<Record<ConflictGroup, unknown>> = {};
     if (
@@ -3041,6 +3424,20 @@ function useSettingsModel(): SettingsScreenData {
         throttle: state.settings.musicbrainz_self_hosted_throttle,
       };
     }
+    if (
+      backgroundLoad &&
+      backgroundDraft.value &&
+      backgroundDraft.baseline &&
+      !backgroundLoadValuesEqual(
+        backgroundDraft.value,
+        backgroundDraft.baseline,
+      ) &&
+      !backgroundLoadValuesEqual(
+        backgroundLoadValues(backgroundLoad as BackgroundLoadNumbers),
+        backgroundDraft.baseline,
+      )
+    )
+      values.backgroundLoad = backgroundLoad;
     const toolsCurrent = state?.settings.tools_directory;
     if (
       state &&
@@ -3064,6 +3461,9 @@ function useSettingsModel(): SettingsScreenData {
     outputDraft.baseline,
     musicDraft.value,
     musicDraft.baseline,
+    backgroundLoad,
+    backgroundDraft.value,
+    backgroundDraft.baseline,
     moveDirectory,
     moveDirectoryBaselineValue,
   ]);
@@ -3147,6 +3547,18 @@ function useSettingsModel(): SettingsScreenData {
           );
         break;
       }
+      case "backgroundLoad": {
+        const saved = backgroundLoadRef.current;
+        if (saved) {
+          const value = backgroundLoadValues(saved as BackgroundLoadNumbers);
+          backgroundLoadDraft.update(value);
+          backgroundLoadDraft.acknowledge(
+            value,
+            backgroundLoadDraft.capture().revision,
+          );
+        }
+        break;
+      }
       case "toolsDirectory":
         setMoveDirectoryBaseline(current.tools_directory);
         setMoveDirectoryValue(current.tools_directory);
@@ -3154,6 +3566,12 @@ function useSettingsModel(): SettingsScreenData {
     }
     setActiveConflicts((previous) => ({ ...previous, [group]: false }));
   }
+  const backgroundValues =
+    backgroundLoadDraft.value ??
+    (backgroundLoad
+      ? backgroundLoadValues(backgroundLoad as BackgroundLoadNumbers)
+      : emptyBackgroundLoadValues());
+  const backgroundInvalid = backgroundLoadInvalidFields(backgroundValues);
   const view: SettingsScreenViewProps = {
     locale,
     headingRef: heading,
@@ -3187,7 +3605,12 @@ function useSettingsModel(): SettingsScreenData {
             key: group,
             label: t("settingsConflict", { label }),
             announcement: "status",
-            summary: `${t("changedSavedValue", { label })} ${displaySettingValue(currentValue)}.`,
+            summary: `${t("changedSavedValue", { label })} ${
+              group === "backgroundLoad" &&
+              isBackgroundLoadSettings(currentValue)
+                ? backgroundLoadConflictText(currentValue)
+                : displaySettingValue(currentValue)
+            }.`,
             disabled: effectiveBusy,
             takeSaved: {
               label: t("takeSavedValue", { label }),
@@ -3284,6 +3707,26 @@ function useSettingsModel(): SettingsScreenData {
                   onChange: savePublicationAutoCompleteAlbums,
                 },
                 failures: generalFailurePresentations(),
+              },
+              backgroundLoad: {
+                locale,
+                values: backgroundValues,
+                invalid: backgroundInvalid,
+                dirty: backgroundLoadDraft.dirty,
+                saveDisabled: effectiveBusy || !backgroundLoad,
+                loadError: backgroundLoadError
+                  ? {
+                      message: `${t("loadBackgroundLoadError")} ${feedbackText(backgroundLoadError, locale)}`,
+                      retryLabel: t("retryLoading"),
+                      retryDisabled: effectiveBusy || backgroundLoadLoading,
+                      onRetry: () => void retryBackgroundLoad(),
+                    }
+                  : undefined,
+                onChange: (field: BackgroundLoadFieldID, value: string) =>
+                  backgroundLoadDraft.update(
+                    withBackgroundLoadField(backgroundValues, field, value),
+                  ),
+                onSave: saveBackgroundLoad,
               },
               folders: {
                 locale,

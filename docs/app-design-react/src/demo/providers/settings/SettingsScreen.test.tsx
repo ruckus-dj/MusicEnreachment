@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApplicationRouteOutlet } from "../../../ui/app/ApplicationRouteOutlet";
 import { I18nProvider } from "../demoPreferences";
 import {
+  type DemoSettings,
   DemoSettingsBinder,
   initialDemoSettings,
   type SettingsScreenProps,
@@ -341,7 +342,7 @@ describe.each(["ru", "en"] as const)("SettingsScreen (%s)", (locale) => {
     expect(onSettings).not.toHaveBeenCalled();
     fireEvent.click(
       screen.getByRole("button", {
-        name: /save concurrency|сохранить параллельность/i,
+        name: /save .*concurrency|сохранить .*параллельность/i,
       }),
     );
     expect(onSettings).toHaveBeenCalledWith(
@@ -366,7 +367,7 @@ describe.each(["ru", "en"] as const)("SettingsScreen (%s)", (locale) => {
     fireEvent.change(input, { target: { value: "0" } });
     fireEvent.click(
       screen.getByRole("button", {
-        name: /save concurrency|сохранить параллельность/i,
+        name: /save .*concurrency|сохранить .*параллельность/i,
       }),
     );
     expect(input).toHaveFocus();
@@ -374,6 +375,154 @@ describe.each(["ru", "en"] as const)("SettingsScreen (%s)", (locale) => {
       /whole number|целое число/i,
     );
     expect(onSettings).not.toHaveBeenCalled();
+  });
+
+  it("saves background load, focuses an invalid field, and keeps it on remount", () => {
+    localStorage.setItem("music-design-v2-language", locale);
+    let current = { ...initialDemoSettings };
+    const onSettings = vi.fn((next: typeof initialDemoSettings) => {
+      current = next;
+    });
+    const element = () => (
+      <I18nProvider>
+        <SettingsScreen settings={current} onSettings={onSettings} />
+      </I18nProvider>
+    );
+    let view = render(element());
+    const input = screen.getByLabelText(
+      /heavy subprocesses|тяжёлые подпроцессы/i,
+    );
+    fireEvent.change(input, { target: { value: "0" } });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /save background load|сохранить фоновую нагрузку/i,
+      }),
+    );
+    expect(input).toHaveFocus();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /whole number from 1 to 32|целое число от 1 до 32/i,
+    );
+    expect(onSettings).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "5" } });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /save background load|сохранить фоновую нагрузку/i,
+      }),
+    );
+    expect(onSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        backgroundLoad: expect.objectContaining({ subprocess_limit: 5 }),
+      }),
+    );
+    expect(current.backgroundLoad?.subprocess_limit).toBe(5);
+    expect(Object.keys(current.backgroundLoad?.queue_workers ?? {})).toEqual([
+      "source-scan",
+      "matching-local",
+      "publication-assets",
+      "library-artist-photo",
+      "library-release-covers",
+      "provider-acoustid",
+    ]);
+
+    view.unmount();
+    view = render(element());
+    expect(
+      screen.getByLabelText(/heavy subprocesses|тяжёлые подпроцессы/i),
+    ).toHaveValue("5");
+  });
+
+  it("applies a confirmed background load replacement", () => {
+    localStorage.setItem("music-design-v2-language", locale);
+    let current: DemoSettings = {
+      ...initialDemoSettings,
+      backgroundLoad: structuredClone(initialDemoSettings.backgroundLoad!),
+    };
+    const onSettings = vi.fn((next: DemoSettings) => {
+      current = next;
+    });
+    const element = () => (
+      <I18nProvider>
+        <SettingsScreen settings={current} onSettings={onSettings} />
+      </I18nProvider>
+    );
+    const view = render(element());
+    const sourceScan = screen.getByRole("textbox", {
+      name: /source scan|сканирование источников/i,
+    });
+    fireEvent.change(sourceScan, { target: { value: "3" } });
+    current = {
+      ...current,
+      backgroundLoad: {
+        ...current.backgroundLoad!,
+        queue_workers: {
+          ...current.backgroundLoad!.queue_workers,
+          "source-scan": 5,
+        },
+      },
+    };
+    view.rerender(element());
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /save background load|сохранить фоновую нагрузку/i,
+      }),
+    );
+    const confirmation = screen.getByRole("dialog", {
+      name: /replace saved value|заменить сохранённое значение/i,
+    });
+    fireEvent.click(
+      within(confirmation).getByRole("button", {
+        name: /replace saved value|заменить сохранённое значение/i,
+      }),
+    );
+    expect(onSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        backgroundLoad: expect.objectContaining({
+          queue_workers: expect.objectContaining({ "source-scan": 3 }),
+        }),
+      }),
+    );
+    expect(current.backgroundLoad?.queue_workers["source-scan"]).toBe(3);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("focuses an invalid background load field after the leave prompt closes", async () => {
+    localStorage.setItem("music-design-v2-language", locale);
+    window.location.hash = "#/settings";
+    const view = render(
+      <I18nProvider>
+        <SettingsScreen settings={initialDemoSettings} onSettings={vi.fn()} />
+      </I18nProvider>,
+    );
+    const input = screen.getByLabelText(
+      /heavy subprocesses|тяжёлые подпроцессы/i,
+    );
+    fireEvent.change(input, { target: { value: "0" } });
+    window.history.pushState(null, "", "#/library");
+    fireEvent(window, new PopStateEvent("popstate"));
+    const dialog = await screen.findByRole("dialog", {
+      name: /unsaved settings|несохранённые настройки/i,
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: /save and leave|сохранить и уйти/i,
+      }),
+    );
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      /1 to 32|от 1 до 32/i,
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: /stay|остаться/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText(/heavy subprocesses|тяжёлые подпроцессы/i),
+      ).toHaveFocus(),
+    );
+    expect(window.location.hash).toBe("#/settings");
+    view.unmount();
   });
 
   it("guards browser hash/back navigation and keeps an invalid draft when leaving", async () => {

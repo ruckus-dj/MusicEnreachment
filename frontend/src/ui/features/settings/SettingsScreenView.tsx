@@ -1,5 +1,9 @@
 import type { ComponentProps, Key, Ref } from "react";
 import { AppButton } from "../../components/AppButton";
+import {
+  type SettingsBackgroundLoadModel,
+  SettingsBackgroundLoadSection,
+} from "./SettingsBackgroundLoadSection";
 import { SettingsConflictDialog } from "./SettingsConflictDialog";
 import { SettingsDraftConflictNotice } from "./SettingsDraftConflictNotice";
 import { SettingsFoldersSection } from "./SettingsFoldersSection";
@@ -92,6 +96,7 @@ export type SettingsScreenTabsViewProps = {
   selectedKey: SettingsTabKey;
   onSelectionChange: (key: Key) => void;
   general: SettingsGeneralModel;
+  backgroundLoad: SettingsBackgroundLoadModel;
   folders: ComponentProps<typeof SettingsFoldersSection>;
   tools: SettingsToolsTabViewProps;
   providers: SettingsProvidersSectionProps;
@@ -220,8 +225,11 @@ export function SettingsScreenView({
             selectedKey={ready.tabs.selectedKey}
             onSelectionChange={ready.tabs.onSelectionChange}
           >
-            <SettingsTabPanel id="general" forceMount>
+            <SettingsTabPanel id="general" className="grid gap-4" forceMount>
               <SettingsGeneralSection model={ready.tabs.general} />
+              <SettingsBackgroundLoadSection
+                model={ready.tabs.backgroundLoad}
+              />
             </SettingsTabPanel>
             <SettingsTabPanel id="folders" forceMount>
               <SettingsFoldersSection {...ready.tabs.folders} />

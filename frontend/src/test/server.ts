@@ -3,6 +3,7 @@ import { HttpResponse, http } from "msw";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll } from "vitest";
 import type {
+  BackgroundLoadSettings,
   SetupStateBody,
   SourceArtifactCleanupCandidatesBody,
 } from "../api/generated/client.schemas";
@@ -46,6 +47,20 @@ const defaultSettings: SetupStateBody = {
 const defaultHandlers = [
   // Library surfaces resolve the accepted MusicBrainz website base lazily.
   http.get("/api/settings", () => HttpResponse.json(defaultSettings)),
+  http.get("/api/settings/background-load", () =>
+    HttpResponse.json<BackgroundLoadSettings>({
+      queue_workers: {
+        "source-scan": 1,
+        "matching-local": 1,
+        "publication-assets": 1,
+        "library-artist-photo": 2,
+        "library-release-covers": 1,
+        "provider-acoustid": 1,
+      },
+      subprocess_limit: 4,
+      musicbrainz_self_hosted_concurrency: 4,
+    }),
+  ),
   // SourcesScreen mounts SourceArtifactCleanupPanel, which reads candidates on
   // first render; the empty baseline keeps unrelated tests off the error path.
   http.get("/api/source-analysis/artifacts/cleanup", () =>

@@ -26,13 +26,14 @@ type FPCalc struct {
 	executable string
 	timeout    time.Duration
 	start      fpcalcStarter
+	runner     *LimitedRunner
 }
 
 func NewFPCalc(executable string) (*FPCalc, error) {
 	if !filepath.IsAbs(executable) {
 		return nil, errors.New("fpcalc executable must be an absolute path")
 	}
-	return &FPCalc{executable: executable, timeout: fpcalcTimeout, start: startFPCalcProcess}, nil
+	return &FPCalc{executable: executable, timeout: fpcalcTimeout, start: startFPCalcProcess, runner: defaultHeavySubprocessRunner}, nil
 }
 
 type FPCalcResult struct {
@@ -244,6 +245,11 @@ func (p *execFPCalcProcess) kill() error {
 }
 
 func (p *FPCalc) run(parent context.Context, args []string) ([]byte, error) {
+	release, err := p.runner.acquire(parent)
+	if err != nil {
+		return nil, fmt.Errorf("fpcalc did not start: %w", err)
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(parent, p.timeout)
 	defer cancel()
 	process, err := p.start(ctx, p.executable, args)

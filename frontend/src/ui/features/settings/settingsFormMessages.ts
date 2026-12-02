@@ -35,6 +35,7 @@ export const settingsMessages = createNamespace({
     conflictWorkDirectory: "work directory",
     conflictToolsDirectory: "tools directory",
     conflictOutputDirectory: "publication directory",
+    conflictBackgroundLoad: "background load",
     inactiveMusicBrainzDraft:
       "To edit the draft URL or request interval, select Self-hosted in Providers.",
     staleSettings:
@@ -162,6 +163,7 @@ export const settingsMessages = createNamespace({
     conflictWorkDirectory: "рабочая папка",
     conflictToolsDirectory: "каталог инструментов",
     conflictOutputDirectory: "каталог публикации",
+    conflictBackgroundLoad: "фоновая нагрузка",
     inactiveMusicBrainzDraft:
       "Чтобы вернуться к черновику адреса или интервала запросов, выберите собственный сервер на вкладке «Провайдеры».",
     staleSettings:

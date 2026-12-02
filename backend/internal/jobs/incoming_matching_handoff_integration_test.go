@@ -5,8 +5,10 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"log/slog"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,9 +59,18 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 	if err := fixture.inventory.StoreSourceAnalysisWork(ctx, &work, steps); err != nil {
 		t.Fatalf("store second folder work: %v", err)
 	}
-	barrier := &liveCapacityPreparer{firstStarted: make(chan struct{}), releaseFirst: make(chan struct{})}
-	defer barrier.releaseFirstBarrier()
-	fixture.worker.WithPreparer(barrier)
+	analysisStarted, releaseAnalysis := make(chan struct{}), make(chan struct{})
+	defer close(releaseAnalysis)
+	var once sync.Once
+	preparer := service.NewSourceAnalysisPreparer(service.SourceAnalysisPreparerConfig{})
+	fixture.worker.WithPreparer(workerGroupPreparingFunc(func(ctx context.Context, request service.SourceAnalysisPrepareRequest) service.SourceAnalysisPreparation {
+		once.Do(func() { close(analysisStarted) })
+		select {
+		case <-releaseAnalysis:
+		case <-ctx.Done():
+		}
+		return preparer.Prepare(ctx, request)
+	}))
 
 	if err := fixture.registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://127.0.0.1:9"); err != nil {
 		t.Fatal(err)
@@ -99,8 +110,8 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 		pool.Close()
 	})
 	fixture.client = client
-	second := enqueueLiveCapacityOperation(t, ctx, fixture, work.ID)
-	waitMatchingHandoff(t, ctx, barrier.firstStarted, "second folder to start analysis")
+	second := enqueueMatchingHandoffAnalysis(t, ctx, fixture, work.ID)
+	waitMatchingHandoff(t, ctx, analysisStarted, "second folder to start analysis")
 
 	drained := make(chan struct{}, 1)
 	drain := func(ctx context.Context) error {
@@ -382,4 +393,31 @@ func waitMatchingHandoff(t *testing.T, ctx context.Context, signal <-chan struct
 	case <-ctx.Done():
 		t.Fatalf("wait for %s: %v", what, ctx.Err())
 	}
+}
+
+func enqueueMatchingHandoffAnalysis(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, workID uuid.UUID) *persistence.Operation {
+	t.Helper()
+	rerun := false
+	snapshot, err := json.Marshal(persistence.SourceAnalysisOperationSnapshot{
+		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion,
+		Mode:          persistence.SourceAnalysisModeBatch,
+		WorkIDs:       []uuid.UUID{workID},
+		RerunTarget:   &rerun,
+		SelectedSteps: []persistence.SourceAnalysisStepSelection{{WorkID: workID, Step: persistence.SourceStepSHA256}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	operation := &persistence.Operation{
+		ID: uuid.New(), Kind: service.SourceAnalysisOperationKind, State: "queued", Stage: service.SourceAnalysisStageQueued,
+		InputSnapshot: snapshot, Attempt: 1, SourceAnalysisMode: persistence.SourceAnalysisModeBatch,
+		TargetSourceRootID: &fixture.root.ID,
+	}
+	if err := fixture.inventory.CreateNormalizedSourceAnalysisOperationAndEnqueue(
+		ctx, operation, fixture.client, service.SourceAnalysisJobArgs{OperationID: operation.ID},
+		&river.InsertOpts{Queue: service.SourceAnalysisQueue},
+	); err != nil {
+		t.Fatalf("enqueue source analysis: %v", err)
+	}
+	return operation
 }

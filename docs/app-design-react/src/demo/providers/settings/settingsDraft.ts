@@ -1,3 +1,11 @@
+import {
+  type BackgroundLoadFieldID,
+  type BackgroundLoadQueueID,
+  type BackgroundLoadValues,
+  backgroundLoadMaxWorkers,
+  backgroundLoadQueueIDs,
+} from "../../../ui/features/settings/backgroundLoadSettings";
+
 export const settingsDraftStorageKey = "melotrove.settings-text-draft.v1";
 const discardedDraftMarker = JSON.stringify({ version: 1, discarded: true });
 let memoryDraft: SettingsDraftSnapshot | null | undefined;
@@ -33,6 +41,14 @@ export type SettingsTextDraft = {
   musicBrainzMode: "" | "public" | "self-hosted";
   musicBrainzURL: string;
   musicBrainzDelay: string;
+  backgroundQueueSourceScan: string;
+  backgroundQueueMatchingLocal: string;
+  backgroundQueuePublicationAssets: string;
+  backgroundQueueLibraryArtistPhoto: string;
+  backgroundQueueLibraryReleaseCovers: string;
+  backgroundQueueProviderAcoustID: string;
+  backgroundSubprocessLimit: string;
+  backgroundSelfHostedConcurrency: string;
 };
 
 export type SettingsDraftSnapshot = {
@@ -45,6 +61,110 @@ export type SettingsDraftField = Exclude<
   "toolsPathCandidate"
 >;
 
+export const backgroundLoadDraftFields: {
+  queueWorkers: Record<BackgroundLoadQueueID, keyof SettingsTextDraft>;
+  subprocessLimit: keyof SettingsTextDraft;
+  selfHostedConcurrency: keyof SettingsTextDraft;
+} = {
+  queueWorkers: {
+    "source-scan": "backgroundQueueSourceScan",
+    "matching-local": "backgroundQueueMatchingLocal",
+    "publication-assets": "backgroundQueuePublicationAssets",
+    "library-artist-photo": "backgroundQueueLibraryArtistPhoto",
+    "library-release-covers": "backgroundQueueLibraryReleaseCovers",
+    "provider-acoustid": "backgroundQueueProviderAcoustID",
+  },
+  subprocessLimit: "backgroundSubprocessLimit",
+  selfHostedConcurrency: "backgroundSelfHostedConcurrency",
+};
+
+export const backgroundLoadTextFields: (keyof SettingsTextDraft)[] = [
+  ...backgroundLoadQueueIDs.map(
+    (queue) => backgroundLoadDraftFields.queueWorkers[queue],
+  ),
+  backgroundLoadDraftFields.subprocessLimit,
+  backgroundLoadDraftFields.selfHostedConcurrency,
+];
+
+const settingsTextDraftFields: SettingsDraftField[] = [
+  "concurrency",
+  "matchingPairThreshold",
+  "toolsPath",
+  "publicationTemplate",
+  "workDirectory",
+  "outputDirectory",
+  "musicBrainzMode",
+  "musicBrainzURL",
+  "musicBrainzDelay",
+  ...backgroundLoadTextFields,
+] as SettingsDraftField[];
+
+export const defaultBackgroundLoadTextDraft = {
+  backgroundQueueSourceScan: "1",
+  backgroundQueueMatchingLocal: "1",
+  backgroundQueuePublicationAssets: "1",
+  backgroundQueueLibraryArtistPhoto: "2",
+  backgroundQueueLibraryReleaseCovers: "1",
+  backgroundQueueProviderAcoustID: "1",
+  backgroundSubprocessLimit: "4",
+  backgroundSelfHostedConcurrency: "4",
+} as const;
+
+export function backgroundLoadDraftField(
+  field: BackgroundLoadFieldID,
+): keyof SettingsTextDraft {
+  if (field === "subprocess_limit")
+    return backgroundLoadDraftFields.subprocessLimit;
+  if (field === "musicbrainz_self_hosted_concurrency")
+    return backgroundLoadDraftFields.selfHostedConcurrency;
+  return backgroundLoadDraftFields.queueWorkers[
+    field.slice("queue:".length) as BackgroundLoadQueueID
+  ];
+}
+
+export function backgroundLoadValuesFromDraft(
+  draft: SettingsTextDraft,
+): BackgroundLoadValues {
+  return {
+    queueWorkers: Object.fromEntries(
+      backgroundLoadQueueIDs.map((queue) => [
+        queue,
+        draft[backgroundLoadDraftFields.queueWorkers[queue]],
+      ]),
+    ) as Record<BackgroundLoadQueueID, string>,
+    subprocessLimit: draft[backgroundLoadDraftFields.subprocessLimit],
+    musicBrainzSelfHostedConcurrency:
+      draft[backgroundLoadDraftFields.selfHostedConcurrency],
+  };
+}
+
+export function backgroundLoadDraftPatch(
+  values: BackgroundLoadValues,
+): Pick<
+  SettingsTextDraft,
+  | "backgroundQueueSourceScan"
+  | "backgroundQueueMatchingLocal"
+  | "backgroundQueuePublicationAssets"
+  | "backgroundQueueLibraryArtistPhoto"
+  | "backgroundQueueLibraryReleaseCovers"
+  | "backgroundQueueProviderAcoustID"
+  | "backgroundSubprocessLimit"
+  | "backgroundSelfHostedConcurrency"
+> {
+  return {
+    backgroundQueueSourceScan: values.queueWorkers["source-scan"],
+    backgroundQueueMatchingLocal: values.queueWorkers["matching-local"],
+    backgroundQueuePublicationAssets: values.queueWorkers["publication-assets"],
+    backgroundQueueLibraryArtistPhoto:
+      values.queueWorkers["library-artist-photo"],
+    backgroundQueueLibraryReleaseCovers:
+      values.queueWorkers["library-release-covers"],
+    backgroundQueueProviderAcoustID: values.queueWorkers["provider-acoustid"],
+    backgroundSubprocessLimit: values.subprocessLimit,
+    backgroundSelfHostedConcurrency: values.musicBrainzSelfHostedConcurrency,
+  };
+}
+
 export function rebaseSettingsDraft(
   snapshot: SettingsDraftSnapshot,
   current: SettingsTextDraft,
@@ -52,17 +172,7 @@ export function rebaseSettingsDraft(
   let changed = false;
   const value = { ...snapshot.value };
   const baseline = { ...snapshot.baseline };
-  const fields: SettingsDraftField[] = [
-    "concurrency",
-    "matchingPairThreshold",
-    "toolsPath",
-    "publicationTemplate",
-    "workDirectory",
-    "outputDirectory",
-    "musicBrainzMode",
-    "musicBrainzURL",
-    "musicBrainzDelay",
-  ];
+  const fields = settingsTextDraftFields;
   for (const field of fields) {
     if (field === "toolsPath") {
       const candidateDirty =
@@ -96,17 +206,7 @@ export function rebaseSettingsDraft(
 export function mergeSettingsDraft(
   snapshot: SettingsDraftSnapshot,
   current: SettingsTextDraft,
-  fields: SettingsDraftField[] = [
-    "concurrency",
-    "matchingPairThreshold",
-    "toolsPath",
-    "publicationTemplate",
-    "workDirectory",
-    "outputDirectory",
-    "musicBrainzMode",
-    "musicBrainzURL",
-    "musicBrainzDelay",
-  ],
+  fields: SettingsDraftField[] = settingsTextDraftFields,
 ): SettingsTextDraft {
   const merged = {
     ...current,
@@ -163,7 +263,23 @@ export function readSettingsDraft(
         draft.musicBrainzMode === "public" ||
         draft.musicBrainzMode === "self-hosted");
     if (!valid(parsed.value) || !valid(parsed.baseline)) return null;
-    return parsed as SettingsDraftSnapshot;
+    const complete = (draft: Partial<SettingsTextDraft>): SettingsTextDraft => {
+      const next = { ...draft } as SettingsTextDraft;
+      for (const field of backgroundLoadTextFields) {
+        if (typeof next[field] !== "string")
+          Object.assign(next, {
+            [field]:
+              (defaultBackgroundLoadTextDraft as Partial<SettingsTextDraft>)[
+                field
+              ] ?? "",
+          });
+      }
+      return next;
+    };
+    return {
+      value: complete(parsed.value),
+      baseline: complete(parsed.baseline),
+    };
   } catch {
     return null;
   }
@@ -224,8 +340,10 @@ export function settingsDraftConflicts(
 }
 
 export function validConcurrency(value: string) {
+  const trimmed = value.trim();
   return (
-    /^[1-9]\d*$/.test(value.trim()) &&
-    Number.isSafeInteger(Number(value.trim()))
+    /^[1-9]\d*$/.test(trimmed) &&
+    Number(trimmed) >= 1 &&
+    Number(trimmed) <= backgroundLoadMaxWorkers
   );
 }

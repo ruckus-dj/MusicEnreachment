@@ -22,7 +22,7 @@ type UpdateSettingsBody struct {
 	PublicationPathTemplate       *string                     `json:"publication_path_template,omitempty" maxLength:"4096"`
 	PublicationRemoveSources      *bool                       `json:"publication_remove_sources,omitempty"`
 	PublicationAutoCompleteAlbums *bool                       `json:"publication_auto_complete_albums,omitempty"`
-	SourceFileConcurrency         *int                        `json:"source_file_concurrency,omitempty" minimum:"1"`
+	SourceFileConcurrency         *int                        `json:"source_file_concurrency,omitempty" minimum:"1" maximum:"32"`
 	MatchingPairThreshold         *float64                    `json:"matching_pair_threshold,omitempty" minimum:"0" maximum:"1"`
 	Expected                      *UpdateSettingsExpectedBody `json:"expected,omitempty"`
 }
@@ -34,7 +34,7 @@ type UpdateSettingsExpectedBody struct {
 	PublicationPathTemplate       *string  `json:"publication_path_template,omitempty" maxLength:"4096"`
 	PublicationRemoveSources      *bool    `json:"publication_remove_sources,omitempty"`
 	PublicationAutoCompleteAlbums *bool    `json:"publication_auto_complete_albums,omitempty"`
-	SourceFileConcurrency         *int     `json:"source_file_concurrency,omitempty" minimum:"1"`
+	SourceFileConcurrency         *int     `json:"source_file_concurrency,omitempty" minimum:"1" maximum:"32"`
 	MatchingPairThreshold         *float64 `json:"matching_pair_threshold,omitempty" minimum:"0" maximum:"1"`
 }
 

@@ -25,6 +25,31 @@ export interface ArtifactResponse {
   name: string;
 }
 
+export type BackgroundLoadSettingsQueueWorkers = {[key: string]: number};
+
+export interface BackgroundLoadSettings {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /**
+     * @minimum 1
+     * @maximum 32
+     */
+  musicbrainz_self_hosted_concurrency: number;
+  queue_workers: BackgroundLoadSettingsQueueWorkers;
+  /**
+     * @minimum 1
+     * @maximum 32
+     */
+  subprocess_limit: number;
+}
+
+export interface BackgroundLoadSettingsUpdate {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  expected: BackgroundLoadSettings;
+  values: BackgroundLoadSettings;
+}
+
 export interface BrowseDirectoriesBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -2130,7 +2155,10 @@ export interface SaveRuntimeBody {
   /** @maxLength 4096 */
   publication_path_template?: string;
   publication_remove_sources?: boolean;
-  /** @minimum 1 */
+  /**
+     * @minimum 1
+     * @maximum 32
+     */
   source_file_concurrency?: number;
   /** @maxLength 4096 */
   tools_directory?: string;
@@ -2580,7 +2608,10 @@ export interface UpdateSettingsExpectedBody {
   /** @maxLength 4096 */
   publication_path_template?: string;
   publication_remove_sources?: boolean;
-  /** @minimum 1 */
+  /**
+     * @minimum 1
+     * @maximum 32
+     */
   source_file_concurrency?: number;
   /** @maxLength 4096 */
   work_directory?: string;
@@ -2602,7 +2633,10 @@ export interface UpdateSettingsBody {
   /** @maxLength 4096 */
   publication_path_template?: string;
   publication_remove_sources?: boolean;
-  /** @minimum 1 */
+  /**
+     * @minimum 1
+     * @maximum 32
+     */
   source_file_concurrency?: number;
   /** @maxLength 4096 */
   work_directory?: string;
