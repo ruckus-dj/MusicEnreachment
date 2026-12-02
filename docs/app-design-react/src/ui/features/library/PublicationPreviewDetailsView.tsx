@@ -120,6 +120,7 @@ export interface PublicationPreviewInspection {
 
 export interface PublicationPreviewDetailsState {
   error: string;
+  preparationStatus?: string;
   loading: boolean;
   admittedOperationID: string;
   admittedOperationStatus?: string;
@@ -400,9 +401,11 @@ function LyricsDetails({
           ? copy.lyricsStateValue
           : plan.state === "absent"
             ? copy.lyricsStateAbsent
-            : plan.state === "unknown"
-              ? copy.lyricsStateUnknown
-              : copy.lyricsStateUnprocessable}
+            : plan.state === "pending"
+              ? copy.lyricsStatePending
+              : plan.state === "unknown"
+                ? copy.lyricsStateUnknown
+                : copy.lyricsStateUnprocessable}
       </p>
       <p>
         {copy.lyricsOrigin}:{" "}
@@ -414,7 +417,9 @@ function LyricsDetails({
               ? copy.lyricsOriginSource
               : plan.origin === "lrclib"
                 ? copy.lyricsOriginLrclib
-                : plan.origin}
+                : plan.origin === "current"
+                  ? copy.lyricsOriginCurrent
+                  : plan.origin}
       </p>
       {plan.state === "value" && plan.lyrics !== undefined && (
         <div>
@@ -474,6 +479,7 @@ export function PublicationPreviewDetailsView({
   const {
     inspection,
     error,
+    preparationStatus,
     loading,
     admittedOperationID,
     admittedOperationStatus,
@@ -502,6 +508,7 @@ export function PublicationPreviewDetailsView({
   return (
     <div className="min-w-0 space-y-3">
       {error && <p role="alert">{error}</p>}
+      {preparationStatus && <p role="status">{preparationStatus}</p>}
       {workflow !== "retained_same_path" &&
         needsExplicitChoice &&
         onSourceChoice && (
@@ -548,9 +555,12 @@ export function PublicationPreviewDetailsView({
               <p role="status">
                 {preview.confirmation_capability.status === "ready"
                   ? copy.retainedCapabilityReady
-                  : preview.confirmation_capability.status === "unchanged"
-                    ? copy.retainedUnchanged
-                    : copy.retainedBlocked}
+                  : preview.confirmation_capability.status ===
+                      "preparation_required"
+                    ? copy.retainedLyricsRequired
+                    : preview.confirmation_capability.status === "unchanged"
+                      ? copy.retainedUnchanged
+                      : copy.retainedBlocked}
               </p>
             )}
           <div>

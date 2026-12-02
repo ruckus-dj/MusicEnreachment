@@ -37,7 +37,7 @@ export function LibraryPositionConfirmButton({
   onConfirm,
 }: {
   locale: "en" | "ru";
-  label: "publish" | "retainedRepublish";
+  label: "publish" | "retainedRepublish" | "prepareLyrics";
   pending?: boolean;
   disabled?: boolean;
   onConfirm: () => void;

@@ -622,7 +622,10 @@ func (s *Operations) enqueueRetry(ctx context.Context, existing *persistence.Ope
 	case acoustIDLookupOperationKind:
 		return s.enqueuer.RetryOperationAndEnqueue(ctx, existing.ID, s.river, ProviderFetchOperationArgs{OperationID: existing.ID}, acoustIDFetchInsertOpts())
 	case "provider_release_lookup", "provider_recording_lookup", "provider_release_search", "provider_recording_search", "provider_artist_search", "provider_artist_release_browse":
-		return s.enqueuer.RetryOperationAndEnqueue(ctx, existing.ID, s.river, ProviderFetchOperationArgs{OperationID: existing.ID}, nil)
+		discography := existing.Kind == artistDiscographyOperationKind &&
+			existing.ProviderCacheKey != nil && strings.HasPrefix(*existing.ProviderCacheKey, artistDiscographyCachePrefix)
+		args := ProviderFetchOperationArgs{OperationID: existing.ID, Discography: discography}
+		return s.enqueuer.RetryOperationAndEnqueue(ctx, existing.ID, s.river, args, nil)
 	case SourceScanOperationKind:
 		if s.scanRetry == nil {
 			return nil, fmt.Errorf("retry operation: the repository cannot re-queue a source scan")

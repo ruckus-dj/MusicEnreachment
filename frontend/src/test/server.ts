@@ -46,10 +46,6 @@ const defaultSettings: SetupStateBody = {
 const defaultHandlers = [
   // Library surfaces resolve the accepted MusicBrainz website base lazily.
   http.get("/api/settings", () => HttpResponse.json(defaultSettings)),
-  http.post(
-    "/api/library/releases/:releaseId/cover/prepare",
-    () => new HttpResponse(null, { status: 204 }),
-  ),
   // SourcesScreen mounts SourceArtifactCleanupPanel, which reads candidates on
   // first render; the empty baseline keeps unrelated tests off the error path.
   http.get("/api/source-analysis/artifacts/cleanup", () =>

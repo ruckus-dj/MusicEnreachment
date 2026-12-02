@@ -53,15 +53,11 @@ func TestLibraryFirstPublicationAdmissionHTTP(t *testing.T) {
 		fake.admitRequest.PreviewDigest != digest || fake.admitRequest.ExpectedEpoch != epoch {
 		t.Fatalf("AdmitFirst arguments = calls:%d release:%s position:%s request:%+v", fake.admitCalls, fake.admitReleaseID, fake.admitPositionID, fake.admitRequest)
 	}
-	var queued struct {
-		ID    uuid.UUID `json:"id"`
-		Kind  string    `json:"kind"`
-		State string    `json:"state"`
-	}
+	var queued LibraryFirstPublicationAdmissionResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &queued); err != nil {
 		t.Fatal(err)
 	}
-	if queued.ID != operationID || queued.State != "queued" {
+	if queued.Publication == nil || queued.Publication.ID != operationID || queued.Publication.State != "queued" || queued.Preparation != nil {
 		t.Fatalf("queued operation = %+v", queued)
 	}
 
@@ -85,11 +81,23 @@ func TestLibraryFirstPublicationAdmissionHTTP(t *testing.T) {
 		t.Fatalf("stale admission status=%d: %s", response.Code, response.Body)
 	}
 
+	fake.admitErr = service.ErrProviderArtworkPending
+	response = libraryPublicationRequest(t, handler, http.MethodPost, path,
+		`{"preview_digest":"`+digest+`","expected_epoch":"`+epoch.String()+`"}`)
+	var pending LibraryFirstPublicationAdmissionResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &pending); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusAccepted || pending.Publication != nil || pending.Preparation == nil ||
+		pending.Preparation.Kind != "artwork" || pending.Preparation.State != "pending" {
+		t.Fatalf("background artwork preparation = %d: %s", response.Code, response.Body)
+	}
+
 	fake.admitErr = service.ErrPublicationArtwork
 	response = libraryPublicationRequest(t, handler, http.MethodPost, path,
 		`{"preview_digest":"`+digest+`","expected_epoch":"`+epoch.String()+`"}`)
 	if response.Code != http.StatusServiceUnavailable || strings.Contains(response.Body.String(), service.ErrPublicationArtwork.Error()) {
-		t.Fatalf("pending artwork status=%d: %s", response.Code, response.Body)
+		t.Fatalf("artwork failure status=%d: %s", response.Code, response.Body)
 	}
 }
 
@@ -137,5 +145,32 @@ func TestMatchingReceiptPublicationHTTPUsesOnlyExactOrdinaryWorkflow(t *testing.
 	rejected := libraryPublicationRequest(t, handler, http.MethodPost, target, strings.Replace(body, `"ordinary"`, `"forced"`, 1))
 	if rejected.Code != http.StatusBadRequest || fake.matchingReceiptAdmitCalls != 1 || fake.admitCalls != 0 {
 		t.Fatalf("forced receipt admission = %d, %s", rejected.Code, rejected.Body)
+	}
+}
+
+func TestPublicationPreparationReturnsOperationNotPublication(t *testing.T) {
+	id := uuid.New()
+	repository := libraryPublicationOperationSnapshotRepository{operation: &persistence.Operation{
+		ID: id, Kind: "preparation", State: "queued", Stage: "queued",
+	}}
+	for _, test := range []struct {
+		kind string
+		err  error
+	}{
+		{kind: "discography", err: &service.PublicationDiscographyPendingError{OperationID: id}},
+		{kind: "lyrics", err: &service.PublicationLyricsPendingError{OperationID: id}},
+	} {
+		t.Run(test.kind, func(t *testing.T) {
+			operations := service.NewOperations(repository)
+			output, err := publicationAdmissionOutput(t.Context(), operations, uuid.Nil, test.err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preparation := output.Body.Preparation
+			if output.Body.Publication != nil || preparation == nil || preparation.Kind != test.kind ||
+				preparation.State != "queued" || preparation.Operation == nil || preparation.Operation.ID != id {
+				t.Fatalf("preparation response = %+v", output.Body)
+			}
+		})
 	}
 }

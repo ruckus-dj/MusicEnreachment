@@ -37,6 +37,12 @@ type durableProviderOperationRepository interface {
 	ClaimProviderOperationDelivery(context.Context, uuid.UUID, int, int64) (int64, bool, error)
 }
 
+// activeProviderOperationStarter atomically starts or reuses a durable request
+// so concurrent explicit actions share one delivery.
+type activeProviderOperationStarter interface {
+	StartOrReuseActiveProviderOperation(context.Context, *persistence.Operation, persistence.RiverInserter, river.JobArgs) (*persistence.Operation, error)
+}
+
 // automaticAlbumDiscographyRepository owns the album-side handoff and resume
 // transactions for the dedicated discography River worker.
 type automaticAlbumDiscographyRepository interface {
@@ -50,6 +56,12 @@ const (
 	AcoustIDFetchQueue              = "provider-acoustid"
 
 	acoustIDLookupOperationKind = "provider_acoustid_lookup"
+
+	// artistDiscographyOperationKind reuses the single artist-release browse
+	// operation kind. The intent flag selects the compound, multi-page fetch so
+	// existing operation routing, retry and delivery fencing keep working.
+	artistDiscographyOperationKind = "provider_artist_release_browse"
+	artistDiscographyCachePrefix   = "artist-discography:"
 )
 
 func acoustIDFetchInsertOpts() *river.InsertOpts {
@@ -60,6 +72,9 @@ func acoustIDFetchInsertOpts() *river.InsertOpts {
 // Workers reload the typed intent and captured source configuration from operation.
 type ProviderFetchOperationArgs struct {
 	OperationID uuid.UUID `json:"operation_id"`
+	// Discography disables the ordinary River deadline for a compound
+	// multi-page artist fetch, mirroring the background artwork worker.
+	Discography bool `json:"discography,omitempty"`
 }
 
 func (ProviderFetchOperationArgs) Kind() string { return "provider_fetch_v1" }
@@ -74,6 +89,10 @@ type providerFetchIntent struct {
 	MBID          string `json:"mbid,omitempty"`
 	Offset        int    `json:"offset,omitempty"`
 	Limit         int    `json:"limit,omitempty"`
+	// Discography marks the compound artist-release browse that records the
+	// complete discography instead of caching one page. It reuses the artist
+	// release browse operation kind so no new River or operation schema exists.
+	Discography bool `json:"discography,omitempty"`
 }
 
 func NewProviderFetchService(registry *settings.Registry, factory *ProviderFactory, cache *persistence.ProviderCacheRepository) *ProviderFetchService {
@@ -234,6 +253,51 @@ func (service *ProviderFetchService) ArtistDiscographyComplete(ctx context.Conte
 	return service.cache.IsArtistDiscographyComplete(ctx, source.ID, config.Identity, artistID)
 }
 
+// StartArtistDiscographyOperation admits the complete discography as one
+// durable provider operation. The caller should only use it after a cache-only
+// readiness check; the worker reloads the pinned configuration and performs no
+// work for an already complete discography. A repeated request reuses the
+// active operation for the exact artist and configuration.
+func (service *ProviderFetchService) StartArtistDiscographyOperation(ctx context.Context, artistMBID string) (*persistence.Operation, error) {
+	artistID := strings.ToLower(strings.TrimSpace(artistMBID))
+	if !validProviderMBID(artistID) {
+		return nil, errors.New("invalid MusicBrainz artist id")
+	}
+	starter, ok := service.operations.(activeProviderOperationStarter)
+	if !ok || service.river == nil {
+		return nil, errors.New("durable artist discography operations are unavailable")
+	}
+	config, err := service.registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read MusicBrainz provider configuration: %w", err)
+	}
+	if config.Identity == "" {
+		return nil, ErrMusicBrainzConfigurationMissing
+	}
+	source, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := json.Marshal(providerFetchIntent{SchemaVersion: 1, MBID: artistID, Discography: true})
+	if err != nil {
+		return nil, fmt.Errorf("encode provider operation intent: %w", err)
+	}
+	sourceID, identity, providerKey := source.ID, config.Identity, artistDiscographyCacheKey(artistID)
+	operation := &persistence.Operation{
+		ID: uuid.New(), Kind: artistDiscographyOperationKind, State: "queued", Stage: "queued", InputSnapshot: snapshot,
+		ProviderSourceID: &sourceID, ProviderConfigurationIdentity: &identity,
+		ProviderID: &source.ProviderID, ProviderEndpoint: source.Endpoint,
+		ProviderCacheKey: &providerKey,
+	}
+	return starter.StartOrReuseActiveProviderOperation(
+		ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID, Discography: true},
+	)
+}
+
+func artistDiscographyCacheKey(artistID string) string {
+	return artistDiscographyCachePrefix + artistID
+}
+
 // DeferArtistDiscography hands one automatic album request to the dedicated
 // provider worker. The album request row owns the handoff; a second handoff
 // while the provider work is active is a no-op.
@@ -377,6 +441,9 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("provider operation intent has trailing data"))
+	}
+	if intent.Discography {
+		return service.executeArtistDiscographyOperation(ctx, operations, operation, epoch, intent.MBID)
 	}
 	if err := operations.RunningForProviderDelivery(ctx, operation, epoch, "fetching_provider"); err != nil {
 		return err
@@ -561,6 +628,38 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 	}
 	// The safe user-facing failure is persisted; do not make River retry a settled operation.
 	return nil
+}
+
+// executeArtistDiscographyOperation performs the compound artist-release browse
+// under the captured provider configuration. It writes only accepted pages and
+// the completion marker; no HTTP request runs on the admission request.
+func (service *ProviderFetchService) executeArtistDiscographyOperation(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch int64, artistMBID string) error {
+	artistID := strings.ToLower(strings.TrimSpace(artistMBID))
+	if operation.Kind != artistDiscographyOperationKind || !validProviderMBID(artistID) ||
+		operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil {
+		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("provider operation intent is invalid"))
+	}
+	if err := operations.RunningForProviderDelivery(ctx, operation, epoch, "fetching_provider"); err != nil {
+		return err
+	}
+	config, err := service.registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return service.failProviderOperation(ctx, operations, operation, epoch, err)
+	}
+	if config.Identity != *operation.ProviderConfigurationIdentity {
+		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("MusicBrainz configuration changed"))
+	}
+	source, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		return service.failProviderOperation(ctx, operations, operation, epoch, err)
+	}
+	if source.ID != *operation.ProviderSourceID {
+		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("provider source changed"))
+	}
+	if err := service.ensureArtistDiscographyForConfig(ctx, config, source, artistID); err != nil {
+		return service.failProviderOperation(ctx, operations, operation, epoch, err)
+	}
+	return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_response_saved")
 }
 
 func (service *ProviderFetchService) SearchReleases(ctx context.Context, query string, offset, limit int) (musicbrainz.SearchResult, error) {

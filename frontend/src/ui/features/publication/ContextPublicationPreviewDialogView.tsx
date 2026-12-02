@@ -388,6 +388,11 @@ function PreviewDialog({
             {error}
           </p>
         )}
+        {details?.preparationStatus && (
+          <p role="status" className="m-0 wrap-anywhere">
+            {details.preparationStatus}
+          </p>
+        )}
         {(!details || details.loading) && (
           <p role="status" className="m-0">
             {copy.loading}
@@ -406,9 +411,12 @@ function PreviewDialog({
               "ready"
                 ? copy.retainedCapabilityReady
                 : details.inspection.preview.confirmation_capability.status ===
-                    "unchanged"
-                  ? copy.retainedUnchanged
-                  : copy.retainedBlocked}
+                    "preparation_required"
+                  ? copy.retainedLyricsRequired
+                  : details.inspection.preview.confirmation_capability
+                        .status === "unchanged"
+                    ? copy.retainedUnchanged
+                    : copy.retainedBlocked}
             </p>
           )}
         {notices?.length ? (
@@ -462,7 +470,7 @@ function PreviewDialog({
             <div className="mt-3 min-w-0">
               <PublicationPreviewDetailsView
                 locale={locale}
-                state={disclosureDetails}
+                state={{ ...disclosureDetails, preparationStatus: undefined }}
                 sourceGroupName={sourceGroupName}
                 onSourceChoice={onSourceChoice}
                 onRefresh={onRefresh}
@@ -480,11 +488,13 @@ function PreviewDialog({
             isDisabled={confirmControl.pending || confirmControl.disabled}
             onPress={confirmControl.onConfirm}
           >
-            {confirmControl.pending
-              ? copy.publicationStart
-              : republish
-                ? dialogCopy.republishConfirm
-                : copy.publish}
+            {confirmControl.label === "prepareLyrics"
+              ? copy.prepareLyrics
+              : confirmControl.pending
+                ? copy.publicationStart
+                : republish
+                  ? dialogCopy.republishConfirm
+                  : copy.publish}
           </AppButton>
         )}
         <AppButton type="button" onPress={onDismiss}>

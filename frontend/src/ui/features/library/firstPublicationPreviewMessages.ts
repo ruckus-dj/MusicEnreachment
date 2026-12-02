@@ -10,7 +10,12 @@ export const firstPublicationPreviewMessages = {
       "Could not load the preview. Check your connection and try again.",
     confirmFailed: "Could not confirm the preview.",
     artworkPreparing:
-      "Cover artwork is still being prepared. Request the preview again in a moment.",
+      "The cover is being prepared. Try publishing again in a moment.",
+    metadataPreparing:
+      "MusicBrainz data is being prepared. Try publishing again in a moment.",
+    lyricsPreparing:
+      "Lyrics lookup started. Refresh the preview when it finishes.",
+    preparationFailed: "Preparation failed. Try again.",
     admissionPending: "Sending publication confirmation…",
     refreshFailed: "Could not read the publication operation.",
     receiptAdmissionUncertain:
@@ -56,6 +61,8 @@ export const firstPublicationPreviewMessages = {
     currentWorkflow: "CURRENT action",
     currentCompare: "Compare",
     retainedRepublish: "Republish selected source",
+    prepareLyrics: "Find lyrics",
+    retainedLyricsRequired: "Find lyrics before confirming this replacement.",
     retainedPlan: "Republish plan",
     retainedCapabilityReady:
       "The selected source is eligible for republishing. The publication is revalidated before start; final installation is not guaranteed.",
@@ -110,16 +117,20 @@ export const firstPublicationPreviewMessages = {
     lyricsStateAbsent: "absent — no lyrics are planned",
     lyricsStateValue: "value — lyrics text is planned",
     lyricsStateUnknown: "unknown — not established",
+    lyricsStatePending: "lookup required",
     lyricsStateUnprocessable: "unprocessable — not established",
     lyricsOrigin: "Planned lyrics origin",
     lyricsOriginNone: "none",
     lyricsOriginManual: "manual",
     lyricsOriginSource: "source",
     lyricsOriginLrclib: "LRCLIB",
+    lyricsOriginCurrent: "current publication",
     lyricsPlannedText: "Planned lyrics text (exact)",
     lyricsChecksum: "Planned text SHA-256",
     lyricsWarning: "Acquisition warning",
     lyricsWarnings: {
+      lyrics_lookup_pending: "the lyrics lookup has not finished",
+      lyrics_current_value_invalid: "the current lyrics could not be verified",
       lyrics_manual_value_invalid: "the manual lyrics value is invalid",
       lyrics_source_metadata_unavailable:
         "source metadata is unavailable, so planned lyrics are not established",
@@ -187,7 +198,12 @@ export const firstPublicationPreviewMessages = {
       "Не удалось загрузить предпросмотр. Проверьте соединение и повторите попытку.",
     confirmFailed: "Не удалось подтвердить предпросмотр.",
     artworkPreparing:
-      "Обложка ещё подготавливается. Запросите предпросмотр снова через мгновение.",
+      "Обложка ещё готовится. Попробуйте опубликовать чуть позже.",
+    metadataPreparing:
+      "Данные MusicBrainz ещё готовятся. Попробуйте опубликовать чуть позже.",
+    lyricsPreparing:
+      "Поиск текста запущен. Обновите предпросмотр после завершения.",
+    preparationFailed: "Не удалось подготовить данные. Попробуйте снова.",
     admissionPending: "Отправка подтверждения публикации…",
     refreshFailed: "Не удалось получить состояние операции публикации.",
     receiptAdmissionUncertain:
@@ -233,6 +249,8 @@ export const firstPublicationPreviewMessages = {
     currentWorkflow: "Действие с текущей публикацией",
     currentCompare: "Сравнение",
     retainedRepublish: "Повторная публикация выбранного источника",
+    prepareLyrics: "Найти текст",
+    retainedLyricsRequired: "Найдите текст, прежде чем подтверждать замену.",
     retainedPlan: "План повторной публикации",
     retainedCapabilityReady:
       "Выбранный источник доступен для повторной публикации. Перед запуском публикация будет проверена повторно; успешная установка не гарантируется.",
@@ -288,16 +306,20 @@ export const firstPublicationPreviewMessages = {
     lyricsStateAbsent: "отсутствует — текст не планируется",
     lyricsStateValue: "значение — планируется текст песни",
     lyricsStateUnknown: "неизвестно — не установлено",
+    lyricsStatePending: "требуется поиск",
     lyricsStateUnprocessable: "не может быть обработан — не установлено",
     lyricsOrigin: "Источник планируемого текста",
     lyricsOriginNone: "нет",
     lyricsOriginManual: "вручную",
     lyricsOriginSource: "источник",
     lyricsOriginLrclib: "LRCLIB",
+    lyricsOriginCurrent: "действующая публикация",
     lyricsPlannedText: "Планируемый текст песни (точно)",
     lyricsChecksum: "SHA-256 планируемого текста",
     lyricsWarning: "Предупреждение получения",
     lyricsWarnings: {
+      lyrics_lookup_pending: "поиск текста ещё не завершён",
+      lyrics_current_value_invalid: "не удалось проверить текущий текст",
       lyrics_manual_value_invalid: "значение ручного текста некорректно",
       lyrics_source_metadata_unavailable:
         "метаданные источника недоступны, поэтому планируемый текст не установлен",

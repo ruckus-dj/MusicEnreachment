@@ -9,18 +9,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// PrepareFirstCover performs at most one artwork preparation for an eligible
-// first publication position. A position with CURRENT or an active attempt is a
-// no-op. Manual cover selections retain priority, but their exact MusicBrainz
-// edition still prepares gallery originals so a later publication can use the
-// persisted front or saved local source. This method is the explicit
-// preparation step for read-only previews: preview and admission planning never
-// fetch artwork themselves.
-func (service *LibraryPublications) PrepareFirstCover(ctx context.Context, releaseID, positionID uuid.UUID) error {
-	_, err := service.prepareFirstCover(ctx, releaseID, positionID, false)
-	return err
-}
-
 // prepareFirstCover captures the position state, prepares artwork outside any
 // admission transaction, then recaptures the context so a caller can plan
 // against the authority it just froze. background selects the unattended

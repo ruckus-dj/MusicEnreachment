@@ -26,9 +26,11 @@ const publicationPreparedLyricsMigration = "20261201000000"
 
 const publicationAlbumHandoffMigration = "20261201010000"
 
+const publicationLyricsLookupMigration = "20261202000000"
+
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
-	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration,
+	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration, publicationLyricsLookupMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -59,6 +61,7 @@ func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *te
 	}
 	assertMigrationGroup(t, group, currentMigrationNames[1:], "rolled back upgrade")
 	if relationName(t, db, "scan_pipeline_run") != nil || relationName(t, db, "incoming_group_member_location_location_idx") != nil ||
+		relationName(t, db, "publication_lyrics_lookup") != nil ||
 		relationName(t, db, "operation") == nil || columnExists(t, db, "track_publication_attempt", "prepared_lyrics") ||
 		columnExists(t, db, "publication_automatic_album", "album_delivery") {
 		t.Fatal("rollback should remove only the additive schema")
@@ -103,7 +106,7 @@ func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
 			t.Errorf("scan attribution table %s remains after rollback", table)
 		}
 	}
-	for _, table := range []string{"app_setting", "operation", "source_root", "media_metadata_result", "release_track", "publication_manual_lyrics_receipt", "collection", "collection_artist", "collection_release"} {
+	for _, table := range []string{"app_setting", "operation", "source_root", "media_metadata_result", "release_track", "publication_manual_lyrics_receipt", "publication_lyrics_lookup", "collection", "collection_artist", "collection_release"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after baseline rollback", table)
 		}
@@ -126,7 +129,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.Open(t)
 	prior := migrate.NewMigrations()
-	for _, migration := range loadMigrations(t).Sorted()[:len(currentMigrationNames)-1] {
+	for _, migration := range loadMigrations(t).Sorted()[:len(currentMigrationNames)-2] {
 		prior.Add(migration)
 	}
 	migrator := migrate.NewMigrator(db, prior, migrate.WithMarkAppliedOnSuccess(true))
@@ -173,7 +176,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{publicationAlbumHandoffMigration}, "rolled back album handoff")
+	assertMigrationGroup(t, group, []string{publicationAlbumHandoffMigration, publicationLyricsLookupMigration}, "rolled back album handoff and lyrics lookup")
 }
 
 func TestUnsafeBaselineRollbackIsAtomic(t *testing.T) {
@@ -487,6 +490,7 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	var deletionOperationKind, deletionMutationTarget, deletionTargetIdentity, deletionUUIDArrayValidator, manualReceiptRetirementGuard, manualReceiptDeleteGuard, manualReceiptWriteOnce int
 	var tagEncodingColumns, tagEncodingConstraint int
 	var obsoleteCollectionTables int
+	var lyricsLookupTable, lyricsLookupKeyIndex, lyricsPreparationKind int
 	ctx := context.Background()
 	checks := []struct {
 		query  string
@@ -523,6 +527,9 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='media_metadata_result' AND column_name='tag_encoding' AND data_type='jsonb' AND is_nullable='YES'`, &tagEncodingColumns, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.media_metadata_result'::regclass AND conname='media_metadata_result_tag_encoding_check' AND contype='c'`, &tagEncodingConstraint, 1},
 		{`SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname IN ('collection','collection_artist','collection_release')`, &obsoleteCollectionTables, 0},
+		{`SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='publication_lyrics_lookup' AND relkind='r'`, &lyricsLookupTable, 1},
+		{`SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND tablename='publication_lyrics_lookup' AND indexname='publication_lyrics_lookup_operation_id_key'`, &lyricsLookupKeyIndex, 1},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_kind_check' AND pg_get_constraintdef(oid) LIKE '%prepare_publication_lyrics_v1%'`, &lyricsPreparationKind, 1},
 	}
 	for _, check := range checks {
 		if err := database.NewRaw(check.query).Scan(ctx, check.result); err != nil {

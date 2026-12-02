@@ -69,6 +69,9 @@ func registerLibraryReleaseCoverCandidates(api huma.API, candidates *service.Rel
 		}
 		result, err := candidates.Select(ctx, releaseID, input.ImageID, input.Body.ExpectedRevision)
 		if err != nil {
+			if errors.Is(err, service.ErrProviderArtworkPending) {
+				return nil, huma.Error503ServiceUnavailable("release artwork is still being downloaded")
+			}
 			return nil, libraryReleaseCoverError(err)
 		}
 		return &libraryReleaseCoverOutput{Body: result}, nil

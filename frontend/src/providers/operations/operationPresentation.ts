@@ -47,6 +47,12 @@ const operationStageLabels: Record<string, LocalizedText> = {
     ru: "Запрос к MusicBrainz",
   },
   fetching_acoustid: { en: "Requesting AcoustID", ru: "Запрос к AcoustID" },
+  fetching_lyrics: { en: "Searching LRCLIB", ru: "Поиск текста в LRCLIB" },
+  lyrics_ready: { en: "Lookup result saved", ru: "Результат поиска сохранён" },
+  lyrics_preparation_failed: {
+    en: "Lyrics lookup failed",
+    ru: "Не удалось выполнить поиск текста",
+  },
   provider_cache_reused: {
     en: "Using saved data",
     ru: "Использованы сохранённые данные",
@@ -130,6 +136,7 @@ const operationTargetLabels: Record<string, LocalizedText> = {
   matching_evaluation_v1: { en: "Library recordings", ru: "Записи библиотеки" },
   matching_apply_v1: { en: "Library recordings", ru: "Записи библиотеки" },
   publish_track_v1: { en: "Track", ru: "Трек" },
+  prepare_publication_lyrics_v1: { en: "LRCLIB", ru: "LRCLIB" },
   cleanup_publication_sources_v1: {
     en: "Published source files",
     ru: "Исходные файлы публикации",

@@ -76,7 +76,7 @@ func TestPrepareFirstCoverPreparesEveryOrdinaryFirstPublication(t *testing.T) {
 			if test.acquisition != nil {
 				service.WithPublicationArtwork(test.acquisition)
 			}
-			err := service.PrepareFirstCover(context.Background(), releaseID, positionID)
+			_, err := service.prepareFirstCover(context.Background(), releaseID, positionID, false)
 			if test.wantError != nil && !errors.Is(err, test.wantError) {
 				t.Fatalf("error = %v, want %v", err, test.wantError)
 			}
@@ -110,7 +110,7 @@ func TestPrepareFirstCoverHonorsCancellation(t *testing.T) {
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(acquisition)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := service.PrepareFirstCover(ctx, releaseID, positionID); !errors.Is(err, context.Canceled) {
+	if _, err := service.prepareFirstCover(ctx, releaseID, positionID, false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context cancellation", err)
 	}
 	if acquisition.calls != 0 || repository.reads != 1 {
@@ -120,80 +120,7 @@ func TestPrepareFirstCoverHonorsCancellation(t *testing.T) {
 
 func TestPrepareFirstCoverRejectsMissingIdentity(t *testing.T) {
 	service := newLibraryPublications(&coverPreparationRepository{}, firstPreviewSettings{}, nil, tools.Platform{})
-	if err := service.PrepareFirstCover(context.Background(), uuid.Nil, uuid.New()); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+	if _, err := service.prepareFirstCover(context.Background(), uuid.Nil, uuid.New(), false); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 		t.Fatalf("error = %v, want admission conflict", err)
 	}
-}
-
-func TestPrepareSelectionCoversAcquiresOncePerEligibleRelease(t *testing.T) {
-	releaseA, releaseB, releaseC := uuid.New(), uuid.New(), uuid.New()
-	positions := []LibraryPublicationSelectionPosition{
-		{ReleaseID: releaseA, PositionID: uuid.New()},
-		{ReleaseID: releaseA, PositionID: uuid.New()},
-		{ReleaseID: releaseA, PositionID: uuid.New()},
-		{ReleaseID: releaseB, PositionID: uuid.New()},
-		{ReleaseID: releaseC, PositionID: uuid.New()},
-	}
-	automaticAbsent := persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}
-	snapshots := map[LibraryPublicationSelectionPosition]*persistence.LibraryFirstPublicationContext{
-		positions[0]: func() *persistence.LibraryFirstPublicationContext {
-			snapshot := firstPublicationCoverSnapshot(releaseA, positions[0].PositionID, automaticAbsent)
-			snapshot.Library.Current = &persistence.LibraryPublicationCurrent{}
-			return snapshot
-		}(),
-		positions[1]: firstPublicationCoverSnapshot(releaseA, positions[1].PositionID, automaticAbsent),
-		positions[2]: firstPublicationCoverSnapshot(releaseA, positions[2].PositionID, automaticAbsent),
-		positions[3]: firstPublicationCoverSnapshot(releaseB, positions[3].PositionID, automaticAbsent),
-		positions[4]: firstPublicationCoverSnapshot(releaseC, positions[4].PositionID, persistence.EffectiveReleaseCoverSummary{Revision: 2, Mode: "manual", State: "absent"}),
-	}
-	repository := &selectionCoverPreparationRepository{snapshots: snapshots}
-	acquisition := &artworkPreparationFixture{}
-	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(acquisition)
-	if err := service.prepareSelectionCovers(context.Background(), positions, repository); err != nil {
-		t.Fatal(err)
-	}
-	if acquisition.calls != 3 {
-		t.Fatalf("acquisition calls = %d, want one per eligible release including manual authority", acquisition.calls)
-	}
-	if len(acquisition.releases) != 3 || acquisition.releases[0] != releaseA || acquisition.releases[1] != releaseB || acquisition.releases[2] != releaseC {
-		t.Fatalf("acquisition releases = %v", acquisition.releases)
-	}
-}
-
-func TestPrepareSelectionCoversReportsPendingArtworkAndHonorsCancellation(t *testing.T) {
-	releaseA, releaseB := uuid.New(), uuid.New()
-	automaticAbsent := persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}
-	positions := []LibraryPublicationSelectionPosition{
-		{ReleaseID: releaseA, PositionID: uuid.New()},
-		{ReleaseID: releaseB, PositionID: uuid.New()},
-	}
-	snapshots := map[LibraryPublicationSelectionPosition]*persistence.LibraryFirstPublicationContext{
-		positions[0]: firstPublicationCoverSnapshot(releaseA, positions[0].PositionID, automaticAbsent),
-		positions[1]: firstPublicationCoverSnapshot(releaseB, positions[1].PositionID, automaticAbsent),
-	}
-	repository := &selectionCoverPreparationRepository{snapshots: snapshots}
-
-	acquisition := &artworkPreparationFixture{err: errors.New("provider failure")}
-	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(acquisition)
-	if err := service.prepareSelectionCovers(context.Background(), positions, repository); !errors.Is(err, ErrPublicationArtwork) {
-		t.Fatalf("pending artwork error = %v, want ErrPublicationArtwork", err)
-	}
-	if acquisition.calls != 1 {
-		t.Fatalf("acquisition calls = %d, want pending artwork to stop the batch", acquisition.calls)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := service.prepareSelectionCovers(ctx, positions, repository); !errors.Is(err, context.Canceled) {
-		t.Fatalf("error = %v, want cancellation", err)
-	}
-}
-
-type selectionCoverPreparationRepository struct {
-	firstPreviewRepository
-	snapshots map[LibraryPublicationSelectionPosition]*persistence.LibraryFirstPublicationContext
-}
-
-func (repository *selectionCoverPreparationRepository) ReadLibraryFirstPublicationContext(_ context.Context, releaseID, positionID uuid.UUID) (*persistence.LibraryFirstPublicationContext, error) {
-	return repository.snapshots[LibraryPublicationSelectionPosition{ReleaseID: releaseID, PositionID: positionID}], nil
 }

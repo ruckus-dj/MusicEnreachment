@@ -6,15 +6,16 @@ import {
   useRef,
   useState,
 } from "react";
+import { useOperationFollower } from "../../api/client/useOperationFollower";
 import {
   getLibraryFirstPublicationPreview,
-  prepareLibraryReleaseCover,
   startLibraryFirstPublication,
 } from "../../api/generated/client";
 import type {
   FirstPublicationPreviewSource,
   LibraryFirstPublicationAdmissionInputBody,
   LibraryFirstPublicationPreviewResponse,
+  OperationResponse,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
 import { firstPublicationPreviewMessages } from "../../ui/features/library/firstPublicationPreviewMessages";
@@ -86,6 +87,7 @@ export type PublicationPreviewState = {
   loading: boolean;
   confirming: boolean;
   error: string;
+  preparationStatus?: string;
   admittedOperationID: string;
   admissionUncertain: boolean;
   blockers: string[];
@@ -216,11 +218,11 @@ function sameChoice(
 }
 
 function responseError(
-  data: { detail?: string },
+  data: { detail?: string } | undefined,
   status: number,
   fallback: (status: number) => string,
 ) {
-  return data.detail || fallback(status);
+  return data?.detail || fallback(status);
 }
 
 export type FirstPublicationPreviewProps = {
@@ -279,6 +281,11 @@ export function FirstPublicationPreview({
   const [loading, setLoading] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState("");
+  const [preparationStatus, setPreparationStatus] = useState("");
+  const [preparationOperation, setPreparationOperation] = useState<{
+    snapshot: OperationResponse;
+    request: number;
+  }>();
   const [admittedOperationID, setAdmittedOperationID] = useState("");
   const [admissionUncertain, setAdmissionUncertain] = useState(false);
   const aggregateStateRef = useRef<PublicationPreviewState>({
@@ -352,6 +359,7 @@ export function FirstPublicationPreview({
     setDialogWorkflow(undefined);
     setConfirming(false);
     setError("");
+    setPreparationStatus("");
     setAdmittedOperationID("");
     setAdmissionUncertain(false);
     confirmationPending.current = false;
@@ -440,34 +448,13 @@ export function FirstPublicationPreview({
       currentIdentity.current = requestIdentity;
       setLoading(true);
       setError("");
+      setPreparationStatus("");
       setPreview(undefined);
       // Replanning the same position must not unmount the focused source
       // choice. Fresh opens and position changes still start from no choices.
       if (!preserveCandidates) setSourceCandidates([]);
       setPreviewChoiceKey("");
       try {
-        if (
-          requestWorkflow === "first" ||
-          requestWorkflow === "matching_receipt"
-        ) {
-          // Artwork is optional. Ask the server to prepare the automatic
-          // default before the read-only, digest-bearing preview. A 503 means
-          // the provider is still preparing, so avoid a preview that would
-          // misreport the not-yet-cached cover as absent.
-          try {
-            const preparation = await prepareLibraryReleaseCover(releaseId, {
-              position_id: positionId,
-            });
-            if (!isCurrentRequest(request, requestIdentity, true)) return;
-            if (preparation.status === 503) {
-              setError(copy.artworkPreparing);
-              return;
-            }
-          } catch {
-            // An artwork request failure must not prevent audio planning.
-          }
-          if (!isCurrentRequest(request, requestIdentity, true)) return;
-        }
         const response = await getLibraryFirstPublicationPreview(
           releaseId,
           positionId,
@@ -870,6 +857,8 @@ export function FirstPublicationPreview({
     confirmationPending.current = true;
     setConfirming(true);
     setError("");
+    setPreparationStatus("");
+    let rereadPreparedPreview = false;
     try {
       let body: LibraryFirstPublicationAdmissionInputBody;
       if (requestIdentity.workflow === "retained_same_path") {
@@ -921,13 +910,35 @@ export function FirstPublicationPreview({
         ? await onSubmitReceipt?.(confirmedReceipt, body)
         : await startLibraryFirstPublication(releaseId, positionId, body);
       if (!response || !isCurrentRequest(request, requestIdentity)) return;
-      if (response.status === 202) {
+      if (response.status === 202 && response.data.preparation) {
+        const { kind, state, operation } = response.data.preparation;
+        if (state === "ready" || state === "succeeded") {
+          rereadPreparedPreview = true;
+          return;
+        }
+        if (state === "failed") {
+          setError(operation?.safe_error || copy.preparationFailed);
+          return;
+        }
+        if (operation)
+          setPreparationOperation({ snapshot: operation, request });
+        setPreparationStatus(
+          kind === "artwork"
+            ? copy.artworkPreparing
+            : kind === "lyrics"
+              ? copy.lyricsPreparing
+              : copy.metadataPreparing,
+        );
+        return;
+      }
+      if (response.status === 202 && response.data.publication?.id) {
+        const operationId = response.data.publication.id;
         admissionLocked.current = true;
         setDialogOpen(false);
-        setAdmittedOperationID(response.data.id);
+        setAdmittedOperationID(operationId);
         setPreview(undefined);
         setSourceCandidates([]);
-        onAdmitted(response.data.id);
+        onAdmitted(operationId);
         return;
       }
       if (response.status === 409) {
@@ -941,7 +952,7 @@ export function FirstPublicationPreview({
       admissionLocked.current = true;
       setAdmissionUncertain(true);
       setError(
-        `${responseError(response.data, response.status, copy.requestFailed)} ${copy.unknownStart}`,
+        `${responseError(response.status === 202 ? undefined : response.data, response.status, copy.requestFailed)} ${copy.unknownStart}`,
       );
     } catch (reason) {
       if (!isCurrentRequest(request, requestIdentity)) return;
@@ -952,9 +963,38 @@ export function FirstPublicationPreview({
       );
     } finally {
       confirmationPending.current = false;
-      if (isCurrentRequest(request, requestIdentity)) setConfirming(false);
+      if (isCurrentRequest(request, requestIdentity)) {
+        setConfirming(false);
+        if (rereadPreparedPreview)
+          void loadPreview(
+            confirmedChoice,
+            mode,
+            workflow,
+            confirmedReceipt,
+            true,
+          );
+      }
     }
   }
+
+  const trackedPreparation =
+    preparationStatus &&
+    preparationOperation?.request === requestSequence.current
+      ? preparationOperation.snapshot
+      : undefined;
+  useOperationFollower(trackedPreparation?.id, {
+    initialSnapshot: trackedPreparation,
+    refreshOnStreamError: true,
+    onSnapshot: (snapshot) => {
+      if (preparationOperation?.request !== requestSequence.current) return;
+      if (snapshot.state === "succeeded") {
+        void loadPreview(selectedChoice, mode, workflow, matchingReceipt, true);
+      } else if (snapshot.state === "failed") {
+        setPreparationStatus("");
+        setError(snapshot.safe_error || copy.preparationFailed);
+      }
+    },
+  });
 
   aggregateConfirmRef.current = (expected) => {
     const current = aggregateStateRef.current;
@@ -1026,9 +1066,11 @@ export function FirstPublicationPreview({
       sameChoice(preview.selected_source, selectedChoice),
   );
   const retainedCapability = preview?.confirmation_capability;
+  const lyricsPreparationRequired =
+    retainedCapability?.status === "preparation_required";
   const retainedReady = Boolean(
     retainedCapability?.kind === "retained_same_path" &&
-      retainedCapability.status === "ready" &&
+      (retainedCapability.status === "ready" || lyricsPreparationRequired) &&
       retainedCapability.current_generation !==
         "00000000-0000-0000-0000-000000000000" &&
       retainedCapability.current_generation ===
@@ -1074,6 +1116,7 @@ export function FirstPublicationPreview({
       loading,
       confirming,
       error,
+      preparationStatus,
       admittedOperationID,
       admissionUncertain,
       blockers: preview?.blockers ?? [],
@@ -1103,6 +1146,7 @@ export function FirstPublicationPreview({
       loading,
       confirming,
       error,
+      preparationStatus,
       admittedOperationID,
       admissionUncertain,
       preview?.blockers,
@@ -1214,7 +1258,9 @@ export function FirstPublicationPreview({
         ? {
             label:
               workflow === "retained_same_path"
-                ? "retainedRepublish"
+                ? lyricsPreparationRequired
+                  ? "prepareLyrics"
+                  : "retainedRepublish"
                 : "publish",
             pending: confirming,
             disabled:

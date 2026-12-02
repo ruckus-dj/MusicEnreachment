@@ -58,6 +58,7 @@ import type {
   LibraryDeletionConfirmationInputBody,
   LibraryDeletionPreviewResponse,
   LibraryFirstPublicationAdmissionInputBody,
+  LibraryFirstPublicationAdmissionResponse,
   LibraryFirstPublicationPreviewResponse,
   LibraryMetadataBody,
   LibraryMetadataGetResponse,
@@ -75,7 +76,6 @@ import type {
   LibraryReleaseCoverApplyInputBody,
   LibraryReleaseCoverCandidateSelectBody,
   LibraryReleaseCoverCandidatesOutputBody,
-  LibraryReleaseCoverPrepareInputBody,
   LibraryReleaseCoverSaveBody,
   LibraryReleaseDetailResponse,
   LibraryReleaseGroupEditionTracksResponse,
@@ -5893,121 +5893,6 @@ export function useGetLibraryReleaseCoverImage<TData = Awaited<ReturnType<typeof
 
 
 
-export type prepareLibraryReleaseCoverResponse204 = {
-  data: void
-  status: 204
-}
-
-export type prepareLibraryReleaseCoverResponseDefault = {
-  data: ErrorModel
-  status: Exclude<HTTPStatusCodes, 204>
-}
-
-export type prepareLibraryReleaseCoverResponseSuccess = (prepareLibraryReleaseCoverResponse204) & {
-  headers: Headers;
-};
-export type prepareLibraryReleaseCoverResponseError = (prepareLibraryReleaseCoverResponseDefault) & {
-  headers: Headers;
-};
-
-export type prepareLibraryReleaseCoverResponse = (prepareLibraryReleaseCoverResponseSuccess | prepareLibraryReleaseCoverResponseError)
-
-export const getPrepareLibraryReleaseCoverUrl = (releaseId: string,) => {
-
-
-
-
-  return `/api/library/releases/${releaseId}/cover/prepare`
-}
-
-/**
- * @summary Prepare automatic cover authority for an eligible first publication
- */
-export const prepareLibraryReleaseCover = async (releaseId: string,
-    libraryReleaseCoverPrepareInputBody: NonReadonly<LibraryReleaseCoverPrepareInputBody>, options?: RequestInit): Promise<prepareLibraryReleaseCoverResponse> => {
-
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-const res = await fetch(getPrepareLibraryReleaseCoverUrl(releaseId),
-  {
-    ...options,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
-    body: JSON.stringify(libraryReleaseCoverPrepareInputBody)
-  }
-)
-
-
-  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
-
-  const data: prepareLibraryReleaseCoverResponse['data'] = body ? JSON.parse(body) : undefined
-  return { data, status: res.status, headers: res.headers } as prepareLibraryReleaseCoverResponse
-}
-
-
-
-
-
-export const getPrepareLibraryReleaseCoverMutationKey = () => ['prepareLibraryReleaseCover'] as const;
-
-export const getPrepareLibraryReleaseCoverMutationOptions = <TError = ErrorModel,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof prepareLibraryReleaseCover>>, TError,PrepareLibraryReleaseCoverMutationVariables, TContext>, fetch?: RequestInit}
-): UseMutationOptions<Awaited<ReturnType<typeof prepareLibraryReleaseCover>>, TError,PrepareLibraryReleaseCoverMutationVariables, TContext> => {
-
-const mutationKey = getPrepareLibraryReleaseCoverMutationKey();
-const {mutation: mutationOptions, fetch: fetchOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, fetch: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof prepareLibraryReleaseCover>>, PrepareLibraryReleaseCoverMutationVariables> = (props) => {
-          const {releaseId,data} = props ?? {};
-
-          return  prepareLibraryReleaseCover(releaseId,data,fetchOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type PrepareLibraryReleaseCoverMutationResult = NonNullable<Awaited<ReturnType<typeof prepareLibraryReleaseCover>>>
-    export type PrepareLibraryReleaseCoverMutationBody = NonReadonly<LibraryReleaseCoverPrepareInputBody>
-    export type PrepareLibraryReleaseCoverMutationError = ErrorModel
-    export type PrepareLibraryReleaseCoverMutationVariables = {releaseId: string;data: NonReadonly<LibraryReleaseCoverPrepareInputBody>}
-
-    /**
- * @summary Prepare automatic cover authority for an eligible first publication
- */
-export const usePrepareLibraryReleaseCover = <TError = ErrorModel,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof prepareLibraryReleaseCover>>, TError,PrepareLibraryReleaseCoverMutationVariables, TContext>, fetch?: RequestInit}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof prepareLibraryReleaseCover>>,
-        TError,
-        PrepareLibraryReleaseCoverMutationVariables,
-        TContext
-      > => {
-      return useMutation(getPrepareLibraryReleaseCoverMutationOptions(options), queryClient);
-    }
-
 export type retryLibraryReleaseCoverResponse202 = {
   data: ReleaseCoverBatch
   status: 202
@@ -7366,7 +7251,7 @@ export function useGetLibraryPublication<TData = Awaited<ReturnType<typeof getLi
 
 
 export type startLibraryFirstPublicationResponse202 = {
-  data: OperationResponse
+  data: LibraryFirstPublicationAdmissionResponse
   status: 202
 }
 

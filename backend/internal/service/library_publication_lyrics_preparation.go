@@ -1,0 +1,222 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+)
+
+// ErrPublicationLyricsNotPending reports that the preview no longer requires a
+// background lyrics lookup. The caller must refresh the preview and confirm the
+// resolved result with its new digest.
+var ErrPublicationLyricsNotPending = errors.New("publication lyrics lookup is no longer pending")
+
+// PublicationLyricsPendingError is returned by confirmation while the exact
+// provider lookup is still queued or running. It carries the durable operation
+// so the client can show preparation without treating the publication as
+// admitted.
+type PublicationLyricsPendingError struct {
+	OperationID uuid.UUID
+}
+
+func (pending *PublicationLyricsPendingError) Error() string {
+	if pending == nil || pending.OperationID == uuid.Nil {
+		return "publication lyrics lookup is pending"
+	}
+	return "publication lyrics lookup is pending: " + pending.OperationID.String()
+}
+
+type publicationLyricsLookupReader interface {
+	ReadPublicationLyricsLookup(context.Context, string) (*persistence.PublicationLyricsLookup, error)
+}
+
+type publicationLyricsPreparationRepository interface {
+	StartPublicationLyricsLookup(context.Context, persistence.PublicationLyricsLookupStart, persistence.RiverInserter, river.JobArgs, *river.InsertOpts) (*persistence.PublicationLyricsLookup, error)
+}
+
+type publicationLyricsDeliveryRepository interface {
+	ClaimPublicationLyricsLookupDelivery(context.Context, uuid.UUID, int64, int) (*persistence.PublicationLyricsLookup, error)
+	CompletePublicationLyricsLookup(context.Context, uuid.UUID, int64, int, persistence.PublicationPreparedLyrics) (bool, error)
+	FailPublicationLyricsLookup(context.Context, uuid.UUID, int64, int, string) (bool, error)
+}
+
+// publicationLyricsLookupIntent binds one provider request to the exact
+// CURRENT baseline, selected source authority, and lookup fields. Any change to
+// one of those inputs creates a different key and therefore a different result.
+type publicationLyricsLookupIntent struct {
+	Version                 int                                          `json:"version"`
+	ReleaseID               uuid.UUID                                    `json:"release_id"`
+	PositionID              uuid.UUID                                    `json:"position_id"`
+	CurrentGeneration       uuid.UUID                                    `json:"current_generation"`
+	SourceAuthorityRevision uuid.UUID                                    `json:"source_authority_revision"`
+	AssociationID           uuid.UUID                                    `json:"association_id"`
+	CanonicalSourceSHA256   string                                       `json:"canonical_source_sha256"`
+	Lookup                  persistence.PublicationRepublishLyricsLookup `json:"lookup"`
+}
+
+func publicationLyricsLookupKey(
+	releaseID, positionID uuid.UUID,
+	current *persistence.LibraryPublicationCurrent,
+	selected *persistence.FirstPublicationSource,
+	lookup persistence.PublicationRepublishLyricsLookup,
+) (string, error) {
+	if releaseID == uuid.Nil || positionID == uuid.Nil || current == nil || selected == nil ||
+		current.SourceAuthority == nil || current.SourceAuthority.Revision == uuid.Nil {
+		return "", errors.New("publication lyrics lookup key inputs are incomplete")
+	}
+	encoded, err := json.Marshal(publicationLyricsLookupIntent{
+		Version: 1, ReleaseID: releaseID, PositionID: positionID,
+		CurrentGeneration: current.Record.Generation, SourceAuthorityRevision: current.SourceAuthority.Revision,
+		AssociationID: selected.AssociationID, CanonicalSourceSHA256: digestString(selected.CanonicalSourceSHA256),
+		Lookup: lookup,
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode publication lyrics lookup key: %w", err)
+	}
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+// readPublicationLyricsLookup is a local read. It never performs or schedules a
+// provider request.
+func (service *LibraryPublications) readPublicationLyricsLookup(ctx context.Context, key string) (*persistence.PublicationLyricsLookup, error) {
+	if service == nil || service.repository == nil || key == "" {
+		return nil, nil
+	}
+	reader, ok := service.repository.(publicationLyricsLookupReader)
+	if !ok {
+		return nil, nil
+	}
+	return reader.ReadPublicationLyricsLookup(ctx, key)
+}
+
+func validateRetainedSourceRepublishPreview(prepared retainedSourceRepublishPreparation, confirmation SourceRepublishConfirmation) error {
+	if prepared.Snapshot == nil || prepared.Snapshot.Library == nil || prepared.Snapshot.Library.Current == nil {
+		return persistence.ErrPublicationAdmissionConflict
+	}
+	if prepared.Snapshot.Library.ActiveEpoch != confirmation.ExpectedEpoch ||
+		prepared.Snapshot.Library.Current.Record.Generation != confirmation.ExpectedGeneration ||
+		prepared.Preview.ContextDigest != confirmation.PreviewDigest {
+		return persistence.ErrPublicationAdmissionConflict
+	}
+	return nil
+}
+
+func (service *LibraryPublications) ensurePublicationLyricsPreparation(ctx context.Context, prepared retainedSourceRepublishPreparation) (uuid.UUID, error) {
+	repository, ok := service.repository.(publicationLyricsPreparationRepository)
+	if !ok {
+		return uuid.Nil, errors.New("publication lyrics preparation is unavailable")
+	}
+	if service.river == nil || prepared.LyricsLookupKey == "" || !prepared.LyricsLookup.Enabled ||
+		prepared.Authority == nil || prepared.Authority.Revision == uuid.Nil ||
+		prepared.Selected == nil || prepared.Selected.Input.AnalysedMetadata == nil ||
+		prepared.Snapshot == nil || prepared.Snapshot.Library == nil || prepared.Snapshot.Library.Current == nil {
+		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
+	}
+	operationID := uuid.New()
+	row, err := repository.StartPublicationLyricsLookup(ctx, persistence.PublicationLyricsLookupStart{
+		OperationID: operationID, LookupKey: prepared.LyricsLookupKey,
+		ReleaseID: prepared.Snapshot.Library.ReleaseID, PositionID: prepared.Snapshot.Library.PositionID,
+		CurrentGeneration:       prepared.Snapshot.Library.Current.Record.Generation,
+		SourceAuthorityRevision: prepared.Authority.Revision,
+		AssociationID:           prepared.Selected.AssociationID,
+		CanonicalSourceSHA256:   append([]byte{}, prepared.Selected.CanonicalSourceSHA256...),
+		Lookup:                  prepared.LyricsLookup,
+		SourceTags:              cloneTagMap(prepared.Selected.Input.AnalysedMetadata.Tags),
+	}, service.river, publication.LyricsPreparationArgs{OperationID: operationID}, nil)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("start publication lyrics preparation: %w", err)
+	}
+	if row == nil || row.OperationID == uuid.Nil {
+		return uuid.Nil, errors.New("start publication lyrics preparation returned no operation")
+	}
+	switch row.State {
+	case persistence.PublicationLyricsLookupReady:
+		return uuid.Nil, ErrPublicationLyricsNotPending
+	case persistence.PublicationLyricsLookupQueued, persistence.PublicationLyricsLookupRunning:
+		return row.OperationID, &PublicationLyricsPendingError{OperationID: row.OperationID}
+	default:
+		return uuid.Nil, fmt.Errorf("publication lyrics preparation has unsupported state %q", row.State)
+	}
+}
+
+// PreparePublicationLyricsDelivery resolves one durable lookup delivery outside
+// the publication pool and saves the exact result for the keyed preview.
+func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context.Context, operationID uuid.UUID, jobID int64, riverAttempt int) error {
+	if service == nil || service.repository == nil || service.lyrics == nil || operationID == uuid.Nil || jobID <= 0 || riverAttempt <= 0 {
+		return errors.New("publication lyrics preparation dependencies or identity are incomplete")
+	}
+	repository, ok := service.repository.(publicationLyricsDeliveryRepository)
+	if !ok {
+		return errors.New("publication lyrics preparation delivery is unavailable")
+	}
+	lookup, err := repository.ClaimPublicationLyricsLookupDelivery(ctx, operationID, jobID, riverAttempt)
+	if err != nil {
+		return err
+	}
+	if lookup == nil {
+		return nil
+	}
+	resolution, err := service.lyrics.ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
+		SelectedSourceTags: cloneTagMap(lookup.SourceTags),
+		Metadata:           publicationLyricsLookupMetadata(lookup.Lookup),
+	}, lookup.Lookup.Enabled)
+	if err != nil {
+		return fmt.Errorf("resolve publication lyrics lookup: %w", err)
+	}
+	if resolution.WarningCode != "" {
+		if publicationLyricsLookupRetryable(resolution.WarningCode) {
+			return fmt.Errorf("publication lyrics lookup warning: %s", resolution.WarningCode)
+		}
+		if err := service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, resolution.WarningCode); err != nil {
+			return err
+		}
+		return nil
+	}
+	prepared := persistence.PublicationPreparedLyrics{
+		Source: resolution.Source, Lyrics: resolution.Lyrics, SHA256: resolution.SHA256,
+	}
+	if err := prepared.Validate(); err != nil {
+		return fmt.Errorf("validate publication lyrics lookup result: %w", err)
+	}
+	if _, err := repository.CompletePublicationLyricsLookup(ctx, operationID, jobID, riverAttempt, prepared); err != nil {
+		return err
+	}
+	return nil
+}
+
+// FailPublicationLyrics settles a lookup that exhausted its delivery attempts.
+func (service *LibraryPublications) FailPublicationLyrics(ctx context.Context, operationID uuid.UUID, jobID int64, riverAttempt int, safe string) error {
+	repository, ok := service.repository.(publicationLyricsDeliveryRepository)
+	if !ok {
+		return errors.New("publication lyrics preparation delivery is unavailable")
+	}
+	_, err := repository.FailPublicationLyricsLookup(ctx, operationID, jobID, riverAttempt, safe)
+	return err
+}
+
+func publicationLyricsLookupRetryable(warning string) bool {
+	switch warning {
+	case "lyrics_lookup_failed", "lyrics_provider_unavailable", "lyrics_settings_unavailable":
+		return true
+	default:
+		return false
+	}
+}
+
+func publicationLyricsLookupMetadata(lookup persistence.PublicationRepublishLyricsLookup) lrclib.Metadata {
+	metadata := lrclib.Metadata{Artist: lookup.Artist, Title: lookup.Track, Album: lookup.Album}
+	if lookup.DurationSeconds != nil {
+		metadata.Duration = *lookup.DurationSeconds
+	}
+	return metadata
+}

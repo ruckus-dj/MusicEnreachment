@@ -968,7 +968,10 @@ describe("incoming manual group review", () => {
       http.post(publicationPath, async ({ request }) => {
         publicationRequests.push(await request.json());
         await publicationReply;
-        return HttpResponse.json(queuedPublication, { status: 202 });
+        return HttpResponse.json(
+          { publication: queuedPublication },
+          { status: 202 },
+        );
       }),
       http.get("/api/operations/fixture-operation", () => {
         publicationReads();

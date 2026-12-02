@@ -15,6 +15,10 @@ import (
 // must not turn this error into "publish without a cover".
 var ErrPublicationArtwork = errors.New("publication artwork is not ready")
 
+// ErrPublicationArtworkPrepared means an explicit action changed the cover
+// authority after the preview. The caller must display a fresh preview.
+var ErrPublicationArtworkPrepared = errors.New("publication artwork changed during preparation")
+
 // LibraryPublicationArtworkState is the stable status vocabulary for the
 // upcoming UI contract. Ready and absent both permit publication; pending and
 // unavailable are retryable; current_transfer is an explicit scope statement,

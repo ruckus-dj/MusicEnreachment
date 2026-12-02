@@ -190,9 +190,9 @@ func (cache *libraryArtistPhotoCache) evictLocked(now time.Time) {
 	}
 }
 
-// LibraryArtistPhotos reads the validated MusicBrainz link of a local artist and
-// resolves an optional photo. It never sends outbound requests for artists
-// without one unambiguous, valid MusicBrainz id.
+// LibraryArtistPhotos reads a locally stored photo for a validated MusicBrainz
+// artist link. Background resolution is explicit through Resolve and never runs
+// from a read API.
 type LibraryArtistPhotos struct {
 	repository    libraryArtistPhotoRepository
 	configuration libraryArtistPhotoSettings
@@ -220,7 +220,52 @@ func NewLibraryArtistPhotos(
 	}
 }
 
+// Read returns the optional artist photo that is already stored locally. It
+// never resolves provider metadata, downloads an image, or enqueues work.
+// Opening an artist card therefore cannot depend on a provider response.
 func (service *LibraryArtistPhotos) Read(ctx context.Context, artistID uuid.UUID) (LibraryArtistPhotoResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return LibraryArtistPhotoResponse{}, err
+	}
+	if service == nil || service.repository == nil || service.configuration == nil {
+		return LibraryArtistPhotoResponse{}, errors.New("library artist photos are unavailable")
+	}
+	if artistID == uuid.Nil {
+		return LibraryArtistPhotoResponse{}, ErrLibraryArtistNotFound
+	}
+	artist, err := service.repository.ReadLibraryArtistPhotoBinding(ctx, artistID)
+	if err != nil {
+		return LibraryArtistPhotoResponse{}, fmt.Errorf("read library artist photo: %w", err)
+	}
+	if !artist.ArtistExists {
+		return LibraryArtistPhotoResponse{}, ErrLibraryArtistNotFound
+	}
+	mbid := validatedMusicBrainzArtistMBID(artist.ProviderKeys)
+	if mbid == "" {
+		return LibraryArtistPhotoResponse{}, nil
+	}
+	config, err := service.configuration.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return LibraryArtistPhotoResponse{}, fmt.Errorf("%w: read MusicBrainz configuration: %w", ErrLibraryArtistPhotoUnavailable, err)
+	}
+	if config.Identity == "" {
+		return LibraryArtistPhotoResponse{}, nil
+	}
+	photo, found, err := service.readStoredPhoto(ctx, config.Identity, mbid)
+	if err != nil {
+		return LibraryArtistPhotoResponse{}, err
+	}
+	if !found {
+		return LibraryArtistPhotoResponse{}, nil
+	}
+	return LibraryArtistPhotoResponse{Photo: photo}, nil
+}
+
+// Resolve performs the background provider lookup for one exact artist and
+// persists the verified photo. The durable photo worker uses it; any explicit
+// refresh must use it too instead of a read API. A stored photo is returned
+// without contacting a provider.
+func (service *LibraryArtistPhotos) Resolve(ctx context.Context, artistID uuid.UUID) (LibraryArtistPhotoResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return LibraryArtistPhotoResponse{}, err
 	}
@@ -234,7 +279,7 @@ func (service *LibraryArtistPhotos) Read(ctx context.Context, artistID uuid.UUID
 	}
 	artist, err := service.repository.ReadLibraryArtistPhotoBinding(ctx, artistID)
 	if err != nil {
-		return LibraryArtistPhotoResponse{}, fmt.Errorf("read library artist photo: %w", err)
+		return LibraryArtistPhotoResponse{}, fmt.Errorf("resolve library artist photo: %w", err)
 	}
 	if !artist.ArtistExists {
 		return LibraryArtistPhotoResponse{}, ErrLibraryArtistNotFound

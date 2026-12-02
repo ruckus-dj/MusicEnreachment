@@ -836,6 +836,28 @@ export interface LibraryFirstPublicationAdmissionInputBody {
   workflow?: string;
 }
 
+export type PublicationPreparationStatusKind = typeof PublicationPreparationStatusKind[keyof typeof PublicationPreparationStatusKind];
+
+
+export const PublicationPreparationStatusKind = {
+  artwork: 'artwork',
+  discography: 'discography',
+  lyrics: 'lyrics',
+} as const;
+
+export interface PublicationPreparationStatus {
+  kind: PublicationPreparationStatusKind;
+  operation?: OperationResponse;
+  state: string;
+}
+
+export interface LibraryFirstPublicationAdmissionResponse {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  preparation?: PublicationPreparationStatus;
+  publication?: OperationResponse;
+}
+
 export type LibraryFirstPublicationPreviewResponseDesiredTags = {[key: string]: string[] | null};
 
 export type LibraryFirstPublicationPreviewResponseMetadataRevisions = {[key: string]: number};
@@ -1149,7 +1171,6 @@ export interface LibraryPublicationSelectionPreviewInputBody {
      * @nullable
      */
   positions: LibraryPublicationSelectionPreviewPosition[] | null;
-  prepare_covers?: boolean;
 }
 
 export interface LibraryPublicationSelectionPreviewReferenceResponse {
@@ -1276,12 +1297,6 @@ export interface LibraryReleaseCoverCandidatesOutputBody {
   readonly $schema?: string;
   /** @nullable */
   items: ReleaseCoverCandidate[] | null;
-}
-
-export interface LibraryReleaseCoverPrepareInputBody {
-  /** A URL to the JSON Schema for this object. */
-  readonly $schema?: string;
-  position_id: string;
 }
 
 export interface LibraryReleaseCoverSaveBody {

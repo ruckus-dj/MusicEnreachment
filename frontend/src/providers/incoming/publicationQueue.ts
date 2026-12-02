@@ -403,7 +403,6 @@ async function readPublicationDispositions(
           release_id: position.release.id,
           position_id: position.id,
         })),
-        prepare_covers: false,
       },
       { signal, cache: "no-store" },
     );

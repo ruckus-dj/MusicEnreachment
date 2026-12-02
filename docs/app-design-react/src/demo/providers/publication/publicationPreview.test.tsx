@@ -239,7 +239,9 @@ it("queues only the chosen linked source for a first publication", async () => {
   const primary = originalFiles[track.sourceId!];
   const alternative = originalFiles[sibling.sourceId!];
   track.sourceIds = [primary.id, alternative.id];
-  const onQueue = vi.fn<(job: ContextualPublicationPreparation) => void>();
+  const onQueue = vi
+    .fn((_job: ContextualPublicationPreparation): void | "artwork" => {})
+    .mockReturnValueOnce("artwork");
   const state = createIncomingState();
   const copy = firstPublicationPreviewMessages.en;
   render(
@@ -286,7 +288,10 @@ it("queues only the chosen linked source for a first publication", async () => {
   expect(track.sourceId).toBe(primary.id);
   expect(confirm).toBeEnabled();
   fireEvent.click(confirm);
-  const job = onQueue.mock.calls[0]?.[0];
+  expect(within(dialog).getByText(copy.artworkPreparing)).toBeVisible();
+  expect(confirm).toBeEnabled();
+  fireEvent.click(confirm);
+  const job = onQueue.mock.calls[1]?.[0];
   if (!job) throw new Error("Chosen source did not queue");
   expect(track.published).toBeFalsy();
   expect(

@@ -126,6 +126,13 @@ func (input PublicationSourceRepublishInput) Validate(audio PublicationAudioInpu
 	if input.Lyrics.Origin == "source" && (audio.AnalysedMetadata == nil || uniqueAnalysedSyncedLyrics(audio.AnalysedMetadata.Tags) != input.Lyrics.Text) {
 		return errors.New("source lyrics do not match the exact frozen analysed source value")
 	}
+	if input.Lyrics.Origin == "current" {
+		asset := input.Current.Assets.Lyrics
+		if asset.State != PublicationAssetEmbedded || asset.SHA256 != input.Lyrics.SHA256 ||
+			uniqueAnalysedSyncedLyrics(input.Current.Tags) != input.Lyrics.Text {
+			return errors.New("retained lyrics do not match the exact frozen current publication")
+		}
+	}
 	if input.LyricsLookup.Enabled {
 		if audio.AnalysedMetadata == nil || input.LyricsLookup.MetadataResultID != audio.AnalysedMetadata.MetadataResultID || input.LyricsLookup.WinningResultID != audio.AnalysedMetadata.WinningResultID || input.LyricsLookup.Artist == "" || input.LyricsLookup.Track == "" {
 			return errors.New("enabled lyrics lookup requires frozen analysed metadata and exact lookup fields")
@@ -205,7 +212,7 @@ func (lyrics PublicationRepublishLyrics) Validate() error {
 			return errors.New("absent republish lyrics must have no text, digest, or origin")
 		}
 	case "value":
-		if lyrics.Origin != "manual" && lyrics.Origin != "source" && lyrics.Origin != "lrclib" {
+		if lyrics.Origin != "manual" && lyrics.Origin != "source" && lyrics.Origin != "lrclib" && lyrics.Origin != "current" {
 			return errors.New("republish lyrics value has invalid origin")
 		}
 		validated, err := lrclib.ValidateSyncedLyrics(lyrics.Text)

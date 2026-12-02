@@ -78,6 +78,7 @@ const copy = {
     lyricsSourceNone: "no source selected",
     lyricsSourceLibrary: "library source",
     lyricsSourceLrclib: "LRCLIB",
+    lyricsSourceCurrent: "previous publication",
     lyricsOutcomeNotRequested: "lyrics not requested",
     lyricsOutcomeVerified: "lyrics included and verified",
     lyricsOutcomeRebuiltWithout: "publication rebuilt without lyrics",
@@ -149,6 +150,7 @@ const copy = {
     lyricsSourceNone: "источник не выбран",
     lyricsSourceLibrary: "источник медиатеки",
     lyricsSourceLrclib: "LRCLIB",
+    lyricsSourceCurrent: "предыдущая публикация",
     lyricsOutcomeNotRequested: "текст не запрашивался",
     lyricsOutcomeVerified: "текст включён и проверен",
     lyricsOutcomeRebuiltWithout: "публикация пересоздана без текста",
@@ -225,7 +227,9 @@ function lyricsSourceLabel(source: string, locale: Locale) {
         ? "lyricsSourceLibrary"
         : source === "lrclib"
           ? "lyricsSourceLrclib"
-          : undefined;
+          : source === "current"
+            ? "lyricsSourceCurrent"
+            : undefined;
   return key ? text(locale, key as ViewMessage) : source;
 }
 

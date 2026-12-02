@@ -305,7 +305,7 @@ func TestLibraryArtistPhotosCachesSuccessfulPhoto(t *testing.T) {
 	resolver := &artistPhotoResolverFixture{photos: []*LibraryArtistPhoto{photoFixture()}}
 	photos := NewLibraryArtistPhotos(repository, configuration, factory, resolver)
 
-	first, err := photos.Read(context.Background(), artistID)
+	first, err := photos.Resolve(context.Background(), artistID)
 	if err != nil {
 		t.Fatalf("first read: %v", err)
 	}
@@ -313,7 +313,7 @@ func TestLibraryArtistPhotosCachesSuccessfulPhoto(t *testing.T) {
 		t.Fatalf("first photo = %#v", first.Photo)
 	}
 	first.Photo.Author = "mutated"
-	second, err := photos.Read(context.Background(), artistID)
+	second, err := photos.Resolve(context.Background(), artistID)
 	if err != nil {
 		t.Fatalf("second read: %v", err)
 	}
@@ -334,7 +334,7 @@ func TestLibraryArtistPhotosCachesNoPhoto(t *testing.T) {
 	photos := NewLibraryArtistPhotos(repository, configuration, factory, resolver)
 
 	for range 2 {
-		result, err := photos.Read(context.Background(), artistID)
+		result, err := photos.Resolve(context.Background(), artistID)
 		if err != nil {
 			t.Fatalf("read: %v", err)
 		}
@@ -411,7 +411,7 @@ func TestLibraryArtistPhotosSingleFlightPerMBID(t *testing.T) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			result, err := photos.Read(context.Background(), artistID)
+			result, err := photos.Resolve(context.Background(), artistID)
 			results <- result
 			errors <- err
 		}()
@@ -457,7 +457,7 @@ func TestLibraryArtistPhotosBoundsSlotWait(t *testing.T) {
 	defer func() { <-photos.slots }()
 
 	started := time.Now()
-	_, err := photos.Read(context.Background(), artistID)
+	_, err := photos.Resolve(context.Background(), artistID)
 	if !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
 		t.Fatalf("error = %v, want unavailable", err)
 	}
@@ -482,19 +482,19 @@ func TestLibraryArtistPhotosCachesTransientFailure(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	photos.now = func() time.Time { return now }
 
-	_, err := photos.Read(context.Background(), artistID)
+	_, err := photos.Resolve(context.Background(), artistID)
 	if !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
 		t.Fatalf("first error = %v, want unavailable", err)
 	}
 	now = now.Add(libraryArtistPhotoFailurePause / 2)
-	if _, err := photos.Read(context.Background(), artistID); !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
+	if _, err := photos.Resolve(context.Background(), artistID); !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
 		t.Fatalf("cooldown error = %v, want unavailable", err)
 	}
 	if resolver.callCount() != 1 {
 		t.Fatalf("resolver calls during cooldown = %d, want 1", resolver.callCount())
 	}
 	now = now.Add(libraryArtistPhotoFailurePause)
-	result, err := photos.Read(context.Background(), artistID)
+	result, err := photos.Resolve(context.Background(), artistID)
 	if err != nil {
 		t.Fatalf("retry: %v", err)
 	}
@@ -514,11 +514,11 @@ func TestLibraryArtistPhotosEvaluatesConfigurationIdentity(t *testing.T) {
 	resolver := &artistPhotoResolverFixture{photos: []*LibraryArtistPhoto{photoFixture(), photoFixture()}}
 	photos := NewLibraryArtistPhotos(repository, configuration, factory, resolver)
 
-	if _, err := photos.Read(context.Background(), artistID); err != nil {
+	if _, err := photos.Resolve(context.Background(), artistID); err != nil {
 		t.Fatalf("first read: %v", err)
 	}
 	configuration.config.Identity = "config-2"
-	if _, err := photos.Read(context.Background(), artistID); err != nil {
+	if _, err := photos.Resolve(context.Background(), artistID); err != nil {
 		t.Fatalf("second read: %v", err)
 	}
 	if resolver.callCount() != 2 {
@@ -549,7 +549,7 @@ func TestLibraryArtistPhotosBoundsConcurrency(t *testing.T) {
 		wait.Add(1)
 		go func(id uuid.UUID) {
 			defer wait.Done()
-			_, _ = photos.Read(context.Background(), id)
+			_, _ = photos.Resolve(context.Background(), id)
 		}(artistID)
 	}
 	wait.Wait()
@@ -579,11 +579,11 @@ func TestLibraryArtistPhotosCacheIsBounded(t *testing.T) {
 	photos.cache = newLibraryArtistPhotoCache(1)
 
 	for _, artistID := range artistIDs {
-		if _, err := photos.Read(context.Background(), artistID); err != nil {
+		if _, err := photos.Resolve(context.Background(), artistID); err != nil {
 			t.Fatalf("read %s: %v", artistID, err)
 		}
 	}
-	if _, err := photos.Read(context.Background(), artistIDs[0]); err != nil {
+	if _, err := photos.Resolve(context.Background(), artistIDs[0]); err != nil {
 		t.Fatalf("re-read first artist: %v", err)
 	}
 	if resolver.callCount() != 3 {
@@ -658,6 +658,36 @@ func TestLibraryArtistPhotosServesDurablePhotoWithoutResolving(t *testing.T) {
 	}
 }
 
+func TestLibraryArtistPhotosReadUsesLocalStorageOnly(t *testing.T) {
+	artistID, mbid := uuid.New(), uuid.NewString()
+	repository := &artistPhotoDurableRepositoryFixture{
+		artistPhotoRepositoryFixture: artistPhotoRepositoryFixture{binding: artistPhotoBinding(mbid)},
+	}
+	factory := &artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)}
+	resolver := &artistPhotoDurableResolverFixture{
+		artistPhotoResolverFixture: artistPhotoResolverFixture{errs: []error{errors.New("provider must not be called")}},
+		download:                   artistPhotoDownloaderFixture{err: errors.New("provider must not be called")},
+	}
+	photos := NewLibraryArtistPhotos(
+		repository,
+		&artistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}},
+		factory,
+		resolver,
+	)
+
+	result, err := photos.Read(context.Background(), artistID)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if result.Photo != nil {
+		t.Fatalf("photo = %#v, want none from an empty local cache", result.Photo)
+	}
+	if resolver.callCount() != 0 || resolver.download.callCount() != 0 || factory.calls.Load() != 0 {
+		t.Fatalf("read contacted a provider: resolver=%d download=%d factory=%d",
+			resolver.callCount(), resolver.download.callCount(), factory.calls.Load())
+	}
+}
+
 func TestLibraryArtistPhotosPersistsResolvedPhotoByConfigIdentity(t *testing.T) {
 	artistID, mbid := uuid.New(), uuid.NewString()
 	data := artistPhotoPNG(t, 16, 12)
@@ -675,7 +705,7 @@ func TestLibraryArtistPhotosPersistsResolvedPhotoByConfigIdentity(t *testing.T) 
 		resolver,
 	)
 
-	first, err := photos.Read(context.Background(), artistID)
+	first, err := photos.Resolve(context.Background(), artistID)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -727,7 +757,7 @@ func TestLibraryArtistPhotosDoesNotReusePhotoAcrossConfigIdentities(t *testing.T
 		resolver,
 	)
 
-	result, err := photos.Read(context.Background(), artistID)
+	result, err := photos.Resolve(context.Background(), artistID)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -758,7 +788,7 @@ func TestLibraryArtistPhotosFailsClosedWhenDownloadFails(t *testing.T) {
 		resolver,
 	)
 
-	result, err := photos.Read(context.Background(), artistID)
+	result, err := photos.Resolve(context.Background(), artistID)
 	if !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
 		t.Fatalf("error = %v, want unavailable", err)
 	}
@@ -795,7 +825,7 @@ func TestLibraryArtistPhotosRejectsOversizedOrMismatchedDownload(t *testing.T) {
 				&artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)},
 				resolver,
 			)
-			if _, err := photos.Read(context.Background(), artistID); !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
+			if _, err := photos.Resolve(context.Background(), artistID); !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
 				t.Fatalf("error = %v, want unavailable", err)
 			}
 			if repository.store.saves != 0 {
@@ -828,7 +858,7 @@ func TestLibraryArtistPhotosPersistsOriginalBytesAndServesLocalThumbnail(t *test
 		resolver,
 	)
 
-	result, err := photos.Read(context.Background(), artistID)
+	result, err := photos.Resolve(context.Background(), artistID)
 	if err != nil {
 		t.Fatalf("read: %v", err)
 	}
@@ -990,7 +1020,7 @@ func TestLibraryArtistPhotosFallsBackToProviderThumbnailWhenOriginalTooLarge(t *
 				resolver,
 			)
 
-			result, err := photos.Read(context.Background(), artistID)
+			result, err := photos.Resolve(context.Background(), artistID)
 			if err != nil {
 				t.Fatalf("read: %v", err)
 			}
@@ -1048,7 +1078,7 @@ func TestLibraryArtistPhotosRejectsInvalidOriginalWithoutThumbnailFallback(t *te
 				resolver,
 			)
 
-			if _, err := photos.Read(context.Background(), artistID); !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
+			if _, err := photos.Resolve(context.Background(), artistID); !errors.Is(err, ErrLibraryArtistPhotoUnavailable) {
 				t.Fatalf("error = %v, want unavailable", err)
 			}
 			if repository.store.saves != 0 {

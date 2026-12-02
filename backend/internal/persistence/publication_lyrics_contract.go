@@ -42,7 +42,7 @@ type PublicationInitialLyricsAcquisitionRecord struct {
 
 func validPublicationInitialLyricsProjection(projection PublicationInitialLyricsProjection, generation uuid.UUID) bool {
 	validSource := projection.Source == "none" && projection.SHA256 == "" ||
-		(projection.Source == "source" || projection.Source == "lrclib" || projection.Source == "manual") && validSHA256(projection.SHA256) ||
+		(projection.Source == "source" || projection.Source == "lrclib" || projection.Source == "manual" || projection.Source == "current") && validSHA256(projection.SHA256) ||
 		projection.Outcome == PublicationInitialLyricsObservedAfterInterruption && projection.Source == "unknown" && (projection.SHA256 == "" || validSHA256(projection.SHA256))
 	return projection.Version == PublicationInitialLyricsVersion && projection.Generation == generation && validSource &&
 		(projection.Outcome == PublicationInitialLyricsNotRequested || projection.Outcome == PublicationAutomaticLyricsRetryNoResult || projection.Outcome == PublicationOptionalLyricsExactRoundTrip || projection.Outcome == PublicationOptionalLyricsRebuiltWithoutLyrics || projection.Outcome == PublicationInitialLyricsObservedAfterInterruption) &&

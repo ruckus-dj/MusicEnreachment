@@ -101,15 +101,15 @@ func libraryArtistPhotoServiceWithRepository(t *testing.T, repository *libraryAr
 }
 
 func TestLibraryArtistPhotoAPIEmitsSnakeCasePhoto(t *testing.T) {
-	licenseURL := "https://creativecommons.org/licenses/by-sa/4.0/"
-	resolver := &libraryArtistPhotoResolverFixture{photo: &service.LibraryArtistPhoto{
-		ImageURL: "https://upload.wikimedia.org/photo.jpg", SourceURL: "https://commons.wikimedia.org/wiki/File:Photo.jpg",
-		Author: "Photographer", License: "CC BY-SA 4.0", LicenseURL: &licenseURL,
-	}}
-	artistID := uuid.New()
-	handler := libraryArtistPhotoHandler(t, libraryArtistPhotoService(t, persistence.LibraryArtistPhotoBinding{
-		ArtistExists: true, ProviderKeys: []string{uuid.NewString()},
-	}, resolver))
+	artistID, mbid := uuid.New(), uuid.NewString()
+	repository := &libraryArtistPhotoRepositoryFixture{
+		binding: persistence.LibraryArtistPhotoBinding{ArtistExists: true, ProviderKeys: []string{mbid}},
+		records: map[string]persistence.LibraryArtistPhotoRecord{
+			"config-1\x00" + mbid: libraryArtistPhotoStoredRecord(mbid, libraryArtistPhotoPNG(t)),
+		},
+	}
+	resolver := &libraryArtistPhotoResolverFixture{}
+	handler := libraryArtistPhotoHandler(t, libraryArtistPhotoServiceWithRepository(t, repository, resolver))
 
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/library/artists/"+artistID.String()+"/photo", nil))
@@ -124,14 +124,17 @@ func TestLibraryArtistPhotoAPIEmitsSnakeCasePhoto(t *testing.T) {
 	}
 	wantImageURL := "/api/library/artists/" + artistID.String() + "/photo/image"
 	if body.Photo["image_url"] != wantImageURL ||
-		body.Photo["source_url"] != "https://commons.wikimedia.org/wiki/File:Photo.jpg" ||
+		body.Photo["source_url"] != "https://commons.wikimedia.org/wiki/File:Photo.png" ||
 		body.Photo["author"] != "Photographer" ||
 		body.Photo["license"] != "CC BY-SA 4.0" ||
-		body.Photo["license_url"] != licenseURL {
+		body.Photo["license_url"] != "https://creativecommons.org/licenses/by-sa/4.0/" {
 		t.Fatalf("photo body = %#v", body.Photo)
 	}
 	if _, exists := body.Photo["ImageURL"]; exists {
 		t.Fatalf("Go field name leaked: %#v", body.Photo)
+	}
+	if resolver.calls != 0 {
+		t.Fatalf("resolver calls = %d, want none", resolver.calls)
 	}
 }
 
@@ -177,9 +180,8 @@ func TestLibraryArtistPhotoAPIMapsFailures(t *testing.T) {
 			wantStatus: http.StatusNotFound,
 		},
 		{
-			name: "transient failure", artistURL: "/library/artists/" + uuid.NewString() + "/photo",
-			service: libraryArtistPhotoService(t, persistence.LibraryArtistPhotoBinding{ArtistExists: true, ProviderKeys: []string{uuid.NewString()}},
-				&libraryArtistPhotoResolverFixture{err: errors.New("provider outage")}),
+			name: "storage failure", artistURL: "/library/artists/" + uuid.NewString() + "/photo",
+			service:    libraryArtistPhotoServiceWithRepository(t, &libraryArtistPhotoRepositoryFixture{err: errors.New("database unavailable")}, &libraryArtistPhotoResolverFixture{}),
 			wantStatus: http.StatusServiceUnavailable,
 		},
 	}
@@ -191,6 +193,31 @@ func TestLibraryArtistPhotoAPIMapsFailures(t *testing.T) {
 				t.Fatalf("status = %d, want %d, body = %s", recorder.Code, test.wantStatus, recorder.Body.String())
 			}
 		})
+	}
+}
+
+func TestLibraryArtistPhotoAPIReadDoesNotResolveProvider(t *testing.T) {
+	artistID, mbid := uuid.New(), uuid.NewString()
+	resolver := &libraryArtistPhotoResolverFixture{err: errors.New("provider outage")}
+	handler := libraryArtistPhotoHandler(t, libraryArtistPhotoService(t, persistence.LibraryArtistPhotoBinding{
+		ArtistExists: true, ProviderKeys: []string{mbid},
+	}, resolver))
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/library/artists/"+artistID.String()+"/photo", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	delete(body, "$schema")
+	if len(body) != 0 {
+		t.Fatalf("body = %#v, want empty object", body)
+	}
+	if resolver.calls != 0 {
+		t.Fatalf("resolver calls = %d, want none", resolver.calls)
 	}
 }
 

@@ -31,6 +31,24 @@ type FirstPublicationConfirmation struct {
 
 var ErrPublicationArtistDiscography = errors.New("complete release artist discography is unavailable")
 
+// PublicationDiscographyPendingError reports that first publication is waiting
+// for a durable provider operation that completes the primary artist's
+// discography. The caller may retry the same admission after that operation
+// settles; admission revalidates the preview digest and never resumes or admits
+// automatically.
+type PublicationDiscographyPendingError struct {
+	OperationID uuid.UUID
+	ArtistMBID  string
+}
+
+func (err *PublicationDiscographyPendingError) Error() string {
+	return "first publication is waiting for the artist discography"
+}
+
+func (err *PublicationDiscographyPendingError) Unwrap() error {
+	return ErrPublicationArtistDiscography
+}
+
 // PublicationAlbumDiscographyRequiredError tells the automatic album worker to
 // hand the durable request to the dedicated discography provider worker. It is
 // not an admission failure and must not settle the album request.
@@ -145,6 +163,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	// once, before it began admitting positions; don't fetch from that loop.
 	if album == nil && firstPublicationCoverPreparationEligible(snapshot) {
 		initialReleaseMBID, initialReleaseLinked := firstPublicationArtworkReleaseIdentity(snapshot)
+		initialCover := snapshot.EffectiveCover
 		if err := service.preparePublicationArtwork(ctx, releaseID, false); err != nil {
 			return uuid.Nil, err
 		}
@@ -157,7 +176,10 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		}
 		refreshedMBID, refreshedLinked := firstPublicationArtworkReleaseIdentity(snapshot)
 		if refreshedLinked != initialReleaseLinked || refreshedMBID != initialReleaseMBID {
-			return uuid.Nil, fmt.Errorf("%w: exact MusicBrainz release changed during artwork preparation", ErrPublicationArtwork)
+			return uuid.Nil, fmt.Errorf("exact MusicBrainz release changed during artwork preparation: %w", persistence.ErrPublicationAdmissionConflict)
+		}
+		if !reflect.DeepEqual(initialCover, snapshot.EffectiveCover) {
+			return uuid.Nil, ErrPublicationArtworkPrepared
 		}
 	}
 	runtimeSettings, err := planningSettings.ReadPublicationPlanningSettings(ctx)
@@ -245,8 +267,8 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				if err := service.prepareAutomaticAlbumDiscography(ctx, album.ApplyOperationID, discographyArtist); err != nil {
 					return uuid.Nil, err
 				}
-			} else if err := service.artistDiscography.EnsureArtistDiscography(ctx, discographyArtist); err != nil {
-				return uuid.Nil, fmt.Errorf("%w: %w", ErrPublicationArtistDiscography, err)
+			} else if err := service.startManualDiscography(ctx, discographyArtist); err != nil {
+				return uuid.Nil, err
 			}
 		}
 	}
@@ -307,7 +329,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				transactionReceiptVariantID = scopedVariantID
 			}
 			if actualMBID, actualLinked := firstPublicationArtworkReleaseIdentity(authoritative.Context); actualLinked != preparedReleaseLinked || actualMBID != preparedReleaseMBID {
-				return nil, fmt.Errorf("%w: exact MusicBrainz release changed after artwork preparation", ErrPublicationArtwork)
+				return nil, fmt.Errorf("exact MusicBrainz release changed after artwork preparation: %w", persistence.ErrPublicationAdmissionConflict)
 			}
 			if service.artistDiscography != nil {
 				freshArtist, err := firstPublicationDiscographyArtist(authoritative.Context)
@@ -421,8 +443,34 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	return repository.AdmitFirstPublicationFromPreview(ctx, first, service.river)
 }
 
+// startManualDiscography keeps the manual and receipt admission request free of
+// provider I/O. A complete cache proceeds immediately; otherwise the exact
+// artist is handed to the durable provider queue and the caller receives the
+// pending operation identity.
+func (service *LibraryPublications) startManualDiscography(ctx context.Context, artistMBID string) error {
+	complete, err := service.artistDiscography.ArtistDiscographyComplete(ctx, artistMBID)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPublicationArtistDiscography, err)
+	}
+	if complete {
+		return nil
+	}
+	starter, ok := service.artistDiscography.(publicationArtistDiscographyStarter)
+	if !ok {
+		return fmt.Errorf("%w: background discography preparation is unavailable", ErrPublicationArtistDiscography)
+	}
+	operation, err := starter.StartArtistDiscographyOperation(ctx, artistMBID)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPublicationArtistDiscography, err)
+	}
+	if operation == nil || operation.ID == uuid.Nil {
+		return fmt.Errorf("%w: background discography preparation did not start", ErrPublicationArtistDiscography)
+	}
+	return &PublicationDiscographyPendingError{OperationID: operation.ID, ArtistMBID: artistMBID}
+}
+
 // prepareAutomaticAlbumDiscography hands automatic album discography to the
-// provider worker. Manual and receipt admissions keep the synchronous path.
+// provider worker. A complete cache resumes the album immediately.
 func (service *LibraryPublications) prepareAutomaticAlbumDiscography(ctx context.Context, applyOperationID uuid.UUID, artistMBID string) error {
 	complete, err := service.artistDiscography.ArtistDiscographyComplete(ctx, artistMBID)
 	if err != nil {

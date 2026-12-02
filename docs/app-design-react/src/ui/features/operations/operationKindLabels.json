@@ -18,6 +18,7 @@
     "matching_evaluation_v1": { "en": "Match evaluation", "ru": "Оценка совпадений" },
     "matching_apply_v1": { "en": "Match application", "ru": "Применение совпадений" },
     "publish_track_v1": { "en": "Track publication", "ru": "Публикация трека" },
+    "prepare_publication_lyrics_v1": { "en": "Publication lyrics lookup", "ru": "Поиск текста для публикации" },
     "delete_library_v1": { "en": "Library removal", "ru": "Удаление из медиатеки" },
     "cleanup_publication_sources_v1": { "en": "Published source cleanup", "ru": "Очистка исходных файлов публикации" },
     "publication_reconcile_v1": { "en": "Publication recovery", "ru": "Восстановление публикации" },

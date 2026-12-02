@@ -165,13 +165,16 @@ export async function submitReceiptPublication(
       positionId,
       body,
     );
-    if (response.status === 202 && response.data.id) {
+    if (response.status === 202 && response.data.publication?.id) {
       settle({
         kind: "admitted",
-        operationId: response.data.id,
-        snapshot: response.data,
+        operationId: response.data.publication.id,
+        snapshot: response.data.publication,
       });
-    } else if (response.status === 409) {
+    } else if (
+      response.status === 409 ||
+      (response.status === 202 && response.data.preparation)
+    ) {
       settle();
     } else {
       settle({ kind: "uncertain" });

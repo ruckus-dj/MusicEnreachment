@@ -41,7 +41,6 @@ func RegisterAll(api huma.API, dependencies Dependencies) {
 	registerLibraryReleaseCoverCandidates(api, dependencies.LibraryReleaseCoverCandidates)
 	registerProviderArtwork(api, dependencies.ProviderArtwork)
 	registerLibraryReleaseCoverApply(api, dependencies.LibraryReleaseCovers, dependencies.Operations)
-	registerLibraryReleaseCoverPrepare(api, dependencies)
 	registerLibraryMetadata(api, dependencies.LibraryMetadata)
 	registerLibraryArtistDetails(api, dependencies.LibraryMetadata)
 	registerLibraryArtistPhoto(api, dependencies.LibraryArtistPhotos)

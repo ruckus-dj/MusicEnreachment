@@ -383,3 +383,117 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 		t.Fatalf("HTTP requests for the same key = %d; want one and cache reuse", requests)
 	}
 }
+
+// Manual first publication must hand an incomplete artist discography to the
+// provider queue. This exercises the durable operation, repeated admission
+// reuse, the production worker, and the completion marker without any HTTP work
+// inside the admission request.
+func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	repo := persistence.NewSetupManagerRepository(db)
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	artistID := "33333333-3333-4333-8333-333333333333"
+	releaseID := "44444444-4444-4444-8444-444444444444"
+	var requests atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimSuffix(r.URL.Path, "/")
+		if path != "/ws/2/release" || r.URL.Query().Get("artist") != artistID {
+			t.Errorf("unexpected provider request: %s", r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		requests.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"release-count":1,"release-offset":0,"releases":[{"id":"` + releaseID + `","title":"Fixture Artist Album","date":"2001"}]}`))
+	}))
+	defer server.Close()
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	factory := service.NewProviderFactory(registry, nil, nil, &http.Client{Timeout: 3 * time.Second}, nil)
+	cache := persistence.NewProviderCacheRepository(db)
+	operations := service.NewOperations(repo)
+	fetch := service.NewProviderFetchService(registry, factory, cache)
+	worker := NewProviderFetchWorker(fetch, operations)
+	client, listenerPool, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, worker)
+	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listenerPool.Close()
+	defer stopRiverClient(t, client)
+	fetch.WithDurableOperations(repo, client)
+	worker.fetch = fetch
+
+	type startedOperation struct {
+		operation *persistence.Operation
+		err       error
+	}
+	const concurrentStarts = 4
+	start := make(chan struct{})
+	starts := make(chan startedOperation, concurrentStarts)
+	for range concurrentStarts {
+		go func() {
+			<-start
+			operation, err := fetch.StartArtistDiscographyOperation(ctx, artistID)
+			starts <- startedOperation{operation: operation, err: err}
+		}()
+	}
+	close(start)
+	var first *persistence.Operation
+	for range concurrentStarts {
+		result := <-starts
+		if result.err != nil || result.operation == nil {
+			t.Fatalf("start artist discography operation: %v", result.err)
+		}
+		if first == nil {
+			first = result.operation
+		} else if first.ID != result.operation.ID {
+			t.Fatalf("active discography operations = %s and %s; want one shared operation", first.ID, result.operation.ID)
+		}
+	}
+	events, stopEvents := client.Subscribe(river.EventKindJobCompleted)
+	defer stopEvents()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatalf("waiting for discography provider request: %v", ctx.Err())
+	}
+	close(release)
+	if first.RiverJobID == nil {
+		t.Fatal("discography operation has no River job")
+	}
+	awaitRiverCompletion(t, ctx, events, *first.RiverJobID)
+	completed := readScanDispatchOperation(t, ctx, repo, first.ID)
+	if completed.State != "succeeded" || completed.Stage != "provider_response_saved" {
+		t.Fatalf("discography operation state=%s/%s, want succeeded/provider_response_saved", completed.State, completed.Stage)
+	}
+	if completed.ProviderSourceID == nil || completed.ProviderConfigurationIdentity == nil {
+		t.Fatal("discography operation lost its provider identity")
+	}
+	complete, err := cache.IsArtistDiscographyComplete(ctx, *completed.ProviderSourceID, *completed.ProviderConfigurationIdentity, artistID)
+	if err != nil || !complete {
+		t.Fatalf("artist discography completion = %v, %v; want complete", complete, err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("discography HTTP requests = %d, want exactly one accepted page", requests.Load())
+	}
+}

@@ -26,8 +26,8 @@ type libraryArtistDiscographyEnsurer interface {
 	EnsureArtistDiscography(context.Context, string) error
 }
 
-type libraryArtistPhotoReader interface {
-	Read(context.Context, uuid.UUID) (service.LibraryArtistPhotoResponse, error)
+type libraryArtistPhotoResolver interface {
+	Resolve(context.Context, uuid.UUID) (service.LibraryArtistPhotoResponse, error)
 }
 
 type libraryArtistEditionEnqueuer interface {
@@ -180,12 +180,12 @@ var _ river.Worker[service.LibraryArtistArtworkArgs] = (*LibraryArtistArtworkWor
 type LibraryArtistPhotoWorker struct {
 	river.WorkerDefaults[service.LibraryArtistPhotoArgs]
 	projection libraryArtworkArtistProjection
-	photos     libraryArtistPhotoReader
+	photos     libraryArtistPhotoResolver
 }
 
 func NewLibraryArtistPhotoWorker(
 	projection libraryArtworkArtistProjection,
-	photos libraryArtistPhotoReader,
+	photos libraryArtistPhotoResolver,
 ) *LibraryArtistPhotoWorker {
 	return &LibraryArtistPhotoWorker{projection: projection, photos: photos}
 }
@@ -208,11 +208,11 @@ func (worker *LibraryArtistPhotoWorker) Work(ctx context.Context, job *river.Job
 	if got := service.CanonicalMusicBrainzArtistMBIDFromLinks(artist.ProviderLinks); got == "" || got != args.ArtistMBID {
 		return nil // The exact identity changed; the new sweep will enqueue it.
 	}
-	if _, err := worker.photos.Read(ctx, args.ArtistID); err != nil {
+	if _, err := worker.photos.Resolve(ctx, args.ArtistID); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		return fmt.Errorf("read library artist photo: %w", err)
+		return fmt.Errorf("resolve library artist photo: %w", err)
 	}
 	return nil
 }

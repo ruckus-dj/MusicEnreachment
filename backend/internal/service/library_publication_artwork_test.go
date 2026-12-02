@@ -17,6 +17,7 @@ type artworkPreparationFixture struct {
 	calls    int
 	releases []uuid.UUID
 	err      error
+	onReady  func()
 }
 
 func (fixture *artworkPreparationFixture) PrepareForPublication(ctx context.Context, releaseID uuid.UUID) error {
@@ -24,6 +25,9 @@ func (fixture *artworkPreparationFixture) PrepareForPublication(ctx context.Cont
 	fixture.releases = append(fixture.releases, releaseID)
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if fixture.err == nil && fixture.onReady != nil {
+		fixture.onReady()
 	}
 	return fixture.err
 }
@@ -46,7 +50,7 @@ func TestPrepareFirstCoverUsesNarrowPrimaryArtworkContract(t *testing.T) {
 	}}
 	artwork := &artworkPreparationFixture{}
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
-	if err := service.PrepareFirstCover(context.Background(), releaseID, positionID); err != nil {
+	if _, err := service.prepareFirstCover(context.Background(), releaseID, positionID, false); err != nil {
 		t.Fatal(err)
 	}
 	if artwork.calls != 1 || len(artwork.releases) != 1 || artwork.releases[0] != releaseID {
@@ -61,7 +65,7 @@ func TestPrepareFirstCoverReportsPendingPrimaryArtwork(t *testing.T) {
 	}}
 	artwork := &artworkPreparationFixture{err: ErrProviderArtworkPending}
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
-	err := service.PrepareFirstCover(context.Background(), releaseID, positionID)
+	_, err := service.prepareFirstCover(context.Background(), releaseID, positionID, false)
 	if !errors.Is(err, ErrPublicationArtwork) || !errors.Is(err, ErrProviderArtworkPending) {
 		t.Fatalf("error = %v, want pending artwork classification", err)
 	}
@@ -93,7 +97,7 @@ func TestPrepareFirstCoverSkipsCurrentAndActiveAttempt(t *testing.T) {
 			repository := &coverPreparationRepository{snapshots: []*persistence.LibraryFirstPublicationContext{test.snapshot}}
 			artwork := &artworkPreparationFixture{}
 			service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
-			if err := service.PrepareFirstCover(context.Background(), releaseID, test.snapshot.Library.PositionID); err != nil {
+			if _, err := service.prepareFirstCover(context.Background(), releaseID, test.snapshot.Library.PositionID, false); err != nil {
 				t.Fatal(err)
 			}
 			if artwork.calls != 0 {
@@ -155,6 +159,55 @@ func TestAdmitFirstBlocksOnPendingArtworkBeforeAdmission(t *testing.T) {
 	}
 }
 
+func TestFirstPublicationRepreviewsAfterArtworkAuthorityChanges(t *testing.T) {
+	ctx := t.Context()
+	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
+	repository.snapshot.EffectiveCover = persistence.EffectiveReleaseCoverSummary{
+		Revision: 1, Mode: "automatic", State: "absent",
+	}
+	artwork := &artworkPreparationFixture{err: ErrProviderArtworkPending}
+	service := newLibraryPublications(
+		repository,
+		runtime,
+		libraryPublicationsTestRiver{},
+		tools.Platform{GOOS: "darwin", GOARCH: "arm64"},
+	).WithPublicationArtwork(artwork)
+	service.resolveNamespace = finalizeFirstPublicationNamespace
+	choice, err := automaticFirstSourceChoice(repository.snapshot, publication.AudioFormatMKA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := service.PreviewFirstSelected(ctx, releaseID, positionID, &choice)
+	if err != nil || artwork.calls != 0 {
+		t.Fatalf("local preview called artwork %d times, error: %v", artwork.calls, err)
+	}
+	confirmation := FirstPublicationConfirmation{
+		PreviewDigest: preview.ContextDigest, ExpectedEpoch: guard.OutputEpoch, SourceChoice: &choice,
+	}
+	if _, err := service.AdmitFirst(ctx, releaseID, positionID, confirmation); !errors.Is(err, ErrProviderArtworkPending) {
+		t.Fatalf("admission before artwork is ready = %v", err)
+	}
+	artwork.err = nil
+	artwork.onReady = func() {
+		repository.snapshot.EffectiveCover.Revision = 2
+		repository.authoritative.EffectiveCover = repository.snapshot.EffectiveCover
+	}
+	if _, err := service.AdmitFirst(ctx, releaseID, positionID, confirmation); !errors.Is(err, ErrPublicationArtworkPrepared) {
+		t.Fatalf("admission after cover authority changed = %v", err)
+	}
+	if repository.manualCalls != 0 {
+		t.Fatal("either preparation response entered admission")
+	}
+	fresh, err := service.PreviewFirstSelected(ctx, releaseID, positionID, &choice)
+	if err != nil || artwork.calls != 2 || fresh.ContextDigest == preview.ContextDigest {
+		t.Fatalf("fresh preview = %+v, artwork calls = %d, error = %v", fresh, artwork.calls, err)
+	}
+	confirmation.PreviewDigest = fresh.ContextDigest
+	if _, err := service.AdmitFirst(ctx, releaseID, positionID, confirmation); err != nil || repository.manualCalls != 1 {
+		t.Fatalf("fresh confirmation calls = %d, error = %v", repository.manualCalls, err)
+	}
+}
+
 func TestAdmitFirstRejectsReleaseRelinkAfterArtworkPreparation(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
 	oldMBID, newMBID := uuid.New(), uuid.New()
@@ -180,8 +233,8 @@ func TestAdmitFirstRejectsReleaseRelinkAfterArtworkPreparation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = service.AdmitFirst(context.Background(), releaseID, positionID, FirstPublicationConfirmation{PreviewDigest: preview.ContextDigest, ExpectedEpoch: guard.OutputEpoch, SourceChoice: &choice})
-	if !errors.Is(err, ErrPublicationArtwork) {
-		t.Fatalf("relinked admission error = %v, want ErrPublicationArtwork", err)
+	if !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+		t.Fatalf("relinked admission error = %v, want admission conflict", err)
 	}
 }
 
@@ -217,7 +270,7 @@ func TestAdmitFirstRejectsRelinkDuringArtworkPreparation(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = service.AdmitFirst(context.Background(), releaseID, positionID, FirstPublicationConfirmation{PreviewDigest: preview.ContextDigest, ExpectedEpoch: guard.OutputEpoch, SourceChoice: &choice})
-	if !errors.Is(err, ErrPublicationArtwork) || !strings.Contains(err.Error(), "during artwork preparation") {
+	if !errors.Is(err, persistence.ErrPublicationAdmissionConflict) || !strings.Contains(err.Error(), "during artwork preparation") {
 		t.Fatalf("relinked-during-prep error = %v, want artwork scope rejection", err)
 	}
 	if repository.manualCalls != 0 {
@@ -282,7 +335,7 @@ func TestManualCoverPreparationUsesInteractiveArtworkBudget(t *testing.T) {
 	}}
 	artwork := &backgroundArtworkPreparationFixture{}
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
-	if err := service.PrepareFirstCover(context.Background(), releaseID, positionID); err != nil {
+	if _, err := service.prepareFirstCover(context.Background(), releaseID, positionID, false); err != nil {
 		t.Fatal(err)
 	}
 	if artwork.backgroundCalls != 0 || artwork.calls != 1 {

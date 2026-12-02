@@ -1,4 +1,5 @@
 import { type ReactNode, useLayoutEffect, useState } from "react";
+import { firstPublicationPreviewMessages } from "../../../ui/features/library/firstPublicationPreviewMessages";
 import type { PublicationPreviewSource } from "../../../ui/features/library/PublicationPreviewDetailsView";
 import {
   ContextPublicationPreviewDataBinder,
@@ -170,6 +171,10 @@ function samePositionPreview(
   );
 }
 
+type DemoPublicationQueue = (
+  prepared: ContextualPublicationPreparation,
+) => void | "artwork" | "discography" | "lyrics";
+
 export type ContextPublicationPreviewProps = {
   destination?: PublicationDestination;
   plan: IncomingPlan;
@@ -179,7 +184,7 @@ export type ContextPublicationPreviewProps = {
   artists: CatalogArtist[];
   inventoryVersion: number;
   onClose: () => void;
-  onQueue: (prepared: ContextualPublicationPreparation) => void;
+  onQueue: DemoPublicationQueue;
   controls?: Pick<
     ContextPublicationPreviewModel,
     "workflowControl" | "planControl"
@@ -210,8 +215,13 @@ export function ContextPublicationPreview({
 }: ContextPublicationPreviewProps) {
   const { locale } = useI18n();
   const [chosenSourceId, setChosenSourceId] = useState<string | null>();
+  const [preparation, setPreparation] =
+    useState<ReturnType<DemoPublicationQueue>>();
   useLayoutEffect(() => {
-    if (dialogControl?.open) setChosenSourceId(undefined);
+    if (dialogControl?.open) {
+      setChosenSourceId(undefined);
+      setPreparation(undefined);
+    }
   }, [dialogControl?.open]);
   const positionId = plan.positionId;
   if (!positionId || plan.mode !== "local" || plan.groupId) return null;
@@ -417,6 +427,14 @@ export function ContextPublicationPreview({
   const details = detailsState
     ? {
         ...detailsState,
+        preparationStatus:
+          preparation === "artwork"
+            ? firstPublicationPreviewMessages[locale].artworkPreparing
+            : preparation === "discography"
+              ? firstPublicationPreviewMessages[locale].metadataPreparing
+              : preparation === "lyrics"
+                ? firstPublicationPreviewMessages[locale].lyricsPreparing
+                : undefined,
         inspection: {
           ...detailsState.inspection,
           sourceCandidates,
@@ -442,7 +460,9 @@ export function ContextPublicationPreview({
       effectivePlan,
     );
     if (!prepared) return;
-    onQueue(prepared);
+    const pending = onQueue(prepared);
+    setPreparation(pending);
+    if (pending) return;
     onClose();
   };
 
@@ -458,6 +478,7 @@ export function ContextPublicationPreview({
     sourceGroupName: `demo-publication-source-${positionId}`,
     onSourceChoice: needsExplicitChoice
       ? (choice) => {
+          setPreparation(undefined);
           setChosenSourceId(choice ? choice.media_variant_id : null);
         }
       : undefined,
@@ -484,7 +505,7 @@ export type DemoPositionPublicationProps = {
   releases: IncomingReleases;
   providers: IncomingReleases;
   artists: CatalogArtist[];
-  onQueue: (prepared: ContextualPublicationPreparation) => void;
+  onQueue: DemoPublicationQueue;
   hasCustomTemplate?: boolean;
   children?: ReactNode;
 };

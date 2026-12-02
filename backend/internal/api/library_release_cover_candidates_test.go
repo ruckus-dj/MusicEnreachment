@@ -190,6 +190,14 @@ func TestLibraryReleaseCoverCandidatesHTTPErrors(t *testing.T) {
 		t.Fatalf("oversized candidate select = %d %s", response.Code, response.Body.String())
 	}
 
+	pending := &libraryReleaseCoverCandidateProviderFixture{listErr: service.ErrProviderArtworkPending}
+	pendingHandler := libraryReleaseCoverCandidateHandler(t, &libraryReleaseCoverCandidateRepositoryFixture{mbid: "mbid", linked: true}, pending, &libraryReleaseCoverCandidateSaverFixture{})
+	response = httptest.NewRecorder()
+	pendingHandler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/library/releases/"+releaseID.String()+"/cover/candidates/123/select", bytes.NewReader([]byte(`{"expected_revision":1}`))))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("pending candidate select status = %d, body %s", response.Code, response.Body.String())
+	}
+
 	provider = &libraryReleaseCoverCandidateProviderFixture{images: []coverart.Image{{ID: "123"}}, downloadData: libraryReleaseCoverCandidatePNG(t, 1, color.White), downloadMIME: "image/png"}
 	valid := libraryReleaseCoverCandidateHandler(t, &libraryReleaseCoverCandidateRepositoryFixture{mbid: "mbid", linked: true}, provider, &libraryReleaseCoverCandidateSaverFixture{})
 	for name, request := range map[string]*http.Request{

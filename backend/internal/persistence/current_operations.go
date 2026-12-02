@@ -252,7 +252,7 @@ func currentOperationsScope(filter CurrentOperationsFilter) ([]string, []string,
 	switch filter.Kind {
 	case "":
 	case "publication":
-		kinds = []string{"publish_track_v1", "publication_reconcile_v1"}
+		kinds = []string{"publish_track_v1", "publication_reconcile_v1", "prepare_publication_lyrics_v1"}
 	case "analysis":
 		kinds = []string{"scan_source", "analyze_source"}
 	case "removal":

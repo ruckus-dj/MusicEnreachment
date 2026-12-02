@@ -336,7 +336,7 @@ type ReceiptPublicationBatch = {
     positionId: string;
     label: string;
     receipt: PublicationMatchingReceipt;
-    declined?: { detail?: string };
+    declined?: { kind: "stale" | "preparing"; detail?: string };
   }[];
 };
 
@@ -351,7 +351,7 @@ function completedBatch(
   for (const row of batch.rows) {
     const label = { id: row.positionId, label: row.label };
     if (row.declined) {
-      issues.push({ ...label, kind: "stale", detail: row.declined.detail });
+      issues.push({ ...label, ...row.declined });
       continue;
     }
     const attempt = attempts[row.key];
@@ -493,6 +493,9 @@ export function IncomingReceiptPublication({
     }),
   );
   const admissionFor = (id: string) => attemptStates[keys.get(id) ?? ""];
+  const submittingBatch = batch?.rows.some(
+    (row) => attemptStates[row.key]?.kind === "pending",
+  );
 
   function callbacksFor(positionID: string) {
     let callbacks = callbackCache.current.get(positionID);
@@ -739,6 +742,7 @@ export function IncomingReceiptPublication({
   }
 
   function confirm() {
+    if (submittingBatch) return;
     const upcoming = admissions.filter(
       ({ position, receipt }) =>
         !receiptPublicationAdmission(
@@ -750,15 +754,22 @@ export function IncomingReceiptPublication({
     // Freeze the requested positions before the controllers begin any writes.
     queryClient.setQueryData<ReceiptPublicationBatch | null>(
       batchKey,
-      (previous) => ({
-        sequence: (previous?.sequence ?? 0) + 1,
-        rows: upcoming.map(({ position, receipt }) => ({
-          key: receiptAdmissionKey(releaseId, position.id, receipt),
-          positionId: position.id,
-          label: position.label,
-          receipt,
-        })),
-      }),
+      (previous) => {
+        const rows = new Map(previous?.rows.map((row) => [row.key, row]));
+        for (const { position, receipt } of upcoming) {
+          const key = receiptAdmissionKey(releaseId, position.id, receipt);
+          rows.set(key, {
+            key,
+            positionId: position.id,
+            label: position.label,
+            receipt,
+          });
+        }
+        return {
+          sequence: (previous?.sequence ?? 0) + 1,
+          rows: [...rows.values()],
+        };
+      },
     );
     for (const { controller, identity } of upcoming)
       controller.confirm(identity);
@@ -776,9 +787,21 @@ export function IncomingReceiptPublication({
         receipt,
         body,
       );
-      // A rejected stale plan never entered the queue. Its lock is released
-      // by the admission provider; only mark the exact initiating batch here.
-      if (response?.status === 409 && previous) {
+      // Rejected or preparation-only plans did not enter the publication queue.
+      // Record the result only against the exact batch that submitted the row.
+      const declined =
+        response?.status === 409
+          ? { kind: "stale" as const, detail: response.data.detail }
+          : response?.status === 202 && response.data.preparation
+            ? {
+                kind: ["ready", "succeeded"].includes(
+                  response.data.preparation.state,
+                )
+                  ? ("stale" as const)
+                  : ("preparing" as const),
+              }
+            : undefined;
+      if (declined && previous) {
         queryClient.setQueryData<ReceiptPublicationBatch | null>(
           batchKey,
           (active) =>
@@ -788,7 +811,7 @@ export function IncomingReceiptPublication({
                   rows: active.rows.map((row) =>
                     row.positionId === positionId &&
                     sameReceipt(row.receipt, receipt)
-                      ? { ...row, declined: { detail: response.data.detail } }
+                      ? { ...row, declined }
                       : row,
                   ),
                 }
@@ -806,7 +829,7 @@ export function IncomingReceiptPublication({
     included,
     selectedPositionId: selectedPosition?.id ?? "",
     canPrepare,
-    canConfirm: admissions.length > 0,
+    canConfirm: admissions.length > 0 && !submittingBatch,
     preparing,
     inspector,
     outcome: outcome ?? null,

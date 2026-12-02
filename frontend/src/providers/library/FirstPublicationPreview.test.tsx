@@ -20,6 +20,7 @@ import {
 
 const api = vi.hoisted(() => ({
   getLibraryFirstPublicationPreview: vi.fn(),
+  getOperation: vi.fn(),
   prepareLibraryReleaseCover: vi.fn(),
   startLibraryFirstPublication: vi.fn(),
 }));
@@ -199,7 +200,6 @@ beforeEach(() => {
   const storage = createMemoryStorage();
   storage.setItem("melotrove-language", "ru");
   vi.stubGlobal("localStorage", storage);
-  api.prepareLibraryReleaseCover.mockResolvedValue({ status: 204 });
 });
 
 afterEach(() => {
@@ -207,14 +207,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-it("waits for optional default cover preparation before reading the frozen preview", async () => {
-  let failArtwork!: (reason: Error) => void;
-  api.prepareLibraryReleaseCover.mockImplementationOnce(
-    () =>
-      new Promise((_resolve, reject) => {
-        failArtwork = reject;
-      }),
-  );
+it("reads the frozen preview without scheduling cover preparation", async () => {
   api.getLibraryFirstPublicationPreview.mockResolvedValue({
     status: 200,
     data: preview,
@@ -226,53 +219,127 @@ it("waits for optional default cover preparation before reading the frozen previ
   const dialog = await screen.findByRole("dialog", {
     name: "Предпросмотр публикации",
   });
-  expect(api.prepareLibraryReleaseCover).toHaveBeenCalledWith("release-1", {
-    position_id: "position-1",
-  });
-  expect(api.getLibraryFirstPublicationPreview).not.toHaveBeenCalled();
-  await act(async () => failArtwork(new Error("cover provider unavailable")));
   expect(
     await within(dialog).findByRole("button", { name: "Опубликовать" }),
   ).toBeEnabled();
+  expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(1);
+  expect(api.prepareLibraryReleaseCover).not.toHaveBeenCalled();
+  expect(api.startLibraryFirstPublication).not.toHaveBeenCalled();
   expect(
     within(dialog).getByText("Новая публикация из выбранного источника"),
   ).toBeVisible();
 });
 
-it("reports artwork still being prepared and retries the preview", async () => {
-  api.prepareLibraryReleaseCover.mockResolvedValueOnce({ status: 503 });
-  api.getLibraryFirstPublicationPreview.mockResolvedValue({
-    status: 200,
-    data: preview,
-  });
-  render(component(0));
-
+it("keeps the preview open when confirmation starts cover preparation, not publication", async () => {
+  const onAdmitted = vi.fn();
+  api.getLibraryFirstPublicationPreview
+    .mockResolvedValueOnce({ status: 200, data: preview })
+    .mockResolvedValueOnce({
+      status: 200,
+      data: { ...preview, context_digest: "new-cover-digest" },
+    });
+  api.startLibraryFirstPublication
+    .mockResolvedValueOnce({
+      status: 202,
+      data: { preparation: { kind: "artwork", state: "pending" } },
+    })
+    .mockResolvedValueOnce({
+      status: 202,
+      data: { preparation: { kind: "artwork", state: "ready" } },
+    })
+    .mockResolvedValueOnce({
+      status: 202,
+      data: { publication: { id: "publication-after-cover" } },
+    });
+  render(component(0, onAdmitted));
   fireEvent.click(
     screen.getByRole("button", { name: "Предпросмотр публикации" }),
   );
   const dialog = await screen.findByRole("dialog", {
     name: "Предпросмотр публикации",
   });
-  const alerts = await within(dialog).findAllByRole("alert");
+  fireEvent.click(
+    await within(dialog).findByRole("button", { name: "Опубликовать" }),
+  );
   expect(
-    alerts.some((alert) =>
-      alert.textContent?.includes("Обложка ещё подготавливается."),
+    await within(dialog).findByText(
+      "Обложка ещё готовится. Попробуйте опубликовать чуть позже.",
     ),
-  ).toBe(true);
-  expect(api.getLibraryFirstPublicationPreview).not.toHaveBeenCalled();
+  ).toBeVisible();
+  expect(onAdmitted).not.toHaveBeenCalled();
+  expect(api.startLibraryFirstPublication).toHaveBeenCalledTimes(1);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Опубликовать" }));
+  await waitFor(() =>
+    expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(2),
+  );
+  expect(onAdmitted).not.toHaveBeenCalled();
+  expect(api.startLibraryFirstPublication).toHaveBeenCalledTimes(2);
+  const confirm = within(dialog).getByRole("button", { name: "Опубликовать" });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect(onAdmitted).toHaveBeenCalledWith("publication-after-cover"),
+  );
+  expect(api.startLibraryFirstPublication).toHaveBeenLastCalledWith(
+    "release-1",
+    "position-1",
+    expect.objectContaining({ preview_digest: "new-cover-digest" }),
+  );
+});
 
-  fireEvent.click(within(dialog).getByRole("button", { name: "Закрыть" }));
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+it("rereads the local preview when discography preparation succeeds without publishing", async () => {
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      close = vi.fn();
+    },
+  );
+  const onAdmitted = vi.fn();
+  const operation = {
+    id: "discography",
+    state: "queued",
+    updated_at: "2026-12-02T10:00:00Z",
+  };
+  api.getLibraryFirstPublicationPreview
+    .mockResolvedValueOnce({ status: 200, data: preview })
+    .mockResolvedValueOnce({
+      status: 200,
+      data: { ...preview, context_digest: "new-discography-digest" },
+    });
+  api.startLibraryFirstPublication.mockResolvedValueOnce({
+    status: 202,
+    data: { preparation: { kind: "discography", state: "queued", operation } },
+  });
+  api.getOperation.mockResolvedValue({
+    status: 200,
+    data: {
+      ...operation,
+      state: "succeeded",
+      updated_at: "2026-12-02T10:00:01Z",
+    },
+  });
+  render(component(0, onAdmitted));
   fireEvent.click(
     screen.getByRole("button", { name: "Предпросмотр публикации" }),
   );
-  const reopened = await screen.findByRole("dialog", {
+  const dialog = await screen.findByRole("dialog", {
     name: "Предпросмотр публикации",
   });
+  fireEvent.click(
+    await within(dialog).findByRole("button", { name: "Опубликовать" }),
+  );
+  await waitFor(() =>
+    expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(2),
+  );
+  expect(api.getOperation).toHaveBeenCalledWith(
+    "discography",
+    expect.anything(),
+  );
   expect(
-    await within(reopened).findByRole("button", { name: "Опубликовать" }),
-  ).toBeVisible();
-  expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(1);
+    await within(dialog).findByRole("button", { name: "Опубликовать" }),
+  ).toBeEnabled();
+  expect(api.startLibraryFirstPublication).toHaveBeenCalledTimes(1);
+  expect(onAdmitted).not.toHaveBeenCalled();
 });
 
 it("keeps a pending admission fenced across a metadata refresh and delivers its admitted operation", async () => {
@@ -282,7 +349,7 @@ it("keeps a pending admission fenced across a metadata refresh and delivers its 
   });
   let resolveAdmission!: (response: {
     status: number;
-    data: { id: string };
+    data: { publication: { id: string } };
   }) => void;
   api.startLibraryFirstPublication.mockImplementation(
     () =>
@@ -310,7 +377,10 @@ it("keeps a pending admission fenced across a metadata refresh and delivers its 
   expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(1);
 
   await act(async () =>
-    resolveAdmission({ status: 202, data: { id: "operation-1" } }),
+    resolveAdmission({
+      status: 202,
+      data: { publication: { id: "operation-1" } },
+    }),
   );
   await waitFor(() => expect(onAdmitted).toHaveBeenCalledWith("operation-1"));
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -337,7 +407,7 @@ it("prepares and confirms through the aggregate controller using its frozen iden
   });
   api.startLibraryFirstPublication.mockResolvedValue({
     status: 202,
-    data: { id: "aggregate-operation" },
+    data: { publication: { id: "aggregate-operation" } },
   });
   const controller: { current: PublicationPreviewController | null } = {
     current: null,
@@ -478,7 +548,7 @@ it("requires a fresh aggregate prepare after mode, selection or authority change
   );
   api.startLibraryFirstPublication.mockResolvedValue({
     status: 202,
-    data: { id: "aggregate-first-operation" },
+    data: { publication: { id: "aggregate-first-operation" } },
   });
   render(
     <I18nProvider>
@@ -712,7 +782,7 @@ it("invalidates an unsubmitted preview and reloads its digest when metadata refr
   ).toBeEnabled();
   api.startLibraryFirstPublication.mockResolvedValue({
     status: 202,
-    data: { id: "operation-after-refresh" },
+    data: { publication: { id: "operation-after-refresh" } },
   });
   fireEvent.click(within(dialog).getByRole("button", { name: "Опубликовать" }));
   await waitFor(() =>
@@ -817,7 +887,7 @@ it("submits retained republish workflow and frozen CURRENT identity", async () =
   });
   api.startLibraryFirstPublication.mockResolvedValue({
     status: 202,
-    data: { id: "retained-operation" },
+    data: { publication: { id: "retained-operation" } },
   });
 
   render(component(0, vi.fn(), true));
@@ -1213,7 +1283,7 @@ it("reopens a submitted republish as a read-only comparison", async () => {
   });
   let resolveAdmission!: (response: {
     status: number;
-    data: { id: string };
+    data: { publication: { id: string } };
   }) => void;
   api.startLibraryFirstPublication.mockImplementation(
     () =>
@@ -1257,7 +1327,10 @@ it("reopens a submitted republish as a read-only comparison", async () => {
   expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(1);
 
   await act(async () =>
-    resolveAdmission({ status: 202, data: { id: "fenced-operation" } }),
+    resolveAdmission({
+      status: 202,
+      data: { publication: { id: "fenced-operation" } },
+    }),
   );
   await waitFor(() =>
     expect(onAdmitted).toHaveBeenCalledWith("fenced-operation"),

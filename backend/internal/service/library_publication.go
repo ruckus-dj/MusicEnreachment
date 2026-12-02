@@ -111,8 +111,13 @@ type LibraryPublicationApplyManualLyricsRequest struct {
 }
 
 type publicationArtistDiscography interface {
-	EnsureArtistDiscography(context.Context, string) error
 	ArtistDiscographyComplete(context.Context, string) (bool, error)
+}
+
+// publicationArtistDiscographyStarter admits an explicit background fetch for
+// one artist. Callers must first prove the cache is incomplete.
+type publicationArtistDiscographyStarter interface {
+	StartArtistDiscographyOperation(context.Context, string) (*persistence.Operation, error)
 }
 
 type LibraryPublications struct {

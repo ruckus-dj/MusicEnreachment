@@ -52,13 +52,30 @@ type libraryMatchingReceiptAdmissionService interface {
 	AdmitFromMatchingReceipt(context.Context, uuid.UUID, uuid.UUID, service.FirstPublicationConfirmation) (uuid.UUID, error)
 }
 
+type LibraryFirstPublicationAdmissionOutput struct {
+	Body LibraryFirstPublicationAdmissionResponse
+}
+
+// Only an admitted publication has a Publication snapshot. A preparation
+// response is not permission to install or replace the previewed audio.
+type LibraryFirstPublicationAdmissionResponse struct {
+	Publication *OperationResponse            `json:"publication,omitempty"`
+	Preparation *PublicationPreparationStatus `json:"preparation,omitempty"`
+}
+
+type PublicationPreparationStatus struct {
+	Kind      string             `json:"kind" enum:"artwork,discography,lyrics"`
+	State     string             `json:"state"`
+	Operation *OperationResponse `json:"operation,omitempty"`
+}
+
 func registerLibraryFirstPublicationAdmission(api huma.API, dependencies Dependencies) {
 	huma.Register(api, huma.Operation{
 		OperationID: "start-library-first-publication", Method: http.MethodPost,
 		Path:    "/library/releases/{release_id}/positions/{position_id}/publication",
 		Summary: "Start first publication for a library position", Tags: []string{"Library"},
 		DefaultStatus: http.StatusAccepted,
-	}, func(ctx context.Context, input *LibraryFirstPublicationAdmissionInput) (*OperationOutput, error) {
+	}, func(ctx context.Context, input *LibraryFirstPublicationAdmissionInput) (*LibraryFirstPublicationAdmissionOutput, error) {
 		if err := requireSetupComplete(ctx, dependencies.Setup); err != nil {
 			return nil, err
 		}
@@ -114,10 +131,7 @@ func registerLibraryFirstPublicationAdmission(api huma.API, dependencies Depende
 				SourceChoice:       choice,
 				Receipt:            receipt,
 			})
-			if err != nil {
-				return nil, firstPublicationAdmissionError(err)
-			}
-			return queuedPublicationOperation(ctx, dependencies.Operations, id)
+			return publicationAdmissionOutput(ctx, dependencies.Operations, id, err)
 		}
 		if workflow == "retained_same_path" {
 			if input.Body.Mode == "" || input.Body.ExpectedEpoch == uuid.Nil || input.Body.ExpectedGeneration == nil || *input.Body.ExpectedGeneration == uuid.Nil {
@@ -134,10 +148,7 @@ func registerLibraryFirstPublicationAdmission(api huma.API, dependencies Depende
 				PreviewDigest: input.Body.PreviewDigest, ExpectedEpoch: input.Body.ExpectedEpoch,
 				ExpectedGeneration: *input.Body.ExpectedGeneration, Mode: input.Body.Mode,
 			})
-			if err != nil {
-				return nil, firstPublicationAdmissionError(err)
-			}
-			return queuedPublicationOperation(ctx, dependencies.Operations, id)
+			return publicationAdmissionOutput(ctx, dependencies.Operations, id, err)
 		}
 		if workflow == "first" && input.Body.Mode == "forced" {
 			return nil, huma.Error400BadRequest("forced mode is not available for the first workflow")
@@ -151,19 +162,60 @@ func registerLibraryFirstPublicationAdmission(api huma.API, dependencies Depende
 			ExpectedEpoch: input.Body.ExpectedEpoch,
 			SourceChoice:  choice,
 		})
-		if err != nil {
-			return nil, firstPublicationAdmissionError(err)
-		}
-		return queuedPublicationOperation(ctx, dependencies.Operations, id)
+		return publicationAdmissionOutput(ctx, dependencies.Operations, id, err)
 	})
 }
 
-func queuedPublicationOperation(ctx context.Context, operations *service.Operations, id uuid.UUID) (*OperationOutput, error) {
+func publicationAdmissionOutput(
+	ctx context.Context,
+	operations *service.Operations,
+	id uuid.UUID,
+	err error,
+) (*LibraryFirstPublicationAdmissionOutput, error) {
+	output := &LibraryFirstPublicationAdmissionOutput{}
+	if errors.Is(err, service.ErrProviderArtworkPending) {
+		output.Body.Preparation = &PublicationPreparationStatus{Kind: "artwork", State: "pending"}
+		return output, nil
+	}
+	if errors.Is(err, service.ErrPublicationArtworkPrepared) {
+		output.Body.Preparation = &PublicationPreparationStatus{Kind: "artwork", State: "ready"}
+		return output, nil
+	}
+	var discography *service.PublicationDiscographyPendingError
+	if errors.As(err, &discography) {
+		return publicationPreparationOutput(ctx, operations, "discography", discography.OperationID)
+	}
+	var lyrics *service.PublicationLyricsPendingError
+	if errors.As(err, &lyrics) {
+		return publicationPreparationOutput(ctx, operations, "lyrics", lyrics.OperationID)
+	}
+	if err != nil {
+		return nil, firstPublicationAdmissionError(err)
+	}
 	snapshot, err := operations.Snapshot(ctx, id)
 	if err != nil {
 		return nil, huma.Error500InternalServerError("failed to read queued first publication")
 	}
-	return operationOutput(snapshot), nil
+	response := operationResponse(snapshot)
+	output.Body.Publication = &response
+	return output, nil
+}
+
+func publicationPreparationOutput(
+	ctx context.Context,
+	operations *service.Operations,
+	kind string,
+	id uuid.UUID,
+) (*LibraryFirstPublicationAdmissionOutput, error) {
+	snapshot, err := operations.Snapshot(ctx, id)
+	if err != nil {
+		return nil, huma.Error500InternalServerError("failed to read publication preparation")
+	}
+	response := operationResponse(snapshot)
+	operations.Notify(id)
+	return &LibraryFirstPublicationAdmissionOutput{Body: LibraryFirstPublicationAdmissionResponse{
+		Preparation: &PublicationPreparationStatus{Kind: kind, State: response.State, Operation: &response},
+	}}, nil
 }
 
 func firstPublicationAdmissionError(err error) error {

@@ -79,7 +79,7 @@ type libraryArtworkPhotoFixture struct {
 	err       error
 }
 
-func (fixture *libraryArtworkPhotoFixture) Read(_ context.Context, artistID uuid.UUID) (service.LibraryArtistPhotoResponse, error) {
+func (fixture *libraryArtworkPhotoFixture) Resolve(_ context.Context, artistID uuid.UUID) (service.LibraryArtistPhotoResponse, error) {
 	fixture.artistIDs = append(fixture.artistIDs, artistID)
 	return service.LibraryArtistPhotoResponse{}, fixture.err
 }

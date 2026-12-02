@@ -325,6 +325,7 @@ func Run(ctx context.Context, config Config) error {
 		tools.Platform{GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH}, publicationCommands,
 	)
 	publicationAssetWorker := jobs.NewPublicationAssetWorker(publicationAssets, operationService)
+	publicationLyricsPreparationWorker := jobs.NewPublicationLyricsPreparationWorker(libraryPublications, operationService)
 	obsoleteOutputCleanupRunner := service.NewObsoletePublicationOutputCleanupRunner(setupManagerRepository, registry, publicationCoordinator, nil)
 	obsoleteOutputCleanupWorker := jobs.NewObsoletePublicationOutputCleanupWorker(obsoleteOutputCleanupRunner)
 	publicationReconciliationWorker := jobs.NewPublicationReconciliationWorker(setupManagerRepository, libraryPublications, operationService)
@@ -397,6 +398,7 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, jobs.NewMatchingLocalRecheckSettlementWorker(localRecheck))
 		river.AddWorker(workers, publicationWorker)
 		river.AddWorker(workers, publicationAssetWorker)
+		river.AddWorker(workers, publicationLyricsPreparationWorker)
 		registerLibraryDeletionWorker(workers, libraryDeletionWorker)
 		river.AddWorker(workers, obsoleteOutputCleanupWorker)
 		river.AddWorker(workers, publicationReconciliationWorker)

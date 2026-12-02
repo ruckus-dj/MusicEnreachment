@@ -48,6 +48,8 @@ type retainedSourceRepublishPreparation struct {
 	Preview            FirstPublicationPreview
 	Manifest           []persistence.PublicationNamespaceNode
 	LyricsAuthority    *persistence.PublicationInitialLyricsInput
+	LyricsLookup       persistence.PublicationRepublishLyricsLookup
+	LyricsLookupKey    string
 	LyricsPlan         FirstPublicationLyricsPlan
 	CoverPlan          FirstPublicationCoverPlan
 	Input              persistence.PublicationInputs
@@ -161,18 +163,26 @@ func (service *LibraryPublications) AdmitSourceRepublishRetainingSelection(
 	if err != nil {
 		return uuid.Nil, err
 	}
-	if prepared.Preview.ConfirmationCapability == nil || prepared.Preview.ConfirmationCapability.Status != "ready" {
-		if prepared.Preview.ConfirmationCapability != nil && prepared.Preview.ConfirmationCapability.Status == "unchanged" {
-			return uuid.Nil, fmt.Errorf("admit unchanged source republish: %w", errors.Join(persistence.ErrPublicationAdmissionConflict, errSourceRepublishUnchanged))
+	if err := validateRetainedSourceRepublishPreview(prepared, confirmation); err != nil {
+		return uuid.Nil, err
+	}
+	if prepared.Preview.ConfirmationCapability == nil {
+		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
+	}
+	switch prepared.Preview.ConfirmationCapability.Status {
+	case "preparation_required":
+		operationID, err := service.ensurePublicationLyricsPreparation(ctx, prepared)
+		if err != nil {
+			if errors.Is(err, ErrPublicationLyricsNotPending) {
+				return uuid.Nil, persistence.ErrPublicationAdmissionConflict
+			}
+			return uuid.Nil, err
 		}
-		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
-	}
-	if prepared.Snapshot == nil || prepared.Snapshot.Library == nil || prepared.Snapshot.Library.Current == nil {
-		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
-	}
-	if prepared.Snapshot.Library.ActiveEpoch != confirmation.ExpectedEpoch ||
-		prepared.Snapshot.Library.Current.Record.Generation != confirmation.ExpectedGeneration ||
-		prepared.Preview.ContextDigest != confirmation.PreviewDigest {
+		return uuid.Nil, &PublicationLyricsPendingError{OperationID: operationID}
+	case "unchanged":
+		return uuid.Nil, fmt.Errorf("admit unchanged source republish: %w", errors.Join(persistence.ErrPublicationAdmissionConflict, errSourceRepublishUnchanged))
+	case "ready":
+	default:
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
 	repository := prepared.Repository
@@ -573,7 +583,19 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		return retainedSourceRepublishPreparation{}, err
 	}
 	lyricsAuthority := initialLyricsAuthorityInput(snapshot)
-	lyricsPlan, err := planFirstPublicationLyrics(ctx, service.lyrics, selected, lyricsAuthority, runtimeSettings.LRCLIBEnabled, current)
+	lyricsLookup := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, runtimeSettings.LRCLIBEnabled)
+	lyricsLookupKey := ""
+	if lyricsLookup.Enabled {
+		lyricsLookupKey, err = publicationLyricsLookupKey(releaseID, positionID, current, selected, lyricsLookup)
+		if err != nil {
+			return retainedSourceRepublishPreparation{}, fmt.Errorf("key retained source-republish lyrics lookup: %w", err)
+		}
+	}
+	preparedLyrics, err := service.readPublicationLyricsLookup(ctx, lyricsLookupKey)
+	if err != nil {
+		return retainedSourceRepublishPreparation{}, fmt.Errorf("read retained source-republish lyrics lookup: %w", err)
+	}
+	lyricsPlan, err := planFirstPublicationLyrics(ctx, selected, lyricsAuthority, runtimeSettings.LRCLIBEnabled, current, lyricsLookupKey, preparedLyrics)
 	if err != nil {
 		return retainedSourceRepublishPreparation{}, fmt.Errorf("plan retained source-republish lyrics: %w", err)
 	}
@@ -654,7 +676,6 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	if lyricsAuthority != nil {
 		lyricsAuthorityValue = *lyricsAuthority
 	}
-	lookup := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, runtimeSettings.LRCLIBEnabled)
 	cover, err := publicationRepublishCoverInput(snapshot.EffectiveCoverInput, coverPlan)
 	if err != nil {
 		return retainedSourceRepublishPreparation{}, err
@@ -672,7 +693,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		SourceRepublish: &persistence.PublicationSourceRepublishInput{
 			Current: currentWitness, Mode: mode, SourceAuthority: sourceAuthority,
 			Association: persistence.PublicationRepublishAssociation{ID: selected.AssociationID, LocationID: selected.Selection.LocationID, MediaVariantID: selected.Selection.MediaVariantID},
-			Lyrics:      lyrics, LyricsAuthority: lyricsAuthorityValue, LyricsLookup: lookup, Cover: cover,
+			Lyrics:      lyrics, LyricsAuthority: lyricsAuthorityValue, LyricsLookup: lyricsLookup, Cover: cover,
 		},
 	}
 	if err := input.Validate(); err != nil {
@@ -690,7 +711,12 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	if warning := sourceRepublishQualityWarningCode(qualityComparison); warning != "" {
 		preview.Warnings = append(preview.Warnings, warning)
 	}
-	if sourceRepublishIsUnchanged(preview, selected, current, format) {
+	switch {
+	case lyricsPlan.State == firstPublicationLyricsStatePending:
+		capability.Status = "preparation_required"
+		capability.ReasonCodes = []string{firstPublicationLyricsWarningPending}
+		preview.Warnings = append(preview.Warnings, firstPublicationLyricsWarningPending)
+	case sourceRepublishIsUnchanged(preview, selected, current, format):
 		capability.Status = "unchanged"
 		capability.ReasonCodes = []string{"content_unchanged"}
 	}
@@ -702,7 +728,8 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	return retainedSourceRepublishPreparation{
 		Repository: repository, Snapshot: snapshot, RuntimeSettings: runtimeSettings, Authority: authority,
 		SelectedTools: selectedTools, Selected: selected, Choice: choice, Preview: preview, Manifest: manifest,
-		LyricsAuthority: lyricsAuthority, LyricsPlan: lyricsPlan, CoverPlan: coverPlan, Input: input, FrozenInputs: frozenInputs, BasePlanningDigest: basePlanningDigest,
+		LyricsAuthority: lyricsAuthority, LyricsLookup: lyricsLookup, LyricsLookupKey: lyricsLookupKey,
+		LyricsPlan: lyricsPlan, CoverPlan: coverPlan, Input: input, FrozenInputs: frozenInputs, BasePlanningDigest: basePlanningDigest,
 	}, nil
 }
 

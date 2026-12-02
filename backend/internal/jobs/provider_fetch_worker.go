@@ -21,6 +21,11 @@ func NewProviderFetchWorker(fetch *service.ProviderFetchService, operations *ser
 }
 
 func (*ProviderFetchWorker) Timeout(job *river.Job[service.ProviderFetchOperationArgs]) time.Duration {
+	if job.Args.Discography {
+		// A complete discography can span many provider pages and exceed River's
+		// default deadline. Cancellation and shutdown still propagate through ctx.
+		return -1
+	}
 	if job.Queue == service.AcoustIDFetchQueue {
 		// Leave room for the provider's cooldown, without exceeding the
 		// five-minute provider delivery lease.
