@@ -498,14 +498,15 @@ function IncomingGroupReviewContent({
       if (result.status !== 200) throw responseError(result, "loadReviewError");
       return result.data;
     },
+    // Only an open matching or local-release route reads the saved evaluation.
+    // The list keeps a retained group identity for navigation, but a committed
+    // `incoming-group` signal must not fetch a closed group's review.
     enabled:
-      Boolean(groupId) && groups.some((candidate) => candidate.id === groupId),
-    // The backend publishes a new evaluation revision asynchronously when
-    // provider data changes. Re-read the saved evaluation only while the
-    // matching view is visible; a hidden tab and every other screen stay idle.
-    // Focus refetch keeps its default behavior.
-    refetchInterval: matchingActive ? 10_000 : false,
-    refetchIntervalInBackground: false,
+      Boolean(routeGroupId) &&
+      groups.some((candidate) => candidate.id === groupId),
+    // The committed `incoming-group` data signal re-reads the saved evaluation
+    // when provider data changes. There is no scheduled fallback: every other
+    // screen stays idle and focus refetch keeps its default behavior.
   });
   const review = group ? reviewQuery.data : undefined;
   evaluationRevisionRef.current = review?.evaluation_revision ?? "";
@@ -535,7 +536,7 @@ function IncomingGroupReviewContent({
     setAuthorityIntent(undefined);
   }, [groupId, review, selectedReleaseId]);
 
-  // A same-group evaluation revision replaced by the periodic read invalidates
+  // A same-group evaluation revision replaced by a later live read invalidates
   // a preview and its confirmation retry: both belong to the revision that
   // produced their digest. Drafts stay intact and pending responses are fenced
   // by the revision embedded in the request scope.

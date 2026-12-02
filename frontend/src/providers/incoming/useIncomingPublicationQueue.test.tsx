@@ -147,6 +147,47 @@ describe("useIncomingPublicationQueue", () => {
     expect(result.current.status).toEqual({ kind: "loading" });
   });
 
+  it("keeps the existing editions visible while refreshing the queue", async () => {
+    const client = new QueryClient();
+    const key = ["incoming", "publication-queue"];
+    const edition = {
+      id: "publication-release-1",
+      releaseId: "release-1",
+      title: "Northern Lines",
+      artist: "Arden Trio",
+      year: "2024",
+      reason: { code: "manualReady" },
+      nextStep: { kind: "release", href: "#/library/releases/release-1" },
+      tracks: [],
+    };
+    client.setQueryData(key, { editions: [edition] });
+    let allowRead = () => {};
+    const readGate = new Promise<void>((resolve) => {
+      allowRead = resolve;
+    });
+    server.use(
+      http.get("/api/library/positions", async () => {
+        await readGate;
+        return HttpResponse.json(page([], 0, 0));
+      }),
+    );
+
+    const { result } = renderHook(() => useIncomingPublicationQueue(true), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    try {
+      await waitFor(() => expect(client.isFetching({ queryKey: key })).toBe(1));
+      expect(result.current.status).toBeUndefined();
+      expect(result.current.editions).toEqual([edition]);
+    } finally {
+      allowRead();
+    }
+    await waitFor(() => expect(result.current.editions).toEqual([]));
+    expect(result.current.status).toBeUndefined();
+  });
+
   it("pages all positions and groups planner-confirmed editions", async () => {
     let positionRequests = 0;
     let previewRequests = 0;

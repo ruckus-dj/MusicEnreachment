@@ -160,18 +160,19 @@ func TestGetOperationsPipelineWithoutDependencyIsUnavailable(t *testing.T) {
 	}
 }
 
-func TestSharedOperationSSEEmitsNamedPipelineWake(t *testing.T) {
+func TestSharedOperationSSEMultiplexesIndependentChanges(t *testing.T) {
 	id := uuid.New()
 	operations := service.NewOperations(&operationRepositoryFixture{operations: map[uuid.UUID]*persistence.Operation{
 		id: {ID: id, Kind: "install", State: "queued", Stage: "queued"},
 	}})
 	pipeline := service.NewOperationsPipeline(nil, nil, nil, nil)
+	dataChanges := service.NewDataChanges()
 	server := httptest.NewServer(api.HandlerWithDependencies(api.Dependencies{
-		Operations: operations, OperationsPipeline: pipeline,
+		Operations: operations, OperationsPipeline: pipeline, DataChanges: dataChanges,
 	}))
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/operations/events", nil)
 	if err != nil {
@@ -196,7 +197,11 @@ func TestSharedOperationSSEEmitsNamedPipelineWake(t *testing.T) {
 			case strings.HasPrefix(line, "data: "):
 				data = strings.TrimPrefix(line, "data: ")
 			case line == "":
-				frames <- frame{event: event, data: data}
+				select {
+				case frames <- frame{event: event, data: data}:
+				case <-ctx.Done():
+					return
+				}
 				event, data = "", ""
 			}
 		}
@@ -205,18 +210,27 @@ func TestSharedOperationSSEEmitsNamedPipelineWake(t *testing.T) {
 		t.Fatal(err)
 	}
 	pipeline.Notify()
+	releaseID := uuid.NewString()
+	dataChanges.PublishNotification(`{"scope":"library-release","id":"` + releaseID + `"}`)
 
 	seen := map[string]string{}
 	deadline := time.After(2500 * time.Millisecond)
-	for len(seen) < 2 {
+	for len(seen) < 3 {
 		select {
 		case got := <-frames:
 			seen[got.event] = got.data
 		case <-deadline:
-			t.Fatalf("timed out waiting for both named events; got %#v", seen)
+			t.Fatalf("timed out waiting for the named events; got %#v", seen)
 		}
 	}
 	if seen["operation-changed"] != "{}" || seen["pipeline-changed"] != "{}" {
 		t.Fatalf("SSE frames = %#v", seen)
+	}
+	var change service.DataChange
+	if err := json.Unmarshal([]byte(seen["data-changed"]), &change); err != nil {
+		t.Fatalf("decode data-changed: %v", err)
+	}
+	if change != (service.DataChange{Scope: "library-release", ID: releaseID}) {
+		t.Fatalf("data change = %#v", change)
 	}
 }

@@ -23,6 +23,7 @@ type Dependencies struct {
 	// OperationsPipeline serves the read-only Operations dashboard. It is
 	// optional so existing route tests and diagnostic startup stay usable.
 	OperationsPipeline *service.OperationsPipeline
+	DataChanges        *service.DataChanges
 	SourceRoots        *service.SourceRoots
 	SourceLocations    *service.SourceLocations
 	SourceScan         *service.SourceScanOperations

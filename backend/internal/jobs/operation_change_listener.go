@@ -12,14 +12,14 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
-// RunOperationChangeListener wakes dashboard consumers for every committed
-// operation-row write and every committed River job insert or state transition.
-// The triggers carry no snapshot data; clients still re-read over HTTP.
+// RunOperationChangeListener relays committed operation, River and read-model
+// changes. The triggers carry no snapshot data; clients re-read over HTTP.
 func RunOperationChangeListener(
 	ctx context.Context,
 	config *pgx.ConnConfig,
 	operations *service.Operations,
 	pipeline *service.OperationsPipeline,
+	dataChanges *service.DataChanges,
 	logger *slog.Logger,
 ) {
 	if config == nil {
@@ -37,7 +37,7 @@ func RunOperationChangeListener(
 		}
 	}
 	for ctx.Err() == nil {
-		err := listenOperationChanges(ctx, config, wake, logger)
+		err := listenOperationChanges(ctx, config, wake, dataChanges, logger)
 		if ctx.Err() != nil {
 			return
 		}
@@ -50,10 +50,13 @@ func RunOperationChangeListener(
 	}
 }
 
-func listenOperationChanges(ctx context.Context, config *pgx.ConnConfig, wake func(uuid.UUID, bool), logger *slog.Logger) error {
-	if logger == nil {
-		logger = slog.Default()
-	}
+func listenOperationChanges(
+	ctx context.Context,
+	config *pgx.ConnConfig,
+	wake func(uuid.UUID, bool),
+	dataChanges *service.DataChanges,
+	logger *slog.Logger,
+) error {
 	conn, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
@@ -71,6 +74,12 @@ func listenOperationChanges(ctx context.Context, config *pgx.ConnConfig, wake fu
 	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.PipelineChangeChannel}.Sanitize()); err != nil {
 		return fmt.Errorf("subscribe to pipeline changes: %w", err)
 	}
+	if dataChanges != nil {
+		if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.DataChangeChannel}.Sanitize()); err != nil {
+			return fmt.Errorf("subscribe to data changes: %w", err)
+		}
+		dataChanges.Reset()
+	}
 	// Cover changes committed before LISTEN completed. An unknown ID wakes only
 	// the shared streams.
 	wake(uuid.Nil, false)
@@ -79,14 +88,19 @@ func listenOperationChanges(ctx context.Context, config *pgx.ConnConfig, wake fu
 		if err != nil {
 			return fmt.Errorf("wait for notification: %w", err)
 		}
-		if notification.Channel == persistence.PipelineChangeChannel {
+		switch notification.Channel {
+		case persistence.PipelineChangeChannel:
 			wake(uuid.Nil, true)
-			continue
+		case persistence.DataChangeChannel:
+			if dataChanges != nil {
+				dataChanges.PublishNotification(notification.Payload)
+			}
+		case persistence.OperationChangeChannel:
+			id, parseErr := uuid.Parse(notification.Payload)
+			if parseErr != nil {
+				id = uuid.Nil
+			}
+			wake(id, false)
 		}
-		id, parseErr := uuid.Parse(notification.Payload)
-		if parseErr != nil {
-			id = uuid.Nil
-		}
-		wake(id, false)
 	}
 }

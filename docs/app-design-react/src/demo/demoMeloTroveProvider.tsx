@@ -86,6 +86,7 @@ import {
 } from "./providers/incoming/incomingGroupsRoute";
 import {
   createIncomingState,
+  type IncomingState,
   incomingMatchingCount,
   runAutomaticMatching,
 } from "./providers/incoming/incomingModel";
@@ -170,6 +171,19 @@ import {
   type MatchingReceiptPublicationSubmission,
   settleMatchingReceiptPublicationJob,
 } from "./providers/matching/matchingReceiptPublicationQueue";
+import {
+  type DemoDataChangedEvent,
+  type DemoDataChangedScope,
+  type DemoDataChangedSource,
+  demoDataChangedAppliesToRoute,
+  demoDataChangedScopeAppliesToRoute,
+  mergeDemoLibraryReleases,
+  replaceDemoIncomingGroup,
+  replaceDemoIncomingGroups,
+  replaceDemoLibraryArtist,
+  replaceDemoLibraryRelease,
+  retainDemoSelectedTracks,
+} from "./providers/operations/dataChanged";
 import { DemoOperationsBinder } from "./providers/operations/OperationsScreen";
 import {
   type DemoPublicationJob,
@@ -259,18 +273,45 @@ export function DemoMeloTroveProviderRefresh({
   );
 }
 
+const DemoDataChangedContext = createContext<DemoDataChangedSource | undefined>(
+  undefined,
+);
+
+/**
+ * Test-only injection point for named data-change signals and reads.
+ *
+ * Ordinary demo actions already mutate this route-independent state directly.
+ * This source models a commit from another tab, which the single-tab demo
+ * cannot produce, and exercises the same retained-state path as that commit.
+ */
+export function DemoMeloTroveDataChanged({
+  source,
+  children,
+}: {
+  source: DemoDataChangedSource | undefined;
+  children: ReactNode;
+}) {
+  return (
+    <DemoDataChangedContext.Provider value={source}>
+      {children}
+    </DemoDataChangedContext.Provider>
+  );
+}
+
 /**
  * One route-independent demo model. It stays mounted above every route swap so
  * admitted downloads, publications, scans and drafts survive navigation.
  */
 export function useDemoMeloTroveModel(route: MeloTroveRoute): MeloTroveModel {
   const providerRefresh = useContext(DemoProviderRefreshContext);
-  return useDemoMeloTroveState(route, providerRefresh);
+  const dataChanged = useContext(DemoDataChangedContext);
+  return useDemoMeloTroveState(route, providerRefresh, dataChanged);
 }
 
 function useDemoMeloTroveState(
   route: MeloTroveRoute,
   providerRefresh: DemoLibraryProviderRefresh | undefined,
+  dataChanged: DemoDataChangedSource | undefined,
 ): MeloTroveModel {
   const { locale } = useI18n();
   const demoCopy = demoMeloTroveMessages[locale];
@@ -285,7 +326,19 @@ function useDemoMeloTroveState(
   const [localProvider, setLocalProvider] = useState(
     createLocalCatalogDemoState,
   );
-  const [incoming, setIncoming] = useState(createIncomingState);
+  const [incoming, setIncomingState] = useState(createIncomingState);
+  const [incomingCountOverride, setIncomingCountOverride] = useState<
+    number | null
+  >(null);
+  // Local regrouping/publication changes make a previously read count stale.
+  // A later incoming-count signal replaces it without touching the list.
+  const setIncoming = useCallback(
+    (update: IncomingState | ((current: IncomingState) => IncomingState)) => {
+      setIncomingCountOverride(null);
+      setIncomingState(update);
+    },
+    [],
+  );
   const [initialSetupDraft] = useState<SetupDraftSnapshot | null>(() =>
     readSetupDraft(getSetupDraftStorage()),
   );
@@ -437,9 +490,10 @@ function useDemoMeloTroveState(
     structuredClone(catalogData.artists),
   );
   const publicationEditions = incomingPublicationEditions(releases, artists);
-  const incomingCount =
+  const derivedIncomingCount =
     incomingMatchingCount(incoming.groups) +
     incomingPublicationCounts(publicationEditions).total;
+  const incomingCount = incomingCountOverride ?? derivedIncomingCount;
   const providers = [
     ...originalProviders,
     ...localProviderReleases(localProvider),
@@ -944,6 +998,102 @@ function useDemoMeloTroveState(
     return next.status;
   };
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const routeRef = useRef(route);
+  routeRef.current = route;
+  const pendingDataChanged = useRef(new Set<DemoDataChangedScope>());
+  const applyDataChanged = (event: DemoDataChangedEvent) => {
+    if (event.kind === "all") {
+      pendingDataChanged.current.clear();
+    } else if (!demoDataChangedAppliesToRoute(event, route)) {
+      // The screen is not open. Keep the scope stale until its next mount,
+      // like an inactive query that refetches on navigation.
+      pendingDataChanged.current.add(event.scope);
+      return;
+    } else {
+      pendingDataChanged.current.delete(event.scope);
+    }
+    switch (event.kind) {
+      case "library-list": {
+        setArtists(event.artists);
+        setReleases(event.releases);
+        setSelected((current) =>
+          retainDemoSelectedTracks(current, event.releases),
+        );
+        break;
+      }
+      case "library-artist": {
+        const nextReleases = mergeDemoLibraryReleases(
+          releasesRef.current,
+          event.releases,
+        );
+        setArtists((current) =>
+          replaceDemoLibraryArtist(current, event.artist),
+        );
+        setReleases(nextReleases);
+        setSelected((current) =>
+          retainDemoSelectedTracks(current, nextReleases),
+        );
+        break;
+      }
+      case "library-release": {
+        const nextReleases = replaceDemoLibraryRelease(
+          releasesRef.current,
+          event.release,
+        );
+        setReleases(nextReleases);
+        setSelected((current) =>
+          retainDemoSelectedTracks(current, nextReleases),
+        );
+        break;
+      }
+      case "incoming-list":
+        setIncomingState((current) =>
+          replaceDemoIncomingGroups(current, event.groups),
+        );
+        break;
+      case "incoming-group":
+        setIncomingState((current) =>
+          replaceDemoIncomingGroup(current, event.group),
+        );
+        break;
+      case "incoming-count":
+        setIncomingCountOverride(event.count);
+        break;
+      case "all":
+        setArtists(event.artists);
+        setReleases(event.releases);
+        setSelected((current) =>
+          retainDemoSelectedTracks(current, event.releases),
+        );
+        setIncomingState((current) =>
+          replaceDemoIncomingGroups(current, event.groups),
+        );
+        setIncomingCountOverride(event.count);
+        break;
+    }
+  };
+  const applyDataChangedRef = useRef(applyDataChanged);
+  applyDataChangedRef.current = applyDataChanged;
+  useEffect(() => {
+    if (!dataChanged) return;
+    return dataChanged.subscribe((scope) => {
+      if (!demoDataChangedScopeAppliesToRoute(scope, routeRef.current)) {
+        pendingDataChanged.current.add(scope);
+        return;
+      }
+      const event = dataChanged.read(scope);
+      if (event) applyDataChangedRef.current(event);
+    });
+  }, [dataChanged]);
+  useEffect(() => {
+    if (!dataChanged || pendingDataChanged.current.size === 0) return;
+    for (const scope of [...pendingDataChanged.current]) {
+      const event = dataChanged.read(scope);
+      if (!event || !demoDataChangedAppliesToRoute(event, route)) continue;
+      pendingDataChanged.current.delete(scope);
+      applyDataChangedRef.current(event);
+    }
+  }, [dataChanged, route.hash]);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [editions, setEditions] = useState<Record<string, string>>({});
   const normalized = normalizeCatalogSearch(query);

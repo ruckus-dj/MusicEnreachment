@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
 )
@@ -34,15 +35,18 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 	config.RuntimeParams["application_name"] = listenerName
 	operations := service.NewOperations(nil)
 	pipeline := service.NewOperationsPipeline(nil, nil, nil, nil)
+	dataChanges := service.NewDataChanges()
 	operationWake, cancelOperations := operations.SubscribeAll()
 	defer cancelOperations()
 	pipelineWake, cancelPipeline := pipeline.Subscribe()
 	defer cancelPipeline()
+	dataSub := dataChanges.Subscribe()
+	defer dataSub.Close()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
-		RunOperationChangeListener(ctx, config, operations, pipeline, logger)
+		RunOperationChangeListener(ctx, config, operations, pipeline, dataChanges, logger)
 	}()
 	defer func() {
 		cancel()
@@ -57,10 +61,19 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 			t.Fatalf("timed out waiting for %s listener wake", name)
 		}
 	}
+	expectData := func(want service.DataChange) {
+		t.Helper()
+		wait(want.Scope, dataSub.Wake())
+		got := dataSub.Drain()
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("data changes = %#v; want %#v", got, want)
+		}
+	}
 	// The listener wakes once after LISTEN so a client that connected just
 	// before startup can close the initial gap.
 	wait("initial operation", operationWake)
 	wait("initial pipeline", pipelineWake)
+	expectData(service.DataChange{Scope: "all"})
 
 	id := uuid.New()
 	tx, err := db.BeginTx(ctx, nil)
@@ -94,6 +107,20 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 	}
 	wait("operation removal", operationWake)
 	wait("pipeline wake for operation removal", pipelineWake)
+	select {
+	case <-dataSub.Wake():
+		t.Fatalf("operation writes triggered data changes: %#v", dataSub.Drain())
+	default:
+	}
+
+	change := service.DataChange{Scope: "incoming-group", ID: uuid.NewString()}
+	if _, err := db.NewRaw(
+		"SELECT pg_notify(?, ?)", persistence.DataChangeChannel,
+		`{"scope":"incoming-group","id":"`+change.ID+`"}`,
+	).Exec(ctx); err != nil {
+		t.Fatalf("notify incoming group change: %v", err)
+	}
+	expectData(change)
 
 	var jobID int64
 	if err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt)
@@ -121,4 +148,5 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 	}
 	wait("operation reconnect", operationWake)
 	wait("pipeline reconnect", pipelineWake)
+	expectData(service.DataChange{Scope: "all"})
 }

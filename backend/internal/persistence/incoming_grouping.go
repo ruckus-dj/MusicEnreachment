@@ -515,6 +515,8 @@ func (repository *IncomingGroupingRepository) computeGroupingLocked(ctx context.
 
 type incomingGroupingReplacement struct {
 	rows                incomingGroupingRows
+	insertGroups        []IncomingGroupingGroup
+	deleteGroupIDs      []uuid.UUID
 	changedAutomatic    []uuid.UUID
 	changedOldAutomatic []uuid.UUID
 }
@@ -540,15 +542,27 @@ func prepareIncomingGroupingReplacement(
 			return incomingGroupingReplacement{}, fmt.Errorf("computed incoming group is invalid")
 		}
 		nextByID[group.ID] = group
+		previous, exists := currentByID[group.ID]
+		// Rewriting the whole projection would wake every group on every
+		// refresh. Write only new or visibly changed groups; unchanged groups
+		// keep their rows, members, and location fences untouched.
+		if !exists || !incomingGroupingGroupsEqual(previous, group) {
+			replacement.insertGroups = append(replacement.insertGroups, group)
+			if exists {
+				replacement.deleteGroupIDs = append(replacement.deleteGroupIDs, group.ID)
+			}
+		}
 		if group.Manual {
 			continue
 		}
-		previous, exists := currentByID[group.ID]
 		if !exists || previous.Manual || previous.Revision != group.Revision || incomingGroupReadinessChanged(previous, group) {
 			replacement.changedAutomatic = append(replacement.changedAutomatic, group.ID)
 		}
 	}
 	for _, group := range current {
+		if _, exists := nextByID[group.ID]; !exists {
+			replacement.deleteGroupIDs = append(replacement.deleteGroupIDs, group.ID)
+		}
 		if group.Manual {
 			continue
 		}
@@ -559,7 +573,7 @@ func prepareIncomingGroupingReplacement(
 			replacement.changedOldAutomatic = append(replacement.changedOldAutomatic, group.ID)
 		}
 	}
-	replacement.rows, err = prepareIncomingGroupingRows(next)
+	replacement.rows, err = prepareIncomingGroupingRows(replacement.insertGroups)
 	return replacement, err
 }
 
@@ -581,8 +595,10 @@ func (replacement incomingGroupingReplacement) publish(ctx context.Context, tx b
 	if err != nil {
 		return err
 	}
-	if _, err := tx.NewRaw(`DELETE FROM incoming_group WHERE id IS NOT NULL`).Exec(ctx); err != nil {
-		return fmt.Errorf("replace incoming groups: %w", err)
+	if len(replacement.deleteGroupIDs) != 0 {
+		if _, err := tx.NewRaw(`DELETE FROM incoming_group WHERE id IN (?)`, bun.List(replacement.deleteGroupIDs)).Exec(ctx); err != nil {
+			return fmt.Errorf("replace incoming groups: %w", err)
+		}
 	}
 	if err := replacement.rows.insert(ctx, tx); err != nil {
 		return err
@@ -626,6 +642,81 @@ func incomingGroupReadinessChanged(previous, next IncomingGroupingGroup) bool {
 		}
 	}
 	return false
+}
+
+// incomingGroupingGroupsEqual reports whether a computed group would write any
+// visible row. Diagnostics and member order are normalized because the reader
+// and the compute pass can express the same set differently.
+func incomingGroupingGroupsEqual(previous, next IncomingGroupingGroup) bool {
+	if previous.Manual != next.Manual || previous.Revision != next.Revision {
+		return false
+	}
+	if !sameJSONValue(normalizedIncomingGroupingDiagnostics(previous.Diagnostics), normalizedIncomingGroupingDiagnostics(next.Diagnostics)) {
+		return false
+	}
+	if !incomingUUIDSetEqual(previous.Members, next.Members) || !incomingUUIDSetEqual(previous.UnreadyMembers, next.UnreadyMembers) {
+		return false
+	}
+	return incomingGroupingLocationsEqual(previous.Locations, next.Locations)
+}
+
+func normalizedIncomingGroupingDiagnostics(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return json.RawMessage(`[]`)
+	}
+	return raw
+}
+
+func incomingUUIDSetEqual(left, right []uuid.UUID) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	set := make(map[uuid.UUID]struct{}, len(left))
+	for _, id := range left {
+		set[id] = struct{}{}
+	}
+	for _, id := range right {
+		if _, ok := set[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+type incomingGroupingLocationKey struct {
+	VariantID      uuid.UUID
+	RootID         uuid.UUID
+	WorkID         uuid.UUID
+	LocationID     uuid.UUID
+	ConfiguredPath string
+	InventoryPath  string
+	RelativePath   string
+	SizeBytes      int64
+	MtimeMicro     int64
+}
+
+func incomingGroupingLocationKeyOf(location IncomingGroupingMemberLocation) incomingGroupingLocationKey {
+	return incomingGroupingLocationKey{
+		VariantID: location.VariantID, RootID: location.RootID, WorkID: location.WorkID, LocationID: location.LocationID,
+		ConfiguredPath: location.ConfiguredPath, InventoryPath: location.InventoryPath, RelativePath: location.RelativePath,
+		SizeBytes: location.SizeBytes, MtimeMicro: location.Mtime.UTC().Truncate(time.Microsecond).UnixMicro(),
+	}
+}
+
+func incomingGroupingLocationsEqual(left, right []IncomingGroupingMemberLocation) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	set := make(map[incomingGroupingLocationKey]struct{}, len(left))
+	for _, location := range left {
+		set[incomingGroupingLocationKeyOf(location)] = struct{}{}
+	}
+	for _, location := range right {
+		if _, ok := set[incomingGroupingLocationKeyOf(location)]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func requestChangedAutomaticIncomingGroupsWith(ctx context.Context, tx bun.IDB, groupIDs []uuid.UUID) error {

@@ -11,6 +11,7 @@ import {
 import { server } from "../../test/server";
 import type { OperationResponse } from "../generated/client.schemas";
 import {
+  subscribeToDataChanges,
   subscribeToOperation,
   subscribeToOperationsDashboard,
 } from "./operations";
@@ -107,6 +108,74 @@ describe("operation SSE snapshots", () => {
     source.dispatchEvent(new Event("pipeline-changed"));
     expect(dashboard.connected).toHaveBeenCalledTimes(1);
     expect(dashboard.pipelineChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it("multiplexes data-changed messages without waking operation readers", () => {
+    const dashboard = {
+      connected: vi.fn(),
+      operationsChanged: vi.fn(),
+      pipelineChanged: vi.fn(),
+    };
+    const connected = vi.fn();
+    const changed = vi.fn();
+    const closeDashboard = subscribeToOperationsDashboard(dashboard);
+    const closeData = subscribeToDataChanges({ connected, changed });
+    onTestFinished(closeDashboard);
+    onTestFinished(closeData);
+    const source = TestEventSource.instances[0];
+    if (!source) throw new Error("Shared EventSource was not created");
+
+    source.dispatchEvent(new Event("open"));
+    expect(connected).toHaveBeenLastCalledWith(false);
+    expect(dashboard.connected).toHaveBeenCalledTimes(1);
+
+    source.dispatchEvent(
+      new MessageEvent("data-changed", { data: '{"scope":"library-list"}' }),
+    );
+    source.dispatchEvent(
+      new MessageEvent("data-changed", {
+        data: '{"scope":"library-release","id":"release-1"}',
+      }),
+    );
+    expect(changed).toHaveBeenNthCalledWith(1, { scope: "library-list" });
+    expect(changed).toHaveBeenNthCalledWith(2, {
+      scope: "library-release",
+      id: "release-1",
+    });
+    expect(dashboard.operationsChanged).not.toHaveBeenCalled();
+    expect(dashboard.pipelineChanged).not.toHaveBeenCalled();
+
+    source.dispatchEvent(
+      new MessageEvent("data-changed", { data: "not json" }),
+    );
+    source.dispatchEvent(
+      new MessageEvent("data-changed", { data: '{"scope":"unknown"}' }),
+    );
+    source.dispatchEvent(
+      new MessageEvent("data-changed", {
+        data: '{"scope":"incoming-group","id":7}',
+      }),
+    );
+    expect(changed).toHaveBeenCalledTimes(2);
+
+    source.dispatchEvent(new Event("error"));
+    source.dispatchEvent(new Event("open"));
+    expect(connected).toHaveBeenLastCalledWith(true);
+    expect(TestEventSource.instances).toHaveLength(1);
+  });
+
+  it("keeps the shared stream while any data subscriber remains", () => {
+    const first = { connected: vi.fn(), changed: vi.fn() };
+    const second = { connected: vi.fn(), changed: vi.fn() };
+    const closeFirst = subscribeToDataChanges(first);
+    const closeSecond = subscribeToDataChanges(second);
+    const source = TestEventSource.instances[0];
+    if (!source) throw new Error("Shared EventSource was not created");
+
+    closeFirst();
+    expect(source.close).not.toHaveBeenCalled();
+    closeSecond();
+    expect(source.close).toHaveBeenCalledTimes(1);
   });
 
   it("reads REST on initial open, reconnect, and named wake-ups", async () => {

@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -167,6 +168,18 @@ const releaseID = "release-1";
 const positionID = "position-1";
 const mediaVariantID = "123e4567-e89b-42d3-a456-426614174001";
 const validatedAt = "2026-10-20T12:34:56Z";
+
+class DataChangeEventSource extends EventTarget {
+  static instances: DataChangeEventSource[] = [];
+  readonly url: string;
+  close = vi.fn();
+
+  constructor(url: string) {
+    super();
+    this.url = url;
+    DataChangeEventSource.instances.push(this);
+  }
+}
 
 function release(
   published: boolean,
@@ -1669,6 +1682,143 @@ it("refreshes release publication authority after a cover conflict", async () =>
   await waitFor(() =>
     expect(publicationReads).toBeGreaterThan(publicationBefore),
   );
+});
+
+it("refreshes only the open release on a committed data change", async () => {
+  DataChangeEventSource.instances = [];
+  vi.stubGlobal("EventSource", DataChangeEventSource);
+
+  let releaseReads = 0;
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () => {
+      releaseReads += 1;
+      return HttpResponse.json(release(true));
+    }),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/metadata",
+      () => HttpResponse.json(metadata),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/publication",
+      () => HttpResponse.json(publication(true)),
+    ),
+  );
+
+  renderScreen(releaseID, positionID);
+  expect(
+    await screen.findByRole("heading", { level: 1, name: "1 · Position One" }),
+  ).toBeVisible();
+  expect(releaseReads).toBe(1);
+
+  const stream = DataChangeEventSource.instances[0];
+  if (!stream) throw new Error("EventSource was not created");
+  // The first open closes the startup gap and reads the release once more.
+  await act(async () => {
+    stream.dispatchEvent(new Event("open"));
+  });
+  await waitFor(() => expect(releaseReads).toBe(2));
+  const baseline = releaseReads;
+
+  await act(async () => {
+    stream.dispatchEvent(
+      new MessageEvent("data-changed", {
+        data: JSON.stringify({
+          scope: "library-release",
+          id: "another-release",
+        }),
+      }),
+    );
+  });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  expect(releaseReads).toBe(baseline);
+
+  await act(async () => {
+    stream.dispatchEvent(
+      new MessageEvent("data-changed", {
+        data: JSON.stringify({ scope: "library-release", id: releaseID }),
+      }),
+    );
+  });
+  await waitFor(() => expect(releaseReads).toBe(baseline + 1));
+  expect(
+    screen.getByRole("heading", { level: 1, name: "1 · Position One" }),
+  ).toBeVisible();
+});
+
+it("saves a dirty lyrics draft against the revision it was based on", async () => {
+  let revision = 1;
+  let patchBody: unknown;
+  const metadataReads = vi.fn();
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () =>
+      HttpResponse.json(release(false)),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/metadata",
+      () => {
+        metadataReads();
+        return HttpResponse.json({ ...metadata, revision });
+      },
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/publication",
+      () => HttpResponse.json(publication(false)),
+    ),
+    http.patch(
+      "*/api/library/releases/:releaseId/positions/:positionId/metadata",
+      async ({ request }) => {
+        patchBody = await request.json();
+        return HttpResponse.json({
+          ...metadata,
+          revision: 2,
+          envelope: {
+            desired: {
+              synced_lyrics: { state: "value", value: "draft lyrics" },
+            },
+            scope: "position",
+            version: 1,
+          },
+        });
+      },
+    ),
+  );
+  DataChangeEventSource.instances = [];
+  vi.stubGlobal("EventSource", DataChangeEventSource);
+
+  renderScreen(releaseID, positionID);
+  expect(
+    await screen.findByRole("heading", { level: 1, name: "1 · Position One" }),
+  ).toBeVisible();
+  await openPositionTab("metadata");
+  const lyrics = await screen.findByRole("textbox", { name: "Saved lyrics" });
+  fireEvent.change(lyrics, { target: { value: "draft lyrics" } });
+
+  const readsBefore = metadataReads.mock.calls.length;
+  revision = 2;
+  const stream = DataChangeEventSource.instances[0];
+  if (!stream) throw new Error("EventSource was not created");
+  await act(async () => {
+    stream.dispatchEvent(
+      new MessageEvent("data-changed", {
+        data: JSON.stringify({ scope: "library-release", id: releaseID }),
+      }),
+    );
+  });
+  await waitFor(() =>
+    expect(metadataReads.mock.calls.length).toBeGreaterThan(readsBefore),
+  );
+  expect(screen.getByRole("textbox", { name: "Saved lyrics" })).toHaveValue(
+    "draft lyrics",
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Save lyrics" }));
+  await waitFor(() => expect(patchBody).toBeDefined());
+  expect(patchBody).toMatchObject({
+    expected_revision: 1,
+    changes: {
+      synced_lyrics: { state: "value", value: "draft lyrics" },
+    },
+  });
 });
 
 it("ignores a late cover snapshot from the previous release scope", async () => {

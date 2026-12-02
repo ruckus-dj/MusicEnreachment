@@ -444,6 +444,7 @@ func Run(ctx context.Context, config Config) error {
 	if err := jobs.InstallPipelineChangeTrigger(ctx, sqldb); err != nil {
 		return err
 	}
+	dataChanges := service.NewDataChanges()
 	operationListenerContext, stopOperationListener := context.WithCancel(ctx)
 	operationListenerDone := make(chan struct{})
 	defer func() {
@@ -452,7 +453,10 @@ func Run(ctx context.Context, config Config) error {
 	}()
 	go func() {
 		defer close(operationListenerDone)
-		jobs.RunOperationChangeListener(operationListenerContext, riverListenerPool.Config().ConnConfig, operationService, operationsPipeline, logger)
+		jobs.RunOperationChangeListener(
+			operationListenerContext, riverListenerPool.Config().ConnConfig,
+			operationService, operationsPipeline, dataChanges, logger,
+		)
 	}()
 	riverSlot.riverAdmissionClient = riverClient
 	setupManagerRepository.SetRiverInserter(riverClient)
@@ -562,6 +566,7 @@ func Run(ctx context.Context, config Config) error {
 	router.Mount("/api", api.HandlerWithDependencies(api.Dependencies{
 		Setup: setup, BackgroundLoad: registry, ProviderFactory: providerFactory, Catalog: toolCatalog, InstallOperations: installOperations,
 		Installations: installations, MoveTools: moveTools, Operations: apiOperations, OperationsPipeline: operationsPipeline,
+		DataChanges: dataChanges,
 		SourceRoots: sourceRoots, SourceLocations: sourceLocations, SourceScan: sourceScan,
 		SourceAnalysis: sourceAnalysis, SourceLocationDetails: sourceLocationDetails,
 		SourceArtifactCleanup: artifactCleanup, SourceCleanupRetries: sourceCleanupRetries,

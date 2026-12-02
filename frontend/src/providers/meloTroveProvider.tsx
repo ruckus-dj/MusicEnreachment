@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import packageMetadata from "../../package.json";
 import {
@@ -32,6 +32,7 @@ import {
   libraryReleasePrimaryArtistPosition,
   libraryReleaseResolvePrimaryArtist,
 } from "./library/libraryRoute";
+import { useLocalDataLiveRefresh } from "./live/dataChanges";
 import { ProductionOwnCatalogBinder } from "./local-catalog/OwnCatalogScreen";
 import { ProductionOperationsBinder } from "./operations/OperationsScreen";
 import { ProductionSettingsBinder } from "./settings/SettingsScreen";
@@ -73,6 +74,8 @@ function ProductionHomeBinder({ children }: { children: ReactNode }) {
 
 function useProductionMeloTroveModel(route: MeloTroveRoute): MeloTroveModel {
   const { locale } = useI18n();
+  const queryClient = useQueryClient();
+  useLocalDataLiveRefresh(queryClient);
   const [state, setState] = useState<SetupStateBody>();
   const [error, setError] = useState<ShellError | null>(null);
   const [loading, setLoading] = useState(true);

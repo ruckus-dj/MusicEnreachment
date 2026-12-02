@@ -477,7 +477,8 @@ export function useIncomingPublicationQueue(enabled: boolean): {
       : { editions: [], status: { kind: "loading" } };
   }
   if (query.isError) return { editions: [], status: { kind: "error", retry } };
-  if (query.isPending || query.isFetching)
-    return { editions: [], status: { kind: "loading" } };
+  // Keep the queue mounted during a background read so its disclosure state
+  // and scroll position do not collapse between committed snapshots.
+  if (query.isPending) return { editions: [], status: { kind: "loading" } };
   return { editions: query.data?.editions ?? [] };
 }

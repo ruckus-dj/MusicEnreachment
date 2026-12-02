@@ -456,6 +456,32 @@ it("opens one group matching route from the list and keeps the draft when return
   expectAssigned("folder/01.flac", "Диск 1 · трек 1 · Открытие");
 });
 
+it("does not refetch a closed group's review after returning to the list", async () => {
+  const counts: RequestCounts = { groups: 0, review: 0, preview: 0 };
+  const queryClient = setup(review(), "ru", counts);
+  expect(
+    await screen.findByRole("region", { name: "Разбор входящих групп" }),
+  ).toBeVisible();
+  fireEvent.click(
+    await screen.findByRole("link", { name: "Сопоставить группу «Исходник»" }),
+  );
+  await openMatching();
+  await waitFor(() => expect(counts.review).toBe(1));
+
+  fireEvent.click(screen.getByRole("link", { name: "← Все входящие группы" }));
+  await waitFor(() =>
+    expect(window.location.hash).toBe(incomingGroupsListHref([ids.group])),
+  );
+  const closedReads = counts.review;
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: getGetIncomingGroupMatchingQueryKey(ids.group),
+      type: "active",
+    });
+  });
+  expect(counts.review).toBe(closedReads);
+});
+
 it("previews and confirms only the chosen file when creating a new group", async () => {
   setup();
   const split = vi.fn();

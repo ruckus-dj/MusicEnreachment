@@ -5,7 +5,10 @@ import {
   useRef,
   useState,
 } from "react";
-import { subscribeToOperation } from "../../api/client/operations";
+import {
+  type DataChange,
+  subscribeToOperation,
+} from "../../api/client/operations";
 import {
   applyLibraryManualLyrics,
   getGetLibraryReleaseCoverImageUrl,
@@ -63,6 +66,7 @@ import type {
   TrackScreenTechnicalView,
 } from "../../ui/features/library/TrackScreenView";
 import type { ContextPublicationPreviewSource } from "../../ui/features/publication/ContextPublicationPreview";
+import { useDataChangeSubscription } from "../live/dataChanges";
 import {
   AggregatePublicationPreview,
   useReleasePublicationPreviewState,
@@ -99,6 +103,8 @@ type PositionData = {
   publication?: LibraryPublicationResponse;
   lyrics: string;
   draftDirty?: boolean;
+  /** Revision the dirty draft was based on; kept across background reads. */
+  draftRevision?: number;
   error?: LibraryReleaseText;
   readError?: LibraryReleaseText;
   saving?: boolean;
@@ -524,6 +530,10 @@ export function LibraryReleaseScreen({
             : field?.state === "value" && typeof field.value === "string"
               ? field.value
               : "",
+          draftRevision: current[positionId]?.draftDirty
+            ? (current[positionId]?.draftRevision ??
+              current[positionId]?.metadata?.revision)
+            : undefined,
           error: undefined,
           readError: undefined,
         },
@@ -555,6 +565,35 @@ export function LibraryReleaseScreen({
     },
     [],
   );
+
+  useDataChangeSubscription(async (changes: readonly DataChange[]) => {
+    if (!mounted.current) return;
+    const requestScope = scope.current;
+    const releaseID = requestScope.releaseId;
+    const artistIDs = new Set(
+      (release?.artists ?? []).flatMap((artist) =>
+        artist.artist_id ? [artist.artist_id] : [],
+      ),
+    );
+    const relevant = changes.some((change) => {
+      if (change.scope === "all") return true;
+      if (change.scope === "library-release")
+        return !change.id || change.id === releaseID;
+      if (change.scope === "library-artist")
+        return Boolean(change.id && artistIDs.has(change.id));
+      return false;
+    });
+    if (!relevant) return;
+    try {
+      const detail = await refreshReleaseDetail(requestScope);
+      if (!detail || !mounted.current || scope.current !== requestScope) return;
+      await Promise.all(
+        (detail.tracks ?? []).map((track) => refreshPosition(track.id)),
+      );
+    } catch {
+      // Keep the current view; the next signal or explicit action retries.
+    }
+  });
 
   const metadataRequestScope = scope.current;
   async function refreshAfterMetadataSave() {
@@ -1164,7 +1203,12 @@ export function LibraryReleaseScreen({
         releaseId,
         positionId,
         {
-          expected_revision: position.metadata.revision,
+          // A dirty draft must be checked against the revision it was written
+          // against, not a revision a background read has advanced to.
+          expected_revision:
+            position.draftDirty && position.draftRevision !== undefined
+              ? position.draftRevision
+              : position.metadata.revision,
           changes: { synced_lyrics: field },
         },
       );
@@ -1192,8 +1236,14 @@ export function LibraryReleaseScreen({
                     ? savedField.value
                     : "",
                 draftDirty: false,
+                draftRevision: undefined,
               }
-            : { draftDirty: true }),
+            : {
+                draftDirty: true,
+                // Edits made while the save was in flight extend the revision
+                // this response just produced.
+                draftRevision: response.data.revision,
+              }),
         },
       }));
       await refreshPosition(positionId);
@@ -2368,14 +2418,22 @@ export function LibraryReleaseScreen({
                       track.id,
                       (lyricsEditGenerations.current.get(track.id) ?? 0) + 1,
                     );
-                    setPositions((current) => ({
-                      ...current,
-                      [track.id]: {
-                        ...current[track.id],
-                        lyrics: value,
-                        draftDirty: true,
-                      },
-                    }));
+                    setPositions((current) => {
+                      const position = current[track.id];
+                      return {
+                        ...current,
+                        [track.id]: {
+                          ...position,
+                          lyrics: value,
+                          draftDirty: true,
+                          draftRevision:
+                            position?.draftDirty &&
+                            position.draftRevision !== undefined
+                              ? position.draftRevision
+                              : position?.metadata?.revision,
+                        },
+                      };
+                    });
                   },
                   saveDisabled:
                     !position?.metadata ||

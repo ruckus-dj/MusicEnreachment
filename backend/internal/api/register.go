@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -52,13 +53,14 @@ func RegisterAll(api huma.API, dependencies Dependencies) {
 	registerLibraryDeletion(api, dependencies)
 }
 
-func registerOperationEvents(router chi.Router, operations *service.Operations, pipeline *service.OperationsPipeline) {
-	router.Get("/operations/events", operationEventsHandler(operations, pipeline, false))
-	router.Get("/operations/{operation_id}/events", operationEventsHandler(operations, pipeline, true))
+func registerOperationEvents(router chi.Router, dependencies Dependencies) {
+	router.Get("/operations/events", operationEventsHandler(dependencies, false))
+	router.Get("/operations/{operation_id}/events", operationEventsHandler(dependencies, true))
 }
 
-func operationEventsHandler(operations *service.Operations, pipeline *service.OperationsPipeline, perOperation bool) http.HandlerFunc {
+func operationEventsHandler(dependencies Dependencies, perOperation bool) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
+		operations := dependencies.Operations
 		if operations == nil {
 			http.Error(writer, "operation service is unavailable", http.StatusServiceUnavailable)
 			return
@@ -68,6 +70,8 @@ func operationEventsHandler(operations *service.Operations, pipeline *service.Op
 		var cancel func()
 		var pipelineEvents <-chan struct{}
 		var cancelPipeline func()
+		var dataSubscription *service.DataChangeSubscription
+		var dataEvents <-chan struct{}
 		if perOperation {
 			var err error
 			id, err = uuid.Parse(chi.URLParam(request, "operation_id"))
@@ -83,8 +87,13 @@ func operationEventsHandler(operations *service.Operations, pipeline *service.Op
 			}
 		} else {
 			events, cancel = operations.SubscribeAll()
-			if pipeline != nil {
-				pipelineEvents, cancelPipeline = pipeline.Subscribe()
+			if dependencies.OperationsPipeline != nil {
+				pipelineEvents, cancelPipeline = dependencies.OperationsPipeline.Subscribe()
+			}
+			if dependencies.DataChanges != nil {
+				dataSubscription = dependencies.DataChanges.Subscribe()
+				defer dataSubscription.Close()
+				dataEvents = dataSubscription.Wake()
 			}
 		}
 		defer cancel()
@@ -123,6 +132,20 @@ func operationEventsHandler(operations *service.Operations, pipeline *service.Op
 				}
 				if _, err := fmt.Fprint(writer, "event: pipeline-changed\ndata: {}\n\n"); err != nil {
 					return
+				}
+				flusher.Flush()
+			case _, open := <-dataEvents:
+				if !open {
+					return
+				}
+				for _, change := range dataSubscription.Drain() {
+					payload, err := json.Marshal(change)
+					if err != nil {
+						return
+					}
+					if _, err := fmt.Fprintf(writer, "event: data-changed\ndata: %s\n\n", payload); err != nil {
+						return
+					}
 				}
 				flusher.Flush()
 			}

@@ -31,11 +31,12 @@ const publicationLyricsLookupMigration = "20261202000000"
 const publicationAlbumArtworkMigration = "20261202010000"
 
 const operationChangeNotificationsMigration = "20261202020000"
+const dataChangeNotificationsMigration = "20261202030000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
 	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration, publicationLyricsLookupMigration,
-	publicationAlbumArtworkMigration, operationChangeNotificationsMigration,
+	publicationAlbumArtworkMigration, operationChangeNotificationsMigration, dataChangeNotificationsMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -134,7 +135,10 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.Open(t)
 	prior := migrate.NewMigrations()
-	for _, migration := range loadMigrations(t).Sorted()[:len(currentMigrationNames)-4] {
+	for _, migration := range loadMigrations(t).Sorted() {
+		if migration.Name == publicationAlbumHandoffMigration {
+			break
+		}
 		prior.Add(migration)
 	}
 	migrator := migrate.NewMigrator(db, prior, migrate.WithMarkAppliedOnSuccess(true))
@@ -197,7 +201,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	}
 	assertMigrationGroup(t, group, []string{
 		publicationAlbumHandoffMigration, publicationLyricsLookupMigration, publicationAlbumArtworkMigration,
-		operationChangeNotificationsMigration,
+		operationChangeNotificationsMigration, dataChangeNotificationsMigration,
 	}, "rolled back album handoffs and lyrics lookup")
 }
 
