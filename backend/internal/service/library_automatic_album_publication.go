@@ -10,6 +10,11 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
+type preparedAutomaticAlbum struct {
+	request     persistence.PublicationAutoAlbumRequest
+	editionMBID uuid.UUID
+}
+
 func firstPublicationAutomaticChoice(snapshot *persistence.LibraryFirstPublicationContext, format publication.AudioPublicationFormat, album *persistence.PublicationAutoAlbumRequest, positionID uuid.UUID) (FirstPublicationSourceChoice, error) {
 	if album == nil || snapshot == nil {
 		return automaticFirstSourceChoice(snapshot, format)
@@ -45,6 +50,9 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 	// A complete matching layout can still contain a position requiring a
 	// manual stream/quality choice. Establish automatic source availability
 	// for the whole edition before any per-position admission can enqueue.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if service == nil || service.repository == nil {
 		return nil
 	}
@@ -57,7 +65,7 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 	if err != nil {
 		return err
 	}
-	var coverPositionID uuid.UUID
+	var coverContext *persistence.LibraryFirstPublicationContext
 	for _, position := range request.Scope {
 		snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, request.ReleaseID, position.PositionID)
 		if errors.Is(err, persistence.ErrPublicationPositionNotFound) {
@@ -76,24 +84,33 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 			// The release-level artwork authority is shared, so any eligible
 			// position can prepare it. An active attempt on the first position
 			// must not hide a later eligible one.
-			if coverPositionID == uuid.Nil && firstPublicationCoverPreparationEligible(snapshot) {
-				coverPositionID = position.PositionID
+			if coverContext == nil && firstPublicationCoverPreparationEligible(snapshot) {
+				coverContext = snapshot
 			}
 		}
 	}
-	// Artwork preparation runs once per valid automatic release before any
-	// per-position admission. A pending answer blocks the whole batch and is
-	// snoozed by the worker; it is never converted into a coverless publication.
-	if coverPositionID != uuid.Nil {
-		if _, err := service.prepareFirstCover(ctx, request.ReleaseID, coverPositionID, true); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+	if coverContext == nil {
+		return nil
+	}
+	// No network work starts in this pool. A missing exact-edition result
+	// hands the album intent to the shared cover worker before any position
+	// is admitted. A resumed album always reads and checks its inputs again.
+	edition := coverContext.ArtworkEditionMBID
+	prepared := preparedAutomaticAlbum{request: request, editionMBID: edition}
+	if service.artwork == nil {
+		if edition != uuid.Nil {
+			return errors.New("automatic album artwork preparation is unavailable")
+		}
+	} else {
+		if err := service.artwork.PrepareForAutomaticAlbum(ctx, request.ReleaseID, edition); err != nil {
 			return err
 		}
 	}
 	for _, position := range request.Scope {
-		_, err := service.admitFirst(ctx, request.ReleaseID, position.PositionID, "", request.OutputEpoch, nil, &request)
+		_, err := service.admitFirstWithReceipt(ctx, request.ReleaseID, position.PositionID, "", request.OutputEpoch, nil, nil, &prepared)
+		if errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) {
+			return &PublicationAlbumArtworkRequiredError{ReleaseMBID: edition.String()}
+		}
 		if err == nil || errors.Is(err, persistence.ErrPublicationAdmissionConflict) || errors.Is(err, persistence.ErrPublicationPositionNotFound) {
 			continue
 		}

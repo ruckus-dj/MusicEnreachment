@@ -10,6 +10,13 @@ import (
 	"github.com/uptrace/bun"
 )
 
+const releaseMusicBrainzEditionQuery = `SELECT lower(provider_release.provider_key)
+	FROM provider_local_release
+	JOIN provider ON provider.id=provider_local_release.provider_id AND provider.code='musicbrainz'
+	JOIN provider_release ON provider_release.id=provider_local_release.provider_release_id
+		AND provider_release.provider_id=provider_local_release.provider_id
+	WHERE provider_local_release.local_release_id=`
+
 // ReadReleaseMusicBrainzReleaseID returns the exact MusicBrainz release MBID
 // linked to a visible library release. A visible release without a MusicBrainz
 // link returns an empty identity and linked=false. It never falls back to a
@@ -30,12 +37,7 @@ func readReleaseMusicBrainzReleaseID(ctx context.Context, database bun.IDB, rele
 		return "", false, fmt.Errorf("read library release identity: %w", ErrLibraryReleaseNotFound)
 	}
 	var mbid sql.NullString
-	query := `SELECT provider_release.provider_key
-		FROM provider_local_release
-		JOIN provider ON provider.id=provider_local_release.provider_id AND provider.code='musicbrainz'
-		JOIN provider_release ON provider_release.id=provider_local_release.provider_release_id
-			AND provider_release.provider_id=provider_local_release.provider_id
-		WHERE provider_local_release.local_release_id=?`
+	query := releaseMusicBrainzEditionQuery + `?`
 	if lock {
 		// The pending write uses the same transaction; locking the binding row
 		// makes a concurrent relink wait for the CAS decision.

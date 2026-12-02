@@ -217,7 +217,7 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery
 		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=target.group_id
 		WHERE album.apply_operation_id=? AND album.local_layout IS NULL AND COALESCE(authority.mode,'automatic')='automatic'
 		AND COALESCE(authority.revision,0)=target.authority_revision
-		AND album.album_delivery=? AND album.discography_owner IS NULL
+		AND album.album_delivery=? AND album.discography_owner IS NULL AND album.artwork_job_id IS NULL
 		AND EXISTS (SELECT 1 FROM app_setting WHERE setting_name='publication_auto_complete_albums' AND setting_value='true')`
 	if _, locking := db.(bun.Tx); locking {
 		query += ` FOR SHARE OF album, current_group, grouping, generation, evaluation`
@@ -226,7 +226,7 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery
 	if errors.Is(err, sql.ErrNoRows) {
 		var stale bool
 		if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_automatic_album
-			WHERE apply_operation_id=? AND (album_delivery<>? OR discography_owner IS NOT NULL))`,
+			WHERE apply_operation_id=? AND (album_delivery<>? OR discography_owner IS NOT NULL OR artwork_job_id IS NOT NULL))`,
 			applyID, delivery).Scan(ctx, &stale); err != nil {
 			return nil, err
 		}
@@ -332,7 +332,7 @@ func (repository *SetupManagerRepository) CompletePublicationAutoAlbumDelivery(c
 		return ErrPublicationAlbumDeliveryStale
 	}
 	_, err := repository.db.NewRaw(`WITH request AS (
-		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL
+		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL AND artwork_job_id IS NULL
 		RETURNING apply_operation_id
 	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?
 	WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, applyID, delivery, failed).Exec(ctx)

@@ -32,25 +32,30 @@ func (fixture *artworkPreparationFixture) PrepareForPublication(ctx context.Cont
 	return fixture.err
 }
 
-type backgroundArtworkPreparationFixture struct {
-	artworkPreparationFixture
-	backgroundCalls int
+func (fixture *artworkPreparationFixture) PrepareForAutomaticAlbum(ctx context.Context, releaseID, _ uuid.UUID) error {
+	return fixture.PrepareForPublication(ctx, releaseID)
 }
 
-func (fixture *backgroundArtworkPreparationFixture) PrepareForPublicationBackground(ctx context.Context, releaseID uuid.UUID) error {
-	fixture.backgroundCalls++
-	return fixture.PrepareForPublication(ctx, releaseID)
+type splitArtworkPreparationFixture struct {
+	artworkPreparationFixture
+	automaticCalls int
+	automaticErr   error
+}
+
+func (fixture *splitArtworkPreparationFixture) PrepareForAutomaticAlbum(context.Context, uuid.UUID, uuid.UUID) error {
+	fixture.automaticCalls++
+	return fixture.automaticErr
 }
 
 func TestPrepareFirstCoverUsesNarrowPrimaryArtworkContract(t *testing.T) {
 	releaseID, positionID := uuid.New(), uuid.New()
 	repository := &coverPreparationRepository{snapshots: []*persistence.LibraryFirstPublicationContext{
-		firstPublicationCoverSnapshot(releaseID, positionID, persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}),
 		refreshedCoverSnapshot(releaseID, positionID),
 	}}
 	artwork := &artworkPreparationFixture{}
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
-	if _, err := service.prepareFirstCover(context.Background(), releaseID, positionID, false); err != nil {
+	snapshot := firstPublicationCoverSnapshot(releaseID, positionID, persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"})
+	if _, err := service.prepareFirstCover(context.Background(), releaseID, positionID, snapshot); err != nil {
 		t.Fatal(err)
 	}
 	if artwork.calls != 1 || len(artwork.releases) != 1 || artwork.releases[0] != releaseID {
@@ -65,7 +70,7 @@ func TestPrepareFirstCoverReportsPendingPrimaryArtwork(t *testing.T) {
 	}}
 	artwork := &artworkPreparationFixture{err: ErrProviderArtworkPending}
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
-	_, err := service.prepareFirstCover(context.Background(), releaseID, positionID, false)
+	_, err := service.prepareFirstCover(context.Background(), releaseID, positionID, repository.snapshots[0])
 	if !errors.Is(err, ErrPublicationArtwork) || !errors.Is(err, ErrProviderArtworkPending) {
 		t.Fatalf("error = %v, want pending artwork classification", err)
 	}
@@ -97,7 +102,7 @@ func TestPrepareFirstCoverSkipsCurrentAndActiveAttempt(t *testing.T) {
 			repository := &coverPreparationRepository{snapshots: []*persistence.LibraryFirstPublicationContext{test.snapshot}}
 			artwork := &artworkPreparationFixture{}
 			service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
-			if _, err := service.prepareFirstCover(context.Background(), releaseID, test.snapshot.Library.PositionID, false); err != nil {
+			if _, err := service.prepareFirstCover(context.Background(), releaseID, test.snapshot.Library.PositionID, test.snapshot); err != nil {
 				t.Fatal(err)
 			}
 			if artwork.calls != 0 {
@@ -211,9 +216,9 @@ func TestFirstPublicationRepreviewsAfterArtworkAuthorityChanges(t *testing.T) {
 func TestAdmitFirstRejectsReleaseRelinkAfterArtworkPreparation(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
 	oldMBID, newMBID := uuid.New(), uuid.New()
-	repository.snapshot.Tags.Release.ID = &oldMBID
+	repository.snapshot.ArtworkEditionMBID = oldMBID
 	authoritative := *repository.snapshot
-	authoritative.Tags.Release.ID = &newMBID
+	authoritative.ArtworkEditionMBID = newMBID
 	repository.authoritative = &authoritative
 	artwork := &artworkPreparationFixture{}
 	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
@@ -244,14 +249,18 @@ type relinkingArtworkFixture struct {
 }
 
 func (fixture *relinkingArtworkFixture) PrepareForPublication(context.Context, uuid.UUID) error {
-	fixture.repository.snapshot.Tags.Release.ID = &fixture.mbid
+	fixture.repository.snapshot.ArtworkEditionMBID = fixture.mbid
 	return nil
+}
+
+func (fixture *relinkingArtworkFixture) PrepareForAutomaticAlbum(ctx context.Context, releaseID, _ uuid.UUID) error {
+	return fixture.PrepareForPublication(ctx, releaseID)
 }
 
 func TestAdmitFirstRejectsRelinkDuringArtworkPreparation(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
 	oldMBID, newMBID := uuid.New(), uuid.New()
-	repository.snapshot.Tags.Release.ID = &oldMBID
+	repository.snapshot.ArtworkEditionMBID = oldMBID
 	artwork := &relinkingArtworkFixture{repository: repository, mbid: newMBID}
 	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
 	choice, err := automaticFirstSourceChoice(repository.snapshot, publication.AudioFormatMKA)
@@ -292,18 +301,42 @@ func TestAdmitAutomaticAlbumPropagatesPendingArtwork(t *testing.T) {
 		OutputEpoch: guard.OutputEpoch, ReleaseID: releaseID,
 		Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: positionID, WorkIDs: []uuid.UUID{repository.snapshot.Sources[0].Input.WorkID}}},
 	}
-	artwork := &artworkPreparationFixture{err: ErrProviderArtworkPending}
+	edition := uuid.New()
+	repository.snapshot.ArtworkEditionMBID = edition
+	artwork := &artworkPreparationFixture{err: &PublicationAlbumArtworkRequiredError{ReleaseMBID: edition.String()}}
 	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
 	err := service.AdmitAutomaticAlbum(context.Background(), request)
-	if !errors.Is(err, ErrPublicationArtwork) {
-		t.Fatalf("automatic album error = %v, want ErrPublicationArtwork", err)
+	var pending *PublicationAlbumArtworkRequiredError
+	if !errors.As(err, &pending) || pending.ReleaseMBID != edition.String() {
+		t.Fatalf("automatic album error = %v, want artwork handoff for %s", err, edition)
 	}
 	if artwork.calls != 1 {
 		t.Fatalf("automatic album artwork calls = %d", artwork.calls)
 	}
 }
 
-func TestAutomaticAlbumAdmissionUsesBackgroundArtworkBudget(t *testing.T) {
+func TestAdmitAutomaticAlbumReplansAfterArtworkEditionChanges(t *testing.T) {
+	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
+	repository.snapshot.ArtworkEditionMBID = uuid.New()
+	repository.snapshot.Sources[0].Selected = true
+	repository.snapshot.Sources[1].Selected = false
+	for index := range repository.snapshot.SourceAssociations {
+		repository.snapshot.SourceAssociations[index].DecisionMethod = "automatic"
+		repository.snapshot.SourceAssociations[index].Selected = index == 0
+	}
+	request := persistence.PublicationAutoAlbumRequest{
+		OutputEpoch: guard.OutputEpoch, ReleaseID: releaseID,
+		Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: positionID, WorkIDs: []uuid.UUID{repository.snapshot.Sources[0].Input.WorkID}}},
+	}
+	artwork := &relinkingArtworkFixture{repository: repository, mbid: uuid.New()}
+	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).
+		WithPublicationArtwork(artwork)
+	if err := service.AdmitAutomaticAlbum(t.Context(), request); !errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
+		t.Fatalf("admission after relink = %v, want a fresh album plan", err)
+	}
+}
+
+func TestAutomaticAlbumAdmissionUsesOnlySavedArtworkPath(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
 	repository.snapshot.EffectiveCover = persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}
 	repository.authoritative.EffectiveCover = repository.snapshot.EffectiveCover
@@ -317,13 +350,14 @@ func TestAutomaticAlbumAdmissionUsesBackgroundArtworkBudget(t *testing.T) {
 		OutputEpoch: guard.OutputEpoch, ReleaseID: releaseID,
 		Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: positionID, WorkIDs: []uuid.UUID{repository.snapshot.Sources[0].Input.WorkID}}},
 	}
-	artwork := &backgroundArtworkPreparationFixture{}
+	pending := &PublicationAlbumArtworkRequiredError{ReleaseMBID: uuid.NewString()}
+	artwork := &splitArtworkPreparationFixture{automaticErr: pending}
 	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
-	_ = service.AdmitAutomaticAlbum(context.Background(), request)
-	// The explicit release-level preparation and the per-position admission
-	// both use the background budget; no call may take the interactive path.
-	if artwork.backgroundCalls != 1 || artwork.calls != 1 {
-		t.Fatalf("background/normal artwork calls = %d/%d, want 1/1", artwork.backgroundCalls, artwork.calls)
+	if err := service.AdmitAutomaticAlbum(t.Context(), request); !errors.Is(err, pending) {
+		t.Fatalf("automatic preparation result = %v, want the cover handoff", err)
+	}
+	if artwork.automaticCalls != 1 || artwork.calls != 0 {
+		t.Fatalf("automatic/interactive artwork calls = %d/%d, want 1/0", artwork.automaticCalls, artwork.calls)
 	}
 }
 
@@ -333,13 +367,13 @@ func TestManualCoverPreparationUsesInteractiveArtworkBudget(t *testing.T) {
 		firstPublicationCoverSnapshot(releaseID, positionID, persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}),
 		refreshedCoverSnapshot(releaseID, positionID),
 	}}
-	artwork := &backgroundArtworkPreparationFixture{}
+	artwork := &splitArtworkPreparationFixture{}
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
-	if _, err := service.prepareFirstCover(context.Background(), releaseID, positionID, false); err != nil {
+	if _, err := service.prepareFirstCover(context.Background(), releaseID, positionID, repository.snapshots[0]); err != nil {
 		t.Fatal(err)
 	}
-	if artwork.backgroundCalls != 0 || artwork.calls != 1 {
-		t.Fatalf("background/normal artwork calls = %d/%d, want 0/1", artwork.backgroundCalls, artwork.calls)
+	if artwork.automaticCalls != 0 || artwork.calls != 1 {
+		t.Fatalf("automatic/interactive artwork calls = %d/%d, want 0/1", artwork.automaticCalls, artwork.calls)
 	}
 }
 

@@ -57,27 +57,23 @@ func PublicationArtworkStatusFromError(err error) LibraryPublicationArtworkStatu
 	}
 }
 
-// publicationArtworkPreparer is the narrow primary-service contract used before
-// first publication. The primary service requests missing exact-edition
-// artwork and returns pending without waiting. Once the cache is ready, it
-// acquires the default from the persisted front or saved local source.
 type publicationArtworkPreparer interface {
 	PrepareForPublication(context.Context, uuid.UUID) error
+	PrepareForAutomaticAlbum(context.Context, uuid.UUID, uuid.UUID) error
 }
 
-// publicationArtworkBackgroundPreparer is the optional unattended-delivery
-// variant. Implementations use the caller's worker budget instead of the
-// interactive API deadline.
-type publicationArtworkBackgroundPreparer interface {
-	PrepareForPublicationBackground(context.Context, uuid.UUID) error
+// PublicationAlbumArtworkRequiredError asks the album worker to persist a
+// handoff to the shared cover job instead of retrying admission while it waits.
+type PublicationAlbumArtworkRequiredError struct {
+	ReleaseMBID string
 }
 
-// WithPublicationArtwork installs the primary artwork preparation service.
-// ReleaseID is the local library release identity; the implementation decides
-// whether the release is linked to an exact MusicBrainz edition.
-func (service *LibraryPublications) WithPublicationArtwork(artwork interface {
-	PrepareForPublication(context.Context, uuid.UUID) error
-}) *LibraryPublications {
+func (*PublicationAlbumArtworkRequiredError) Error() string { return ErrProviderArtworkPending.Error() }
+
+func (*PublicationAlbumArtworkRequiredError) Unwrap() error { return ErrProviderArtworkPending }
+
+// WithPublicationArtwork installs the artwork preparation service.
+func (service *LibraryPublications) WithPublicationArtwork(artwork publicationArtworkPreparer) *LibraryPublications {
 	service.artwork = artwork
 	return service
 }
@@ -87,7 +83,7 @@ func (service *LibraryPublications) WithPublicationArtwork(artwork interface {
 // provider answer therefore blocks admission instead of silently degrading to
 // the no-cover publication path. Definitive absence is reported by the primary
 // service as success, not as an error.
-func (service *LibraryPublications) preparePublicationArtwork(ctx context.Context, releaseID uuid.UUID, background bool) error {
+func (service *LibraryPublications) preparePublicationArtwork(ctx context.Context, releaseID uuid.UUID) error {
 	if service == nil {
 		return nil
 	}
@@ -98,42 +94,12 @@ func (service *LibraryPublications) preparePublicationArtwork(ctx context.Contex
 		return persistence.ErrPublicationAdmissionConflict
 	}
 	if service.artwork != nil {
-		var prepareErr error
-		if background {
-			if backgroundPreparer, ok := service.artwork.(publicationArtworkBackgroundPreparer); ok {
-				prepareErr = backgroundPreparer.PrepareForPublicationBackground(ctx, releaseID)
-			} else {
-				prepareErr = service.artwork.PrepareForPublication(ctx, releaseID)
-			}
-		} else {
-			prepareErr = service.artwork.PrepareForPublication(ctx, releaseID)
-		}
-		if prepareErr != nil {
+		if err := service.artwork.PrepareForPublication(ctx, releaseID); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			return fmt.Errorf("%w: %w", ErrPublicationArtwork, prepareErr)
+			return fmt.Errorf("%w: %w", ErrPublicationArtwork, err)
 		}
 	}
 	return nil
-}
-
-// firstPublicationArtworkReleaseIdentity returns the exact MusicBrainz release
-// MBID represented by a first-publication snapshot. Artwork preparation binds
-// provider state to this identity, so admission must reject a relink that
-// happened after preparation instead of publishing a cover selected for a
-// different edition.
-func firstPublicationArtworkReleaseIdentity(snapshot *persistence.LibraryFirstPublicationContext) (uuid.UUID, bool) {
-	if snapshot == nil {
-		return uuid.Nil, false
-	}
-	if snapshot.Tags.Release.ID != nil && *snapshot.Tags.Release.ID != uuid.Nil {
-		return *snapshot.Tags.Release.ID, true
-	}
-	if token := snapshot.TemplateTokens["ALBUM_MBID"]; token != "" {
-		if parsed, err := uuid.Parse(token); err == nil && parsed != uuid.Nil {
-			return parsed, true
-		}
-	}
-	return uuid.Nil, false
 }

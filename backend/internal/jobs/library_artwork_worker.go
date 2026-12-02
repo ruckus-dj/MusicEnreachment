@@ -39,6 +39,10 @@ type libraryArtworkEditionProvider interface {
 	EnsureGallery(context.Context, string) error
 }
 
+type publicationAlbumArtworkCompleter interface {
+	CompleteAutomaticAlbumArtwork(context.Context, int64, string, persistence.RiverInserter) error
+}
+
 type libraryArtworkDispatcher interface {
 	DispatchPage(context.Context, int) error
 }
@@ -225,10 +229,17 @@ var _ river.Worker[service.LibraryArtistPhotoArgs] = (*LibraryArtistPhotoWorker)
 type LibraryEditionArtworkWorker struct {
 	river.WorkerDefaults[service.LibraryEditionArtworkArgs]
 	artwork libraryArtworkEditionProvider
+	albums  publicationAlbumArtworkCompleter
+	river   persistence.RiverInserter
 }
 
 func NewLibraryEditionArtworkWorker(artwork libraryArtworkEditionProvider) *LibraryEditionArtworkWorker {
 	return &LibraryEditionArtworkWorker{artwork: artwork}
+}
+
+func (worker *LibraryEditionArtworkWorker) SetPublicationArtworkCompleter(albums publicationAlbumArtworkCompleter, client persistence.RiverInserter) {
+	worker.albums = albums
+	worker.river = client
 }
 
 // A complete gallery can contain hundreds of originals. River shutdown and
@@ -259,7 +270,13 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if galleryErr != nil {
 		galleryErr = fmt.Errorf("ensure edition %s gallery: %w", releaseMBID, galleryErr)
 	}
-	return errors.Join(frontErr, galleryErr)
+	if err := errors.Join(frontErr, galleryErr); err != nil {
+		return err
+	}
+	if worker.albums != nil {
+		return worker.albums.CompleteAutomaticAlbumArtwork(ctx, job.ID, releaseMBID, worker.river)
+	}
+	return nil
 }
 
 var _ river.Worker[service.LibraryEditionArtworkArgs] = (*LibraryEditionArtworkWorker)(nil)

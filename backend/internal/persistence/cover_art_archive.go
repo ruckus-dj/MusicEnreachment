@@ -25,6 +25,11 @@ const (
 	CoverArtArchiveGalleryComplete = "complete"
 
 	maxCoverArtArchiveGalleryImages = 500
+
+	// CoverArtArchiveFrontAbsentTTL is the single freshness window for a
+	// definitive front absence. Interactive preparation, automatic-album
+	// readiness, and their tests must agree on when the provider is asked again.
+	CoverArtArchiveFrontAbsentTTL = 7 * 24 * time.Hour
 )
 
 var ErrCoverArtArchiveImageNotFound = errors.New("cover art archive image not found")
@@ -493,8 +498,15 @@ func (repository *LibraryRepository) CoverArtArchiveGalleryEligible(ctx context.
 	if err != nil {
 		return false, fmt.Errorf("read cover art archive gallery eligibility: %w", err)
 	}
+	return coverArtArchiveGalleryEligible(ctx, repository.db, mbid)
+}
+
+// coverArtArchiveGalleryEligible is shared with automatic-album readiness so the
+// catalog and the admission guard cannot drift on what a gallery-eligible
+// edition means.
+func coverArtArchiveGalleryEligible(ctx context.Context, database bun.IDB, releaseMBID string) (bool, error) {
 	var eligible bool
-	err = repository.db.NewRaw(`SELECT EXISTS (
+	err := database.NewRaw(`SELECT EXISTS (
 		SELECT 1
 		FROM provider_release release
 		JOIN provider ON provider.id=release.provider_id AND provider.code='musicbrainz'
@@ -506,7 +518,7 @@ func (repository *LibraryRepository) CoverArtArchiveGalleryEligible(ctx context.
 				JOIN track_source association ON association.track_id=position.track_id
 				WHERE position.release_id=binding.local_release_id
 			)
-	)`, mbid).Scan(ctx, &eligible)
+	)`, releaseMBID).Scan(ctx, &eligible)
 	if err != nil {
 		return false, fmt.Errorf("read cover art archive gallery eligibility: %w", err)
 	}

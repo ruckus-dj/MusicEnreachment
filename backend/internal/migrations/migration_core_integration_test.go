@@ -28,9 +28,12 @@ const publicationAlbumHandoffMigration = "20261201010000"
 
 const publicationLyricsLookupMigration = "20261202000000"
 
+const publicationAlbumArtworkMigration = "20261202010000"
+
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
 	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration, publicationLyricsLookupMigration,
+	publicationAlbumArtworkMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -129,7 +132,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.Open(t)
 	prior := migrate.NewMigrations()
-	for _, migration := range loadMigrations(t).Sorted()[:len(currentMigrationNames)-2] {
+	for _, migration := range loadMigrations(t).Sorted()[:len(currentMigrationNames)-3] {
 		prior.Add(migration)
 	}
 	migrator := migrate.NewMigrator(db, prior, migrate.WithMarkAppliedOnSuccess(true))
@@ -169,6 +172,20 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	if err != nil || retainedDelivery != delivery || retainedOwner != owner {
 		t.Fatalf("rollback changed the delivery or owner: %s %s, %v", retainedDelivery, retainedOwner, err)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE publication_automatic_album SET artwork_job_id=1 WHERE apply_operation_id=?`, id); err == nil {
+		t.Fatal("automatic album accepted simultaneous discography and artwork owners")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE publication_automatic_album SET discography_owner=NULL,artwork_job_id=1
+		WHERE apply_operation_id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil {
+		t.Fatal("rollback discarded a retained cover job handoff")
+	}
+	var artworkJobID int64
+	if err := db.NewRaw(`SELECT artwork_job_id FROM publication_automatic_album WHERE apply_operation_id=?`, id).Scan(ctx, &artworkJobID); err != nil || artworkJobID != 1 {
+		t.Fatalf("rollback changed the artwork job owner: %d, %v", artworkJobID, err)
+	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM publication_automatic_album WHERE apply_operation_id=?`, id); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +193,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertMigrationGroup(t, group, []string{publicationAlbumHandoffMigration, publicationLyricsLookupMigration}, "rolled back album handoff and lyrics lookup")
+	assertMigrationGroup(t, group, []string{publicationAlbumHandoffMigration, publicationLyricsLookupMigration, publicationAlbumArtworkMigration}, "rolled back album handoffs and lyrics lookup")
 }
 
 func TestUnsafeBaselineRollbackIsAtomic(t *testing.T) {

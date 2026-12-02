@@ -20,8 +20,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -36,6 +40,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	defer cancel()
 
 	const artistID = "33333333-3333-4333-8333-333333333333"
+	const editionMBID = "00000001-4444-4444-8444-000000000001"
 	var requestMu sync.Mutex
 	var artistSearches int
 	var browseOffsets []int
@@ -83,7 +88,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 			_, _ = fmt.Fprintf(w, `{"release-count":%d,"release-offset":%d,"releases":[%s],"unknown_browse_field":"preserve-artist-release-browse-%d"}`, count, offset, releases.String(), offset)
 		case strings.HasPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/ws/2/release/"):
 			releaseID := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/ws/2/release/")
-			if releaseID != "00000001-4444-4444-8444-000000000001" {
+			if releaseID != editionMBID {
 				const unrelatedArtistID = "77777777-7777-4777-8777-777777777777"
 				_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Unrelated Release","artist-credit":[{"name":"Unrelated Artist","artist":{"id":%q,"name":"Unrelated Artist"}}],"media":[]}`, releaseID, unrelatedArtistID)
 				return
@@ -112,6 +117,9 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 		river.AddWorker(workers, applyWorker)
 		river.AddWorker(workers, providerWorker)
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
+		river.AddWorker(workers, &LibraryEditionArtworkWorker{})
+		river.AddWorker(workers, &PublicationAssetWorker{})
+		river.AddWorker(workers, &PublicationWorker{})
 		river.AddWorker(workers, &matchingReconciliationRegistrationWorker{})
 	})
 	if err != nil {
@@ -131,6 +139,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	// and matching deliveries driven manually below. The helper is idempotent,
 	// so the fixture can still stop the client and close the pool in cleanup.
 	stopRiverClient(t, fixture.client)
+	prepareMatchingPublicationAdmissionFixture(t, ctx, fixture)
 	grouping := persistence.NewIncomingGroupingRepository(database)
 	groups := service.NewIncomingGroups(grouping)
 	if err := groups.Refresh(ctx); err != nil {
@@ -614,6 +623,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	if err := database.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=? AND consumed_at IS NULL`, parentID).Scan(ctx, &pendingMatchingDeliveries); err != nil || pendingMatchingDeliveries != 0 {
 		t.Fatalf("pending matching deliveries for completed parent=%d err=%v; want none (provider wakes are settled and consumed)", pendingMatchingDeliveries, err)
 	}
+	verifyAutomaticMatchedAlbumWaitsForSavedCover(t, ctx, fixture, repository, client, *album, editionMBID)
 	artistSearchEmpty.Store(true)
 	if _, err := fetch.SearchArtists(ctx, "artist:Fixture Artist", 0, 1); err != nil {
 		t.Fatalf("accept changed artist search: %v", err)
@@ -649,6 +659,128 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	if _, exists, err := repository.GetMatchingRunFence(ctx, parentID); err == nil || exists {
 		t.Fatalf("unknown matching run fence exists=%t err=%v; want a validation error", exists, err)
 	}
+}
+
+type testArchiveTransport func(*http.Request) (*http.Response, error)
+
+func (transport testArchiveTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return transport(request)
+}
+
+func verifyAutomaticMatchedAlbumWaitsForSavedCover(
+	t *testing.T, ctx context.Context, fixture analysisDispatchFixture, repository *persistence.SetupManagerRepository,
+	client persistence.RiverInserter, album persistence.PublicationAutoAlbumRequest, editionMBID string,
+) {
+	t.Helper()
+	db := fixture.database
+	library := persistence.NewLibraryRepository(db)
+	metadata := service.NewLibraryMetadataService(library)
+	current, err := metadata.Read(ctx, librarymetadata.ScopeRelease, album.ReleaseID, album.ReleaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Clearing the output tag must not remove the exact provider binding from
+	// the cover gate.
+	if _, err := metadata.Update(ctx, librarymetadata.ScopeRelease, album.ReleaseID, album.ReleaseID, current.Revision,
+		map[string]json.RawMessage{"release_mbid": json.RawMessage(`{"state":"explicit_empty"}`)}); err != nil {
+		t.Fatalf("clear the output MBID without changing the provider binding: %v", err)
+	}
+	archiveUnavailable := true
+	requests := 0
+	archive := coverart.NewClient(&http.Client{Transport: testArchiveTransport(func(request *http.Request) (*http.Response, error) {
+		requests++
+		path := "/release/" + editionMBID
+		if request.URL.Path != path && request.URL.Path != path+"/front" {
+			t.Errorf("unexpected Cover Art Archive request: %s", request.URL)
+		}
+		status := http.StatusNotFound
+		if archiveUnavailable {
+			status = http.StatusServiceUnavailable
+		}
+		return &http.Response{StatusCode: status, Request: request, Body: http.NoBody}, nil
+	})})
+	artwork := service.NewProviderArtwork(library, archive, service.NewReleaseArtworkScheduler(library, client))
+	platform := tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}
+	publications := service.NewLibraryPublications(repository, fixture.registry, client, platform).
+		WithPublicationArtwork(artwork).WithPublicationCommands(matchingRecheckHashCommands{})
+	albumWorker := NewPublicationAutoAlbumWorker(repository, publications)
+	albumWorker.SetArtworkDeferrer(repository, client)
+	coverWorker := NewLibraryEditionArtworkWorker(artwork)
+	coverWorker.SetPublicationArtworkCompleter(repository, client)
+
+	deliverAlbum := func(delivery uuid.UUID) {
+		t.Helper()
+		if err := albumWorker.Work(ctx, &river.Job[persistence.PublicationAutoAlbumArgs]{
+			JobRow: &rivertype.JobRow{Attempt: 1},
+			Args:   persistence.PublicationAutoAlbumArgs{ApplyOperationID: album.ApplyOperationID, Delivery: delivery},
+		}); err != nil {
+			t.Fatalf("deliver automatic album %s: %v", delivery, err)
+		}
+	}
+	assertPublicationJobs := func(assets, installs int) {
+		t.Helper()
+		var gotAssets, gotInstalls int
+		err := db.NewRaw(`SELECT count(*) FILTER (WHERE kind=?),count(*) FILTER (WHERE kind=?)
+			FROM river_job`, (publication.AssetsArgs{}).Kind(), (publication.TrackArgs{}).Kind()).
+			Scan(ctx, &gotAssets, &gotInstalls)
+		if err != nil || gotAssets != assets || gotInstalls != installs {
+			t.Fatalf("publication jobs assets/install = %d/%d (%v); want %d/%d", gotAssets, gotInstalls, err, assets, installs)
+		}
+	}
+
+	deliverAlbum(album.Delivery)
+	assertPublicationJobs(0, 0)
+	if requests != 0 {
+		t.Fatalf("album admission contacted Cover Art Archive %d times", requests)
+	}
+	var coverJobID int64
+	if err := db.NewRaw(`SELECT job.id FROM scan_pipeline_album AS attribution JOIN river_job AS job ON job.id=attribution.job_id
+		WHERE attribution.apply_operation_id=? AND attribution.completed_at IS NULL
+		AND job.kind=? AND job.args->>'release_mbid'=?`, album.ApplyOperationID, (service.LibraryEditionArtworkArgs{}).Kind(), editionMBID).
+		Scan(ctx, &coverJobID); err != nil {
+		t.Fatalf("read durable artwork handoff: %v", err)
+	}
+	setMatchingRiverJobRunning(t, ctx, db, coverJobID)
+	coverJob := &river.Job[service.LibraryEditionArtworkArgs]{
+		JobRow: &rivertype.JobRow{ID: coverJobID, Attempt: 1},
+		Args:   service.LibraryEditionArtworkArgs{ReleaseMBID: editionMBID},
+	}
+	if err := coverWorker.Work(ctx, coverJob); err == nil {
+		t.Fatal("temporary Cover Art Archive failure was treated as readiness")
+	}
+	deliverAlbum(album.Delivery)
+	assertPublicationJobs(0, 0)
+
+	archiveUnavailable = false
+	coverJob.Attempt++
+	for range 2 {
+		if err := coverWorker.Work(ctx, coverJob); err != nil {
+			t.Fatalf("persist definitive absence and wake album: %v", err)
+		}
+	}
+	resumed := scheduledAutomaticAlbumDelivery(t, ctx, db, album.ApplyOperationID)
+	if resumed == album.Delivery {
+		t.Fatal("artwork completion did not advance the album delivery")
+	}
+	deliverAlbum(album.Delivery)
+	assertPublicationJobs(0, 0)
+	deliverAlbum(resumed)
+	deliverAlbum(resumed)
+	assertPublicationJobs(1, 0)
+
+	var operationID uuid.UUID
+	var assetsJobID int64
+	if err := db.NewRaw(`SELECT id,river_job_id FROM operation WHERE kind=?`, (publication.TrackArgs{}).Kind()).
+		Scan(ctx, &operationID, &assetsJobID); err != nil {
+		t.Fatalf("read publication operation waiting for assets: %v", err)
+	}
+	setMatchingRiverJobRunning(t, ctx, db, assetsJobID)
+	preparer := service.NewPublicationAssetPreparer(repository, client,
+		service.NewPublicationLyricsResolver(fixture.registry, nil), fixture.registry, platform, nil)
+	if err := preparer.PreparePublicationAssets(ctx, operationID, assetsJobID, 1); err != nil {
+		t.Fatalf("prepare other mandatory inputs: %v", err)
+	}
+	assertPublicationJobs(1, 1)
 }
 
 // matchingReconciliationRegistrationWorker lets the integration fixture insert

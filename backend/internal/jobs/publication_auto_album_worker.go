@@ -41,12 +41,18 @@ type publicationAlbumDiscographyDeferrer interface {
 	DeferArtistDiscography(context.Context, uuid.UUID, uuid.UUID, string) error
 }
 
+type publicationAlbumArtworkDeferrer interface {
+	DeferAutomaticAlbumArtwork(context.Context, uuid.UUID, uuid.UUID, string, persistence.RiverInserter) error
+}
+
 type PublicationAutoAlbumWorker struct {
 	river.WorkerDefaults[persistence.PublicationAutoAlbumArgs]
 	repository  publicationAutoAlbumRepository
 	service     publicationAutoAlbumAdmitter
 	groups      incomingGroupsRefresher
 	discography publicationAlbumDiscographyDeferrer
+	artwork     publicationAlbumArtworkDeferrer
+	river       persistence.RiverInserter
 }
 
 func NewPublicationAutoAlbumWorker(repository publicationAutoAlbumRepository, publications publicationAutoAlbumAdmitter) *PublicationAutoAlbumWorker {
@@ -59,6 +65,11 @@ func (worker *PublicationAutoAlbumWorker) SetIncomingGroupsRefresher(groups inco
 
 func (worker *PublicationAutoAlbumWorker) SetDiscographyDeferrer(discography publicationAlbumDiscographyDeferrer) {
 	worker.discography = discography
+}
+
+func (worker *PublicationAutoAlbumWorker) SetArtworkDeferrer(artwork publicationAlbumArtworkDeferrer, client persistence.RiverInserter) {
+	worker.artwork = artwork
+	worker.river = client
 }
 
 func (*PublicationAutoAlbumWorker) Timeout(*river.Job[persistence.PublicationAutoAlbumArgs]) time.Duration {
@@ -100,6 +111,17 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 		// A nil exact delivery read is either already settled or no longer
 		// eligible. Settling is idempotent and closes the scan attribution.
 		return worker.settle(ctx, id, job.Args.Delivery, false)
+	}
+	var artworkRequired *service.PublicationAlbumArtworkRequiredError
+	if errors.As(err, &artworkRequired) {
+		if worker.artwork == nil {
+			err = errors.New("automatic album artwork handoff is unavailable")
+		} else {
+			err = worker.artwork.DeferAutomaticAlbumArtwork(ctx, id, job.Args.Delivery, artworkRequired.ReleaseMBID, worker.river)
+			if err == nil {
+				return nil
+			}
+		}
 	}
 	// The dedicated provider worker owns the next durable wake. Keep the album
 	// request and its scan pipeline attribution pending until then.
@@ -194,7 +216,7 @@ func transientPublicationAutoAlbum(err error) bool {
 		return false
 	}
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, service.ErrProviderArtworkPending) ||
-		errors.Is(err, persistence.ErrPublicationAlbumDiscographyChanged) {
+		errors.Is(err, persistence.ErrPublicationAlbumDiscographyChanged) || errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
 		return true
 	}
 	return errors.Is(err, service.ErrPublicationArtistDiscography) && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable)

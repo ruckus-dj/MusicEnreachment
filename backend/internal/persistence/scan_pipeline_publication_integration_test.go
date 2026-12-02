@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -55,6 +56,60 @@ func TestScanPipelineAttributesEverySourceSelectionReconciliation(t *testing.T) 
 	}
 	if len(positions) != 2 || !seen[fixture.guard.ExpectedPositionID] || !seen[secondPosition] {
 		t.Fatalf("source selection must attribute reconciliation for both borrowing positions: %v", positions)
+	}
+}
+
+func TestScanPipelineWaitsForAutomaticAlbumArtworkSettlement(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	scan, group, apply := uuid.New(), uuid.New(), uuid.New()
+	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var coverJobID int64
+		if err := tx.NewRaw(`INSERT INTO river_job(kind,args,state,finalized_at)
+			VALUES (?,'{}','discarded',clock_timestamp()) RETURNING id`, (LibraryEditionArtworkArgs{}).Kind()).Scan(ctx, &coverJobID); err != nil {
+			return err
+		}
+		for _, stmt := range []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+				VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp()),
+				(?,'matching_evaluation_v1','succeeded','finished','{}',clock_timestamp())`, []any{scan, apply}},
+			{`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
+				VALUES(?,1,clock_timestamp(),clock_timestamp())`, []any{scan}},
+			{`INSERT INTO scan_pipeline_match_request VALUES(?,1,?,1,false)`, []any{scan, group}},
+			{`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
+				VALUES(?,1,?,clock_timestamp())`, []any{group, apply}},
+			{`INSERT INTO scan_pipeline_album(apply_operation_id,job_id) VALUES(?,?)`, []any{apply, coverJobID}},
+			{`SET LOCAL session_replication_role=replica`, nil}, // No full matching receipt needed for the owner.
+			{`INSERT INTO publication_automatic_album(apply_operation_id,output_epoch,release_id,scope,album_delivery,artwork_job_id)
+				VALUES (?,?,?,'[{}]',?,?)`, []any{apply, uuid.New(), uuid.New(), uuid.New(), coverJobID}},
+		} {
+			if _, err := tx.NewRaw(stmt.query, stmt.args...).Exec(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory := NewSourceInventoryRepository(db)
+	status, err := inventory.ReadScanPipelineStatus(ctx, scan, 1)
+	if err != nil || status.FinishedAt != nil || status.Publication.Pending != 1 || status.Publication.TerminalErrors != 0 {
+		t.Fatalf("discarded cover job still owned by an album must remain pending: %+v, %v", status, err)
+	}
+	if _, err := db.ExecContext(ctx, `WITH stale AS (
+		DELETE FROM publication_automatic_album WHERE apply_operation_id=? RETURNING apply_operation_id
+	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp()
+	WHERE apply_operation_id IN (SELECT apply_operation_id FROM stale)`, apply); err != nil {
+		t.Fatal(err)
+	}
+	status, err = inventory.ReadScanPipelineStatus(ctx, scan, 1)
+	if err != nil || status.FinishedAt == nil || status.Publication.Pending != 0 || status.Publication.TerminalErrors != 0 {
+		t.Fatalf("obsolete album settlement must not inherit the discarded job state: %+v, %v", status, err)
 	}
 }
 

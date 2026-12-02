@@ -9,12 +9,9 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// prepareFirstCover captures the position state, prepares artwork outside any
-// admission transaction, then recaptures the context so a caller can plan
-// against the authority it just froze. background selects the unattended
-// worker budget for automatic album admission instead of the manual API
-// deadline.
-func (service *LibraryPublications) prepareFirstCover(ctx context.Context, releaseID, positionID uuid.UUID, background bool) (*persistence.LibraryFirstPublicationContext, error) {
+// prepareFirstCover is the interactive path. It prepares artwork outside the
+// admission transaction, then recaptures the context for preview validation.
+func (service *LibraryPublications) prepareFirstCover(ctx context.Context, releaseID, positionID uuid.UUID, snapshot *persistence.LibraryFirstPublicationContext) (*persistence.LibraryFirstPublicationContext, error) {
 	if service == nil || service.repository == nil {
 		return nil, errors.New("first publication cover preparation is unavailable")
 	}
@@ -25,17 +22,13 @@ func (service *LibraryPublications) prepareFirstCover(ctx context.Context, relea
 	if !ok {
 		return nil, errors.New("first publication context is unavailable")
 	}
-	snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
-	if err != nil {
-		return nil, fmt.Errorf("read first publication cover eligibility: %w", err)
-	}
 	if snapshot == nil || snapshot.Library == nil {
 		return nil, errors.New("first publication context is incomplete")
 	}
 	if service.artwork == nil || !firstPublicationCoverPreparationEligible(snapshot) {
 		return snapshot, nil
 	}
-	if err := service.preparePublicationArtwork(ctx, releaseID, background); err != nil {
+	if err := service.preparePublicationArtwork(ctx, releaseID); err != nil {
 		return nil, err
 	}
 	refreshed, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)

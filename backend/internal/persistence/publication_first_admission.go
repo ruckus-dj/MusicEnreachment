@@ -62,6 +62,11 @@ type FirstPublicationAdmission struct {
 	SourceSelection       *FirstPublicationSourceSelection
 	DiscographyArtistMBID string
 	AutomaticAlbum        *PublicationAutoAlbumRequest
+	// AutomaticAlbumEditionMBID is the exact MusicBrainz edition the service
+	// prepared for the grant; uuid.Nil means the release was unlinked. Admission
+	// re-reads the binding under its locks and rejects a relink instead of
+	// admitting a differently shaped grant.
+	AutomaticAlbumEditionMBID uuid.UUID
 	// Receipt optionally binds an explicit ordinary first publication to the
 	// exact association recorded by a saved matching confirmation. When present,
 	// the receipt and live association are re-proven inside the admission
@@ -76,6 +81,7 @@ type firstPublicationAdmissionHook struct {
 	coverInput            *PublicationAttemptCoverInput
 	discographyArtistMBID string
 	automaticAlbum        *PublicationAutoAlbumRequest
+	automaticAlbumEdition uuid.UUID
 	receipt               *MatchingReceiptPublicationSource
 }
 
@@ -139,7 +145,7 @@ func (repository *SetupManagerRepository) admitFirstPublicationFromPreview(ctx c
 		copyReceipt := *first.Receipt
 		receipt = &copyReceipt
 	}
-	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, discographyArtistMBID: first.DiscographyArtistMBID, automaticAlbum: first.AutomaticAlbum, receipt: receipt}
+	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, discographyArtistMBID: first.DiscographyArtistMBID, automaticAlbum: first.AutomaticAlbum, automaticAlbumEdition: first.AutomaticAlbumEditionMBID, receipt: receipt}
 	return repository.AdmitPublication(ctx, request, client)
 }
 
@@ -286,6 +292,12 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 	}
 	if hook.automaticAlbum != nil {
 		if err := validatePublicationAutoAlbum(ctx, tx, request, hook.automaticAlbum); err != nil {
+			return nil, err
+		}
+		// The service prepared one exact edition (or an unlinked Local grant).
+		// Re-read the binding under the same transaction locks before allowing
+		// the saved artwork to authorize installation.
+		if err := validateAutomaticAlbumArtworkGrant(ctx, tx, request.ExpectedReleaseID, hook.automaticAlbumEdition); err != nil {
 			return nil, err
 		}
 	}

@@ -79,7 +79,10 @@ func (dispatcher publicationSourceCleanupRequestDispatcher) DispatchPendingPubli
 
 func (dispatcher publicationReconciliationDispatcher) DispatchPendingPublicationReconciliations(ctx context.Context) error {
 	_, err := dispatcher.repository.DispatchPendingPublicationReconciliations(ctx, dispatcher.river)
-	return errors.Join(err, dispatcher.repository.RecoverAutomaticAlbumDiscography(ctx, dispatcher.river))
+	return errors.Join(err,
+		dispatcher.repository.RecoverAutomaticAlbumDiscography(ctx, dispatcher.river),
+		dispatcher.repository.RecoverAutomaticAlbumArtwork(ctx, dispatcher.river),
+	)
 }
 
 func (dispatcher incomingMatchingReconcileDispatcher) DispatchPendingMatchingReconciliations(ctx context.Context) error {
@@ -332,6 +335,7 @@ func Run(ctx context.Context, config Config) error {
 	publicationAutoAlbumWorker := jobs.NewPublicationAutoAlbumWorker(setupManagerRepository, libraryPublications)
 	publicationAutoAlbumWorker.SetIncomingGroupsRefresher(incomingGroups)
 	publicationAutoAlbumWorker.SetDiscographyDeferrer(providerFetch)
+	publicationAutoAlbumWorker.SetArtworkDeferrer(setupManagerRepository, riverSlot)
 	publicationReconciliationDispatcher := publicationReconciliationDispatcher{repository: setupManagerRepository, river: riverSlot}
 	publicationReconciliationDispatchWorker := jobs.NewPublicationReconciliationDispatchWorker(publicationReconciliationDispatcher)
 	publicationSourceCleanupRequestDispatcher := publicationSourceCleanupRequestDispatcher{repository: setupManagerRepository, river: riverSlot}
@@ -371,6 +375,7 @@ func Run(ctx context.Context, config Config) error {
 	)
 	libraryArtistPhotoWorker := jobs.NewLibraryArtistPhotoWorker(libraryRepository, libraryArtistPhotos)
 	libraryEditionArtworkWorker := jobs.NewLibraryEditionArtworkWorker(providerArtwork)
+	libraryEditionArtworkWorker.SetPublicationArtworkCompleter(setupManagerRepository, riverSlot)
 	libraryArtworkDispatchWorker := jobs.NewLibraryArtworkDispatchWorker(libraryArtworkScheduler)
 
 	registerWorkers := func(workers *river.Workers) {

@@ -71,12 +71,12 @@ func TestPrepareFirstCoverPreparesEveryOrdinaryFirstPublication(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			repository := &coverPreparationRepository{snapshots: []*persistence.LibraryFirstPublicationContext{test.snapshot, refreshedCoverSnapshot(releaseID, positionID)}}
+			repository := &coverPreparationRepository{snapshots: []*persistence.LibraryFirstPublicationContext{refreshedCoverSnapshot(releaseID, positionID)}}
 			service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{})
 			if test.acquisition != nil {
 				service.WithPublicationArtwork(test.acquisition)
 			}
-			_, err := service.prepareFirstCover(context.Background(), releaseID, positionID, false)
+			_, err := service.prepareFirstCover(context.Background(), releaseID, positionID, test.snapshot)
 			if test.wantError != nil && !errors.Is(err, test.wantError) {
 				t.Fatalf("error = %v, want %v", err, test.wantError)
 			}
@@ -89,8 +89,8 @@ func TestPrepareFirstCoverPreparesEveryOrdinaryFirstPublication(t *testing.T) {
 			if test.acquisition != nil && test.acquisition.calls != test.wantCalls {
 				t.Fatalf("acquisition calls = %d, want %d", test.acquisition.calls, test.wantCalls)
 			}
-			if repository.reads != test.wantReads {
-				t.Fatalf("context reads = %d, want %d", repository.reads, test.wantReads)
+			if repository.reads != test.wantReads-1 {
+				t.Fatalf("context rereads = %d, want %d", repository.reads, test.wantReads-1)
 			}
 		})
 	}
@@ -110,17 +110,17 @@ func TestPrepareFirstCoverHonorsCancellation(t *testing.T) {
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(acquisition)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := service.prepareFirstCover(ctx, releaseID, positionID, false); !errors.Is(err, context.Canceled) {
+	if _, err := service.prepareFirstCover(ctx, releaseID, positionID, repository.snapshots[0]); !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context cancellation", err)
 	}
-	if acquisition.calls != 0 || repository.reads != 1 {
+	if acquisition.calls != 0 || repository.reads != 0 {
 		t.Fatalf("acquisition calls/context reads = %d/%d, want canceled preparation to make no provider call", acquisition.calls, repository.reads)
 	}
 }
 
 func TestPrepareFirstCoverRejectsMissingIdentity(t *testing.T) {
 	service := newLibraryPublications(&coverPreparationRepository{}, firstPreviewSettings{}, nil, tools.Platform{})
-	if _, err := service.prepareFirstCover(context.Background(), uuid.Nil, uuid.New(), false); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+	if _, err := service.prepareFirstCover(context.Background(), uuid.Nil, uuid.New(), nil); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 		t.Fatalf("error = %v, want admission conflict", err)
 	}
 }

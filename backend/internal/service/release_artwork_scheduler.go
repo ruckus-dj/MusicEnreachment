@@ -5,19 +5,14 @@ import (
 	"errors"
 
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-const LibraryReleaseCoversQueue = "library-release-covers"
+const LibraryReleaseCoversQueue = persistence.LibraryReleaseCoversQueue
 
 // LibraryEditionArtworkArgs names the exact provider edition. Artist, local
 // release and publication identities are deliberately not part of the job key.
-type LibraryEditionArtworkArgs struct {
-	ReleaseMBID string `json:"release_mbid"`
-}
-
-func (LibraryEditionArtworkArgs) Kind() string { return "library_edition_artwork_v2" }
+type LibraryEditionArtworkArgs = persistence.LibraryEditionArtworkArgs
 
 type releaseArtworkJobRepository interface {
 	EnqueueReleaseArtwork(context.Context, persistence.RiverInserter, river.JobArgs, *river.InsertOpts) error
@@ -53,17 +48,5 @@ func (scheduler *ReleaseArtworkScheduler) enqueue(ctx context.Context, releaseMB
 	if !ok {
 		return errors.New("library artwork release MBID is invalid")
 	}
-	return scheduler.repository.EnqueueReleaseArtwork(ctx, scheduler.river, LibraryEditionArtworkArgs{ReleaseMBID: mbid}, &river.InsertOpts{
-		Queue: LibraryReleaseCoversQueue, MaxAttempts: 5, Priority: priority,
-		UniqueOpts: river.UniqueOpts{
-			ByArgs: true,
-			ByState: []rivertype.JobState{
-				rivertype.JobStateAvailable,
-				rivertype.JobStatePending,
-				rivertype.JobStateRetryable,
-				rivertype.JobStateRunning,
-				rivertype.JobStateScheduled,
-			},
-		},
-	})
+	return scheduler.repository.EnqueueReleaseArtwork(ctx, scheduler.river, LibraryEditionArtworkArgs{ReleaseMBID: mbid}, persistence.ReleaseArtworkInsertOpts(priority))
 }

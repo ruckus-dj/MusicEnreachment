@@ -38,7 +38,7 @@ func (repository *SetupManagerRepository) DeferAutomaticAlbumDiscography(ctx con
 	created := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		result, err := tx.NewRaw(`UPDATE publication_automatic_album SET discography_owner=?
-			WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL`,
+			WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL AND artwork_job_id IS NULL`,
 			args.Owner, applyID, args.AlbumDelivery).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("hand off automatic album discography: claim album: %w", err)
@@ -82,7 +82,7 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumDiscography(ctx 
 		nextDelivery := uuid.New()
 		result, err := tx.NewRaw(`UPDATE publication_automatic_album
 			SET discography_owner=NULL,album_delivery=?
-			WHERE apply_operation_id=? AND album_delivery=? AND discography_owner=?`,
+			WHERE apply_operation_id=? AND album_delivery=? AND discography_owner=? AND artwork_job_id IS NULL`,
 			nextDelivery, applyID, albumDelivery, owner).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("resume automatic album after discography: clear owner: %w", err)

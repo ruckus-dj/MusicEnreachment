@@ -37,6 +37,10 @@ type FirstPublicationSource struct {
 	UnsupportedAudioStreamCount     int
 }
 
+// ErrPublicationAlbumEditionChanged asks the worker to replan instead of
+// settling an album against an edition that changed during preparation.
+var ErrPublicationAlbumEditionChanged = errors.New("automatic album artwork edition changed")
+
 // LibraryFirstPublicationContext is a factual snapshot for constructing a
 // first publication request. Policy decisions (quality selection and path
 // rendering) remain with the caller.
@@ -53,6 +57,7 @@ type LibraryFirstPublicationContext struct {
 	ArtistDisambiguationDigest        string                        `json:"artist_disambiguation_digest"`
 	EffectiveCover                    EffectiveReleaseCoverSummary
 	EffectiveCoverInput               PublicationAttemptCoverInput `json:"-"`
+	ArtworkEditionMBID                uuid.UUID                    `json:"-"` // Exact provider binding, not an output tag.
 	Blockers                          []string
 	DefaultSourceBlockers             []string
 	ReleasePrimaryCredits             []librarymetadata.ArtistCredit
@@ -139,6 +144,7 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		Title           string          `bun:"title"`
 		Metadata        json.RawMessage `bun:"metadata,type:jsonb"`
 		Revision        int64           `bun:"metadata_revision"`
+		ArtworkMBID     *uuid.UUID      `bun:"artwork_mbid,type:uuid"`
 	}
 	cover, err := readEffectiveReleaseCoverSummary(ctx, tx, releaseID)
 	if err != nil {
@@ -150,8 +156,12 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		return fmt.Errorf("read first publication effective cover input: %w", err)
 	}
 	result.EffectiveCoverInput = coverInput
-	if err := tx.NewRaw(`SELECT id,primary_artist_id,title,metadata,metadata_revision FROM local_release WHERE id=?`, releaseID).Scan(ctx, &release); err != nil {
+	if err := tx.NewRaw(`SELECT id,primary_artist_id,title,metadata,metadata_revision,
+		(`+releaseMusicBrainzEditionQuery+`local_release.id) AS artwork_mbid FROM local_release WHERE id=?`, releaseID).Scan(ctx, &release); err != nil {
 		return fmt.Errorf("read first publication release metadata: %w", err)
+	}
+	if release.ArtworkMBID != nil {
+		result.ArtworkEditionMBID = *release.ArtworkMBID
 	}
 	var position struct {
 		PositionID      uuid.UUID  `bun:"id,type:uuid"`

@@ -19,7 +19,7 @@ func (repository *SetupManagerRepository) RecoverAutomaticAlbumDiscography(ctx c
 	}
 	err := repository.db.NewRaw(`SELECT album.apply_operation_id,album.album_delivery,album.discography_owner
 		FROM publication_automatic_album album
-		WHERE album.discography_owner IS NOT NULL AND NOT EXISTS (
+		WHERE album.discography_owner IS NOT NULL AND album.artwork_job_id IS NULL AND NOT EXISTS (
 			SELECT 1 FROM river_job job WHERE job.kind=?
 			AND job.args->>'apply_operation_id'=album.apply_operation_id::text
 			AND job.args->>'album_delivery'=album.album_delivery::text

@@ -121,11 +121,11 @@ func automaticFirstSourceChoiceWithReason(snapshot *persistence.LibraryFirstPubl
 	return FirstPublicationSourceChoice{}, "", persistence.ErrPublicationAdmissionConflict
 }
 
-func (service *LibraryPublications) admitFirst(ctx context.Context, releaseID, positionID uuid.UUID, previewDigest string, expectedEpoch uuid.UUID, sourceChoice *FirstPublicationSourceChoice, album *persistence.PublicationAutoAlbumRequest) (uuid.UUID, error) {
-	return service.admitFirstWithReceipt(ctx, releaseID, positionID, previewDigest, expectedEpoch, sourceChoice, nil, album)
-}
-
-func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, releaseID, positionID uuid.UUID, previewDigest string, expectedEpoch uuid.UUID, sourceChoice *FirstPublicationSourceChoice, receipt *persistence.MatchingReceiptPublicationSource, album *persistence.PublicationAutoAlbumRequest) (uuid.UUID, error) {
+func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, releaseID, positionID uuid.UUID, previewDigest string, expectedEpoch uuid.UUID, sourceChoice *FirstPublicationSourceChoice, receipt *persistence.MatchingReceiptPublicationSource, preparedAlbum *preparedAutomaticAlbum) (uuid.UUID, error) {
+	var album *persistence.PublicationAutoAlbumRequest
+	if preparedAlbum != nil {
+		album = &preparedAlbum.request
+	}
 	if service == nil || service.repository == nil || service.settings == nil || service.river == nil ||
 		releaseID == uuid.Nil || positionID == uuid.Nil || expectedEpoch == uuid.Nil ||
 		album == nil && !validFirstPublicationPreviewDigest(previewDigest) {
@@ -162,20 +162,16 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	// without a cover. The automatic album stage already prepared the release
 	// once, before it began admitting positions; don't fetch from that loop.
 	if album == nil && firstPublicationCoverPreparationEligible(snapshot) {
-		initialReleaseMBID, initialReleaseLinked := firstPublicationArtworkReleaseIdentity(snapshot)
+		initialReleaseMBID := snapshot.ArtworkEditionMBID
 		initialCover := snapshot.EffectiveCover
-		if err := service.preparePublicationArtwork(ctx, releaseID, false); err != nil {
-			return uuid.Nil, err
-		}
-		snapshot, err = repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
+		snapshot, err = service.prepareFirstCover(ctx, releaseID, positionID, snapshot)
 		if err != nil {
-			return uuid.Nil, fmt.Errorf("read prepared first publication context: %w", err)
+			return uuid.Nil, err
 		}
 		if snapshot == nil || snapshot.Library == nil || snapshot.Library.ActiveEpoch != expectedEpoch {
 			return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 		}
-		refreshedMBID, refreshedLinked := firstPublicationArtworkReleaseIdentity(snapshot)
-		if refreshedLinked != initialReleaseLinked || refreshedMBID != initialReleaseMBID {
+		if snapshot.ArtworkEditionMBID != initialReleaseMBID {
 			return uuid.Nil, fmt.Errorf("exact MusicBrainz release changed during artwork preparation: %w", persistence.ErrPublicationAdmissionConflict)
 		}
 		if !reflect.DeepEqual(initialCover, snapshot.EffectiveCover) {
@@ -192,7 +188,10 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	// Artwork binds provider state to the exact MusicBrainz release that existed
 	// when preparation ran. Admission must reject a relink to a different
 	// edition rather than publish a cover chosen for the old one.
-	preparedReleaseMBID, preparedReleaseLinked := firstPublicationArtworkReleaseIdentity(snapshot)
+	preparedReleaseMBID := snapshot.ArtworkEditionMBID
+	if preparedAlbum != nil && preparedReleaseMBID != preparedAlbum.editionMBID {
+		return uuid.Nil, persistence.ErrPublicationAlbumEditionChanged
+	}
 	var receiptVariantID uuid.UUID
 	if hasReceipt {
 		if snapshot.Library.Current != nil {
@@ -328,7 +327,10 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				authoritative.Context = scopedContext
 				transactionReceiptVariantID = scopedVariantID
 			}
-			if actualMBID, actualLinked := firstPublicationArtworkReleaseIdentity(authoritative.Context); actualLinked != preparedReleaseLinked || actualMBID != preparedReleaseMBID {
+			if authoritative.Context.ArtworkEditionMBID != preparedReleaseMBID {
+				if album != nil {
+					return nil, persistence.ErrPublicationAlbumEditionChanged
+				}
 				return nil, fmt.Errorf("exact MusicBrainz release changed after artwork preparation: %w", persistence.ErrPublicationAdmissionConflict)
 			}
 			if service.artistDiscography != nil {
@@ -423,6 +425,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		first.Receipt = &receiptValue
 	}
 	if album != nil {
+		first.AutomaticAlbumEditionMBID = preparedAlbum.editionMBID
 		albumRepository, ok := service.repository.(interface {
 			AdmitAutomaticAlbumFirstPublication(context.Context, persistence.FirstPublicationAdmission, persistence.RiverInserter) (uuid.UUID, error)
 		})

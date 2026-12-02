@@ -164,13 +164,15 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			FROM matching_runs JOIN matching_local_recheck recheck ON recheck.local_apply_operation_id=matching_runs.run_id
 		),
 		albums AS (
-			SELECT COALESCE(album.completed_at, job.finalized_at) AS settled_at,
-				(album.completed_at IS NULL AND (request.discography_owner IS NOT NULL OR
+			SELECT COALESCE(album.completed_at, CASE WHEN NOT dependency.owned THEN job.finalized_at END) AS settled_at,
+				(album.completed_at IS NULL AND (dependency.owned OR
 					COALESCE(job.state NOT IN ('completed','discarded','cancelled'), request.apply_operation_id IS NOT NULL))) AS pending,
-				(album.failed OR (request.discography_owner IS NULL AND COALESCE(job.state IN ('discarded','cancelled'), false))) AS failed
+				(album.failed OR (album.completed_at IS NULL AND NOT dependency.owned
+					AND COALESCE(job.state IN ('discarded','cancelled'), false))) AS failed
 			FROM work JOIN scan_pipeline_album album ON album.apply_operation_id=work.id
 			LEFT JOIN publication_automatic_album request USING(apply_operation_id)
 			LEFT JOIN river_job job ON job.id=album.job_id
+			CROSS JOIN LATERAL (SELECT request.discography_owner IS NOT NULL OR request.artwork_job_id IS NOT NULL AS owned) dependency
 		),
 		manual_groups AS (
 			SELECT group_id FROM dispositions WHERE manual
