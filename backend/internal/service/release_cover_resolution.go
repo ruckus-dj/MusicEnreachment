@@ -51,7 +51,7 @@ func NewReleaseCoverResolver(repository releaseCoverCandidateReader, provider re
 	return &ReleaseCoverResolver{repository: repository, provider: provider, maxBytes: releaseCoverCandidateMaxBytes}
 }
 
-// Resolve prefers the Cover Art Archive front image for the exact release MBID
+// Resolve prefers the cached provider front image for the exact release MBID
 // and falls back to the best saved source artwork whenever that optional lookup
 // is unavailable, fails, or returns unusable bytes. The provider may be nil.
 // Repository errors and cancellation are returned as errors rather than being

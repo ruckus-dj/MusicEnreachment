@@ -6,10 +6,6 @@ import type { LibraryArtistPhoto } from "./LibraryArtistPhoto";
 const photo: LibraryArtistPhoto = {
   src: "https://upload.wikimedia.org/mira.jpg",
   caption: "Mira portrait",
-  author: "Jane Doe",
-  license: "CC0",
-  licenseUrl: "https://creativecommons.org/publicdomain/zero/1.0/",
-  sourceUrl: "https://commons.wikimedia.org/wiki/File:Mira.jpg",
 };
 
 const heading = {
@@ -19,7 +15,7 @@ const heading = {
   count: { releases: 2, positions: 10, published: 8 },
 };
 
-it("renders the portrait as a decorative no-referrer image with its credit", () => {
+it("renders the portrait as a decorative no-referrer image with its caption", () => {
   const { container } = render(
     <LibraryArtistHeadingView {...heading} photo={photo} />,
   );
@@ -30,17 +26,9 @@ it("renders the portrait as a decorative no-referrer image with its credit", () 
   expect(image).toHaveAttribute("aria-hidden", "true");
   expect(image).toHaveAttribute("referrerpolicy", "no-referrer");
   expect(screen.getByText(/Mira portrait/)).toBeVisible();
-  expect(screen.getByText(/Jane Doe/)).toBeVisible();
-  expect(screen.getByRole("link", { name: "CC0" })).toHaveAttribute(
-    "href",
-    photo.licenseUrl,
-  );
-  expect(
-    screen.getByRole("link", { name: "Wikimedia Commons" }),
-  ).toHaveAttribute("href", photo.sourceUrl);
 });
 
-it("keeps the compact monogram and drops the credit without a photo", () => {
+it("keeps the compact monogram without a photo", () => {
   const { container } = render(<LibraryArtistHeadingView {...heading} />);
 
   expect(container.querySelector("img")).toBeNull();

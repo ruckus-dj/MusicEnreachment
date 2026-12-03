@@ -13,7 +13,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
 
@@ -1408,4 +1410,196 @@ func writeJSON(w http.ResponseWriter, value any) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(data)
+}
+
+type appleMusicArtistFixture struct {
+	image applemusic.Image
+	err   error
+	wait  bool
+	urls  []string
+}
+
+func (fixture *appleMusicArtistFixture) DownloadArtist(ctx context.Context, pageURL string) (applemusic.Image, error) {
+	fixture.urls = append(fixture.urls, pageURL)
+	if fixture.wait {
+		<-ctx.Done()
+		return applemusic.Image{}, ctx.Err()
+	}
+	return fixture.image, fixture.err
+}
+
+func TestResolveRelationsPrefersLiveAppleMusicArtistPhoto(t *testing.T) {
+	data := portraitPNG(t, 2048, 2048)
+	downloader := &appleMusicArtistFixture{image: applemusic.Image{
+		Data: data, MIME: "image/png",
+		SourceURL: "https://is1-ssl.mzstatic.com/image/thumb/Music221/v4/ab/cd/ef/portrait/2048x2048bb.jpg",
+	}}
+	resolver := NewResolver(nil).WithAppleMusic(downloader)
+	relations := []musicbrainz.ArtistURLRelation{
+		{Type: "apple music", URL: "https://music.apple.com/us/album/old/999", Ended: true},
+		{Type: "apple music", URL: "https://music.apple.com/us/artist/mira/999", Ended: true},
+		{Type: "apple music", URL: "https://music.apple.com/us/artist/mira/123"},
+		{Type: "image", URL: "https://commons.wikimedia.org/wiki/File:Mira.jpg"},
+	}
+
+	photo, err := resolver.ResolveRelations(context.Background(), relations)
+	if err != nil {
+		t.Fatalf("resolve relations: %v", err)
+	}
+	if photo == nil || photo.Provider != PhotoProviderAppleMusic ||
+		photo.SourceURL != "https://music.apple.com/us/artist/mira/123" ||
+		photo.ImageURL != photo.SourceURL || photo.License != "" {
+		t.Fatalf("photo = %+v", photo)
+	}
+	if photo.DownloadedImage == nil || photo.DownloadedImage.MIME != "image/png" ||
+		!bytes.Equal(photo.DownloadedImage.Data, data) {
+		t.Fatalf("downloaded image = %+v", photo.DownloadedImage)
+	}
+	if len(downloader.urls) != 1 || downloader.urls[0] != "https://music.apple.com/us/artist/mira/123" {
+		t.Fatalf("downloader URLs = %#v, want only the live artist page", downloader.urls)
+	}
+}
+
+func TestResolveRelationsFallsBackToCommonsWhenAppleMusicFails(t *testing.T) {
+	api := newAPIStub(t,
+		func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, commonsPayload(commonsFile{
+				Title:  "File:Artist_photo.jpg",
+				Thumb:  testTrackedImageURL,
+				URL:    testOriginalImageURL,
+				Source: testSourceURL,
+				MIME:   "image/jpeg",
+				Width:  320,
+				Height: 200,
+				Metadata: map[string]any{
+					"Artist":           "Commons Author",
+					"LicenseShortName": "CC BY 4.0",
+				},
+			}))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unexpected wikidata request", http.StatusInternalServerError)
+		},
+	)
+	downloader := &appleMusicArtistFixture{err: errors.New("apple music unavailable")}
+	resolver := api.resolver().WithAppleMusic(downloader)
+	relations := []musicbrainz.ArtistURLRelation{
+		{Type: "apple music", URL: "https://music.apple.com/us/artist/mira/123"},
+		{Type: "image", URL: "https://commons.wikimedia.org/wiki/File:Artist_photo.jpg"},
+	}
+
+	photo, err := resolver.ResolveRelations(context.Background(), relations)
+	if err != nil {
+		t.Fatalf("resolve relations: %v", err)
+	}
+	if photo == nil || photo.Provider != "" || photo.SourceURL != testSourceURL ||
+		photo.Author != "Commons Author" || photo.License != "CC BY 4.0" {
+		t.Fatalf("photo = %+v", photo)
+	}
+	if len(downloader.urls) != 1 || api.commonsCalls.Load() != 1 {
+		t.Fatalf("apple attempts = %d, commons calls = %d", len(downloader.urls), api.commonsCalls.Load())
+	}
+}
+
+func TestResolveRelationsIgnoresEndedAppleMusicArtistPages(t *testing.T) {
+	downloader := &appleMusicArtistFixture{image: applemusic.Image{
+		Data: portraitPNG(t, 2048, 2048), MIME: "image/png",
+	}}
+	resolver := NewResolver(nil).WithAppleMusic(downloader)
+	relations := []musicbrainz.ArtistURLRelation{
+		{Type: "apple music", URL: "https://music.apple.com/us/artist/mira/123", Ended: true},
+	}
+
+	photo, err := resolver.ResolveRelations(context.Background(), relations)
+	if err != nil {
+		t.Fatalf("resolve relations: %v", err)
+	}
+	if photo != nil {
+		t.Fatalf("photo = %+v, want none for an ended only relation", photo)
+	}
+	if len(downloader.urls) != 0 {
+		t.Fatalf("downloader URLs = %#v, want no ended Apple attempt", downloader.urls)
+	}
+}
+
+func TestResolveRelationsAppleMusicTimeoutStillFallsBackToCommons(t *testing.T) {
+	api := newAPIStub(t,
+		func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, commonsPayload(commonsFile{
+				Title:  "File:Artist_photo.jpg",
+				Thumb:  testTrackedImageURL,
+				URL:    testOriginalImageURL,
+				Source: testSourceURL,
+				MIME:   "image/jpeg",
+				Width:  320,
+				Height: 200,
+				Metadata: map[string]any{
+					"Artist":           "Commons Author",
+					"LicenseShortName": "CC BY 4.0",
+				},
+			}))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unexpected wikidata request", http.StatusInternalServerError)
+		},
+	)
+	downloader := &appleMusicArtistFixture{wait: true}
+	resolver := api.resolver().WithAppleMusic(downloader)
+	resolver.appleMusicTimeout = 20 * time.Millisecond
+	relations := []musicbrainz.ArtistURLRelation{
+		{Type: "apple music", URL: "https://music.apple.com/us/artist/mira/123"},
+		{Type: "image", URL: "https://commons.wikimedia.org/wiki/File:Artist_photo.jpg"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	photo, err := resolver.ResolveRelations(ctx, relations)
+	if err != nil {
+		t.Fatalf("resolve relations: %v", err)
+	}
+	if photo == nil || photo.SourceURL != testSourceURL {
+		t.Fatalf("photo = %+v, want the Commons fallback after Apple timeout", photo)
+	}
+	if len(downloader.urls) != 1 || api.commonsCalls.Load() != 1 {
+		t.Fatalf("apple attempts = %d, commons calls = %d", len(downloader.urls), api.commonsCalls.Load())
+	}
+}
+
+func TestResolveRelationsFallsBackToCommonsWhenAppleMusicImageIsUnusable(t *testing.T) {
+	api := newAPIStub(t,
+		func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, commonsPayload(commonsFile{
+				Title:  "File:Artist_photo.jpg",
+				Thumb:  testTrackedImageURL,
+				URL:    testOriginalImageURL,
+				Source: testSourceURL,
+				MIME:   "image/jpeg",
+				Width:  320,
+				Height: 200,
+				Metadata: map[string]any{
+					"Artist":           "Commons Author",
+					"LicenseShortName": "CC BY 4.0",
+				},
+			}))
+		},
+		func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unexpected wikidata request", http.StatusInternalServerError)
+		},
+	)
+	downloader := &appleMusicArtistFixture{image: applemusic.Image{
+		Data: []byte("not an image"), MIME: "image/png",
+	}}
+	resolver := api.resolver().WithAppleMusic(downloader)
+	relations := []musicbrainz.ArtistURLRelation{
+		{Type: "apple music", URL: "https://music.apple.com/us/artist/mira/123"},
+		{Type: "image", URL: "https://commons.wikimedia.org/wiki/File:Artist_photo.jpg"},
+	}
+
+	photo, err := resolver.ResolveRelations(context.Background(), relations)
+	if err != nil {
+		t.Fatalf("resolve relations: %v", err)
+	}
+	if photo == nil || photo.SourceURL != testSourceURL {
+		t.Fatalf("photo = %+v, want the Commons fallback", photo)
+	}
 }

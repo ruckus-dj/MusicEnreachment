@@ -209,6 +209,280 @@ func TestDownloadImageRecordsOnlyItsOwnCanonicalOriginal(t *testing.T) {
 	}
 }
 
+func TestDownloadFrontResumesVerifiedPrefix(t *testing.T) {
+	const prefix = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
+	node := "https://dn710208.ca.archive.org/0/items/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
+	split := 700
+	if split <= 512 || split >= len(png) {
+		t.Fatalf("invalid split %d for %d-byte fixture", split, len(png))
+	}
+	var requests int
+	var nodeRequests int
+	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		response := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
+		switch {
+		case req.URL.String() == officialEndpoint+"/release/"+testMBID+"/front":
+			response.StatusCode = http.StatusTemporaryRedirect
+			response.Header.Set("Location", prefix)
+		case req.URL.String() == prefix:
+			requests++
+			if requests == 1 {
+				response.StatusCode = http.StatusOK
+				response.Header.Set("Content-Type", "image/png")
+				response.Header.Set("ETag", `"resume-1"`)
+				response.ContentLength = int64(len(png))
+				response.Body = &interruptedBody{reader: bytes.NewReader(png[:split]), err: io.ErrUnexpectedEOF}
+				return response, nil
+			}
+			if got := req.Header.Get("Accept-Encoding"); got != "identity" {
+				t.Errorf("Accept-Encoding = %q, want identity", got)
+			}
+			response.StatusCode = http.StatusFound
+			response.Header.Set("Location", node)
+		case req.URL.String() == node:
+			nodeRequests++
+			if got := req.Header.Get("Accept-Encoding"); got != "identity" {
+				t.Errorf("node Accept-Encoding = %q, want identity", got)
+			}
+			if got := req.Header.Get("Range"); got != "bytes=700-" {
+				t.Errorf("Range = %q, want bytes=700-", got)
+			}
+			if got := req.Header.Get("If-Range"); got != `"resume-1"` {
+				t.Errorf("If-Range = %q", got)
+			}
+			response.StatusCode = http.StatusPartialContent
+			response.Header.Set("Content-Type", "image/png")
+			response.Header.Set("ETag", `"resume-1"`)
+			response.Header.Set("Content-Range", "bytes 700-727/728")
+			response.ContentLength = int64(len(png) - split)
+			response.Body = io.NopCloser(bytes.NewReader(png[split:]))
+		default:
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		return response, nil
+	})})
+
+	var first bytes.Buffer
+	firstResult, err := client.DownloadFront(t.Context(), testMBID, &first)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("interrupted download err = %v", err)
+	}
+	if firstResult.Found || firstResult.OriginalID != "456" || firstResult.ETag != `"resume-1"` ||
+		firstResult.Total != int64(len(png)) || !bytes.Equal(first.Bytes(), png[:split]) {
+		t.Fatalf("interrupted result = %+v, bytes=%d", firstResult, first.Len())
+	}
+
+	var resumed bytes.Buffer
+	resumedResult, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &resumed, Options{
+		Resume: ResumeHooks{Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
+			if imageID != "456" || mime != "image/png" {
+				t.Fatalf("resume load = %q, %q", imageID, mime)
+			}
+			return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:split]}, true, nil
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(png)
+	if !resumedResult.Found || resumedResult.Size != int64(len(png)) ||
+		resumedResult.SHA256 != hex.EncodeToString(digest[:]) || !bytes.Equal(resumed.Bytes(), png) {
+		t.Fatalf("resumed result = %+v, bytes=%d", resumedResult, resumed.Len())
+	}
+	if nodeRequests != 1 {
+		t.Fatalf("storage-node requests = %d, want 1", nodeRequests)
+	}
+}
+
+func TestDownloadFrontRejectsMalformedResumeAndFallsBack(t *testing.T) {
+	const prefix = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
+	for _, tc := range []struct {
+		name   string
+		mutate func(*http.Response)
+	}{
+		{name: "wrong start", mutate: func(response *http.Response) {
+			response.Header.Set("Content-Range", "bytes 699-727/728")
+		}},
+		{name: "wrong total", mutate: func(response *http.Response) {
+			response.Header.Set("Content-Range", "bytes 700-727/729")
+		}},
+		{name: "weak ETag", mutate: func(response *http.Response) {
+			response.Header.Set("ETag", `W/"resume-1"`)
+		}},
+		{name: "hostile content length", mutate: func(response *http.Response) {
+			response.ContentLength = 99
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotRange, gotIfRange string
+			request := 0
+			discarded := false
+			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				response := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
+				switch {
+				case req.URL.String() == officialEndpoint+"/release/"+testMBID+"/front":
+					response.StatusCode = http.StatusTemporaryRedirect
+					response.Header.Set("Location", prefix)
+				case req.URL.String() == prefix:
+					request++
+					if request == 1 {
+						gotRange, gotIfRange = req.Header.Get("Range"), req.Header.Get("If-Range")
+						response.StatusCode = http.StatusPartialContent
+						response.Header.Set("Content-Type", "image/png")
+						response.Header.Set("ETag", `"resume-1"`)
+						response.Header.Set("Content-Range", "bytes 700-727/728")
+						response.ContentLength = int64(len(png) - 700)
+						response.Body = io.NopCloser(bytes.NewReader(png[700:]))
+						tc.mutate(response)
+						return response, nil
+					}
+					response.StatusCode = http.StatusOK
+					response.Header.Set("Content-Type", "image/png")
+					response.Header.Set("ETag", `"resume-1"`)
+					response.ContentLength = int64(len(png))
+					response.Body = io.NopCloser(bytes.NewReader(png))
+				default:
+					t.Fatalf("unexpected request: %s", req.URL)
+				}
+				return response, nil
+			})})
+			var body bytes.Buffer
+			result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &body, Options{
+				Resume: ResumeHooks{
+					Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
+						return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:700]}, true, nil
+					},
+					Discard: func(_ context.Context, imageID, mime string) error {
+						if imageID != "456" || mime != "image/png" {
+							t.Errorf("discard = %q, %q", imageID, mime)
+						}
+						discarded = true
+						return nil
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !discarded || gotRange != "bytes=700-" || gotIfRange != `"resume-1"` || request != 2 {
+				t.Fatalf("discarded=%v range=%q if-range=%q requests=%d", discarded, gotRange, gotIfRange, request)
+			}
+			if !result.Found || !bytes.Equal(body.Bytes(), png) {
+				t.Fatalf("fallback result = %+v, bytes=%d", result, body.Len())
+			}
+		})
+	}
+}
+
+func TestDownloadFrontReplacesPrefixWithCompleteResponse(t *testing.T) {
+	const prefix = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
+	replacement := append(append([]byte(nil), png...), []byte("replacement")...)
+	discarded := false
+	request := 0
+	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		response := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
+		switch {
+		case req.URL.String() == officialEndpoint+"/release/"+testMBID+"/front":
+			response.StatusCode = http.StatusTemporaryRedirect
+			response.Header.Set("Location", prefix)
+		case req.URL.String() == prefix:
+			request++
+			if request == 1 {
+				response.StatusCode = http.StatusOK
+				response.Header.Set("Content-Type", "image/png")
+				response.Header.Set("ETag", `"replacement-1"`)
+				response.ContentLength = int64(len(replacement))
+				response.Body = io.NopCloser(bytes.NewReader(replacement))
+				return response, nil
+			}
+			t.Fatalf("unexpected second request: %s", req.URL)
+		default:
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		return response, nil
+	})})
+	var body bytes.Buffer
+	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &body, Options{
+		Resume: ResumeHooks{
+			Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
+				return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(replacement)), Data: png[:700]}, true, nil
+			},
+			Discard: func(context.Context, string, string) error {
+				discarded = true
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !discarded {
+		t.Fatal("superseded prefix was not discarded")
+	}
+	if !result.Found || result.Size != int64(len(replacement)) || !bytes.Equal(body.Bytes(), replacement) {
+		t.Fatalf("replacement result = %+v, bytes=%d", result, body.Len())
+	}
+}
+
+func TestDownloadFrontKeepsPrefixForSameCompleteRepresentation(t *testing.T) {
+	const prefix = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
+	discarded := false
+	client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		response := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
+		switch {
+		case req.URL.String() == officialEndpoint+"/release/"+testMBID+"/front":
+			response.StatusCode = http.StatusTemporaryRedirect
+			response.Header.Set("Location", prefix)
+		case req.URL.String() == prefix:
+			response.StatusCode = http.StatusOK
+			response.Header.Set("Content-Type", "image/png")
+			response.Header.Set("ETag", `"resume-1"`)
+			response.ContentLength = int64(len(png))
+			response.Body = &interruptedBody{reader: bytes.NewReader(png[:700]), err: io.ErrUnexpectedEOF}
+		default:
+			t.Fatalf("unexpected request: %s", req.URL)
+		}
+		return response, nil
+	})})
+	var body bytes.Buffer
+	result, err := client.DownloadFrontWithOptions(t.Context(), testMBID, &body, Options{
+		Resume: ResumeHooks{
+			Load: func(_ context.Context, imageID, mime string) (Resume, bool, error) {
+				return Resume{ImageID: imageID, MIME: mime, ETag: `"resume-1"`, Total: int64(len(png)), Data: png[:700]}, true, nil
+			},
+			Discard: func(context.Context, string, string) error {
+				discarded = true
+				return nil
+			},
+		},
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("same-representation interruption err = %v", err)
+	}
+	if discarded {
+		t.Fatal("same validator and length discarded a still-valid prefix")
+	}
+	if result.Found || result.Size != 700 || result.Total != int64(len(png)) || result.ETag != `"resume-1"` ||
+		!bytes.Equal(body.Bytes(), png[:700]) {
+		t.Fatalf("same-representation result = %+v, bytes=%d", result, body.Len())
+	}
+}
+
+type interruptedBody struct {
+	reader *bytes.Reader
+	err    error
+}
+
+func (body *interruptedBody) Read(data []byte) (int, error) {
+	count, err := body.reader.Read(data)
+	if errors.Is(err, io.EOF) {
+		return count, body.err
+	}
+	return count, err
+}
+
+func (body *interruptedBody) Close() error { return nil }
+
 func TestDownloadFrontRejectsIncompleteHTTPBody(t *testing.T) {
 	for _, tc := range []struct {
 		name string

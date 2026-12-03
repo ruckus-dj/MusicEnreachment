@@ -22,6 +22,11 @@ import (
 // usable answer yet. A definitive empty listing or missing front is not pending.
 var ErrProviderArtworkPending = errors.New("provider artwork has not finished downloading")
 
+// errProviderArtworkInvalidOriginal marks a deterministic encoding failure of a
+// fully assembled original. Unlike a cancelled decode, it makes any older
+// resumable prefix untrustworthy.
+var errProviderArtworkInvalidOriginal = errors.New("provider artwork original is invalid")
+
 type providerArtworkStore interface {
 	ReadCoverArtArchiveRelease(context.Context, string) (persistence.CoverArtArchiveRelease, error)
 	ReadCoverArtArchiveFront(context.Context, string) (persistence.CoverArtArchiveFront, error)
@@ -52,6 +57,27 @@ type providerArtworkClient interface {
 	DownloadImage(context.Context, string, string, io.Writer) (coverart.Result, error)
 }
 
+// providerArtworkOptionsClient is the durable-progress-capable client. Narrow
+// fixtures and older fakes keep implementing providerArtworkClient only.
+type providerArtworkOptionsClient interface {
+	DownloadFrontWithOptions(context.Context, string, io.Writer, coverart.Options) (coverart.Result, error)
+	DownloadImageWithOptions(context.Context, string, string, io.Writer, coverart.Options) (coverart.Result, error)
+}
+
+// providerArtworkResumeStore is optional so existing narrow store fixtures do
+// not need to implement durable progress.
+type providerArtworkResumeStore interface {
+	ReadCoverArtArchiveResume(context.Context, string, string, string) (persistence.CoverArtArchiveResume, bool, error)
+	SaveCoverArtArchiveResume(context.Context, string, persistence.CoverArtArchiveResume) error
+	DeleteCoverArtArchiveResume(context.Context, string, string) error
+	DeleteExpiredCoverArtArchiveResumes(context.Context, time.Time) error
+}
+
+const (
+	artworkResumeSaveTimeout     = 2 * time.Second
+	artworkResumeCleanupInterval = time.Hour
+)
+
 type releaseArtworkRequester interface {
 	RequestEdition(context.Context, string) error
 }
@@ -69,10 +95,14 @@ type ProviderArtwork struct {
 	acquisition *ReleaseCoverAcquisition
 	editions    releaseArtworkRequester
 	derivatives publicationCoverDerivativeEnsurer
+	releaseURLs releaseArtworkURLReader
+	appleMusic  appleMusicCoverDownloader
 	transfers   chan struct{}
 	previews    chan struct{}
 	mu          sync.Mutex
 	flights     map[string]*providerArtworkFlight
+	// resumeCleanupAt is guarded by mu and throttles expired-prefix cleanup.
+	resumeCleanupAt time.Time
 }
 
 func NewProviderArtwork(repository *persistence.LibraryRepository, client *coverart.Client, editions *ReleaseArtworkScheduler) *ProviderArtwork {
@@ -113,13 +143,17 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 	if err != nil {
 		return err
 	}
+	service.cleanupArtworkResumes(ctx)
 	return service.once(ctx, "front:"+mbid, func() error {
 		state, err := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
 		if err != nil || !shouldCheckProviderFront(state, time.Now()) {
 			return err
 		}
+		if found, err := service.ensureAppleMusicFront(ctx, mbid); found || err != nil {
+			return err
+		}
 		data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
-			return service.client.DownloadFrontWithCache(ctx, mbid, destination, func(ctx context.Context, imageID, mime string) (bool, error) {
+			return service.downloadFront(ctx, mbid, destination, func(ctx context.Context, imageID, mime string) (bool, error) {
 				err := service.store.LinkCoverArtArchiveFront(ctx, mbid, imageID, mime)
 				if errors.Is(err, persistence.ErrCoverArtArchiveImageNotFound) {
 					return false, nil
@@ -128,18 +162,27 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 			})
 		})
 		if err != nil {
+			resumeErr := service.preserveArtworkResume(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal))
 			if ctx.Err() == nil {
-				err = errors.Join(err, service.store.RecordCoverArtArchiveFrontError(ctx, mbid, "Cover Art Archive front download failed"))
+				err = errors.Join(err, resumeErr, service.store.RecordCoverArtArchiveFrontError(ctx, mbid, "Cover Art Archive front download failed"))
+			} else {
+				err = errors.Join(err, resumeErr)
 			}
 			return err
 		}
 		if !result.Found {
+			service.discardArtworkResume(ctx, mbid, result.OriginalID)
 			return service.store.MarkCoverArtArchiveFrontAbsent(ctx, mbid)
 		}
 		if result.Reused {
+			service.discardArtworkResume(ctx, mbid, result.OriginalID)
 			return nil
 		}
-		return service.store.SaveCoverArtArchiveFront(ctx, mbid, result.OriginalID, data, result.MIME)
+		if err := service.store.SaveCoverArtArchiveFront(ctx, mbid, result.OriginalID, data, result.MIME); err != nil {
+			return err
+		}
+		service.discardArtworkResume(ctx, mbid, result.OriginalID)
+		return nil
 	})
 }
 
@@ -161,6 +204,7 @@ func (service *ProviderArtwork) EnsureGallery(ctx context.Context, mbid string) 
 	if err != nil {
 		return err
 	}
+	service.cleanupArtworkResumes(ctx)
 	return service.once(ctx, "gallery:"+mbid, func() error {
 		eligible, err := service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
 		if err != nil || !eligible {
@@ -215,20 +259,24 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 			return err
 		}
 		data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
-			return service.client.DownloadImage(ctx, mbid, entry.ID, destination)
+			return service.downloadImage(ctx, mbid, entry.ID, destination)
 		})
 		if err == nil && !result.Found {
 			err = errors.New("listed artwork original is not available")
 		}
 		if err != nil {
+			resumeErr := service.preserveArtworkResume(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal))
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return errors.Join(ctx.Err(), resumeErr)
 			}
 			if writeErr := service.store.RecordCoverArtArchiveImageError(ctx, mbid, entry.ID, "Cover Art Archive original download failed"); writeErr != nil {
-				return errors.Join(err, writeErr)
+				return errors.Join(err, resumeErr, writeErr)
 			}
 			if firstFailure == nil {
 				firstFailure = fmt.Errorf("download gallery image %s: %w", entry.ID, err)
+			}
+			if resumeErr != nil {
+				firstFailure = errors.Join(firstFailure, resumeErr)
 			}
 			continue
 		}
@@ -239,6 +287,7 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 		if err := service.store.SaveCoverArtArchiveImageData(ctx, mbid, entry.ID, data, result.MIME, result.OriginalID == entry.ID); err != nil {
 			return err
 		}
+		service.discardArtworkResume(ctx, mbid, entry.ID)
 	}
 	if firstFailure != nil {
 		return firstFailure
@@ -529,6 +578,119 @@ func (service *ProviderArtwork) takeTransfer(ctx context.Context) error {
 	}
 }
 
+func (service *ProviderArtwork) downloadFront(ctx context.Context, mbid string, destination io.Writer, reuse func(context.Context, string, string) (bool, error)) (coverart.Result, error) {
+	options := service.artworkOptions(mbid)
+	options.Reuse = reuse
+	if client, ok := service.client.(providerArtworkOptionsClient); ok {
+		return client.DownloadFrontWithOptions(ctx, mbid, destination, options)
+	}
+	return service.client.DownloadFrontWithCache(ctx, mbid, destination, reuse)
+}
+
+func (service *ProviderArtwork) downloadImage(ctx context.Context, mbid, imageID string, destination io.Writer) (coverart.Result, error) {
+	options := service.artworkOptions(mbid)
+	if client, ok := service.client.(providerArtworkOptionsClient); ok {
+		return client.DownloadImageWithOptions(ctx, mbid, imageID, destination, options)
+	}
+	return service.client.DownloadImage(ctx, mbid, imageID, destination)
+}
+
+func (service *ProviderArtwork) artworkOptions(mbid string) coverart.Options {
+	store, ok := service.store.(providerArtworkResumeStore)
+	if !ok {
+		return coverart.Options{}
+	}
+	return coverart.Options{Resume: coverart.ResumeHooks{
+		Load: func(ctx context.Context, imageID, mime string) (coverart.Resume, bool, error) {
+			resume, found, err := store.ReadCoverArtArchiveResume(ctx, mbid, imageID, mime)
+			if err != nil || !found {
+				return coverart.Resume{}, found, err
+			}
+			return coverart.Resume{
+				ImageID: resume.ImageID, MIME: resume.MIME, ETag: resume.ETag,
+				Total: resume.TotalSizeBytes, Data: resume.Data,
+			}, true, nil
+		},
+		Discard: func(ctx context.Context, imageID, _ string) error {
+			return store.DeleteCoverArtArchiveResume(ctx, mbid, imageID)
+		},
+	}}
+}
+
+// preserveArtworkResume stores only a verified prefix of an exact original. It
+// uses a bounded non-cancelled context when the job itself was cancelled, so a
+// worker shutdown can still keep the bytes it already received.
+func (service *ProviderArtwork) preserveArtworkResume(ctx context.Context, mbid string, data []byte, result coverart.Result, invalidOriginal bool) error {
+	store, ok := service.store.(providerArtworkResumeStore)
+	if !ok || result.OriginalID == "" || result.MIME == "" {
+		return nil
+	}
+	if invalidOriginal {
+		// A deterministic encoding failure invalidates every earlier prefix.
+		return service.deleteArtworkResume(ctx, mbid, result.OriginalID)
+	}
+	if result.Total <= 0 || result.ETag == "" || len(data) == 0 {
+		// No usable new checkpoint. Keep any older one: changed representations
+		// and malformed 206 responses are discarded by the client.
+		return nil
+	}
+	if int64(len(data)) >= result.Total || int64(len(data)) > releaseCoverCandidateMaxBytes ||
+		result.Total > releaseCoverCandidateMaxBytes {
+		// Full or oversized bytes without deterministic validation do not prove a
+		// resumable prefix; keep the older checkpoint.
+		return nil
+	}
+	saveCtx, cancel := resumeStoreContext(ctx)
+	defer cancel()
+	if err := store.SaveCoverArtArchiveResume(saveCtx, mbid, persistence.CoverArtArchiveResume{
+		ImageID: result.OriginalID, MIME: result.MIME, ETag: result.ETag,
+		TotalSizeBytes: result.Total, Data: data,
+	}); err != nil {
+		return fmt.Errorf("preserve cover art archive resume: %w", err)
+	}
+	return nil
+}
+
+func (service *ProviderArtwork) deleteArtworkResume(ctx context.Context, mbid, imageID string) error {
+	store, ok := service.store.(providerArtworkResumeStore)
+	if !ok || imageID == "" {
+		return nil
+	}
+	deleteCtx, cancel := resumeStoreContext(ctx)
+	defer cancel()
+	if err := store.DeleteCoverArtArchiveResume(deleteCtx, mbid, imageID); err != nil {
+		return fmt.Errorf("discard cover art archive resume: %w", err)
+	}
+	return nil
+}
+
+func (service *ProviderArtwork) discardArtworkResume(ctx context.Context, mbid, imageID string) {
+	_ = service.deleteArtworkResume(ctx, mbid, imageID)
+}
+
+func (service *ProviderArtwork) cleanupArtworkResumes(ctx context.Context) {
+	store, ok := service.store.(providerArtworkResumeStore)
+	if !ok {
+		return
+	}
+	service.mu.Lock()
+	if !service.resumeCleanupAt.IsZero() && time.Since(service.resumeCleanupAt) < artworkResumeCleanupInterval {
+		service.mu.Unlock()
+		return
+	}
+	service.resumeCleanupAt = time.Now()
+	service.mu.Unlock()
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), artworkResumeSaveTimeout)
+	defer cancel()
+	_ = store.DeleteExpiredCoverArtArchiveResumes(cleanupCtx, time.Now().Add(-persistence.CoverArtArchiveResumeTTL))
+}
+
+func resumeStoreContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	// Detach unconditionally so a shutdown racing the save cannot discard the
+	// bytes already received; the bounded timeout keeps the write finite.
+	return context.WithTimeout(context.WithoutCancel(ctx), artworkResumeSaveTimeout)
+}
+
 func (service *ProviderArtwork) download(ctx context.Context, fetch func(io.Writer) (coverart.Result, error)) ([]byte, coverart.Result, error) {
 	if err := service.takeTransfer(ctx); err != nil {
 		return nil, coverart.Result{}, err
@@ -536,10 +698,10 @@ func (service *ProviderArtwork) download(ctx context.Context, fetch func(io.Writ
 	defer func() { <-service.transfers }()
 	var buffer bytes.Buffer
 	result, err := fetch(&releaseCoverCandidateWriter{writer: &buffer, remaining: releaseCoverCandidateMaxBytes})
-	if err != nil || !result.Found || result.Reused {
-		return nil, result, err
-	}
 	data := buffer.Bytes()
+	if err != nil || !result.Found || result.Reused {
+		return data, result, err
+	}
 	format, _, _, err := artwork.Inspect(data)
 	oversized := errors.Is(err, artwork.ErrDimensionsExceeded)
 	if oversized {
@@ -549,16 +711,19 @@ func (service *ProviderArtwork) download(ctx context.Context, fetch func(io.Writ
 	}
 	if err != nil && !oversized || result.MIME != "image/"+format || result.Size != int64(len(data)) ||
 		(format != "png" && format != "jpeg") {
-		return nil, coverart.Result{}, errors.New("provider artwork original has invalid image data")
+		return data, result, fmt.Errorf("%w: invalid image data", errProviderArtworkInvalidOriginal)
 	}
 	if err := artwork.ValidateEncoding(data, format); err != nil {
-		return nil, coverart.Result{}, fmt.Errorf("validate provider artwork original: %w", err)
+		return data, result, fmt.Errorf("%w: validate provider artwork original: %w", errProviderArtworkInvalidOriginal, err)
 	}
 	if !oversized {
 		// The header/envelope alone does not distinguish a truncated JPEG or
 		// corrupt compressed PNG from a usable original.
 		if _, err := releaseCoverThumbnail(ctx, data); err != nil {
-			return nil, coverart.Result{}, fmt.Errorf("decode provider artwork original: %w", err)
+			if ctx.Err() != nil {
+				return data, result, ctx.Err()
+			}
+			return data, result, fmt.Errorf("%w: decode provider artwork original: %w", errProviderArtworkInvalidOriginal, err)
 		}
 	}
 	return data, result, nil

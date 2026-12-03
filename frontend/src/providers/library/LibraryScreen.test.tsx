@@ -277,7 +277,7 @@ it("renders server summary, artist cards and preserves search and pagination in 
   await waitFor(() => expect(artistRequests).toBe(4));
 });
 
-it("binds artist photos lazily and renders real Wikimedia attribution", async () => {
+it("loads artist photos lazily without showing attribution metadata", async () => {
   window.location.hash = "#/library?view=artists";
   const requested: string[] = [];
   const imageURL = "https://upload.wikimedia.org/artist-1-thumb.jpg";
@@ -338,14 +338,11 @@ it("binds artist photos lazily and renders real Wikimedia attribution", async ()
   );
   expect(requested).toEqual([artistId]);
   expect(screen.getByText(/Cropped thumbnail/)).toBeVisible();
-  expect(screen.getByText(/Jane Doe/)).toBeVisible();
-  expect(screen.getByRole("link", { name: "CC BY-SA 4.0" })).toHaveAttribute(
-    "href",
-    licenseURL,
-  );
+  expect(screen.queryByText(/Jane Doe/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/CC BY-SA 4.0/)).not.toBeInTheDocument();
   expect(
-    screen.getByRole("link", { name: "Wikimedia Commons" }),
-  ).toHaveAttribute("href", sourceURL);
+    screen.queryByRole("link", { name: "Wikimedia Commons" }),
+  ).not.toBeInTheDocument();
 
   // The second eligible card is still lazy; an empty payload keeps its monogram.
   act(() =>

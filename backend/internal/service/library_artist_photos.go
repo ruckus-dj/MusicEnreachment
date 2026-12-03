@@ -53,6 +53,18 @@ type LibraryArtistPhoto struct {
 	Author      string  `json:"author"`
 	License     string  `json:"license"`
 	LicenseURL  *string `json:"license_url,omitempty"`
+
+	// Provider identifies the attribution source. ProviderImage carries bytes
+	// returned directly by a provider (Apple Music) until persist stores them;
+	// neither field is part of the client contract.
+	Provider      string                    `json:"-"`
+	ProviderImage *ArtistPhotoProviderImage `json:"-"`
+}
+
+// ArtistPhotoProviderImage is a transient provider-downloaded artist image.
+type ArtistPhotoProviderImage struct {
+	Data []byte
+	MIME string
 }
 
 // LibraryArtistPhotoResponse is empty when no verified photo exists. The photo
@@ -373,7 +385,7 @@ func (service *LibraryArtistPhotos) readStoredPhoto(ctx context.Context, configI
 func libraryArtistPhotoFromRecord(record persistence.LibraryArtistPhotoRecord) *LibraryArtistPhoto {
 	result := &LibraryArtistPhoto{
 		ImageURL: record.ImageURL, SourceURL: record.SourceURL,
-		Author: record.Author, License: record.License,
+		Author: record.Author, License: record.License, Provider: record.Provider,
 	}
 	if record.LicenseURL != nil {
 		value := *record.LicenseURL
@@ -496,6 +508,9 @@ func (service *LibraryArtistPhotos) load(ctx context.Context, config settings.Mu
 		}
 		return libraryArtistPhotoResult{err: err}
 	}
+	// The provider bytes belong to the durable record and must not stay in the
+	// in-memory cache or in the API projection.
+	normalized.ProviderImage = nil
 	service.cache.put(key, normalized, nil, now, libraryArtistPhotoSuccessTTL)
 	return libraryArtistPhotoResult{photo: normalized}
 }
@@ -509,11 +524,15 @@ func (service *LibraryArtistPhotos) persist(ctx context.Context, config settings
 		return nil
 	}
 	record := persistence.LibraryArtistPhotoRecord{
-		ConfigIdentity: config.Identity, ImageURL: photo.ImageURL,
+		ConfigIdentity: config.Identity, Provider: photo.Provider, ImageURL: photo.ImageURL,
 		SourceURL: photo.SourceURL, Author: photo.Author, License: photo.License,
 		LicenseURL: photo.LicenseURL,
 	}
-	if photo.OriginalURL != "" {
+	if photo.ProviderImage != nil {
+		if err := attachArtistPhotoDownloadedOriginal(ctx, photo.ProviderImage.Data, photo.ProviderImage.MIME, &record); err != nil {
+			return err
+		}
+	} else if photo.OriginalURL != "" {
 		err := service.attachArtistPhotoOriginal(ctx, photo.OriginalURL, &record)
 		if err != nil && (!errors.Is(err, ErrArtistPhotoOriginalTooLarge) ||
 			photo.ImageURL == "" || photo.ImageURL == photo.OriginalURL) {
@@ -554,6 +573,34 @@ func (service *LibraryArtistPhotos) persist(ctx context.Context, config settings
 		return err
 	}
 	photo.ImageURL = record.ImageURL
+	return nil
+}
+
+// attachArtistPhotoDownloadedOriginal stores provider-returned bytes as the
+// optional original and derives the same bounded local tile used for Commons
+// originals. Apple Music returns the image directly, so there is no URL to
+// download again.
+func attachArtistPhotoDownloadedOriginal(ctx context.Context, data []byte, mime string, record *persistence.LibraryArtistPhotoRecord) error {
+	if len(data) == 0 || len(data) > persistence.MaxLibraryArtistPhotoOriginalBytes {
+		return ErrArtistPhotoOriginalTooLarge
+	}
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	width, height, err := validateArtistPhotoImage(data, mime, persistence.MaxLibraryArtistPhotoOriginalBytes)
+	if errors.Is(err, artwork.ErrDimensionsExceeded) {
+		return ErrArtistPhotoOriginalTooLarge
+	}
+	if err != nil {
+		return fmt.Errorf("validate downloaded artist photo original: %w", err)
+	}
+	if int64(width)*int64(height) > libraryArtistPhotoOriginalPixels {
+		return ErrArtistPhotoOriginalTooLarge
+	}
+	thumbnail, err := renderArtworkThumbnail(ctx, data, libraryArtistPhotoTileDimension)
+	if err != nil {
+		return fmt.Errorf("render downloaded artist photo thumbnail: %w", err)
+	}
+	record.OriginalData, record.OriginalMIME = data, mime
+	record.Data, record.MIME = thumbnail, "image/png"
 	return nil
 }
 
@@ -631,6 +678,13 @@ func normalizedLibraryArtistPhoto(photo *LibraryArtistPhoto) *LibraryArtistPhoto
 	result.SourceURL = strings.TrimSpace(result.SourceURL)
 	result.Author = strings.TrimSpace(result.Author)
 	result.License = strings.TrimSpace(result.License)
+	result.Provider = strings.TrimSpace(result.Provider)
+	if result.ProviderImage != nil {
+		result.ProviderImage = &ArtistPhotoProviderImage{
+			Data: result.ProviderImage.Data,
+			MIME: strings.ToLower(strings.TrimSpace(result.ProviderImage.MIME)),
+		}
+	}
 	if result.LicenseURL != nil {
 		value := strings.TrimSpace(*result.LicenseURL)
 		result.LicenseURL = &value

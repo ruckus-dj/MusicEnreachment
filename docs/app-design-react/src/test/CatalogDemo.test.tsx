@@ -61,7 +61,7 @@ it("opens Incoming from the root when the fixture has registered sources", () =>
   expect(window.location.hash).toBe("#/incoming-groups");
 });
 
-it("shows credited sample portraits and a fallback in the artist gallery", () => {
+it("shows sample portraits and a fallback in the artist gallery", () => {
   window.history.replaceState(null, "", "#/library?view=artists");
   render(<CatalogDemo />);
 
@@ -74,9 +74,6 @@ it("shows credited sample portraits and a fallback in the artist gallery", () =>
   if (!image) throw new Error("Missing demo portrait");
   expect(image).toHaveAttribute("src", expect.stringMatching(/nina\.webp$/));
   expect(within(mira).getByText(/Демо-фото: Нина Симон/)).toBeVisible();
-  expect(
-    within(mira).getByRole("link", { name: "Wikimedia Commons" }),
-  ).toHaveAttribute("href", expect.stringContaining("File:Nina_Simone"));
   expect(arden.querySelector("img")).toHaveAttribute(
     "src",
     expect.stringMatching(/monk\.webp$/),
@@ -313,9 +310,6 @@ it("shows the demo portrait and the exact edition cover on the artist page", () 
     container.querySelector('a[href^="https://musicbrainz.org/artist/"]'),
   ).toBeVisible();
   expect(screen.getByText(/Демо-фото: Нина Симон/)).toBeVisible();
-  expect(
-    screen.getByRole("link", { name: "Wikimedia Commons" }),
-  ).toHaveAttribute("href", expect.stringContaining("File:Nina_Simone"));
   const portrait = container.querySelector('img[src$="/nina.webp"]');
   if (!portrait) throw new Error("Missing artist portrait");
   expect(portrait).toBeVisible();

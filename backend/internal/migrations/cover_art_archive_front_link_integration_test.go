@@ -157,7 +157,11 @@ func TestCoverArtArchiveFrontLinkMigrationPreservesAndRestoresBytesPostgreSQL(t 
 	if err != nil {
 		t.Fatalf("roll back front link migration: %v", err)
 	}
-	assertMigrationGroup(t, group, []string{coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration, publicationPreparedCandidateMigration}, "rolled back front link")
+	assertMigrationGroup(t, group, []string{
+		coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
+		coverArtArchiveResumeMigration,
+		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration,
+	}, "rolled back front link")
 
 	var restored []byte
 	var restoredMIME *string
@@ -185,5 +189,8 @@ func TestCoverArtArchiveFrontLinkMigrationPreservesAndRestoresBytesPostgreSQL(t 
 	}
 	if removedColumns != 0 {
 		t.Fatalf("rollback left %d provenance columns behind", removedColumns)
+	}
+	if relationName(t, db, "cover_art_archive_resume") != nil {
+		t.Fatal("rollback left the CAA resume table behind")
 	}
 }

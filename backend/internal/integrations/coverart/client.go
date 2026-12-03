@@ -27,6 +27,10 @@ const (
 	maxReleaseListingBytes = 1 << 20
 	// maxReleaseImages bounds the number of entries considered from one listing.
 	maxReleaseImages = 500
+	// maxOriginalBytes matches the application's existing inbound original
+	// bound. It keeps a hostile Content-Range total from turning a resume into an
+	// unbounded allocation.
+	maxOriginalBytes = 64 << 20
 )
 
 // Client downloads release cover-art listings and original images for validated
@@ -56,7 +60,34 @@ type Result struct {
 	Size       int64
 	SHA256     string
 	OriginalID string // Set only if a canonical redirect proves the original's identity.
+	ETag       string // Set from a strong response validator when one is present.
+	Total      int64  // Complete original size when a response or resume proves it.
 	Reused     bool   // No image bytes were written.
+}
+
+// Resume is a verified prefix of one canonical archive.org original. It is only
+// valid for the exact image identity and MIME named by its callbacks.
+type Resume struct {
+	ImageID string
+	MIME    string
+	ETag    string
+	Total   int64
+	Data    []byte
+}
+
+// ResumeHooks expose durable progress to the caller. Load returns a previously
+// verified prefix for the exact image and MIME. Discard removes a prefix that
+// the provider has just superseded or contradicted.
+type ResumeHooks struct {
+	Load    func(context.Context, string, string) (Resume, bool, error)
+	Discard func(context.Context, string, string) error
+}
+
+// Options carries optional cache and resume behavior. Zero value means a plain
+// download with no cache lookup and no durable progress.
+type Options struct {
+	Reuse  func(context.Context, string, string) (bool, error)
+	Resume ResumeHooks
 }
 
 type releaseListing struct {
@@ -212,10 +243,17 @@ func (c *Client) DownloadFrontWithCache(
 	destination io.Writer,
 	reuse func(ctx context.Context, imageID, mime string) (bool, error),
 ) (Result, error) {
+	return c.DownloadFrontWithOptions(ctx, releaseUUID, destination, Options{Reuse: reuse})
+}
+
+// DownloadFrontWithOptions is DownloadFrontWithCache with optional durable
+// progress. A reused cached original wins over resume; otherwise the exact
+// canonical original may continue from a previously verified prefix.
+func (c *Client) DownloadFrontWithOptions(ctx context.Context, releaseUUID string, destination io.Writer, options Options) (Result, error) {
 	if !validUUID(releaseUUID) {
 		return Result{}, errors.New("invalid cover art release UUID")
 	}
-	return c.download(ctx, strings.ToLower(releaseUUID), "front", destination, reuse)
+	return c.download(ctx, strings.ToLower(releaseUUID), "front", destination, options)
 }
 
 // DownloadImage writes the original PNG/JPEG bytes for one validated numeric
@@ -223,6 +261,12 @@ func (c *Client) DownloadFrontWithCache(
 // path is requested; callers cannot supply a URL. On any error the destination
 // may contain partial bytes and must be discarded by the caller.
 func (c *Client) DownloadImage(ctx context.Context, releaseMBID, imageID string, destination io.Writer) (Result, error) {
+	return c.DownloadImageWithOptions(ctx, releaseMBID, imageID, destination, Options{})
+}
+
+// DownloadImageWithOptions is DownloadImage with optional durable progress for
+// the exact canonical original.
+func (c *Client) DownloadImageWithOptions(ctx context.Context, releaseMBID, imageID string, destination io.Writer, options Options) (Result, error) {
 	if !validUUID(releaseMBID) {
 		return Result{}, errors.New("invalid cover art release UUID")
 	}
@@ -230,14 +274,16 @@ func (c *Client) DownloadImage(ctx context.Context, releaseMBID, imageID string,
 	if !ok {
 		return Result{}, errors.New("invalid cover art image ID")
 	}
-	return c.download(ctx, strings.ToLower(releaseMBID), id, destination, nil)
+	return c.download(ctx, strings.ToLower(releaseMBID), id, destination, options)
 }
+
+var errResumeRejected = errors.New("cover art resume was rejected")
 
 func (c *Client) download(
 	ctx context.Context,
 	mbid, name string,
 	destination io.Writer,
-	reuse func(context.Context, string, string) (bool, error),
+	options Options,
 ) (Result, error) {
 	if destination == nil {
 		return Result{}, errors.New("cover art destination is unavailable")
@@ -250,6 +296,23 @@ func (c *Client) download(
 		defer cancel()
 		client.Timeout = 0
 	}
+	result, err := c.downloadAttempt(ctx, &client, mbid, name, destination, options, true)
+	if errors.Is(err, errResumeRejected) {
+		// A malformed 206 must never be stitched onto the saved prefix. Drop it
+		// and give the provider one unconditional chance to return a full 200.
+		return c.downloadAttempt(ctx, &client, mbid, name, destination, options, false)
+	}
+	return result, err
+}
+
+func (c *Client) downloadAttempt(
+	ctx context.Context,
+	client *http.Client,
+	mbid, name string,
+	destination io.Writer,
+	options Options,
+	allowResume bool,
+) (Result, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/release/"+mbid+"/"+name, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -258,9 +321,15 @@ func (c *Client) download(
 		return Result{}, errors.New("create cover art request")
 	}
 	request.Header.Set("Accept", "image/png, image/jpeg")
+	if options.Resume.Load != nil {
+		// Range offsets and Content-Length describe the identity-coded bytes.
+		// Disable transparent compression in the opt-in resume path.
+		request.Header.Set("Accept-Encoding", "identity")
+	}
 	var originalID, originalMIME string
 	var reused bool
-	var reuseErr error
+	var reuseErr, resumeErr error
+	var resume *Resume
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if err := c.httpClient.CheckRedirect(next, via); err != nil {
 			return err
@@ -270,6 +339,14 @@ func (c *Client) download(
 		if len(via) > 1 {
 			if originalID != "" && !sameArchiveOriginal(next.URL, mbid, originalID, originalMIME) {
 				originalID, originalMIME = "", ""
+				resume = nil
+				next.Header.Del("Range")
+				next.Header.Del("If-Range")
+			} else if resume != nil {
+				// Go rebuilds each redirect from the initial request headers, so
+				// the Range and If-Range set on the previous hop must be repeated.
+				next.Header.Set("Range", fmt.Sprintf("bytes=%d-", len(resume.Data)))
+				next.Header.Set("If-Range", resume.ETag)
 			}
 			return nil
 		}
@@ -281,10 +358,29 @@ func (c *Client) download(
 			return nil
 		}
 		originalID, originalMIME = id, mime
-		if reuse != nil {
-			reused, reuseErr = reuse(ctx, id, mime)
+		if options.Reuse != nil {
+			reused, reuseErr = options.Reuse(ctx, id, mime)
 			if reuseErr != nil || reused {
 				return http.ErrUseLastResponse
+			}
+		}
+		if allowResume && options.Resume.Load != nil {
+			loaded, found, err := options.Resume.Load(ctx, id, mime)
+			if err != nil {
+				resumeErr = err
+				return http.ErrUseLastResponse
+			}
+			if found {
+				if !validResume(loaded, id, mime) {
+					if discardErr := discardResume(ctx, options, id, mime); discardErr != nil {
+						resumeErr = discardErr
+						return http.ErrUseLastResponse
+					}
+				} else {
+					resume = &loaded
+					next.Header.Set("Range", fmt.Sprintf("bytes=%d-", len(loaded.Data)))
+					next.Header.Set("If-Range", loaded.ETag)
+				}
 			}
 		}
 		return nil
@@ -297,6 +393,9 @@ func (c *Client) download(
 		return Result{}, errors.New("cover art request failed")
 	}
 	defer func() { _ = response.Body.Close() }()
+	if resumeErr != nil {
+		return Result{}, fmt.Errorf("load cover art resume: %w", resumeErr)
+	}
 	if reuseErr != nil {
 		return Result{}, fmt.Errorf("reuse cover art original: %w", reuseErr)
 	}
@@ -309,34 +408,251 @@ func (c *Client) download(
 		}
 		return Result{Found: false}, nil
 	}
-	if response.StatusCode != http.StatusOK {
+	switch response.StatusCode {
+	case http.StatusOK:
+		if resume != nil && !sameCompleteRepresentation(response, *resume) {
+			// A different 200 supersedes the stored representation. Never prepend
+			// the old prefix to bytes the provider has just declared as the whole
+			// file. A 200 carrying the same strong validator and length keeps the
+			// older prefix until the new body actually commits.
+			_ = discardResume(ctx, options, resume.ImageID, resume.MIME)
+		}
+		return c.finishCompleteResponse(ctx, destination, response, originalID, originalMIME)
+	case http.StatusPartialContent:
+		if resume == nil || !allowResume {
+			return Result{}, errors.New("cover art provider returned an unrequested partial response")
+		}
+		result, err := c.finishResumedResponse(ctx, destination, response, *resume, originalID, originalMIME)
+		if errors.Is(err, errResumeRejected) {
+			_ = discardResume(ctx, options, resume.ImageID, resume.MIME)
+		}
+		return result, err
+	case http.StatusRequestedRangeNotSatisfiable:
+		if resume != nil && allowResume {
+			_ = discardResume(ctx, options, resume.ImageID, resume.MIME)
+			return Result{}, errResumeRejected
+		}
+		return Result{}, fmt.Errorf("cover art provider returned status %d", response.StatusCode)
+	default:
 		return Result{}, fmt.Errorf("cover art provider returned status %d", response.StatusCode)
 	}
+}
+
+func (c *Client) finishCompleteResponse(ctx context.Context, destination io.Writer, response *http.Response, originalID, originalMIME string) (Result, error) {
 	mime := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
+	etag, total := resumableCompleteMetadata(response)
 	if mime != "image/png" && mime != "image/jpeg" {
-		return Result{}, errors.New("cover art provider returned unsupported MIME type")
+		return Result{MIME: mime, OriginalID: originalID, ETag: etag, Total: total}, errors.New("cover art provider returned unsupported MIME type")
+	}
+	if mime != originalMIME {
+		originalID = ""
+	}
+	partial := func(size int64) Result {
+		return Result{MIME: mime, Size: size, OriginalID: originalID, ETag: etag, Total: total}
 	}
 	// Inspect a small prefix before writing anything; the bytes are then streamed
 	// unchanged. No image pixel buffer or unbounded in-memory response is created.
 	prefix, readErr := io.ReadAll(io.LimitReader(response.Body, 512))
 	if readErr != nil {
-		return Result{}, coverReadError(ctx, readErr)
+		if http.DetectContentType(prefix) == mime && validImagePrefix(mime, prefix) {
+			// The connection can fail before the 512-byte sniff window closes.
+			// Keep an already valid header instead of discarding the whole prefix.
+			written, writeErr := io.Copy(destination, bytes.NewReader(prefix))
+			if writeErr != nil {
+				return partial(written), coverReadError(ctx, writeErr)
+			}
+			return partial(written), coverReadError(ctx, readErr)
+		}
+		return partial(0), coverReadError(ctx, readErr)
 	}
 	if sniffed := http.DetectContentType(prefix); sniffed != mime || !validImagePrefix(mime, prefix) {
-		return Result{}, errors.New("cover art original is not a supported image")
+		return partial(0), errors.New("cover art original is not a supported image")
 	}
 	hash := sha256.New()
 	count, err := copyTo(ctx, destination, hash, prefix, response.Body)
 	if err != nil {
-		return Result{}, err
+		return partial(count), err
 	}
 	if err := ctx.Err(); err != nil {
-		return Result{}, err
+		return partial(count), err
 	}
-	if mime != originalMIME {
-		originalID = ""
+	if total > 0 && count != total {
+		return partial(count), fmt.Errorf("cover art original body ended at %d of %d bytes", count, total)
 	}
-	return Result{Found: true, MIME: mime, Size: count, SHA256: hex.EncodeToString(hash.Sum(nil)), OriginalID: originalID}, nil
+	if count > maxOriginalBytes {
+		return partial(count), errors.New("cover art original is too large")
+	}
+	return Result{
+		Found: true, MIME: mime, Size: count, SHA256: hex.EncodeToString(hash.Sum(nil)),
+		OriginalID: originalID, ETag: etag, Total: total,
+	}, nil
+}
+
+func (c *Client) finishResumedResponse(ctx context.Context, destination io.Writer, response *http.Response, resume Resume, originalID, originalMIME string) (Result, error) {
+	partial := func(size int64) Result {
+		return Result{MIME: resume.MIME, Size: size, OriginalID: resume.ImageID, ETag: resume.ETag, Total: resume.Total}
+	}
+	mime := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
+	if mime != resume.MIME || mime != originalMIME || originalID != resume.ImageID {
+		return partial(0), errResumeRejected
+	}
+	if encoding := response.Header.Get("Content-Encoding"); response.Uncompressed ||
+		(encoding != "" && !strings.EqualFold(encoding, "identity")) {
+		// Content-Range describes the encoded representation; a transparently
+		// decoded body cannot be appended to the stored prefix.
+		return partial(0), errResumeRejected
+	}
+	etag, ok := strongETagValue(response.Header.Get("ETag"))
+	if !ok || etag != resume.ETag {
+		return partial(0), errResumeRejected
+	}
+	start, end, total, ok := parseContentRange(response.Header.Get("Content-Range"))
+	if !ok || start != int64(len(resume.Data)) || end != resume.Total-1 || total != resume.Total {
+		return partial(0), errResumeRejected
+	}
+	expected := total - start
+	if expected <= 0 || total > maxOriginalBytes {
+		return partial(0), errResumeRejected
+	}
+	if response.ContentLength > 0 && response.ContentLength != expected {
+		return partial(0), errResumeRejected
+	}
+	hash := sha256.New()
+	count, err := copyTo(ctx, destination, hash, resume.Data, io.LimitReader(response.Body, expected+1))
+	if err != nil {
+		return partial(count), err
+	}
+	if err := ctx.Err(); err != nil {
+		return partial(count), err
+	}
+	if count != total {
+		return partial(count), fmt.Errorf("cover art resumed body ended at %d of %d bytes", count, total)
+	}
+	return Result{
+		Found: true, MIME: resume.MIME, Size: count, SHA256: hex.EncodeToString(hash.Sum(nil)),
+		OriginalID: resume.ImageID, ETag: resume.ETag, Total: total,
+	}, nil
+}
+
+func validResume(resume Resume, imageID, mime string) bool {
+	if resume.ImageID != imageID || resume.MIME != mime || len(resume.Data) == 0 ||
+		resume.Total <= int64(len(resume.Data)) || resume.Total > maxOriginalBytes {
+		return false
+	}
+	_, ok := strongETagValue(resume.ETag)
+	return ok
+}
+
+func discardResume(ctx context.Context, options Options, imageID, mime string) error {
+	if options.Resume.Discard == nil {
+		return nil
+	}
+	return options.Resume.Discard(ctx, imageID, mime)
+}
+
+func responseTotal(response *http.Response) int64 {
+	if response == nil || response.ContentLength <= 0 || response.ContentLength > maxOriginalBytes {
+		return 0
+	}
+	return response.ContentLength
+}
+
+// resumableCompleteMetadata reports whether a 200 response describes an
+// uncompressed, self-consistent original whose strong validator and length may
+// label a prefix as resumable. Compressed or ambiguous bodies return no
+// metadata so service code never persists a prefix that cannot be ranged.
+func resumableCompleteMetadata(response *http.Response) (etag string, total int64) {
+	if response == nil || response.Uncompressed {
+		return "", 0
+	}
+	if encoding := response.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		return "", 0
+	}
+	if response.Header.Get("Content-Range") != "" {
+		return "", 0
+	}
+	total = responseTotal(response)
+	if total <= 0 {
+		return "", 0
+	}
+	return strongETag(response.Header.Get("ETag")), total
+}
+
+func sameCompleteRepresentation(response *http.Response, resume Resume) bool {
+	etag, total := resumableCompleteMetadata(response)
+	if etag == "" || etag != resume.ETag {
+		return false
+	}
+	// A strong ETag already names the representation. When the response omits a
+	// length, keep the older prefix rather than discarding still-valid progress.
+	return total == 0 || total == resume.Total
+}
+
+func strongETag(value string) string {
+	etag, ok := strongETagValue(value)
+	if !ok {
+		return ""
+	}
+	return etag
+}
+
+func strongETagValue(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if len(value) < 3 || len(value) > 252 || value[0] != '"' || value[len(value)-1] != '"' {
+		return "", false
+	}
+	for index := 1; index < len(value)-1; index++ {
+		char := value[index]
+		if char < 0x21 || char == 0x7f || char == '"' {
+			return "", false
+		}
+	}
+	return value, true
+}
+
+// parseContentRange accepts exactly one complete byte range: bytes N-M/T.
+func parseContentRange(value string) (start, end, total int64, ok bool) {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(value), "bytes ")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	rangePart, totalPart, ok := strings.Cut(rest, "/")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	startPart, endPart, ok := strings.Cut(rangePart, "-")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	start, ok = canonicalDecimal(startPart)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	end, ok = canonicalDecimal(endPart)
+	if !ok {
+		return 0, 0, 0, false
+	}
+	total, ok = canonicalDecimal(totalPart)
+	if !ok || start > end || total <= end || total > maxOriginalBytes {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
+}
+
+func canonicalDecimal(value string) (int64, bool) {
+	if value == "" {
+		return 0, false
+	}
+	for _, char := range value {
+		if char < '0' || char > '9' {
+			return 0, false
+		}
+	}
+	number, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || strconv.FormatInt(number, 10) != value {
+		return 0, false
+	}
+	return number, true
 }
 
 // CAA's exact release redirect names the same immutable Archive.org file as

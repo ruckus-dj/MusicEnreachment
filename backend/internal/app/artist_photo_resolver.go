@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artistphoto"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -17,8 +18,15 @@ type libraryArtistPhotoResolver struct {
 	resolver *artistphoto.Resolver
 }
 
-func newLibraryArtistPhotoResolver() service.ArtistPhotoResolver {
-	return libraryArtistPhotoResolver{resolver: artistphoto.NewResolver(nil)}
+// newLibraryArtistPhotoResolver uses the shared Apple Music client so artist
+// portraits and release artwork obey the same transport. Pass nil to keep the
+// Wikimedia-only behavior.
+func newLibraryArtistPhotoResolver(appleMusic *applemusic.Client) service.ArtistPhotoResolver {
+	resolver := artistphoto.NewResolver(nil)
+	if appleMusic != nil {
+		resolver = resolver.WithAppleMusic(appleMusic)
+	}
+	return libraryArtistPhotoResolver{resolver: resolver}
 }
 
 func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, provider *musicbrainz.Provider, mbid string) (*service.LibraryArtistPhoto, error) {
@@ -28,7 +36,13 @@ func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, provider 
 	}
 	result := &service.LibraryArtistPhoto{
 		ImageURL: photo.ImageURL, OriginalURL: photo.OriginalURL, SourceURL: photo.SourceURL,
-		Author: photo.Author, License: photo.License,
+		Author: photo.Author, License: photo.License, Provider: photo.Provider,
+	}
+	if photo.DownloadedImage != nil {
+		result.ProviderImage = &service.ArtistPhotoProviderImage{
+			Data: append([]byte(nil), photo.DownloadedImage.Data...),
+			MIME: photo.DownloadedImage.MIME,
+		}
 	}
 	if licenseURL := strings.TrimSpace(photo.LicenseURL); licenseURL != "" {
 		result.LicenseURL = &licenseURL

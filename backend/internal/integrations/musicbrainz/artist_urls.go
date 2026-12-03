@@ -12,11 +12,15 @@ import (
 // UserAgent is the application contact string shared by metadata providers.
 const UserAgent = providerUserAgent
 
-// ArtistURLRelation is one URL relationship attached to a MusicBrainz artist.
-type ArtistURLRelation struct {
-	Type string
-	URL  string
+// URLRelation is an outgoing URL relationship on an exact MusicBrainz entity.
+type URLRelation struct {
+	Type  string
+	URL   string
+	Ended bool
 }
+
+// ArtistURLRelation is one URL relationship attached to a MusicBrainz artist.
+type ArtistURLRelation = URLRelation
 
 // LookupArtistURLRelations returns the URL relationships for exactly id. It
 // uses the provider's configured endpoint and governed transport, so the
@@ -38,8 +42,33 @@ func (p *Provider) LookupArtistURLRelations(ctx context.Context, id string) ([]A
 	if !strings.EqualFold(string(artist.ID), id) || strings.TrimSpace(artist.Name) == "" {
 		return nil, errors.New("invalid musicbrainz artist lookup response")
 	}
-	relations := make([]ArtistURLRelation, 0, len(artist.Relations))
-	for _, relation := range artist.Relations {
+	return projectURLRelations(artist.Relations), nil
+}
+
+// LookupReleaseURLRelations returns relationships on the exact edition,
+// without expanding relationships on its release group.
+func (p *Provider) LookupReleaseURLRelations(ctx context.Context, id string) ([]URLRelation, error) {
+	if !validMBID(id) {
+		return nil, errors.New("invalid musicbrainz release id")
+	}
+	ctx, cancel, collector := p.callContext(ctx)
+	defer cancel()
+	release, err := p.client.LookupRelease(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{"url-rels"}})
+	if err != nil {
+		return nil, safeProviderError(ctx, err)
+	}
+	if err := validateCapturedResponse(collector); err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(string(release.ID), id) || strings.TrimSpace(release.Title) == "" {
+		return nil, errors.New("invalid musicbrainz release lookup response")
+	}
+	return projectURLRelations(release.Relations), nil
+}
+
+func projectURLRelations(input mb.RelationList) []URLRelation {
+	relations := make([]URLRelation, 0, len(input))
+	for _, relation := range input {
 		if relation.URL == nil {
 			continue
 		}
@@ -47,7 +76,7 @@ func (p *Provider) LookupArtistURLRelations(ctx context.Context, id string) ([]A
 		if resource == "" {
 			continue
 		}
-		relations = append(relations, ArtistURLRelation{Type: strings.TrimSpace(relation.Type), URL: resource})
+		relations = append(relations, URLRelation{Type: strings.TrimSpace(relation.Type), URL: resource, Ended: relation.HasEnded})
 	}
-	return relations, nil
+	return relations
 }

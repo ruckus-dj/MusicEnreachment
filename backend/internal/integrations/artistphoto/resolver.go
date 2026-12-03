@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
 
@@ -34,6 +36,24 @@ const (
 	maxExplicitCandidates = 2
 	maxWikidataCandidates = 2
 	maxAttributionRunes   = 512
+
+	// Apple Music is preferred when the exact artist has a direct, live page
+	// relationship. The candidate cap keeps a malformed relationship set from
+	// multiplying outbound downloads.
+	maxAppleMusicCandidates = 2
+	// appleMusicArtistTimeout bounds one Apple attempt inside the service's
+	// 15-second resolution budget so Commons still has time to answer.
+	appleMusicArtistTimeout = 5 * time.Second
+	// maxArtistPhotoPixels mirrors the service persistence cap so a hostile
+	// header cannot force a large decode before the photo is rejected.
+	maxArtistPhotoPixels = 36_000_000
+)
+
+// Photo provider identities stored with the attribution. Wikimedia Commons
+// remains the fallback; Apple Music only contributes the image and its page URL.
+const (
+	PhotoProviderWikimediaCommons = "wikimedia_commons"
+	PhotoProviderAppleMusic       = "apple_music"
 )
 
 var rasterMIMEs = map[string]bool{
@@ -65,26 +85,49 @@ var rasterExtensions = map[string]bool{
 
 // Photo is the resolved, client-safe photograph attribution. ImageURL is the
 // bounded thumbnail when a valid one is reported and otherwise the bounded
-// original; it and SourceURL are always HTTPS URLs on fixed Wikimedia hosts.
-// OriginalURL, when present, is a validated HTTPS upload.wikimedia.org
-// original and is kept internal for full-resolution acquisition. Author and
-// License contain plain text only.
+// original; it and SourceURL are always HTTPS URLs on a validated provider
+// host. OriginalURL, when present, is a validated HTTPS Wikimedia original and
+// is kept internal for full-resolution acquisition. Author and License contain
+// plain text only.
+//
+// Provider identifies who supplied the photo. DownloadedImage carries bytes
+// that a provider returned directly (Apple Music); the service persists them
+// and never serializes them through the API.
 type Photo struct {
-	ImageURL    string `json:"image_url"`
-	OriginalURL string `json:"-"`
-	SourceURL   string `json:"source_url"`
-	Author      string `json:"author"`
-	License     string `json:"license"`
-	LicenseURL  string `json:"license_url,omitempty"`
+	ImageURL        string           `json:"image_url"`
+	OriginalURL     string           `json:"-"`
+	SourceURL       string           `json:"source_url"`
+	Author          string           `json:"author"`
+	License         string           `json:"license"`
+	LicenseURL      string           `json:"license_url,omitempty"`
+	Provider        string           `json:"-"`
+	DownloadedImage *DownloadedImage `json:"-"`
 }
 
-// Resolver resolves exact MusicBrainz artist IDs to Commons photographs. It
+// DownloadedImage is an already-fetched provider image together with its
+// declared media type.
+type DownloadedImage struct {
+	Data []byte
+	MIME string
+}
+
+// AppleMusicArtistDownloader fetches the artist portrait behind an exact Apple
+// Music artist page URL. Implementations may not search by name or follow an
+// unrelated page.
+type AppleMusicArtistDownloader interface {
+	DownloadArtist(context.Context, string) (applemusic.Image, error)
+}
+
+// Resolver resolves exact MusicBrainz artist IDs to provider photographs. It
 // performs no caching; callers own any cache or persistence layer.
 type Resolver struct {
 	client           *http.Client
 	commonsEndpoint  string
 	wikidataEndpoint string
 	testHosts        map[string]bool
+	appleMusic       AppleMusicArtistDownloader
+	// appleMusicTimeout is a field so tests can shorten the bounded attempt.
+	appleMusicTimeout time.Duration
 }
 
 // NewResolver builds a resolver from the caller's HTTP client. The client is
@@ -94,6 +137,13 @@ func NewResolver(client *http.Client) *Resolver {
 	return newResolver(client, commonsAPIEndpoint, wikidataAPIEndpoint)
 }
 
+// WithAppleMusic enables the Apple Music priority path. A nil downloader keeps
+// the existing Wikimedia-only behavior.
+func (r *Resolver) WithAppleMusic(downloader AppleMusicArtistDownloader) *Resolver {
+	r.appleMusic = downloader
+	return r
+}
+
 func newResolver(client *http.Client, commonsEndpoint, wikidataEndpoint string, testHosts ...string) *Resolver {
 	if client == nil {
 		client = &http.Client{}
@@ -101,10 +151,11 @@ func newResolver(client *http.Client, commonsEndpoint, wikidataEndpoint string, 
 	clone := *client
 	clone.Timeout = requestTimeout
 	resolver := &Resolver{
-		client:           &clone,
-		commonsEndpoint:  commonsEndpoint,
-		wikidataEndpoint: wikidataEndpoint,
-		testHosts:        make(map[string]bool, len(testHosts)),
+		client:            &clone,
+		commonsEndpoint:   commonsEndpoint,
+		wikidataEndpoint:  wikidataEndpoint,
+		testHosts:         make(map[string]bool, len(testHosts)),
+		appleMusicTimeout: appleMusicArtistTimeout,
 	}
 	for _, host := range testHosts {
 		resolver.testHosts[strings.ToLower(host)] = true
@@ -122,10 +173,9 @@ func newResolver(client *http.Client, commonsEndpoint, wikidataEndpoint string, 
 	return resolver
 }
 
-// Resolve returns the photo for an exact MusicBrainz artist MBID. An explicit
-// Commons image relationship wins; otherwise the artist's Wikidata entity is
-// consulted for P18, preferring preferred-rank values before normal values.
-// It returns nil, nil when no acceptable photo exists.
+// Resolve returns the photo for an exact MusicBrainz artist MBID. It looks up
+// the artist's URL relationships once and delegates to ResolveRelations so a
+// failed Apple Music attempt can fall back to Commons without a second lookup.
 func (r *Resolver) Resolve(ctx context.Context, provider *musicbrainz.Provider, mbid string) (*Photo, error) {
 	if provider == nil {
 		return nil, errors.New("artist photo provider is unavailable")
@@ -134,6 +184,21 @@ func (r *Resolver) Resolve(ctx context.Context, provider *musicbrainz.Provider, 
 	if err != nil {
 		return nil, err
 	}
+	return r.ResolveRelations(ctx, relations)
+}
+
+// ResolveRelations applies the provider precedence to already-fetched exact
+// artist URL relationships. A live direct Apple Music artist page is preferred;
+// any missing or unusable Apple result falls back to the existing Commons path.
+// It returns nil, nil when no acceptable photo exists.
+func (r *Resolver) ResolveRelations(ctx context.Context, relations []musicbrainz.ArtistURLRelation) (*Photo, error) {
+	if photo := r.appleMusicPhoto(ctx, relations); photo != nil {
+		return photo, nil
+	}
+	return r.wikimediaPhoto(ctx, relations)
+}
+
+func (r *Resolver) wikimediaPhoto(ctx context.Context, relations []musicbrainz.ArtistURLRelation) (*Photo, error) {
 	var fileTitles []string
 	wikidataID := ""
 	for _, relation := range relations {
@@ -182,6 +247,104 @@ func (r *Resolver) Resolve(ctx context.Context, provider *musicbrainz.Provider, 
 		}
 	}
 	return nil, nil
+}
+
+// appleMusicPhoto tries only exact, direct, live artist page relationships.
+// Ended relationships are ignored, matching the exact release artwork rule.
+// The attempt gets its own short deadline so an unresponsive Apple page cannot
+// consume the Commons fallback's share of the resolution budget. Every failure
+// is deliberately treated as absence so Wikimedia remains available.
+func (r *Resolver) appleMusicPhoto(ctx context.Context, relations []musicbrainz.ArtistURLRelation) *Photo {
+	if r.appleMusic == nil {
+		return nil
+	}
+	candidates := appleMusicArtistURLs(relations)
+	if len(candidates) == 0 {
+		return nil
+	}
+	timeout := r.appleMusicTimeout
+	if timeout <= 0 {
+		timeout = appleMusicArtistTimeout
+	}
+	appleCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for _, pageURL := range candidates {
+		image, err := r.appleMusic.DownloadArtist(appleCtx, pageURL)
+		if err != nil {
+			if appleCtx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+		photo, err := appleMusicArtistPhoto(pageURL, image)
+		if err != nil {
+			continue
+		}
+		return photo
+	}
+	return nil
+}
+
+func appleMusicArtistURLs(relations []musicbrainz.ArtistURLRelation) []string {
+	candidates := make([]string, 0, maxAppleMusicCandidates)
+	for _, relation := range relations {
+		if relation.Ended {
+			continue
+		}
+		pageURL, ok := appleMusicArtistURL(relation.URL)
+		if !ok {
+			continue
+		}
+		duplicate := false
+		for _, existing := range candidates {
+			if existing == pageURL {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			candidates = append(candidates, pageURL)
+		}
+		if len(candidates) >= maxAppleMusicCandidates {
+			break
+		}
+	}
+	return candidates
+}
+
+func appleMusicArtistPhoto(pageURL string, image applemusic.Image) (*Photo, error) {
+	if len(image.Data) == 0 || len(image.Data) > MaxOriginalBytes {
+		return nil, errors.New("apple music artist image exceeds the size limit")
+	}
+	mime := strings.ToLower(strings.TrimSpace(strings.Split(image.MIME, ";")[0]))
+	if !downloadableMIMEs[mime] {
+		return nil, errors.New("apple music artist image has an unsupported content type")
+	}
+	format, width, height, err := artwork.Inspect(image.Data)
+	if err != nil || mime != "image/"+format {
+		return nil, errors.New("apple music artist image is invalid")
+	}
+	if width*height > maxArtistPhotoPixels {
+		return nil, errors.New("apple music artist image is too large")
+	}
+	if err := artwork.ValidateEncoding(image.Data, format); err != nil {
+		return nil, errors.New("apple music artist image is invalid")
+	}
+	// Image.SourceURL identifies the CDN artwork rendition, not the artist page.
+	// Provenance stays the exact normalized MusicBrainz relationship page.
+	return &Photo{
+		ImageURL: pageURL, SourceURL: pageURL,
+		Provider: PhotoProviderAppleMusic,
+		DownloadedImage: &DownloadedImage{
+			Data: append([]byte(nil), image.Data...), MIME: mime,
+		},
+	}, nil
+}
+
+// appleMusicArtistURL accepts only a canonical direct artist page on the public
+// Apple Music host. Album, playlist and arbitrary redirect URLs never qualify.
+func appleMusicArtistURL(raw string) (string, bool) {
+	return applemusic.NormalizeArtistURL(raw)
 }
 
 // Image is one bounded provider image with its declared media type. Bytes are

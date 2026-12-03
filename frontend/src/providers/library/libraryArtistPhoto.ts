@@ -20,13 +20,7 @@ export async function fetchLibraryArtistPhoto(
     if (response.status !== 200) return null;
     const photo = response.data.photo;
     if (!photo?.image_url) return null;
-    return {
-      src: photo.image_url,
-      sourceUrl: photo.source_url || null,
-      author: photo.author || null,
-      license: photo.license || null,
-      licenseUrl: photo.license_url || null,
-    };
+    return { src: photo.image_url };
   } catch {
     return null;
   }

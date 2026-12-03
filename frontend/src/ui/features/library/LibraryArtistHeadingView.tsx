@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Checkbox } from "react-aria-components";
 import { AppIcon } from "../../components/AppIcon";
 import {
-  ArtistPhotoCredit,
+  ArtistPhotoCaption,
   type LibraryArtistPhoto,
 } from "./LibraryArtistPhoto";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
@@ -178,7 +178,7 @@ export function LibraryArtistHeadingView({
           <p className="m-0 text-xs text-[var(--muted)]">{text.complete}</p>
         )}
         {visiblePhoto && (
-          <ArtistPhotoCredit locale={locale} photo={visiblePhoto} />
+          <ArtistPhotoCaption locale={locale} photo={visiblePhoto} />
         )}
       </div>
     </header>

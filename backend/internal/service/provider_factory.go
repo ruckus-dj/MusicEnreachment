@@ -49,6 +49,14 @@ func (f *ProviderFactory) MusicBrainz(ctx context.Context) (*musicbrainz.Provide
 	return f.musicBrainzForConfig(ctx, config)
 }
 
+func (f *ProviderFactory) LookupReleaseURLRelations(ctx context.Context, mbid string) ([]musicbrainz.URLRelation, error) {
+	provider, err := f.MusicBrainz(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return provider.LookupReleaseURLRelations(ctx, mbid)
+}
+
 func (f *ProviderFactory) musicBrainzForConfig(ctx context.Context, config settings.MusicBrainzConfig) (*musicbrainz.Provider, error) {
 	throttle, delay, err := f.registry.GetMusicBrainzProviderSettings(ctx)
 	if err != nil {

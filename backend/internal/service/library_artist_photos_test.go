@@ -1094,6 +1094,66 @@ func TestLibraryArtistPhotosRejectsInvalidOriginalWithoutThumbnailFallback(t *te
 	}
 }
 
+func TestLibraryArtistPhotosPersistsAppleMusicDownloadedPortrait(t *testing.T) {
+	artistID, mbid := uuid.New(), uuid.NewString()
+	data := artistPhotoPNG(t, 800, 1000)
+	sourceURL := "https://music.apple.com/us/artist/mira/123"
+	photo := &LibraryArtistPhoto{
+		ImageURL: sourceURL, SourceURL: sourceURL, Provider: "apple_music",
+		ProviderImage: &ArtistPhotoProviderImage{Data: data, MIME: "image/png"},
+	}
+	repository := &artistPhotoDurableRepositoryFixture{
+		artistPhotoRepositoryFixture: artistPhotoRepositoryFixture{binding: artistPhotoBinding(mbid)},
+	}
+	resolver := &artistPhotoDurableResolverFixture{
+		artistPhotoResolverFixture: artistPhotoResolverFixture{photos: []*LibraryArtistPhoto{photo}},
+		download:                   artistPhotoDownloaderFixture{err: errors.New("provider thumbnail must not be requested")},
+	}
+	photos := NewLibraryArtistPhotos(
+		repository,
+		&artistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}},
+		&artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)},
+		resolver,
+	)
+
+	result, err := photos.Resolve(context.Background(), artistID)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if result.Photo == nil || result.Photo.Provider != "apple_music" ||
+		result.Photo.SourceURL != sourceURL || result.Photo.License != "" ||
+		result.Photo.ProviderImage != nil {
+		t.Fatalf("photo = %#v", result.Photo)
+	}
+	if resolver.download.callCount() != 0 {
+		t.Fatalf("provider thumbnail downloads = %d, want none", resolver.download.callCount())
+	}
+	record, ok := repository.store.record("config-1", mbid)
+	if !ok {
+		t.Fatal("Apple Music portrait was not persisted")
+	}
+	if record.Provider != "apple_music" || record.ImageURL != sourceURL || record.SourceURL != sourceURL ||
+		record.License != "" || record.LicenseURL != nil {
+		t.Fatalf("stored attribution = %#v", record)
+	}
+	if !bytes.Equal(record.OriginalData, data) || record.OriginalMIME != "image/png" {
+		t.Fatalf("stored original = %d bytes, %q", len(record.OriginalData), record.OriginalMIME)
+	}
+	if record.Width != 264 || record.Height != 330 || record.MIME != "image/png" ||
+		bytes.Equal(record.Data, data) {
+		t.Fatalf("stored thumbnail = %dx%d %q, want a bounded derivative", record.Width, record.Height, record.MIME)
+	}
+
+	read, err := photos.Read(context.Background(), artistID)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if read.Photo == nil || read.Photo.Provider != "apple_music" ||
+		read.Photo.SourceURL != sourceURL || read.Photo.License != "" {
+		t.Fatalf("stored photo = %#v", read.Photo)
+	}
+}
+
 func TestLibraryArtistPhotosImageRequiresArtistAndStoredData(t *testing.T) {
 	tests := []struct {
 		name     string

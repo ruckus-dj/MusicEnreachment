@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 )
 
 const (
@@ -29,6 +30,13 @@ const (
 	MaxLibraryArtistPhotoOriginalBytes = 16 << 20
 )
 
+// Supported artist photo attribution providers. Wikimedia Commons remains the
+// default so rows written before Apple Music support keep their identity.
+const (
+	LibraryArtistPhotoProviderWikimediaCommons = "wikimedia_commons"
+	LibraryArtistPhotoProviderAppleMusic       = "apple_music"
+)
+
 var ErrLibraryArtistPhotoNotFound = errors.New("library artist photo not found")
 
 // LibraryArtistPhotoRecord is one durable, verified artist photograph. The
@@ -38,6 +46,7 @@ var ErrLibraryArtistPhotoNotFound = errors.New("library artist photo not found")
 type LibraryArtistPhotoRecord struct {
 	ConfigIdentity string
 	ArtistMBID     uuid.UUID
+	Provider       string
 	ImageURL       string
 	SourceURL      string
 	Author         string
@@ -75,11 +84,12 @@ func (repository *LibraryRepository) SaveLibraryArtistPhoto(ctx context.Context,
 		originalSizeBytes = int64(len(normalized.OriginalData))
 	}
 	if _, err := repository.db.NewRaw(`INSERT INTO library_artist_photo
-		(config_identity, artist_mbid, image_url, source_url, author, license, license_url,
+		(config_identity, artist_mbid, provider, image_url, source_url, author, license, license_url,
 		 image_data, image_mime, image_sha256, image_size_bytes, image_width, image_height,
 		 original_data, original_mime, original_sha256, original_size_bytes, fetched_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, now())
 		ON CONFLICT (config_identity, artist_mbid) DO UPDATE SET
+			provider=EXCLUDED.provider,
 			image_url=EXCLUDED.image_url, source_url=EXCLUDED.source_url,
 			author=EXCLUDED.author, license=EXCLUDED.license, license_url=EXCLUDED.license_url,
 			image_data=EXCLUDED.image_data, image_mime=EXCLUDED.image_mime,
@@ -88,7 +98,7 @@ func (repository *LibraryRepository) SaveLibraryArtistPhoto(ctx context.Context,
 			original_data=EXCLUDED.original_data, original_mime=EXCLUDED.original_mime,
 			original_sha256=EXCLUDED.original_sha256, original_size_bytes=EXCLUDED.original_size_bytes,
 			fetched_at=EXCLUDED.fetched_at, updated_at=now()`,
-		normalized.ConfigIdentity, normalized.ArtistMBID, normalized.ImageURL, normalized.SourceURL,
+		normalized.ConfigIdentity, normalized.ArtistMBID, normalized.Provider, normalized.ImageURL, normalized.SourceURL,
 		normalized.Author, normalized.License, normalized.LicenseURL,
 		normalized.Data, normalized.MIME, normalized.SHA256, normalized.SizeBytes,
 		normalized.Width, normalized.Height, originalData, originalMIME, originalSHA256,
@@ -111,10 +121,10 @@ func (repository *LibraryRepository) ReadLibraryArtistPhoto(ctx context.Context,
 		return LibraryArtistPhotoRecord{}, fmt.Errorf("read library artist photo: %w", err)
 	}
 	record := LibraryArtistPhotoRecord{ConfigIdentity: identity, ArtistMBID: mbid}
-	err = repository.db.NewRaw(`SELECT image_url, source_url, author, license, license_url,
+	err = repository.db.NewRaw(`SELECT provider, image_url, source_url, author, license, license_url,
 		image_data, image_mime, image_sha256, image_size_bytes, image_width, image_height, fetched_at
 		FROM library_artist_photo WHERE config_identity=? AND artist_mbid=?`, identity, mbid).
-		Scan(ctx, &record.ImageURL, &record.SourceURL, &record.Author, &record.License, &record.LicenseURL,
+		Scan(ctx, &record.Provider, &record.ImageURL, &record.SourceURL, &record.Author, &record.License, &record.LicenseURL,
 			&record.Data, &record.MIME, &record.SHA256, &record.SizeBytes, &record.Width, &record.Height, &record.FetchedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LibraryArtistPhotoRecord{}, ErrLibraryArtistPhotoNotFound
@@ -156,11 +166,15 @@ func validateLibraryArtistPhotoRecord(record LibraryArtistPhotoRecord, verifyDig
 	if record.ArtistMBID == uuid.Nil {
 		return LibraryArtistPhotoRecord{}, errors.New("artist MBID is invalid")
 	}
-	imageURL, ok := canonicalArtistPhotoImageURL(record.ImageURL)
+	provider, ok := canonicalArtistPhotoProvider(record.Provider)
+	if !ok {
+		return LibraryArtistPhotoRecord{}, errors.New("provider is invalid")
+	}
+	imageURL, ok := canonicalArtistPhotoImageURL(record.ImageURL, provider)
 	if !ok {
 		return LibraryArtistPhotoRecord{}, errors.New("image URL is invalid")
 	}
-	sourceURL, ok := canonicalArtistPhotoSourceURL(record.SourceURL)
+	sourceURL, ok := canonicalArtistPhotoSourceURL(record.SourceURL, provider)
 	if !ok {
 		return LibraryArtistPhotoRecord{}, errors.New("source URL is invalid")
 	}
@@ -168,12 +182,16 @@ func validateLibraryArtistPhotoRecord(record LibraryArtistPhotoRecord, verifyDig
 	if err != nil {
 		return LibraryArtistPhotoRecord{}, fmt.Errorf("author is invalid: %w", err)
 	}
-	license, err := boundedArtistPhotoText(record.License, 512, true)
+	// Apple Music supplies no license, while Commons attribution always did.
+	license, err := boundedArtistPhotoText(record.License, 512, provider != LibraryArtistPhotoProviderAppleMusic)
 	if err != nil {
 		return LibraryArtistPhotoRecord{}, fmt.Errorf("license is invalid: %w", err)
 	}
-	licenseURL, ok := canonicalArtistPhotoLicenseURL(record.LicenseURL)
+	licenseURL, ok := canonicalArtistPhotoLicenseURL(record.LicenseURL, provider)
 	if record.LicenseURL != nil && !ok {
+		return LibraryArtistPhotoRecord{}, errors.New("license URL is invalid")
+	}
+	if provider == LibraryArtistPhotoProviderAppleMusic && record.LicenseURL != nil {
 		return LibraryArtistPhotoRecord{}, errors.New("license URL is invalid")
 	}
 	mime, ok := canonicalArtistPhotoMIME(record.MIME)
@@ -202,6 +220,7 @@ func validateLibraryArtistPhotoRecord(record LibraryArtistPhotoRecord, verifyDig
 	}
 	normalized := record
 	normalized.ConfigIdentity = identity
+	normalized.Provider = provider
 	normalized.ImageURL = imageURL
 	normalized.SourceURL = sourceURL
 	normalized.Author = author
@@ -293,7 +312,21 @@ func boundedArtistPhotoText(value string, limit int, required bool) (string, err
 	return trimmed, nil
 }
 
-func canonicalArtistPhotoImageURL(raw string) (string, bool) {
+func canonicalArtistPhotoProvider(value string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", LibraryArtistPhotoProviderWikimediaCommons:
+		return LibraryArtistPhotoProviderWikimediaCommons, true
+	case LibraryArtistPhotoProviderAppleMusic:
+		return LibraryArtistPhotoProviderAppleMusic, true
+	default:
+		return "", false
+	}
+}
+
+func canonicalArtistPhotoImageURL(raw, provider string) (string, bool) {
+	if provider == LibraryArtistPhotoProviderAppleMusic {
+		return canonicalAppleMusicArtistURL(raw)
+	}
 	value, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || value.Scheme != "https" || (value.Port() != "" && value.Port() != "443") ||
 		value.User != nil || value.RawQuery != "" || value.Fragment != "" || path.Clean(value.Path) != value.Path {
@@ -313,7 +346,10 @@ func canonicalArtistPhotoImageURL(raw string) (string, bool) {
 	return "", false
 }
 
-func canonicalArtistPhotoSourceURL(raw string) (string, bool) {
+func canonicalArtistPhotoSourceURL(raw, provider string) (string, bool) {
+	if provider == LibraryArtistPhotoProviderAppleMusic {
+		return canonicalAppleMusicArtistURL(raw)
+	}
 	value, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || value.Scheme != "https" || (value.Port() != "" && value.Port() != "443") ||
 		!strings.EqualFold(value.Hostname(), "commons.wikimedia.org") ||
@@ -327,9 +363,12 @@ func canonicalArtistPhotoSourceURL(raw string) (string, bool) {
 	return value.String(), true
 }
 
-func canonicalArtistPhotoLicenseURL(raw *string) (*string, bool) {
+func canonicalArtistPhotoLicenseURL(raw *string, provider string) (*string, bool) {
 	if raw == nil {
 		return nil, true
+	}
+	if provider == LibraryArtistPhotoProviderAppleMusic {
+		return nil, false
 	}
 	value, err := url.Parse(strings.TrimSpace(*raw))
 	if err != nil || value.Scheme != "https" || (value.Port() != "" && value.Port() != "443") ||
@@ -342,4 +381,11 @@ func canonicalArtistPhotoLicenseURL(raw *string) (*string, bool) {
 	}
 	normalized := value.String()
 	return &normalized, true
+}
+
+// canonicalAppleMusicArtistURL accepts only a canonical direct artist page on
+// the public Apple Music host. The integration validator is reused so storage
+// cannot drift from the downloader's exact-URL contract.
+func canonicalAppleMusicArtistURL(raw string) (string, bool) {
+	return applemusic.NormalizeArtistURL(raw)
 }

@@ -7,15 +7,9 @@ import {
 import type { LibraryArtistPhoto } from "./LibraryArtistPhoto";
 
 const photoURL = "https://upload.wikimedia.org/artist-1-thumb.jpg";
-const sourceURL = "https://commons.wikimedia.org/wiki/File:Artist_1.jpg";
-const licenseURL = "https://creativecommons.org/licenses/by-sa/4.0/";
 
 const photo: LibraryArtistPhoto = {
   src: photoURL,
-  sourceUrl: sourceURL,
-  author: "Jane Doe",
-  license: "CC BY-SA 4.0",
-  licenseUrl: licenseURL,
 };
 
 function artist(overrides: Partial<LibraryArtistCard> = {}): LibraryArtistCard {
@@ -40,7 +34,7 @@ function artist(overrides: Partial<LibraryArtistCard> = {}): LibraryArtistCard {
   };
 }
 
-it("renders a photo and its real attribution in the existing art slot", () => {
+it("renders a photo and caption in the existing art slot", () => {
   const { container } = render(
     <LibraryArtistCards locale="en" artists={[artist({ photo })]} />,
   );
@@ -51,17 +45,9 @@ it("renders a photo and its real attribution in the existing art slot", () => {
   expect(image).toHaveAttribute("loading", "lazy");
   expect(image).toHaveAttribute("referrerpolicy", "no-referrer");
   expect(screen.getByText(/Cropped thumbnail/)).toBeVisible();
-  expect(screen.getByText(/Jane Doe/)).toBeVisible();
-  expect(screen.getByRole("link", { name: "CC BY-SA 4.0" })).toHaveAttribute(
-    "href",
-    licenseURL,
-  );
-  expect(
-    screen.getByRole("link", { name: "Wikimedia Commons" }),
-  ).toHaveAttribute("href", sourceURL);
 });
 
-it("keeps the monogram and hides attribution when no photo is supplied or the photo fails", () => {
+it("keeps the monogram and hides the caption when no photo is supplied or the photo fails", () => {
   const { container, rerender } = render(
     <LibraryArtistCards locale="en" artists={[artist()]} />,
   );

@@ -20,8 +20,8 @@ export const libraryArtistCardStyles = {
     "grid min-w-0 gap-0.5 [&_strong]:text-sm [&_strong]:font-semibold [&_strong]:[overflow-wrap:anywhere] [&>span]:text-xs [&>span]:text-[var(--muted)]",
   artistStats:
     "grid grid-cols-2 gap-x-4 gap-y-1.5 border-t border-[var(--line)] pt-3 text-xs [&>div]:flex [&>div]:min-w-0 [&>div]:flex-wrap [&>div]:items-baseline [&>div]:justify-between [&>div]:gap-x-2 [&>div]:gap-y-0.5 [&>div]:text-[var(--muted)] [&_dt]:m-0 [&_dd]:m-0 [&_dd]:ml-auto [&_dd]:whitespace-nowrap [&_strong]:font-medium [&_strong]:tabular-nums [&_strong]:text-[var(--ink)]",
-  artistPhotoCredit:
-    "m-0 text-[11px] leading-snug text-[var(--muted)] wrap-anywhere [&_a]:font-medium [&_a]:text-[var(--accent-strong)] [&_a]:underline-offset-2 [&_a:hover]:underline",
+  artistPhotoCaption:
+    "m-0 text-[11px] leading-snug text-[var(--muted)] wrap-anywhere",
   cardSelection: "absolute right-3 top-3 z-[2] grid place-items-center",
   empty:
     "col-span-full rounded-xl border border-[var(--line)] bg-[var(--surface)] px-6 py-12 text-center text-sm text-[var(--muted)]",

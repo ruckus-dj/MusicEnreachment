@@ -9,7 +9,7 @@ import {
   Text,
 } from "react-aria-components";
 import {
-  ArtistPhotoCredit,
+  ArtistPhotoCaption,
   type LibraryArtistPhoto,
 } from "./LibraryArtistPhoto";
 import { libraryArtistCardStyles as catalogueStyles } from "./libraryArtistCardStyles";
@@ -246,11 +246,11 @@ function ArtistCardContent({
           </div>
         </dl>
         {photo ? (
-          <ArtistPhotoCredit
+          <ArtistPhotoCaption
             locale={locale}
             photo={photo}
             fallbackCaption={copy.photoThumbnail}
-            className={catalogueStyles.artistPhotoCredit}
+            className={catalogueStyles.artistPhotoCaption}
           />
         ) : null}
       </div>

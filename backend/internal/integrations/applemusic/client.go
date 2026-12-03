@@ -1,0 +1,412 @@
+// Package applemusic retrieves public album and artist artwork from Apple
+// Music page artwork templates. It does not use credentials, Apple APIs or name
+// search: callers must supply an exact music.apple.com album or artist page URL,
+// normally from an exact MusicBrainz URL relationship.
+package applemusic
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"image/jpeg"
+	"image/png"
+	"io"
+	"net/http"
+	"net/url"
+	pathpkg "path"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	defaultTimeout = 20 * time.Second
+	maxRedirects   = 5
+
+	// maxPageBytes bounds the public HTML read before structured data parsing.
+	maxPageBytes = 2 << 20
+	// maxImageBytes bounds the artwork body. The largest supported rendition is
+	// a 3000 px JPEG; a whole artist portrait at 2048 px is well below this.
+	maxImageBytes = 32 << 20
+	// maxImageDimension rejects absurd advertised or decoded dimensions before
+	// any pixel decoding happens.
+	maxImageDimension = 10000
+
+	albumRenditionSize  = 3000
+	artistRenditionSize = 2048
+)
+
+// Image is one downloaded Apple Music artwork rendition. SourceURL is the
+// final HTTPS Apple CDN URL used for the bytes, not the MusicBrainz page URL.
+type Image struct {
+	Data      []byte
+	MIME      string
+	SourceURL string
+}
+
+// Client downloads public Apple Music artwork. It is safe for concurrent use
+// when the caller's underlying http.Client is safe for concurrent use.
+type Client struct {
+	httpClient *http.Client
+}
+
+// NewClient creates an Apple Music artwork client. A nil client uses a bounded
+// default HTTP timeout; a supplied client is copied so this package never
+// mutates the caller's redirect policy.
+func NewClient(client *http.Client) *Client {
+	if client == nil {
+		client = &http.Client{Timeout: defaultTimeout}
+	} else {
+		clone := *client
+		client = &clone
+	}
+	return &Client{httpClient: client}
+}
+
+// DownloadAlbum downloads the square artwork for an exact album page URL.
+func (c *Client) DownloadAlbum(ctx context.Context, pageURL string) (Image, error) {
+	return c.download(ctx, pageURL, AlbumPage)
+}
+
+// DownloadArtist downloads the portrait for an exact artist page URL.
+func (c *Client) DownloadArtist(ctx context.Context, pageURL string) (Image, error) {
+	return c.download(ctx, pageURL, ArtistPage)
+}
+
+func (c *Client) download(ctx context.Context, rawURL string, want PageKind) (Image, error) {
+	if err := ctx.Err(); err != nil {
+		return Image{}, err
+	}
+	page, ok := ParsePageURL(rawURL)
+	if !ok || page.Kind != want {
+		return Image{}, fmt.Errorf("invalid Apple Music %s URL", want)
+	}
+	document, err := c.fetchPage(ctx, page)
+	if err != nil {
+		return Image{}, err
+	}
+	artwork, err := artworkFromPage(document, page)
+	if err != nil {
+		return Image{}, err
+	}
+	return c.fetchImage(ctx, artwork)
+}
+
+func (page PageKind) String() string {
+	if page == AlbumPage {
+		return "album"
+	}
+	return "artist"
+}
+
+type artworkCandidate struct {
+	URL            string
+	MaxWidth       int
+	MaxHeight      int
+	RequiresSquare bool
+}
+
+func (c *Client) fetchPage(ctx context.Context, page Page) ([]byte, error) {
+	httpClient := c.withRedirectPolicy(func(next *http.Request, _ []*http.Request) error {
+		nextPage, ok := parsePageURL(next.URL)
+		if !ok || nextPage.Kind != page.Kind || nextPage.Storefront != page.Storefront || nextPage.ID != page.ID {
+			return errors.New("apple music page redirect changes identity")
+		}
+		return nil
+	})
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, page.URL, nil)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, errors.New("create Apple Music page request")
+	}
+	request.Header.Set("Accept", "text/html,application/xhtml+xml")
+	response, err := httpClient.Do(request)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, errors.New("apple music page request failed")
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusNotFound {
+		return nil, errors.New("apple music page not found")
+	}
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("apple music page returned status %d", response.StatusCode)
+	}
+	if !isHTMLContentType(response.Header.Get("Content-Type")) {
+		return nil, errors.New("apple music page returned an unsupported content type")
+	}
+	if response.ContentLength > maxPageBytes {
+		return nil, errors.New("apple music page is too large")
+	}
+	document, err := io.ReadAll(io.LimitReader(response.Body, maxPageBytes+1))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, errors.New("read Apple Music page")
+	}
+	if len(document) > maxPageBytes {
+		return nil, errors.New("apple music page is too large")
+	}
+	return document, nil
+}
+
+func (c *Client) fetchImage(ctx context.Context, artwork artworkCandidate) (Image, error) {
+	source, ok := parseArtworkURL(artwork.URL)
+	if !ok {
+		return Image{}, errors.New("apple music artwork URL is not allowlisted")
+	}
+	httpClient := c.withRedirectPolicy(func(next *http.Request, _ []*http.Request) error {
+		target, ok := parseArtworkURL(next.URL.String())
+		if !ok || target.EscapedPath() != source.EscapedPath() {
+			return errors.New("apple music artwork redirect changes identity")
+		}
+		return nil
+	})
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source.String(), nil)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Image{}, ctxErr
+		}
+		return Image{}, errors.New("create Apple Music artwork request")
+	}
+	request.Header.Set("Accept", "image/jpeg, image/png")
+	response, err := httpClient.Do(request)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Image{}, ctxErr
+		}
+		return Image{}, errors.New("apple music artwork request failed")
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return Image{}, fmt.Errorf("apple music artwork returned status %d", response.StatusCode)
+	}
+	contentType := strings.ToLower(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]))
+	if contentType != "image/jpeg" && contentType != "image/png" {
+		return Image{}, errors.New("apple music artwork returned an unsupported MIME type")
+	}
+	if response.ContentLength > maxImageBytes {
+		return Image{}, errors.New("apple music artwork is too large")
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxImageBytes+1))
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Image{}, ctxErr
+		}
+		return Image{}, errors.New("read Apple Music artwork")
+	}
+	if len(data) > maxImageBytes {
+		return Image{}, errors.New("apple music artwork is too large")
+	}
+	if err := validateImage(data, contentType, artwork); err != nil {
+		return Image{}, err
+	}
+	sourceURL := source.String()
+	if response.Request != nil && response.Request.URL != nil {
+		if final, ok := parseArtworkURL(response.Request.URL.String()); ok {
+			sourceURL = final.String()
+		}
+	}
+	return Image{Data: data, MIME: contentType, SourceURL: sourceURL}, nil
+}
+
+func artworkFromPage(document []byte, page Page) (artworkCandidate, error) {
+	parsed := parseHTMLDocument(document)
+	kind := page.kindPath()
+	if template, ok := findTargetArtwork(parsed, kind, page.ID); ok {
+		rendered, maxWidth, maxHeight, ok := renderArtworkTemplate(template, page.Kind)
+		if !ok {
+			return artworkCandidate{}, errors.New("apple music page has an invalid artwork template")
+		}
+		if _, ok := parseArtworkURL(rendered); !ok {
+			return artworkCandidate{}, errors.New("apple music page artwork URL is not allowlisted")
+		}
+		return artworkCandidate{URL: rendered, MaxWidth: maxWidth, MaxHeight: maxHeight}, nil
+	}
+	if pageMetadataMatchesIdentity(parsed, page) {
+		for _, candidate := range fallbackArtworkURLs(parsed, page) {
+			if _, ok := parseArtworkURL(candidate); ok {
+				// Album share cards can be wide banners rather than covers.
+				return artworkCandidate{URL: strings.TrimSpace(candidate), RequiresSquare: page.Kind == AlbumPage}, nil
+			}
+		}
+	}
+	return artworkCandidate{}, errors.New("apple music page has no usable artwork")
+}
+
+func renderArtworkTemplate(template artworkDictionary, kind PageKind) (string, int, int, bool) {
+	rendered := strings.TrimSpace(template.URL)
+	if rendered == "" || len(rendered) > maxPageURLBytes*2 {
+		return "", 0, 0, false
+	}
+	format := templateFileFormat(rendered)
+	width, height := template.Width, template.Height
+	if width < 0 {
+		width = 0
+	}
+	if height < 0 {
+		height = 0
+	}
+	if width > maxImageDimension {
+		width = maxImageDimension
+	}
+	if height > maxImageDimension {
+		height = maxImageDimension
+	}
+	hasWidth := strings.Contains(rendered, "{w}")
+	hasHeight := strings.Contains(rendered, "{h}")
+	if hasWidth != hasHeight {
+		return "", 0, 0, false
+	}
+	if hasWidth {
+		size := renditionSize(kind, width, height)
+		rendered = strings.ReplaceAll(rendered, "{w}", strconv.Itoa(size))
+		rendered = strings.ReplaceAll(rendered, "{h}", strconv.Itoa(size))
+	}
+	rendered = strings.ReplaceAll(rendered, "{c}", "cc")
+	rendered = strings.ReplaceAll(rendered, "{f}", format)
+	if strings.ContainsAny(rendered, "{}") {
+		return "", 0, 0, false
+	}
+	if !hasWidth && !hasHeight && !strings.Contains(template.URL, "{f}") && !strings.Contains(template.URL, "{c}") {
+		// A direct URL is acceptable, but it has no advertised template limit.
+		return rendered, 0, 0, true
+	}
+	return rendered, width, height, true
+}
+
+func renditionSize(kind PageKind, maxWidth, maxHeight int) int {
+	size := albumRenditionSize
+	if kind == ArtistPage {
+		size = artistRenditionSize
+	}
+	if maxWidth > 0 && maxWidth < size {
+		size = maxWidth
+	}
+	if maxHeight > 0 && maxHeight < size {
+		size = maxHeight
+	}
+	return size
+}
+
+func templateFileFormat(template string) string {
+	prefix := template
+	if index := strings.Index(prefix, "/{w}"); index >= 0 {
+		prefix = prefix[:index]
+	}
+	switch strings.ToLower(pathpkg.Ext(prefix)) {
+	case ".png":
+		return "png"
+	case ".jpg", ".jpeg":
+		return "jpg"
+	default:
+		// Apple's CDN also serves the requested rendition as JPEG when the
+		// source is another format, and this package accepts only JPEG/PNG.
+		return "jpg"
+	}
+}
+
+func isHTMLContentType(value string) bool {
+	mime := strings.ToLower(strings.TrimSpace(strings.Split(value, ";")[0]))
+	return mime == "text/html" || mime == "application/xhtml+xml"
+}
+
+func parseArtworkURL(raw string) (*url.URL, bool) {
+	value, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || value.Scheme != "https" || value.Opaque != "" || value.User != nil ||
+		value.Fragment != "" || value.RawQuery != "" || value.ForceQuery {
+		return nil, false
+	}
+	if !isAppleArtworkHost(value.Hostname()) || (value.Port() != "" && value.Port() != "443") {
+		return nil, false
+	}
+	if len(value.Path) > maxPageURLBytes*2 || !strings.HasPrefix(value.Path, "/image/thumb/") ||
+		pathpkg.Clean(value.Path) != value.Path {
+		return nil, false
+	}
+	return value, true
+}
+
+// isAppleArtworkHost accepts the exact Apple artwork CDN shards used by public
+// Apple Music pages, for example is1-ssl.mzstatic.com. A redirect may move to
+// another shard, but never to another mzstatic.com subdomain.
+func isAppleArtworkHost(host string) bool {
+	host = strings.ToLower(host)
+	label, ok := strings.CutSuffix(host, ".mzstatic.com")
+	if !ok || !strings.HasPrefix(label, "is") {
+		return false
+	}
+	shard, ok := strings.CutSuffix(label[2:], "-ssl")
+	if !ok || shard == "" {
+		return false
+	}
+	for index := 0; index < len(shard); index++ {
+		if shard[index] < '0' || shard[index] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateImage(data []byte, contentType string, candidate artworkCandidate) error {
+	if len(data) == 0 {
+		return errors.New("apple music artwork is empty")
+	}
+	if sniffed := http.DetectContentType(data); sniffed != contentType {
+		return errors.New("apple music artwork bytes do not match the declared MIME type")
+	}
+	var width, height int
+	switch contentType {
+	case "image/jpeg":
+		config, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return errors.New("apple music artwork is not a valid JPEG")
+		}
+		width, height = config.Width, config.Height
+	case "image/png":
+		config, err := png.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return errors.New("apple music artwork is not a valid PNG")
+		}
+		width, height = config.Width, config.Height
+	default:
+		return errors.New("apple music artwork returned an unsupported MIME type")
+	}
+	if width <= 0 || height <= 0 || width > maxImageDimension || height > maxImageDimension {
+		return errors.New("apple music artwork has unsupported dimensions")
+	}
+	if candidate.RequiresSquare && width != height {
+		return errors.New("apple music page returned a share banner instead of album artwork")
+	}
+	if candidate.MaxWidth > 0 && width > candidate.MaxWidth {
+		return errors.New("apple music artwork exceeds the advertised width")
+	}
+	if candidate.MaxHeight > 0 && height > candidate.MaxHeight {
+		return errors.New("apple music artwork exceeds the advertised height")
+	}
+	return nil
+}
+
+func (c *Client) withRedirectPolicy(policy func(*http.Request, []*http.Request) error) *http.Client {
+	client := *c.httpClient
+	previous := client.CheckRedirect
+	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		if len(via) >= maxRedirects {
+			return errors.New("too many Apple Music redirects")
+		}
+		if err := policy(request, via); err != nil {
+			return err
+		}
+		if previous != nil {
+			return previous(request, via)
+		}
+		return nil
+	}
+	return &client
+}
