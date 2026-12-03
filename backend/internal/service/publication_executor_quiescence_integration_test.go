@@ -123,7 +123,7 @@ func newQuiescenceExecutorFixture(t *testing.T, commands PublicationCommandRunne
 		t.Fatal(err)
 	}
 	verifiedAt := info.ModTime()
-	installation := &persistence.ToolInstallation{ID: installationID, PackageKind: "ffmpeg", PlatformGOOS: runtime.GOOS, PlatformGOARCH: runtime.GOARCH, RelativePath: filepath.FromSlash(toolRelative), Version: version, State: "ready", VerifiedAt: &verifiedAt, ExecutableVerificationOutput: versionOutput}
+	installation := &persistence.ToolInstallation{ID: installationID, PackageKind: "ffmpeg", PlatformGOOS: runtime.GOOS, PlatformGOARCH: runtime.GOARCH, ReleaseIdentity: "7.0", RelativePath: filepath.FromSlash(toolRelative), Version: version, State: "ready", VerifiedAt: &verifiedAt, ExecutableVerificationOutput: versionOutput}
 	repository := &scriptedPublicationExecutorRepository{}
 	repository.getOperation = func(_ context.Context, id uuid.UUID) (*persistence.Operation, error) {
 		if id != operationID {
@@ -443,8 +443,8 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 					t.Fatal("automatic lyrics recovery changed frozen retry authority")
 				}
 			}
-			if commands.calls != 2 {
-				t.Fatalf("command calls=%d, want only pinned ffmpeg/ffprobe version checks", commands.calls)
+			if commands.calls != 0 {
+				t.Fatalf("command calls=%d, ready tools must not run version checks during recovery", commands.calls)
 			}
 			if metadataWriter.calls != 0 {
 				t.Fatalf("recovery performed %d metadata writes", metadataWriter.calls)

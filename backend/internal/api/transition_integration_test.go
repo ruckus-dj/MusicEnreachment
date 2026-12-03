@@ -239,19 +239,19 @@ func (c transitionCatalog) Resolve(_ context.Context, _ tools.PackageKind, _ too
 
 type transitionVerifier struct{}
 
-func (transitionVerifier) VerifyInstallationVerified(_ context.Context, root, relative string, _ tools.PackageKind, _ string, _ string) (tools.VerificationResult, error) {
+func (transitionVerifier) ConfirmReadyInstallation(_ context.Context, root string, installation tools.ReadyInstallation) (tools.VerificationResult, error) {
 	executable := "fpcalc"
 	if runtime.GOOS == "windows" {
 		executable += ".exe"
 	}
-	info, err := os.Stat(filepath.Join(root, relative, executable))
+	info, err := os.Stat(filepath.Join(root, installation.RelativePath, executable))
 	if err != nil {
 		return tools.VerificationResult{}, err
 	}
 	if !info.Mode().IsRegular() {
 		return tools.VerificationResult{}, os.ErrInvalid
 	}
-	return tools.VerificationResult{Version: "1.6.1"}, nil
+	return tools.VerificationResult{Version: installation.Version, Evidence: installation.Evidence}, nil
 }
 
 func createTransitionInstallation(t *testing.T, ctx context.Context, repository *persistence.SetupManagerRepository, root, packageKind, release string, active bool) *persistence.ToolInstallation {

@@ -69,8 +69,8 @@ func TestPublicationExecutorRejectsStaleResultAfterPreparation(t *testing.T) {
 	if fixture.repository.committedResult != nil {
 		t.Fatalf("stale publication produced a committed result: %+v", fixture.repository.committedResult)
 	}
-	if commands.calls == 0 {
-		t.Fatal("pinned native tools were not verified before the result guard")
+	if commands.calls != 0 {
+		t.Fatalf("ready tools ran %d version checks before the result guard", commands.calls)
 	}
 	if len(fixture.repository.guards) == 0 || fixture.repository.guards[len(fixture.repository.guards)-1].OperationID != fixture.operationID {
 		t.Fatalf("delivery guard was not propagated through result checking: %+v", fixture.repository.guards)

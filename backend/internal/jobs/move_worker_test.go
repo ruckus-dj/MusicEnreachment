@@ -97,6 +97,13 @@ func (settings moveWorkerSettings) GetOutputDirectory(context.Context) (string, 
 
 func (moveWorkerSettings) SetupCompleted(context.Context) (bool, error) { return false, nil }
 
+type countingMoveRunner struct{ calls int }
+
+func (runner *countingMoveRunner) Run(context.Context, string, ...string) ([]byte, error) {
+	runner.calls++
+	return nil, errors.New("ready installation binary must not execute")
+}
+
 type moveCommandRunner struct {
 	failName string
 }
@@ -136,6 +143,31 @@ func TestMoveWorkerCopiesOnlyManagedFilesAndKeepsUnknownData(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(oldRoot, installation.RelativePath, "ffmpeg")); err != nil {
 		t.Fatalf("old files were removed without the requested cleanup: %v", err)
+	}
+}
+
+func TestMoveWorkerConfirmsReadyInstallationWithoutExecutingTools(t *testing.T) {
+	t.Parallel()
+	oldRoot, newRoot, operation, installation, _ := newMoveFixture(t, false, false)
+	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: oldRoot}
+	runner := &countingMoveRunner{}
+	worker := jobs.NewMoveWorker(repository, service.NewOperations(repository), moveWorkerSettings{root: oldRoot}, tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(runner))
+
+	if err := worker.Work(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if repository.root != newRoot || operation.State != "succeeded" {
+		t.Fatalf("move result root=%s operation=%s", repository.root, operation.State)
+	}
+	if runner.calls != 0 {
+		t.Fatalf("move executed %d ready installation binaries", runner.calls)
+	}
+	// A repeated delivery of a succeeded move only cleans up its staging.
+	if err := worker.Work(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if runner.calls != 0 {
+		t.Fatalf("repeated move executed %d ready installation binaries", runner.calls)
 	}
 }
 
@@ -227,11 +259,16 @@ func TestMoveWorkerMatchesEquivalentNativeRelativePathSeparators(t *testing.T) {
 func TestMoveWorkerRestoresRootsAndConfirmedConflictsOnVerificationFailure(t *testing.T) {
 	t.Parallel()
 	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, true, true)
+	installation.ExecutableVerificationOutput = json.RawMessage(`{"ffmpeg":"ffmpeg version 8.0"}`)
 	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: oldRoot}
-	worker := jobs.NewMoveWorker(repository, service.NewOperations(repository), moveWorkerSettings{root: oldRoot}, tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(moveCommandRunner{failName: "ffprobe"}))
+	runner := &countingMoveRunner{}
+	worker := jobs.NewMoveWorker(repository, service.NewOperations(repository), moveWorkerSettings{root: oldRoot}, tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(runner))
 
 	if err := worker.Work(context.Background(), operation); err != nil {
 		t.Fatal(err)
+	}
+	if runner.calls != 0 {
+		t.Fatalf("failed confirmation executed %d ready installation binaries", runner.calls)
 	}
 	if repository.root != oldRoot || operation.State != "failed" {
 		t.Fatalf("failed move switched root: root=%s operation=%s", repository.root, operation.State)
@@ -720,16 +757,20 @@ func TestInstallationWorkerRollsBackPublishedTargetAfterResumedVerificationFailu
 	if err := os.Link(filepath.Join(staging, "payload", first.RelativePath, first.Executable), first.TargetPath); err != nil {
 		t.Fatal(err)
 	}
+	installation.ExecutableVerificationOutput = json.RawMessage(`{"ffmpeg":"ffmpeg version 8.0"}`)
 	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: oldRoot}
 	operations := service.NewOperations(repository)
 	platform := tools.Platform{GOOS: "linux", GOARCH: "amd64"}
 	runtimeSettings := moveWorkerSettings{root: oldRoot}
+	runner := &countingMoveRunner{}
 	dispatcher := jobs.NewInstallationWorker(repository, operations, nil, runtimeSettings, platform, nil)
-	dispatcher.SetMoveWorker(jobs.NewMoveWorker(repository, operations, runtimeSettings, platform,
-		tools.NewLifecycle(moveCommandRunner{failName: "ffprobe"})))
+	dispatcher.SetMoveWorker(jobs.NewMoveWorker(repository, operations, runtimeSettings, platform, tools.NewLifecycle(runner)))
 
 	if err := dispatcher.Work(context.Background(), workerJob(operation.ID)); err != nil {
 		t.Fatal(err)
+	}
+	if runner.calls != 0 {
+		t.Fatalf("failed resumed move executed %d ready installation binaries", runner.calls)
 	}
 	if operation.State != "failed" || repository.root != oldRoot {
 		t.Fatalf("resumed failure state=%s root=%s", operation.State, repository.root)
@@ -1945,9 +1986,14 @@ func newMoveFixture(t *testing.T, confirmed, removeOld bool) (string, string, *p
 	if err != nil {
 		t.Fatal(err)
 	}
+	evidence, err := json.Marshal(map[string]string{"ffmpeg": "ffmpeg version 8.0", "ffprobe": "ffprobe version 8.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	installation := &persistence.ToolInstallation{
 		ID: uuid.New(), PackageKind: "ffmpeg", PlatformGOOS: "linux", PlatformGOARCH: "amd64",
 		SourceName: "btbn", ReleaseIdentity: "8.0", Version: "ffmpeg 8.0 + ffprobe 8.0", RelativePath: "ffmpeg/8.0", State: "ready",
+		ExecutableVerificationOutput: evidence,
 	}
 	sourceDir := filepath.Join(oldRoot, installation.RelativePath)
 	if err := os.MkdirAll(sourceDir, 0o755); err != nil {

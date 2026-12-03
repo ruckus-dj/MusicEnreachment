@@ -514,7 +514,7 @@ func (repository *SetupManagerRepository) CreateInstallationOperationAndEnqueue(
 	if client == nil {
 		return fmt.Errorf("enqueue installation: River client is required")
 	}
-	if installation == nil || operation == nil || operation.TargetInstallationID == nil || *operation.TargetInstallationID != installation.ID {
+	if installation == nil || operation == nil || operation.Kind != "install" || operation.TargetInstallationID == nil || *operation.TargetInstallationID != installation.ID {
 		return fmt.Errorf("enqueue installation: operation target must match installation")
 	}
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -548,7 +548,11 @@ func (repository *SetupManagerRepository) CreateInstallationOperationAndEnqueue(
 		if err := repository.checkInitialInstallationAdmission(ctx, tx, installation.PackageKind, uuid.Nil, uuid.Nil); err != nil {
 			return err
 		}
-		result, err := client.InsertTx(ctx, tx.Tx, args, options)
+		ctx, err = reserveToolInstallation(ctx, tx.Tx)
+		if err != nil {
+			return err
+		}
+		result, err := client.InsertTx(ctx, tx.Tx, args, installationInsertOpts(options))
 		if err != nil {
 			return fmt.Errorf("insert River job: %w", err)
 		}
@@ -743,8 +747,11 @@ func (repository *SetupManagerRepository) checkInitialInstallationAdmission(ctx 
 	if readyCount == 1 {
 		return fmt.Errorf("initial setup already has a successful %s installation", packageKind)
 	}
-	activeQuery := tx.NewSelect().Model((*Operation)(nil)).Where("operation.kind = 'install'").Where("operation.state IN ('queued', 'running')").Where("installation.package_kind = ?", packageKind).
-		Join("JOIN tool_installation AS installation ON installation.id = operation.target_installation_id")
+	activeQuery := tx.NewSelect().Model((*Operation)(nil)).Where("operation.kind = 'install'").Where("installation.package_kind = ?", packageKind).
+		Join("JOIN tool_installation AS installation ON installation.id = operation.target_installation_id").
+		Join("LEFT JOIN river_job job ON job.id=operation.river_job_id").
+		Join("LEFT JOIN tools_execution_claim claim ON claim.operation_id=operation.id AND claim.river_job_id=operation.river_job_id").
+		Where("(operation.river_job_id IS NULL AND operation.state IN ('queued', 'running')) OR " + installationReserved)
 	if excludeOperationID != uuid.Nil {
 		activeQuery.Where("operation.id <> ?", excludeOperationID)
 	}
@@ -1352,6 +1359,13 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 			}
 			retryOptions = MusicBrainzFetchOpts(endpoint, options)
 		}
+		if locked.Kind == "install" {
+			ctx, err = reserveToolInstallation(ctx, tx.Tx)
+			if err != nil {
+				return err
+			}
+			retryOptions = installationInsertOpts(retryOptions)
+		}
 		result, err := client.InsertTx(ctx, tx.Tx, args, retryOptions)
 		if err != nil {
 			return fmt.Errorf("insert retry River job: %w", err)
@@ -1415,6 +1429,10 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 // RequeueMatchingApplyOperation preserves the child's immutable intent while
 // replacing a dead or explicitly failed River delivery in the same transaction.
 func (repository *SetupManagerRepository) RequeueMatchingApplyOperation(ctx context.Context, id uuid.UUID, client RiverInserter, args river.JobArgs, options *river.InsertOpts, recoverActive bool) (*Operation, error) {
+	return repository.requeueMatchingApplyOperation(ctx, id, client, args, options, recoverActive, 0)
+}
+
+func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx context.Context, id uuid.UUID, client RiverInserter, args river.JobArgs, options *river.InsertOpts, recoverActive bool, recoveryAttempt int) (*Operation, error) {
 	if client == nil {
 		client = repository.riverInserter
 	}
@@ -1438,6 +1456,9 @@ func (repository *SetupManagerRepository) RequeueMatchingApplyOperation(ctx cont
 		current, err := repository.GetOperationForUpdate(ctx, tx, id)
 		if err != nil {
 			return err
+		}
+		if recoveryAttempt != 0 && (current.Attempt != recoveryAttempt || (current.State != "queued" && current.State != "running")) {
+			return nil // A retry or settlement already superseded the recovery candidate.
 		}
 		if current.Kind != MatchingApplyOperationKind || (current.State != "failed" && (!recoverActive || (current.State != "queued" && current.State != "running"))) {
 			return fmt.Errorf("requeue matching apply: operation is not retryable")
@@ -1661,6 +1682,15 @@ func (repository *SetupManagerRepository) RequeueMatchingApplyOperation(ctx cont
 		}
 		inserted, err := client.InsertTx(ctx, tx.Tx, args, options)
 		if err != nil {
+			if recoverActive && recoveryAttempt == 0 && errors.Is(err, ErrToolInstallationActive) {
+				// Leave an exact, durable retry signal and continue recovering
+				// the other operations before River starts the installation.
+				if _, err := tx.NewUpdate().Model(current).Set("stage = ?", matchingApplyDeferredByToolInstall).
+					Set("updated_at = now()").WherePK().Exec(ctx); err != nil {
+					return fmt.Errorf("defer matching apply until tool installation finishes: %w", err)
+				}
+				return nil
+			}
 			return fmt.Errorf("requeue matching apply: insert River job: %w", err)
 		}
 		now := time.Now().UTC()

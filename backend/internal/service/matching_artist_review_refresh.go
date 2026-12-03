@@ -64,6 +64,20 @@ type ArtistMatchingReviewRefreshDetector struct {
 	frozenCursor uuid.UUID
 	pageSize     int
 	maxPages     int
+	admitWork    func(context.Context, func(context.Context) error) error
+}
+
+// WithWorkAdmission guards the actual review work, not the idle periodic tick.
+func (detector *ArtistMatchingReviewRefreshDetector) WithWorkAdmission(admit func(context.Context, func(context.Context) error) error) *ArtistMatchingReviewRefreshDetector {
+	detector.admitWork = admit
+	return detector
+}
+
+func (detector *ArtistMatchingReviewRefreshDetector) runCandidate(ctx context.Context, work func(context.Context) error) error {
+	if detector.admitWork != nil {
+		return detector.admitWork(ctx, work)
+	}
+	return work(ctx)
 }
 
 // WithArtistRetrieval lets a review rebuild the shortlist from accepted cache
@@ -128,7 +142,13 @@ scan:
 				problems = append(problems, err)
 				break scan
 			}
-			if err := detector.refreshCandidate(ctx, candidate); err != nil {
+			err := detector.runCandidate(ctx, func(ctx context.Context) error {
+				return detector.refreshCandidate(ctx, candidate)
+			})
+			if err == persistence.ErrToolInstallationActive {
+				return errors.Join(problems...)
+			}
+			if err != nil {
 				problems = append(problems, err)
 			}
 			cursor = candidate.GroupID
@@ -176,7 +196,14 @@ scan:
 				problems = append(problems, fmt.Errorf("frozen matching review refresh candidate identity is invalid"))
 				continue
 			}
-			if _, err := detector.frozen.RefreshFrozenMatchingReview(ctx, candidate); err != nil {
+			err := detector.runCandidate(ctx, func(ctx context.Context) error {
+				_, err := detector.frozen.RefreshFrozenMatchingReview(ctx, candidate)
+				return err
+			})
+			if err == persistence.ErrToolInstallationActive {
+				return problems
+			}
+			if err != nil {
 				if !isBenignArtistMatchingReviewRefreshError(err) {
 					problems = append(problems, fmt.Errorf("refresh frozen matching review for group %s: %w", candidate.GroupID, err))
 				}

@@ -152,10 +152,12 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		return err
 	}
 	expectedTargets := make(map[string]persistence.ToolInstallation)
+	readyByID := make(map[uuid.UUID]persistence.ToolInstallation, len(installations))
 	for _, installation := range installations {
 		if installation.State != "ready" {
 			continue
 		}
+		readyByID[installation.ID] = installation
 		for _, name := range tools.ExpectedExecutables(tools.PackageKind(installation.PackageKind), worker.platform.GOOS) {
 			path := filepath.Join(snapshot.NewRoot, installation.RelativePath, name)
 			expectedTargets[path] = installation
@@ -272,7 +274,7 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		if _, done := verified[file.InstallationID]; done {
 			continue
 		}
-		if err := worker.verifyInstallationVersion(ctx, payloadRoot, file); err != nil {
+		if err := worker.confirmInstallation(ctx, payloadRoot, readyByID[file.InstallationID], file); err != nil {
 			return worker.rollbackTargets(ctx, operation, snapshot, staging, ownedTargets, err)
 		}
 		verified[file.InstallationID] = struct{}{}
@@ -869,7 +871,7 @@ func (worker *MoveWorker) verifyTargets(ctx context.Context, snapshot service.Mo
 		if _, done := verified[file.InstallationID]; done {
 			continue
 		}
-		if err := worker.verifyInstallationVersion(ctx, snapshot.NewRoot, file); err != nil {
+		if err := worker.confirmInstallation(ctx, snapshot.NewRoot, installation, file); err != nil {
 			return err
 		}
 		verified[file.InstallationID] = struct{}{}
@@ -877,15 +879,18 @@ func (worker *MoveWorker) verifyTargets(ctx context.Context, snapshot service.Mo
 	return nil
 }
 
-func (worker *MoveWorker) verifyInstallationVersion(ctx context.Context, root string, file service.MoveFileIdentity) error {
-	verified, err := worker.lifecycle.VerifyInstallationVerified(ctx, root, file.RelativePath, file.PackageKind, file.ReleaseIdentity, worker.platform.GOOS)
-	if err != nil {
-		return err
+func (worker *MoveWorker) confirmInstallation(ctx context.Context, root string, installation persistence.ToolInstallation, file service.MoveFileIdentity) error {
+	if installation.ID != file.InstallationID || installation.PackageKind != string(file.PackageKind) ||
+		filepath.Clean(filepath.FromSlash(installation.RelativePath)) != filepath.Clean(filepath.FromSlash(file.RelativePath)) ||
+		installation.ReleaseIdentity != file.ReleaseIdentity ||
+		installation.PlatformGOOS != worker.platform.GOOS || installation.PlatformGOARCH != worker.platform.GOARCH {
+		return fmt.Errorf("move snapshot does not match managed installation identity")
 	}
-	if file.Version == "" || verified.Version != file.Version {
-		return fmt.Errorf("verified managed installation canonical version changed")
+	if file.Version == "" || file.Version != installation.Version {
+		return fmt.Errorf("move snapshot does not match managed installation version")
 	}
-	return nil
+	_, err := confirmReadyInstallation(ctx, worker.lifecycle, root, &installation, worker.platform.GOOS)
+	return err
 }
 
 func (worker *MoveWorker) removeOldSources(snapshot service.MoveSnapshot, staging string) error {

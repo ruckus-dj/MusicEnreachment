@@ -19,7 +19,7 @@ type LibraryEditionArtworkArgs struct {
 	ReleaseMBID string `json:"release_mbid"`
 }
 
-func (LibraryEditionArtworkArgs) Kind() string { return "library_edition_artwork_v2" }
+func (LibraryEditionArtworkArgs) Kind() string { return "library_edition_artwork_v1" }
 
 // ReleaseArtworkInsertOpts is the one cover-job admission policy. Active work
 // for the same exact MBID is reused so a publication request can only raise its

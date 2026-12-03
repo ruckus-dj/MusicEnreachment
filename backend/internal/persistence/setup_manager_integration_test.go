@@ -37,8 +37,8 @@ func (directory testToolsDirectory) GetToolsDirectory(context.Context) (string, 
 
 type acceptingInstallationVerifier struct{}
 
-func (acceptingInstallationVerifier) VerifyInstallationVerified(context.Context, string, string, tools.PackageKind, string, string) (tools.VerificationResult, error) {
-	return tools.VerificationResult{Version: "ffmpeg 7.1 + ffprobe 7.1"}, nil
+func (acceptingInstallationVerifier) ConfirmReadyInstallation(_ context.Context, _ string, installation tools.ReadyInstallation) (tools.VerificationResult, error) {
+	return tools.VerificationResult{Version: installation.Version, Evidence: installation.Evidence}, nil
 }
 
 type transactionTestArgs struct{}
@@ -715,6 +715,9 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 	if jobs != 1 {
 		t.Fatalf("River jobs = %d, want 1 committed job", jobs)
 	}
+	if _, err := client.JobCancel(ctx, *committedOperation.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
 
 	retryInstallation := createReadyInstallation(t, ctx, repository, "ffmpeg", "linux", "amd64", "8.0")
 	retryRoot, exists, err := persistence.NewSettingsRepository(database).Get(ctx, settings.ToolsDirectoryKey)
@@ -781,6 +784,9 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 	if jobs != 2 {
 		t.Fatalf("River jobs after retry rollback = %d, want two committed jobs", jobs)
 	}
+	if _, err := client.JobCancel(ctx, *retried.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
 
 	preparing := &persistence.ToolInstallation{
 		ID: uuid.New(), PackageKind: "fpcalc", PlatformGOOS: "linux", PlatformGOARCH: "amd64",
@@ -804,6 +810,9 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 	}
 	if jobsAfterInstall != 3 {
 		t.Fatalf("River jobs after install start = %d, want 3", jobsAfterInstall)
+	}
+	if _, err := client.JobCancel(ctx, *installOperation.RiverJobID); err != nil {
+		t.Fatal(err)
 	}
 
 	duplicateTarget := *preparing

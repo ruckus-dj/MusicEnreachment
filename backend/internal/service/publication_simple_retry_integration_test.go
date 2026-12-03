@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -34,25 +33,22 @@ func TestPublicationRejectsChangedSourceAfterToolResolutionPostgreSQL(t *testing
 	})
 	for _, changed := range []string{"size", "mtime"} {
 		t.Run(changed, func(t *testing.T) {
-			var once sync.Once
-			var mutated bool
 			scenario := publicationDeliveryScenario{
-				afterToolVersion: func(sourceFile string) {
-					once.Do(func() {
+				run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, _ []byte) {
+					var mutated bool
+					afterPublicationToolsResolved(executor, func() {
 						if err := mutatePublicationSourceForFreshnessTest(sourceFile, changed); err != nil {
 							t.Fatal(err)
 						}
 						mutated = true
 					})
-				},
-				run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, _ string, output, target string, _ []byte) {
 					attempt, err := manager.ReadPublicationAttempt(ctx, operationID)
 					if err != nil || attempt == nil {
 						t.Fatalf("read rejected publication attempt = %+v, %v", attempt, err)
 					}
 					err = executor.ExecutePublicationDelivery(ctx, operationID, riverJobID, 1)
 					if !mutated {
-						t.Fatal("tool-version barrier did not mutate the source")
+						t.Fatal("tool-resolution barrier did not mutate the source")
 					}
 					if err == nil || !strings.Contains(err.Error(), "held publication source changed") {
 						t.Fatalf("changed source delivery error = %v, want safe freshness rejection", err)
@@ -70,6 +66,34 @@ func TestPublicationRejectsChangedSourceAfterToolResolutionPostgreSQL(t *testing
 			testPublicationSourceExecution(t, "Track.flac", true, scenario)
 		})
 	}
+}
+
+// afterPublicationToolsResolved observes the resolver's final delivery fence.
+// No native command is needed to place a deterministic fault at this boundary.
+func afterPublicationToolsResolved(executor *PublicationExecutor, callback func()) {
+	executor.repository = &publicationToolResolutionBoundary{publicationExecutorRepository: executor.repository, callback: callback}
+}
+
+type publicationToolResolutionBoundary struct {
+	publicationExecutorRepository
+	callback  func()
+	readTools bool
+}
+
+func (b *publicationToolResolutionBoundary) PublicationToolsForDelivery(ctx context.Context, guard persistence.PublicationDeliveryGuard) ([]persistence.SourceAnalysisToolSelection, *persistence.ToolInstallation, string, bool, error) {
+	selections, installation, root, valid, err := b.publicationExecutorRepository.PublicationToolsForDelivery(ctx, guard)
+	b.readTools = valid && err == nil
+	return selections, installation, root, valid, err
+}
+
+func (b *publicationToolResolutionBoundary) CheckPublicationDelivery(ctx context.Context, guard persistence.PublicationDeliveryGuard) (bool, error) {
+	valid, err := b.publicationExecutorRepository.CheckPublicationDelivery(ctx, guard)
+	if b.readTools && valid && err == nil && b.callback != nil {
+		callback := b.callback
+		b.callback = nil
+		callback()
+	}
+	return valid, err
 }
 
 func mutatePublicationSourceForFreshnessTest(sourceFile, changed string) error {
@@ -248,7 +272,7 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		writer := &countingSourceRepublishMetadataWriter{delegate: metadata.Writer{}}
 		executor.metadata = writer
 		priorBoot := uuid.New()
-		executor.commands = audioDeliveryTestCommands{afterVersion: func() { panic("simulated process interruption before candidate installation") }}
+		afterPublicationToolsResolved(executor, func() { panic("simulated process interruption before candidate installation") })
 		if err := executor.ExecutePublicationDelivery(ctx, beforeMoveAttempt.OperationID, beforeMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "simulated process interruption") {
 			t.Fatalf("before-move interrupted delivery error = %v", err)
 		}
@@ -515,13 +539,13 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		executor = NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{})
 		executor.metadata = writer
 		inspectedStickyMode := false
-		executor.commands = audioDeliveryTestCommands{afterVersion: func() {
+		afterPublicationToolsResolved(executor, func() {
 			liveAttempt, err := manager.ReadPublicationAttempt(ctx, afterMoveAttempt.OperationID)
 			if err != nil || liveAttempt == nil || liveAttempt.ResumeMode != persistence.PublicationResumeModeInspectSourceRepublishTarget {
 				t.Fatalf("sticky source-republish recovery mode during source-free redelivery = %+v, %v", liveAttempt, err)
 			}
 			inspectedStickyMode = true
-		}}
+		})
 		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err != nil {
 			t.Fatalf("source-free after-move inspection recovery: %v", err)
 		}

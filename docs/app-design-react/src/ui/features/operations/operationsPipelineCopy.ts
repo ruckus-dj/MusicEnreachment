@@ -227,7 +227,7 @@ const jobKindLabels: Record<string, LocalizedText> = {
     en: "Artist photo",
     ru: "Фотография артиста",
   },
-  library_edition_artwork_v2: {
+  library_edition_artwork_v1: {
     en: "Edition artwork",
     ru: "Обложка издания",
   },

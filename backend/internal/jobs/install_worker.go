@@ -139,7 +139,7 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 	}
 
 	if installation.State == "ready" {
-		verified, err := worker.lifecycle.VerifyInstallationVerified(ctx, root, installation.RelativePath, snapshot.PackageKind, snapshot.ReleaseIdentity, worker.platform.GOOS)
+		verified, err := confirmReadyInstallation(ctx, worker.lifecycle, root, installation, worker.platform.GOOS)
 		if err != nil {
 			return worker.failWithStaging(ctx, operation, installation, "verify", err, snapshot.ToolsRoot)
 		}

@@ -734,6 +734,69 @@ func TestInstallationWorkerRecoversCommittedReadyAfterLostResponse(t *testing.T)
 	}
 }
 
+type countingWorkerRunner struct{ calls int }
+
+func (runner *countingWorkerRunner) Run(context.Context, string, ...string) ([]byte, error) {
+	runner.calls++
+	return nil, errors.New("ready installation binary must not execute")
+}
+
+func TestInstallationWorkerConfirmsReadyRecoveryWithoutExecutingTools(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		name := "ready installation"
+		if missing {
+			name = "missing ready executable"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			id, installationID := uuid.New(), uuid.New()
+			root := t.TempDir()
+			relative := "fpcalc/v1.6.1"
+			directory := filepath.Join(root, relative)
+			if err := os.MkdirAll(directory, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if !missing {
+				if err := os.WriteFile(filepath.Join(directory, "fpcalc"), []byte("binary"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			snapshot, err := json.Marshal(service.InstallInputSnapshot{
+				SchemaVersion: 2, ToolsRoot: root, PackageKind: tools.PackageFPCalc, SourceName: "chromaprint",
+				ReleaseIdentity: "v1.6.1",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			operation := &persistence.Operation{ID: id, Kind: "install", State: "queued", Stage: "queued", Attempt: 1, RiverJobID: workerDeliveryID(), InputSnapshot: snapshot, TargetInstallationID: &installationID}
+			installation := &persistence.ToolInstallation{
+				ID: installationID, PackageKind: "fpcalc", PlatformGOOS: "linux", PlatformGOARCH: "amd64",
+				SourceName: "chromaprint", ReleaseIdentity: "v1.6.1", RelativePath: relative, State: "ready",
+				Version: "1.6.1", ExecutableVerificationOutput: json.RawMessage(`{"fpcalc":"fpcalc version 1.6.1"}`),
+			}
+			repository := &workerRepository{operation: operation, installation: installation}
+			runner := &countingWorkerRunner{}
+			worker := jobs.NewInstallationWorker(repository, service.NewOperations(repository), workerCatalog{},
+				workerSettings{root: root}, tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(runner))
+			if err := worker.Work(context.Background(), workerJob(id)); err != nil {
+				t.Fatal(err)
+			}
+			if runner.calls != 0 {
+				t.Fatalf("ready recovery executed %d installation binaries", runner.calls)
+			}
+			if missing {
+				if operation.State != "failed" || installation.State != "failed" {
+					t.Fatalf("missing ready executable state=%s installation=%s", operation.State, installation.State)
+				}
+				return
+			}
+			if operation.State != "succeeded" || installation.State != "ready" {
+				t.Fatalf("ready recovery state=%s installation=%s", operation.State, installation.State)
+			}
+		})
+	}
+}
+
 func TestInstallationWorkerDoesNotAdoptIdenticalUnknownFileOnRetry(t *testing.T) {
 	t.Parallel()
 	id, installationID := uuid.New(), uuid.New()

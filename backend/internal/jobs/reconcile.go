@@ -616,7 +616,12 @@ func reconcileMaterializedInstallation(ctx context.Context, repository interrupt
 			return true, worker.rollbackInstallPublication(ctx, operation, installation, root, staging, publication)
 		}
 	}
-	verified, err := lifecycle.VerifyInstallationVerified(ctx, root, installation.RelativePath, tools.PackageKind(installation.PackageKind), installation.ReleaseIdentity, installation.PlatformGOOS)
+	var verified tools.VerificationResult
+	if installation.State == "ready" {
+		verified, err = confirmReadyInstallation(ctx, lifecycle, root, installation, installation.PlatformGOOS)
+	} else {
+		verified, err = lifecycle.VerifyInstallationVerified(ctx, root, installation.RelativePath, tools.PackageKind(installation.PackageKind), installation.ReleaseIdentity, installation.PlatformGOOS)
+	}
 	if err != nil {
 		if ctx.Err() != nil || publication == nil {
 			return false, err

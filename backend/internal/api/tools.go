@@ -9,6 +9,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -190,6 +191,9 @@ func registerTools(api huma.API, dependencies Dependencies, tokens *preflightTok
 			return nil, huma.Error409Conflict("installation preflight expired or is invalid")
 		}
 		operation, err := dependencies.InstallOperations.StartFromPreflight(ctx, *entry.install, input.Body.ConfirmedConflicts)
+		if errors.Is(err, persistence.ErrWorkBlocksToolInstallation) {
+			return nil, huma.Error409Conflict("wait for unfinished work before starting a tool installation")
+		}
 		if err != nil {
 			return nil, huma.Error409Conflict("installation could not be started")
 		}

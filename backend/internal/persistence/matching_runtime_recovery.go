@@ -84,6 +84,33 @@ func (repository *SetupManagerRepository) RecoverMatchingRuntime(ctx context.Con
 	return nil
 }
 
+const matchingApplyDeferredByToolInstall = "deferred:tool_installation"
+
+// RecoverUndeliveredMatchingApplies repeats the startup requeue if an
+// installation temporarily refused it. Unlike startup recovery, a live
+// running River job may still have a worker and is never replaced here.
+func (repository *SetupManagerRepository) RecoverUndeliveredMatchingApplies(ctx context.Context, client RiverInserter) error {
+	var candidates []struct {
+		ID      uuid.UUID
+		Attempt int
+	}
+	if err := repository.db.NewRaw(`
+		SELECT operation.id, operation.attempt
+		FROM operation LEFT JOIN river_job job ON job.id=operation.river_job_id
+		WHERE operation.kind=? AND operation.stage=? AND operation.state IN ('queued', 'running')
+		  AND (job.id IS NULL OR job.state IN ('completed', 'cancelled', 'discarded'))
+		ORDER BY operation.created_at, operation.id`, MatchingApplyOperationKind, matchingApplyDeferredByToolInstall).Scan(ctx, &candidates); err != nil {
+		return fmt.Errorf("list matching applies without a delivery: %w", err)
+	}
+	for _, candidate := range candidates {
+		if _, err := repository.requeueMatchingApplyOperation(ctx, candidate.ID, client,
+			MatchingApplyOperationArgs{OperationID: candidate.ID}, nil, true, candidate.Attempt); err != nil {
+			return fmt.Errorf("recover undelivered matching apply %s: %w", candidate.ID, err)
+		}
+	}
+	return nil
+}
+
 // QuiesceObsoleteAutomaticMatchingRuns installs an internal execution fence
 // without changing operation/run status or completion timestamps. The proof is
 // deliberately limited to current-state automatic intent generations 2 and 3;

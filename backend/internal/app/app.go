@@ -83,8 +83,29 @@ func (dispatcher incomingMatchingReconcileDispatcher) DispatchPendingMatchingRec
 		if err := dispatcher.matchingRuntime.RecoverMatchingRuntime(ctx, dispatcher.river); err != nil {
 			return err
 		}
+		if err := dispatcher.matchingRuntime.RecoverUndeliveredMatchingApplies(ctx, dispatcher.river); err != nil {
+			return err
+		}
 	}
 	return dispatcher.repository.DispatchPendingMatchingReconciliations(ctx, dispatcher.river, dispatcher.logger)
+}
+
+// Startup does not wait for a queued installation: River hasn't started
+// yet. The periodic dispatchers retry the unchanged, durable work. Do not mask
+// a database error if a joined result also contains an admission conflict.
+func onlyDeferredByToolInstallation(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, cause := range joined.Unwrap() {
+			if !onlyDeferredByToolInstallation(cause) {
+				return false
+			}
+		}
+		return true
+	}
+	if cause := errors.Unwrap(err); cause != nil {
+		return onlyDeferredByToolInstallation(cause)
+	}
+	return err == persistence.ErrToolInstallationActive
 }
 
 func (dispatcher incomingMatchingReconcileDispatcher) dispatchNew(ctx context.Context) error {
@@ -208,13 +229,21 @@ func Run(ctx context.Context, config Config) error {
 		return fmt.Errorf("recover output reset: %w", err)
 	}
 	sourceInventory := persistence.NewSourceInventoryRepository(db)
-	incomingGroups := service.NewIncomingGroups(persistence.NewIncomingGroupingRepository(db))
+	groupingRepository := persistence.NewIncomingGroupingRepository(db)
+	groupingReader := service.NewIncomingGroups(groupingRepository)
 	incomingTagEncoding := persistence.NewIncomingTagEncodingRepository(db)
-	if err := incomingGroups.RefreshIfNeeded(ctx); err != nil {
+	refreshGrouping := func(ctx context.Context) error {
+		state, err := groupingRepository.State(ctx)
+		if err != nil || !state.NeedsRefresh {
+			return err
+		}
+		return setupManagerRepository.RunInlineWork(ctx, groupingReader.RefreshIfNeeded)
+	}
+	if err := refreshGrouping(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("recover incoming groups: %w", err)
 	}
-	groupingPool := jobs.NewIncomingGroupingPool(incomingGroups.RefreshIfNeeded)
-	incomingGroups = incomingGroups.WithScheduledRefresh(groupingPool.RefreshIfNeeded)
+	groupingPool := jobs.NewIncomingGroupingPool(refreshGrouping)
+	incomingGroups := groupingReader.WithScheduledRefresh(groupingPool.RefreshIfNeeded)
 	sourceAnalysis := service.NewSourceAnalysisOperations(
 		analysisWorkerRepository{SetupManagerRepository: setupManagerRepository, SourceInventoryRepository: sourceInventory},
 		registry, registry, platform, riverSlot,
@@ -243,7 +272,8 @@ func Run(ctx context.Context, config Config) error {
 	genreCatalogWorker := jobs.NewGenreCatalogWorker(genreCatalog)
 	genreCatalogRefreshDispatchWorker := jobs.NewGenreCatalogRefreshDispatchWorker(genreCatalog)
 	matchingEvaluation := service.NewMatchingEvaluationService(incomingGroups, persistence.NewIncomingGroupingRepository(db), persistence.NewProviderCacheRepository(db), persistence.NewIncomingMatchCandidateRepository(db), registry)
-	artistMatchingReviewRefresh := service.NewArtistMatchingReviewRefreshDetector(setupManagerRepository, matchingEvaluation, setupManagerRepository).WithArtistRetrieval(providerFetch)
+	artistMatchingReviewRefresh := service.NewArtistMatchingReviewRefreshDetector(setupManagerRepository, matchingEvaluation, setupManagerRepository).
+		WithArtistRetrieval(providerFetch).WithWorkAdmission(setupManagerRepository.RunInlineWork)
 	artistMatchingReviewRefreshWorker := jobs.NewArtistMatchingReviewRefreshWorker(artistMatchingReviewRefresh)
 	matchingReview := service.NewMatchingReviewService(persistence.NewIncomingMatchCandidateRepository(db))
 	matchingManual := service.NewMatchingManualService(persistence.NewIncomingMatchCandidateRepository(db))
@@ -458,30 +488,31 @@ func Run(ctx context.Context, config Config) error {
 			operationService, operationsPipeline, dataChanges, logger,
 		)
 	}()
-	riverSlot.riverAdmissionClient = riverClient
-	setupManagerRepository.SetRiverInserter(riverClient)
-	scanWorker.SetAnalysisBatchInserter(riverClient)
-	libraryArtworkScheduler.SetInserter(riverClient)
-	if err := genreCatalog.DispatchDueRefresh(ctx); err != nil {
-		return fmt.Errorf("recover genre catalog refresh: %w", err)
-	}
-	if err := setupManagerRepository.RecoverMatchingRuntime(ctx, riverSlot); err != nil {
+	workEnqueuer := persistence.NewWorkEnqueuer(sqldb, riverClient)
+	riverSlot.riverAdmissionClient = workEnqueuer
+	setupManagerRepository.SetRiverInserter(workEnqueuer)
+	scanWorker.SetAnalysisBatchInserter(workEnqueuer)
+	libraryArtworkScheduler.SetInserter(workEnqueuer)
+	if err := setupManagerRepository.RecoverMatchingRuntime(ctx, riverSlot); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("recover matching runtime: %w", err)
 	}
 	if err := jobs.ReconcileInterruptedOperations(ctx, setupManagerRepository, operationService,
 		setupManagerRepository.RiverJobLiveness, registry); err != nil {
 		return fmt.Errorf("reconcile interrupted operations: %w", err)
 	}
-	if err := sourceAnalysis.DispatchPending(ctx); err != nil {
+	if err := genreCatalog.DispatchDueRefresh(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
+		return fmt.Errorf("recover genre catalog refresh: %w", err)
+	}
+	if err := sourceAnalysis.DispatchPending(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("dispatch pending source analysis: %w", err)
 	}
 	if _, err := sourceInventory.EnsureStartupIncomingMatchingReconciliation(ctx); err != nil {
 		return fmt.Errorf("ensure startup incoming matching reconciliation: %w", err)
 	}
-	if err := matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx); err != nil {
+	if err := matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("dispatch pending incoming matching reconciliations: %w", err)
 	}
-	if err := publicationReconciliationDispatcher.DispatchPendingPublicationReconciliations(ctx); err != nil {
+	if err := publicationReconciliationDispatcher.DispatchPendingPublicationReconciliations(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("dispatch pending publication reconciliations: %w", err)
 	}
 
@@ -547,13 +578,13 @@ func Run(ctx context.Context, config Config) error {
 	})
 	installOperations := service.NewInstallOperations(setupManagerRepository, catalog, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
-	}, riverClient, registry)
+	}, workEnqueuer, registry)
 	installations := service.NewInstallations(persistence.NewToolInstallationRepository(db), platform.Platform, registry, tools.NewLifecycle(nil), registry)
 	moveTools := service.NewMoveTools(setupManagerRepository, registry, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
-	}, riverClient)
+	}, workEnqueuer)
 	sourceLocations := service.NewSourceLocations(sourceInventory)
-	sourceScan := service.NewSourceScanOperations(sourceInventory, sourceRoots, registry, platform, riverClient)
+	sourceScan := service.NewSourceScanOperations(sourceInventory, sourceRoots, registry, platform, workEnqueuer)
 	sourceLocationDetails := service.NewSourceLocationDetails(sourceInventory)
 
 	router := chi.NewRouter()

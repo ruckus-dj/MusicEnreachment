@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -36,45 +37,31 @@ func (r pinnedToolRunner) Run(ctx context.Context, name string, args ...string) 
 	return r(ctx, name, args...)
 }
 
-func TestPublicationPinnedToolsVerifyFrozenPair(t *testing.T) {
+func TestPublicationPinnedToolsConfirmFrozenPairFromPersistedEvidence(t *testing.T) {
 	for _, test := range []struct {
 		name    string
-		banner  string
-		mutate  func(string, string)
+		mutate  func(*pinnedToolRepo)
 		reverse bool
 		wantOK  bool
 	}{
-		{name: "exact frozen banner", banner: "ffmpeg version 7.0 build", wantOK: true},
-		{name: "wrong executable", banner: "not-ffmpeg version 7.0 build"},
-		{name: "changed banner", banner: "ffmpeg version 8.0 build"},
-		{name: "release identity release-1 differs from binary version 7.0", banner: "ffmpeg version 7.0 build", wantOK: true},
-		{name: "selection order is irrelevant", banner: "ffmpeg version 7.0 build", reverse: true, wantOK: true},
-		{name: "replacement during command", banner: "ffmpeg version 7.0 build", mutate: func(_ string, ffprobe string) {
-			_ = os.Remove(ffprobe)
-			_ = os.WriteFile(ffprobe, []byte("replacement"), 0o755)
+		{name: "exact frozen banners", wantOK: true},
+		{name: "wrong persisted executable banner", mutate: func(repo *pinnedToolRepo) {
+			repo.installation.ExecutableVerificationOutput = mustToolEvidence(map[string]string{"ffmpeg": "not-ffmpeg version 7.0 build", "ffprobe": "ffprobe version 7.0 build"})
 		}},
-		{name: "in-place change during ffprobe query", banner: "ffmpeg version 7.0 build", mutate: func(_ string, ffmpeg string) {
-			_ = os.WriteFile(ffmpeg, []byte("truncated"), 0o755)
-			changed := time.Now().Add(2 * time.Second)
-			_ = os.Chtimes(ffmpeg, changed, changed)
+		{name: "changed frozen selection banner", mutate: func(repo *pinnedToolRepo) {
+			repo.selections[0].VersionBanner = "ffmpeg version 8.0 build"
 		}},
+		{name: "selection order is irrelevant", reverse: true, wantOK: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			root, selections, repo := pinnedToolFixture(t, true)
+			_, selections, repo := pinnedToolFixture(t, true)
+			if test.mutate != nil {
+				test.mutate(repo)
+			}
 			calls := 0
-			runner := pinnedToolRunner(func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			runner := pinnedToolRunner(func(context.Context, string, ...string) ([]byte, error) {
 				calls++
-				if test.mutate != nil && (test.name == "in-place change during ffprobe query" && filepath.Base(name) == "ffprobe" || test.name != "in-place change during ffprobe query" && calls == 1) {
-					mutatedPath := filepath.Join(root, "ffmpeg", "release-1", "ffprobe")
-					if test.name == "in-place change during ffprobe query" {
-						mutatedPath = filepath.Join(root, "ffmpeg", "release-1", "ffmpeg")
-					}
-					test.mutate(name, mutatedPath)
-				}
-				if filepath.Base(name) == "ffprobe" {
-					return []byte("ffprobe version 7.0 build\n"), nil
-				}
-				return []byte(test.banner + "\n"), nil
+				return nil, errors.New("ready installation binary must not execute")
 			})
 			if test.reverse {
 				selections[0], selections[1] = selections[1], selections[0]
@@ -84,10 +71,37 @@ func TestPublicationPinnedToolsVerifyFrozenPair(t *testing.T) {
 			if (err == nil && ok) != test.wantOK {
 				t.Fatalf("Resolve() ok=%v err=%v, want ok=%v", ok, err, test.wantOK)
 			}
-			if test.name == "in-place change during ffprobe query" && (pair.FFmpeg != "" || pair.FFprobe != "") {
-				t.Fatalf("Resolve() returned a partial pair after executable mutation: %+v", pair)
+			if calls != 0 {
+				t.Fatalf("Resolve() executed %d ready installation binaries", calls)
+			}
+			if ok && (pair.FFmpeg == "" || pair.FFprobe == "") {
+				t.Fatalf("Resolve() returned an incomplete confirmed pair: %+v", pair)
 			}
 		})
+	}
+}
+
+func TestPublicationPinnedToolsResolveRepeatedlyWithoutExecutingTools(t *testing.T) {
+	_, selections, repo := pinnedToolFixture(t, true)
+	calls := 0
+	runner := pinnedToolRunner(func(context.Context, string, ...string) ([]byte, error) {
+		calls++
+		return nil, errors.New("ready installation binary must not execute")
+	})
+	resolver := NewPublicationPinnedToolsResolver(repo, runner, tools.Platform{GOOS: "linux", GOARCH: "amd64"})
+	// Publication preparation, candidate validation, and recovery can resolve
+	// the same frozen pair more than once. None of them may execute -version.
+	for range 3 {
+		if _, ok, err := resolver.Resolve(context.Background(), persistence.PublicationDeliveryGuard{}, selections); err != nil || !ok {
+			t.Fatalf("Resolve() = ok=%v err=%v", ok, err)
+		}
+	}
+	adapter := NewGuardedPublicationPinnedTools(resolver, persistence.PublicationDeliveryGuard{})
+	if _, err := adapter.Executable(context.Background(), selections, "ffprobe"); err != nil {
+		t.Fatalf("Executable(ffprobe): %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("publication executed %d ready installation binaries", calls)
 	}
 }
 
@@ -139,7 +153,7 @@ func TestPublicationPinnedToolsRejectMissingPairSymlinkAndCallerOverride(t *test
 	})
 	t.Run("symlink leaf", func(t *testing.T) {
 		root, _, repo := pinnedToolFixture(t, true)
-		probe := filepath.Join(root, "ffmpeg", "release-1", "ffprobe")
+		probe := filepath.Join(root, "ffmpeg", "7.0", "ffprobe")
 		_ = os.Remove(probe)
 		if err := os.Symlink("ffmpeg", probe); err != nil {
 			t.Skip(err)
@@ -154,7 +168,7 @@ func TestPublicationPinnedToolsRejectMissingPairSymlinkAndCallerOverride(t *test
 	t.Run("symlink parent", func(t *testing.T) {
 		root := t.TempDir()
 		real := filepath.Join(root, "real")
-		if err := os.MkdirAll(filepath.Join(real, "release-1"), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(real, "7.0"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		link := filepath.Join(root, "ffmpeg")
@@ -162,9 +176,9 @@ func TestPublicationPinnedToolsRejectMissingPairSymlinkAndCallerOverride(t *test
 			t.Skip(err)
 		}
 		for _, name := range []string{"ffmpeg", "ffprobe"} {
-			_ = os.WriteFile(filepath.Join(real, "release-1", name), []byte("tool"), 0o755)
+			_ = os.WriteFile(filepath.Join(real, "7.0", name), []byte("tool"), 0o755)
 		}
-		repo := pinnedRepoFor(root, filepath.Join(link, "release-1"))
+		repo := pinnedRepoFor(root, filepath.Join(link, "7.0"))
 		resolver := NewPublicationPinnedToolsResolver(repo, pinnedToolRunner(func(context.Context, string, ...string) ([]byte, error) {
 			return []byte("ffmpeg version 7.0 build"), nil
 		}), tools.Platform{GOOS: "linux", GOARCH: "amd64"})
@@ -186,7 +200,7 @@ func TestPublicationPinnedToolsRejectMissingPairSymlinkAndCallerOverride(t *test
 func pinnedToolFixture(t *testing.T, both bool) (string, []persistence.SourceAnalysisToolSelection, *pinnedToolRepo) {
 	t.Helper()
 	root := t.TempDir()
-	dir := filepath.Join(root, "ffmpeg", "release-1")
+	dir := filepath.Join(root, "ffmpeg", "7.0")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -198,16 +212,24 @@ func pinnedToolFixture(t *testing.T, both bool) (string, []persistence.SourceAna
 	return root, repo.selections, repo
 }
 
+func mustToolEvidence(evidence map[string]string) json.RawMessage {
+	raw, err := json.Marshal(evidence)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
 func pinnedRepoFor(root, dir string) *pinnedToolRepo {
 	id := uuid.New()
-	versions, _ := json.Marshal(map[string]string{"ffmpeg": "ffmpeg version 7.0 build", "ffprobe": "ffprobe version 7.0 build"})
+	versions := mustToolEvidence(map[string]string{"ffmpeg": "ffmpeg version 7.0 build", "ffprobe": "ffprobe version 7.0 build"})
 	now := time.Now()
 	return &pinnedToolRepo{
 		root: root, valid: true,
-		installation: &persistence.ToolInstallation{ID: id, PackageKind: "ffmpeg", PlatformGOOS: "linux", PlatformGOARCH: "amd64", RelativePath: "ffmpeg/release-1", Version: "ffmpeg 7.0 + ffprobe 7.0", State: "ready", VerifiedAt: &now, ExecutableVerificationOutput: versions},
+		installation: &persistence.ToolInstallation{ID: id, PackageKind: "ffmpeg", PlatformGOOS: "linux", PlatformGOARCH: "amd64", ReleaseIdentity: "7.0", RelativePath: "ffmpeg/7.0", Version: "ffmpeg 7.0 + ffprobe 7.0", State: "ready", VerifiedAt: &now, ExecutableVerificationOutput: versions},
 		selections: []persistence.SourceAnalysisToolSelection{
-			{PackageKind: "ffmpeg", InstallationID: id, RelativePath: "ffmpeg/release-1", Executable: "ffmpeg", Version: "ffmpeg 7.0 + ffprobe 7.0", VersionBanner: "ffmpeg version 7.0 build"},
-			{PackageKind: "ffmpeg", InstallationID: id, RelativePath: "ffmpeg/release-1", Executable: "ffprobe", Version: "ffmpeg 7.0 + ffprobe 7.0", VersionBanner: "ffprobe version 7.0 build"},
+			{PackageKind: "ffmpeg", InstallationID: id, RelativePath: "ffmpeg/7.0", Executable: "ffmpeg", Version: "ffmpeg 7.0 + ffprobe 7.0", VersionBanner: "ffmpeg version 7.0 build"},
+			{PackageKind: "ffmpeg", InstallationID: id, RelativePath: "ffmpeg/7.0", Executable: "ffprobe", Version: "ffmpeg 7.0 + ffprobe 7.0", VersionBanner: "ffprobe version 7.0 build"},
 		},
 	}
 }

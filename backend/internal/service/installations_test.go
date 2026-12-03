@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -50,38 +51,138 @@ func (directory toolsDirectoryFixture) GetToolsDirectory(context.Context) (strin
 	return string(directory), true, nil
 }
 
-type installationVerifierFixture struct {
-	err   error
-	calls int
+type installationConfirmerFixture struct {
+	err    error
+	calls  int
+	result tools.VerificationResult
 }
 
-func (verifier *installationVerifierFixture) VerifyInstallationVerified(context.Context, string, string, tools.PackageKind, string, string) (tools.VerificationResult, error) {
-	verifier.calls++
-	return tools.VerificationResult{}, verifier.err
+func (confirmer *installationConfirmerFixture) ConfirmReadyInstallation(context.Context, string, tools.ReadyInstallation) (tools.VerificationResult, error) {
+	confirmer.calls++
+	return confirmer.result, confirmer.err
 }
 
-func TestActivationDoesNotChangeActiveSelectionWhenBinaryVerificationFails(t *testing.T) {
+func TestActivationDoesNotChangeActiveSelectionWhenReadyConfirmationFails(t *testing.T) {
 	id := uuid.New()
 	repository := &installationRepositoryFixture{installation: &persistence.ToolInstallation{
 		ID: id, PackageKind: "ffmpeg", PlatformGOOS: "linux", PlatformGOARCH: "amd64",
 		State: "ready", RelativePath: "ffmpeg/8.0", ReleaseIdentity: "8.0",
+		Version:                      "ffmpeg 8.0 + ffprobe 8.0",
+		ExecutableVerificationOutput: json.RawMessage(`{"ffmpeg":"ffmpeg version 8.0","ffprobe":"ffprobe version 8.0"}`),
 	}}
-	verifier := &installationVerifierFixture{err: errors.New("binary mismatch")}
+	confirmer := &installationConfirmerFixture{err: errors.New("confirmation mismatch")}
 	installations := service.NewInstallations(
 		repository,
 		settings.Platform{GOOS: "linux", GOARCH: "amd64"},
 		toolsDirectoryFixture("/tools"),
-		verifier,
+		confirmer,
 	)
 
 	if err := installations.Activate(context.Background(), "ffmpeg", id); err == nil {
-		t.Fatal("activation accepted a binary that failed re-verification")
+		t.Fatal("activation accepted a ready installation that failed confirmation")
 	}
 	if repository.activated {
-		t.Fatal("active setting changed after failed executable verification")
+		t.Fatal("active setting changed after failed ready confirmation")
 	}
-	if verifier.calls != 1 {
-		t.Fatalf("verification calls = %d, want 1", verifier.calls)
+	if confirmer.calls != 1 {
+		t.Fatalf("confirmation calls = %d, want 1", confirmer.calls)
+	}
+}
+
+type countingCommandRunner struct{ calls int }
+
+func (runner *countingCommandRunner) Run(context.Context, string, ...string) ([]byte, error) {
+	runner.calls++
+	return nil, errors.New("ready installation binary must not execute")
+}
+
+func TestActivationConfirmsPersistedInstallationWithoutExecutingTools(t *testing.T) {
+	root := t.TempDir()
+	id := uuid.New()
+	relative := filepath.Join("ffmpeg", "8.0")
+	directory := filepath.Join(root, relative)
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	evidence := map[string]string{"ffmpeg": "ffmpeg version 8.0", "ffprobe": "ffprobe version 8.0"}
+	for name := range evidence {
+		if err := os.WriteFile(filepath.Join(directory, name), []byte("binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rawEvidence, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := tools.CanonicalPackageVersion(evidence, tools.PackageFFmpeg, "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installation := &persistence.ToolInstallation{
+		ID: id, PackageKind: "ffmpeg", PlatformGOOS: "linux", PlatformGOARCH: "amd64",
+		State: "ready", ReleaseIdentity: "8.0", RelativePath: relative,
+		Version: version, ExecutableVerificationOutput: rawEvidence,
+	}
+	repository := &installationRepositoryFixture{installation: installation}
+	runner := &countingCommandRunner{}
+	installations := service.NewInstallations(
+		repository,
+		settings.Platform{GOOS: "linux", GOARCH: "amd64"},
+		toolsDirectoryFixture(root),
+		tools.NewLifecycle(runner),
+	)
+	if err := installations.Activate(context.Background(), "ffmpeg", id); err != nil {
+		t.Fatalf("activate persisted ready installation: %v", err)
+	}
+	if runner.calls != 0 {
+		t.Fatalf("activation executed %d ready installation commands, want 0", runner.calls)
+	}
+	if !repository.activated {
+		t.Fatal("active installation was not recorded")
+	}
+}
+
+func TestActivationRejectsMissingReadyInstallationFileWithoutExecutingTools(t *testing.T) {
+	root := t.TempDir()
+	id := uuid.New()
+	relative := filepath.Join("ffmpeg", "8.0")
+	directory := filepath.Join(root, relative)
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	evidence := map[string]string{"ffmpeg": "ffmpeg version 8.0", "ffprobe": "ffprobe version 8.0"}
+	if err := os.WriteFile(filepath.Join(directory, "ffmpeg"), []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawEvidence, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := tools.CanonicalPackageVersion(evidence, tools.PackageFFmpeg, "linux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installation := &persistence.ToolInstallation{
+		ID: id, PackageKind: "ffmpeg", PlatformGOOS: "linux", PlatformGOARCH: "amd64",
+		State: "ready", ReleaseIdentity: "8.0", RelativePath: relative,
+		Version: version, ExecutableVerificationOutput: rawEvidence,
+	}
+	repository := &installationRepositoryFixture{installation: installation}
+	runner := &countingCommandRunner{}
+	installations := service.NewInstallations(
+		repository,
+		settings.Platform{GOOS: "linux", GOARCH: "amd64"},
+		toolsDirectoryFixture(root),
+		tools.NewLifecycle(runner),
+	)
+	if err := installations.Activate(context.Background(), "ffmpeg", id); err == nil {
+		t.Fatal("activation accepted a ready installation with a missing executable")
+	}
+	if runner.calls != 0 {
+		t.Fatalf("activation executed %d ready installation commands, want 0", runner.calls)
+	}
+	if repository.activated {
+		t.Fatal("active setting changed after missing ready executable")
 	}
 }
 

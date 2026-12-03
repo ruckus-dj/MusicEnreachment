@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,7 +16,7 @@ import (
 
 func TestPublicationPinnedToolsResolveWindowsNativeEvidence(t *testing.T) {
 	root := t.TempDir()
-	dir := filepath.Join(root, "ffmpeg", "release-1")
+	dir := filepath.Join(root, "ffmpeg", "7.1")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -26,8 +27,8 @@ func TestPublicationPinnedToolsResolveWindowsNativeEvidence(t *testing.T) {
 	}
 
 	const ffmpegBanner = "ffmpeg version 7.1.1 build"
-	const ffprobeBanner = "ffprobe version 6.1.1 build"
-	version := "ffmpeg 7.1.1 + ffprobe 6.1.1"
+	const ffprobeBanner = "ffprobe version 7.1.1 build"
+	version := "ffmpeg 7.1.1 + ffprobe 7.1.1"
 	id := uuid.New()
 	versions, err := json.Marshal(map[string]string{"ffmpeg.exe": ffmpegBanner, "ffprobe.exe": ffprobeBanner})
 	if err != nil {
@@ -39,24 +40,18 @@ func TestPublicationPinnedToolsResolveWindowsNativeEvidence(t *testing.T) {
 		valid: true,
 		installation: &persistence.ToolInstallation{
 			ID: id, PackageKind: "ffmpeg", PlatformGOOS: "windows", PlatformGOARCH: "amd64",
-			RelativePath: "ffmpeg/release-1", Version: version, State: "ready", VerifiedAt: &now,
+			ReleaseIdentity: "7.1", RelativePath: "ffmpeg/7.1", Version: version, State: "ready", VerifiedAt: &now,
 			ExecutableVerificationOutput: versions,
 		},
 		selections: []persistence.SourceAnalysisToolSelection{
-			{PackageKind: "ffmpeg", InstallationID: id, RelativePath: "ffmpeg/release-1", Executable: "ffmpeg", Version: version, VersionBanner: ffmpegBanner},
-			{PackageKind: "ffmpeg", InstallationID: id, RelativePath: "ffmpeg/release-1", Executable: "ffprobe", Version: version, VersionBanner: ffprobeBanner},
+			{PackageKind: "ffmpeg", InstallationID: id, RelativePath: "ffmpeg/7.1", Executable: "ffmpeg", Version: version, VersionBanner: ffmpegBanner},
+			{PackageKind: "ffmpeg", InstallationID: id, RelativePath: "ffmpeg/7.1", Executable: "ffprobe", Version: version, VersionBanner: ffprobeBanner},
 		},
 	}
-	runner := pinnedToolRunner(func(_ context.Context, name string, _ ...string) ([]byte, error) {
-		switch filepath.Base(name) {
-		case "ffmpeg.exe":
-			return []byte(ffmpegBanner + "\n"), nil
-		case "ffprobe.exe":
-			return []byte(ffprobeBanner + "\n"), nil
-		default:
-			t.Fatalf("unexpected executable path %q", name)
-			return nil, nil
-		}
+	calls := 0
+	runner := pinnedToolRunner(func(context.Context, string, ...string) ([]byte, error) {
+		calls++
+		return nil, errors.New("ready installation binary must not execute")
 	})
 
 	pair, ok, err := NewPublicationPinnedToolsResolver(repo, runner, tools.Platform{GOOS: "windows", GOARCH: "amd64"}).Resolve(context.Background(), persistence.PublicationDeliveryGuard{}, repo.selections)
@@ -65,5 +60,8 @@ func TestPublicationPinnedToolsResolveWindowsNativeEvidence(t *testing.T) {
 	}
 	if filepath.Base(pair.FFmpeg) != "ffmpeg.exe" || filepath.Base(pair.FFprobe) != "ffprobe.exe" || pair.FFmpeg == pair.FFprobe {
 		t.Fatalf("Resolve() returned paths %q and %q", pair.FFmpeg, pair.FFprobe)
+	}
+	if calls != 0 {
+		t.Fatalf("Resolve() executed %d ready installation binaries", calls)
 	}
 }

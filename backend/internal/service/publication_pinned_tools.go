@@ -17,8 +17,11 @@ type publicationPinnedToolsRepository interface {
 	CheckPublicationDelivery(context.Context, persistence.PublicationDeliveryGuard) (bool, error)
 }
 
-// PublicationPinnedToolsResolver resolves only the frozen ffmpeg/ffprobe pair. The
-// runner is mandatory: callers cannot silently fall back to PATH/system tools.
+// PublicationPinnedToolsResolver resolves only the frozen ffmpeg/ffprobe pair.
+// Ready installations are confirmed from their persisted installation record;
+// callers cannot silently fall back to PATH/system tools. The runner remains in
+// the construction boundary for existing publication command wiring, but it is
+// never used to confirm a ready installation.
 type PublicationPinnedToolsResolver struct {
 	repository publicationPinnedToolsRepository
 	runner     tools.CommandRunner
@@ -91,8 +94,8 @@ func (resolver *PublicationPinnedToolsResolver) Resolve(ctx context.Context, gua
 // deliveries and reconciliation producers. The caller must already own durable
 // tools-read authority and supply its independent final freshness check.
 func (resolver *PublicationPinnedToolsResolver) resolveHeldSnapshot(ctx context.Context, frozen []persistence.SourceAnalysisToolSelection, installation *persistence.ToolInstallation, root string, checkAlive func(context.Context) (bool, error)) (PublicationToolExecutables, bool, error) {
-	if resolver == nil || resolver.runner == nil || checkAlive == nil {
-		return PublicationToolExecutables{}, false, fmt.Errorf("held publication tools require command runner and authority check")
+	if resolver == nil || checkAlive == nil {
+		return PublicationToolExecutables{}, false, fmt.Errorf("held publication tools require installation confirmation and authority check")
 	}
 	if !resolver.platform.Supported() || !filepath.IsAbs(root) || filepath.Clean(root) != root {
 		return PublicationToolExecutables{}, false, fmt.Errorf("publication tools root or platform is invalid")
@@ -124,7 +127,6 @@ func (resolver *PublicationPinnedToolsResolver) resolveHeldSnapshot(ctx context.
 	// name. Verify the whole pair before returning either path.
 	paths := make(map[string]string, 2)
 	identities := make(map[string]os.FileInfo, 2)
-	evidence := make(map[string]string, 2)
 	var packageIdentity os.FileInfo
 	for _, selection := range frozen {
 		if selection.InstallationID != frozen[0].InstallationID {
@@ -162,28 +164,22 @@ func (resolver *PublicationPinnedToolsResolver) resolveHeldSnapshot(ctx context.
 			return PublicationToolExecutables{}, false, err
 		}
 		if !publicationExecutableIdentity(root, selection, resolver.platform.GOOS, packageIdentity, identities[selection.Executable]) {
-			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication executable changed before verification")
-		}
-		output, err := resolver.runner.Run(ctx, paths[selection.Executable], "-version")
-		if ctx.Err() != nil {
-			return PublicationToolExecutables{}, false, ctx.Err()
-		}
-		if err != nil {
-			return PublicationToolExecutables{}, false, fmt.Errorf("verify managed publication executable: %w", err)
-		}
-		if strings.TrimSpace(string(output)) != strings.TrimSpace(selection.VersionBanner) {
-			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication executable version does not match frozen metadata")
-		}
-		// Fresh verification evidence uses the same platform-native keys as the
-		// stored installation metadata that CanonicalPackageVersion consumes.
-		evidence[publicationExecutableFileName(selection.Executable, resolver.platform.GOOS)] = string(output)
-		if !publicationExecutableIdentity(root, selection, resolver.platform.GOOS, packageIdentity, identities[selection.Executable]) {
-			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication executable changed during verification")
+			return PublicationToolExecutables{}, false, fmt.Errorf("managed publication executable changed before confirmation")
 		}
 	}
-	canonical, err := tools.CanonicalPackageVersion(evidence, tools.PackageFFmpeg, resolver.platform.GOOS)
-	if err != nil || canonical != version {
-		return PublicationToolExecutables{}, false, fmt.Errorf("managed publication package version does not match frozen metadata")
+	confirmed, err := tools.ConfirmReadyInstallation(root, tools.ReadyInstallation{
+		PackageKind:     tools.PackageFFmpeg,
+		ReleaseIdentity: installation.ReleaseIdentity,
+		RelativePath:    installation.RelativePath,
+		Version:         version,
+		GOOS:            resolver.platform.GOOS,
+		Evidence:        versions,
+	})
+	if err != nil || confirmed.Version != version {
+		return PublicationToolExecutables{}, false, fmt.Errorf("managed publication package does not match its persisted confirmation: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return PublicationToolExecutables{}, false, err
 	}
 	stillValid, err := checkAlive(ctx)
 	if err != nil || !stillValid {
