@@ -14,6 +14,8 @@ const settingsFocusSelectors = {
   publicationTemplate: '[aria-describedby="publication-template-help"]',
   backgroundQueueSourceScan: "#settings-background-load-source-scan",
   backgroundQueueMatchingLocal: "#settings-background-load-matching-local",
+  backgroundQueuePublicationPreparation:
+    "#settings-background-load-publication-preparation",
   backgroundQueuePublicationAssets:
     "#settings-background-load-publication-assets",
   backgroundQueueLibraryArtistPhoto:

@@ -545,10 +545,13 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		}
 	}
 	var jobArgs river.JobArgs = publication.TrackArgs{OperationID: operationID}
+	var insertOpts *river.InsertOpts
 	if publicationInputsRequireAssetPreparation(input) {
 		jobArgs = publication.AssetsArgs{OperationID: operationID}
+	} else if publicationUsesPreparationQueue(input, request.ExpectedGeneration, request.matchingRecheckInstall()) {
+		insertOpts = publication.TrackInsertOpts(publication.PreparationQueue)
 	}
-	result, err := client.InsertTx(ctx, tx.Tx, jobArgs, nil)
+	result, err := client.InsertTx(ctx, tx.Tx, jobArgs, insertOpts)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: insert River job: %w", err)
 	}

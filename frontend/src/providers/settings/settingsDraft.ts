@@ -12,6 +12,7 @@ const settingsDraftFields = [
   "musicBrainzDelay",
   "backgroundQueueSourceScan",
   "backgroundQueueMatchingLocal",
+  "backgroundQueuePublicationPreparation",
   "backgroundQueuePublicationAssets",
   "backgroundQueueLibraryArtistPhoto",
   "backgroundQueueLibraryReleaseCovers",

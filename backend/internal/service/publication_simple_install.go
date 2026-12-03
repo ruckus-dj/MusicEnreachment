@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -147,60 +146,9 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	}
 	tempName := filepath.Base(targetAbsolute)
 	candidatePath := filepath.Join(tempDir, tempName)
-	resolver := NewPublicationPinnedToolsResolver(executor.repository, simplePublicationToolCommands{runner: commands}, executor.platform)
-	toolPair, validTools, err := resolver.Resolve(ctx, guard, input.Tools)
-	if err != nil || !validTools {
-		return errors.Join(err, errors.New("pinned publication tools are unavailable"))
-	}
-	ffmpegPath := toolPair.FFmpeg
-	pinned := NewGuardedPublicationPinnedTools(resolver, guard)
-	validator := executor.stageValidator
-	if validator == nil {
-		real := RealPublicationStageValidator{MetadataReader: metadata.Reader{}, Tools: pinned}
-		if runner, ok := commands.PublicationCommandRunner().(PublicationFileCommandRunner); ok {
-			real.Probe = func(ctx context.Context, executable string, input sourcefs.RegularFile, container publication.AudioContainer) ([]byte, error) {
-				demuxer, _ := publication.InputDemuxer(container)
-				request, err := tools.BuildPublicationFileCommandRequest(executable, demuxer, nil)
-				if err != nil {
-					return nil, err
-				}
-				var output []byte
-				err = input.Borrow(ctx, func(file *os.File) error {
-					request.Input = file
-					result, err := runner.RunFile(ctx, request)
-					output = result.Output
-					return err
-				})
-				return output, err
-			}
-		}
-		if input.ManualLyrics != nil {
-			validator = simpleManualLyricsValidator{validator: real}
-		} else {
-			validator = real
-		}
-	}
-	writer := executor.metadata
-	if writer == nil {
-		writer = metadata.Writer{}
-	}
-	var coverInput *persistence.PublicationAttemptCoverInput
-	if (input.Audio != nil && input.AudioUpgrade == nil && input.SourceRepublish == nil) || input.ManualCover != nil {
-		receipt, found, readErr := executor.repository.PublicationAttemptCoverInputForDelivery(ctx, guard)
-		if readErr != nil {
-			return fmt.Errorf("read frozen publication cover receipt: %w", readErr)
-		}
-		if input.ManualCover != nil && !found {
-			return errors.New("manual cover receipt is unavailable")
-		}
-		if found {
-			coverInput = &receipt
-		}
-	}
-	preparation := PublicationSimplePreparation{
-		Commands: commands.PublicationCommandRunner(), FFmpegPath: ffmpegPath, FFprobePath: toolPair.FFprobe,
-		Validator: validator, Metadata: writer, MetadataReader: metadata.Reader{},
-		PreparedLyrics: attempt.PreparedLyrics, CoverInput: coverInput,
+	preparation, err := executor.simplePublicationPreparation(ctx, attempt, input, guard, commands)
+	if err != nil {
+		return err
 	}
 	if input.Audio != nil {
 		privateInputPath := filepath.Join(tempDir, simplePublicationPrivateInputName)
@@ -647,7 +595,10 @@ func copyHeldPublicationSource(ctx context.Context, input *persistence.Publicati
 		return fmt.Errorf("create private publication source copy: %w", err)
 	}
 	copyErr := source.Borrow(ctx, func(file *os.File) error {
-		_, err := io.Copy(output, file)
+		written, err := io.Copy(output, io.LimitReader(file, input.SizeBytes))
+		if err == nil && written != input.SizeBytes {
+			return io.ErrUnexpectedEOF
+		}
 		return err
 	})
 	if copyErr == nil {

@@ -21,6 +21,8 @@ type BackgroundLoadSettings struct {
 	MusicBrainzSelfHostedConcurrency int            `json:"musicbrainz_self_hosted_concurrency" minimum:"1" maximum:"32"`
 }
 
+const publicationPreparationQueue = "publication-preparation"
+
 type backgroundLoad struct {
 	QueueWorkers    map[string]int `json:"queue_workers"`
 	SubprocessLimit int            `json:"subprocess_limit"`
@@ -28,12 +30,13 @@ type backgroundLoad struct {
 
 var defaultBackgroundLoad = backgroundLoad{
 	QueueWorkers: map[string]int{
-		"source-scan":            1,
-		"matching-local":         1,
-		"publication-assets":     1,
-		"library-artist-photo":   2,
-		"library-release-covers": 1,
-		"provider-acoustid":      1,
+		"source-scan":             1,
+		"matching-local":          1,
+		"publication-preparation": 2,
+		"publication-assets":      1,
+		"library-artist-photo":    2,
+		"library-release-covers":  1,
+		"provider-acoustid":       1,
 	},
 	SubprocessLimit: 4,
 }
@@ -47,6 +50,9 @@ var backgroundLoadSetting = settingDefinition[backgroundLoad]{
 	parse: func(value string) (backgroundLoad, error) {
 		var decoded backgroundLoad
 		err := json.Unmarshal([]byte(value), &decoded)
+		if err == nil {
+			normalizeBackgroundQueueWorkers(decoded.QueueWorkers)
+		}
 		return decoded, err
 	},
 	serialize: func(value backgroundLoad) string {
@@ -58,6 +64,19 @@ var backgroundLoadSetting = settingDefinition[backgroundLoad]{
 		return string(encoded)
 	},
 	validate: validateBackgroundLoad,
+}
+
+// normalizeBackgroundQueueWorkers fills the new preparation limit when reading
+// a persisted value written before that queue existed. Incoming API updates
+// must already contain the exact configurable key set and are validated before
+// serialization, so this fallback cannot hide a missing field in a new draft.
+func normalizeBackgroundQueueWorkers(workers map[string]int) {
+	if workers == nil {
+		return
+	}
+	if _, exists := workers[publicationPreparationQueue]; !exists {
+		workers[publicationPreparationQueue] = defaultBackgroundLoad.QueueWorkers[publicationPreparationQueue]
+	}
 }
 
 func validateBackgroundLoad(load backgroundLoad) error {

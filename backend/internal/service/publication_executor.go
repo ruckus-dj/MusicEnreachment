@@ -25,6 +25,7 @@ type PublicationExecutor struct {
 	commands       PublicationCommandRunner
 	stageValidator PublicationStageValidator
 	metadata       PublicationMetadataWriter
+	candidateJobs  persistence.RiverInserter
 }
 
 type publicationExecutorRepository interface {
@@ -83,15 +84,33 @@ func newPublicationExecutor(
 // the River args. The actual River row identity is passed separately so an
 // unrelated or stale job cannot claim the publication attempt.
 func (executor *PublicationExecutor) ExecutePublicationDelivery(ctx context.Context, operationID uuid.UUID, riverJobID int64, riverAttempt int) (resultErr error) {
+	return executor.executePublicationDelivery(ctx, operationID, riverJobID, riverAttempt, false)
+}
+
+// WithPreparedCandidateInserter wires the transactional prepare-to-install handoff.
+func (executor *PublicationExecutor) WithPreparedCandidateInserter(client persistence.RiverInserter) *PublicationExecutor {
+	executor.candidateJobs = client
+	return executor
+}
+
+func (executor *PublicationExecutor) ExecutePublicationPreparationDelivery(ctx context.Context, operationID uuid.UUID, riverJobID int64, riverAttempt int) error {
+	return executor.executePublicationDelivery(ctx, operationID, riverJobID, riverAttempt, true)
+}
+
+func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Context, operationID uuid.UUID, riverJobID int64, riverAttempt int, prepare bool) (resultErr error) {
 	if executor == nil || executor.repository == nil || executor.registry == nil || executor.coordinator == nil || executor.bootUUID == uuid.Nil || executor.commands == nil {
 		return errors.New("publication executor dependencies are unavailable")
 	}
 	if operationID == uuid.Nil || riverJobID <= 0 || riverAttempt <= 0 {
 		return errors.New("publication delivery identity is invalid")
 	}
-	releaseMutation, err := executor.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-	if err != nil {
-		return err
+	var releaseMutation func()
+	if !prepare {
+		var err error
+		releaseMutation, err = executor.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+		if err != nil {
+			return err
+		}
 	}
 	commands := newSimplePublicationTrackingRunner(executor.commands)
 	var releaseResources func()
@@ -100,14 +119,24 @@ func (executor *PublicationExecutor) ExecutePublicationDelivery(ctx context.Cont
 			if releaseResources != nil {
 				releaseResources()
 			}
-			releaseMutation()
+			if releaseMutation != nil {
+				releaseMutation()
+			}
 		}
 	}()
 	operation, err := executor.repository.GetOperation(ctx, operationID)
 	if err != nil {
 		return fmt.Errorf("read publication operation: %w", err)
 	}
-	if operation == nil || operation.Kind != "publish_track_v1" || operation.RiverJobID == nil || *operation.RiverJobID != riverJobID {
+	if operation == nil || operation.Kind != "publish_track_v1" {
+		return errors.New("publication River job does not match the running operation")
+	}
+	if operation.RiverJobID == nil || *operation.RiverJobID != riverJobID {
+		if prepare {
+			// A crash after handoff but before River acknowledges this job
+			// must not run preparation a second time.
+			return nil
+		}
 		return errors.New("publication River job does not match the running operation")
 	}
 	// River may redeliver after the database transaction committed but before
@@ -150,11 +179,11 @@ func (executor *PublicationExecutor) ExecutePublicationDelivery(ctx context.Cont
 		ClaimUUID: uuid.New(), BootUUID: executor.bootUUID, DeliveryToken: uuid.NewString(),
 		Epoch: attempt.Epoch, CandidateGeneration: attempt.CandidateGeneration, ExpectedPositionID: attempt.PositionID,
 	}
-	// One output-root lock deliberately serializes publication deliveries, including
-	// shared directory creation. Finer-grained scheduling can be added separately.
 	resources := []publication.ResourceLock{
-		{Key: "publication-output:" + filepath.Clean(outputPath), Mode: publication.Exclusive},
 		{Key: "publication-position:" + attempt.PositionID.String(), Mode: publication.Exclusive},
+	}
+	if !prepare {
+		resources = append(resources, publication.ResourceLock{Key: "publication-output:" + filepath.Clean(outputPath), Mode: publication.Exclusive})
 	}
 	if input.Audio != nil {
 		resources = append(resources, publication.ResourceLock{Key: "source-root:" + input.Audio.RootID.String(), Mode: publication.Shared})
@@ -200,6 +229,12 @@ func (executor *PublicationExecutor) ExecutePublicationDelivery(ctx context.Cont
 		return errors.Join(errors.New("publication frozen inputs are unavailable for this delivery"), err)
 	}
 	input = guarded
+	if prepare || attempt.PreparedCandidate != nil {
+		if prepare {
+			return executor.prepareFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root, commands)
+		}
+		return executor.installFirstPublicationCandidate(ctx, attempt, input, guard, root)
+	}
 	var matchingMove *persistence.MatchingRecheckPublicationMoveInput
 	if reader, ok := executor.repository.(interface {
 		ReadMatchingRecheckPublicationMoveInput(context.Context, persistence.PublicationDeliveryGuard) (*persistence.MatchingRecheckPublicationMoveInput, error)

@@ -8,6 +8,7 @@ const load = {
   queue_workers: {
     "source-scan": 1,
     "matching-local": 2,
+    "publication-preparation": 2,
     "publication-assets": 1,
     "library-artist-photo": 2,
     "library-release-covers": 1,

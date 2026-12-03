@@ -142,6 +142,10 @@ const poolLabels: Record<string, LocalizedText> = {
     ru: "Фоновая сверка сопоставления",
   },
   publication: { en: "Publication", ru: "Публикация" },
+  "publication-preparation": {
+    en: "Publication audio preparation",
+    ru: "Подготовка аудиопубликации",
+  },
   "publication-assets": {
     en: "Publication assets",
     ru: "Материалы публикации",

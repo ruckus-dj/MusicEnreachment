@@ -70,6 +70,10 @@ type TrackPublicationAttempt struct {
 	FrozenInputs        json.RawMessage            `bun:"frozen_inputs,type:jsonb,nullzero"`
 	NamespaceManifest   json.RawMessage            `bun:"namespace_manifest,type:jsonb"`
 	PreparedLyrics      *PublicationPreparedLyrics `bun:"prepared_lyrics,type:jsonb,nullzero"`
+	// PreparedCandidate is the exact private first-publication candidate that
+	// was durably prepared before installation. It is live recovery authority,
+	// not history: the result transaction consumes it together with the attempt.
+	PreparedCandidate *PublicationPreparedCandidate `bun:"prepared_candidate,type:jsonb,nullzero"`
 }
 
 // PublicationExecutionClaim fences one durable operation delivery.

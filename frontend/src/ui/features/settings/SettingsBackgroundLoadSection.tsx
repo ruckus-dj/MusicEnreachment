@@ -20,6 +20,7 @@ const english = {
     "Workers that may start from each queue at once. Coordinator and singleton queues stay fixed and are not listed here.",
   queueSourceScan: "Source scan",
   queueMatchingLocal: "Local matching",
+  queuePublicationPreparation: "Publication audio preparation",
   queuePublicationAssets: "Publication assets",
   queueArtistPhoto: "Artist photos",
   queueReleaseCovers: "Release covers",
@@ -31,7 +32,7 @@ const english = {
     "Maximum simultaneous requests to a self-hosted MusicBrainz server. Applies only in self-hosted mode.",
   detailsLabel: "Details",
   details:
-    "Queue limits control how many deliveries may start at once. Publication still serializes writes to the same output resources, so this is not a guarantee of concurrent file writes. Publication installation remains serialized by an exclusive mutex and is not configurable here.",
+    "Queue limits control how many deliveries may start at once. First-audio preparation runs in parallel and builds a private candidate; installation still serializes writes to the same output resources, so this is not a guarantee of concurrent file writes. Publication installation remains serialized by an exclusive mutex and is not configurable here.",
   rangeError: "Enter a whole number from 1 to 32.",
   dirty: "Background load has unsaved changes.",
   save: "Save background load",
@@ -48,6 +49,7 @@ const russian: BackgroundLoadCopy = {
     "Сколько воркеров каждой очереди может запускаться одновременно. Координаторы и одиночные очереди фиксированы и здесь не перечислены.",
   queueSourceScan: "Сканирование источников",
   queueMatchingLocal: "Локальное сопоставление",
+  queuePublicationPreparation: "Подготовка аудиопубликации",
   queuePublicationAssets: "Материалы публикации",
   queueArtistPhoto: "Фотографии артистов",
   queueReleaseCovers: "Обложки изданий",
@@ -59,7 +61,7 @@ const russian: BackgroundLoadCopy = {
     "Максимум одновременных запросов к собственному серверу MusicBrainz. Действует только в режиме собственного сервера.",
   detailsLabel: "Подробнее",
   details:
-    "Лимиты очередей определяют, сколько доставок может начаться одновременно. Публикация по-прежнему сериализует запись в одни и те же ресурсы вывода, поэтому это не гарантия параллельной записи файлов. Установка публикации сериализуется отдельной исключительной блокировкой и здесь не настраивается.",
+    "Лимиты очередей определяют, сколько доставок может начаться одновременно. Подготовка первой аудиопубликации выполняется параллельно и создаёт приватного кандидата; установка по-прежнему сериализует запись в одни и те же ресурсы вывода, поэтому это не гарантия параллельной записи файлов. Установка публикации сериализуется отдельной исключительной блокировкой и здесь не настраивается.",
   rangeError: "Введите целое число от 1 до 32.",
   dirty: "Есть несохранённые изменения фоновой нагрузки.",
   save: "Сохранить фоновую нагрузку",
@@ -74,6 +76,7 @@ const queueLabelKeys: Record<BackgroundLoadQueueID, keyof BackgroundLoadCopy> =
   {
     "source-scan": "queueSourceScan",
     "matching-local": "queueMatchingLocal",
+    "publication-preparation": "queuePublicationPreparation",
     "publication-assets": "queuePublicationAssets",
     "library-artist-photo": "queueArtistPhoto",
     "library-release-covers": "queueReleaseCovers",

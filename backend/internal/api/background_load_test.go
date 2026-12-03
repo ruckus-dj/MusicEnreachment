@@ -78,6 +78,13 @@ func TestBackgroundLoadSettings(t *testing.T) {
 			status: http.StatusBadRequest,
 		},
 		{
+			name: "preparation queue is required",
+			change: func(values *settings.BackgroundLoadSettings) {
+				delete(values.QueueWorkers, "publication-preparation")
+			},
+			status: http.StatusBadRequest,
+		},
+		{
 			name:   "worker ceiling",
 			change: func(values *settings.BackgroundLoadSettings) { values.QueueWorkers["source-scan"] = 33 },
 			status: http.StatusBadRequest,

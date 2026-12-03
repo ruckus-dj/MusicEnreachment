@@ -89,7 +89,7 @@ func (repository *SetupManagerRepository) InstallMatchingRecheckSamePath(
 		if !coverCurrent {
 			return ErrPublicationAdmissionConflict
 		}
-		committed, err := repository.commitPublicationResultTx(ctx, tx, guard, result)
+		committed, err := repository.commitPublicationResultTx(ctx, tx, guard, result, nil)
 		if err != nil || !committed {
 			return errors.Join(ErrPublicationAdmissionConflict, err)
 		}

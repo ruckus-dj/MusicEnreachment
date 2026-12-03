@@ -53,6 +53,13 @@ func runPlatformJobCommand(ctx context.Context, request JobCommandRequest) (resu
 	quarantined := false
 	readersJoined := false
 	defer func() {
+		if request.StagingLease != nil && !spawned {
+			// No child inherited the lease, so a failed launch proves that no
+			// writer can outlive this call.
+			result.QuiescenceEstablished = true
+		}
+	}()
+	defer func() {
 		if recovered := recover(); recovered != nil {
 			if spawned && !quarantined {
 				_ = windows.TerminateJobObject(native.job, 1)
@@ -133,6 +140,14 @@ func runPlatformJobCommand(ctx context.Context, request JobCommandRequest) (resu
 		return result, fmt.Errorf("duplicate job command input: %w", err)
 	}
 	native.input = inputChild
+	var leaseChild windows.Handle
+	if request.StagingLease != nil {
+		leaseChild, err = duplicateInheritable(windows.Handle(request.StagingLease.Fd()))
+		if err != nil {
+			return result, fmt.Errorf("duplicate job command staging lease: %w", err)
+		}
+		temporaryChildHandles = append(temporaryChildHandles, leaseChild)
+	}
 
 	stdoutRead, stdoutWrite, err := os.Pipe()
 	if err != nil {
@@ -188,6 +203,9 @@ func runPlatformJobCommand(ctx context.Context, request JobCommandRequest) (resu
 	}
 	defer attributeList.Delete()
 	handleList := []windows.Handle{inputChild, stdoutChild, stderrChild}
+	if leaseChild != 0 {
+		handleList = append(handleList, leaseChild)
+	}
 	if err := attributeList.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handleList[0]), unsafe.Sizeof(handleList[0])*uintptr(len(handleList))); err != nil {
 		return result, fmt.Errorf("configure job command handle list: %w", err)
 	}

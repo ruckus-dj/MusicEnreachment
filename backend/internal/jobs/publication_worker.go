@@ -15,6 +15,13 @@ type PublicationDeliveryExecutor interface {
 	ExecutePublicationDelivery(context.Context, uuid.UUID, int64, int) error
 }
 
+// PublicationPreparationDeliveryExecutor is an optional extension for the
+// first-audio preparation stage. Existing executors and test callbacks remain
+// valid; jobs routed to preparation require the extension at delivery time.
+type PublicationPreparationDeliveryExecutor interface {
+	ExecutePublicationPreparationDelivery(context.Context, uuid.UUID, int64, int) error
+}
+
 type publicationOperationNotifier interface {
 	Notify(uuid.UUID)
 }
@@ -38,11 +45,27 @@ func (worker *PublicationWorker) Work(ctx context.Context, job *river.Job[public
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	err := worker.executor.ExecutePublicationDelivery(ctx, job.Args.OperationID, job.ID, job.Attempt)
+	var err error
+	if job.Queue == publication.PreparationQueue {
+		preparation, ok := worker.executor.(PublicationPreparationDeliveryExecutor)
+		if !ok {
+			return errors.New("publication preparation executor is unavailable")
+		}
+		err = preparation.ExecutePublicationPreparationDelivery(ctx, job.Args.OperationID, job.ID, job.Attempt)
+	} else {
+		err = worker.executor.ExecutePublicationDelivery(ctx, job.Args.OperationID, job.ID, job.Attempt)
+	}
 	if worker.operations != nil {
 		worker.operations.Notify(job.Args.OperationID)
 	}
 	if err != nil {
+		// River recognizes a snooze through the error chain, but returning the
+		// sentinel unchanged keeps preparation's deliberate waiting distinct from
+		// a failed delivery.
+		var snooze *river.JobSnoozeError
+		if errors.As(err, &snooze) {
+			return err
+		}
 		return fmt.Errorf("execute publication delivery: %w", err)
 	}
 	return nil

@@ -34,12 +34,13 @@ const operationChangeNotificationsMigration = "20261202020000"
 const dataChangeNotificationsMigration = "20261202030000"
 const coverArtArchiveFrontLinkMigration = "20261203000000"
 const publicationCoverDerivativeMigration = "20261203010000"
+const publicationPreparedCandidateMigration = "20261203020000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
 	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration, publicationLyricsLookupMigration,
 	publicationAlbumArtworkMigration, operationChangeNotificationsMigration, dataChangeNotificationsMigration,
-	coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration,
+	coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -205,7 +206,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	assertMigrationGroup(t, group, []string{
 		publicationAlbumHandoffMigration, publicationLyricsLookupMigration, publicationAlbumArtworkMigration,
 		operationChangeNotificationsMigration, dataChangeNotificationsMigration, coverArtArchiveFrontLinkMigration,
-		publicationCoverDerivativeMigration,
+		publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
 	}, "rolled back album handoffs and lyrics lookup")
 }
 
@@ -525,6 +526,7 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	var coverFrontImageReference, coverFrontTuple int
 	var coverOriginalMIME, coverFrontImageMIME, coverOriginalIdentityKey, coverImageTuple int
 	var coverDerivativeTable, coverDerivativeVersionColumn, coverDerivativeReference, coverDerivativeImmutable int
+	var publicationPreparedCandidateColumns, publicationPreparedCandidateConstraint int
 	ctx := context.Background()
 	checks := []struct {
 		query  string
@@ -575,6 +577,8 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='publication_attempt_cover_input' AND column_name='cover_transform_version' AND data_type='integer' AND is_nullable='YES'`, &coverDerivativeVersionColumn, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.publication_attempt_cover_input'::regclass AND conname='publication_attempt_cover_input_cover_derivative_fkey' AND contype='f' AND confrelid='public.publication_cover_derivative'::regclass`, &coverDerivativeReference, 1},
 		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.publication_cover_derivative'::regclass AND tgname='publication_cover_derivative_immutable' AND NOT tgisinternal`, &coverDerivativeImmutable, 1},
+		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='track_publication_attempt' AND column_name='prepared_candidate' AND data_type='jsonb' AND is_nullable='YES'`, &publicationPreparedCandidateColumns, 1},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.track_publication_attempt'::regclass AND conname='track_publication_attempt_prepared_candidate_object' AND contype='c'`, &publicationPreparedCandidateConstraint, 1},
 	}
 	for _, check := range checks {
 		if err := database.NewRaw(check.query).Scan(ctx, check.result); err != nil {

@@ -149,6 +149,7 @@ export const initialDemoBackgroundLoad: BackgroundLoadNumbers = {
   queue_workers: {
     "source-scan": 1,
     "matching-local": 1,
+    "publication-preparation": 2,
     "publication-assets": 1,
     "library-artist-photo": 2,
     "library-release-covers": 1,

@@ -352,7 +352,7 @@ func Run(ctx context.Context, config Config) error {
 		setupManagerRepository, registry,
 		tools.Platform{GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH},
 		publicationCoordinator, publicationBootUUID, publicationCommands,
-	)
+	).WithPreparedCandidateInserter(riverSlot)
 	publicationWorker := jobs.NewPublicationWorker(publicationExecutor, operationService)
 	publicationAssets := service.NewPublicationAssetPreparer(
 		setupManagerRepository, riverSlot, service.NewPublicationLyricsResolver(registry, preparationLyrics), registry,
@@ -567,6 +567,11 @@ func Run(ctx context.Context, config Config) error {
 		ticker := time.NewTicker(service.SourceAnalysisArtifactCleanupDrainInterval)
 		defer ticker.Stop()
 		for {
+			if err := publicationExecutor.SweepPublicationStaging(artifactCleanupMaintenanceContext); err != nil {
+				if artifactCleanupMaintenanceContext.Err() == nil {
+					logger.Warn("sweep publication staging", "error", err)
+				}
+			}
 			admitted, err := artifactCleanupDrain.Drain(artifactCleanupMaintenanceContext)
 			if err != nil {
 				if artifactCleanupMaintenanceContext.Err() == nil {

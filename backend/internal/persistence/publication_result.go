@@ -47,13 +47,23 @@ func (repository *SetupManagerRepository) CommitPublicationResult(ctx context.Co
 	var committed bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		committed, err = repository.commitPublicationResultTx(ctx, tx, guard, result)
+		committed, err = repository.commitPublicationResultTx(ctx, tx, guard, result, nil)
 		return err
 	})
 	return committed && err == nil, err
 }
 
-func (repository *SetupManagerRepository) commitPublicationResultTx(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, result PublicationResult) (bool, error) {
+// commitPublicationResultTx installs the result in the caller's transaction.
+// An optional install callback runs after every database and prepared-candidate
+// validation and before the first result mutation. Only the prepared-candidate
+// path may pass a callback; ordinary sequential attempts pass nil.
+func (repository *SetupManagerRepository) commitPublicationResultTx(
+	ctx context.Context,
+	tx bun.Tx,
+	guard PublicationDeliveryGuard,
+	result PublicationResult,
+	install func(context.Context) error,
+) (bool, error) {
 	if err := validatePublicationDeliveryGuard(guard); err != nil {
 		return false, err
 	}
@@ -76,7 +86,11 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(ctx context.
 			WHERE operation_id=? AND predecessor_position_id<>position_id)`, guard.OperationID).Scan(ctx, &matchingMove); err != nil {
 			return fmt.Errorf("commit publication result: identify matching move: %w", err)
 		}
-		if matchingMove {
+		// A guarded prepared install validates the first source selection under
+		// the same table guards as admission. Take the source fingerprint gate
+		// before those guards and before any authority row lock so a source edit
+		// cannot deadlock on a row this transaction already fenced.
+		if matchingMove || install != nil {
 			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 				return err
 			}
@@ -118,6 +132,24 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(ctx context.
 		}
 		if (!input.SupportsExecution() && !validManualLyricsRewrite(input) && !validAudioUpgradeExecution(input) && !providerTags && !sourceRepublish) || input.IntentKind != attempt.IntentKind {
 			return nil
+		}
+		if attempt.PreparedCandidate != nil || install != nil {
+			if attempt.PreparedCandidate == nil {
+				return errors.New("commit publication result: guarded installation requires a prepared candidate")
+			}
+			if install == nil {
+				return errors.New("commit publication result: prepared candidate cannot be settled without guarded installation")
+			}
+			if err := validatePublicationPreparedCandidateForCommit(attempt.PreparedCandidate, attempt, input, result); err != nil {
+				return fmt.Errorf("commit publication result: %w", err)
+			}
+			current, err := checkFirstPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
+			if err != nil {
+				return err
+			}
+			if !current {
+				return nil
+			}
 		}
 		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
 		if err != nil {
@@ -329,6 +361,14 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(ctx context.
 			afterTags, _ := json.Marshal(afterMetadata.Tags)
 			if string(beforeTags) != string(afterTags) || !samePublicationLyricsOutcome(beforeAssets.Lyrics, assets.Lyrics) {
 				return errors.New("commit publication result: cover rewrite changed published metadata or lyrics")
+			}
+		}
+		if install != nil {
+			if err := install(ctx); err != nil {
+				return fmt.Errorf("commit publication result: native prepared install: %w", err)
+			}
+			if attempt.PreparedCandidate != nil && !samePublicationPreparedResult(attempt.PreparedCandidate.Result, result) {
+				return fmt.Errorf("commit publication result: installed result does not match the prepared candidate receipt: %w", ErrPublicationAdmissionConflict)
 			}
 		}
 		publication := TrackPublication{

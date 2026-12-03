@@ -27,6 +27,7 @@ func TestMatchingRecheckNativeInstallAndRecoveryPostgreSQL(t *testing.T) {
 func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 	t.Helper()
 	testPublicationSourceExecution(t, "Track.flac", true, publicationDeliveryScenario{
+		skipStagedPreparation: true,
 		run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, jobID int64, source, output, target string, original []byte) {
 			exec := func(query string, args ...any) {
 				t.Helper()

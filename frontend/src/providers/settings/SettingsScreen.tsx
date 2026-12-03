@@ -186,6 +186,7 @@ const backgroundLoadDraftFields: {
   queueWorkers: {
     "source-scan": "backgroundQueueSourceScan",
     "matching-local": "backgroundQueueMatchingLocal",
+    "publication-preparation": "backgroundQueuePublicationPreparation",
     "publication-assets": "backgroundQueuePublicationAssets",
     "library-artist-photo": "backgroundQueueLibraryArtistPhoto",
     "library-release-covers": "backgroundQueueLibraryReleaseCovers",

@@ -157,7 +157,7 @@ func TestCoverArtArchiveFrontLinkMigrationPreservesAndRestoresBytesPostgreSQL(t 
 	if err != nil {
 		t.Fatalf("roll back front link migration: %v", err)
 	}
-	assertMigrationGroup(t, group, []string{coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration}, "rolled back front link")
+	assertMigrationGroup(t, group, []string{coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration, publicationPreparedCandidateMigration}, "rolled back front link")
 
 	var restored []byte
 	var restoredMIME *string

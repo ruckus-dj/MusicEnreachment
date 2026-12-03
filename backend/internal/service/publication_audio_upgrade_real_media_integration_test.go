@@ -331,7 +331,8 @@ func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *t
 	var committedGeneration uuid.UUID
 	var binariesForDelivery toolsManagedExecutables
 	scenario := publicationDeliveryScenario{
-		beforeAdmission: beforeAdmission,
+		beforeAdmission:       beforeAdmission,
+		skipStagedPreparation: true,
 		run: func(ctx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, _ *PublicationExecutor, operationID uuid.UUID, firstJob int64, source, output, target string, _ []byte) {
 			settingsRepo := persistence.NewSettingsRepository(db)
 			registry := settings.New(settingsRepo, nil)

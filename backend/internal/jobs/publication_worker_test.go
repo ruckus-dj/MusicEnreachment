@@ -19,6 +19,16 @@ func (executor publicationExecutorFunc) ExecutePublicationDelivery(ctx context.C
 	return executor(ctx, id, jobID, attempt)
 }
 
+type publicationPreparationExecutorFunc func(context.Context, uuid.UUID, int64, int) error
+
+func (executor publicationPreparationExecutorFunc) ExecutePublicationDelivery(context.Context, uuid.UUID, int64, int) error {
+	return errors.New("unexpected installer delivery")
+}
+
+func (executor publicationPreparationExecutorFunc) ExecutePublicationPreparationDelivery(ctx context.Context, id uuid.UUID, jobID int64, attempt int) error {
+	return executor(ctx, id, jobID, attempt)
+}
+
 func TestPublicationWorkerDispatchesIdentity(t *testing.T) {
 	opID := uuid.New()
 	called := false
@@ -34,6 +44,55 @@ func TestPublicationWorkerDispatchesIdentity(t *testing.T) {
 	}
 	if !called {
 		t.Fatal("executor was not called")
+	}
+}
+
+func TestPublicationWorkerDispatchesPreparationQueue(t *testing.T) {
+	opID := uuid.New()
+	called := false
+	worker := NewPublicationWorker(publicationPreparationExecutorFunc(func(_ context.Context, gotID uuid.UUID, jobID int64, attempt int) error {
+		called = true
+		if gotID != opID || jobID != 44 || attempt != 2 {
+			t.Fatalf("unexpected preparation identity: %s %d %d", gotID, jobID, attempt)
+		}
+		return nil
+	}), nil)
+	job := publicationWorkerTestJob(opID, 44, 2)
+	job.Queue = publication.PreparationQueue
+	if err := worker.Work(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("preparation executor was not called")
+	}
+}
+
+func TestPublicationWorkerRequiresPreparationExecutor(t *testing.T) {
+	called := false
+	worker := NewPublicationWorker(publicationExecutorFunc(func(context.Context, uuid.UUID, int64, int) error {
+		called = true
+		return nil
+	}), nil)
+	job := publicationWorkerTestJob(uuid.New(), 44, 2)
+	job.Queue = publication.PreparationQueue
+	if err := worker.Work(context.Background(), job); err == nil {
+		t.Fatal("Work() error = nil, want unavailable preparation executor")
+	}
+	if called {
+		t.Fatal("installer executor was called for a preparation delivery")
+	}
+}
+
+func TestPublicationWorkerPassesThroughSnooze(t *testing.T) {
+	worker := NewPublicationWorker(publicationPreparationExecutorFunc(func(context.Context, uuid.UUID, int64, int) error {
+		return river.JobSnooze(time.Second)
+	}), nil)
+	job := publicationWorkerTestJob(uuid.New(), 44, 2)
+	job.Queue = publication.PreparationQueue
+	err := worker.Work(context.Background(), job)
+	var snooze *river.JobSnoozeError
+	if !errors.As(err, &snooze) || snooze.Duration != time.Second {
+		t.Fatalf("Work() error = %v, want the original snooze", err)
 	}
 }
 

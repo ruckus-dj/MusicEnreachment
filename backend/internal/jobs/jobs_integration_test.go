@@ -62,6 +62,11 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 			queue:   persistence.PublicationAutoAlbumQueue,
 		},
 		{args: publication.TrackArgs{OperationID: uuid.New()}, queue: publication.Queue},
+		{
+			args:    publication.TrackArgs{OperationID: uuid.New()},
+			options: &river.InsertOpts{Queue: publication.PreparationQueue},
+			queue:   publication.PreparationQueue,
+		},
 		{args: service.OperationJobArgs{OperationID: uuid.New()}, queue: service.ToolsOperationQueue},
 		{args: service.ProviderFetchOperationArgs{OperationID: uuid.New()}, queue: service.ProviderFetchQueue},
 		{

@@ -66,7 +66,8 @@ type OutputSemanticsRefreshRequest struct {
 type OutputResetSession struct{ conn *sql.Conn }
 
 type outputResetOutcomes struct {
-	RemovedCandidateOperationIDs []uuid.UUID `json:"removed_candidate_operation_ids"`
+	RemovedCandidateOperationIDs []uuid.UUID     `json:"removed_candidate_operation_ids"`
+	PublicationStaging           json.RawMessage `json:"publication_staging,omitempty"`
 }
 
 // RunOutputSemanticsRefresh validates the saved roots and browser projection
@@ -757,6 +758,18 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 				AND attempt.phase='queued'
 				AND job.state IN ('available','pending','retryable','scheduled')`); err != nil {
 		return fmt.Errorf("cancel untouched publication deliveries: %w", err)
+	}
+	// Reset never removes published output. Transfer only the app-owned,
+	// private staging directories of untouched installers to the janitor.
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_object(
+		'directory_name', prepared_candidate->'directory_name',
+		'output_identity', prepared_candidate->'output_identity',
+		'directory_identity', prepared_candidate->'directory_identity')), '[]'::jsonb)
+		FROM track_publication_attempt WHERE phase='queued' AND prepared_candidate IS NOT NULL`).Scan(&outcomes.PublicationStaging); err != nil {
+		return fmt.Errorf("record retired publication staging during output reset: %w", err)
+	}
+	if string(outcomes.PublicationStaging) == "[]" {
+		outcomes.PublicationStaging = nil
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE phase='queued'`); err != nil {
 		return fmt.Errorf("remove untouched publication attempts: %w", err)

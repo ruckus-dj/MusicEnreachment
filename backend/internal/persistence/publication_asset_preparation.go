@@ -259,7 +259,11 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 			return ErrPublicationAssetPreparationConflict
 		}
 
-		result, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: guard.OperationID}, nil)
+		trackQueue, err := publicationTrackQueue(ctx, tx, guard.OperationID, attempt, input, false)
+		if err != nil {
+			return fmt.Errorf("commit publication asset preparation: resolve install queue: %w", err)
+		}
+		result, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: guard.OperationID}, publication.TrackInsertOpts(trackQueue))
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: insert River job: %w", err)
 		}

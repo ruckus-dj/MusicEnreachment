@@ -42,6 +42,29 @@ func (lookup blockedPublicationLyrics) Lookup(ctx context.Context, metadata lrcl
 	}
 }
 
+type stagedPublicationExecutor struct {
+	prepared  chan<- uuid.UUID
+	installed chan<- uuid.UUID
+}
+
+func (executor stagedPublicationExecutor) ExecutePublicationDelivery(ctx context.Context, id uuid.UUID, _ int64, _ int) error {
+	select {
+	case executor.installed <- id:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (executor stagedPublicationExecutor) ExecutePublicationPreparationDelivery(ctx context.Context, id uuid.UUID, _ int64, _ int) error {
+	select {
+	case executor.prepared <- id:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -53,15 +76,9 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	lookup := blockedPublicationLyrics{started: make(chan lrclib.Metadata, 1), release: make(chan struct{})}
 	preparer := service.NewPublicationAssetPreparer(repository, slot,
 		service.NewPublicationLyricsResolver(registry, lookup), registry, tools.Platform{}, nil)
-	completed := make(chan uuid.UUID, 2)
-	installation := NewPublicationWorker(publicationExecutorFunc(func(ctx context.Context, id uuid.UUID, _ int64, _ int) error {
-		select {
-		case completed <- id:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}), nil)
+	prepared := make(chan uuid.UUID, 2)
+	installed := make(chan uuid.UUID, 2)
+	installation := NewPublicationWorker(stagedPublicationExecutor{prepared: prepared, installed: installed}, nil)
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, NewPublicationAssetWorker(preparer, nil))
 		river.AddWorker(workers, installation)
@@ -95,17 +112,17 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	var installed int
-	countInstallation := func() int {
+	var jobCount int
+	countJobs := func(queue string) int {
 		t.Helper()
 		if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE queue=? AND args->>'operation_id'=?`,
-			publication.Queue, operationID.String()).Scan(ctx, &installed); err != nil {
+			queue, operationID.String()).Scan(ctx, &jobCount); err != nil {
 			t.Fatal(err)
 		}
-		return installed
+		return jobCount
 	}
-	if count := countInstallation(); count != 0 {
-		t.Fatalf("installation jobs while lyrics are pending = %d; want 0", count)
+	if count := countJobs(publication.Queue) + countJobs(publication.PreparationQueue); count != 0 {
+		t.Fatalf("publication jobs while lyrics are pending = %d; want 0", count)
 	}
 	// A later metadata edit neither blocks on the HTTP request nor changes
 	// the frozen authority for this already-confirmed first publication.
@@ -118,7 +135,7 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 		t.Fatal(err)
 	}
 	select {
-	case id := <-completed:
+	case id := <-installed:
 		if id != unrelated {
 			t.Fatalf("publication started for %s before assets were ready", id)
 		}
@@ -127,20 +144,26 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	}
 	unblock()
 	select {
-	case id := <-completed:
+	case id := <-prepared:
 		if id != operationID {
-			t.Fatalf("publication after asset handoff = %s; want %s", id, operationID)
+			t.Fatalf("preparation after asset handoff = %s; want %s", id, operationID)
 		}
 	case <-ctx.Done():
-		t.Fatalf("prepared publication was not delivered: %v", ctx.Err())
+		t.Fatalf("prepared publication was not dispatched: %v", ctx.Err())
+	}
+	if count := countJobs(publication.PreparationQueue); count != 1 {
+		t.Fatalf("preparation jobs after handoff = %d; want one", count)
+	}
+	if count := countJobs(publication.Queue); count != 0 {
+		t.Fatalf("install jobs after handoff = %d; want none before the candidate exists", count)
 	}
 	if err := preparer.PreparePublicationAssets(ctx, operationID, job.Job.ID, 1); err != nil {
 		t.Fatalf("redeliver obsolete asset job: %v", err)
 	}
 	receipt, err := repository.ReadPublicationAttempt(ctx, operationID)
 	if err != nil || receipt == nil || receipt.PreparedLyrics == nil || receipt.PreparedLyrics.Source != "lrclib" ||
-		receipt.PreparedLyrics.Lyrics != "[00:01.00] prepared ahead" || countInstallation() != 1 {
-		t.Fatalf("expected one installation using exact prepared lyrics: %+v, %v", receipt, err)
+		receipt.PreparedLyrics.Lyrics != "[00:01.00] prepared ahead" || countJobs(publication.PreparationQueue) != 1 || countJobs(publication.Queue) != 0 {
+		t.Fatalf("expected one preparation delivery using exact prepared lyrics: %+v, %v", receipt, err)
 	}
 }
 

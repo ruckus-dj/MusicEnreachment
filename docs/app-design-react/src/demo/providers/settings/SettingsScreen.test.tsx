@@ -419,6 +419,7 @@ describe.each(["ru", "en"] as const)("SettingsScreen (%s)", (locale) => {
     expect(Object.keys(current.backgroundLoad?.queue_workers ?? {})).toEqual([
       "source-scan",
       "matching-local",
+      "publication-preparation",
       "publication-assets",
       "library-artist-photo",
       "library-release-covers",

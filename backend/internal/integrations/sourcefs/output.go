@@ -80,8 +80,8 @@ type OutputCleanup interface {
 	RemoveEmptyChildDir(context.Context, string, DirectoryIdentity, DirectoryIdentity) error
 }
 
-// DirectoryIdentity identifies the directory referenced by an open output
-// handle. It is suitable for persistence preparation, not proof against
+// DirectoryIdentity identifies a directory or regular file referenced by an
+// open handle. It is suitable for persistence preparation, not proof against
 // hostile concurrent actors or filesystem identifier reuse.
 type DirectoryIdentity struct {
 	Platform string `json:"platform"`

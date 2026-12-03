@@ -11,6 +11,7 @@ export const backgroundLoadMaxWorkers = 32;
 export const backgroundLoadQueueIDs = [
   "source-scan",
   "matching-local",
+  "publication-preparation",
   "publication-assets",
   "library-artist-photo",
   "library-release-covers",
@@ -42,6 +43,7 @@ export const backgroundLoadQueueFieldIDs: Record<
 > = {
   "source-scan": "queue:source-scan",
   "matching-local": "queue:matching-local",
+  "publication-preparation": "queue:publication-preparation",
   "publication-assets": "queue:publication-assets",
   "library-artist-photo": "queue:library-artist-photo",
   "library-release-covers": "queue:library-release-covers",

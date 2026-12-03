@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
@@ -36,6 +37,11 @@ type PublicationSimplePreparation struct {
 	// provider lookups or probing CURRENT itself.
 	PreparedLyrics *persistence.PublicationPreparedLyrics
 	CoverInput     *persistence.PublicationAttemptCoverInput
+	// PrivateAudioInput is an already verified copy owned by the caller.
+	PrivateAudioInput bool
+	// AudioCandidateLimit bounds staging transcodes; reaching it is an error,
+	// never a successful truncated publication.
+	AudioCandidateLimit int64
 }
 
 // PublicationSimplePreparationResult carries read-back evidence and a bounded
@@ -332,7 +338,9 @@ func (preparation PublicationSimplePreparation) Prepare(
 		return PublicationSimplePreparationResult{}, errors.New("ALAC technical shape check requires pinned ffprobe")
 	}
 	tempInput := filepath.Join(tempDir, "current-input"+"."+string(sourceFacts.Container))
-	if err := copyCurrentPublication(inputPath, tempInput); err != nil {
+	if input.Audio != nil && preparation.PrivateAudioInput {
+		tempInput = inputPath
+	} else if err := copyCurrentPublication(inputPath, tempInput); err != nil {
 		return PublicationSimplePreparationResult{}, err
 	}
 	facts := sourceFacts.AudioSourceFacts()
@@ -343,7 +351,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 			return PublicationSimplePreparationResult{}, fmt.Errorf("copy native publication candidate: %w", err)
 		}
 	} else {
-		if err := buildSimpleAudioCandidate(ctx, preparation.Commands, preparation.FFmpegPath, input.Format, facts, tempInput, outputPath); err != nil {
+		if err := preparation.buildAudioCandidate(ctx, input.Format, facts, tempInput, outputPath); err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("transform publication candidate: %w", err)
 		}
 	}
@@ -455,7 +463,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 			if err := copyCurrentPublication(tempInput, outputPath); err != nil {
 				return fmt.Errorf("rebuild initial publication candidate without lyrics: %w", err)
 			}
-		} else if err := buildSimpleAudioCandidate(ctx, preparation.Commands, preparation.FFmpegPath, input.Format, facts, tempInput, outputPath); err != nil {
+		} else if err := preparation.buildAudioCandidate(ctx, input.Format, facts, tempInput, outputPath); err != nil {
 			return fmt.Errorf("rebuild initial publication candidate without lyrics: %w", err)
 		}
 		deleteTag(tags, "LYRICS")
@@ -780,6 +788,15 @@ func buildSimpleAudioCandidate(
 	facts publication.AudioSourceFacts,
 	inputPath, outputPath string,
 ) error {
+	return (PublicationSimplePreparation{Commands: commands, FFmpegPath: ffmpegPath}).buildAudioCandidate(ctx, format, facts, inputPath, outputPath)
+}
+
+func (preparation PublicationSimplePreparation) buildAudioCandidate(
+	ctx context.Context,
+	format publication.AudioPublicationFormat,
+	facts publication.AudioSourceFacts,
+	inputPath, outputPath string,
+) error {
 	plan, err := publication.PlanAudioTransform(format, facts)
 	if err != nil {
 		return fmt.Errorf("plan publication audio transform: %w", err)
@@ -788,12 +805,24 @@ func buildSimpleAudioCandidate(
 	if err != nil {
 		return err
 	}
-	command, runErr := commands.Run(ctx, ffmpegPath, args...)
+	if preparation.AudioCandidateLimit > 0 {
+		args = append(args[:len(args)-1], "-fs", strconv.FormatInt(preparation.AudioCandidateLimit, 10), outputPath)
+	}
+	command, runErr := preparation.Commands.Run(ctx, preparation.FFmpegPath, args...)
 	if !command.QuiescenceEstablished {
 		return errors.Join(runErr, errors.New("publication transform quiescence was not established"))
 	}
 	if runErr != nil {
 		return runErr
+	}
+	if preparation.AudioCandidateLimit > 0 {
+		info, err := os.Stat(outputPath)
+		if err != nil {
+			return fmt.Errorf("measure publication staging file: %w", err)
+		}
+		if info.Size() >= preparation.AudioCandidateLimit {
+			return errors.New("publication candidate exceeds the preparation size limit")
+		}
 	}
 	return nil
 }

@@ -64,6 +64,7 @@ func (commands *PublicationJobCommands) runCommand(ctx context.Context, request 
 	}
 	request.Stdout = stdout
 	request.Stderr = stderr
+	request.StagingLease = tools.PublicationStagingLeaseFromContext(ctx)
 	backendResult, runErr := commands.run(ctx, request)
 	output, _, stdoutOverflow := stdout.Snapshot()
 	_, stderrBytes, stderrOverflow := stderr.Snapshot()

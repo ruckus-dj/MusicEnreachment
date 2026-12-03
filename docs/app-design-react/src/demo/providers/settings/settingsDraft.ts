@@ -43,6 +43,7 @@ export type SettingsTextDraft = {
   musicBrainzDelay: string;
   backgroundQueueSourceScan: string;
   backgroundQueueMatchingLocal: string;
+  backgroundQueuePublicationPreparation: string;
   backgroundQueuePublicationAssets: string;
   backgroundQueueLibraryArtistPhoto: string;
   backgroundQueueLibraryReleaseCovers: string;
@@ -69,6 +70,7 @@ export const backgroundLoadDraftFields: {
   queueWorkers: {
     "source-scan": "backgroundQueueSourceScan",
     "matching-local": "backgroundQueueMatchingLocal",
+    "publication-preparation": "backgroundQueuePublicationPreparation",
     "publication-assets": "backgroundQueuePublicationAssets",
     "library-artist-photo": "backgroundQueueLibraryArtistPhoto",
     "library-release-covers": "backgroundQueueLibraryReleaseCovers",
@@ -102,6 +104,7 @@ const settingsTextDraftFields: SettingsDraftField[] = [
 export const defaultBackgroundLoadTextDraft = {
   backgroundQueueSourceScan: "1",
   backgroundQueueMatchingLocal: "1",
+  backgroundQueuePublicationPreparation: "2",
   backgroundQueuePublicationAssets: "1",
   backgroundQueueLibraryArtistPhoto: "2",
   backgroundQueueLibraryReleaseCovers: "1",
@@ -144,6 +147,7 @@ export function backgroundLoadDraftPatch(
   SettingsTextDraft,
   | "backgroundQueueSourceScan"
   | "backgroundQueueMatchingLocal"
+  | "backgroundQueuePublicationPreparation"
   | "backgroundQueuePublicationAssets"
   | "backgroundQueueLibraryArtistPhoto"
   | "backgroundQueueLibraryReleaseCovers"
@@ -154,6 +158,8 @@ export function backgroundLoadDraftPatch(
   return {
     backgroundQueueSourceScan: values.queueWorkers["source-scan"],
     backgroundQueueMatchingLocal: values.queueWorkers["matching-local"],
+    backgroundQueuePublicationPreparation:
+      values.queueWorkers["publication-preparation"],
     backgroundQueuePublicationAssets: values.queueWorkers["publication-assets"],
     backgroundQueueLibraryArtistPhoto:
       values.queueWorkers["library-artist-photo"],

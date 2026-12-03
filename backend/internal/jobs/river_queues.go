@@ -29,6 +29,7 @@ func configuredQueues() map[string]river.QueueConfig {
 		PipelineDispatchQueue:                   {MaxWorkers: 1},
 		service.SourceScanQueue:                 {MaxWorkers: 1},
 		publication.Queue:                       {MaxWorkers: 1},
+		publication.PreparationQueue:            {MaxWorkers: 1},
 		publication.AssetsQueue:                 {MaxWorkers: 1},
 		persistence.PublicationAutoAlbumQueue:   {MaxWorkers: 1},
 		service.LibraryArtworkQueue:             {MaxWorkers: 1},

@@ -9,7 +9,7 @@ func TestQueueWorkerLimitsExposeEveryConfiguredPool(t *testing.T) {
 	limits := NewQueueWorkerLimits(WorkerCapacity{
 		SourceAnalysis:        3,
 		MusicBrainzSelfHosted: 5,
-		QueueWorkers:          map[string]int{"matching-local": 2, "publication-assets": 4},
+		QueueWorkers:          map[string]int{"matching-local": 2, "publication-preparation": 4},
 	})
 	byName := make(map[string]int)
 	for _, pool := range limits.PipelineQueueLimits() {
@@ -18,7 +18,9 @@ func TestQueueWorkerLimitsExposeEveryConfiguredPool(t *testing.T) {
 	for name, want := range map[string]int{
 		"source_analysis":                  3,
 		"matching-local":                   2,
-		"publication-assets":               4,
+		"publication":                      1,
+		"publication-preparation":          4,
+		"publication-assets":               1,
 		"provider-musicbrainz-self-hosted": 5,
 		"provider-musicbrainz-public":      1,
 		"pipeline-dispatch":                1,
