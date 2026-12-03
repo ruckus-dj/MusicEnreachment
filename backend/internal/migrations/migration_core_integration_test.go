@@ -35,6 +35,7 @@ const dataChangeNotificationsMigration = "20261202030000"
 const coverArtArchiveFrontLinkMigration = "20261203000000"
 const publicationCoverDerivativeMigration = "20261203010000"
 const publicationPreparedCandidateMigration = "20261203020000"
+const operationCompletionReceiptMigration = "20261203030000"
 const coverArtArchiveResumeMigration = "20261203050000"
 const artistPhotoAppleMusicMigration = "20261203060000"
 const releaseFrontAppleMusicMigration = "20261203070000"
@@ -44,7 +45,7 @@ var currentMigrationNames = []string{
 	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration, publicationLyricsLookupMigration,
 	publicationAlbumArtworkMigration, operationChangeNotificationsMigration, dataChangeNotificationsMigration,
 	coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
-	coverArtArchiveResumeMigration,
+	operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
 	artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration,
 }
 
@@ -212,7 +213,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 		publicationAlbumHandoffMigration, publicationLyricsLookupMigration, publicationAlbumArtworkMigration,
 		operationChangeNotificationsMigration, dataChangeNotificationsMigration, coverArtArchiveFrontLinkMigration,
 		publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
-		coverArtArchiveResumeMigration,
+		operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
 		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration,
 	}, "rolled back album handoffs and lyrics lookup")
 }

@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -32,6 +34,14 @@ func (s *Operations) Detail(ctx context.Context, id uuid.UUID) (OperationDetail,
 
 	detail, err := reader.ReadOperationWithCleanupItems(ctx, id)
 	if err != nil {
+		// A receipt may exist only after the combined detail row is gone. The
+		// Snapshot fallback keeps the REST GET positive for deleted success.
+		if errors.Is(err, sql.ErrNoRows) {
+			snapshot, snapshotErr := s.Snapshot(ctx, id)
+			if snapshotErr == nil {
+				return OperationDetail{Snapshot: snapshot}, nil
+			}
+		}
 		return OperationDetail{}, err
 	}
 	result := OperationDetail{Snapshot: operationSnapshot(detail.Operation)}

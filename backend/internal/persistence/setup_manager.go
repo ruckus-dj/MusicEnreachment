@@ -1778,9 +1778,17 @@ func (repository *SetupManagerRepository) DeleteSucceededBefore(ctx context.Cont
 	if err := repository.DeleteObsoleteQuiescedMatchingRuns(ctx, before); err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup obsolete quiesced matching proofs: %w", err))
 	}
+	// The first-wave allowlist is deleted only together with its completion
+	// receipt. A failed receipt transaction leaves the operation in place; the
+	// legacy guarded cleanup below must never remove an allowlisted kind without
+	// that receipt.
+	if _, err := repository.DeleteSucceededWithCompletionReceiptsBefore(ctx, before); err != nil {
+		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup succeeded operations with completion receipts: %w", err))
+	}
 	_, err := repository.db.NewDelete().Model((*Operation)(nil)).
 		Where("state = 'succeeded'").
 		Where("finished_at < ?", before).
+		Where("kind NOT IN (?)", bun.List(completionReceiptOperationKinds)).
 		Where("NOT EXISTS (SELECT 1 FROM tools_execution_claim WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM source_analysis_work_execution WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM source_analysis_artifact_cleanup_item WHERE operation_id = operation.id)").

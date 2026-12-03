@@ -3,7 +3,9 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -215,10 +217,26 @@ func (s *Operations) Get(ctx context.Context, id uuid.UUID) (*persistence.Operat
 
 func (s *Operations) Snapshot(ctx context.Context, id uuid.UUID) (OperationSnapshot, error) {
 	operation, err := s.repository.GetOperation(ctx, id)
-	if err != nil {
+	if err == nil {
+		return operationSnapshot(operation), nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
 		return OperationSnapshot{}, err
 	}
-	return operationSnapshot(operation), nil
+	// A physically deleted successful operation still has a positive terminal
+	// REST response. Workers and retries use Get and never reach this fallback.
+	receipts, ok := s.repository.(operationCompletionReceiptReader)
+	if !ok {
+		return OperationSnapshot{}, err
+	}
+	receipt, receiptErr := receipts.ReadOperationCompletionReceipt(ctx, id)
+	if receiptErr != nil {
+		if errors.Is(receiptErr, sql.ErrNoRows) {
+			return OperationSnapshot{}, err
+		}
+		return OperationSnapshot{}, receiptErr
+	}
+	return operationCompletionSnapshot(receipt), nil
 }
 
 func (s *Operations) ListSnapshots(ctx context.Context, states ...string) ([]OperationSnapshot, error) {
