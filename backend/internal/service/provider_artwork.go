@@ -26,10 +26,11 @@ type providerArtworkStore interface {
 	ReadCoverArtArchiveFront(context.Context, string) (persistence.CoverArtArchiveFront, error)
 	ReadCoverArtArchiveImage(context.Context, string, string) (persistence.CoverArtArchiveImage, error)
 	SaveCoverArtArchiveFront(context.Context, string, string, []byte, string) error
+	LinkCoverArtArchiveFront(context.Context, string, string, string) error
 	MarkCoverArtArchiveFrontAbsent(context.Context, string) error
 	RecordCoverArtArchiveFrontError(context.Context, string, string) error
 	SaveCoverArtArchiveGalleryCandidates(context.Context, string, []persistence.CoverArtArchiveImage) error
-	SaveCoverArtArchiveImageData(context.Context, string, string, []byte, string) error
+	SaveCoverArtArchiveImageData(context.Context, string, string, []byte, string, bool) error
 	CompleteCoverArtArchiveGallery(context.Context, string) error
 	RecordCoverArtArchiveGalleryError(context.Context, string, string) error
 	RecordCoverArtArchiveImageError(context.Context, string, string, string) error
@@ -40,7 +41,7 @@ type providerArtworkStore interface {
 
 type providerArtworkClient interface {
 	ListImages(context.Context, string) ([]coverart.Image, error)
-	DownloadFront(context.Context, string, io.Writer) (coverart.Result, error)
+	DownloadFrontWithCache(context.Context, string, io.Writer, func(context.Context, string, string) (bool, error)) (coverart.Result, error)
 	DownloadImage(context.Context, string, string, io.Writer) (coverart.Result, error)
 }
 
@@ -91,8 +92,14 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 		if err != nil || !shouldCheckProviderFront(state, time.Now()) {
 			return err
 		}
-		image, found, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
-			return service.client.DownloadFront(ctx, mbid, destination)
+		data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
+			return service.client.DownloadFrontWithCache(ctx, mbid, destination, func(ctx context.Context, imageID, mime string) (bool, error) {
+				err := service.store.LinkCoverArtArchiveFront(ctx, mbid, imageID, mime)
+				if errors.Is(err, persistence.ErrCoverArtArchiveImageNotFound) {
+					return false, nil
+				}
+				return err == nil, err
+			})
 		})
 		if err != nil {
 			if ctx.Err() == nil {
@@ -100,10 +107,13 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 			}
 			return err
 		}
-		if !found {
+		if !result.Found {
 			return service.store.MarkCoverArtArchiveFrontAbsent(ctx, mbid)
 		}
-		return service.store.SaveCoverArtArchiveFront(ctx, mbid, "", image.Data, image.MIME)
+		if result.Reused {
+			return nil
+		}
+		return service.store.SaveCoverArtArchiveFront(ctx, mbid, result.OriginalID, data, result.MIME)
 	})
 }
 
@@ -178,10 +188,10 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 		if err != nil || !eligible {
 			return err
 		}
-		image, found, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
+		data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
 			return service.client.DownloadImage(ctx, mbid, entry.ID, destination)
 		})
-		if err == nil && !found {
+		if err == nil && !result.Found {
 			err = errors.New("listed artwork original is not available")
 		}
 		if err != nil {
@@ -200,7 +210,7 @@ func (service *ProviderArtwork) downloadGallery(ctx context.Context, mbid string
 		if err != nil || !eligible {
 			return err
 		}
-		if err := service.store.SaveCoverArtArchiveImageData(ctx, mbid, entry.ID, image.Data, image.MIME); err != nil {
+		if err := service.store.SaveCoverArtArchiveImageData(ctx, mbid, entry.ID, data, result.MIME, result.OriginalID == entry.ID); err != nil {
 			return err
 		}
 	}
@@ -424,15 +434,15 @@ func (service *ProviderArtwork) takeTransfer(ctx context.Context) error {
 	}
 }
 
-func (service *ProviderArtwork) download(ctx context.Context, fetch func(io.Writer) (coverart.Result, error)) (ReleaseCoverImage, bool, error) {
+func (service *ProviderArtwork) download(ctx context.Context, fetch func(io.Writer) (coverart.Result, error)) ([]byte, coverart.Result, error) {
 	if err := service.takeTransfer(ctx); err != nil {
-		return ReleaseCoverImage{}, false, err
+		return nil, coverart.Result{}, err
 	}
 	defer func() { <-service.transfers }()
 	var buffer bytes.Buffer
 	result, err := fetch(&releaseCoverCandidateWriter{writer: &buffer, remaining: releaseCoverCandidateMaxBytes})
-	if err != nil || !result.Found {
-		return ReleaseCoverImage{}, false, err
+	if err != nil || !result.Found || result.Reused {
+		return nil, result, err
 	}
 	data := buffer.Bytes()
 	format, _, _, err := artwork.Inspect(data)
@@ -444,19 +454,19 @@ func (service *ProviderArtwork) download(ctx context.Context, fetch func(io.Writ
 	}
 	if err != nil && !oversized || result.MIME != "image/"+format || result.Size != int64(len(data)) ||
 		(format != "png" && format != "jpeg") {
-		return ReleaseCoverImage{}, false, errors.New("provider artwork original has invalid image data")
+		return nil, coverart.Result{}, errors.New("provider artwork original has invalid image data")
 	}
 	if err := artwork.ValidateEncoding(data, format); err != nil {
-		return ReleaseCoverImage{}, false, fmt.Errorf("validate provider artwork original: %w", err)
+		return nil, coverart.Result{}, fmt.Errorf("validate provider artwork original: %w", err)
 	}
 	if !oversized {
 		// The header/envelope alone does not distinguish a truncated JPEG or
 		// corrupt compressed PNG from a usable original.
 		if _, err := releaseCoverThumbnail(ctx, data); err != nil {
-			return ReleaseCoverImage{}, false, fmt.Errorf("decode provider artwork original: %w", err)
+			return nil, coverart.Result{}, fmt.Errorf("decode provider artwork original: %w", err)
 		}
 	}
-	return ReleaseCoverImage{Data: data, MIME: result.MIME}, true, nil
+	return data, result, nil
 }
 
 func writeCachedArtwork(destination io.Writer, data []byte, mime *string, sha []byte) (coverart.Result, error) {

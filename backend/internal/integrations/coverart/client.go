@@ -48,12 +48,15 @@ type Image struct {
 	ThumbnailURL string
 }
 
-// Result describes the complete original image written to the caller's writer.
+// Result describes a complete original written to the caller's writer, or an
+// already verified original accepted by the cache callback.
 type Result struct {
-	Found  bool
-	MIME   string
-	Size   int64
-	SHA256 string
+	Found      bool
+	MIME       string
+	Size       int64
+	SHA256     string
+	OriginalID string // Set only if a canonical redirect proves the original's identity.
+	Reused     bool   // No image bytes were written.
 }
 
 type releaseListing struct {
@@ -197,10 +200,22 @@ func (c *Client) ListImages(ctx context.Context, releaseMBID string) ([]Image, e
 // On any error the destination may contain partial bytes and must be discarded by
 // the caller. The client never creates or owns destination paths.
 func (c *Client) DownloadFront(ctx context.Context, releaseUUID string, destination io.Writer) (Result, error) {
+	return c.DownloadFrontWithCache(ctx, releaseUUID, destination, nil)
+}
+
+// DownloadFrontWithCache lets reuse accept an already verified copy of the
+// original named by the exact front endpoint. If reuse declines, the same GET
+// follows the redirect and streams the original.
+func (c *Client) DownloadFrontWithCache(
+	ctx context.Context,
+	releaseUUID string,
+	destination io.Writer,
+	reuse func(ctx context.Context, imageID, mime string) (bool, error),
+) (Result, error) {
 	if !validUUID(releaseUUID) {
 		return Result{}, errors.New("invalid cover art release UUID")
 	}
-	return c.download(ctx, "/release/"+strings.ToLower(releaseUUID)+"/front", destination)
+	return c.download(ctx, strings.ToLower(releaseUUID), "front", destination, reuse)
 }
 
 // DownloadImage writes the original PNG/JPEG bytes for one validated numeric
@@ -215,14 +230,27 @@ func (c *Client) DownloadImage(ctx context.Context, releaseMBID, imageID string,
 	if !ok {
 		return Result{}, errors.New("invalid cover art image ID")
 	}
-	return c.download(ctx, "/release/"+strings.ToLower(releaseMBID)+"/"+id, destination)
+	return c.download(ctx, strings.ToLower(releaseMBID), id, destination, nil)
 }
 
-func (c *Client) download(ctx context.Context, path string, destination io.Writer) (Result, error) {
+func (c *Client) download(
+	ctx context.Context,
+	mbid, name string,
+	destination io.Writer,
+	reuse func(context.Context, string, string) (bool, error),
+) (Result, error) {
 	if destination == nil {
 		return Result{}, errors.New("cover art destination is unavailable")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+path, nil)
+	client := *c.httpClient
+	if client.Timeout > 0 {
+		// Share the full request deadline with a cache lookup in CheckRedirect.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
+		defer cancel()
+		client.Timeout = 0
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+"/release/"+mbid+"/"+name, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Result{}, ctxErr
@@ -230,7 +258,38 @@ func (c *Client) download(ctx context.Context, path string, destination io.Write
 		return Result{}, errors.New("create cover art request")
 	}
 	request.Header.Set("Accept", "image/png, image/jpeg")
-	response, err := c.httpClient.Do(request)
+	var originalID, originalMIME string
+	var reused bool
+	var reuseErr error
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if err := c.httpClient.CheckRedirect(next, via); err != nil {
+			return err
+		}
+		// Only the first response to the exact CAA endpoint can establish
+		// identity. Later redirects must keep naming the same file.
+		if len(via) > 1 {
+			if originalID != "" && !sameArchiveOriginal(next.URL, mbid, originalID, originalMIME) {
+				originalID, originalMIME = "", ""
+			}
+			return nil
+		}
+		if next.Response == nil || next.Response.StatusCode != http.StatusTemporaryRedirect {
+			return nil
+		}
+		id, mime := archiveOriginal(next.URL, mbid)
+		if id == "" || (name != "front" && name != id) {
+			return nil
+		}
+		originalID, originalMIME = id, mime
+		if reuse != nil {
+			reused, reuseErr = reuse(ctx, id, mime)
+			if reuseErr != nil || reused {
+				return http.ErrUseLastResponse
+			}
+		}
+		return nil
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Result{}, ctxErr
@@ -238,6 +297,12 @@ func (c *Client) download(ctx context.Context, path string, destination io.Write
 		return Result{}, errors.New("cover art request failed")
 	}
 	defer func() { _ = response.Body.Close() }()
+	if reuseErr != nil {
+		return Result{}, fmt.Errorf("reuse cover art original: %w", reuseErr)
+	}
+	if reused {
+		return Result{Found: true, OriginalID: originalID, MIME: originalMIME, Reused: true}, nil
+	}
 	if response.StatusCode == http.StatusNotFound {
 		if !definitiveNotFound(request, response) {
 			return Result{}, errors.New("cover art original not found after redirect")
@@ -253,12 +318,10 @@ func (c *Client) download(ctx context.Context, path string, destination io.Write
 	}
 	// Inspect a small prefix before writing anything; the bytes are then streamed
 	// unchanged. No image pixel buffer or unbounded in-memory response is created.
-	prefix := make([]byte, 512)
-	n, readErr := io.ReadFull(response.Body, prefix)
-	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+	prefix, readErr := io.ReadAll(io.LimitReader(response.Body, 512))
+	if readErr != nil {
 		return Result{}, coverReadError(ctx, readErr)
 	}
-	prefix = prefix[:n]
 	if sniffed := http.DetectContentType(prefix); sniffed != mime || !validImagePrefix(mime, prefix) {
 		return Result{}, errors.New("cover art original is not a supported image")
 	}
@@ -270,7 +333,75 @@ func (c *Client) download(ctx context.Context, path string, destination io.Write
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	return Result{Found: true, MIME: mime, Size: count, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
+	if mime != originalMIME {
+		originalID = ""
+	}
+	return Result{Found: true, MIME: mime, Size: count, SHA256: hex.EncodeToString(hash.Sum(nil)), OriginalID: originalID}, nil
+}
+
+// CAA's exact release redirect names the same immutable Archive.org file as
+// the numeric gallery ID. Do not infer identity from listings' front flags,
+// alternate hosts, thumbnail paths or URLs for a different release.
+func archiveOriginal(target *url.URL, mbid string) (id, mime string) {
+	if !archiveOriginalURL(target) || target.Host != "archive.org" {
+		return "", ""
+	}
+	prefix := "/download/mbid-" + mbid + "/mbid-" + mbid + "-"
+	name, ok := strings.CutPrefix(target.EscapedPath(), prefix)
+	if !ok {
+		return "", ""
+	}
+	candidate, extension, ok := strings.Cut(name, ".")
+	if !ok {
+		return "", ""
+	}
+	id, ok = positiveImageID(candidate)
+	if !ok {
+		return "", ""
+	}
+	switch extension {
+	case "jpg":
+		return id, "image/jpeg"
+	case "png":
+		return id, "image/png"
+	default:
+		return "", ""
+	}
+}
+
+// Archive.org redirects the canonical /download path to an item on a storage
+// node, typically /<shard>/items/<bucket>/<filename>. An allowed redirect can
+// still point at an unrelated file; download it normally but do not certify it.
+func sameArchiveOriginal(target *url.URL, mbid, id, mime string) bool {
+	if !archiveOriginalURL(target) {
+		return false
+	}
+	ext := ".jpg"
+	if mime == "image/png" {
+		ext = ".png"
+	}
+	resource := "mbid-" + mbid + "/mbid-" + mbid + "-" + id + ext
+	path := target.EscapedPath()
+	if target.Host == "archive.org" && path == "/download/"+resource {
+		return true
+	}
+	if !strings.HasSuffix(target.Host, ".archive.org") {
+		return false
+	}
+	base, ok := strings.CutSuffix(path, "/items/"+resource)
+	if !ok {
+		return false
+	}
+	if base == "" {
+		return true
+	}
+	shard, ok := strings.CutPrefix(base, "/")
+	return ok && shard != "" && strings.Trim(shard, "0123456789") == ""
+}
+
+func archiveOriginalURL(target *url.URL) bool {
+	return target != nil && target.Scheme == "https" && target.User == nil &&
+		target.RawQuery == "" && !target.ForceQuery && target.Fragment == ""
 }
 
 func copyTo(ctx context.Context, dst io.Writer, hash io.Writer, prefix []byte, body io.Reader) (int64, error) {
@@ -318,7 +449,7 @@ func definitiveNotFound(original *http.Request, response *http.Response) bool {
 	if original == nil || original.URL == nil || response == nil || response.Request == nil || response.Request.URL == nil {
 		return false
 	}
-	return original.URL.String() == response.Request.URL.String()
+	return response.Request.Response == nil && original.URL.String() == response.Request.URL.String()
 }
 
 // listingImageID extracts an archive.org file ID from either the legacy JSON

@@ -32,11 +32,13 @@ const publicationAlbumArtworkMigration = "20261202010000"
 
 const operationChangeNotificationsMigration = "20261202020000"
 const dataChangeNotificationsMigration = "20261202030000"
+const coverArtArchiveFrontLinkMigration = "20261203000000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
 	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration, publicationLyricsLookupMigration,
 	publicationAlbumArtworkMigration, operationChangeNotificationsMigration, dataChangeNotificationsMigration,
+	coverArtArchiveFrontLinkMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -201,7 +203,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	}
 	assertMigrationGroup(t, group, []string{
 		publicationAlbumHandoffMigration, publicationLyricsLookupMigration, publicationAlbumArtworkMigration,
-		operationChangeNotificationsMigration, dataChangeNotificationsMigration,
+		operationChangeNotificationsMigration, dataChangeNotificationsMigration, coverArtArchiveFrontLinkMigration,
 	}, "rolled back album handoffs and lyrics lookup")
 }
 
@@ -518,6 +520,8 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	var obsoleteCollectionTables int
 	var lyricsLookupTable, lyricsLookupKeyIndex, lyricsPreparationKind int
 	var operationChangeTrigger int
+	var coverFrontImageReference, coverFrontTuple int
+	var coverOriginalMIME, coverFrontImageMIME, coverOriginalIdentityKey, coverImageTuple int
 	ctx := context.Background()
 	checks := []struct {
 		query  string
@@ -558,6 +562,12 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND tablename='publication_lyrics_lookup' AND indexname='publication_lyrics_lookup_operation_id_key'`, &lyricsLookupKeyIndex, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_kind_check' AND pg_get_constraintdef(oid) LIKE '%prepare_publication_lyrics_v1%'`, &lyricsPreparationKind, 1},
 		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.operation'::regclass AND tgname='operation_change_notify' AND NOT tgisinternal`, &operationChangeTrigger, 1},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.cover_art_archive_release'::regclass AND conname='cover_art_archive_release_front_image_fkey' AND contype='f' AND confrelid='public.cover_art_archive_image'::regclass AND pg_get_constraintdef(oid) LIKE '%front_image_id%' AND pg_get_constraintdef(oid) LIKE '%front_image_mime%'`, &coverFrontImageReference, 1},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.cover_art_archive_release'::regclass AND conname='cover_art_archive_release_front_tuple_check' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%front_image_mime IS NOT NULL%' AND pg_get_constraintdef(oid) LIKE '%front_data IS NULL%'`, &coverFrontTuple, 1},
+		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='cover_art_archive_image' AND column_name='original_mime' AND data_type='text' AND is_nullable='YES'`, &coverOriginalMIME, 1},
+		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='cover_art_archive_release' AND column_name='front_image_mime' AND data_type='text' AND is_nullable='YES'`, &coverFrontImageMIME, 1},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.cover_art_archive_image'::regclass AND conname='cover_art_archive_image_original_identity_key' AND contype='u'`, &coverOriginalIdentityKey, 1},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.cover_art_archive_image'::regclass AND conname='cover_art_archive_image_data_check' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%original_mime IS NOT NULL%'`, &coverImageTuple, 1},
 	}
 	for _, check := range checks {
 		if err := database.NewRaw(check.query).Scan(ctx, check.result); err != nil {

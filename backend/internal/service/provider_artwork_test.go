@@ -415,6 +415,17 @@ func (store *providerArtworkStoreFixture) SaveCoverArtArchiveFront(_ context.Con
 	return nil
 }
 
+func (store *providerArtworkStoreFixture) LinkCoverArtArchiveFront(ctx context.Context, mbid, imageID, mime string) error {
+	image, err := store.ReadCoverArtArchiveImage(ctx, mbid, imageID)
+	if err != nil {
+		return err
+	}
+	if !image.Cached || image.MIME == nil || *image.MIME != mime {
+		return persistence.ErrCoverArtArchiveImageNotFound
+	}
+	return store.SaveCoverArtArchiveFront(ctx, mbid, imageID, image.Data, *image.MIME)
+}
+
 func (store *providerArtworkStoreFixture) MarkCoverArtArchiveFrontAbsent(_ context.Context, mbid string) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -490,7 +501,7 @@ func (store *providerArtworkStoreFixture) SaveCoverArtArchiveGalleryCandidates(_
 	return nil
 }
 
-func (store *providerArtworkStoreFixture) SaveCoverArtArchiveImageData(_ context.Context, mbid, imageID string, data []byte, mime string) error {
+func (store *providerArtworkStoreFixture) SaveCoverArtArchiveImageData(_ context.Context, mbid, imageID string, data []byte, mime string, _ bool) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	if store.saveImageErr != nil {
@@ -749,6 +760,10 @@ func (client *providerArtworkClientFixture) DownloadFront(_ context.Context, mbi
 		return hook(destination)
 	}
 	return download.write(destination)
+}
+
+func (client *providerArtworkClientFixture) DownloadFrontWithCache(ctx context.Context, mbid string, destination io.Writer, _ func(context.Context, string, string) (bool, error)) (coverart.Result, error) {
+	return client.DownloadFront(ctx, mbid, destination)
 }
 
 func (client *providerArtworkClientFixture) DownloadImage(_ context.Context, _ string, imageID string, destination io.Writer) (coverart.Result, error) {

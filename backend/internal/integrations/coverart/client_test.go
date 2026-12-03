@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testMBID = "12345678-1234-1234-1234-123456789abc"
@@ -47,6 +48,223 @@ func TestDownloadFrontNotFound(t *testing.T) {
 	client, _ := newClientWithEndpoint(server.Client(), server.URL)
 	result, err := client.DownloadFront(context.Background(), testMBID, io.Discard)
 	if err != nil || result.Found {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}
+
+type coverArtRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f coverArtRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestDownloadFrontOriginalIdentity(t *testing.T) {
+	const prefix = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-"
+	const mirror = "https://dn710208.ca.archive.org/0/items/mbid-" + testMBID + "/mbid-" + testMBID + "-"
+	cases := []struct {
+		name        string
+		location    string
+		finalURL    string
+		status      int
+		cached      bool
+		wantID      string
+		wantReused  bool
+		finalStatus int
+		wantProof   bool
+	}{
+		{name: "canonical original", location: prefix + "456.png", wantID: "456", wantProof: true},
+		{name: "verified cache skips the body", location: prefix + "456.png", cached: true, wantID: "456", wantReused: true, wantProof: true},
+		{name: "canonical original missing at archive", location: prefix + "456.png", wantID: "456", finalStatus: http.StatusNotFound},
+		{name: "mirror preserves the same original", location: prefix + "456.png", finalURL: mirror + "456.png", wantID: "456", wantProof: true},
+		{name: "mirror redirects to a different file", location: prefix + "456.png", finalURL: mirror + "789.png", wantID: "456"},
+		{name: "response MIME disagrees with original filename", location: prefix + "456.jpg", wantID: "456"},
+		{name: "thumbnail is not proof", location: prefix + "456_thumb250.jpg", cached: true},
+		{name: "query is not proof", location: prefix + "456.png?size=250", cached: true},
+		{name: "different edition is not proof", location: strings.ReplaceAll(prefix, testMBID, "a2345678-1234-1234-1234-123456789abc") + "456.png", cached: true},
+		{name: "mirror is not proof", location: strings.Replace(prefix, "archive.org", "node.archive.org", 1) + "456.png", cached: true},
+		{name: "unexpected redirect status is not proof", location: prefix + "456.png", status: http.StatusFound, cached: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			originalRequests := 0
+			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				resp := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
+				if req.URL.String() == officialEndpoint+"/release/"+testMBID+"/front" {
+					resp.StatusCode = tc.status
+					if resp.StatusCode == 0 {
+						resp.StatusCode = http.StatusTemporaryRedirect
+					}
+					resp.Header.Set("Location", tc.location)
+					return resp, nil
+				}
+				originalRequests++
+				if tc.finalURL != "" && req.URL.String() == tc.location {
+					resp.StatusCode = http.StatusFound
+					resp.Header.Set("Location", tc.finalURL)
+					return resp, nil
+				}
+				if req.URL.String() != tc.location && req.URL.String() != tc.finalURL {
+					t.Errorf("unexpected original request: %s", req.URL)
+				}
+				if tc.finalStatus != 0 {
+					resp.StatusCode = tc.finalStatus
+					return resp, nil
+				}
+				resp.StatusCode = http.StatusOK
+				resp.Header.Set("Content-Type", "image/png")
+				resp.Body = io.NopCloser(bytes.NewReader(png))
+				return resp, nil
+			})})
+			var body bytes.Buffer
+			var checkedID string
+			result, err := client.DownloadFrontWithCache(t.Context(), testMBID, &body, func(_ context.Context, id, mime string) (bool, error) {
+				checkedID = id
+				if mime != "image/png" && mime != "image/jpeg" {
+					t.Errorf("unexpected MIME proof %q", mime)
+				}
+				return tc.cached, nil
+			})
+			if checkedID != tc.wantID {
+				t.Fatalf("checked cache for ID %q, want %q", checkedID, tc.wantID)
+			}
+			switch {
+			case tc.finalStatus != 0:
+				if err == nil || result.Found || body.Len() != 0 || originalRequests != 1 {
+					t.Fatalf("redirected 404: result=%+v err=%v bytes=%d requests=%d", result, err, body.Len(), originalRequests)
+				}
+			case tc.wantReused:
+				if err != nil || !result.Found || !result.Reused || result.OriginalID != tc.wantID || body.Len() != 0 || originalRequests != 0 {
+					t.Fatalf("cached result=%+v err=%v bytes=%d requests=%d", result, err, body.Len(), originalRequests)
+				}
+			default:
+				wantRequests := 1
+				if tc.finalURL != "" {
+					wantRequests++
+				}
+				if err != nil || !result.Found || result.Reused || (result.OriginalID != "") != tc.wantProof ||
+					(result.OriginalID != "" && result.OriginalID != tc.wantID) || !bytes.Equal(body.Bytes(), png) || originalRequests != wantRequests {
+					t.Fatalf("downloaded result=%+v err=%v bytes=%d requests=%d", result, err, body.Len(), originalRequests)
+				}
+			}
+		})
+	}
+}
+
+func TestDownloadFrontCacheLookupSharesRequestDeadline(t *testing.T) {
+	redirect := "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-456.png"
+	httpClient := &http.Client{Timeout: 200 * time.Millisecond, Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host != "coverartarchive.org" {
+			t.Errorf("unexpected original request: %s", req.URL)
+		}
+		return &http.Response{
+			Request: req, StatusCode: http.StatusTemporaryRedirect, Body: http.NoBody,
+			Header: http.Header{"Location": {redirect}},
+		}, nil
+	})}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	client := NewClient(httpClient)
+	checked := false
+	result, err := client.DownloadFrontWithCache(ctx, testMBID, io.Discard, func(cacheCtx context.Context, _, _ string) (bool, error) {
+		checked = true
+		deadline, ok := cacheCtx.Deadline()
+		if !ok || time.Until(deadline) > httpClient.Timeout {
+			t.Fatal("cache lookup did not inherit the HTTP budget")
+		}
+		<-cacheCtx.Done()
+		return false, cacheCtx.Err()
+	})
+	if !checked || result.Found || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("checked=%v result=%+v err=%v", checked, result, err)
+	}
+}
+
+func TestDownloadImageRecordsOnlyItsOwnCanonicalOriginal(t *testing.T) {
+	const prefix = "https://archive.org/download/mbid-" + testMBID + "/mbid-" + testMBID + "-"
+	for _, tc := range []struct {
+		name, target, wantID string
+	}{
+		{name: "matching ID", target: prefix + testImageID + ".png", wantID: testImageID},
+		{name: "different ID", target: prefix + "789.png"},
+		{name: "direct body"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewClient(&http.Client{Transport: coverArtRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				resp := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody}
+				if tc.target != "" && req.URL.Host == "coverartarchive.org" {
+					resp.StatusCode = http.StatusTemporaryRedirect
+					resp.Header.Set("Location", tc.target)
+				} else {
+					resp.StatusCode = http.StatusOK
+					resp.Header.Set("Content-Type", "image/png")
+					resp.Body = io.NopCloser(bytes.NewReader(png))
+				}
+				return resp, nil
+			})})
+			result, err := client.DownloadImage(t.Context(), testMBID, testImageID, io.Discard)
+			if err != nil || !result.Found || result.OriginalID != tc.wantID {
+				t.Fatalf("result=%+v err=%v, want proven ID %q", result, err, tc.wantID)
+			}
+		})
+	}
+}
+
+func TestDownloadFrontRejectsIncompleteHTTPBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "during sniff", body: png[:16]},
+		{name: "after sniff", body: png},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "image/png")
+				w.Header().Set("Content-Length", "2000")
+				_, _ = w.Write(tc.body)
+			}))
+			defer server.Close()
+			client, _ := newClientWithEndpoint(server.Client(), server.URL)
+			result, err := client.DownloadFront(t.Context(), testMBID, io.Discard)
+			if result.Found || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+		})
+	}
+}
+
+func TestDownloadFrontTimeoutAfterStartingBodyIsTemporary(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(png[:16])
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	httpClient := server.Client()
+	httpClient.Timeout = 200 * time.Millisecond
+	client, _ := newClientWithEndpoint(httpClient, server.URL)
+	result, err := client.DownloadFront(t.Context(), testMBID, io.Discard)
+	if result.Found || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}
+
+func TestDownloadFrontRedirectBackToExactURLIsNotAbsence(t *testing.T) {
+	path := "/release/" + testMBID + "/front"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/mirror":
+			http.Redirect(w, r, path, http.StatusTemporaryRedirect)
+		case strings.HasSuffix(r.Referer(), "/mirror"):
+			http.NotFound(w, r)
+		default:
+			http.Redirect(w, r, "/mirror", http.StatusTemporaryRedirect)
+		}
+	}))
+	defer server.Close()
+	client, _ := newClientWithEndpoint(server.Client(), server.URL)
+	if result, err := client.DownloadFront(t.Context(), testMBID, io.Discard); result.Found || err == nil || !strings.Contains(err.Error(), "not found after redirect") {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 }

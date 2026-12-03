@@ -5,6 +5,8 @@ package persistence_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"errors"
 	"slices"
 	"testing"
 
@@ -104,13 +106,26 @@ func TestCoverArtArchiveCacheWithPostgreSQL(t *testing.T) {
 		t.Fatalf("gallery error changed usable state: %#v, %v", failed, err)
 	}
 
+	// Gallery-only bytes are not proof of the canonical original. A front with
+	// the same numeric ID must not overwrite them and falls back to standalone
+	// bytes, leaving the gallery row independent.
 	frontData := []byte("cached-front-bytes")
 	if err := repository.SaveCoverArtArchiveFront(ctx, mbid, "2", frontData, "image/jpeg"); err != nil {
 		t.Fatal(err)
 	}
 	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
-	if err != nil || front.Status != persistence.CoverArtArchiveFrontPresent || !bytes.Equal(front.Data, frontData) || front.ImageID == nil || *front.ImageID != "2" {
-		t.Fatalf("cached front = %#v, %v", front, err)
+	if err != nil || front.Status != persistence.CoverArtArchiveFrontPresent || !bytes.Equal(front.Data, frontData) || front.ImageID != nil {
+		t.Fatalf("standalone fallback front = %#v, %v", front, err)
+	}
+	var releaseFrontBytes, imageFrontBytes []byte
+	if err := db.NewRaw(`SELECT front_data FROM cover_art_archive_release WHERE release_mbid=?`, mbid).Scan(ctx, &releaseFrontBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT data FROM cover_art_archive_image WHERE release_mbid=? AND image_id='2'`, mbid).Scan(ctx, &imageFrontBytes); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(releaseFrontBytes, frontData) || !bytes.Equal(imageFrontBytes, imageData) {
+		t.Fatalf("front overwrote unproven gallery bytes: release=%q image=%q", releaseFrontBytes, imageFrontBytes)
 	}
 	if err := repository.RecordCoverArtArchiveFrontError(ctx, mbid, "temporary failure"); err != nil {
 		t.Fatal(err)
@@ -123,9 +138,11 @@ func TestCoverArtArchiveCacheWithPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
-	if err != nil || front.Status != persistence.CoverArtArchiveFrontAbsent || front.Data != nil || front.CheckedAt == nil {
+	if err != nil || front.Status != persistence.CoverArtArchiveFrontAbsent || front.Data != nil || front.CheckedAt == nil || front.ImageID != nil {
 		t.Fatalf("absent front = %#v, %v", front, err)
 	}
+	// Absence clears the pointer but retires neither the cached original nor
+	// its current listing.
 	if err := repository.RecordCoverArtArchiveFrontError(ctx, mbid, "later failure"); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +155,7 @@ func TestCoverArtArchiveCacheWithPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	cached, err = repository.ReadCoverArtArchiveImage(ctx, mbid, "2")
-	if err != nil || !bytes.Equal(cached.Data, imageData) || cached.DownloadError == nil {
+	if err != nil || !bytes.Equal(cached.Data, imageData) || !cached.Listed || cached.DownloadError == nil {
 		t.Fatalf("image error erased cached bytes: %#v, %v", cached, err)
 	}
 
@@ -153,6 +170,280 @@ func TestCoverArtArchiveCacheWithPostgreSQL(t *testing.T) {
 	unlisted, err := repository.ReadCoverArtArchiveImage(ctx, mbid, "2")
 	if err != nil || !bytes.Equal(unlisted.Data, imageData) || unlisted.Listed {
 		t.Fatalf("unlisted image bytes = %#v, %v", unlisted, err)
+	}
+}
+
+func TestCoverArtArchiveLinkedFrontWithPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	repository := persistence.NewLibraryRepository(db)
+	ctx := context.Background()
+	mbid := uuid.NewString()
+	imageID := "7"
+	frontData := []byte("linked-front-original-bytes")
+
+	if err := repository.SaveCoverArtArchiveFront(ctx, mbid, imageID, frontData, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := repository.ReadCoverArtArchiveRelease(ctx, mbid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.FrontStatus != persistence.CoverArtArchiveFrontPresent || state.FrontImageID == nil ||
+		*state.FrontImageID != imageID || len(state.Images) != 0 {
+		t.Fatalf("linked front before listing = %#v", state)
+	}
+	front, err := repository.ReadCoverArtArchiveFront(ctx, mbid)
+	if err != nil || front.Status != persistence.CoverArtArchiveFrontPresent || !front.Found ||
+		front.ImageID == nil || *front.ImageID != imageID || !bytes.Equal(front.Data, frontData) ||
+		front.MIME == nil || *front.MIME != "image/png" || front.SizeBytes == nil || *front.SizeBytes != int64(len(frontData)) {
+		t.Fatalf("linked front read = %#v, %v", front, err)
+	}
+	wantDigest := sha256.Sum256(frontData)
+	if !bytes.Equal(front.SHA256, wantDigest[:]) {
+		t.Fatalf("linked front digest = %x, want %x", front.SHA256, wantDigest)
+	}
+	image, err := repository.ReadCoverArtArchiveImage(ctx, mbid, imageID)
+	if err != nil || !image.Cached || image.Listed || !bytes.Equal(image.Data, frontData) {
+		t.Fatalf("unlisted linked image = %#v, %v", image, err)
+	}
+	var releaseBytes []byte
+	var storedCopies int
+	if err := db.NewRaw(`SELECT front_data FROM cover_art_archive_release WHERE release_mbid=?`, mbid).Scan(ctx, &releaseBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FROM cover_art_archive_image WHERE release_mbid=? AND data IS NOT NULL`, mbid).Scan(ctx, &storedCopies); err != nil {
+		t.Fatal(err)
+	}
+	if releaseBytes != nil || storedCopies != 1 {
+		t.Fatalf("linked front storage release=%q image copies=%d; want exactly one image copy", releaseBytes, storedCopies)
+	}
+
+	// The first gallery listing adopts the existing bytes without copying them.
+	listed := []persistence.CoverArtArchiveImage{{ID: imageID, Front: true, Types: []string{"Front"}}}
+	if err := repository.SaveCoverArtArchiveGallery(ctx, mbid, listed); err != nil {
+		t.Fatal(err)
+	}
+	state, err = repository.ReadCoverArtArchiveRelease(ctx, mbid)
+	if err != nil || state.GalleryStatus != persistence.CoverArtArchiveGalleryComplete || len(state.Images) != 1 ||
+		state.Images[0].ID != imageID || !state.Images[0].Listed || !state.Images[0].Cached || state.FrontImageID == nil || *state.FrontImageID != imageID {
+		t.Fatalf("front after gallery listing = %#v, %v", state, err)
+	}
+	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
+	if err != nil || !bytes.Equal(front.Data, frontData) {
+		t.Fatalf("gallery listing changed linked front: %#v, %v", front, err)
+	}
+	// Arbitrary gallery bytes must not overwrite the certified original.
+	if err := repository.SaveCoverArtArchiveImageData(ctx, mbid, imageID, []byte("arbitrary-gallery-bytes"), "image/png", false); err != nil {
+		t.Fatal(err)
+	}
+	image, err = repository.ReadCoverArtArchiveImage(ctx, mbid, imageID)
+	if err != nil || !bytes.Equal(image.Data, frontData) {
+		t.Fatalf("gallery bytes overwrote certified original: %#v, %v", image, err)
+	}
+	// Even a later canonical download must not rewrite an already certified
+	// original; the existing bytes stay immutable.
+	if err := repository.SaveCoverArtArchiveImageData(ctx, mbid, imageID, []byte("new-canonical-bytes"), "image/png", true); err != nil {
+		t.Fatal(err)
+	}
+	image, err = repository.ReadCoverArtArchiveImage(ctx, mbid, imageID)
+	if err != nil || !bytes.Equal(image.Data, frontData) {
+		t.Fatalf("canonical upsert overwrote certified original: %#v, %v", image, err)
+	}
+
+	// A proven gallery row can appear while the front download is in flight.
+	// Same MIME is not enough: differing front bytes must stay standalone.
+	raceMBID := uuid.NewString()
+	provenGallery := []byte("proven-gallery-original")
+	differentFront := []byte("different-canonical-front")
+	if err := repository.SaveCoverArtArchiveImageData(ctx, raceMBID, "12", provenGallery, "image/png", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.SaveCoverArtArchiveFront(ctx, raceMBID, "12", differentFront, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	raceFront, err := repository.ReadCoverArtArchiveFront(ctx, raceMBID)
+	if err != nil || raceFront.ImageID != nil || !bytes.Equal(raceFront.Data, differentFront) {
+		t.Fatalf("differing proven front = %#v, %v", raceFront, err)
+	}
+	raceImage, err := repository.ReadCoverArtArchiveImage(ctx, raceMBID, "12")
+	if err != nil || !bytes.Equal(raceImage.Data, provenGallery) {
+		t.Fatalf("differing front overwrote proven gallery bytes: %#v, %v", raceImage, err)
+	}
+	if err := repository.SaveCoverArtArchiveFront(ctx, raceMBID, "12", provenGallery, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	raceFront, err = repository.ReadCoverArtArchiveFront(ctx, raceMBID)
+	if err != nil || raceFront.ImageID == nil || *raceFront.ImageID != "12" || !bytes.Equal(raceFront.Data, provenGallery) {
+		t.Fatalf("matching proven front = %#v, %v", raceFront, err)
+	}
+
+	// Retiring the listing keeps the original and the front link intact.
+	if err := repository.SaveCoverArtArchiveGallery(ctx, mbid, nil); err != nil {
+		t.Fatal(err)
+	}
+	image, err = repository.ReadCoverArtArchiveImage(ctx, mbid, imageID)
+	if err != nil || image.Listed || !image.Cached || !bytes.Equal(image.Data, frontData) {
+		t.Fatalf("retired linked image = %#v, %v", image, err)
+	}
+	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
+	if err != nil || !bytes.Equal(front.Data, frontData) || front.ImageID == nil || *front.ImageID != imageID {
+		t.Fatalf("retired listing changed linked front: %#v, %v", front, err)
+	}
+
+	// Absence clears the pointer but leaves the verified original unlisted.
+	if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, mbid); err != nil {
+		t.Fatal(err)
+	}
+	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
+	if err != nil || front.Status != persistence.CoverArtArchiveFrontAbsent || front.ImageID != nil || front.Data != nil {
+		t.Fatalf("absent linked front = %#v, %v", front, err)
+	}
+	image, err = repository.ReadCoverArtArchiveImage(ctx, mbid, imageID)
+	if err != nil || !image.Cached || !bytes.Equal(image.Data, frontData) {
+		t.Fatalf("absence deleted cached original: %#v, %v", image, err)
+	}
+
+	// Link reuses an existing unlisted proven original without new bytes.
+	if err := repository.LinkCoverArtArchiveFront(ctx, mbid, imageID, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
+	if err != nil || front.Status != persistence.CoverArtArchiveFrontPresent || !bytes.Equal(front.Data, frontData) ||
+		front.ImageID == nil || *front.ImageID != imageID {
+		t.Fatalf("linked unlisted front = %#v, %v", front, err)
+	}
+
+	// Missing and unproven originals report the not-found sentinel and leave
+	// the previous front untouched.
+	if err := repository.LinkCoverArtArchiveFront(ctx, mbid, "999", "image/png"); !errors.Is(err, persistence.ErrCoverArtArchiveImageNotFound) {
+		t.Fatalf("link missing original error = %v, want not found", err)
+	}
+	if err := repository.SaveCoverArtArchiveGalleryCandidates(ctx, mbid, []persistence.CoverArtArchiveImage{{ID: "9", Back: true}}); err != nil {
+		t.Fatal(err)
+	}
+	galleryOnly := []byte("gallery-only-bytes")
+	if err := repository.UpsertCoverArtArchiveImage(ctx, mbid, "9", galleryOnly, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.LinkCoverArtArchiveFront(ctx, mbid, "9", "image/png"); !errors.Is(err, persistence.ErrCoverArtArchiveImageNotFound) {
+		t.Fatalf("link unproven gallery original error = %v, want not found", err)
+	}
+	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
+	if err != nil || !bytes.Equal(front.Data, frontData) || front.ImageID == nil || *front.ImageID != imageID {
+		t.Fatalf("failed link changed front = %#v, %v", front, err)
+	}
+
+	// Canonical proof makes the same cached gallery row linkable.
+	if err := repository.SaveCoverArtArchiveImageData(ctx, mbid, "9", galleryOnly, "image/png", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.LinkCoverArtArchiveFront(ctx, mbid, "9", "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
+	if err != nil || !bytes.Equal(front.Data, galleryOnly) || front.ImageID == nil || *front.ImageID != "9" {
+		t.Fatalf("linked proven gallery original = %#v, %v", front, err)
+	}
+
+	// Integrity belongs to PostgreSQL, not only to callers.
+	if _, err := db.NewRaw(`UPDATE cover_art_archive_release SET front_data=? WHERE release_mbid=?`, frontData, mbid).Exec(ctx); err == nil {
+		t.Fatal("release accepted linked bytes and a linked image at the same time")
+	}
+	if _, err := db.NewRaw(`UPDATE cover_art_archive_release SET front_image_id='999' WHERE release_mbid=?`, mbid).Exec(ctx); err == nil {
+		t.Fatal("release linked a front image from outside its cached rows")
+	}
+	if _, err := db.NewRaw(`UPDATE cover_art_archive_release SET front_image_mime='image/jpeg' WHERE release_mbid=?`, mbid).Exec(ctx); err == nil {
+		t.Fatal("release linked an unproven MIME for its front image")
+	}
+
+	// A provider answer without a listing identity keeps the standalone path.
+	standaloneMBID := uuid.NewString()
+	standaloneData := []byte("standalone-front-bytes")
+	if err := repository.SaveCoverArtArchiveFront(ctx, standaloneMBID, "", standaloneData, "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	standalone, err := repository.ReadCoverArtArchiveFront(ctx, standaloneMBID)
+	if err != nil || standalone.Status != persistence.CoverArtArchiveFrontPresent || standalone.ImageID != nil ||
+		!bytes.Equal(standalone.Data, standaloneData) || standalone.MIME == nil || *standalone.MIME != "image/jpeg" {
+		t.Fatalf("standalone front = %#v, %v", standalone, err)
+	}
+
+	// Deleting a release still cascades to its images through the existing
+	// release foreign key even though the front now references an image.
+	deleteMBID := uuid.NewString()
+	if err := repository.SaveCoverArtArchiveFront(ctx, deleteMBID, "11", []byte("delete-me-front"), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`DELETE FROM cover_art_archive_release WHERE release_mbid=?`, deleteMBID).Exec(ctx); err != nil {
+		t.Fatalf("delete linked release: %v", err)
+	}
+	var remaining int
+	if err := db.NewRaw(`SELECT count(*) FROM cover_art_archive_image WHERE release_mbid=?`, deleteMBID).Scan(ctx, &remaining); err != nil || remaining != 0 {
+		t.Fatalf("linked release cascade left %d images: %v", remaining, err)
+	}
+}
+
+func TestCoverArtArchiveFrontPlaceholderWithPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	repository := persistence.NewLibraryRepository(db)
+	ctx := context.Background()
+
+	// An interrupted gallery leaves a listed row without bytes. A canonical
+	// front fills that row and preserves its listing metadata.
+	placeholderMBID := uuid.NewString()
+	listed := []persistence.CoverArtArchiveImage{{
+		ID: "5", Front: true, Types: []string{"Front"}, Comment: "front cover",
+		ThumbnailURL: "https://example.test/5-250.jpg",
+	}}
+	if err := repository.SaveCoverArtArchiveGalleryCandidates(ctx, placeholderMBID, listed); err != nil {
+		t.Fatal(err)
+	}
+	frontData := []byte("placeholder-front-original")
+	if err := repository.SaveCoverArtArchiveFront(ctx, placeholderMBID, "5", frontData, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := repository.ReadCoverArtArchiveRelease(ctx, placeholderMBID)
+	if err != nil || len(state.Images) != 1 || state.Images[0].ID != "5" ||
+		!state.Images[0].Listed || !state.Images[0].Cached || !state.Images[0].Front ||
+		state.Images[0].Comment != "front cover" || state.FrontImageID == nil || *state.FrontImageID != "5" {
+		t.Fatalf("placeholder after front = %#v, %v", state, err)
+	}
+	image, err := repository.ReadCoverArtArchiveImage(ctx, placeholderMBID, "5")
+	if err != nil || !image.Listed || !image.Cached || !bytes.Equal(image.Data, frontData) {
+		t.Fatalf("placeholder image = %#v, %v", image, err)
+	}
+	var originalMIME *string
+	if err := db.NewRaw(`SELECT original_mime FROM cover_art_archive_image
+		WHERE release_mbid=? AND image_id='5'`, placeholderMBID).Scan(ctx, &originalMIME); err != nil ||
+		originalMIME == nil || *originalMIME != "image/png" {
+		t.Fatalf("placeholder provenance = %v, %v", originalMIME, err)
+	}
+	front, err := repository.ReadCoverArtArchiveFront(ctx, placeholderMBID)
+	if err != nil || !bytes.Equal(front.Data, frontData) || front.ImageID == nil || *front.ImageID != "5" {
+		t.Fatalf("placeholder front read = %#v, %v", front, err)
+	}
+
+	// Identical unproven cached bytes are promoted without a separate copy.
+	promoteMBID := uuid.NewString()
+	if err := repository.SaveCoverArtArchiveGalleryCandidates(ctx, promoteMBID, []persistence.CoverArtArchiveImage{{ID: "6", Front: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.UpsertCoverArtArchiveImage(ctx, promoteMBID, "6", frontData, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.SaveCoverArtArchiveFront(ctx, promoteMBID, "6", frontData, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	state, err = repository.ReadCoverArtArchiveRelease(ctx, promoteMBID)
+	if err != nil || state.FrontImageID == nil || *state.FrontImageID != "6" {
+		t.Fatalf("promoted front = %#v, %v", state, err)
+	}
+	if err := db.NewRaw(`SELECT original_mime FROM cover_art_archive_image
+		WHERE release_mbid=? AND image_id='6'`, promoteMBID).Scan(ctx, &originalMIME); err != nil ||
+		originalMIME == nil || *originalMIME != "image/png" {
+		t.Fatalf("promoted provenance = %v, %v", originalMIME, err)
 	}
 }
 
