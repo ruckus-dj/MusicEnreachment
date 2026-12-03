@@ -255,6 +255,23 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(ctx context.
 		if input.ManualCover != nil && !manualCoverResultCurrent(ctx, tx, attempt.PositionID, *input.ManualCover) {
 			return nil
 		}
+		if input.Audio != nil && !sourceRepublish && input.AudioUpgrade == nil {
+			// Normal installation already checked the required receipt. Check the
+			// choice again under a database lock, including inspection-only
+			// recovery after a crash before the previous result commit.
+			receipt, err := readFirstAudioCoverChoice(ctx, tx, attempt.OperationID)
+			if err == nil {
+				current, err := lockFirstAudioCoverSelection(ctx, tx, receipt)
+				if err != nil {
+					return fmt.Errorf("commit publication result: validate first-audio cover selection: %w", err)
+				}
+				if !current {
+					return fmt.Errorf("commit publication result: first-audio cover changed: %w", ErrPublicationAdmissionConflict)
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("commit publication result: read first-audio cover selection: %w", err)
+			}
+		}
 		if input.AutomaticLyricsRetry != nil {
 			matches, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt.PositionID, *input.AutomaticLyricsRetry)
 			if err != nil {
@@ -331,6 +348,12 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(ctx context.
 				return fmt.Errorf("commit publication result: read frozen cover receipt: %w", err)
 			}
 			projection := *result.CoverEmbedding
+			if receipt.TransformVersion > 0 && projection.Outcome == "verified" {
+				receipt.Derivative, err = readPublicationCoverDerivativeVersion(ctx, tx, receipt.SHA256, receipt.TransformVersion, false)
+				if err != nil {
+					return fmt.Errorf("commit publication result: read frozen cover derivative: %w", err)
+				}
+			}
 			if !validPublicationCoverEmbeddingForReceipt(projection, receipt, attempt.CandidateGeneration, assets) {
 				return errors.New("commit publication result: cover embedding does not match frozen receipt")
 			}

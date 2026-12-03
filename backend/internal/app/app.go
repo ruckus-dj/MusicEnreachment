@@ -279,6 +279,7 @@ func Run(ctx context.Context, config Config) error {
 	matchingManual := service.NewMatchingManualService(persistence.NewIncomingMatchCandidateRepository(db))
 	matchingLocal := service.NewMatchingLocalService(persistence.NewIncomingMatchCandidateRepository(db))
 	libraryRepository := persistence.NewLibraryRepository(db)
+	coverDerivatives := service.NewPublicationCoverDerivatives(libraryRepository)
 	libraryArtworkScheduler := service.NewLibraryArtworkScheduler(libraryRepository)
 	localProviderCatalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
 	libraryCatalog := service.NewLibraryCatalog(libraryRepository)
@@ -288,13 +289,18 @@ func Run(ctx context.Context, config Config) error {
 	libraryProviderRefresh := service.NewLibraryProviderRefresh(libraryRepository, providerFetch)
 	libraryPrimaryArtists := service.NewLibraryPrimaryArtists(libraryRepository)
 	libraryMetadata := service.NewLibraryMetadataService(libraryRepository).WithPublicationCoordinator(publicationCoordinator)
-	libraryReleaseCovers := service.NewReleaseCovers(libraryRepository).WithPublicationCoordinator(publicationCoordinator).WithPublicationAdmission(
-		registry, setupManagerRepository, setupManagerRepository, riverSlot,
-		tools.Platform{GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH},
-	)
+	libraryReleaseCovers := service.NewReleaseCovers(libraryRepository).
+		WithPublicationCoordinator(publicationCoordinator).
+		WithPublicationCoverDerivatives(coverDerivatives).
+		WithPublicationAdmission(
+			registry, setupManagerRepository, setupManagerRepository, riverSlot,
+			tools.Platform{GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH},
+		)
 	coverArtClient := coverart.NewClient(nil)
 	releaseArtworkScheduler := service.NewReleaseArtworkScheduler(libraryRepository, riverSlot)
-	providerArtwork := service.NewProviderArtwork(libraryRepository, coverArtClient, releaseArtworkScheduler)
+	providerArtwork := service.NewProviderArtwork(libraryRepository, coverArtClient, releaseArtworkScheduler).
+		WithPublicationCoverDerivatives(coverDerivatives).
+		WithPublicationCoordinator(publicationCoordinator)
 	libraryReleaseCoverCandidates := service.NewReleaseCoverCandidates(libraryRepository, providerArtwork, libraryReleaseCovers)
 	lyricsTransport := lrclib.NewPublicTransport(nil)
 	lyricsClient, err := lrclib.NewClient(&http.Client{Transport: lyricsTransport, Timeout: 10 * time.Second})
@@ -311,7 +317,10 @@ func Run(ctx context.Context, config Config) error {
 	}
 	libraryPublications := service.NewLibraryPublications(setupManagerRepository, registry, riverSlot, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
-	}).WithPublicationCoordinator(publicationCoordinator).WithLyricsResolver(publicationLyricsResolver).WithPublicationArtwork(providerArtwork)
+	}).WithPublicationCoordinator(publicationCoordinator).
+		WithLyricsResolver(publicationLyricsResolver).
+		WithPublicationArtwork(providerArtwork).
+		WithPublicationCoverDerivatives(coverDerivatives)
 	matchingAuthority := service.NewMatchingAuthorityService(persistence.NewIncomingMatchCandidateRepository(db))
 	manualReleaseSelection := service.NewManualReleaseSelectionService(setupManagerRepository, incomingGroups, providerFetch, riverSlot)
 	manualPickerSearch := service.NewManualPickerSearchService(setupManagerRepository, providerFetch, riverSlot)

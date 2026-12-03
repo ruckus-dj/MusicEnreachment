@@ -131,8 +131,14 @@ type LibraryPublications struct {
 	// artwork is the narrow primary-service boundary for first-publication
 	// artwork preparation.
 	artwork           publicationArtworkPreparer
+	coverDerivatives  *PublicationCoverDerivatives
 	artistDiscography publicationArtistDiscography
 	resolveNamespace  func(context.Context, *persistence.LibraryFirstPublicationContext, string, string, *FirstPublicationPreview) ([]persistence.PublicationNamespaceNode, error)
+}
+
+func (service *LibraryPublications) WithPublicationCoverDerivatives(derivatives *PublicationCoverDerivatives) *LibraryPublications {
+	service.coverDerivatives = derivatives
+	return service
 }
 
 func (service *LibraryPublications) WithPublicationCoordinator(coordinator *publication.Coordinator) *LibraryPublications {

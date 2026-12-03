@@ -39,6 +39,13 @@ type libraryArtworkEditionProvider interface {
 	EnsureGallery(context.Context, string) error
 }
 
+// libraryArtworkEditionDefaultSelector optionally applies automatic cover
+// selection and embedding preparation once the front is definitive. It is an
+// optional interface so narrow fixtures keep testing front/gallery fan-out only.
+type libraryArtworkEditionDefaultSelector interface {
+	SelectEditionDefaults(context.Context, string) error
+}
+
 type publicationAlbumArtworkCompleter interface {
 	CompleteAutomaticAlbumArtwork(context.Context, int64, string, persistence.RiverInserter) error
 }
@@ -260,6 +267,17 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	var defaultsErr error
+	if frontErr == nil {
+		if selector, ok := worker.artwork.(libraryArtworkEditionDefaultSelector); ok {
+			if err := selector.SelectEditionDefaults(ctx, releaseMBID); err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				defaultsErr = fmt.Errorf("select edition %s default cover: %w", releaseMBID, err)
+			}
+		}
+	}
 	galleryErr := worker.artwork.EnsureGallery(ctx, releaseMBID)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -270,7 +288,7 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if galleryErr != nil {
 		galleryErr = fmt.Errorf("ensure edition %s gallery: %w", releaseMBID, galleryErr)
 	}
-	if err := errors.Join(frontErr, galleryErr); err != nil {
+	if err := errors.Join(frontErr, defaultsErr, galleryErr); err != nil {
 		return err
 	}
 	if worker.albums != nil {

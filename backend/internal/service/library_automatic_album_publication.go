@@ -10,9 +10,24 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
+// ErrPublicationAlbumCoverChanged lets the album delivery retry under the
+// current selection without silently dropping the remaining positions.
+var ErrPublicationAlbumCoverChanged = errors.New("automatic album cover selection changed")
+
 type preparedAutomaticAlbum struct {
 	request     persistence.PublicationAutoAlbumRequest
 	editionMBID uuid.UUID
+	cover       persistence.EffectiveReleaseCoverSummary
+}
+
+func sameAlbumCoverSelection(left, right persistence.EffectiveReleaseCoverSummary) bool {
+	if left.State != right.State {
+		return false
+	}
+	if left.Generation == nil || right.Generation == nil {
+		return left.Generation == right.Generation
+	}
+	return *left.Generation == *right.Generation
 }
 
 func firstPublicationAutomaticChoice(snapshot *persistence.LibraryFirstPublicationContext, format publication.AudioPublicationFormat, album *persistence.PublicationAutoAlbumRequest, positionID uuid.UUID) (FirstPublicationSourceChoice, error) {
@@ -96,7 +111,6 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 	// hands the album intent to the shared cover worker before any position
 	// is admitted. A resumed album always reads and checks its inputs again.
 	edition := coverContext.ArtworkEditionMBID
-	prepared := preparedAutomaticAlbum{request: request, editionMBID: edition}
 	if service.artwork == nil {
 		if edition != uuid.Nil {
 			return errors.New("automatic album artwork preparation is unavailable")
@@ -106,6 +120,22 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 			return err
 		}
 	}
+	// Pin one cover authority for the whole loop. Per-position admission
+	// still rechecks the choice in its own transaction.
+	fresh, err := repository.ReadLibraryFirstPublicationContext(ctx, request.ReleaseID, coverContext.Library.PositionID)
+	if errors.Is(err, persistence.ErrPublicationPositionNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fresh == nil || fresh.Library == nil || fresh.Library.ActiveEpoch != request.OutputEpoch {
+		return nil
+	}
+	if fresh.ArtworkEditionMBID != edition {
+		return persistence.ErrPublicationAlbumEditionChanged
+	}
+	prepared := preparedAutomaticAlbum{request: request, editionMBID: edition, cover: fresh.EffectiveCover}
 	for _, position := range request.Scope {
 		_, err := service.admitFirstWithReceipt(ctx, request.ReleaseID, position.PositionID, "", request.OutputEpoch, nil, nil, &prepared)
 		if errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) {

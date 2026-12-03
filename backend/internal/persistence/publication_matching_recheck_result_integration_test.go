@@ -32,6 +32,11 @@ func seedMatchingRecheckMove(t *testing.T, f publicationExecutionFixture, output
 	position, track, release := uuid.New(), uuid.New(), uuid.New()
 	association, variant, claimID := uuid.New(), uuid.New(), uuid.New()
 	exec(`UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?`, string(mustJSON(input)), f.guard.OperationID)
+	// First-audio freshness requires the attempt's immutable cover receipt. This
+	// fixture has no selected cover, so freeze the explicit absent state.
+	exec(`INSERT INTO publication_attempt_cover_input(operation_id,position_id,release_id,authority_revision,authority_mode,state)
+		SELECT ?,position.id,position.release_id,1,'automatic','absent'
+		FROM release_track position WHERE position.id=?`, f.guard.OperationID, f.guard.ExpectedPositionID)
 	exec(`WITH local AS (INSERT INTO local_release(id,title) VALUES (?,'Old Local release') RETURNING id),
 		artist AS (INSERT INTO local_artist(id,name) VALUES (?,'Local artist') RETURNING id)
 		INSERT INTO release_artist(release_id,position,artist_id,name) SELECT local.id,0,artist.id,'Local artist' FROM local,artist`,

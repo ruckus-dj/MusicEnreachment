@@ -31,6 +31,10 @@ var (
 	vipsCalls   = make(chan struct{}, 1)
 )
 
+// ErrThumbnailImageUnusable reports an image libvips could not render with
+// the thumbnail policy, rather than a failure to stage or initialize the job.
+var ErrThumbnailImageUnusable = errors.New("artwork image could not be rendered")
+
 // Thumbnail writes a bounded, lossless PNG thumbnail from inputPath to outputPath.
 // Go copies the input with bounded streaming I/O and inspects headers only;
 // libvips processes pixels using its demand-driven pipeline. Native codec buffers
@@ -147,11 +151,15 @@ func ThumbnailSized(ctx context.Context, inputPath, outputPath string, maxDimens
 	defer C.free(unsafe.Pointer(cInput))
 	defer C.free(unsafe.Pointer(cOutput))
 	message := make([]C.char, 2048)
-	if C.artwork_vips_thumbnail(cInput, cOutput, C.int(maxDimension), &message[0], C.size_t(len(message))) != 0 {
-		return fmt.Errorf("create thumbnail: %s", C.GoString(&message[0]))
-	}
+	result := C.artwork_vips_thumbnail(cInput, cOutput, C.int(maxDimension), &message[0], C.size_t(len(message)))
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if result == C.ARTWORK_THUMBNAIL_UNUSABLE {
+		return fmt.Errorf("%w: %s", ErrThumbnailImageUnusable, C.GoString(&message[0]))
+	}
+	if result != C.ARTWORK_THUMBNAIL_OK {
+		return fmt.Errorf("create thumbnail: %s", C.GoString(&message[0]))
 	}
 	format, width, height, err := inspectImagePath(stagedPath)
 	if err != nil {

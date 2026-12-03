@@ -62,7 +62,10 @@ export const firstPublicationPreviewMessages = {
     currentCompare: "Compare",
     retainedRepublish: "Republish selected source",
     prepareLyrics: "Find lyrics",
+    prepareCover: "Prepare cover",
     retainedLyricsRequired: "Find lyrics before confirming this replacement.",
+    retainedCoverRequired:
+      "Prepare the cover before confirming this replacement.",
     retainedPlan: "Republish plan",
     retainedCapabilityReady:
       "The selected source is eligible for republishing. The publication is revalidated before start; final installation is not guaranteed.",
@@ -171,6 +174,8 @@ export const firstPublicationPreviewMessages = {
     coverDerivationAbsent: "No cover is selected for this publication.",
     coverDerivationReady:
       "A publication derivative is planned from the selected original.",
+    coverDerivationPending:
+      "The selected cover is still being prepared; no publication derivative is available yet.",
     coverDerivationOptionalFailure:
       "The selected original remains the publication input; no derivative is planned.",
     coverDerivativeUnavailable: "not prepared",
@@ -250,7 +255,10 @@ export const firstPublicationPreviewMessages = {
     currentCompare: "Сравнение",
     retainedRepublish: "Повторная публикация выбранного источника",
     prepareLyrics: "Найти текст",
+    prepareCover: "Подготовить обложку",
     retainedLyricsRequired: "Найдите текст, прежде чем подтверждать замену.",
+    retainedCoverRequired:
+      "Подготовьте обложку, прежде чем подтверждать замену.",
     retainedPlan: "План повторной публикации",
     retainedCapabilityReady:
       "Выбранный источник доступен для повторной публикации. Перед запуском публикация будет проверена повторно; успешная установка не гарантируется.",
@@ -363,6 +371,8 @@ export const firstPublicationPreviewMessages = {
     coverDerivationAbsent: "Обложка для публикации не выбрана.",
     coverDerivationReady:
       "Производный файл для публикации запланирован из выбранного оригинала.",
+    coverDerivationPending:
+      "Выбранная обложка ещё готовится; производный файл публикации пока недоступен.",
     coverDerivationOptionalFailure:
       "Выбранный оригинал остаётся входным файлом; производный файл не запланирован.",
     coverDerivativeUnavailable: "не подготовлен",

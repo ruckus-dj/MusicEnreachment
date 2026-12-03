@@ -67,9 +67,27 @@ func (repository *SetupManagerRepository) InstallMatchingRecheckSamePath(
 		if err := validatePublicationTargetNamespace(ctx, tx, attempt, target, relativePath); err != nil {
 			return err
 		}
+		// Same-path matching moves install through this transaction instead of the
+		// ordinary freshness path. Fence the frozen cover selection before the
+		// native mutation and again immediately before settlement; the row/table
+		// lock is held through commit.
+		coverCurrent, err := firstAudioCoverSelectionCurrent(ctx, tx, attempt.OperationID)
+		if err != nil {
+			return err
+		}
+		if !coverCurrent {
+			return ErrPublicationAdmissionConflict
+		}
 		result, err := install()
 		if err != nil {
 			return err
+		}
+		coverCurrent, err = firstAudioCoverSelectionCurrent(ctx, tx, attempt.OperationID)
+		if err != nil {
+			return err
+		}
+		if !coverCurrent {
+			return ErrPublicationAdmissionConflict
 		}
 		committed, err := repository.commitPublicationResultTx(ctx, tx, guard, result)
 		if err != nil || !committed {

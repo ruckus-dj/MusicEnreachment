@@ -588,6 +588,9 @@ func TestPublicationInterruptedFirstAudioRecoversInstalledTargetPostgreSQL(t *te
 				if _, err := library.ApplyPendingReleaseCover(ctx, releaseID, saved.Revision, *saved.PendingGeneration); err != nil {
 					t.Fatalf("apply selected cover: %v", err)
 				}
+				if err := NewPublicationCoverDerivatives(library).Ensure(ctx, selectedCover); err != nil {
+					t.Fatalf("prepare selected cover derivative: %v", err)
+				}
 			},
 			run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, _ []byte) {
 				if len(selectedCover) != 0 {

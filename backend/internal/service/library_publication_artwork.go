@@ -19,6 +19,20 @@ var ErrPublicationArtwork = errors.New("publication artwork is not ready")
 // authority after the preview. The caller must display a fresh preview.
 var ErrPublicationArtworkPrepared = errors.New("publication artwork changed during preparation")
 
+func publicationCoverDerivativePending(input persistence.PublicationAttemptCoverInput) bool {
+	return input.State == "value" && input.Derivative.State == ""
+}
+
+func (service *LibraryPublications) prepareSelectedCoverDerivative(ctx context.Context, data []byte) error {
+	if service.coverDerivatives == nil {
+		return fmt.Errorf("%w: cover preparation is unavailable", ErrPublicationArtwork)
+	}
+	if err := service.coverDerivatives.Ensure(ctx, data); err != nil {
+		return fmt.Errorf("%w: %w", ErrPublicationArtwork, err)
+	}
+	return nil
+}
+
 // LibraryPublicationArtworkState is the stable status vocabulary for the
 // upcoming UI contract. Ready and absent both permit publication; pending and
 // unavailable are retryable; current_transfer is an explicit scope statement,

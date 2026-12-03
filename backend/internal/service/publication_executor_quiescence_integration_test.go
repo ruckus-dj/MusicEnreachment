@@ -250,6 +250,8 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 				if err != nil {
 					t.Fatalf("derive frozen cover thumbnail: %v", err)
 				}
+				coverReceipt.TransformVersion = persistence.PublicationCoverTransformVersion
+				coverReceipt.Derivative = publicationCoverDerivativeFixture(thumbnail.Data)
 			}
 			var frozenInput persistence.PublicationInputs
 			var frozenAutomaticRetry persistence.PublicationInputs

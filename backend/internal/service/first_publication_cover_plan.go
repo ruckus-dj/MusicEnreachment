@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"os"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+// FirstPublicationCoverPlan is a read-only projection of the effective cover
+// authority and its already prepared embeddable derivative. It never produces a
+// derivative, reads the original image on a preview path, or changes CURRENT.
 type FirstPublicationCoverPlan struct {
 	AuthorityRevision   int64                       `json:"authority_revision"`
 	AuthorityMode       string                      `json:"authority_mode"`
@@ -29,7 +31,13 @@ type FirstPublicationCoverFacts struct {
 	Size   int64  `json:"size"`
 }
 
-func planFirstPublicationCover(ctx context.Context, tempDir string, input persistence.PublicationAttemptCoverInput) (FirstPublicationCoverPlan, error) {
+// planFirstPublicationCover projects the cover receipt without native work. A
+// selected cover whose derivative has not reached a terminal state is reported
+// as "pending"; callers must block publication and prepare it explicitly.
+func planFirstPublicationCover(ctx context.Context, input persistence.PublicationAttemptCoverInput) (FirstPublicationCoverPlan, error) {
+	if err := ctx.Err(); err != nil {
+		return FirstPublicationCoverPlan{}, err
+	}
 	if input.ReleaseID == [16]byte{} || input.Revision < 1 || (input.Mode != "automatic" && input.Mode != "manual") {
 		return FirstPublicationCoverPlan{}, errors.New("first publication cover authority is incomplete")
 	}
@@ -57,36 +65,32 @@ func planFirstPublicationCover(ctx context.Context, tempDir string, input persis
 	default:
 		return FirstPublicationCoverPlan{}, errors.New("first publication cover snapshot state is invalid")
 	}
-	if err := ctx.Err(); err != nil {
-		return FirstPublicationCoverPlan{}, err
-	}
-	privateDir, err := os.MkdirTemp(tempDir, "first-cover-plan-")
-	if err != nil {
-		if ctx.Err() != nil {
-			return FirstPublicationCoverPlan{}, ctx.Err()
+	switch input.Derivative.State {
+	case "":
+		plan.Derivation = "pending"
+		return plan, nil
+	case persistence.PublicationCoverDerivativeReady:
+		if input.Derivative.Size <= 0 || len(input.Derivative.SHA256) != sha256.Size || len(input.Derivative.Bytes) == 0 ||
+			int64(len(input.Derivative.Bytes)) != input.Derivative.Size {
+			return FirstPublicationCoverPlan{}, errors.New("first publication cover derivative facts are incomplete")
+		}
+		derivativeDigest := sha256.Sum256(input.Derivative.Bytes)
+		if !bytes.Equal(derivativeDigest[:], input.Derivative.SHA256) {
+			return FirstPublicationCoverPlan{}, errors.New("first publication cover derivative digest is invalid")
+		}
+		plan.Derivative = &FirstPublicationCoverFacts{
+			SHA256: hex.EncodeToString(derivativeDigest[:]), MIME: "image/png", Size: input.Derivative.Size,
+		}
+		plan.DerivativeBytes = append([]byte(nil), input.Derivative.Bytes...)
+		plan.Derivation = "ready"
+		return plan, nil
+	case persistence.PublicationCoverDerivativeUnusable:
+		if len(input.Derivative.Bytes) != 0 || len(input.Derivative.SHA256) != 0 || input.Derivative.Size != 0 {
+			return FirstPublicationCoverPlan{}, errors.New("unusable first publication cover derivative contains image data")
 		}
 		plan.Derivation, plan.FailureReason = "optional_failure", "selected cover could not be converted to a publication derivative"
 		return plan, nil
+	default:
+		return FirstPublicationCoverPlan{}, errors.New("first publication cover derivative state is invalid")
 	}
-	defer func() { _ = os.RemoveAll(privateDir) }()
-	if err := os.Chmod(privateDir, 0o700); err != nil {
-		if ctx.Err() != nil {
-			return FirstPublicationCoverPlan{}, ctx.Err()
-		}
-		plan.Derivation, plan.FailureReason = "optional_failure", "selected cover could not be converted to a publication derivative"
-		return plan, nil
-	}
-	thumbnail, err := publicationCoverThumbnail(ctx, privateDir, &input)
-	if err != nil {
-		if ctx.Err() != nil {
-			return FirstPublicationCoverPlan{}, ctx.Err()
-		}
-		plan.Derivation, plan.FailureReason = "optional_failure", "selected cover could not be converted to a publication derivative"
-		return plan, nil
-	}
-	digest := sha256.Sum256(thumbnail.Data)
-	plan.Derivative = &FirstPublicationCoverFacts{SHA256: hex.EncodeToString(digest[:]), MIME: thumbnail.MIME, Size: int64(len(thumbnail.Data))}
-	plan.DerivativeBytes = append([]byte(nil), thumbnail.Data...)
-	plan.Derivation = "ready"
-	return plan, nil
 }

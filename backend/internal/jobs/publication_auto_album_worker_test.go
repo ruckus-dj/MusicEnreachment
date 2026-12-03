@@ -355,6 +355,7 @@ func TestTransientPublicationAutoAlbumClassification(t *testing.T) {
 	}{
 		{name: "dirty grouping", err: persistence.ErrMatchingTargetNeedsRefresh, want: true},
 		{name: "provider pending", err: fmt.Errorf("%w: %w", service.ErrPublicationArtwork, service.ErrProviderArtworkPending), want: true},
+		{name: "selected cover changed", err: service.ErrPublicationAlbumCoverChanged, want: true},
 		{name: "temporary discography", err: fmt.Errorf("%w: %w", service.ErrPublicationArtistDiscography, musicbrainz.ErrTemporarilyUnavailable), want: true},
 		{name: "real artwork failure", err: fmt.Errorf("%w: invalid original", service.ErrPublicationArtwork), want: false},
 		{name: "ordinary admission failure", err: errors.New("admission failed"), want: false},

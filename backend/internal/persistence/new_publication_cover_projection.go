@@ -105,12 +105,20 @@ func validPublicationCoverEmbeddingForReceipt(projection PublicationCoverEmbeddi
 		projection.RequestedSHA256 != fmt.Sprintf("%x", receipt.SHA256) {
 		return false
 	}
+	if receipt.TransformVersion > 0 && projection.Version != PublicationCoverEmbeddingDerivativeProjectionVersion {
+		return false
+	}
 	if projection.Outcome == "verified" {
 		if assets.Cover.State != PublicationAssetEmbedded {
 			return false
 		}
 		if projection.Version == PublicationCoverEmbeddingProjectionVersion {
 			return assets.Cover.SHA256 == projection.RequestedSHA256
+		}
+		if receipt.TransformVersion > 0 &&
+			(receipt.Derivative.State != PublicationCoverDerivativeReady || projection.EmbeddedSHA256 != fmt.Sprintf("%x", receipt.Derivative.SHA256) ||
+				*projection.EmbeddedSize != receipt.Derivative.Size) {
+			return false
 		}
 		return assets.Cover.SHA256 == projection.EmbeddedSHA256 && assets.Cover.MIME == projection.EmbeddedMIME && assets.Cover.SizeBytes != nil && *assets.Cover.SizeBytes == *projection.EmbeddedSize
 	}

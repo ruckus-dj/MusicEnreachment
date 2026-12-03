@@ -71,6 +71,12 @@ func TestPublicationSimplePreparationManualCoverSourceFreeRewrite(t *testing.T) 
 	coverDigest := sha256.Sum256(imageB)
 	coverSize := int64(len(imageB))
 	coverInput := &persistence.PublicationAttemptCoverInput{State: "value", ReleaseID: releaseID, Revision: 4, Mode: "manual", Generation: &generation, Bytes: imageB, MIME: &mime, SHA256: coverDigest[:], Size: &coverSize}
+	thumbnail, err := publicationCoverThumbnail(ctx, t.TempDir(), coverInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverInput.TransformVersion = persistence.PublicationCoverTransformVersion
+	coverInput.Derivative = publicationCoverDerivativeFixture(thumbnail.Data)
 	stale := input.Clone()
 	stale.DesiredTags["TITLE"] = []string{"Changed after freeze"}
 	guardWriter := &manualCoverOnlyWriter{}
@@ -98,15 +104,11 @@ func TestPublicationSimplePreparationManualCoverSourceFreeRewrite(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	thumbnail, err := publicationCoverThumbnail(ctx, t.TempDir(), coverInput)
-	if err != nil {
-		t.Fatal(err)
-	}
 	convertedDigest := sha256.Sum256(thumbnail.Data)
 	if assets.Cover.State != persistence.PublicationAssetEmbedded || assets.Cover.SHA256 != hex.EncodeToString(convertedDigest[:]) {
 		t.Fatalf("cover = %+v", assets.Cover)
 	}
-	plan, err := planFirstPublicationCover(ctx, t.TempDir(), *coverInput)
+	plan, err := planFirstPublicationCover(ctx, *coverInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,13 +124,14 @@ func TestPublicationSimplePreparationManualCoverSourceFreeRewrite(t *testing.T) 
 	failedReceipt.Size = &failedSize
 	failedDigest := sha256.Sum256(failedReceipt.Bytes)
 	failedReceipt.SHA256 = failedDigest[:]
-	failedPlan, err := planFirstPublicationCover(ctx, t.TempDir(), failedReceipt)
+	failedReceipt.Derivative = persistence.PublicationCoverDerivative{State: persistence.PublicationCoverDerivativeUnusable}
+	failedPlan, err := planFirstPublicationCover(ctx, failedReceipt)
 	if err != nil || failedPlan.Derivation != "optional_failure" || failedPlan.Original == nil || failedPlan.Original.SHA256 != hex.EncodeToString(failedDigest[:]) || failedPlan.FailureReason == "" {
 		t.Fatalf("conversion failure lost selected original or appeared absent: plan=%+v err=%v", failedPlan, err)
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := planFirstPublicationCover(cancelled, t.TempDir(), *coverInput); !errors.Is(err, context.Canceled) {
+	if _, err := planFirstPublicationCover(cancelled, *coverInput); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled cover planning error = %v, want context cancellation", err)
 	}
 	basePreview := FirstPublicationPreview{ContextDigest: "base"}
@@ -190,6 +193,7 @@ func TestPublicationSimplePreparationManualCoverSourceFreeRewrite(t *testing.T) 
 	}
 	legacyReceipt := *coverInput
 	legacyReceipt.Bytes, legacyReceipt.SHA256 = imageA, baselineDigest[:]
+	legacyReceipt.Derivative = persistence.PublicationCoverDerivative{State: persistence.PublicationCoverDerivativeUnusable}
 	legacyOutput := filepath.Join(t.TempDir(), "oversized-receipt.flac")
 	unusedWriter := &manualCoverOnlyWriter{}
 	legacyResult, err := (PublicationSimplePreparation{Commands: simplePreparationUnexpectedCommand{}, Metadata: unusedWriter, MetadataReader: metadata.Reader{}, Validator: manualCoverObservationValidator{}, CoverInput: &legacyReceipt}).Prepare(ctx, input, inputPath, filepath.Join(t.TempDir(), "oversized-receipt-temp"), legacyOutput)

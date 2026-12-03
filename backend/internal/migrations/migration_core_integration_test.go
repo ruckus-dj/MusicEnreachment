@@ -33,12 +33,13 @@ const publicationAlbumArtworkMigration = "20261202010000"
 const operationChangeNotificationsMigration = "20261202020000"
 const dataChangeNotificationsMigration = "20261202030000"
 const coverArtArchiveFrontLinkMigration = "20261203000000"
+const publicationCoverDerivativeMigration = "20261203010000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
 	publicationPreparedLyricsMigration, publicationAlbumHandoffMigration, publicationLyricsLookupMigration,
 	publicationAlbumArtworkMigration, operationChangeNotificationsMigration, dataChangeNotificationsMigration,
-	coverArtArchiveFrontLinkMigration,
+	coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -114,7 +115,7 @@ func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
 			t.Errorf("scan attribution table %s remains after rollback", table)
 		}
 	}
-	for _, table := range []string{"app_setting", "operation", "source_root", "media_metadata_result", "release_track", "publication_manual_lyrics_receipt", "publication_lyrics_lookup", "collection", "collection_artist", "collection_release"} {
+	for _, table := range []string{"app_setting", "operation", "source_root", "media_metadata_result", "release_track", "publication_manual_lyrics_receipt", "publication_lyrics_lookup", "publication_cover_derivative", "collection", "collection_artist", "collection_release"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("application table %s remains after baseline rollback", table)
 		}
@@ -204,6 +205,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 	assertMigrationGroup(t, group, []string{
 		publicationAlbumHandoffMigration, publicationLyricsLookupMigration, publicationAlbumArtworkMigration,
 		operationChangeNotificationsMigration, dataChangeNotificationsMigration, coverArtArchiveFrontLinkMigration,
+		publicationCoverDerivativeMigration,
 	}, "rolled back album handoffs and lyrics lookup")
 }
 
@@ -522,6 +524,7 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 	var operationChangeTrigger int
 	var coverFrontImageReference, coverFrontTuple int
 	var coverOriginalMIME, coverFrontImageMIME, coverOriginalIdentityKey, coverImageTuple int
+	var coverDerivativeTable, coverDerivativeVersionColumn, coverDerivativeReference, coverDerivativeImmutable int
 	ctx := context.Background()
 	checks := []struct {
 		query  string
@@ -568,6 +571,10 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='cover_art_archive_release' AND column_name='front_image_mime' AND data_type='text' AND is_nullable='YES'`, &coverFrontImageMIME, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.cover_art_archive_image'::regclass AND conname='cover_art_archive_image_original_identity_key' AND contype='u'`, &coverOriginalIdentityKey, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.cover_art_archive_image'::regclass AND conname='cover_art_archive_image_data_check' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%original_mime IS NOT NULL%'`, &coverImageTuple, 1},
+		{`SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace AND relname='publication_cover_derivative' AND relkind='r'`, &coverDerivativeTable, 1},
+		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='publication_attempt_cover_input' AND column_name='cover_transform_version' AND data_type='integer' AND is_nullable='YES'`, &coverDerivativeVersionColumn, 1},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.publication_attempt_cover_input'::regclass AND conname='publication_attempt_cover_input_cover_derivative_fkey' AND contype='f' AND confrelid='public.publication_cover_derivative'::regclass`, &coverDerivativeReference, 1},
+		{`SELECT count(*) FROM pg_trigger WHERE tgrelid='public.publication_cover_derivative'::regclass AND tgname='publication_cover_derivative_immutable' AND NOT tgisinternal`, &coverDerivativeImmutable, 1},
 	}
 	for _, check := range checks {
 		if err := database.NewRaw(check.query).Scan(ctx, check.result); err != nil {

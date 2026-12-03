@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -10,14 +11,39 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
+
+// publicationCoverThumbnail is a test-only fixture for the old native transform.
+// Production execution reads the durable derivative instead.
+func publicationCoverThumbnail(ctx context.Context, _ string, receipt *persistence.PublicationAttemptCoverInput) (*metadata.Cover, error) {
+	if receipt == nil || receipt.MIME == nil || len(receipt.Bytes) == 0 {
+		return nil, errors.New("publication cover receipt is incomplete")
+	}
+	data, err := renderArtworkThumbnail(ctx, receipt.Bytes, artwork.MaxPublishedDimension)
+	if err != nil {
+		return nil, err
+	}
+	return &metadata.Cover{Data: data, MIME: "image/png"}, nil
+}
 
 type simplePreparationFixture struct {
 	input  persistence.PublicationInputs
 	output string
 	source string
+}
+
+// publicationCoverDerivativeFixture builds a terminal ready derivative for a
+// test receipt without invoking the native transform again.
+func publicationCoverDerivativeFixture(data []byte) persistence.PublicationCoverDerivative {
+	digest := sha256.Sum256(data)
+	return persistence.PublicationCoverDerivative{
+		State: persistence.PublicationCoverDerivativeReady, Bytes: append([]byte(nil), data...),
+		SHA256: digest[:], Size: int64(len(data)),
+	}
 }
 
 func newSimplePreparationFixture(t *testing.T) simplePreparationFixture {

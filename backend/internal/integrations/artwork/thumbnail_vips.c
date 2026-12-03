@@ -2,6 +2,7 @@
 
 #include <vips/vips.h>
 #include <glib/gstdio.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 
@@ -14,7 +15,7 @@ int artwork_vips_thumbnail(const char *input_path, const char *output_path, int 
 	int close_result;
 	VipsTarget *target = NULL;
 	VipsImage *thumbnail = NULL;
-	int result = -1;
+	int result = ARTWORK_THUMBNAIL_ERROR;
 
 	/* Go created this private staging file with mode 0600; retain that inode and mode. */
 	output_fd = g_open(output_path, O_WRONLY | O_TRUNC | O_BINARY, 0);
@@ -34,15 +35,31 @@ int artwork_vips_thumbnail(const char *input_path, const char *output_path, int 
 		goto done;
 	}
 
+	errno = 0;
 	if (vips_thumbnail(input_path, &thumbnail, max_dimension,
 		"height", max_dimension,
 		"size", VIPS_SIZE_DOWN,
 		"no_rotate", TRUE,
 		"fail_on", VIPS_FAIL_ON_ERROR,
 		NULL) == 0) {
+		errno = 0;
 		if (vips_pngsave_target(thumbnail, target, NULL) == 0) {
-			result = 0;
+			result = ARTWORK_THUMBNAIL_OK;
+			goto done;
 		}
+	}
+	/* PNG encoding drives the lazy decoder, so decode errors can surface here. */
+	switch (errno) {
+	case ENOSPC:
+	case EIO:
+	case ENOMEM:
+	case EFBIG:
+#ifdef EDQUOT
+	case EDQUOT:
+#endif
+		break;
+	default:
+		result = ARTWORK_THUMBNAIL_UNUSABLE;
 	}
 
 done:

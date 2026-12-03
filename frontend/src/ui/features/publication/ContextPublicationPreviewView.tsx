@@ -41,7 +41,7 @@ export interface ContextPublicationPreviewPlanControl {
 
 export interface ContextPublicationPreviewConfirmControl {
   disabled: boolean;
-  label: "publish" | "retainedRepublish" | "prepareLyrics";
+  label: "publish" | "retainedRepublish" | "prepareLyrics" | "prepareCover";
   pending?: boolean;
   onConfirm: () => void;
 }

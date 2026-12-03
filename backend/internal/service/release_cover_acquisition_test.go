@@ -449,6 +449,29 @@ func TestAutomaticCoverAcquisitionFencesReboundMBID(t *testing.T) {
 	}
 }
 
+func TestAutomaticCoverAcquisitionFencesSavedFallbackWhenEditionChanges(t *testing.T) {
+	releaseID, edition := uuid.New(), uuid.NewString()
+	reader := &acquisitionCandidateFixture{snapshot: persistence.ReleaseCoverCandidates{
+		MusicBrainzMBID: &edition,
+		Candidates: []persistence.ReleaseCoverCandidate{{
+			ID: uuid.New(), WinningResultID: uuid.New(), MIME: "image/png", Data: releaseCoverPNG(t),
+		}},
+	}}
+	repository := &acquisitionRepositoryFixture{
+		cover: persistence.ReleaseCover{ReleaseID: releaseID, Revision: 7, Mode: "automatic"}, linkedMBID: uuid.NewString(),
+	}
+	acquisition := NewReleaseCoverAcquisition(repository, NewReleaseCoverResolver(reader, nil))
+	if err := acquisition.ensureForEdition(t.Context(), releaseID, edition); err != nil {
+		t.Fatal(err)
+	}
+	if calls, mbid := repository.fenced(); calls != 1 || mbid != edition {
+		t.Fatalf("saved fallback used the wrong edition fence: %d / %q", calls, mbid)
+	}
+	if cover := repository.currentCover(); cover.Revision != 7 || cover.SelectedGeneration != nil {
+		t.Fatalf("old edition's fallback changed the cover authority: %+v", cover)
+	}
+}
+
 func TestAutomaticCoverAcquisitionPropagatesRepositoryError(t *testing.T) {
 	reader := &acquisitionCandidateFixture{}
 	repository := &acquisitionRepositoryFixture{readErr: errors.New("database unavailable")}

@@ -935,6 +935,77 @@ it("submits retained republish workflow and frozen CURRENT identity", async () =
   );
 });
 
+it("labels a retained cover preparation and starts it on confirmation", async () => {
+  api.getLibraryFirstPublicationPreview.mockResolvedValue({
+    status: 200,
+    data: {
+      ...preview,
+      current_comparison: {
+        audio_status: "matches",
+        current_components: ["Artist", "Release", "01 - Track.flac"],
+        generation: "generation-1",
+        reason: "same path",
+        rendered_components: ["Artist", "Release", "01 - Track.flac"],
+        rendered_matches: true,
+        resolved_components: ["Artist", "Release", "01 - Track.flac"],
+        resolved_matches: true,
+        status: "matches",
+        tag_differences: [],
+      },
+      confirmation_capability: {
+        kind: "retained_same_path",
+        status: "preparation_required",
+        reason_codes: ["artwork_pending"],
+        current_generation: "generation-1",
+      },
+      mode: "ordinary",
+      source_candidates: [],
+    },
+  });
+  api.startLibraryFirstPublication.mockResolvedValue({
+    status: 202,
+    data: { preparation: { kind: "artwork", state: "pending" } },
+  });
+
+  render(component(0, vi.fn(), true));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Подготовить повторную публикацию" }),
+  );
+  const dialog = await screen.findByRole("dialog", {
+    name: "Повторная публикация",
+  });
+  expect(
+    within(dialog).getByText(
+      "Подготовьте обложку, прежде чем подтверждать замену.",
+    ),
+  ).toBeVisible();
+  const prepareCover = within(dialog).getByRole("button", {
+    name: "Подготовить обложку",
+  });
+  await waitFor(() => expect(prepareCover).toBeEnabled());
+
+  fireEvent.click(prepareCover);
+
+  await waitFor(() =>
+    expect(api.startLibraryFirstPublication).toHaveBeenCalledWith(
+      "release-1",
+      "position-1",
+      {
+        workflow: "retained_same_path",
+        mode: "ordinary",
+        preview_digest: "frozen-digest",
+        expected_epoch: "epoch-1",
+        expected_generation: "generation-1",
+      },
+    ),
+  );
+  expect(
+    await within(dialog).findByText(
+      "Обложка ещё готовится. Попробуйте опубликовать чуть позже.",
+    ),
+  ).toBeVisible();
+});
+
 it("does not offer confirmation when retained CURRENT content is unchanged", async () => {
   api.getLibraryFirstPublicationPreview.mockResolvedValue({
     status: 200,

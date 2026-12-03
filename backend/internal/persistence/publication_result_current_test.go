@@ -6,6 +6,35 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestFirstAudioCoverSelectionMatchesSelectedGenerationOnly(t *testing.T) {
+	generation, other := uuid.New(), uuid.New()
+	absent := PublicationAttemptCoverInput{State: "absent"}
+	if !firstAudioCoverSelectionMatches(absent, nil) {
+		t.Fatal("absent receipt rejected while the release still has no selected cover")
+	}
+	if firstAudioCoverSelectionMatches(absent, &generation) {
+		t.Fatal("absent receipt accepted after a new selected cover appeared")
+	}
+	value := PublicationAttemptCoverInput{State: "value", Generation: &generation}
+	if !firstAudioCoverSelectionMatches(value, &generation) {
+		t.Fatal("value receipt rejected while its selected generation is current")
+	}
+	if firstAudioCoverSelectionMatches(value, nil) {
+		t.Fatal("value receipt accepted after the selected cover was cleared")
+	}
+	if firstAudioCoverSelectionMatches(value, &other) {
+		t.Fatal("value receipt accepted after the selected generation changed")
+	}
+	// A pending manual draft changes revision and mode but not the selected
+	// generation; only the latter participates in this check.
+	if !firstAudioCoverSelectionMatches(value, &generation) {
+		t.Fatal("pending draft invalidated an unchanged selected generation")
+	}
+	if firstAudioCoverSelectionMatches(PublicationAttemptCoverInput{State: "unknown"}, nil) {
+		t.Fatal("unknown receipt state accepted")
+	}
+}
+
 func TestProviderTagCurrentUsesCompleteFrozenWitness(t *testing.T) {
 	input := publicationProviderTagFixture(t)
 	witness := input.ProviderTags.Current

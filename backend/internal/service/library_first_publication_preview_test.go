@@ -560,6 +560,8 @@ func TestFirstPublicationPreviewDigestMatchesAdmissionBuilderForCoverStates(t *t
 			size := int64(len(data))
 			generation := uuid.New()
 			input.Generation, input.Bytes, input.MIME, input.SHA256, input.Size = &generation, data, &mime, digest[:], &size
+			input.TransformVersion = persistence.PublicationCoverTransformVersion
+			input.Derivative = publicationCoverDerivativeFixture(data)
 		}
 		return input
 	}

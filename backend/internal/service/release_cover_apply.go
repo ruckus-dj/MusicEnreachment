@@ -49,6 +49,14 @@ func (service *ReleaseCovers) admit(ctx context.Context, releaseID uuid.UUID, re
 	if service.coordinator == nil {
 		return ReleaseCoverBatch{}, errors.New("release cover publication coordinator is unavailable")
 	}
+	// A previously selected or pending image may predate this cache. Prepare it
+	// before taking the publication lock; admission revalidates the expected
+	// revision and generation under that lock, so a stale read cannot authorize.
+	if service.derivatives != nil {
+		if err := service.ensureAdmissionDerivative(ctx, releaseID, request, retry); err != nil {
+			return ReleaseCoverBatch{}, err
+		}
+	}
 	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
 	if err != nil {
 		return ReleaseCoverBatch{}, fmt.Errorf("acquire publication mutation lock: %w", err)
@@ -100,4 +108,36 @@ func (service *ReleaseCovers) admit(ctx context.Context, releaseID uuid.UUID, re
 		result.Operations = append(result.Operations, ReleaseCoverPositionOperation{PositionID: operation.PositionID, OperationID: operation.OperationID, CandidateGeneration: operation.CandidateGeneration})
 	}
 	return result, nil
+}
+
+// ensureAdmissionDerivative prepares the exact image the caller asked to apply
+// or retry. The subsequent admission transaction still validates revision and
+// generation; this helper only avoids preparing an obviously stale image.
+func (service *ReleaseCovers) ensureAdmissionDerivative(ctx context.Context, releaseID uuid.UUID, request ReleaseCoverApplyRequest, retry bool) error {
+	cover, err := service.repository.ReadReleaseCover(ctx, releaseID)
+	if err != nil {
+		return mapReleaseCoverReadError("admit release cover publication", err)
+	}
+	if cover.Revision != request.ExpectedRevision {
+		return fmt.Errorf("admit release cover publication: %w", ErrReleaseCoverConflict)
+	}
+	var data []byte
+	if retry {
+		if cover.SelectedGeneration == nil || *cover.SelectedGeneration != request.ExpectedSelectedGeneration {
+			return fmt.Errorf("admit release cover publication: %w", ErrReleaseCoverConflict)
+		}
+		data = cover.SelectedBytes
+	} else {
+		if cover.PendingGeneration == nil || *cover.PendingGeneration != request.ExpectedPendingGeneration {
+			return fmt.Errorf("admit release cover publication: %w", ErrReleaseCoverConflict)
+		}
+		data = cover.PendingBytes
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("admit release cover publication: %w", ErrReleaseCoverConflict)
+	}
+	if err := ensurePublicationCoverDerivative(ctx, service.derivatives, data); err != nil {
+		return fmt.Errorf("prepare release cover publication derivative: %w", err)
+	}
+	return nil
 }

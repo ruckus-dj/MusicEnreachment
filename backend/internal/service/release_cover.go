@@ -77,6 +77,7 @@ type ReleaseCovers struct {
 	admission     releaseCoverAdmissionRepository
 	river         persistence.RiverInserter
 	platform      tools.Platform
+	derivatives   publicationCoverDerivativeEnsurer
 
 	// thumbnailSlots bounds concurrent selected-cover thumbnail generation so
 	// list tiles cannot compete with publication artwork work for libvips.
@@ -99,6 +100,22 @@ type releaseCoverAdmissionRepository interface {
 	AdmitReleaseCoverRetry(context.Context, persistence.ReleaseCoverRetryAdmission, persistence.RiverInserter) (persistence.ReleaseCoverBatchAdmission, error)
 }
 
+// publicationCoverDerivativeEnsurer is the narrow boundary to the shared
+// preparer. Selection paths only need durable readiness, never conversion.
+type publicationCoverDerivativeEnsurer interface {
+	Ensure(context.Context, []byte) error
+}
+
+// ensurePublicationCoverDerivative prepares an embeddable PNG. The canonical
+// preparer returns nil for both durable terminal states, so an unusable original
+// never blocks selection while transient and storage errors stay fatal.
+func ensurePublicationCoverDerivative(ctx context.Context, ensurer publicationCoverDerivativeEnsurer, data []byte) error {
+	if ensurer == nil {
+		return nil
+	}
+	return ensurer.Ensure(ctx, data)
+}
+
 func NewReleaseCovers(repository releaseCoverRepository) *ReleaseCovers {
 	return &ReleaseCovers{
 		repository:       repository,
@@ -114,6 +131,13 @@ func (service *ReleaseCovers) WithPublicationCoordinator(coordinator *publicatio
 
 func (service *ReleaseCovers) WithPublicationAdmission(runtime releaseCoverSettings, installations releaseCoverInstallationReader, admission releaseCoverAdmissionRepository, river persistence.RiverInserter, platform tools.Platform) *ReleaseCovers {
 	service.settings, service.installations, service.admission, service.river, service.platform = runtime, installations, admission, river, platform
+	return service
+}
+
+// WithPublicationCoverDerivatives shares the application-wide bounded preparation
+// service so a manual selection is ready before its authority CAS commits.
+func (service *ReleaseCovers) WithPublicationCoverDerivatives(derivatives publicationCoverDerivativeEnsurer) *ReleaseCovers {
+	service.derivatives = derivatives
 	return service
 }
 
@@ -155,6 +179,22 @@ func (service *ReleaseCovers) save(ctx context.Context, releaseID uuid.UUID, exp
 	}
 	if _, err := service.repository.ReadReleaseDetail(ctx, releaseID); err != nil {
 		return ReleaseCoverSummary{}, mapReleaseCoverReadError("save", err)
+	}
+	// When the shared preparer is configured, prepare the embedding derivative
+	// before the authority CAS and without the global publication lock. The
+	// revision precheck only avoids wasted work; the CAS remains authoritative.
+	// An unconfigured preparer keeps the previous single-write path.
+	if service.derivatives != nil {
+		current, err := service.repository.ReadReleaseCover(ctx, releaseID)
+		if err != nil {
+			return ReleaseCoverSummary{}, mapReleaseCoverReadError("save", err)
+		}
+		if current.Revision != expectedRevision {
+			return ReleaseCoverSummary{}, fmt.Errorf("save library release cover: %w", ErrReleaseCoverConflict)
+		}
+		if err := ensurePublicationCoverDerivative(ctx, service.derivatives, data); err != nil {
+			return ReleaseCoverSummary{}, fmt.Errorf("prepare library release cover derivative: %w", err)
+		}
 	}
 	release := func() (ReleaseCoverSummary, error) {
 		generation, err := uuid.NewRandom()
@@ -282,21 +322,18 @@ func renderArtworkThumbnail(ctx context.Context, data []byte, maxDimension int) 
 	return thumbnail, nil
 }
 
+// releaseCoverPreview converts only formats a browser cannot display. It is a
+// read-only presentation helper: it never touches the publication derivative
+// cache, changes authority, or shares the publication receipt transform.
 func releaseCoverPreview(ctx context.Context, mime string, data []byte) (ReleaseCoverImage, error) {
 	if mime != "image/tiff" && mime != "image/bmp" {
 		return ReleaseCoverImage{MIME: mime, Data: append([]byte(nil), data...)}, nil
 	}
-	tempDir, err := os.MkdirTemp("", "melotrove-cover-preview-*")
-	if err != nil {
-		return ReleaseCoverImage{}, fmt.Errorf("create private release cover preview directory: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tempDir) }()
-	receipt := &persistence.PublicationAttemptCoverInput{Bytes: data, MIME: &mime}
-	thumbnail, err := publicationCoverThumbnail(ctx, tempDir, receipt)
+	thumbnail, err := renderArtworkThumbnail(ctx, data, artwork.MaxPublishedDimension)
 	if err != nil {
 		return ReleaseCoverImage{}, fmt.Errorf("create release cover preview: %w", err)
 	}
-	return ReleaseCoverImage{MIME: thumbnail.MIME, Data: thumbnail.Data}, nil
+	return ReleaseCoverImage{MIME: "image/png", Data: thumbnail}, nil
 }
 
 func (service *ReleaseCovers) read(ctx context.Context, releaseID uuid.UUID) (persistence.ReleaseCover, error) {

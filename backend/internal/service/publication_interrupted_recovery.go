@@ -309,32 +309,40 @@ func interruptedCoverEmbedding(
 		return nil, errors.New("interrupted cover-rewrite receipt is incomplete")
 	}
 	projection := &persistence.PublicationCoverEmbeddingProjection{
-		Version:    persistence.PublicationCoverEmbeddingProjectionVersion,
+		Version:    persistence.PublicationCoverEmbeddingDerivativeProjectionVersion,
 		Generation: generation, ReceiptOperationID: receipt.OperationID,
 		ReceiptReleaseID: receipt.ReleaseID, ReceiptRevision: receipt.Revision, ReceiptMode: receipt.Mode,
 		RequestedGeneration: *receipt.Generation, RequestedSHA256: hex.EncodeToString(receipt.SHA256),
 	}
+	var derivativeDigest string
+	switch receipt.Derivative.State {
+	case persistence.PublicationCoverDerivativeReady:
+		if receipt.Derivative.Size <= 0 || len(receipt.Derivative.Bytes) == 0 ||
+			int64(len(receipt.Derivative.Bytes)) != receipt.Derivative.Size {
+			return nil, errors.New("interrupted cover-rewrite derivative is incomplete")
+		}
+		digest := sha256.Sum256(receipt.Derivative.Bytes)
+		if string(digest[:]) != string(receipt.Derivative.SHA256) {
+			return nil, errors.New("interrupted cover-rewrite derivative digest is invalid")
+		}
+		derivativeDigest = hex.EncodeToString(digest[:])
+	case persistence.PublicationCoverDerivativeUnusable:
+	case "":
+		return nil, persistence.ErrPublicationCoverDerivativePending
+	default:
+		return nil, errors.New("interrupted cover-rewrite derivative state is invalid")
+	}
 	switch assets.Cover.State {
 	case persistence.PublicationAssetAbsent:
-		projection.Version = persistence.PublicationCoverEmbeddingDerivativeProjectionVersion
 		projection.Outcome = "absent_after_interruption"
 		projection.WarningCode = "cover_absent_after_interruption"
 	case persistence.PublicationAssetEmbedded:
-		if assets.Cover.SHA256 == projection.RequestedSHA256 && assets.Cover.MIME == *receipt.MIME && assets.Cover.SizeBytes != nil && *assets.Cover.SizeBytes == *receipt.Size {
+		if derivativeDigest != "" && assets.Cover.SHA256 == derivativeDigest && assets.Cover.MIME == "image/png" &&
+			assets.Cover.SizeBytes != nil && *assets.Cover.SizeBytes == receipt.Derivative.Size {
 			projection.Outcome = "verified"
-			return projection, nil
-		}
-		thumbnail, err := publicationCoverThumbnail(ctx, tempDir, &receipt)
-		if err != nil {
-			return nil, err
-		}
-		digest := sha256.Sum256(thumbnail.Data)
-		size := int64(len(thumbnail.Data))
-		if assets.Cover.SHA256 == hex.EncodeToString(digest[:]) && assets.Cover.MIME == thumbnail.MIME && assets.Cover.SizeBytes != nil && *assets.Cover.SizeBytes == size {
-			projection.Version = persistence.PublicationCoverEmbeddingDerivativeProjectionVersion
-			projection.Outcome = "verified"
-			projection.EmbeddedSHA256 = hex.EncodeToString(digest[:])
-			projection.EmbeddedMIME = thumbnail.MIME
+			projection.EmbeddedSHA256 = derivativeDigest
+			projection.EmbeddedMIME = "image/png"
+			size := receipt.Derivative.Size
 			projection.EmbeddedSize = &size
 			return projection, nil
 		}
@@ -564,27 +572,45 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 			RequestedGeneration: *cover.Generation,
 			RequestedSHA256:     hex.EncodeToString(cover.SHA256),
 		}
-		if assets.Cover.State == persistence.PublicationAssetEmbedded {
-			derivative, err := publicationCoverThumbnail(ctx, tempDir, &cover)
-			if err != nil {
-				return false, fmt.Errorf("derive interrupted publication cover: %w", err)
-			}
-			derivativeDigest := sha256.Sum256(derivative.Data)
-			if assets.Cover.SHA256 != hex.EncodeToString(derivativeDigest[:]) || assets.Cover.MIME != derivative.MIME ||
-				assets.Cover.SizeBytes == nil || *assets.Cover.SizeBytes != int64(len(derivative.Data)) {
+		switch assets.Cover.State {
+		case persistence.PublicationAssetEmbedded:
+			switch cover.Derivative.State {
+			case persistence.PublicationCoverDerivativeReady:
+				if cover.Derivative.Size <= 0 || len(cover.Derivative.Bytes) == 0 ||
+					int64(len(cover.Derivative.Bytes)) != cover.Derivative.Size {
+					return false, errors.New("interrupted publication cover derivative is incomplete")
+				}
+				derivativeDigest := sha256.Sum256(cover.Derivative.Bytes)
+				if string(derivativeDigest[:]) != string(cover.Derivative.SHA256) {
+					return false, errors.New("interrupted publication cover derivative digest is invalid")
+				}
+				if assets.Cover.SHA256 != hex.EncodeToString(derivativeDigest[:]) || assets.Cover.MIME != "image/png" ||
+					assets.Cover.SizeBytes == nil || *assets.Cover.SizeBytes != cover.Derivative.Size {
+					return false, nil
+				}
+				expectedCover = persistence.PublicationCoverOutcome{
+					State: persistence.PublicationAssetEmbedded, SHA256: hex.EncodeToString(derivativeDigest[:]),
+					MIME: "image/png", SizeBytes: assets.Cover.SizeBytes,
+				}
+				projection.Outcome = "verified"
+				projection.EmbeddedSHA256 = expectedCover.SHA256
+				projection.EmbeddedMIME = expectedCover.MIME
+				projection.EmbeddedSize = expectedCover.SizeBytes
+			case persistence.PublicationCoverDerivativeUnusable:
 				return false, nil
+			case "":
+				return false, persistence.ErrPublicationCoverDerivativePending
+			default:
+				return false, errors.New("interrupted publication cover derivative state is invalid")
 			}
-			expectedCover = persistence.PublicationCoverOutcome{
-				State: persistence.PublicationAssetEmbedded, SHA256: hex.EncodeToString(derivativeDigest[:]),
-				MIME: derivative.MIME, SizeBytes: assets.Cover.SizeBytes,
+		case persistence.PublicationAssetAbsent:
+			if cover.Derivative.State == "" {
+				return false, persistence.ErrPublicationCoverDerivativePending
 			}
-			projection.Outcome = "verified"
-			projection.EmbeddedSHA256 = expectedCover.SHA256
-			projection.EmbeddedMIME = expectedCover.MIME
-			projection.EmbeddedSize = expectedCover.SizeBytes
-		} else {
 			projection.Outcome = "absent_after_interruption"
 			projection.WarningCode = "cover_absent_after_interruption"
+		default:
+			return false, nil
 		}
 		coverEmbedding = &projection
 	} else if assets.Cover.State != persistence.PublicationAssetAbsent {

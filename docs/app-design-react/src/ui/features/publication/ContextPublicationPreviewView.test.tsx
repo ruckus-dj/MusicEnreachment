@@ -102,6 +102,38 @@ describe("ContextPublicationPreviewView dialog", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows pending cover preparation instead of an absent cover", () => {
+    render(
+      <Harness
+        state={{
+          ...details,
+          inspection: {
+            ...details.inspection,
+            workflow: "first",
+            preview: {
+              cover_plan: {
+                authority_mode: "automatic",
+                authority_revision: 1,
+                derivation: "pending",
+              },
+            },
+          },
+        }}
+      />,
+    );
+    screen
+      .getByText("Technical and tag details", { selector: "summary" })
+      .click();
+    expect(
+      screen.getByText(
+        /Cover preparation: The selected cover is still being prepared/,
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("No cover is selected for this publication."),
+    ).not.toBeInTheDocument();
+  });
+
   it("focuses the Publication region when confirming removes the opener", async () => {
     render(<Harness />);
     const dialog = await screen.findByRole("dialog", { name: "Republish" });

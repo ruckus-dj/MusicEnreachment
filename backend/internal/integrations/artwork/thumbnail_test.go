@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"image"
 	"image/jpeg"
@@ -142,6 +143,37 @@ func TestThumbnailRejectsMalformedAndOversizedHeaders(t *testing.T) {
 	}
 }
 
+func TestThumbnailRejectsInvalidPixelsAfterValidPNGEnvelope(t *testing.T) {
+	data, err := encodePNG(image.NewNRGBA(image.Rect(0, 0, 2, 2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// png.Encode emits IHDR immediately followed by IDAT. Corrupt zlib
+	// without breaking the envelope or its checksum.
+	const idat = 33
+	if string(data[idat+4:idat+8]) != "IDAT" {
+		t.Fatal("fixture is missing its expected IDAT chunk")
+	}
+	end := idat + 8 + int(binary.BigEndian.Uint32(data[idat:]))
+	data[idat+8] = 0xff
+	binary.BigEndian.PutUint32(data[end:], crc32.ChecksumIEEE(data[idat+4:end]))
+	if err := ValidateEncoding(data, "png"); err != nil {
+		t.Fatalf("fixture should pass the envelope check: %v", err)
+	}
+
+	dir := t.TempDir()
+	input, output := filepath.Join(dir, "input.png"), filepath.Join(dir, "output.png")
+	if err := os.WriteFile(input, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Thumbnail(t.Context(), input, output); !errors.Is(err, ErrThumbnailImageUnusable) {
+		t.Fatalf("thumbnail error = %v, want unusable image", err)
+	}
+	if _, err := os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("output exists after a decode failure: %v", err)
+	}
+}
+
 func TestThumbnailDoesNotReplaceExistingOutput(t *testing.T) {
 	data, err := encodePNG(image.NewNRGBA(image.Rect(0, 0, 1, 1)))
 	if err != nil {
@@ -155,8 +187,8 @@ func TestThumbnailDoesNotReplaceExistingOutput(t *testing.T) {
 	if err := os.WriteFile(output, []byte("keep me"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := Thumbnail(context.Background(), input, output); err == nil {
-		t.Fatal("expected existing-output error")
+	if err := Thumbnail(context.Background(), input, output); err == nil || errors.Is(err, ErrThumbnailImageUnusable) {
+		t.Fatalf("thumbnail error = %v, want a staging failure", err)
 	}
 	contents, err := os.ReadFile(output)
 	if err != nil || string(contents) != "keep me" {

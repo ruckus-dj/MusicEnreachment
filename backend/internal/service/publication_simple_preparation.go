@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,7 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -251,48 +251,32 @@ func sourceRepublishCoverWarning(status metadata.OptionalCoverWriteStatus) (stri
 	}
 }
 
-func publicationCoverThumbnail(ctx context.Context, tempDir string, receipt *persistence.PublicationAttemptCoverInput) (*metadata.Cover, error) {
-	if receipt == nil || receipt.MIME == nil || len(receipt.Bytes) == 0 {
+// publicationCoverFromDerivative returns the receipt's already prepared
+// embeddable PNG. A terminal unusable result means the optional cover is
+// skipped; a pending result is an admission bug and must not silently publish
+// without the selected cover.
+func publicationCoverFromDerivative(receipt *persistence.PublicationAttemptCoverInput) (*metadata.Cover, error) {
+	if receipt == nil || receipt.State != "value" {
 		return nil, errors.New("publication cover receipt is incomplete")
 	}
-	input, err := os.CreateTemp(tempDir, "cover-original-*")
-	if err != nil {
-		return nil, fmt.Errorf("create private cover source: %w", err)
+	switch receipt.Derivative.State {
+	case persistence.PublicationCoverDerivativeReady:
+		if receipt.Derivative.Size <= 0 || len(receipt.Derivative.Bytes) == 0 ||
+			int64(len(receipt.Derivative.Bytes)) != receipt.Derivative.Size {
+			return nil, errors.New("publication cover derivative is incomplete")
+		}
+		digest := sha256.Sum256(receipt.Derivative.Bytes)
+		if !bytes.Equal(digest[:], receipt.Derivative.SHA256) {
+			return nil, errors.New("publication cover derivative digest is invalid")
+		}
+		return &metadata.Cover{Data: append([]byte(nil), receipt.Derivative.Bytes...), MIME: "image/png"}, nil
+	case persistence.PublicationCoverDerivativeUnusable:
+		return nil, nil
+	case "":
+		return nil, persistence.ErrPublicationCoverDerivativePending
+	default:
+		return nil, errors.New("publication cover derivative state is invalid")
 	}
-	inputPath := input.Name()
-	defer func() { _ = os.Remove(inputPath) }()
-	if err := input.Chmod(0o600); err != nil {
-		_ = input.Close()
-		return nil, fmt.Errorf("protect private cover source: %w", err)
-	}
-	if _, err := input.Write(receipt.Bytes); err != nil {
-		_ = input.Close()
-		return nil, fmt.Errorf("write private cover source: %w", err)
-	}
-	if err := input.Close(); err != nil {
-		return nil, fmt.Errorf("close private cover source: %w", err)
-	}
-	output, err := os.CreateTemp(tempDir, "cover-thumbnail-*.png")
-	if err != nil {
-		return nil, fmt.Errorf("create private cover thumbnail: %w", err)
-	}
-	outputPath := output.Name()
-	if err := output.Close(); err != nil {
-		_ = os.Remove(outputPath)
-		return nil, fmt.Errorf("close private cover thumbnail: %w", err)
-	}
-	if err := os.Remove(outputPath); err != nil {
-		return nil, fmt.Errorf("prepare private cover thumbnail: %w", err)
-	}
-	defer func() { _ = os.Remove(outputPath) }()
-	if err := artwork.Thumbnail(ctx, inputPath, outputPath); err != nil {
-		return nil, fmt.Errorf("create bounded publication cover: %w", err)
-	}
-	data, err := os.ReadFile(outputPath)
-	if err != nil {
-		return nil, fmt.Errorf("read private publication cover thumbnail: %w", err)
-	}
-	return &metadata.Cover{Data: data, MIME: "image/png"}, nil
 }
 
 // Prepare builds a fresh candidate at outputPath. For rewrites inputPath must
@@ -544,21 +528,15 @@ func (preparation PublicationSimplePreparation) Prepare(
 		if err := copyCurrentPublication(outputPath, baseline); err != nil {
 			return PublicationSimplePreparationResult{}, err
 		}
-		cover := &metadata.Cover{Data: receipt.Bytes, MIME: *receipt.MIME}
-		coverProjectionVersion := persistence.PublicationCoverEmbeddingProjectionVersion
-		if thumbnail, thumbnailErr := publicationCoverThumbnail(ctx, tempDir, receipt); thumbnailErr != nil {
-			if contextErr := ctx.Err(); contextErr != nil {
-				return PublicationSimplePreparationResult{}, contextErr
-			}
-			// Cover conversion is optional. Keep the already prepared audio and
-			// its baseline artwork when the derivative cannot be produced.
-			cover = nil
-		} else {
-			cover = thumbnail
-			coverProjectionVersion = persistence.PublicationCoverEmbeddingDerivativeProjectionVersion
+		cover, err := publicationCoverFromDerivative(receipt)
+		if err != nil {
+			return PublicationSimplePreparationResult{}, err
 		}
+		// The receipt binds one terminal derivative. Execution reads those bytes
+		// and never runs the native cover transform again; an unusable result
+		// keeps the existing optional-cover warning path.
+		coverProjectionVersion := persistence.PublicationCoverEmbeddingDerivativeProjectionVersion
 		var writeResult metadata.OptionalAssetsWriteResult
-		var err error
 		if cover == nil {
 			writeResult.CoverStatus = metadata.OptionalCoverWriteFailed
 		} else if input.ManualCover != nil {

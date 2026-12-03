@@ -121,10 +121,95 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 				return nil
 			}
 		}
+		if input.Audio != nil && input.SourceRepublish == nil && input.AudioUpgrade == nil && input.ManualCover == nil {
+			selectedCurrent, err := firstAudioCoverSelectionCurrent(ctx, tx, guard.OperationID)
+			if err != nil {
+				return fmt.Errorf("check publication result freshness: validate first-audio cover selection: %w", err)
+			}
+			if !selectedCurrent {
+				return nil
+			}
+		}
 		current = true
 		return nil
 	})
 	return current, err
+}
+
+// firstAudioCoverSelectionCurrent verifies that the selected cover generation
+// frozen into a first-audio receipt is still the release's selected generation.
+// An absent receipt remains current only while the release still has no selected
+// generation. A newer pending draft changes the authority revision and mode but
+// leaves the selected generation intact, so it must not invalidate an admitted
+// publication.
+func firstAudioCoverSelectionCurrent(ctx context.Context, tx bun.IDB, operationID uuid.UUID) (bool, error) {
+	receipt, err := readFirstAudioCoverChoice(ctx, tx, operationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// First-audio attempts always freeze a cover receipt, including the
+		// explicit absent state. A missing row means the delivery cannot prove
+		// its selected cover and must not install.
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return lockFirstAudioCoverSelection(ctx, tx, receipt)
+}
+
+func readFirstAudioCoverChoice(ctx context.Context, tx bun.IDB, operationID uuid.UUID) (PublicationAttemptCoverInput, error) {
+	var receipt PublicationAttemptCoverInput
+	err := tx.NewRaw(`SELECT release_id,state,generation FROM publication_attempt_cover_input WHERE operation_id=?`, operationID).
+		Scan(ctx, &receipt.ReleaseID, &receipt.State, &receipt.Generation)
+	return receipt, err
+}
+
+func lockFirstAudioCoverSelection(ctx context.Context, tx bun.IDB, receipt PublicationAttemptCoverInput) (bool, error) {
+	if receipt.ReleaseID == uuid.Nil {
+		return false, nil
+	}
+	if receipt.State == "absent" {
+		// A missing cover row is the absent baseline. Lock the table so a
+		// concurrent first selection cannot commit between this check and the
+		// caller's final commit.
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE release_publication_cover IN SHARE MODE`); err != nil {
+			return false, fmt.Errorf("lock release cover for absence check: %w", err)
+		}
+		var selected *uuid.UUID
+		err := tx.NewRaw(`SELECT selected_generation FROM release_publication_cover WHERE release_id=?`, receipt.ReleaseID).Scan(ctx, &selected)
+		if errors.Is(err, sql.ErrNoRows) {
+			return firstAudioCoverSelectionMatches(receipt, nil), nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("read release cover selected generation: %w", err)
+		}
+		return firstAudioCoverSelectionMatches(receipt, selected), nil
+	}
+	if receipt.State != "value" || receipt.Generation == nil || *receipt.Generation == uuid.Nil {
+		return false, nil
+	}
+	var selected *uuid.UUID
+	err := tx.NewRaw(`SELECT selected_generation FROM release_publication_cover WHERE release_id=? FOR SHARE`, receipt.ReleaseID).Scan(ctx, &selected)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read release cover selected generation: %w", err)
+	}
+	return firstAudioCoverSelectionMatches(receipt, selected), nil
+}
+
+// firstAudioCoverSelectionMatches compares only the selected generation. A
+// newer pending draft changes revision and mode but must not invalidate an
+// already admitted publication.
+func firstAudioCoverSelectionMatches(receipt PublicationAttemptCoverInput, selected *uuid.UUID) bool {
+	switch receipt.State {
+	case "absent":
+		return selected == nil
+	case "value":
+		return receipt.Generation != nil && *receipt.Generation != uuid.Nil && selected != nil && *selected == *receipt.Generation
+	default:
+		return false
+	}
 }
 
 func validProviderTagRewrite(input PublicationInputs) bool {

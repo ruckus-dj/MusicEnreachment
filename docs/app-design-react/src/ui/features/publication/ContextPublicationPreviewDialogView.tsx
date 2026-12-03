@@ -412,7 +412,11 @@ function PreviewDialog({
                 ? copy.retainedCapabilityReady
                 : details.inspection.preview.confirmation_capability.status ===
                     "preparation_required"
-                  ? copy.retainedLyricsRequired
+                  ? details.inspection.preview.confirmation_capability.reason_codes?.includes(
+                      "artwork_pending",
+                    )
+                    ? copy.retainedCoverRequired
+                    : copy.retainedLyricsRequired
                   : details.inspection.preview.confirmation_capability
                         .status === "unchanged"
                     ? copy.retainedUnchanged
@@ -488,13 +492,15 @@ function PreviewDialog({
             isDisabled={confirmControl.pending || confirmControl.disabled}
             onPress={confirmControl.onConfirm}
           >
-            {confirmControl.label === "prepareLyrics"
-              ? copy.prepareLyrics
-              : confirmControl.pending
-                ? copy.publicationStart
-                : republish
-                  ? dialogCopy.republishConfirm
-                  : copy.publish}
+            {confirmControl.label === "prepareCover"
+              ? copy.prepareCover
+              : confirmControl.label === "prepareLyrics"
+                ? copy.prepareLyrics
+                : confirmControl.pending
+                  ? copy.publicationStart
+                  : republish
+                    ? dialogCopy.republishConfirm
+                    : copy.publish}
           </AppButton>
         )}
         <AppButton type="button" onPress={onDismiss}>

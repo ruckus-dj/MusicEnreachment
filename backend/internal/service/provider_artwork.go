@@ -15,6 +15,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 // ErrProviderArtworkPending means the archive has not provided a complete,
@@ -39,6 +40,12 @@ type providerArtworkStore interface {
 	CoverArtArchiveGalleryEligible(context.Context, string) (bool, error)
 }
 
+// providerArtworkEditionReleaseReader projects local releases bound to one exact
+// edition. It is optional so narrow unit fixtures do not need every query.
+type providerArtworkEditionReleaseReader interface {
+	ReadLibraryReleaseIDsForMusicBrainzRelease(context.Context, string) ([]uuid.UUID, error)
+}
+
 type providerArtworkClient interface {
 	ListImages(context.Context, string) ([]coverart.Image, error)
 	DownloadFrontWithCache(context.Context, string, io.Writer, func(context.Context, string, string) (bool, error)) (coverart.Result, error)
@@ -61,6 +68,7 @@ type ProviderArtwork struct {
 	client      providerArtworkClient
 	acquisition *ReleaseCoverAcquisition
 	editions    releaseArtworkRequester
+	derivatives publicationCoverDerivativeEnsurer
 	transfers   chan struct{}
 	previews    chan struct{}
 	mu          sync.Mutex
@@ -79,6 +87,24 @@ func newProviderArtwork(store providerArtworkStore, client providerArtworkClient
 		store: store, client: client, transfers: make(chan struct{}, 3), previews: make(chan struct{}, 1),
 		flights: make(map[string]*providerArtworkFlight),
 	}
+}
+
+// WithPublicationCoverDerivatives shares the application-wide bounded preparer.
+// Artwork reads never prepare; only an actual selection or publication request
+// does.
+func (service *ProviderArtwork) WithPublicationCoverDerivatives(derivatives publicationCoverDerivativeEnsurer) *ProviderArtwork {
+	service.derivatives = derivatives
+	if service.acquisition != nil {
+		service.acquisition.WithPublicationCoverDerivatives(derivatives)
+	}
+	return service
+}
+
+// WithPublicationCoordinator serializes new default choices with publication
+// installation, without holding the coordinator during downloads or conversion.
+func (service *ProviderArtwork) WithPublicationCoordinator(coordinator *publication.Coordinator) *ProviderArtwork {
+	service.acquisition.coordinator = coordinator
+	return service
 }
 
 // EnsureFront stores the exact edition's original front or explicit absence.
@@ -283,7 +309,7 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 		}
 		return ErrProviderArtworkPending
 	}
-	if err := service.acquisition.Ensure(bounded, releaseID); err != nil {
+	if err := service.acquisition.ensureForEdition(bounded, releaseID, mbid); err != nil {
 		return err
 	}
 	if linked {
@@ -312,6 +338,75 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 				}
 			}
 		}
+	}
+	if err := service.ensureSelectedCoverDerivative(bounded, releaseID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// SelectEditionDefaults runs only after the exact-edition front is definitive.
+// For every visible local release currently bound to that edition it applies the
+// existing automatic selection (fenced to the exact provider MBID) and prepares
+// the embedding PNG. It never requests the gallery or changes gallery gates.
+func (service *ProviderArtwork) SelectEditionDefaults(ctx context.Context, releaseMBID string) error {
+	if service == nil || service.acquisition == nil {
+		return nil
+	}
+	mbid, err := artworkReleaseID(releaseMBID)
+	if err != nil {
+		return err
+	}
+	reader, ok := service.store.(providerArtworkEditionReleaseReader)
+	if !ok {
+		return nil
+	}
+	releaseIDs, err := reader.ReadLibraryReleaseIDsForMusicBrainzRelease(ctx, mbid)
+	if err != nil {
+		return fmt.Errorf("read edition local releases: %w", err)
+	}
+	problems := make([]error, 0)
+	for _, releaseID := range releaseIDs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Re-check the binding before doing local work. Acquisition itself fences
+		// any provider write, so a concurrent relink cannot persist stale artwork.
+		current, linked, err := service.store.ReadReleaseMusicBrainzReleaseID(ctx, releaseID)
+		if err != nil {
+			problems = append(problems, fmt.Errorf("read release %s edition binding: %w", releaseID, err))
+			continue
+		}
+		if !linked || current != mbid {
+			continue
+		}
+		if err := service.acquisition.ensureForEdition(ctx, releaseID, mbid); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			problems = append(problems, fmt.Errorf("select default release %s cover: %w", releaseID, err))
+			continue
+		}
+		if err := service.ensureSelectedCoverDerivative(ctx, releaseID); err != nil {
+			problems = append(problems, err)
+		}
+	}
+	return errors.Join(problems...)
+}
+
+func (service *ProviderArtwork) ensureSelectedCoverDerivative(ctx context.Context, releaseID uuid.UUID) error {
+	if service.derivatives == nil {
+		return nil
+	}
+	cover, err := service.store.ReadReleaseCover(ctx, releaseID)
+	if err != nil {
+		return fmt.Errorf("read selected release cover for preparation: %w", err)
+	}
+	if cover.SelectedGeneration == nil || len(cover.SelectedBytes) == 0 {
+		return nil
+	}
+	if err := ensurePublicationCoverDerivative(ctx, service.derivatives, cover.SelectedBytes); err != nil {
+		return fmt.Errorf("prepare selected release cover derivative: %w", err)
 	}
 	return nil
 }

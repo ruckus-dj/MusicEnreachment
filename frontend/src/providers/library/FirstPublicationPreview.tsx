@@ -1066,11 +1066,16 @@ export function FirstPublicationPreview({
       sameChoice(preview.selected_source, selectedChoice),
   );
   const retainedCapability = preview?.confirmation_capability;
-  const lyricsPreparationRequired =
+  const preparationRequired =
     retainedCapability?.status === "preparation_required";
+  const coverPreparationRequired =
+    preparationRequired &&
+    (retainedCapability?.reason_codes ?? []).includes("artwork_pending");
+  const lyricsPreparationRequired =
+    preparationRequired && !coverPreparationRequired;
   const retainedReady = Boolean(
     retainedCapability?.kind === "retained_same_path" &&
-      (retainedCapability.status === "ready" || lyricsPreparationRequired) &&
+      (retainedCapability.status === "ready" || preparationRequired) &&
       retainedCapability.current_generation !==
         "00000000-0000-0000-0000-000000000000" &&
       retainedCapability.current_generation ===
@@ -1258,9 +1263,11 @@ export function FirstPublicationPreview({
         ? {
             label:
               workflow === "retained_same_path"
-                ? lyricsPreparationRequired
-                  ? "prepareLyrics"
-                  : "retainedRepublish"
+                ? coverPreparationRequired
+                  ? "prepareCover"
+                  : lyricsPreparationRequired
+                    ? "prepareLyrics"
+                    : "retainedRepublish"
                 : "publish",
             pending: confirming,
             disabled:

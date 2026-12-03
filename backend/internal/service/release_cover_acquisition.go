@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 const (
@@ -40,8 +41,10 @@ type releaseCoverEnsureFlight struct {
 }
 
 type ReleaseCoverAcquisition struct {
-	repository automaticReleaseCoverRepository
-	resolver   *ReleaseCoverResolver
+	repository  automaticReleaseCoverRepository
+	resolver    *ReleaseCoverResolver
+	derivatives publicationCoverDerivativeEnsurer
+	coordinator *publication.Coordinator
 	// timeout bounds the optional provider lookup.
 	timeout time.Duration
 
@@ -58,12 +61,24 @@ func NewReleaseCoverAcquisition(repository automaticReleaseCoverRepository, reso
 	}
 }
 
+// WithPublicationCoverDerivatives prepares the resolved image before its
+// automatic selection CAS, so the authority cannot commit without a durable
+// terminal derivative result.
+func (acquisition *ReleaseCoverAcquisition) WithPublicationCoverDerivatives(derivatives publicationCoverDerivativeEnsurer) *ReleaseCoverAcquisition {
+	acquisition.derivatives = derivatives
+	return acquisition
+}
+
 // Ensure runs inside the existing durable publication-reconciliation job before
 // first admission. Network work holds neither a SQL transaction nor the global
 // publication coordinator. Identical concurrent calls are coalesced by release.
 // The final revision CAS protects concurrent manual save and the fenced MBID
 // write rejects a provider image after a release rebind.
 func (acquisition *ReleaseCoverAcquisition) Ensure(ctx context.Context, releaseID uuid.UUID) error {
+	return acquisition.ensureForEdition(ctx, releaseID, "")
+}
+
+func (acquisition *ReleaseCoverAcquisition) ensureForEdition(ctx context.Context, releaseID uuid.UUID, expectedMBID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -77,7 +92,7 @@ func (acquisition *ReleaseCoverAcquisition) Ensure(ctx context.Context, releaseI
 	if err != nil || !leader {
 		return err
 	}
-	err = acquisition.ensure(ctx, releaseID)
+	err = acquisition.ensure(ctx, releaseID, expectedMBID)
 	acquisition.finish(releaseID, err)
 	return err
 }
@@ -113,7 +128,7 @@ func (acquisition *ReleaseCoverAcquisition) finish(releaseID uuid.UUID, err erro
 	close(flight.done)
 }
 
-func (acquisition *ReleaseCoverAcquisition) ensure(ctx context.Context, releaseID uuid.UUID) error {
+func (acquisition *ReleaseCoverAcquisition) ensure(ctx context.Context, releaseID uuid.UUID, expectedMBID string) error {
 	cover, err := acquisition.repository.ReadReleaseCover(ctx, releaseID)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -174,10 +189,37 @@ func (acquisition *ReleaseCoverAcquisition) ensure(ctx context.Context, releaseI
 	if warning != nil && cover.Warning != nil && *cover.Warning == *warning {
 		return nil
 	}
+	if expectedMBID != "" && resolved.ProviderMBID != "" && resolved.ProviderMBID != expectedMBID {
+		return nil
+	}
+	// Prepare the exact resolved original before the selection CAS. A transient
+	// preparation failure leaves the current authority untouched so a retry can
+	// repeat the lookup; an unusable original is a durable terminal result.
+	if len(resolved.Data) > 0 {
+		if err := ensurePublicationCoverDerivative(ctx, acquisition.derivatives, resolved.Data); err != nil {
+			return fmt.Errorf("prepare automatic release cover derivative: %w", err)
+		}
+		// Share the installation fence with Apply. In particular, an absent
+		// first-audio receipt must not pass its recheck and then race a new
+		// automatic selection during the native rename.
+		if acquisition.coordinator != nil {
+			unlock, err := acquisition.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+			if err != nil {
+				return fmt.Errorf("acquire publication mutation lock for automatic cover selection: %w", err)
+			}
+			defer unlock()
+		}
+	}
 
-	if resolved.ProviderMBID != "" {
+	binding := expectedMBID
+	if binding == "" {
+		binding = resolved.ProviderMBID
+	}
+	if binding != "" {
 		if fenced, ok := acquisition.repository.(automaticReleaseCoverFencedRepository); ok {
-			_, err = fenced.RecordAutomaticReleaseCoverSelectionForMBID(ctx, releaseID, cover.Revision, resolved.Data, resolved.MIME, warning, resolved.ProviderMBID)
+			// Saved-source fallback and the absent answer are decisions about
+			// this exact edition too; relinking invalidates them.
+			_, err = fenced.RecordAutomaticReleaseCoverSelectionForMBID(ctx, releaseID, cover.Revision, resolved.Data, resolved.MIME, warning, binding)
 		} else {
 			_, err = acquisition.repository.RecordAutomaticReleaseCoverSelection(ctx, releaseID, cover.Revision, resolved.Data, resolved.MIME, warning)
 		}

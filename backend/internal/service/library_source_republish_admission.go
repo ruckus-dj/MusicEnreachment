@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"reflect"
 	"sort"
 
@@ -171,6 +170,15 @@ func (service *LibraryPublications) AdmitSourceRepublishRetainingSelection(
 	}
 	switch prepared.Preview.ConfirmationCapability.Status {
 	case "preparation_required":
+		coverInput := prepared.Snapshot.EffectiveCoverInput
+		if publicationCoverDerivativePending(coverInput) {
+			if err := service.prepareSelectedCoverDerivative(ctx, coverInput.Bytes); err != nil {
+				return uuid.Nil, err
+			}
+			// The witness changed from pending to a terminal result. Require
+			// confirmation against the new preview, not the pre-render digest.
+			return uuid.Nil, ErrPublicationArtworkPrepared
+		}
 		operationID, err := service.ensurePublicationLyricsPreparation(ctx, prepared)
 		if err != nil {
 			if errors.Is(err, ErrPublicationLyricsNotPending) {
@@ -606,7 +614,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	if err := foldFirstPublicationLyricsPlanDigest(&preview, lyricsPlan); err != nil {
 		return retainedSourceRepublishPreparation{}, err
 	}
-	coverPlan, err := planFirstPublicationCover(ctx, os.TempDir(), snapshot.EffectiveCoverInput)
+	coverPlan, err := planFirstPublicationCover(ctx, snapshot.EffectiveCoverInput)
 	if err != nil {
 		return retainedSourceRepublishPreparation{}, fmt.Errorf("plan source-republish cover: %w", err)
 	}
@@ -625,6 +633,13 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 			preview.CurrentComparison != nil && preview.CurrentComparison.Generation == current.Record.Generation,
 			len(preview.ResolvedPathComponents),
 			persistence.ErrPublicationAdmissionConflict)
+	}
+	if publicationCoverDerivativePending(snapshot.EffectiveCoverInput) {
+		preview.ConfirmationCapability = &SourceRepublishConfirmationCapability{
+			Kind: "retained_same_path", Status: "preparation_required", ReasonCodes: []string{"artwork_pending"},
+			CurrentGeneration: current.Record.Generation,
+		}
+		return retainedSourceRepublishPreparation{Snapshot: snapshot, Preview: preview}, nil
 	}
 	claimID := currentPublicationNamespaceClaim(snapshot.Library, current.Record.RelativePath)
 	if claimID == uuid.Nil {
@@ -786,7 +801,8 @@ func sameRepublishCoverAuthority(actual, expected persistence.PublicationAttempt
 	return actual.ReleaseID == expected.ReleaseID && actual.Revision == expected.Revision && actual.Mode == expected.Mode &&
 		actual.State == expected.State && reflect.DeepEqual(actual.Generation, expected.Generation) &&
 		reflect.DeepEqual(actual.MIME, expected.MIME) && reflect.DeepEqual(actual.Size, expected.Size) &&
-		reflect.DeepEqual(actual.SHA256, expected.SHA256) && reflect.DeepEqual(actual.Bytes, expected.Bytes)
+		reflect.DeepEqual(actual.SHA256, expected.SHA256) && reflect.DeepEqual(actual.Bytes, expected.Bytes) &&
+		actual.TransformVersion == expected.TransformVersion && reflect.DeepEqual(actual.Derivative, expected.Derivative)
 }
 
 func sameRepublishLyricsAuthority(snapshot *persistence.LibraryFirstPublicationContext, expected persistence.PublicationInitialLyricsInput) bool {

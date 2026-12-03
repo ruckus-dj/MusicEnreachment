@@ -164,6 +164,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	if album == nil && firstPublicationCoverPreparationEligible(snapshot) {
 		initialReleaseMBID := snapshot.ArtworkEditionMBID
 		initialCover := snapshot.EffectiveCover
+		derivativeWasPending := publicationCoverDerivativePending(snapshot.EffectiveCoverInput)
 		snapshot, err = service.prepareFirstCover(ctx, releaseID, positionID, snapshot)
 		if err != nil {
 			return uuid.Nil, err
@@ -174,7 +175,8 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		if snapshot.ArtworkEditionMBID != initialReleaseMBID {
 			return uuid.Nil, fmt.Errorf("exact MusicBrainz release changed during artwork preparation: %w", persistence.ErrPublicationAdmissionConflict)
 		}
-		if !reflect.DeepEqual(initialCover, snapshot.EffectiveCover) {
+		if !reflect.DeepEqual(initialCover, snapshot.EffectiveCover) ||
+			derivativeWasPending && !publicationCoverDerivativePending(snapshot.EffectiveCoverInput) {
 			return uuid.Nil, ErrPublicationArtworkPrepared
 		}
 	}
@@ -191,6 +193,12 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	preparedReleaseMBID := snapshot.ArtworkEditionMBID
 	if preparedAlbum != nil && preparedReleaseMBID != preparedAlbum.editionMBID {
 		return uuid.Nil, persistence.ErrPublicationAlbumEditionChanged
+	}
+	if preparedAlbum != nil && !sameAlbumCoverSelection(snapshot.EffectiveCover, preparedAlbum.cover) {
+		return uuid.Nil, ErrPublicationAlbumCoverChanged
+	}
+	if publicationCoverDerivativePending(snapshot.EffectiveCoverInput) {
+		return uuid.Nil, ErrProviderArtworkPending
 	}
 	var receiptVariantID uuid.UUID
 	if hasReceipt {
@@ -332,6 +340,9 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 					return nil, persistence.ErrPublicationAlbumEditionChanged
 				}
 				return nil, fmt.Errorf("exact MusicBrainz release changed after artwork preparation: %w", persistence.ErrPublicationAdmissionConflict)
+			}
+			if preparedAlbum != nil && !sameAlbumCoverSelection(authoritative.Context.EffectiveCover, preparedAlbum.cover) {
+				return nil, ErrPublicationAlbumCoverChanged
 			}
 			if service.artistDiscography != nil {
 				freshArtist, err := firstPublicationDiscographyArtist(authoritative.Context)

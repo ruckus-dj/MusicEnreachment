@@ -87,6 +87,9 @@ func (service *LibraryPublications) PrepareMatchingRecheckMovedPublication(ctx c
 		publication.AudioPublicationFormat(runtimeSettings.PublicationFormat)); err != nil {
 		return persistence.PublicationAdmission{}, err
 	}
+	if input := contextSnapshot.EffectiveCoverInput; publicationCoverDerivativePending(input) {
+		return persistence.PublicationAdmission{}, &matchingMoveCoverPending{original: input.Bytes}
+	}
 	manifest, err := finalizeFirstPublicationMovedNamespace(ctx, contextSnapshot,
 		runtimeSettings.OutputDirectory, runtimeSettings.PublicationPathTemplate, &preview, snapshot.PredecessorClaim)
 	if err != nil {
@@ -121,6 +124,16 @@ func (service *LibraryPublications) PrepareMatchingRecheckMovedPublication(ctx c
 		Source: &sourceSelection, FrozenInputs: rawFrozen, NamespaceManifest: manifest,
 	}, nil
 }
+
+// matchingMoveCoverPending takes a saved original out of the rolled-back
+// matching transaction so native work cannot hold transaction or output locks.
+type matchingMoveCoverPending struct {
+	original []byte
+}
+
+func (*matchingMoveCoverPending) Error() string { return "matching move cover preparation is pending" }
+
+func (*matchingMoveCoverPending) Unwrap() error { return persistence.ErrPublicationAdmissionConflict }
 
 // matchingRecheckMovedSource resolves exactly one stream of the exact moved
 // association. It never selects another association, media variant or

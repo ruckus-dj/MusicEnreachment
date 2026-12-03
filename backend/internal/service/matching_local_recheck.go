@@ -446,7 +446,21 @@ func (service *MatchingLocalRecheckService) apply(ctx context.Context, target pe
 		}
 		return fmt.Errorf("prepare same-position republication for Local matching recheck %s: %w", target.ID, err)
 	}
-	if err := service.repository.ApplyMatchingLocalRecheck(ctx, target, evidence, decision, plan, service.river); err != nil {
+	err = service.repository.ApplyMatchingLocalRecheck(ctx, target, evidence, decision, plan, service.river)
+	var coverPending *matchingMoveCoverPending
+	if errors.As(err, &coverPending) {
+		if preparer, ok := service.publications.(interface {
+			prepareSelectedCoverDerivative(context.Context, []byte) error
+		}); ok {
+			if prepErr := preparer.prepareSelectedCoverDerivative(ctx, coverPending.original); prepErr != nil {
+				return prepErr
+			}
+			// Re-derive the exact destination and its selected cover inside a
+			// fresh transaction. A second change postpones rather than spinning.
+			err = service.repository.ApplyMatchingLocalRecheck(ctx, target, evidence, decision, plan, service.river)
+		}
+	}
+	if err != nil {
 		if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 			slog.DebugContext(ctx, "postpone Local recheck after winning layout lost authority", "recheck", target.ID, "cause", err)
 			return service.postpone(ctx, target, matchingLocalRecheckRetryDelay)

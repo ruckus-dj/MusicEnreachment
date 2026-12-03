@@ -216,6 +216,7 @@ func transientPublicationAutoAlbum(err error) bool {
 		return false
 	}
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, service.ErrProviderArtworkPending) ||
+		errors.Is(err, service.ErrPublicationAlbumCoverChanged) ||
 		errors.Is(err, persistence.ErrPublicationAlbumDiscographyChanged) || errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
 		return true
 	}

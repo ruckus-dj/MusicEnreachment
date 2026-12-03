@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -224,7 +223,7 @@ func (service *LibraryPublications) previewFirstCapturedWithReceipt(ctx context.
 		}
 	}
 	if coverInput, ok := firstPublicationPreviewCoverInput(contextSnapshot, releaseID); ok {
-		coverPlan, err := planFirstPublicationCover(ctx, os.TempDir(), coverInput)
+		coverPlan, err := planFirstPublicationCover(ctx, coverInput)
 		if err != nil {
 			return FirstPublicationPreview{}, fmt.Errorf("plan first publication cover: %w", err)
 		}

@@ -84,6 +84,7 @@ export interface PublicationPreviewLyricsPlan {
 }
 
 export interface PublicationPreviewConfirmationCapability {
+  reason_codes?: readonly string[] | null;
   status: string;
 }
 
@@ -315,7 +316,7 @@ function CoverDetails({
               {copy.coverOriginal}: {plan.original.mime} · {plan.original.size}{" "}
               {copy.coverBytes}
             </p>
-          ) : (
+          ) : plan.derivation === "pending" ? null : (
             <p>{copy.coverDerivationAbsent}</p>
           )}
           {plan.derivative ? (
@@ -334,7 +335,9 @@ function CoverDetails({
               {copy.coverDerivation}:{" "}
               {plan.derivation === "ready"
                 ? copy.coverDerivationReady
-                : copy.coverDerivationOptionalFailure}
+                : plan.derivation === "pending"
+                  ? copy.coverDerivationPending
+                  : copy.coverDerivationOptionalFailure}
             </p>
           )}
           <p>{copy.coverPlanNotGuarantee}</p>
@@ -557,7 +560,11 @@ export function PublicationPreviewDetailsView({
                   ? copy.retainedCapabilityReady
                   : preview.confirmation_capability.status ===
                       "preparation_required"
-                    ? copy.retainedLyricsRequired
+                    ? preview.confirmation_capability.reason_codes?.includes(
+                        "artwork_pending",
+                      )
+                      ? copy.retainedCoverRequired
+                      : copy.retainedLyricsRequired
                     : preview.confirmation_capability.status === "unchanged"
                       ? copy.retainedUnchanged
                       : copy.retainedBlocked}
