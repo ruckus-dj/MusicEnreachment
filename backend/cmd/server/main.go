@@ -30,6 +30,7 @@ func main() {
 	logLevel := new(slog.LevelVar)
 	logLevel.Set(slog.LevelInfo)
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+	slog.SetDefault(logger)
 	if *healthcheck {
 		if err := checkHealth(context.Background(), config.healthURL()); err != nil {
 			logger.Error("healthcheck failed", "error", err)

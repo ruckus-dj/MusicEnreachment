@@ -209,6 +209,9 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 			return fmt.Errorf("confirm manual matching: read local release mapping: %w", err)
 		}
 		result.LocalReleaseID = localReleaseID
+		if err := enqueueReleaseArtistPhotosTx(ctx, tx, repository.riverInserter, localReleaseID); err != nil {
+			return err
+		}
 		result.ConfirmedSources, err = resolveManualConfirmedSources(ctx, tx, localReleaseID, confirmedLinks)
 		if err != nil {
 			return fmt.Errorf("confirm manual matching: capture confirmed sources: %w", err)

@@ -219,6 +219,7 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		river.AddWorker(workers, &PublicationWorker{})
 		river.AddWorker(workers, &PublicationAssetWorker{})
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
+		river.AddWorker(workers, &LibraryArtistPhotoWorker{})
 		river.AddWorker(workers, NewPublicationAlbumDiscographyWorker(fetch))
 	})
 	if err != nil {
@@ -228,7 +229,7 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 	inserter.inserter = client
 	fetch.WithDurableOperations(fixture.setup, client)
 	fixture.setup.SetRiverInserter(client)
-	candidates.WithAutomaticAlbumPublication(client).
+	candidates.WithRiverInserter(client).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
 	fixture.setup.SetPublicationMatchingScorer(service.ScorePublicationMatchingCapture)
 	deliverReconciliation := func(eventID uuid.UUID) error {

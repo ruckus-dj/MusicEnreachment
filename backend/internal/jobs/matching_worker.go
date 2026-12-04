@@ -139,8 +139,7 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			}
 			if err != nil {
 				if len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict) {
-					slog.DebugContext(ctx, "artist layout evidence changed during preparation", "operation", operation.ID, "cause", err)
-					return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID)
+					return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "prepare_evaluation", err)
 				}
 				if errors.Is(err, service.ErrMatchingEvaluationDeferred) {
 					changed, failErr := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, "The sealed matching input is no longer ready for evaluation.")
@@ -157,8 +156,7 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			changed, err := worker.evaluator.PublishForDelivery(ctx, worker.repository, prepared, operation.ID, operation.Attempt, job.ID, claim.ExecutionEpoch)
 			if err != nil {
 				if len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict) {
-					slog.DebugContext(ctx, "artist layout evidence changed before publication", "operation", operation.ID, "cause", err)
-					return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID)
+					return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "publish_evaluation", err)
 				}
 				return err
 			}
@@ -181,7 +179,7 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			var safeError string
 			switch {
 			case len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict):
-				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID)
+				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case errors.Is(err, service.ErrInvalidMatchingAcquisitionResponse):
 				slog.WarnContext(ctx, "accepted matching acquisition response is invalid", "operation", operation.ID, "cause", err)
 				safeError = "The accepted provider response is invalid for matching."
@@ -363,7 +361,7 @@ func (worker *MatchingEvaluationWorker) workFrozenFallbackEvaluation(
 	return nil
 }
 
-func (worker *MatchingEvaluationWorker) refreshStaleArtistDelivery(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64) error {
+func (worker *MatchingEvaluationWorker) refreshStaleArtistDelivery(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64, groupID uuid.UUID, phase string, cause error) error {
 	repository, ok := worker.repository.(interface {
 		RefreshStaleArtistMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, persistence.StaleArtistMatchingFailure) (bool, error)
 	})
@@ -373,6 +371,9 @@ func (worker *MatchingEvaluationWorker) refreshStaleArtistDelivery(ctx context.C
 	changed, err := repository.RefreshStaleArtistMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim,
 		persistence.StaleArtistMatchingFailure{SafeMessage: "The accepted matching evidence changed. Matching will be evaluated again."})
 	if err == nil && changed {
+		persistence.LogMatchingRejection(ctx, phase, cause,
+			slog.String("run_id", operation.ID.String()), slog.String("group_id", groupID.String()),
+			slog.Int64("job_id", jobID), slog.Int("attempt", operation.Attempt), slog.Int64("execution_epoch", claim.ExecutionEpoch))
 		worker.operations.Notify(operation.ID)
 	}
 	return err

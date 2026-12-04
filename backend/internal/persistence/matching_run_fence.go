@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -254,7 +255,8 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 	if target.RequestGeneration != nil {
 		var requested int64
 		if err := tx.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=? FOR SHARE`, target.GroupID).Scan(ctx, &requested); err != nil || (requested != *target.RequestGeneration && (!allowAdvancedRequest || requested <= *target.RequestGeneration)) {
-			return ErrIncomingMatchConflict
+			return matchConflict("target_request_generation", slog.String("group_id", target.GroupID.String()), slog.Bool("generation_unavailable", err != nil),
+				slog.Int64("expected_generation", *target.RequestGeneration), slog.Int64("observed_generation", requested))
 		}
 	}
 	storedCanonical, storedHash, err := automaticArtistTargetCaptureDigest(target.Capture)
@@ -275,7 +277,8 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 	automaticAuthorityCurrent := authority.Mode == "automatic" && authority.Revision == original.AuthorityRevision
 	manualContinuation = manualContinuation && matchingManualContinuationReceiptExists(ctx, tx, *manualContext)
 	if !automaticAuthorityCurrent && !manualContinuation {
-		return ErrIncomingMatchConflict
+		return matchConflict("target_authority", slog.String("group_id", target.GroupID.String()), slog.String("observed_mode", authority.Mode),
+			slog.Int64("expected_revision", original.AuthorityRevision), slog.Int64("observed_revision", authority.Revision))
 	}
 	var group struct {
 		Revision string `bun:"revision"`
@@ -297,7 +300,7 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 		return fmt.Errorf("validate matching target fence: read target activity: %w", err)
 	}
 	if len(activity.ActiveReady) == 0 {
-		return ErrIncomingMatchConflict
+		return matchConflict("target_no_active_ready_members", slog.String("group_id", target.GroupID.String()), slog.Int("ready_count", activity.ReadyCount))
 	}
 	current, err := captureAutomaticArtistTarget(ctx, tx, target.GroupID, group.Revision, captureAuthorityRevision, activity.ActiveReady, activity.ReadyCount)
 	if err != nil {
@@ -309,7 +312,9 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 	}
 	_, currentHash, err := automaticArtistTargetCaptureDigest(currentBytes)
 	if err != nil || currentHash != storedHash {
-		return ErrIncomingMatchConflict
+		return matchConflict("current_target_capture", slog.String("group_id", target.GroupID.String()),
+			slog.String("expected_digest", hex.EncodeToString(storedHash[:])), slog.String("observed_digest", hex.EncodeToString(currentHash[:])),
+			matchingJSONDiff(storedCanonical, currentBytes))
 	}
 	return nil
 }

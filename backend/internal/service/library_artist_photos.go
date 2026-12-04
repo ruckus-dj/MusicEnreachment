@@ -34,7 +34,7 @@ const (
 	// results are cached for hours, while a transient provider failure only
 	// pauses new outbound requests briefly.
 	libraryArtistPhotoSuccessTTL     = 24 * time.Hour
-	libraryArtistPhotoNoPhotoTTL     = 6 * time.Hour
+	libraryArtistPhotoNoPhotoTTL     = persistence.LibraryArtistPhotoNoPhotoTTL
 	libraryArtistPhotoFailurePause   = time.Minute
 	libraryArtistPhotoCacheCapacity  = 512
 	libraryArtistPhotoConcurrency    = 2
@@ -398,19 +398,7 @@ func libraryArtistPhotoFromRecord(record persistence.LibraryArtistPhotoRecord) *
 // artist has one unambiguous, valid MusicBrainz binding. Invalid provider keys
 // are ignored; two distinct valid keys make the identity ambiguous.
 func validatedMusicBrainzArtistMBID(keys []string) string {
-	mbid := ""
-	for _, key := range keys {
-		parsed, err := uuid.Parse(key)
-		if err != nil || parsed == uuid.Nil || !strings.EqualFold(key, parsed.String()) {
-			continue
-		}
-		canonical := parsed.String()
-		if mbid != "" && mbid != canonical {
-			return ""
-		}
-		mbid = canonical
-	}
-	return mbid
+	return persistence.CanonicalMusicBrainzArtistMBID(keys)
 }
 
 func (service *LibraryArtistPhotos) resolve(ctx context.Context, config settings.MusicBrainzConfig, mbid string) libraryArtistPhotoResult {

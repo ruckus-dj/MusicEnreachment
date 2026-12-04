@@ -25,6 +25,9 @@ type ProviderMatchingSnapshot struct {
 	SearchScores               map[string]map[string]MatchingSearchScore
 	AcceptedProjectionRevision string
 	ProjectionEntities         []MatchingProjectionEntity
+	// ObservedProjection retains the live graph before evaluation substitutes
+	// immutable accepted releases. It is not part of a persisted snapshot.
+	ObservedProjection *ProviderMatchingSnapshot `json:"-"`
 }
 
 type MatchingProjectionEntity struct {

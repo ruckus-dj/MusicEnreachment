@@ -169,6 +169,9 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 		if err != nil {
 			return err
 		}
+		if err := enqueueReleaseArtistPhotosTx(ctx, tx, repository.riverInserter, localReleaseID); err != nil {
+			return err
+		}
 		result.LocalReleaseID = &localReleaseID
 		confirmedSources, err := matchingLocalConfirmedSources(ctx, tx, localReleaseID, result, intent)
 		if err != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -52,6 +53,7 @@ func (repository *SetupManagerRepository) GetAcceptedArtistMatchingSnapshot(
 			return err
 		}
 		result = current
+		result.ObservedProjection = &current
 		result.Releases = make([]MatchingRelease, 0, len(releaseKeys))
 		for _, key := range releaseKeys {
 			release := frozenReleases[key]
@@ -104,7 +106,14 @@ func validateAcceptedMatchingArtistResponsesTx(
 		accepted := current.Responses[key]
 		if accepted == nil || !matchingJSONEqual(accepted.Payload, receipt.Payload) ||
 			!equalOptionalString(accepted.Revision, receipt.Revision) {
-			return nil, fmt.Errorf("accepted artist matching response %q changed: %w", key, ErrIncomingMatchConflict)
+			attrs := []slog.Attr{slog.String("cache_key_sha256", matchingDiagnosticHash(key)),
+				slog.String("request_id", requests[key].String()), slog.Any("expected_revision", receipt.Revision)}
+			if accepted != nil {
+				attrs = append(attrs, slog.Any("observed_revision", accepted.Revision), matchingJSONDiff(receipt.Payload, accepted.Payload))
+			} else {
+				attrs = append(attrs, slog.Bool("response_missing", true))
+			}
+			return nil, matchConflict("accepted_artist_response", attrs...)
 		}
 		if receipt.Kind != "provider_release_lookup" {
 			continue
@@ -121,7 +130,11 @@ func validateAcceptedMatchingArtistResponsesTx(
 		}
 		release := frozen.Releases[0]
 		if err := compareFallbackLayoutProjections(*frozen, lookup); err != nil {
-			return nil, fmt.Errorf("check accepted artist matching release %q: %w", releaseKey, err)
+			if errors.Is(err, ErrIncomingMatchConflict) {
+				attrs := []slog.Attr{slog.String("release_id", releaseKey), slog.String("request_id", requests[key].String())}
+				return nil, matchConflict("accepted_artist_release_projection", append(attrs, matchingProjectionDiagnostics(frozen, lookup)...)...)
+			}
+			return nil, fmt.Errorf("check accepted artist matching release: %w", err)
 		}
 		frozenReleases[releaseKey] = release
 	}

@@ -62,6 +62,12 @@ func (worker *InstallationWorker) SetMoveWorker(moveWorker *MoveWorker) {
 	worker.moveWorker = moveWorker
 }
 
+// Managed archives can take longer to download than River's default minute.
+// Leave room for the catalog's download timeout and for verification/extraction.
+func (*InstallationWorker) Timeout(*river.Job[service.OperationJobArgs]) time.Duration {
+	return 40 * time.Minute
+}
+
 func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[service.OperationJobArgs]) (result error) {
 	operationID := job.Args.OperationID
 	operation, err := worker.repository.GetOperation(ctx, operationID)

@@ -118,6 +118,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 		river.AddWorker(workers, providerWorker)
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
 		river.AddWorker(workers, &LibraryEditionArtworkWorker{})
+		river.AddWorker(workers, &LibraryArtistPhotoWorker{})
 		river.AddWorker(workers, &PublicationAssetWorker{})
 		river.AddWorker(workers, &PublicationWorker{})
 		river.AddWorker(workers, &matchingReconciliationRegistrationWorker{})
@@ -447,6 +448,27 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	if err != nil || !exists || sealed.SchemaVersion != 2 || len(sealed.ReleaseIDs) != len(rankedHydration.ReleaseIDs) || len(sealed.ReleaseLookupCacheKeys) != len(rankedHydration.ReleaseIDs) {
 		t.Fatalf("read persisted evaluation seal: input=%+v exists=%v err=%v", sealed, exists, err)
 	}
+	// Advance only the shared artist's observation order after preparation but
+	// before the durable publisher locks provider rows, as a sibling lookup can.
+	matchingWorker.repository = observingMatchingPublisher{
+		SetupManagerRepository: repository,
+		beforePublish: func(evaluation persistence.IncomingMatchEvaluation) {
+			t.Helper()
+			result, err := database.NewRaw(`UPDATE provider_source_entity SET fetch_order=fetch_order+1
+				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=?`, sourceID, artistID).Exec(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+				t.Fatalf("advance artist observation: affected=%d err=%v", changed, err)
+			}
+			keys := append(append([]string(nil), sealed.CatalogCacheKeys...), sealed.ReleaseLookupCacheKeys...)
+			current, err := cache.GetMusicBrainzMatchingSnapshot(ctx, server.URL+"/ws/2", configuration.Identity, sealed.ReleaseIDs, keys)
+			if err != nil || current.AcceptedProjectionRevision == evaluation.Provider.AcceptedProjectionRevision {
+				t.Fatalf("expected a different raw projection revision after observing the same artist: %v", err)
+			}
+		},
+	}
 	runMatchingDelivery(evaluationJobID)
 	completed, err := repository.GetOperation(ctx, parentID)
 	if err != nil || completed.State != "succeeded" {
@@ -543,6 +565,15 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	var receiptOutcome string
 	if err := database.NewRaw(`SELECT outcome FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?`, apply.OperationID, group.ID).Scan(ctx, &receiptOutcome); err != nil || receiptOutcome != "applied" {
 		t.Fatalf("matching apply receipt outcome=%q err=%v; want applied", receiptOutcome, err)
+	}
+	var queuedPhotos int
+	if err := database.NewRaw(`SELECT count(*) FROM river_job job
+		JOIN provider_local_artist binding ON binding.local_artist_id::text=job.args->>'artist_id'
+		JOIN provider_artist artist ON artist.provider_id=binding.provider_id AND artist.id=binding.provider_artist_id
+		WHERE job.kind=? AND job.queue=? AND job.args->>'artist_mbid'=artist.provider_key AND artist.provider_key=?`,
+		(persistence.LibraryArtistPhotoArgs{}).Kind(), persistence.LibraryArtistPhotoQueue, artistID).
+		Scan(ctx, &queuedPhotos); err != nil || queuedPhotos != 1 {
+		t.Fatalf("matching apply queued %d exact artist photo jobs before any sweep, err=%v; want 1", queuedPhotos, err)
 	}
 	albumDelivery := scheduledAutomaticAlbumDelivery(t, ctx, database, apply.OperationID)
 	album, err := repository.ReadPublicationAutoAlbumDelivery(ctx, apply.OperationID, albumDelivery)
@@ -659,6 +690,16 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	if _, exists, err := repository.GetMatchingRunFence(ctx, parentID); err == nil || exists {
 		t.Fatalf("unknown matching run fence exists=%t err=%v; want a validation error", exists, err)
 	}
+}
+
+type observingMatchingPublisher struct {
+	*persistence.SetupManagerRepository
+	beforePublish func(persistence.IncomingMatchEvaluation)
+}
+
+func (publisher observingMatchingPublisher) PublishMatchingEvaluationForDelivery(ctx context.Context, id uuid.UUID, attempt int, jobID, epoch int64, evaluation persistence.IncomingMatchEvaluation, expected map[uuid.UUID]*string) (bool, error) {
+	publisher.beforePublish(evaluation)
+	return publisher.SetupManagerRepository.PublishMatchingEvaluationForDelivery(ctx, id, attempt, jobID, epoch, evaluation, expected)
 }
 
 type testArchiveTransport func(*http.Request) (*http.Response, error)

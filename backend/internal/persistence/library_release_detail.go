@@ -116,11 +116,18 @@ type LibrarySourceLocationDetail struct {
 }
 
 type LibraryRepository struct {
-	db bun.IDB
+	db              bun.IDB
+	artistPhotoJobs RiverInserter
 }
 
 func NewLibraryRepository(db *bun.DB) *LibraryRepository {
 	return &LibraryRepository{db: db}
+}
+
+// WithArtistPhotoJobs wires immediate photo admission for new library releases.
+func (repository *LibraryRepository) WithArtistPhotoJobs(inserter RiverInserter) *LibraryRepository {
+	repository.artistPhotoJobs = inserter
+	return repository
 }
 
 func (repository *LibraryRepository) ReadMusicBrainzReleaseBinding(ctx context.Context, releaseID uuid.UUID) (string, error) {

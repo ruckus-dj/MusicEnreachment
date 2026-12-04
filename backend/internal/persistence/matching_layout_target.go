@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -216,7 +217,7 @@ func RecheckMatchingLayoutTargetTx(ctx context.Context, tx bun.Tx, groupID uuid.
 		return nil, err
 	}
 	if !matchingJSONEqual(encoded, expectedCanonical) {
-		return nil, fmt.Errorf("recheck matching layout target: target changed: %w", ErrIncomingMatchConflict)
+		return nil, matchConflict("layout_target", slog.String("group_id", groupID.String()), matchingJSONDiff(expectedCanonical, encoded))
 	}
 	return readyCaptures, nil
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"reflect"
 	"sort"
@@ -69,6 +70,7 @@ type IncomingMatchProviderFence struct {
 	CacheRevision              *string
 	CacheRevisions             map[string]*string
 	AcceptedProjectionRevision string
+	ObservedProjection         *ProviderMatchingSnapshot `json:"-"`
 	// ReleaseKeys is the exact canonical set of provider release keys the
 	// evaluation covered. It is carried and persisted, never inferred from the
 	// candidate outputs, so an evaluated-empty result still fences the releases
@@ -170,11 +172,8 @@ func NewIncomingMatchCandidateRepository(db *bun.DB) *IncomingMatchCandidateRepo
 	return &IncomingMatchCandidateRepository{db: db}
 }
 
-// WithAutomaticAlbumPublication wires the same matching queue used by the
-// MusicBrainz automatic-album handoff into a fresh automatic Local fallback.
-// A missing inserter leaves Local fallback fully functional without requesting
-// album completion.
-func (repository *IncomingMatchCandidateRepository) WithAutomaticAlbumPublication(inserter RiverInserter) *IncomingMatchCandidateRepository {
+// WithRiverInserter wires follow-up jobs written in the matching transaction.
+func (repository *IncomingMatchCandidateRepository) WithRiverInserter(inserter RiverInserter) *IncomingMatchCandidateRepository {
 	if repository == nil {
 		return nil
 	}
@@ -184,7 +183,7 @@ func (repository *IncomingMatchCandidateRepository) WithAutomaticAlbumPublicatio
 
 // WithAutomaticAlbumPublicationScorer binds the strict Local layout pair check
 // used while freezing an automatic album grant. It is deliberately separate
-// from WithAutomaticAlbumPublication so callers that only provide the queue
+// from WithRiverInserter so callers that only provide the queue
 // continue to compile and run.
 func (repository *IncomingMatchCandidateRepository) WithAutomaticAlbumPublicationScorer(scorer PublicationLayoutMatchingScorer) *IncomingMatchCandidateRepository {
 	if repository == nil {
@@ -287,7 +286,8 @@ func lockAndValidateMatchingPrelude(ctx context.Context, tx bun.Tx, evaluation I
 		return fmt.Errorf("%s: lock grouping state: %w", operation, err)
 	}
 	if state.NeedsRefresh || manualContext == nil && evaluation.TargetFenceVersion != 2 && state.Revision != evaluation.ExpectedGroupingEpoch {
-		return ErrIncomingMatchConflict
+		return matchConflict("grouping_state", slog.Bool("needs_refresh", state.NeedsRefresh),
+			slog.Int64("expected_grouping_epoch", evaluation.ExpectedGroupingEpoch), slog.Int64("observed_grouping_epoch", state.Revision))
 	}
 	if err := validateCurrentMatchGroups(ctx, tx, evaluation, manualContext != nil); err != nil {
 		return err
@@ -300,12 +300,12 @@ func lockAndValidateMatchingPrelude(ctx context.Context, tx bun.Tx, evaluation I
 		}
 		if err := tx.NewRaw(`SELECT group_id,target_capture,target_capture_digest FROM matching_run_target WHERE run_id=?`, evaluation.TargetRunID).Scan(ctx, &target); err != nil ||
 			target.GroupID != evaluation.Groups[0].GroupID || len(target.Digest) != sha256.Size || !equalDigest(target.Digest, mustDecodeSHA256(evaluation.TargetCaptureDigest)) {
-			return ErrIncomingMatchConflict
+			return matchConflict("target_identity_or_digest", slog.String("expected_digest", evaluation.TargetCaptureDigest), slog.String("observed_digest", hex.EncodeToString(target.Digest)))
 		}
 		canonicalCapture, err := canonicalMatchingJSON(evaluation.TargetCapture)
 		canonicalTarget, targetErr := canonicalMatchingJSON(target.Capture)
 		if err != nil || targetErr != nil || !bytes.Equal(canonicalCapture, canonicalTarget) {
-			return ErrIncomingMatchConflict
+			return matchConflict("target_capture_binding", matchingJSONDiff(evaluation.TargetCapture, target.Capture))
 		}
 		if err := validateMatchingRunFenceCurrentTarget(ctx, tx, evaluation.TargetRunID, manualContext); err != nil {
 			return err
@@ -330,7 +330,7 @@ func lockAndValidateMatchingPrelude(ctx context.Context, tx bun.Tx, evaluation I
 			return fmt.Errorf("%s: validate target generation: %w", operation, err)
 		}
 		if !generationCurrent {
-			return ErrIncomingMatchConflict
+			return matchConflict("target_generation_or_authority", slog.String("group_id", evaluation.Groups[0].GroupID.String()))
 		}
 	}
 	return nil
@@ -395,14 +395,14 @@ func (repository *IncomingMatchCandidateRepository) replace(ctx context.Context,
 		}
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		return replaceIncomingMatchesTx(ctx, tx, evaluation, expected, "automatic")
+		return replaceIncomingMatchesTx(ctx, tx, evaluation, expected, "automatic", lockAndValidateMatchProvider)
 	})
 }
 
 // replaceIncomingMatchesTx publishes evaluated results inside a caller-owned
 // transaction. Keep the shared validation, lock, CAS, and write path here so
 // standalone evaluation and durable delivery publication have identical fences.
-func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation, expected map[uuid.UUID]*string, allowedAuthorityMode string) error {
+func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation, expected map[uuid.UUID]*string, allowedAuthorityMode string, validateProvider func(context.Context, bun.Tx, IncomingMatchEvaluation) error) error {
 	if allowedAuthorityMode != "automatic" && allowedAuthorityMode != "manual_review" {
 		return fmt.Errorf("replace incoming matches: invalid authority mode")
 	}
@@ -452,11 +452,12 @@ func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation Incomin
 			modeAllowed = authority.Mode == "automatic" || authority.Mode == "manual"
 		}
 		if !modeAllowed || authority.Revision != expectedAuthorityRevision {
-			return fmt.Errorf("replace incoming matches: group authority changed: %w", ErrIncomingMatchConflict)
+			return matchConflict("evaluation_authority", slog.String("group_id", group.GroupID.String()), slog.String("authority_mode", authority.Mode),
+				slog.Int64("expected_revision", expectedAuthorityRevision), slog.Int64("observed_revision", authority.Revision))
 		}
 		authorities[group.GroupID] = authority
 	}
-	if err := lockAndValidateMatchProvider(ctx, tx, evaluation); err != nil {
+	if err := validateProvider(ctx, tx, evaluation); err != nil {
 		return err
 	}
 	orderedGroups := append([]IncomingMatchGroupEvaluation(nil), evaluation.Groups...)
@@ -472,12 +473,13 @@ func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation Incomin
 		err := tx.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, group.GroupID).Scan(ctx, &current)
 		if errors.Is(err, sql.ErrNoRows) {
 			if expected[group.GroupID] != nil {
-				return ErrIncomingMatchConflict
+				return matchConflict("prior_evaluation_missing", slog.String("group_id", group.GroupID.String()), slog.Any("expected_revision", expected[group.GroupID]))
 			}
 		} else if err != nil {
 			return fmt.Errorf("replace incoming matches: read prior evaluation revision: %w", err)
 		} else if !current.Valid || expected[group.GroupID] == nil || current.String != *expected[group.GroupID] {
-			return ErrIncomingMatchConflict
+			return matchConflict("prior_evaluation_revision", slog.String("group_id", group.GroupID.String()),
+				slog.Any("expected_revision", expected[group.GroupID]), slog.String("observed_revision", current.String))
 		}
 	}
 	// All group revisions are locked and compared before the first header is
@@ -788,16 +790,19 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 		revision = fence.RawRevision
 	}
 	if revision != expected.GroupRevision {
-		return ErrIncomingMatchConflict
+		return matchConflict("active_group_revision", slog.String("group_id", expected.GroupID.String()),
+			slog.String("expected_revision", expected.GroupRevision), slog.String("observed_revision", revision))
 	}
 	members := append([]IncomingMatchMemberFence(nil), expected.Members...)
 	sort.Slice(members, func(i, j int) bool { return members[i].FileMemberID.String() < members[j].FileMemberID.String() })
 	if len(members) != len(fence.ActiveMembers) {
-		return ErrIncomingMatchConflict
+		return matchConflict("active_member_count", slog.String("group_id", expected.GroupID.String()),
+			slog.Int("expected_count", len(members)), slog.Int("observed_count", len(fence.ActiveMembers)))
 	}
 	for i, member := range members {
 		if member.FileMemberID != fence.ActiveMembers[i] {
-			return ErrIncomingMatchConflict
+			return matchConflict("active_member_identity", slog.String("group_id", expected.GroupID.String()),
+				slog.String("expected_member_id", member.FileMemberID.String()), slog.String("observed_member_id", fence.ActiveMembers[i].String()))
 		}
 	}
 	captures, err := loadIncomingGroupingCaptures(ctx, tx)
@@ -817,7 +822,10 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 			}
 		}
 		if !matched {
-			return ErrIncomingMatchConflict
+			return matchConflict("active_member_work", slog.String("group_id", expected.GroupID.String()),
+				slog.String("member_id", member.FileMemberID.String()), slog.String("expected_work_id", member.WorkID.String()),
+				slog.String("expected_source_sha256", hex.EncodeToString(member.SourceSHA256)),
+				slog.Int("observed_capture_count", len(byVariant[member.FileMemberID])))
 		}
 	}
 	return nil
@@ -834,14 +842,20 @@ func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation Inc
 	return lockAndValidateMatchProviderTx(ctx, tx, evaluation, false)
 }
 
-// lockAndValidateArtistApplyProvider revalidates the same provider fence while
-// materializing an automatic artist layout. Accepted search, catalog and lookup
-// revisions remain exact; the aggregate accepted-projection digest is replaced
-// by the semantic comparison used while the layout was evaluated, because a
-// sibling request can re-observe a shared entity and advance only its
-// observation order.
-func lockAndValidateArtistApplyProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
-	return lockAndValidateMatchProviderTx(ctx, tx, evaluation, true)
+// lockAndValidateSealedMatchingProvider is shared by durable publication and
+// apply. Artist runs compare exact accepted responses and semantic projections:
+// a sibling lookup can advance observation order without changing any values.
+func lockAndValidateSealedMatchingProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
+	if evaluation.TargetFenceVersion == 2 && evaluation.TargetRunID != uuid.Nil {
+		artist, err := hasAcceptedArtistResponses(ctx, tx, evaluation.TargetRunID)
+		if err != nil {
+			return fmt.Errorf("read accepted artist response scope: %w", err)
+		}
+		if artist {
+			return lockAndValidateMatchProviderTx(ctx, tx, evaluation, true)
+		}
+	}
+	return lockAndValidateMatchProvider(ctx, tx, evaluation)
 }
 
 func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation, acceptedArtist bool) error {
@@ -854,7 +868,8 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 	}
 	var identity string
 	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil || identity != fence.ConfigurationIdentity {
-		return ErrIncomingMatchConflict
+		return matchConflict("provider_configuration", slog.String("expected_identity", fence.ConfigurationIdentity),
+			slog.String("observed_identity", identity), slog.Bool("configuration_unavailable", err != nil))
 	}
 	var source struct {
 		ConfigurationIdentity string `bun:"configuration_identity"`
@@ -887,7 +902,8 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			revision = &storedRevision.String
 		}
 		if !equalOptionalString(revision, queryRevisions[key]) {
-			return ErrIncomingMatchConflict
+			return matchConflict("provider_cache_revision", slog.String("cache_key_sha256", matchingDiagnosticHash(key)),
+				slog.Any("expected_revision", queryRevisions[key]), slog.Any("observed_revision", revision))
 		}
 	}
 	if len(fence.AcoustID) != 0 || len(fence.AcoustIDSources) != 0 {
@@ -980,7 +996,9 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 	}
 	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, fence.Endpoint, fence.ConfigurationIdentity, releaseKeys, keys, false)
 	if err != nil || snapshot.Source.ID != fence.ProviderSourceID || len(snapshot.Releases) != len(releaseKeys) {
-		return ErrIncomingMatchConflict
+		return matchConflict("provider_projection_scope", slog.String("expected_provider_source_id", fence.ProviderSourceID.String()),
+			slog.String("observed_provider_source_id", snapshot.Source.ID.String()), slog.Int("expected_release_count", len(releaseKeys)),
+			slog.Int("observed_release_count", len(snapshot.Releases)), slog.Bool("snapshot_unavailable", err != nil))
 	}
 	if acceptedArtist {
 		acceptedSource := ProviderSource{
@@ -991,7 +1009,9 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			return fmt.Errorf("replace incoming matches: validate accepted artist responses: %w", err)
 		}
 	} else if snapshot.AcceptedProjectionRevision != fence.AcceptedProjectionRevision {
-		return ErrIncomingMatchConflict
+		attrs := []slog.Attr{slog.String("provider_source_id", fence.ProviderSourceID.String()),
+			slog.String("expected_revision", fence.AcceptedProjectionRevision), slog.String("observed_revision", snapshot.AcceptedProjectionRevision)}
+		return matchConflict("provider_projection_revision", append(attrs, matchingProjectionDiagnostics(fence.ObservedProjection, snapshot)...)...)
 	}
 	type currentTrack struct {
 		releaseKey string
@@ -1012,7 +1032,10 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			for _, position := range candidate.Positions {
 				current, ok := tracks[position.TrackID]
 				if !ok || current.releaseKey != releaseKey || current.track.Medium != position.Medium || current.track.Position != position.Position {
-					return ErrIncomingMatchConflict
+					return matchConflict("provider_track_position", slog.String("track_id", position.TrackID.String()), slog.Bool("found", ok),
+						slog.String("expected_release_key", releaseKey), slog.String("observed_release_key", current.releaseKey),
+						slog.Int("expected_medium", position.Medium), slog.Int("observed_medium", current.track.Medium),
+						slog.Int("expected_position", position.Position), slog.Int("observed_position", current.track.Position))
 				}
 			}
 		}

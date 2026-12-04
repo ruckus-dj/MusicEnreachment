@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -54,7 +55,10 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 		return fmt.Errorf("apply matching evaluation: read evaluation: %w", err)
 	}
 	if header.EvaluationRevision != expectedEvaluationRevision {
-		return ErrIncomingMatchConflict
+		reviewOnly, _ := matchingProviderRefreshReviewOnly(header.EvaluationEvidence)
+		return matchConflict("apply_evaluation_revision", slog.String("expected_revision", expectedEvaluationRevision),
+			slog.String("observed_revision", header.EvaluationRevision), slog.Time("observed_evaluated_at", header.EvaluatedAt),
+			slog.Bool("provider_refresh_review", reviewOnly))
 	}
 	reviewOnly, err := matchingProviderRefreshReviewOnly(header.EvaluationEvidence)
 	if err != nil {
@@ -144,7 +148,7 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 	if decision.GroupID != groupID || decision.PolicyVersion != header.PolicyVersion || decision.Outcome != "unique" || decision.SelectedRelease == nil {
 		return fmt.Errorf("apply matching evaluation: persisted decision is not uniquely applicable")
 	}
-	if err := lockAndValidateMatchingEvaluationProvider(ctx, tx, evaluation); err != nil {
+	if err := lockAndValidateSealedMatchingProvider(ctx, tx, evaluation); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "incoming-match-evaluation:"+groupID.String()); err != nil {
@@ -158,7 +162,8 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 		return fmt.Errorf("apply matching evaluation: read locked revision: %w", err)
 	}
 	if currentRevision != expectedEvaluationRevision {
-		return ErrIncomingMatchConflict
+		return matchConflict("apply_locked_evaluation_revision", slog.String("expected_revision", expectedEvaluationRevision),
+			slog.String("observed_revision", currentRevision))
 	}
 	var leftover MatchingApplyInputSnapshotV2
 	if decision.SplitLeftovers {
@@ -167,7 +172,7 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 			return err
 		}
 	}
-	positions, err := applyPersistedMatchingDecision(ctx, tx, group, decision, fence, header.PolicyVersion, capturedMetadata)
+	positions, err := applyPersistedMatchingDecision(ctx, tx, repository.riverInserter, group, decision, fence, header.PolicyVersion, capturedMetadata)
 	if err != nil {
 		return err
 	}
@@ -175,25 +180,6 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 		return err
 	}
 	return requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, evaluation.TargetRunID, positions)
-}
-
-// lockAndValidateMatchingEvaluationProvider revalidates the evaluation's
-// provider fence for materialization. An automatic artist layout proves
-// freshness from its accepted search, catalog and lookup responses, so a shared
-// entity re-observed elsewhere with a newer observation order does not revoke an
-// unchanged accepted decision. Every other evaluation keeps the exact accepted
-// projection digest fence.
-func lockAndValidateMatchingEvaluationProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
-	if evaluation.TargetFenceVersion == 2 && evaluation.TargetRunID != uuid.Nil {
-		artist, err := hasAcceptedArtistResponses(ctx, tx, evaluation.TargetRunID)
-		if err != nil {
-			return fmt.Errorf("apply matching evaluation: read accepted artist responses: %w", err)
-		}
-		if artist {
-			return lockAndValidateArtistApplyProvider(ctx, tx, evaluation)
-		}
-	}
-	return lockAndValidateMatchProvider(ctx, tx, evaluation)
 }
 
 // rejectManualOnlyMatchingEvaluation protects the automatic apply entry point
@@ -320,7 +306,7 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 				reason := "The original matching run is no longer current; review this group manually."
 				operation.SafeError = &reason
 			} else {
-				candidateRepo := NewIncomingMatchCandidateRepository(repository.db)
+				candidateRepo := NewIncomingMatchCandidateRepository(repository.db).WithRiverInserter(repository.riverInserter)
 				var headerFence struct {
 					FenceVersion int        `bun:"fence_version"`
 					TargetRunID  *uuid.UUID `bun:"target_run_id"`
@@ -344,6 +330,8 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 					}
 					err := candidateRepo.applyCurrentMatchingEvaluationTx(ctx, tx, intent.GroupID, intent.EvaluationRevision)
 					if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) {
+						LogMatchingRejection(ctx, "apply_evaluation", err, slog.String("run_id", intent.ParentRunID.String()),
+							slog.String("group_id", intent.GroupID.String()), slog.String("operation_id", operationID.String()), slog.Int64("job_id", riverJobID))
 						if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT matching_apply_materialization`); rollbackErr != nil {
 							return fmt.Errorf("apply matching operation: rollback conflicted materialization: %w", rollbackErr)
 						}
@@ -467,15 +455,15 @@ func decodePersistedMatchingDecision(evidence json.RawMessage) (persistedMatchin
 
 // applyPersistedMatchingDecision materializes one persisted unique decision and
 // returns the release positions whose publication inputs it changed.
-func applyPersistedMatchingDecision(ctx context.Context, tx bun.Tx, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, capturedMetadata ...map[uuid.UUID]capturedMatchingSourceMetadata) ([]uuid.UUID, error) {
-	return materializeMatchingDecision(ctx, tx, group, decision, fence, policy, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int) error {
+func applyPersistedMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, capturedMetadata ...map[uuid.UUID]capturedMatchingSourceMetadata) ([]uuid.UUID, error) {
+	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, policy, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int) error {
 		return attachMatchingDecisionSources(ctx, tx, member, localTrackID, policy, capturedMetadata)
 	})
 }
 
 type matchingPositionMaterialized func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int) error
 
-func materializeMatchingDecision(ctx context.Context, tx bun.Tx, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, onPosition matchingPositionMaterialized) ([]uuid.UUID, error) {
+func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, onPosition matchingPositionMaterialized) ([]uuid.UUID, error) {
 	if len(decision.Assignments) != len(group.Members) {
 		return nil, fmt.Errorf("apply matching evaluation: assignments do not cover every group member")
 	}
@@ -699,6 +687,9 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, group IncomingM
 	}
 	positions, err := matchingApplyPublicationPositions(ctx, tx, localReleaseID, localTrackIDs)
 	if err != nil {
+		return nil, err
+	}
+	if err := enqueueReleaseArtistPhotosTx(ctx, tx, client, localReleaseID); err != nil {
 		return nil, err
 	}
 	return positions, nil
@@ -1662,7 +1653,7 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT matching_apply_materialization`); err != nil {
 		return false, fmt.Errorf("apply matching operation: create schema-2 savepoint: %w", err)
 	}
-	materializeErr := materializeFrozenMatchingApply(ctx, tx, snapshot, decision)
+	materializeErr := materializeFrozenMatchingApply(ctx, tx, repository.riverInserter, snapshot, decision)
 	if errors.Is(materializeErr, ErrIncomingMatchConflict) || errors.Is(materializeErr, ErrMatchingManualProtection) {
 		if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT matching_apply_materialization`); err != nil {
 			return false, err
@@ -1772,7 +1763,7 @@ func (repository *SetupManagerRepository) finishFrozenApplyReview(ctx context.Co
 	return true, nil
 }
 
-func materializeFrozenMatchingApply(ctx context.Context, tx bun.Tx, snapshot MatchingApplyInputSnapshotV2, decision persistedMatchingDecision) error {
+func materializeFrozenMatchingApply(ctx context.Context, tx bun.Tx, client RiverInserter, snapshot MatchingApplyInputSnapshotV2, decision persistedMatchingDecision) error {
 	frozen := snapshot.Selected.Projection
 	if frozen.SchemaVersion != 2 || frozen.Release.ID != snapshot.Selected.ProviderReleaseID || frozen.Release.ProviderKey != snapshot.Selected.ProviderKey ||
 		decision.SelectedRelease == nil || decision.SelectedRelease.ProviderReleaseID != frozen.Release.ID ||
@@ -1969,6 +1960,9 @@ func materializeFrozenMatchingApply(ctx context.Context, tx bun.Tx, snapshot Mat
 				return err
 			}
 		}
+	}
+	if err := enqueueReleaseArtistPhotosTx(ctx, tx, client, localReleaseID); err != nil {
+		return err
 	}
 	return persistFrozenMatchingLeftoverGroup(ctx, tx, snapshot)
 }

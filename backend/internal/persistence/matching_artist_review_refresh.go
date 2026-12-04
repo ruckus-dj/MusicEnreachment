@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
@@ -523,6 +524,8 @@ func (repository *SetupManagerRepository) PublishArtistMatchingReviewRefresh(ctx
 		return false, fmt.Errorf("publish artist matching review refresh: automatic authority is required")
 	}
 	changed := false
+	var writtenRevision, observedThreshold string
+	var providerDrift bool
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		binding, found, err := readArtistMatchingReviewRefreshRun(ctx, tx, candidate.RunID)
 		if err != nil {
@@ -589,14 +592,26 @@ func (repository *SetupManagerRepository) PublishArtistMatchingReviewRefresh(ctx
 			return fmt.Errorf("publish artist matching review refresh: %w", err)
 		}
 		expected := map[uuid.UUID]*string{candidate.GroupID: &candidate.EvaluationRevision}
-		if err := replaceIncomingMatchesTx(ctx, tx, evaluation, expected, "automatic"); err != nil {
+		if err := replaceIncomingMatchesTx(ctx, tx, evaluation, expected, "automatic", lockAndValidateMatchProvider); err != nil {
 			return fmt.Errorf("publish artist matching review refresh: %w", err)
 		}
+		if err := tx.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=?`, candidate.GroupID).
+			Scan(ctx, &writtenRevision); err != nil {
+			return fmt.Errorf("publish artist matching review refresh: read written revision: %w", err)
+		}
+		providerDrift, observedThreshold = drifted, layout.PairThreshold
 		changed = true
 		return nil
 	})
 	if err != nil {
 		return false, err
+	}
+	if changed {
+		slog.InfoContext(ctx, "matching_review_revision_replaced", "group_id", candidate.GroupID, "run_id", candidate.RunID,
+			"previous_revision", candidate.EvaluationRevision, "written_revision", writtenRevision, "provider_drift", providerDrift,
+			"previous_provider_revision", candidate.Provider.AcceptedProjectionRevision,
+			"observed_provider_revision", evaluation.Provider.AcceptedProjectionRevision,
+			"previous_threshold", candidate.PairThreshold, "observed_threshold", observedThreshold)
 	}
 	return changed, nil
 }

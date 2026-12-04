@@ -167,6 +167,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		river.AddWorker(workers, providerWorker)
 		river.AddWorker(workers, matchingWorker)
 		river.AddWorker(workers, jobs.NewMatchingApplyWorker(fixture.repository, operations))
+		river.AddWorker(workers, &jobs.LibraryArtistPhotoWorker{})
 	})
 	if err != nil {
 		t.Fatalf("prepare River client: %v", err)

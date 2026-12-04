@@ -219,6 +219,9 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: materialize layout and source veto: %w", err)
 		}
+		if err := enqueueReleaseArtistPhotosTx(ctx, tx, repository.riverInserter, localReleaseID); err != nil {
+			return err
+		}
 		if err := repository.requestLocalAutoAlbumPublication(ctx, tx, operationID, commit, generation, incumbent, decisionDigest); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: request automatic album publication: %w", err)
 		}

@@ -190,7 +190,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent); err != nil {
 			return err
 		}
-		destinations, err := materializeMatchingRecheckPositions(ctx, tx, target, snapshot, last, decision)
+		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision)
 		if err != nil {
 			return fmt.Errorf("materialize matching recheck positions: %w", err)
 		}
@@ -264,7 +264,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 }
 
 func materializeMatchingRecheckPositions(
-	ctx context.Context, tx bun.Tx, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision,
+	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision,
 ) (map[uuid.UUID]uuid.UUID, error) {
 	evaluation, err := BuildFrozenMatchingLayoutEvaluation(&decision, FrozenMatchingReviewReleases(snapshot.Releases))
 	if err != nil {
@@ -284,7 +284,7 @@ func materializeMatchingRecheckPositions(
 		AcceptedProjectionRevision: snapshot.AcceptedProjectionRevision,
 	}
 	destinations := make(map[uuid.UUID]uuid.UUID, len(group.Members))
-	_, err = materializeMatchingDecision(ctx, tx, group, persisted, fence, MatchingLayoutPolicyVersion,
+	_, err = materializeMatchingDecision(ctx, tx, client, group, persisted, fence, MatchingLayoutPolicyVersion,
 		func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int) error {
 			var id uuid.UUID
 			if err := tx.NewRaw(`SELECT id FROM release_track WHERE release_id=? AND track_id=? AND medium=? AND position=?`,

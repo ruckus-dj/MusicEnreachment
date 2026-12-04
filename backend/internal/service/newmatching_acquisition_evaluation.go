@@ -228,6 +228,7 @@ func (evaluator *MatchingEvaluationService) prepareSealed(ctx context.Context, i
 		return prepared, err
 	}
 	combined.ScopeVersion = 4
+	combined.Provider.ObservedProjection = providerSnapshot.ObservedProjection
 	if fence != nil {
 		combined.TargetFenceVersion = 2
 		combined.TargetCaptureDigest = fence.CaptureDigest

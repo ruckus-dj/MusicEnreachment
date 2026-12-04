@@ -11,13 +11,15 @@ import (
 )
 
 type libraryArtworkPageFixture struct {
-	pages map[int]persistence.LibraryCatalogArtistPage
-	calls []int
-	err   error
+	pages       map[int]persistence.LibraryCatalogArtistPage
+	calls       []int
+	publication string
+	err         error
 }
 
 func (fixture *libraryArtworkPageFixture) ReadLibraryArtists(_ context.Context, request persistence.LibraryCatalogRequest) (persistence.LibraryCatalogArtistPage, error) {
 	fixture.calls = append(fixture.calls, request.Offset)
+	fixture.publication = request.Publication
 	if fixture.err != nil {
 		return persistence.LibraryCatalogArtistPage{}, fixture.err
 	}
@@ -69,6 +71,9 @@ func TestLibraryArtworkSchedulerDispatchPageEnqueuesOnlyExactIdentities(t *testi
 
 	if err := scheduler.DispatchPage(context.Background(), 0); err != nil {
 		t.Fatalf("DispatchPage() error = %v", err)
+	}
+	if fixture.publication != "all" {
+		t.Fatalf("dispatch publication filter = %q, want all, including unpublished artists", fixture.publication)
 	}
 	if len(capture.args) != 2 {
 		t.Fatalf("enqueued args = %d, want one exact artist and one photo", len(capture.args))

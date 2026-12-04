@@ -56,7 +56,7 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 		if evaluation.MatchingAuthorityMode == "manual_review" {
 			allowedAuthorityMode = "manual_review"
 		}
-		if err := replaceIncomingMatchesTx(ctx, tx, evaluation, expected, allowedAuthorityMode); err != nil {
+		if err := replaceIncomingMatchesTx(ctx, tx, evaluation, expected, allowedAuthorityMode, lockAndValidateSealedMatchingProvider); err != nil {
 			return err
 		}
 		var targetIDs []uuid.UUID

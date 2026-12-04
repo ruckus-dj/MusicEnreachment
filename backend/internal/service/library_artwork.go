@@ -22,7 +22,7 @@ const (
 	// LibraryArtistPhotoQueue isolates provider photo resolution from the
 	// discography sweep. A slow or failing photo lookup therefore cannot hold
 	// the artist discovery slot or prevent the next backfill page.
-	LibraryArtistPhotoQueue = "library-artist-photo"
+	LibraryArtistPhotoQueue = persistence.LibraryArtistPhotoQueue
 
 	// libraryArtworkDispatchPageSize bounds one DB-derived reconciliation page.
 	// A sweep continues through its next offset, so a larger library is still
@@ -70,12 +70,7 @@ func (LibraryArtistArtworkArgs) Kind() string { return "library_artist_artwork_v
 // identity whose background photo lookup is requested. The worker re-reads the
 // current artist binding before any provider request, so a relinked artist does
 // not receive a photo for its previous identity.
-type LibraryArtistPhotoArgs struct {
-	ArtistID   uuid.UUID `json:"artist_id" river:"unique"`
-	ArtistMBID string    `json:"artist_mbid" river:"unique"`
-}
-
-func (LibraryArtistPhotoArgs) Kind() string { return "library_artist_photo_v1" }
+type LibraryArtistPhotoArgs = persistence.LibraryArtistPhotoArgs
 
 type libraryArtworkArtistPageReader interface {
 	ReadLibraryArtists(context.Context, persistence.LibraryCatalogRequest) (persistence.LibraryCatalogArtistPage, error)
@@ -126,7 +121,7 @@ func (scheduler *LibraryArtworkScheduler) DispatchPage(ctx context.Context, offs
 		offset = 0
 	}
 	page, err := scheduler.repository.ReadLibraryArtists(ctx, persistence.LibraryCatalogRequest{
-		Limit: libraryArtworkDispatchPageSize, Offset: offset,
+		Limit: libraryArtworkDispatchPageSize, Offset: offset, Publication: "all",
 	})
 	if err != nil {
 		return fmt.Errorf("read library artwork artist page at offset %d: %w", offset, err)
@@ -223,13 +218,7 @@ func libraryArtistArtworkInsertOptions() *river.InsertOpts {
 }
 
 func libraryArtistPhotoInsertOptions() *river.InsertOpts {
-	return &river.InsertOpts{
-		Queue: LibraryArtistPhotoQueue, MaxAttempts: 5,
-		UniqueOpts: river.UniqueOpts{
-			ByArgs: true, ByPeriod: libraryArtistPhotoPeriod,
-			ByState: libraryArtworkUniqueStates(),
-		},
-	}
+	return persistence.LibraryArtistPhotoInsertOpts()
 }
 
 func libraryArtworkUniqueStates() []rivertype.JobState {

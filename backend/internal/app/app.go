@@ -240,9 +240,6 @@ func Run(ctx context.Context, config Config) error {
 		}
 		return setupManagerRepository.RunInlineWork(ctx, groupingReader.RefreshIfNeeded)
 	}
-	if err := refreshGrouping(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
-		return fmt.Errorf("recover incoming groups: %w", err)
-	}
 	groupingPool := jobs.NewIncomingGroupingPool(refreshGrouping)
 	incomingGroups := groupingReader.WithScheduledRefresh(groupingPool.RefreshIfNeeded)
 	sourceAnalysis := service.NewSourceAnalysisOperations(
@@ -277,9 +274,10 @@ func Run(ctx context.Context, config Config) error {
 		WithArtistRetrieval(providerFetch).WithWorkAdmission(setupManagerRepository.RunInlineWork)
 	artistMatchingReviewRefreshWorker := jobs.NewArtistMatchingReviewRefreshWorker(artistMatchingReviewRefresh)
 	matchingReview := service.NewMatchingReviewService(persistence.NewIncomingMatchCandidateRepository(db))
-	matchingManual := service.NewMatchingManualService(persistence.NewIncomingMatchCandidateRepository(db))
-	matchingLocal := service.NewMatchingLocalService(persistence.NewIncomingMatchCandidateRepository(db))
-	libraryRepository := persistence.NewLibraryRepository(db)
+	matchingWrites := persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(riverSlot)
+	matchingManual := service.NewMatchingManualService(matchingWrites)
+	matchingLocal := service.NewMatchingLocalService(matchingWrites)
+	libraryRepository := persistence.NewLibraryRepository(db).WithArtistPhotoJobs(riverSlot)
 	coverDerivatives := service.NewPublicationCoverDerivatives(libraryRepository)
 	libraryArtworkScheduler := service.NewLibraryArtworkScheduler(libraryRepository)
 	localProviderCatalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
@@ -338,7 +336,7 @@ func Run(ctx context.Context, config Config) error {
 	libraryPublications.WithArtistDiscography(providerFetch)
 	setupManagerRepository.SetPublicationMatchingScorer(service.ScorePublicationMatchingCapture)
 	localRecheckRepository := persistence.NewIncomingMatchCandidateRepository(db).
-		WithAutomaticAlbumPublication(riverSlot).
+		WithRiverInserter(riverSlot).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
 	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(persistence.NewMatchingLocalCatalogRepository(db))
 	incomingMatchingReconciliation.WithLocalFallback(localRecheckRepository, localFallbackCatalog)
@@ -483,6 +481,11 @@ func Run(ctx context.Context, config Config) error {
 		return err
 	}
 	defer riverListenerPool.Close()
+	// Grouping recovery checks work admission, which queries river_job even on
+	// an empty installation. Prepare applies River's schema without starting workers.
+	if err := refreshGrouping(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
+		return fmt.Errorf("recover incoming groups: %w", err)
+	}
 	if err := jobs.InstallPipelineChangeTrigger(ctx, sqldb); err != nil {
 		return err
 	}
