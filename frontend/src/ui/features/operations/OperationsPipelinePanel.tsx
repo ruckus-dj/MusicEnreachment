@@ -1,6 +1,7 @@
 import { useId } from "react";
 import type { Locale } from "../../i18n/types";
 import {
+  isOperationsPipelinePool,
   operationsPipelineCopy,
   operationsPipelineOperationKindLabel,
   operationsPipelinePoolLabel,
@@ -110,23 +111,14 @@ function PoolRow({
 }) {
   const copy = operationsPipelineCopy[locale];
   return (
-    <li className="grid gap-1 border-t border-[var(--line)] py-2 first:border-t-0 first:pt-0 last:pb-0">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <span className="min-w-0 truncate text-sm font-medium text-[var(--ink)]">
-          {operationsPipelinePoolLabel(locale, pool.name)}
-        </span>
-        <span className="flex flex-wrap items-baseline gap-x-2 text-xs text-[var(--muted)] [font-variant-numeric:tabular-nums]">
-          <span>{copy.poolBusy(pool.busy, pool.limit)}</span>
-          <span aria-hidden="true">·</span>
-          <span>{copy.poolReady(pool.ready)}</span>
-        </span>
-      </div>
-      {pool.running.length > 0 && (
-        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
-          <span className="text-xs text-[var(--muted)]">
-            {copy.runningCount(pool.running.length)}
-          </span>
-          <ul className="m-0 flex min-w-0 flex-wrap gap-1 p-0">
+    <tr className="border-t border-[var(--line)] first:border-t-0 align-top">
+      <th
+        scope="row"
+        className="py-1 pr-3 text-left text-sm font-medium text-[var(--ink)]"
+      >
+        {operationsPipelinePoolLabel(locale, pool.name)}
+        {pool.running.length > 0 && (
+          <ul className="m-0 mt-1 flex min-w-0 flex-wrap gap-1 p-0 font-normal">
             {Array.from(
               groupRunningOperations(pool.running),
               ([key, { operation, count }]) => (
@@ -139,9 +131,15 @@ function PoolRow({
               ),
             )}
           </ul>
-        </div>
-      )}
-    </li>
+        )}
+      </th>
+      <td className="py-1 text-right text-xs text-[var(--muted)] [font-variant-numeric:tabular-nums]">
+        <span className="inline-block">
+          {copy.poolBusy(pool.busy, pool.limit)}
+        </span>{" "}
+        <span className="inline-block">· {copy.poolReady(pool.ready)}</span>
+      </td>
+    </tr>
   );
 }
 
@@ -263,7 +261,9 @@ export function OperationsPipelinePanel({
   const poolsHeadingId = useId();
   const runsHeadingId = useId();
   const subprocessesHeadingId = useId();
-  const pools = pipeline.pools ?? [];
+  const pools = (pipeline.pools ?? []).filter((pool) =>
+    isOperationsPipelinePool(pool.name),
+  );
   const runs = pipeline.runs ?? [];
 
   return (
@@ -301,14 +301,16 @@ export function OperationsPipelinePanel({
               {copy.poolsHeading}
             </h3>
             {pools.length > 0 ? (
-              <ul
+              <table
                 aria-label={copy.poolsHeading}
-                className="mt-1.5 grid list-none gap-0 p-0"
+                className="mt-1.5 w-full border-collapse"
               >
-                {pools.map((pool) => (
-                  <PoolRow key={pool.name} locale={locale} pool={pool} />
-                ))}
-              </ul>
+                <tbody>
+                  {pools.map((pool) => (
+                    <PoolRow key={pool.name} locale={locale} pool={pool} />
+                  ))}
+                </tbody>
+              </table>
             ) : (
               <p className="mt-1 mb-0 text-sm text-[var(--muted)]">
                 {copy.poolsEmpty}

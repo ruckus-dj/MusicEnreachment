@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -22,7 +23,7 @@ const analysisSafeProbe = "managed ffprobe is unavailable"
 // second probe; a pinned installation that is gone fails the analysis with the
 // previous variant untouched and both holds released; a failed automatic batch
 // retries only its failed probe step and preserves the successful digest; an
-// apply whose terminal update fails leaves the previous variant linked; and a
+// failed terminal update retries settlement without changing the linked variant; and a
 // deleted installation refuses a later retry.
 func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	t.Parallel()
@@ -84,14 +85,8 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry the failed automatic batch: %v", err)
 	}
-	var retriedSnapshot persistence.SourceAnalysisOperationSnapshot
-	if err := json.Unmarshal(retried.InputSnapshot, &retriedSnapshot); err != nil {
-		t.Fatalf("decode retried analysis snapshot: %v", err)
-	}
-	if len(retriedSnapshot.SelectedSteps) != 1 || retriedSnapshot.SelectedSteps[0].WorkID != fixture.work.ID ||
-		retriedSnapshot.SelectedSteps[0].Step != persistence.SourceStepProbe ||
-		retriedSnapshot.RetryFailedOperationID == nil || *retriedSnapshot.RetryFailedOperationID != failed.ID {
-		t.Fatalf("retried selected steps = %+v, want only the failed probe", retriedSnapshot.SelectedSteps)
+	if retried.ID != failed.ID || retried.RiverJobID == nil || *retried.RiverJobID != *failed.RiverJobID || retried.Attempt != failed.Attempt+1 {
+		t.Fatalf("retry identity = %+v, original = %+v", retried, failed)
 	}
 	awaitRiverCompletion(t, ctx, fixture.events, *retried.RiverJobID)
 	assertOperationStage(t, ctx, fixture.setup, retried.ID, "succeeded", service.SourceAnalysisStageApplying)
@@ -107,13 +102,33 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 
 	// A terminal bookkeeping failure is recovered on redelivery. Previously
 	// committed results remain linked and both holds are released.
+	failedEvents, unsubscribe := fixture.client.Subscribe(river.EventKindJobFailed)
+	defer unsubscribe()
 	installFailingAnalysisApplyTrigger(t, ctx, fixture.database)
 	applyFailure := fixture.start(t, ctx)
-	awaitRiverCompletion(t, ctx, fixture.events, *applyFailure.RiverJobID)
-	assertOperationStage(t, ctx, fixture.setup, applyFailure.ID, "failed", "recovered")
-	if operation := fixture.readOperation(t, ctx, applyFailure.ID); operation.SafeError == nil || *operation.SafeError == "" {
-		t.Fatal("a failed apply has no safe operation error")
+waitForApplyFailure:
+	for {
+		select {
+		case event, open := <-failedEvents:
+			if !open {
+				t.Fatal("River failure subscription closed before the settlement failure")
+			}
+			if event.Job.ID == *applyFailure.RiverJobID {
+				break waitForApplyFailure
+			}
+		case <-ctx.Done():
+			t.Fatalf("wait for analysis settlement failure: %v", ctx.Err())
+		}
 	}
+	if operation := fixture.readOperation(t, ctx, applyFailure.ID); operation.State != "running" {
+		t.Fatalf("rejected settlement changed the operation to %s", operation.State)
+	}
+	dropFailingAnalysisApplyTrigger(t, ctx, fixture.database)
+	if _, err := fixture.client.JobRetry(ctx, *applyFailure.RiverJobID); err != nil {
+		t.Fatalf("make the same failed delivery immediately eligible: %v", err)
+	}
+	awaitRiverCompletion(t, ctx, fixture.events, *applyFailure.RiverJobID)
+	assertOperationStage(t, ctx, fixture.setup, applyFailure.ID, "succeeded", service.SourceAnalysisStageApplying)
 	requireAnalysisHolds(t, ctx, fixture, applyFailure.ID, nil, nil)
 	if fixture.requireLinkedVariant(t, ctx) != finalVariant {
 		t.Fatal("a failed apply changed the linked variant")
@@ -121,7 +136,6 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	if variants := fixture.countVariants(t, ctx); variants != 2 {
 		t.Fatalf("media variants after the failed apply = %d, want the canonical SHA/probe identity", variants)
 	}
-	dropFailingAnalysisApplyTrigger(t, ctx, fixture.database)
 
 	// A deleted active installation makes the failed step impossible to retry; the
 	// refusal leaves the failed batch state, its attempt and its holds. The

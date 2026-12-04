@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestQueueWorkerLimitsExposeEveryConfiguredPool(t *testing.T) {
+func TestQueueWorkerLimitsExposeUserFacingPools(t *testing.T) {
 	limits := NewQueueWorkerLimits(WorkerCapacity{
 		SourceAnalysis:        3,
 		MusicBrainzSelfHosted: 5,
@@ -15,38 +15,29 @@ func TestQueueWorkerLimitsExposeEveryConfiguredPool(t *testing.T) {
 	for _, pool := range limits.PipelineQueueLimits() {
 		byName[pool.Name] = pool.Limit
 	}
-	for name, want := range map[string]int{
-		"source_analysis":                  3,
-		"matching-local":                   2,
-		"publication":                      1,
-		"publication-preparation":          4,
-		"publication-assets":               1,
-		"provider-musicbrainz-self-hosted": 5,
-		"provider-musicbrainz-public":      1,
-		"pipeline-dispatch":                1,
-		"matching-review":                  1,
-		"matching-local-recheck":           1,
-		"maintenance":                      1,
-		"genre-catalog":                    1,
-		"library-artist-photo":             2,
-		"library-release-covers":           1,
-	} {
+	wantPools := map[string]int{
+		"source-scan": 4, "source_analysis": 3, "matching-local": 2,
+		"publication": 1, "publication-preparation": 4,
+		"provider-lrclib": 1, "provider-musicbrainz": 1, "provider-acoustid": 1,
+	}
+	for name, want := range wantPools {
 		if got := byName[name]; got != want {
 			t.Fatalf("%s limit = %d, want %d (catalog %#v)", name, got, want, byName)
 		}
 	}
-	if len(byName) != len(configuredQueues()) {
-		t.Fatalf("pool catalog = %d queues, configured %d", len(byName), len(configuredQueues()))
+	if len(byName) != len(wantPools) {
+		t.Fatalf("pool catalog = %#v, want %#v", byName, wantPools)
 	}
 
 	limits.SetSourceAnalysis(7)
 	limits.ApplyBackgroundLoad(map[string]int{"matching-local": 6}, 9)
+	limits.SetMusicBrainzSelfHosted(true)
 	byName = make(map[string]int)
 	for _, pool := range limits.PipelineQueueLimits() {
 		byName[pool.Name] = pool.Limit
 	}
 	if byName["source_analysis"] != 7 || byName["matching-local"] != 6 ||
-		byName["provider-musicbrainz-self-hosted"] != 9 {
+		byName["provider-musicbrainz"] != 9 {
 		t.Fatalf("live limits = %#v", byName)
 	}
 }

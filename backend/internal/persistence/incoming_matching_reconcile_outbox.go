@@ -64,28 +64,6 @@ type IncomingMatchingReconcileEvent struct {
 	CompletedAt            *time.Time `bun:"completed_at,nullzero"`
 }
 
-// EnsureStartupIncomingMatchingReconciliation admits one open startup sweep.
-// Recovery retains the identity of an open event; a completed event is immutable,
-// so a later boot receives a fresh event ID.
-func (repository *SourceInventoryRepository) EnsureStartupIncomingMatchingReconciliation(ctx context.Context) (*IncomingMatchingReconcileEvent, error) {
-	var event IncomingMatchingReconcileEvent
-	if err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		_, err := tx.NewRaw(`INSERT INTO incoming_matching_reconcile_event
-			(id,reason) VALUES (?,'startup')
-			ON CONFLICT (reason) WHERE reason='startup' AND state IN ('pending','dispatched') DO NOTHING`, uuid.New()).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("ensure startup matching reconciliation: insert event: %w", err)
-		}
-		if err := tx.NewSelect().Model(&event).Where("reason='startup'").Where("state IN ('pending','dispatched')").Scan(ctx); err != nil {
-			return fmt.Errorf("ensure startup matching reconciliation: read open event: %w", err)
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return &event, nil
-}
-
 // GetIncomingMatchingReconciliationEvent returns the event and its delivery state.
 func (repository *SourceInventoryRepository) GetIncomingMatchingReconciliationEvent(ctx context.Context, eventID uuid.UUID) (*IncomingMatchingReconcileEvent, error) {
 	if eventID == uuid.Nil {
@@ -106,16 +84,25 @@ func (repository *SourceInventoryRepository) DispatchPendingMatchingReconciliati
 	if len(loggers) > 0 && loggers[0] != nil {
 		logger = loggers[0]
 	}
-	return repository.dispatchMatchingReconciliations(ctx, client, logger, true)
+	return repository.dispatchMatchingReconciliations(ctx, client, logger, true, 0)
+}
+
+// RecoverMatchingReconciliationForTerminalJob replaces only the outbox
+// delivery registered to this terminal River job.
+func (repository *SourceInventoryRepository) RecoverMatchingReconciliationForTerminalJob(ctx context.Context, client RiverInserter, jobID int64) error {
+	if jobID < 1 {
+		return fmt.Errorf("recover matching reconciliation: invalid River job ID")
+	}
+	return repository.dispatchMatchingReconciliations(ctx, client, nil, true, jobID)
 }
 
 // DispatchNewMatchingReconciliations dispatches only new outbox
 // events. Delivery replacement is startup/periodic recovery work.
 func (repository *SourceInventoryRepository) DispatchNewMatchingReconciliations(ctx context.Context, client RiverInserter) error {
-	return repository.dispatchMatchingReconciliations(ctx, client, nil, false)
+	return repository.dispatchMatchingReconciliations(ctx, client, nil, false, 0)
 }
 
-func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx context.Context, client RiverInserter, logger *slog.Logger, recoverDeliveries bool) error {
+func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx context.Context, client RiverInserter, logger *slog.Logger, recoverDeliveries bool, jobID int64) error {
 	if client == nil {
 		return fmt.Errorf("dispatch matching reconciliations: River client is required")
 	}
@@ -124,12 +111,18 @@ func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx
 	if recoverDeliveries {
 		query = `SELECT e.* FROM incoming_matching_reconcile_event AS e
 			LEFT JOIN river_job AS r ON r.id=e.registered_job_id
-			WHERE e.state='pending' OR (e.state='dispatched' AND (r.id IS NULL OR r.state IN ('cancelled','discarded','completed')))
-			ORDER BY e.created_at,e.id FOR UPDATE OF e SKIP LOCKED`
+			WHERE (? = 0 AND e.state='pending') OR (e.state='dispatched'
+				AND (? = 0 OR e.registered_job_id=?)
+				AND (r.id IS NULL OR r.state IN ('cancelled','discarded','completed')))
+			ORDER BY e.created_at,e.id FOR UPDATE OF e`
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		rows := make([]IncomingMatchingReconcileEvent, 0)
-		if err := tx.NewRaw(query).Scan(ctx, &rows); err != nil {
+		args := []any(nil)
+		if recoverDeliveries {
+			args = []any{jobID, jobID, jobID}
+		}
+		if err := tx.NewRaw(query, args...).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("dispatch matching reconciliations: lock eligible events: %w", err)
 		}
 		for _, event := range rows {
@@ -139,7 +132,10 @@ func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx
 				// exact registered delivery before replacing it, since River may have
 				// advanced it since the candidate snapshot was read.
 				var riverState string
-				err := tx.NewRaw(`SELECT state FROM river_job WHERE id=? FOR UPDATE`, *event.RegisteredJobID).Scan(ctx, &riverState)
+				err := sql.ErrNoRows
+				if event.RegisteredJobID != nil {
+					err = tx.NewRaw(`SELECT state FROM river_job WHERE id=? FOR UPDATE`, *event.RegisteredJobID).Scan(ctx, &riverState)
+				}
 				if err != nil && err != sql.ErrNoRows {
 					return fmt.Errorf("dispatch matching reconciliation event %s: read registered River job: %w", event.ID, err)
 				}

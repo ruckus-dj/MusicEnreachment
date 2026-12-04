@@ -19,8 +19,20 @@ import (
 
 var ErrMatchingEvaluationDeferred = errors.New("matching evaluation deferred")
 
+// ErrMatchingGroupingDirty is transient: the grouping writer has not yet
+// refreshed the globally invalidated partition.
+var ErrMatchingGroupingDirty = fmt.Errorf("%w: grouping is dirty", ErrMatchingEvaluationDeferred)
+
 type matchingGroupingSnapshotReader interface {
 	Snapshot(context.Context) (IncomingGroupingSnapshot, error)
+}
+
+type currentMatchingGroupingReader struct {
+	groups *IncomingGroups
+}
+
+func (reader currentMatchingGroupingReader) Snapshot(ctx context.Context) (IncomingGroupingSnapshot, error) {
+	return reader.groups.snapshot(ctx, false)
 }
 
 type matchingCaptureReader interface {
@@ -78,7 +90,7 @@ type PreparedMatchingEvaluation struct {
 }
 
 func NewMatchingEvaluationService(groups *IncomingGroups, captures *persistence.IncomingGroupingRepository, provider *persistence.ProviderCacheRepository, results *persistence.IncomingMatchCandidateRepository, config *settings.Registry) *MatchingEvaluationService {
-	return newMatchingEvaluationService(groups, captures, provider, results, config)
+	return newMatchingEvaluationService(currentMatchingGroupingReader{groups: groups}, captures, provider, results, config)
 }
 
 func newMatchingEvaluationService(groups matchingGroupingSnapshotReader, captures matchingCaptureReader, provider matchingProviderSnapshotReader, results matchingEvaluationStore, config matchingConfigurationReader) *MatchingEvaluationService {

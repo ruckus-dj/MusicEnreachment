@@ -172,3 +172,36 @@ func TestSourceAnalysisArtifactCleanupDrainIsBoundedAndFailsClosed(t *testing.T)
 		}
 	})
 }
+
+func TestSourceAnalysisArtifactCleanupRecoverAtStartup(t *testing.T) {
+	candidates := make([]persistence.SourceAnalysisArtifactCleanupCandidate, 0, SourceAnalysisArtifactCleanupDrainBatch+1)
+	for range SourceAnalysisArtifactCleanupDrainBatch + 1 {
+		candidates = append(candidates, eligibleCleanupCandidate(uuid.New()))
+	}
+	candidates = append(candidates, persistence.SourceAnalysisArtifactCleanupCandidate{
+		ArtifactID: uuid.New(), State: persistence.SourceAnalysisArtifactCleanupFailed,
+	})
+	fixture, drain := newArtifactCleanupDrainFixture(candidates, nil)
+	count, err := drain.RecoverAtStartup(context.Background())
+	if err != nil || count != SourceAnalysisArtifactCleanupDrainBatch+1 {
+		t.Fatalf("recovery admitted %d artifacts: %v", count, err)
+	}
+	if len(fixture.admissions) != 2 || len(fixture.admissions[0]) != SourceAnalysisArtifactCleanupDrainBatch || len(fixture.admissions[1]) != 1 {
+		t.Fatalf("unexpected recovery admissions: %v", fixture.admissions)
+	}
+}
+
+func TestSourceAnalysisArtifactCleanupRecoverAtStartupFailsClosed(t *testing.T) {
+	fixture, drain := newArtifactCleanupDrainFixture(
+		[]persistence.SourceAnalysisArtifactCleanupCandidate{eligibleCleanupCandidate(uuid.New())},
+		[]persistence.Operation{{ID: uuid.New(), Kind: persistence.SourceAnalysisArtifactCleanupOperationKind, InputSnapshot: json.RawMessage(`{`)}},
+	)
+	if _, err := drain.RecoverAtStartup(context.Background()); err == nil || len(fixture.admissions) != 0 {
+		t.Fatalf("recovery error=%v admissions=%v", err, fixture.admissions)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := drain.RecoverAtStartup(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled recovery: %v", err)
+	}
+}

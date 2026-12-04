@@ -33,6 +33,10 @@ const english = {
     "Could not verify the connection to the MusicBrainz API. Check the address or try again.",
   saveAndCheckMusicBrainz:
     "Save and check MusicBrainz after changing its configuration.",
+  musicBrainzAuthRejected:
+    "MusicBrainz authentication failed. Check your credentials.",
+  musicBrainzCredentialsConflict:
+    "MusicBrainz settings changed. Enter the credentials again for the refreshed configuration.",
   musicBrainzIdentityMissing:
     "MusicBrainz configuration identity is unavailable. Save and check MusicBrainz again.",
   genreCatalogRequired:
@@ -156,6 +160,10 @@ const russian: SetupMessages = {
     "Не удалось проверить подключение к API MusicBrainz. Проверьте адрес или повторите попытку.",
   saveAndCheckMusicBrainz:
     "Сохраните и проверьте MusicBrainz после изменения конфигурации.",
+  musicBrainzAuthRejected:
+    "Ошибка аутентификации MusicBrainz. Проверьте учётные данные.",
+  musicBrainzCredentialsConflict:
+    "Настройки MusicBrainz изменились. Повторно введите учётные данные для обновлённой конфигурации.",
   musicBrainzIdentityMissing:
     "Идентификатор конфигурации MusicBrainz недоступен. Сохраните и проверьте MusicBrainz снова.",
   genreCatalogRequired:

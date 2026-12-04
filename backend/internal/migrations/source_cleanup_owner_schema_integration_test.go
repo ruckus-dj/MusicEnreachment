@@ -30,6 +30,14 @@ func TestSourceCleanupOwnerSchemaPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var waitColumns int
+	if err := db.NewRaw(`SELECT count(*) FROM information_schema.columns
+		WHERE table_schema='public' AND table_name='publication_source_cleanup_request'
+		AND column_name='waiting_for_analysis' AND data_type='boolean'
+		AND is_nullable='NO' AND column_default='false'`).Scan(ctx, &waitColumns); err != nil || waitColumns != 1 {
+		t.Fatalf("cleanup analysis wait column count = %d, %v; want one non-null boolean defaulting to false", waitColumns, err)
+	}
+
 	releaseID, trackID, positionID, artistID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		for _, seed := range []struct {

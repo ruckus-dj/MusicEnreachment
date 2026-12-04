@@ -5,6 +5,8 @@ import {
   abandonMatchingRecheckPublications,
   dismissOperation,
   getListCurrentOperationsQueryKey,
+  getOperationsPipeline,
+  listCurrentOperations,
   type listCurrentOperationsResponse,
   previewMatchingRecheckAbandonment,
   retryOperation,
@@ -231,6 +233,38 @@ interface PendingAction {
   action: OperationAction;
 }
 
+async function readWithAdmissionRetry<
+  T extends { status: number; headers: Headers },
+>(read: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    signal.throwIfAborted();
+    const response = await read();
+    signal.throwIfAborted();
+    if (
+      response.status !== 503 ||
+      response.headers.get("Retry-After") !== "1" ||
+      attempt >= 2
+    ) {
+      return response;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      };
+      const timer = setTimeout(
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        1000 + Math.random() * 250,
+      );
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    });
+  }
+}
+
 function operationRow(
   operation: OperationResponse,
   locale: Locale,
@@ -250,7 +284,11 @@ function operationRow(
   const failed = operation.state === "failed";
   const actions: OperationsListAction[] = [];
 
-  if (actionsAvailable && failed && GENERIC_RETRY_KINDS.has(operation.kind)) {
+  const canRetry =
+    GENERIC_RETRY_KINDS.has(operation.kind) ||
+    (operation.kind === "publication_reconcile_v1" &&
+      operation.stage === "failed");
+  if (actionsAvailable && failed && canRetry) {
     const isPending =
       pending?.id === operation.id && pending.action === "retry";
     actions.push({
@@ -388,6 +426,11 @@ function useOperationsModel(): ApplicationOperationsModel {
   const operationsQuery = useListCurrentOperations(params, {
     fetch: { cache: "no-store" },
     query: {
+      queryFn: ({ signal }) =>
+        readWithAdmissionRetry(
+          () => listCurrentOperations(params, { cache: "no-store", signal }),
+          signal,
+        ),
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,
     },
@@ -395,6 +438,11 @@ function useOperationsModel(): ApplicationOperationsModel {
   const pipelineQuery = useGetOperationsPipeline({
     fetch: { cache: "no-store" },
     query: {
+      queryFn: ({ signal }) =>
+        readWithAdmissionRetry(
+          () => getOperationsPipeline({ cache: "no-store", signal }),
+          signal,
+        ),
       refetchOnWindowFocus: false,
       refetchOnReconnect: false,
     },

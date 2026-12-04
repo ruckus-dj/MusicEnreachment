@@ -46,6 +46,71 @@ func (repository *SetupManagerRepository) ListTerminalPublicationCandidates(ctx 
 	return candidates, nil
 }
 
+// RecoverTerminalPublicationJob handles one notified delivery, not a general
+// maintenance sweep. The locked guard in FailTerminalPublication rechecks
+// both the registered delivery and its current River state.
+func (repository *SetupManagerRepository) RecoverTerminalPublicationJob(ctx context.Context, jobID int64) error {
+	var candidates []TerminalPublicationCandidate
+	err := repository.db.NewRaw(`
+		SELECT o.id AS operation_id, o.attempt AS application_attempt,
+		       o.river_job_id, COALESCE(j.state::text, 'missing') AS river_state
+		FROM operation o
+		LEFT JOIN river_job j ON j.id=o.river_job_id
+		WHERE o.kind='publish_track_v1' AND o.state IN ('queued','running')
+		  AND o.river_job_id=?
+		  AND (j.id IS NULL OR j.state IN ('cancelled','discarded'))`, jobID).Scan(ctx, &candidates)
+	if err != nil {
+		return fmt.Errorf("find terminal publication for job %d: %w", jobID, err)
+	}
+	for _, candidate := range candidates {
+		if _, err := repository.FailTerminalPublication(ctx, candidate); err != nil {
+			return fmt.Errorf("recover terminal publication %s: %w", candidate.OperationID, err)
+		}
+	}
+	return nil
+}
+
+// RecoverTerminalPublications catches up after LISTEN is established. Pages are
+// bounded and ordered by immutable operation ID; the initial upper bound keeps
+// concurrent admissions from extending the pass indefinitely.
+func (repository *SetupManagerRepository) RecoverTerminalPublications(ctx context.Context) error {
+	const batchSize = 100
+	var upper uuid.UUID
+	err := repository.db.NewRaw(`SELECT id FROM operation WHERE kind='publish_track_v1'
+		ORDER BY id DESC LIMIT 1`).Scan(ctx, &upper)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("bound terminal publication catchup: %w", err)
+	}
+	cursor := uuid.Nil
+	for {
+		var candidates []TerminalPublicationCandidate
+		err := repository.db.NewRaw(`
+			SELECT o.id AS operation_id, o.attempt AS application_attempt,
+			       o.river_job_id, COALESCE(j.state::text, 'missing') AS river_state
+			FROM operation o
+			LEFT JOIN river_job j ON j.id=o.river_job_id
+			WHERE o.kind='publish_track_v1' AND o.state IN ('queued','running')
+			  AND o.river_job_id IS NOT NULL AND o.id>? AND o.id<=?
+			  AND (j.id IS NULL OR j.state IN ('cancelled','discarded'))
+			ORDER BY o.id LIMIT ?`, cursor, upper, batchSize).Scan(ctx, &candidates)
+		if err != nil {
+			return fmt.Errorf("list terminal publications for catchup: %w", err)
+		}
+		for _, candidate := range candidates {
+			if _, err := repository.FailTerminalPublication(ctx, candidate); err != nil {
+				return fmt.Errorf("recover terminal publication %s: %w", candidate.OperationID, err)
+			}
+		}
+		if len(candidates) < batchSize {
+			return nil
+		}
+		cursor = candidates[len(candidates)-1].OperationID
+	}
+}
+
 // FailTerminalPublication fails only the exact still-active application
 // delivery captured by maintenance. It does not infer worker failure from a
 // worker return, context cancellation, or process shutdown.

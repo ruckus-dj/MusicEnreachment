@@ -60,6 +60,11 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("settle source analysis: lock output admission gate: %w", err)
 		}
+		if repository.riverInserter != nil {
+			if err := LockSourceAnalysisArtifactCleanupReservationsTx(ctx, tx); err != nil {
+				return err
+			}
+		}
 		var rootID *uuid.UUID
 		if err := tx.NewRaw(`SELECT target_source_root_id FROM operation WHERE id=?`, operationID).Scan(ctx, &rootID); err != nil {
 			return fmt.Errorf("settle source analysis: read root target: %w", err)
@@ -176,7 +181,7 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 			deliveryToRelease.JobID = *operation.RiverJobID
 		}
 		var releasedArtifactWorkIDs []uuid.UUID
-		if state == "succeeded" {
+		if state == "succeeded" || repository.riverInserter != nil {
 			if err := tx.NewRaw(`SELECT work_id FROM source_analysis_work_artifact_binding
 				WHERE borrower_operation_id=? AND borrower_operation_attempt=? AND borrower_job_id=?`,
 				operationID, deliveryToRelease.Attempt, deliveryToRelease.JobID).Scan(ctx, &releasedArtifactWorkIDs); err != nil {
@@ -201,7 +206,13 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 				return fmt.Errorf("settle source analysis: %w", err)
 			}
 		}
+		if repository.riverInserter != nil {
+			if err := ResumeSourceAnalysisArtifactCleanupTx(ctx, tx, releasedArtifactWorkIDs, repository.riverInserter); err != nil {
+				return fmt.Errorf("settle source analysis: %w", err)
+			}
+		}
 		now := time.Now().UTC()
+		sourceRootID := operation.TargetSourceRootID
 		operation.State = state
 		operation.Stage = stage
 		operation.TargetWorkID = nil
@@ -222,8 +233,13 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 		).WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("settle source analysis: update terminal operation: %w", err)
 		}
+		if sourceRootID != nil {
+			if err := enqueueSourceAnalysisRootWake(ctx, tx, *sourceRootID, repository.riverInserter); err != nil {
+				return fmt.Errorf("settle source analysis: %w", err)
+			}
+		}
 		if state == "succeeded" {
-			return insertIncomingMatchingReconcileEvent(ctx, tx, operation, "analysis_success")
+			return insertSourceMatchingHandoff(ctx, tx, operation, "analysis_success", repository.riverInserter)
 		}
 		// A delivery may have committed successful steps before it failed.
 		// Let reconciliation observe the terminal block without waiting for a snooze.

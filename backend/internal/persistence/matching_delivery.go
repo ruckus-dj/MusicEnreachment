@@ -22,6 +22,7 @@ const (
 	MatchingDeliveryNotClaimed MatchingDeliveryClaimOutcome = iota
 	MatchingDeliveryClaimed
 	MatchingDeliveryBusy
+	MatchingDeliveryGroupingDirty
 )
 
 // ClaimMatchingDelivery claims a registered current delivery only while the
@@ -72,35 +73,25 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if identity != runPlan.Identity {
 			return nil
 		}
-		var stale bool
 		switch runPlan.FenceVersion {
 		case 2:
 			if err := validateMatchingRunFence(ctx, tx, operationID, runPlan.FenceVersion); err != nil {
 				return err
 			}
-			if err := tx.NewRaw(`SELECT EXISTS (
-				SELECT 1 FROM matching_run_target target
-				LEFT JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-				LEFT JOIN incoming_group current_group ON current_group.id=target.group_id
-				WHERE target.run_id=? AND (generation.current_run_id IS DISTINCT FROM target.run_id OR
-					generation.high_water IS DISTINCT FROM target.target_generation OR
-					current_group.revision IS DISTINCT FROM target.captured_group_revision)
-			)`, operationID).Scan(ctx, &stale); err != nil {
-				return fmt.Errorf("claim matching delivery: validate target generations: %w", err)
-			}
 		case 1:
-			if err := tx.NewRaw(`SELECT EXISTS (
-				SELECT 1 FROM matching_run_target target
-				LEFT JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-				LEFT JOIN incoming_group current_group ON current_group.id=target.group_id
-				WHERE target.run_id=? AND (generation.current_run_id IS DISTINCT FROM target.run_id OR
-					generation.high_water IS DISTINCT FROM target.target_generation OR
-					current_group.revision IS DISTINCT FROM target.captured_group_revision)
-			) OR EXISTS (SELECT 1 FROM incoming_grouping_state WHERE singleton=true AND needs_refresh=true)`, operationID).Scan(ctx, &stale); err != nil {
-				return fmt.Errorf("claim matching delivery: validate target generations: %w", err)
-			}
 		default:
 			return fmt.Errorf("claim matching delivery: unsupported fence version %d", runPlan.FenceVersion)
+		}
+		var stale bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM matching_run_target target
+			LEFT JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
+			LEFT JOIN incoming_group current_group ON current_group.id=target.group_id
+			WHERE target.run_id=? AND (generation.current_run_id IS DISTINCT FROM target.run_id OR
+				generation.high_water IS DISTINCT FROM target.target_generation OR
+				current_group.revision IS DISTINCT FROM target.captured_group_revision)
+		)`, operationID).Scan(ctx, &stale); err != nil {
+			return fmt.Errorf("claim matching delivery: validate target generations: %w", err)
 		}
 		if stale {
 			return nil
@@ -159,6 +150,18 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 				return nil
 			}
 		}
+		if runPlan.FenceVersion == 1 {
+			var dirty bool
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM incoming_grouping_state WHERE singleton=true AND needs_refresh=true
+			)`).Scan(ctx, &dirty); err != nil {
+				return fmt.Errorf("claim matching delivery: check grouping freshness: %w", err)
+			}
+			if dirty {
+				outcome = MatchingDeliveryGroupingDirty
+				return nil
+			}
+		}
 		now := time.Now().UTC()
 		claim.ExecutionEpoch = run.ExecutionEpoch + 1
 		claim.RiverAttempt = riverAttempt
@@ -212,6 +215,33 @@ func (repository *SetupManagerRepository) IsMatchingDeliveryCurrent(ctx context.
 		return false, fmt.Errorf("check matching delivery: %w", err)
 	}
 	return current, nil
+}
+
+// ReleaseMatchingDeliveryClaim releases only the exact active owner, leaving the
+// registered delivery in place for a snoozed River job to reclaim.
+func (repository *SetupManagerRepository) ReleaseMatchingDeliveryClaim(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, claim MatchingDeliveryClaim) (bool, error) {
+	result, err := repository.db.NewRaw(`UPDATE matching_run AS run
+		SET active_river_job_id=NULL, active_river_attempt=NULL, active_execution_epoch=NULL
+		WHERE run.id=? AND run.state='running' AND run.execution_epoch=? AND run.active_execution_epoch=?
+			AND run.current_river_job_id=? AND run.active_river_job_id=? AND run.active_river_attempt=?
+			AND EXISTS (
+				SELECT 1 FROM operation
+				JOIN matching_delivery delivery ON delivery.run_id=operation.id
+				JOIN river_job ON river_job.id=delivery.river_job_id
+				WHERE operation.id=run.id AND operation.kind='matching_evaluation_v1'
+					AND operation.state='running' AND operation.attempt=? AND operation.river_job_id=?
+					AND delivery.operation_attempt=? AND delivery.river_job_id=? AND delivery.consumed_at IS NULL
+					AND river_job.state='running' AND river_job.attempt=?
+			)`, operationID, claim.ExecutionEpoch, claim.ExecutionEpoch, riverJobID, riverJobID, claim.RiverAttempt,
+		attempt, riverJobID, attempt, riverJobID, claim.RiverAttempt).Exec(ctx)
+	if err != nil {
+		return false, fmt.Errorf("release matching delivery claim: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("release matching delivery claim: %w", err)
+	}
+	return count == 1, nil
 }
 
 // ConsumePendingMatchingDelivery turns a claimed delivery into a durable wait

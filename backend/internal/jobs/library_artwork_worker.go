@@ -47,7 +47,11 @@ type libraryArtworkEditionDefaultSelector interface {
 }
 
 type publicationAlbumArtworkCompleter interface {
-	CompleteAutomaticAlbumArtwork(context.Context, int64, string, persistence.RiverInserter) error
+	CompleteAutomaticAlbumArtwork(context.Context, persistence.AutomaticAlbumJobExecution, string, persistence.RiverInserter) error
+}
+
+type publicationAlbumArtworkFailureSettler interface {
+	FailAutomaticAlbumArtwork(context.Context, persistence.AutomaticAlbumJobExecution, string) error
 }
 
 type libraryArtworkDispatcher interface {
@@ -267,7 +271,11 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	var defaultsErr error
+	var defaultsErr, handoffErr error
+	var execution persistence.AutomaticAlbumJobExecution
+	if job.JobRow != nil {
+		execution = persistence.AutomaticAlbumJobExecution{ID: job.ID, Attempt: job.Attempt, AttemptedAt: job.AttemptedAt}
+	}
 	if frontErr == nil {
 		if selector, ok := worker.artwork.(libraryArtworkEditionDefaultSelector); ok {
 			if err := selector.SelectEditionDefaults(ctx, releaseMBID); err != nil {
@@ -277,6 +285,11 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 				defaultsErr = fmt.Errorf("select edition %s default cover: %w", releaseMBID, err)
 			}
 		}
+		if defaultsErr == nil && worker.albums != nil {
+			// A persisted front and its selected derivative can release first
+			// publication before the remaining originals finish downloading.
+			handoffErr = worker.albums.CompleteAutomaticAlbumArtwork(ctx, execution, releaseMBID, worker.river)
+		}
 	}
 	galleryErr := worker.artwork.EnsureGallery(ctx, releaseMBID)
 	if ctx.Err() != nil {
@@ -285,16 +298,18 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if frontErr != nil {
 		frontErr = fmt.Errorf("ensure edition %s front: %w", releaseMBID, frontErr)
 	}
+	if (frontErr != nil || defaultsErr != nil) && job.JobRow != nil && job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts {
+		if settler, ok := worker.albums.(publicationAlbumArtworkFailureSettler); ok {
+			handoffErr = errors.Join(handoffErr, settler.FailAutomaticAlbumArtwork(ctx, execution, releaseMBID))
+		}
+	}
 	if galleryErr != nil {
 		galleryErr = fmt.Errorf("ensure edition %s gallery: %w", releaseMBID, galleryErr)
 	}
-	if err := errors.Join(frontErr, defaultsErr, galleryErr); err != nil {
-		return err
+	if handoffErr != nil && job.JobRow != nil && job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts {
+		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
 	}
-	if worker.albums != nil {
-		return worker.albums.CompleteAutomaticAlbumArtwork(ctx, job.ID, releaseMBID, worker.river)
-	}
-	return nil
+	return errors.Join(frontErr, defaultsErr, handoffErr, galleryErr)
 }
 
 var _ river.Worker[service.LibraryEditionArtworkArgs] = (*LibraryEditionArtworkWorker)(nil)

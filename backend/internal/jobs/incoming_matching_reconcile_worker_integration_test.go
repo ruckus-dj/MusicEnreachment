@@ -199,7 +199,7 @@ func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *test
 			t.Fatalf("source-event generation acknowledgment for %s = %d, err=%v; want %d", groupID, reconciledGeneration, err, requestedGeneration)
 		}
 	}
-	// A subsequent startup wake must not duplicate the completed admission.
+	// Catch-up after completion must not create another event or admission.
 	var beforeJobs, beforeGenerations int
 	if err := fixture.database.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, persistence.IncomingMatchingReconcileJobKind).Scan(ctx, &beforeJobs); err != nil {
 		t.Fatal(err)
@@ -207,14 +207,6 @@ func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *test
 	if err := fixture.database.NewRaw(`SELECT COALESCE(sum(high_water),0) FROM incoming_matching_generation`).Scan(ctx, &beforeGenerations); err != nil {
 		t.Fatal(err)
 	}
-	secondStartup, err := fixture.inventory.EnsureStartupIncomingMatchingReconciliation(ctx)
-	if err != nil || secondStartup == nil || secondStartup.ID == eventID {
-		t.Fatalf("completed startup event was not replaced by a fresh boot event: event=%+v err=%v", secondStartup, err)
-	}
-	if err := fixture.inventory.DispatchPendingMatchingReconciliations(ctx, enqueueClient); err != nil {
-		t.Fatalf("dispatch second startup reconciliation: %v", err)
-	}
-	awaitIncomingMatchingReconcileEventDone(t, ctx, fixture.inventory, secondStartup.ID)
 	if err := fixture.inventory.DispatchPendingMatchingReconciliations(ctx, enqueueClient); err != nil {
 		t.Fatalf("replay pending reconciliation dispatch: %v", err)
 	}
@@ -231,7 +223,7 @@ func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *test
 	if err := fixture.database.NewRaw(`SELECT count(*) FROM operation WHERE kind='matching_evaluation_v1'`).Scan(ctx, &afterParents); err != nil {
 		t.Fatal(err)
 	}
-	if afterJobs != beforeJobs+1 || afterGenerations != beforeGenerations || afterReceipts != projectionCounts.Receipts || afterParents != projectionCounts.Parents {
+	if afterJobs != beforeJobs || afterGenerations != beforeGenerations || afterReceipts != projectionCounts.Receipts || afterParents != projectionCounts.Parents {
 		t.Fatalf("replay duplicated work: jobs %d->%d generations %d->%d receipts=%d parents=%d", beforeJobs, afterJobs, beforeGenerations, afterGenerations, afterReceipts, afterParents)
 	}
 }

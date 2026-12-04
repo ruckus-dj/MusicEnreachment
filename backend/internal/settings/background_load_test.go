@@ -21,8 +21,9 @@ func TestBackgroundLoadSettingsAppliesOnlyCommittedUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	if defaults.SubprocessLimit != 4 || defaults.MusicBrainzSelfHostedConcurrency != 4 ||
-		defaults.QueueWorkers["library-artist-photo"] != 2 ||
-		defaults.QueueWorkers["publication-preparation"] != 2 {
+		!maps.Equal(defaults.QueueWorkers, map[string]int{
+			"source-scan": 4, "matching-local": 4, "publication-preparation": 4,
+		}) {
 		t.Fatalf("unexpected defaults: %+v", defaults)
 	}
 	next := settings.DefaultBackgroundLoadSettings()
@@ -74,20 +75,14 @@ func TestBackgroundLoadSettingsAppliesOnlyCommittedUpdates(t *testing.T) {
 	}
 }
 
-func TestBackgroundLoadSettingsFillsMissingPreparationQueue(t *testing.T) {
+func TestBackgroundLoadSettingsRejectsProviderQueueOverrides(t *testing.T) {
 	t.Parallel()
 
-	store := newMemoryStore()
-	store.data["background_load"] = `{"queue_workers":{"source-scan":1,"matching-local":1,"publication-assets":1,"library-artist-photo":2,"library-release-covers":1,"provider-acoustid":1},"subprocess_limit":4}`
-	load, err := settings.New(store, nil).ReadBackgroundLoadSettings(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if load.QueueWorkers["publication-preparation"] != 2 {
-		t.Fatalf("preparation limit = %d, want provisional 2", load.QueueWorkers["publication-preparation"])
-	}
-	if load.QueueWorkers["publication-assets"] != 1 {
-		t.Fatalf("assets limit = %d, want retained 1", load.QueueWorkers["publication-assets"])
+	registry := settings.New(newMemoryStore(), nil)
+	load := settings.DefaultBackgroundLoadSettings()
+	load.QueueWorkers["provider-acoustid"] = 2
+	if err := registry.UpdateBackgroundLoadSettings(t.Context(), load, settings.DefaultBackgroundLoadSettings()); !errors.Is(err, settings.ErrInvalidBackgroundLoad) {
+		t.Fatalf("save provider queue override: %v", err)
 	}
 }
 

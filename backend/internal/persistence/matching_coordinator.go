@@ -169,21 +169,25 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 	id uuid.UUID,
 	client RiverInserter,
 	args river.JobArgs,
-	options *river.InsertOpts,
+	_ *river.InsertOpts,
 ) (*Operation, error) {
 	if client == nil || args == nil || args.Kind() != "matching_evaluation_v1" {
 		return nil, fmt.Errorf("retry matching evaluation: matching River delivery is required")
+	}
+	retrier, ok := client.(RiverRetrier)
+	if !ok {
+		return nil, fmt.Errorf("retry matching evaluation: transactional River retry is unavailable")
 	}
 	var operation *Operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("retry matching evaluation: lock output gate: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return fmt.Errorf("retry matching evaluation: lock provider configuration: %w", err)
-		}
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return fmt.Errorf("retry matching evaluation: lock source mutation gate: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+			return fmt.Errorf("retry matching evaluation: lock provider configuration: %w", err)
 		}
 		locked, err := repository.GetOperationForUpdate(ctx, tx, id)
 		if err != nil {
@@ -198,8 +202,11 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 			Identity     string     `bun:"provider_configuration_identity"`
 			FenceVersion int        `bun:"fence_version"`
 			QuiescedAt   *time.Time `bun:"quiesced_at"`
+			CurrentJob   *int64     `bun:"current_river_job_id"`
+			ActiveJob    *int64     `bun:"active_river_job_id"`
 		}
-		if err := tx.NewRaw(`SELECT state, provider_source_id, provider_configuration_identity, fence_version, quiesced_at FROM matching_run WHERE id=? FOR UPDATE`, id).Scan(ctx, &run); err != nil {
+		if err := tx.NewRaw(`SELECT state, provider_source_id, provider_configuration_identity, fence_version, quiesced_at,
+			current_river_job_id, active_river_job_id FROM matching_run WHERE id=? FOR UPDATE`, id).Scan(ctx, &run); err != nil {
 			return fmt.Errorf("retry matching evaluation: lock run: %w", err)
 		}
 		if run.State != "failed" {
@@ -249,15 +256,46 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		if stale {
 			return fmt.Errorf("retry matching evaluation: captured groups were superseded")
 		}
+		// A committed fallback handoff is a later stage. Its immutable attempt
+		// and delivery registration are recovery authority, not a failed
+		// evaluation delivery that this same-stage retry can rewrite.
+		var handoff bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_fallback_evaluation_handoff WHERE run_id=?)`, id).Scan(ctx, &handoff); err != nil {
+			return fmt.Errorf("retry matching evaluation: check fallback handoff: %w", err)
+		}
+		if handoff {
+			return fmt.Errorf("retry matching evaluation: committed fallback handoff cannot be retried as an earlier evaluation")
+		}
+		if locked.RiverJobID == nil || run.CurrentJob == nil || *locked.RiverJobID != *run.CurrentJob ||
+			(run.ActiveJob != nil && *run.ActiveJob != *run.CurrentJob) {
+			return fmt.Errorf("retry matching evaluation: current delivery ownership is missing or changed")
+		}
+		jobID := *locked.RiverJobID
+		var state string
+		if err := tx.NewRaw(`SELECT state FROM river_job WHERE id=? AND kind='matching_evaluation_v1'
+			AND queue=? AND args=jsonb_build_object('operation_id', ?::text) FOR UPDATE`, jobID, MatchingLocalQueue, id.String()).Scan(ctx, &state); err != nil {
+			return fmt.Errorf("retry matching evaluation: lock original River job: %w", err)
+		}
+		if state != "completed" && state != "discarded" && state != "cancelled" {
+			return fmt.Errorf("retry matching evaluation: original River delivery is not terminal")
+		}
+		result, err := tx.NewRaw(`UPDATE matching_delivery SET operation_attempt=?, consumed_at=NULL
+			WHERE run_id=? AND river_job_id=? AND operation_attempt=?`, locked.Attempt+1, id, jobID, locked.Attempt).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("retry matching evaluation: update delivery registration: %w", err)
+		}
+		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+			return fmt.Errorf("retry matching evaluation: original delivery registration is missing or changed")
+		}
 		if err := preserveScanPipelineOperationEnd(ctx, tx, locked); err != nil {
 			return err
 		}
-		result, err := client.InsertTx(ctx, tx.Tx, args, options)
+		job, err := retrier.JobRetryTx(ctx, tx.Tx, jobID)
 		if err != nil {
-			return fmt.Errorf("insert matching retry River job: %w", err)
+			return fmt.Errorf("retry matching evaluation: rearm River job: %w", err)
 		}
-		if result == nil || result.Job == nil || result.Job.ID <= 0 {
-			return fmt.Errorf("retry matching evaluation: River delivery identity is missing")
+		if job == nil || job.ID != jobID || string(job.State) != "available" {
+			return fmt.Errorf("retry matching evaluation: River job was not rearmed")
 		}
 		previousStage := locked.Stage
 		locked.State = "queued"
@@ -268,18 +306,14 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		locked.BytesCompleted = 0
 		locked.BytesTotal = nil
 		locked.Attempt++
-		locked.RiverJobID = &result.Job.ID
 		locked.UpdatedAt = time.Now().UTC()
 		if _, err := tx.NewUpdate().Model(locked).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("retry matching evaluation: update operation: %w", err)
 		}
 		if _, err := tx.NewRaw(`UPDATE matching_run SET state='queued', execution_epoch=execution_epoch+1,
 				current_river_job_id=?, active_river_job_id=NULL, active_river_attempt=NULL,
-				active_execution_epoch=NULL, updated_at=now() WHERE id=?`, result.Job.ID, id).Exec(ctx); err != nil {
+				active_execution_epoch=NULL, updated_at=now() WHERE id=?`, jobID, id).Exec(ctx); err != nil {
 			return fmt.Errorf("retry matching evaluation: advance execution epoch: %w", err)
-		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt) VALUES (?, ?, ?)`, id, result.Job.ID, locked.Attempt).Exec(ctx); err != nil {
-			return fmt.Errorf("retry matching evaluation: register delivery: %w", err)
 		}
 		operation = locked
 		return nil

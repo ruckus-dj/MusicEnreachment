@@ -112,6 +112,9 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 		// eligible. Settling is idempotent and closes the scan attribution.
 		return worker.settle(ctx, id, job.Args.Delivery, false)
 	}
+	if errors.Is(err, service.ErrAutomaticAlbumPrerequisitesPending) {
+		return nil
+	}
 	var artworkRequired *service.PublicationAlbumArtworkRequiredError
 	if errors.As(err, &artworkRequired) {
 		if worker.artwork == nil {
@@ -163,6 +166,17 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 }
 
 func (worker *PublicationAutoAlbumWorker) deliver(ctx context.Context, id, delivery uuid.UUID) error {
+	if handoff, ok := worker.repository.(interface {
+		AutomaticAlbumCoverAlreadyReleased(context.Context, uuid.UUID, uuid.UUID) (bool, error)
+	}); ok {
+		ready, err := handoff.AutomaticAlbumCoverAlreadyReleased(ctx, id, delivery)
+		if err != nil {
+			return err
+		}
+		if ready {
+			return service.ErrAutomaticAlbumPrerequisitesPending
+		}
+	}
 	request, err := worker.repository.ReadPublicationAutoAlbumDelivery(ctx, id, delivery)
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) {
 		if err := worker.refreshGroups(ctx); err != nil {

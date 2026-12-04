@@ -112,11 +112,20 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	operations := service.NewOperations(repository)
 	providerWorker := NewProviderFetchWorker(fetch, operations)
 	applyWorker := NewMatchingApplyWorker(repository, operations)
+	grouping := persistence.NewIncomingGroupingRepository(database)
+	groups := service.NewIncomingGroups(grouping)
+	inserter := &incomingMatchingReconcileInserterSlot{}
+	platform := tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}
+	publications := service.NewLibraryPublications(repository, registry, inserter, platform)
+	publicationAssets := service.NewPublicationAssetPreparer(repository, inserter,
+		service.NewPublicationLyricsResolver(registry, nil), registry, platform, nil)
 	client, listenerPool, err := PrepareWithWorkers(ctx, fixture.databaseURL, database.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, &MatchingEvaluationWorker{})
 		river.AddWorker(workers, applyWorker)
 		river.AddWorker(workers, providerWorker)
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
+		river.AddWorker(workers, NewAutomaticAlbumPositionWorker(publications, repository, groups))
+		river.AddWorker(workers, NewAutomaticAlbumLyricsWorker(publicationAssets, repository))
 		river.AddWorker(workers, &LibraryEditionArtworkWorker{})
 		river.AddWorker(workers, &LibraryArtistPhotoWorker{})
 		river.AddWorker(workers, &PublicationAssetWorker{})
@@ -127,6 +136,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 		t.Fatalf("prepare River with matching and provider workers: %v", err)
 	}
 	t.Cleanup(listenerPool.Close)
+	inserter.inserter = client
 	operations = service.NewOperationsWithRiver(repository, client)
 	repository.SetRiverInserter(client)
 	providerWorker.operations = operations
@@ -141,8 +151,6 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	// so the fixture can still stop the client and close the pool in cleanup.
 	stopRiverClient(t, fixture.client)
 	prepareMatchingPublicationAdmissionFixture(t, ctx, fixture)
-	grouping := persistence.NewIncomingGroupingRepository(database)
-	groups := service.NewIncomingGroups(grouping)
 	if err := groups.Refresh(ctx); err != nil {
 		t.Fatalf("refresh groups from analyzed source: %v", err)
 	}
@@ -781,9 +789,9 @@ func verifyAutomaticMatchedAlbumWaitsForSavedCover(
 		Scan(ctx, &coverJobID); err != nil {
 		t.Fatalf("read durable artwork handoff: %v", err)
 	}
-	setMatchingRiverJobRunning(t, ctx, db, coverJobID)
+	coverExecution := startArtworkExecution(t, ctx, db, coverJobID)
 	coverJob := &river.Job[service.LibraryEditionArtworkArgs]{
-		JobRow: &rivertype.JobRow{ID: coverJobID, Attempt: 1},
+		JobRow: &rivertype.JobRow{ID: coverJobID, Attempt: coverExecution.Attempt, AttemptedAt: coverExecution.AttemptedAt},
 		Args:   service.LibraryEditionArtworkArgs{ReleaseMBID: editionMBID},
 	}
 	if err := coverWorker.Work(ctx, coverJob); err == nil {
@@ -792,36 +800,58 @@ func verifyAutomaticMatchedAlbumWaitsForSavedCover(
 	deliverAlbum(album.Delivery)
 	assertPublicationJobs(0, 0)
 
-	archiveUnavailable = false
-	coverJob.Attempt++
-	for range 2 {
-		if err := coverWorker.Work(ctx, coverJob); err != nil {
-			t.Fatalf("persist definitive absence and wake album: %v", err)
-		}
-	}
-	resumed := scheduledAutomaticAlbumDelivery(t, ctx, db, album.ApplyOperationID)
-	if resumed == album.Delivery {
-		t.Fatal("artwork completion did not advance the album delivery")
-	}
-	deliverAlbum(album.Delivery)
-	assertPublicationJobs(0, 0)
-	deliverAlbum(resumed)
-	deliverAlbum(resumed)
-	assertPublicationJobs(1, 0)
-
-	var operationID uuid.UUID
-	var assetsJobID int64
-	if err := db.NewRaw(`SELECT id,river_job_id FROM operation WHERE kind=?`, (publication.TrackArgs{}).Kind()).
-		Scan(ctx, &operationID, &assetsJobID); err != nil {
-		t.Fatalf("read publication operation waiting for assets: %v", err)
-	}
-	setMatchingRiverJobRunning(t, ctx, db, assetsJobID)
 	preparer := service.NewPublicationAssetPreparer(repository, client,
 		service.NewPublicationLyricsResolver(fixture.registry, nil), fixture.registry, platform, nil)
-	if err := preparer.PreparePublicationAssets(ctx, operationID, assetsJobID, 1); err != nil {
-		t.Fatalf("prepare other mandatory inputs: %v", err)
+	if len(album.Scope) != 1 {
+		t.Fatalf("expected one album position, got %d", len(album.Scope))
 	}
-	assertPublicationJobs(1, 1)
+	lyricsArgs := persistence.AutomaticAlbumLyricsArgs{
+		ApplyOperationID: album.ApplyOperationID, Delivery: album.Delivery, PositionID: album.Scope[0].PositionID,
+	}
+	var lyricsJobID int64
+	if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?
+		AND args->>'delivery'=? AND args->>'position_id'=?`, lyricsArgs.Kind(),
+		lyricsArgs.ApplyOperationID.String(), lyricsArgs.Delivery.String(), lyricsArgs.PositionID.String()).Scan(ctx, &lyricsJobID); err != nil {
+		t.Fatalf("read exact lyrics prerequisite: %v", err)
+	}
+	setMatchingRiverJobRunning(t, ctx, db, lyricsJobID)
+	var lyricsAttemptedAt *time.Time
+	if err := db.NewRaw(`SELECT attempted_at FROM river_job WHERE id=?`, lyricsJobID).Scan(ctx, &lyricsAttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewAutomaticAlbumLyricsWorker(preparer, repository).Work(ctx, &river.Job[persistence.AutomaticAlbumLyricsArgs]{
+		JobRow: &rivertype.JobRow{ID: lyricsJobID, Attempt: 1, AttemptedAt: lyricsAttemptedAt}, Args: lyricsArgs,
+	}); err != nil {
+		t.Fatalf("prepare automatic album lyrics: %v", err)
+	}
+	assertPublicationJobs(0, 0)
+	archiveUnavailable = false
+	coverExecution = startArtworkExecution(t, ctx, db, coverJobID)
+	coverJob.Attempt = coverExecution.Attempt
+	coverJob.AttemptedAt = coverExecution.AttemptedAt
+	for range 2 {
+		if err := coverWorker.Work(ctx, coverJob); err != nil {
+			t.Fatalf("persist definitive absence and wake position: %v", err)
+		}
+	}
+	positionArgs := persistence.AutomaticAlbumPositionArgs(lyricsArgs)
+	var positionJobID int64
+	if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?
+		AND args->>'delivery'=? AND args->>'position_id'=?`, positionArgs.Kind(),
+		positionArgs.ApplyOperationID.String(), positionArgs.Delivery.String(), positionArgs.PositionID.String()).Scan(ctx, &positionJobID); err != nil {
+		t.Fatalf("read exact ready position: %v", err)
+	}
+	setMatchingRiverJobRunning(t, ctx, db, positionJobID)
+	var positionAttemptedAt *time.Time
+	if err := db.NewRaw(`SELECT attempted_at FROM river_job WHERE id=?`, positionJobID).Scan(ctx, &positionAttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewAutomaticAlbumPositionWorker(publications, repository, nil).Work(ctx, &river.Job[persistence.AutomaticAlbumPositionArgs]{
+		JobRow: &rivertype.JobRow{ID: positionJobID, Attempt: 1, AttemptedAt: positionAttemptedAt}, Args: positionArgs,
+	}); err != nil {
+		t.Fatalf("admit ready automatic album position: %v", err)
+	}
+	assertPublicationJobs(0, 1)
 }
 
 // matchingReconciliationRegistrationWorker lets the integration fixture insert

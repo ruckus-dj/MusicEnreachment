@@ -22,6 +22,46 @@ func (function roundTripFunc) RoundTrip(request *http.Request) (*http.Response, 
 	return function(request)
 }
 
+func TestClientsShareBodyConcurrency(t *testing.T) {
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return testResponse(request, http.StatusOK, "text/plain", []byte("held")), nil
+	})
+	first := NewClient(&http.Client{Transport: transport})
+	second := NewClient(&http.Client{Transport: transport})
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://music.apple.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := first.httpClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	request, err = http.NewRequestWithContext(ctx, http.MethodGet, "https://music.apple.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.httpClient.Do(request); !errors.Is(err, context.Canceled) {
+		t.Fatalf("second client request error = %v, want cancellation", err)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	request, err = http.NewRequestWithContext(context.Background(), http.MethodGet, "https://music.apple.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err = second.httpClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func testResponse(request *http.Request, status int, contentType string, body []byte) *http.Response {
 	return &http.Response{
 		Request:       request,

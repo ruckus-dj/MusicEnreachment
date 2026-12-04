@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -23,6 +25,61 @@ type apiPipelineQueues struct {
 
 func (fixture *apiPipelineQueues) ReadPipelineQueueStates(context.Context, []string) ([]persistence.PipelineQueueState, error) {
 	return fixture.states, nil
+}
+
+type blockingPipelineQueues struct {
+	calls   atomic.Int32
+	release chan struct{}
+}
+
+func (fixture *blockingPipelineQueues) ReadPipelineQueueStates(ctx context.Context, _ []string) ([]persistence.PipelineQueueState, error) {
+	n := fixture.calls.Add(1)
+	if n == 1 {
+		select {
+		case <-fixture.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return []persistence.PipelineQueueState{{Name: "queue", Ready: int(n)}}, nil
+}
+
+func TestPipelineQueuedReadIsFresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		queues := &blockingPipelineQueues{release: make(chan struct{})}
+		pipeline := service.NewOperationsPipeline(
+			queues, &apiPipelineRuns{}, apiPipelineLimits{limits: []service.PipelineQueueLimit{{Name: "queue", Limit: 1}}}, nil,
+		)
+		router := chi.NewRouter()
+		api.RegisterAll(api.New(router), api.Dependencies{OperationsPipeline: pipeline})
+		read := func() <-chan *httptest.ResponseRecorder {
+			result := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/operations/pipeline", nil))
+				result <- response
+			}()
+			synctest.Wait()
+			return result
+		}
+		first := read()
+		second := read()
+		if got := queues.calls.Load(); got != 1 {
+			t.Fatalf("reads while first is active = %d", got)
+		}
+		close(queues.release)
+		synctest.Wait()
+		if response := <-first; response.Code != http.StatusOK {
+			t.Fatalf("first status=%d body=%s", response.Code, response.Body)
+		}
+		response := <-second
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"ready":2`) {
+			t.Fatalf("second status=%d body=%s", response.Code, response.Body)
+		}
+		if got := queues.calls.Load(); got != 2 {
+			t.Fatalf("reads = %d, want 2", got)
+		}
+	})
 }
 
 type apiPipelineRuns struct {
@@ -157,6 +214,9 @@ func TestGetOperationsPipelineWithoutDependencyIsUnavailable(t *testing.T) {
 	response := transitionRequest(t, router, http.MethodGet, "/operations/pipeline", "")
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if got := response.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("unavailable dependency Retry-After = %q, want empty", got)
 	}
 }
 

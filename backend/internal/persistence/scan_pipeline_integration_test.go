@@ -12,6 +12,344 @@ import (
 	"github.com/uptrace/bun"
 )
 
+func TestScanPipelineStatusJITIsTransactionLocal(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	inventory := persistence.NewSourceInventoryRepository(db)
+	root := createInventoryRoot(t, ctx, inventory, "/srv/pipeline-jit")
+	scan := newSourceScanOperation(t, ctx, db, root, "running")
+
+	if _, err := db.NewRaw("SET jit = on").Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var beforePID int
+	if err := db.NewRaw("SELECT pg_backend_pid()").Scan(ctx, &beforePID); err != nil {
+		t.Fatal(err)
+	}
+	for _, read := range []func(context.Context, uuid.UUID, int) (persistence.ScanPipelineStatus, error){
+		inventory.ReadScanPipelineStatus,
+		inventory.ReadScanPipelineStatusReadOnly,
+	} {
+		status, err := read(ctx, scan.ID, scan.Attempt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.FinishedAt != nil {
+			t.Fatalf("running scan unexpectedly finished: %+v", status)
+		}
+		var jit string
+		var afterPID int
+		if err := db.NewRaw("SELECT current_setting('jit'), pg_backend_pid()").Scan(ctx, &jit, &afterPID); err != nil {
+			t.Fatal(err)
+		}
+		if jit != "on" || afterPID != beforePID {
+			t.Fatalf("pooled connection changed: jit=%q pid=%d, want on and pid=%d", jit, afterPID, beforePID)
+		}
+	}
+}
+
+func TestScanPipelineRetainedInventoryTracksRootMatchingGeneration(t *testing.T) {
+	testScanPipelineRetainedInventory(t, false)
+}
+
+func TestScanPipelineUnchangedSettledInventoryDoesNotStartMatching(t *testing.T) {
+	testScanPipelineRetainedInventory(t, true)
+}
+
+func testScanPipelineRetainedInventory(t *testing.T, settledOnly bool) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	inventory := persistence.NewSourceInventoryRepository(db)
+	grouping := persistence.NewIncomingGroupingRepository(db)
+	root := createInventoryRoot(t, ctx, inventory, "/srv/retained-scan")
+	otherRoot := createInventoryRoot(t, ctx, inventory, "/srv/retained-other")
+	mtime := probeMtime()
+	candidate := enumerationCandidate("album/a.flac", 42, mtime)
+	otherFolder := enumerationCandidate("other/b.flac", 42, mtime)
+	scan := func(root *persistence.SourceRoot) *persistence.Operation {
+		t.Helper()
+		op := newSourceScanOperation(t, ctx, db, root, "running")
+		candidates := []persistence.SourceScanCandidateInput{candidate}
+		if root.ID != otherRoot.ID {
+			candidates = append(candidates, otherFolder)
+		}
+		if err := inventory.ReplaceSourceScanCandidates(ctx, op.ID, candidates); err != nil {
+			t.Fatal(err)
+		}
+		if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(op, root, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if err := inventory.FinishSourceScanDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID, "succeeded", "finished", ""); err != nil {
+			t.Fatal(err)
+		}
+		return op
+	}
+	scan(root)
+	scan(otherRoot)
+	if _, err := db.NewRaw(`UPDATE source_analysis_step SET state='skipped',skip_reason='test'
+		WHERE state='pending'`).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	member := func(root *persistence.SourceRoot) persistence.IncomingGroupingMemberLocation {
+		t.Helper()
+		result := persistence.IncomingGroupingMemberLocation{
+			RootID: root.ID, ConfiguredPath: root.ConfiguredPath,
+			InventoryPath: root.ConfiguredPath, RelativePath: candidate.RelativePath, SizeBytes: 42, Mtime: mtime,
+		}
+		if err := db.NewRaw(`SELECT location.id,work.id FROM source_location location
+			JOIN source_analysis_work work ON work.current_location_id=location.id
+			WHERE location.source_root_id=? AND location.relative_path=?`, root.ID, candidate.RelativePath).
+			Scan(ctx, &result.LocationID, &result.WorkID); err != nil {
+			t.Fatal(err)
+		}
+		result.VariantID = result.WorkID // SHA was skipped, so grouping uses the current work ID.
+		return result
+	}
+	local, foreign := member(root), member(otherRoot)
+	localID, foreignID := uuid.New(), uuid.New()
+	groups := []persistence.IncomingGroupingGroup{
+		{ID: localID, Revision: "local", Members: []uuid.UUID{local.VariantID}, Locations: []persistence.IncomingGroupingMemberLocation{local}},
+		{ID: foreignID, Revision: "foreign", Members: []uuid.UUID{foreign.VariantID}, Locations: []persistence.IncomingGroupingMemberLocation{foreign}},
+	}
+	refresh := func() {
+		t.Helper()
+		if err := grouping.Refresh(ctx, func([]persistence.IncomingGroupingCapture, []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+			return groups, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh()
+	// Settle both groups before scanning the exact same inventory again.
+	if _, err := db.NewRaw(`UPDATE incoming_matching_generation
+		SET reconciled_generation=requested_generation WHERE group_id IN (?,?)`, localID, foreignID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	generations := func() (int64, int64) {
+		t.Helper()
+		var localGeneration, foreignGeneration int64
+		if err := db.NewRaw(`SELECT
+			(SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?),
+			(SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?)`,
+			localID, foreignID).Scan(ctx, &localGeneration, &foreignGeneration); err != nil {
+			t.Fatal(err)
+		}
+		return localGeneration, foreignGeneration
+	}
+	localBefore, foreignBefore := generations()
+	var dirty bool
+	if err := db.NewRaw(`SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &dirty); err != nil {
+		t.Fatal(err)
+	}
+	if dirty {
+		t.Fatal("grouping must be clean before the unchanged scan")
+	}
+	if settledOnly {
+		inventory.SetRiverInserter(openScanEnqueueRiver(t, db))
+		settled := scan(root)
+		localAfter, foreignAfter := generations()
+		if localAfter != localBefore || foreignAfter != foreignBefore {
+			t.Fatalf("unchanged settled scan advanced matching generations: local %d -> %d, foreign %d -> %d",
+				localBefore, localAfter, foreignBefore, foreignAfter)
+		}
+		var settledLinks, handoffs int
+		if err := db.NewRaw(`SELECT needs_refresh,
+		(SELECT count(*) FROM scan_pipeline_match_request WHERE scan_operation_id=? AND scan_attempt=?),
+		(SELECT count(*) FROM incoming_matching_reconcile_event WHERE source_operation_id=? AND source_attempt=? AND reason='scan_success')
+		FROM incoming_grouping_state WHERE singleton=true`,
+			settled.ID, settled.Attempt, settled.ID, settled.Attempt).Scan(ctx, &dirty, &settledLinks, &handoffs); err != nil {
+			t.Fatal(err)
+		}
+		if dirty || settledLinks != 0 || handoffs != 0 {
+			t.Fatalf("unchanged settled scan created work: grouping dirty=%t links=%d scan_success handoffs=%d", dirty, settledLinks, handoffs)
+		}
+		settledStatus, err := inventory.ReadScanPipelineStatus(ctx, settled.ID, settled.Attempt)
+		if err != nil || settledStatus.GroupingPending || settledStatus.Matching.Pending != 0 || settledStatus.FinishedAt == nil {
+			t.Fatalf("unchanged settled scan must be ready: %+v, %v", settledStatus, err)
+		}
+		return
+	}
+
+	// An existing pending request belongs to this scan, but scanning must not
+	// manufacture a newer generation for either the local or foreign group.
+	if _, err := db.NewRaw(`UPDATE incoming_matching_generation
+		SET requested_generation=requested_generation+1 WHERE group_id=?`, localID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	localBefore, foreignBefore = generations()
+	warm := scan(root)
+	localAfter, foreignAfter := generations()
+	if localAfter != localBefore || foreignAfter != foreignBefore {
+		t.Fatalf("unchanged scan advanced pending matching generations: local %d -> %d, foreign %d -> %d",
+			localBefore, localAfter, foreignBefore, foreignAfter)
+	}
+	var analysisCount, folderCount int
+	if err := db.NewRaw(`SELECT
+		(SELECT count(*) FROM scan_pipeline_analysis WHERE scan_operation_id=? AND scan_attempt=?),
+		(SELECT count(*) FROM scan_pipeline_folder WHERE scan_operation_id=? AND scan_attempt=?)`,
+		warm.ID, warm.Attempt, warm.ID, warm.Attempt).Scan(ctx, &analysisCount, &folderCount); err != nil {
+		t.Fatal(err)
+	}
+	if analysisCount != 0 || folderCount != 0 {
+		t.Fatalf("warm scan must have no analysis or affected folders: analysis=%d folders=%d", analysisCount, folderCount)
+	}
+	var linkedGroup uuid.UUID
+	var linkedGeneration, requestedGeneration int64
+	if err := db.NewRaw(`SELECT link.group_id,link.generation,request.requested_generation
+		FROM scan_pipeline_match_request link JOIN incoming_matching_generation request ON request.group_id=link.group_id
+		WHERE link.scan_operation_id=? AND link.scan_attempt=?`, warm.ID, warm.Attempt).
+		Scan(ctx, &linkedGroup, &linkedGeneration, &requestedGeneration); err != nil {
+		t.Fatal(err)
+	}
+	var links int
+	if err := db.NewRaw(`SELECT count(*) FROM scan_pipeline_match_request WHERE scan_operation_id=? AND scan_attempt=?`, warm.ID, warm.Attempt).Scan(ctx, &links); err != nil {
+		t.Fatal(err)
+	}
+	if links != 1 || linkedGroup != localID || linkedGeneration != requestedGeneration {
+		t.Fatalf("unexpected retained request: count=%d group=%s generation=%d requested=%d", links, linkedGroup, linkedGeneration, requestedGeneration)
+	}
+	refresh()
+	status, err := inventory.ReadScanPipelineStatus(ctx, warm.ID, warm.Attempt)
+	if err != nil || status.FinishedAt != nil || status.Matching.Pending != 1 {
+		t.Fatalf("retained request must remain pending before admission: %+v, %v", status, err)
+	}
+	matching := uuid.New()
+	if _, err := db.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot)
+		VALUES(?,'matching_evaluation_v1','running','waiting_provider','{}')`, matching).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id) VALUES(?,?,?)`,
+		localID, linkedGeneration, matching).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.AcknowledgeCurrentRequest(ctx, localID, linkedGeneration); err != nil {
+		t.Fatal(err)
+	}
+	status, err = inventory.ReadScanPipelineStatus(ctx, warm.ID, warm.Attempt)
+	if err != nil || status.FinishedAt != nil || status.Matching.Pending != 1 {
+		t.Fatalf("admitted matching must remain pending after acknowledgement: %+v, %v", status, err)
+	}
+	if _, err := db.NewRaw(`UPDATE operation SET state='succeeded',stage='finished',finished_at=clock_timestamp() WHERE id=?`, matching).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, err = inventory.ReadScanPipelineStatus(ctx, warm.ID, warm.Attempt)
+	if err != nil || status.FinishedAt == nil || status.Matching.Pending != 0 {
+		t.Fatalf("acknowledged retained request should settle: %+v, %v", status, err)
+	}
+	if _, err := db.NewRaw(`UPDATE incoming_matching_generation SET requested_generation=requested_generation+1 WHERE group_id=?`, localID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	later, err := inventory.ReadScanPipelineStatus(ctx, warm.ID, warm.Attempt)
+	if err != nil || later.FinishedAt == nil || !later.FinishedAt.Equal(*status.FinishedAt) {
+		t.Fatalf("later request must not reopen retained scan: %+v, %v", later, err)
+	}
+
+	// Shared work in another folder must not hide this group's pending request.
+	if _, err := db.NewRaw(`UPDATE source_analysis_step step SET state='pending',skip_reason=NULL
+		FROM source_analysis_work work WHERE work.id=step.work_id AND work.source_root_id=? AND work.relative_path=?`,
+		root.ID, otherFolder.RelativePath).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	parallel := scan(root)
+	parallelStatus, err := inventory.ReadScanPipelineStatus(ctx, parallel.ID, parallel.Attempt)
+	if err != nil || parallelStatus.Pending != 4 || parallelStatus.Matching.Pending != 1 {
+		t.Fatalf("retained scan did not share both analysis and matching: %+v, %v", parallelStatus, err)
+	}
+
+	// A replacement at the same path can keep its location ID while grouping
+	// still has the predecessor. That stale membership is not a scan descendant.
+	if _, err := db.NewRaw(`UPDATE incoming_group_member_location SET size_bytes=size_bytes-1
+		WHERE group_id=? AND location_id=?`, localID, local.LocationID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stale := scan(root)
+	if err := db.NewRaw(`SELECT count(*) FROM scan_pipeline_match_request WHERE scan_operation_id=? AND scan_attempt=?`, stale.ID, stale.Attempt).Scan(ctx, &links); err != nil {
+		t.Fatal(err)
+	}
+	if links != 0 {
+		t.Fatalf("retained scan adopted stale membership at a reused location: %d matching links", links)
+	}
+}
+
+func TestScanPipelineRetainedInventorySharesDirtyGroupingWithoutForeignGroups(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	inventory := persistence.NewSourceInventoryRepository(db)
+	grouping := persistence.NewIncomingGroupingRepository(db)
+	root := createInventoryRoot(t, ctx, inventory, "/srv/dirty-retained")
+	foreign := createInventoryRoot(t, ctx, inventory, "/srv/dirty-retained-foreign")
+	mtime := probeMtime()
+	candidate := enumerationCandidate("album/track.flac", 42, mtime)
+	scan := func(root *persistence.SourceRoot) *persistence.Operation {
+		t.Helper()
+		op := newSourceScanOperation(t, ctx, db, root, "running")
+		if err := inventory.ReplaceSourceScanCandidates(ctx, op.ID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
+			t.Fatal(err)
+		}
+		if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(op, root, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if err := inventory.FinishSourceScanDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID, "succeeded", "finished", ""); err != nil {
+			t.Fatal(err)
+		}
+		return op
+	}
+	scan(root)
+	scan(foreign)
+	// Analysis settles before grouping publishes any saved members.
+	if _, err := db.NewRaw(`UPDATE source_analysis_step SET state='skipped',skip_reason='disabled'`).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before, err := grouping.State(ctx)
+	if err != nil || !before.NeedsRefresh {
+		t.Fatalf("want dirty grouping before warm scan: %+v, %v", before, err)
+	}
+	warm := scan(root)
+	after, err := grouping.State(ctx)
+	if err != nil || after != before {
+		t.Fatalf("warm scan changed the dirty grouping revision: before %+v, after %+v, err %v", before, after, err)
+	}
+	localGroup, foreignGroup := uuid.New(), uuid.New()
+	if err := grouping.RefreshIfNeeded(ctx, func(captures []persistence.IncomingGroupingCapture, _ []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+		groups := make([]persistence.IncomingGroupingGroup, 0, len(captures))
+		for _, capture := range captures {
+			id := localGroup
+			if capture.RootID == foreign.ID {
+				id = foreignGroup
+			}
+			member := persistence.IncomingGroupingMemberLocation{
+				RootID: capture.RootID, WorkID: capture.WorkID, VariantID: capture.VariantID, LocationID: capture.LocationID,
+				ConfiguredPath: capture.ConfiguredPath, InventoryPath: capture.InventoryPath, RelativePath: capture.RelativePath,
+				SizeBytes: capture.SizeBytes, Mtime: capture.Mtime,
+			}
+			groups = append(groups, persistence.IncomingGroupingGroup{
+				ID: id, Revision: "new-ready-group", Members: []uuid.UUID{member.VariantID},
+				Locations: []persistence.IncomingGroupingMemberLocation{member},
+			})
+		}
+		return groups, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var links []uuid.UUID
+	if err := db.NewRaw(`SELECT group_id FROM scan_pipeline_match_request WHERE scan_operation_id=? AND scan_attempt=?`,
+		warm.ID, warm.Attempt).Scan(ctx, &links); err != nil {
+		t.Fatal(err)
+	}
+	if len(links) != 1 || links[0] != localGroup {
+		t.Fatalf("warm scan should own only the new local group's request: %v", links)
+	}
+	status, err := inventory.ReadScanPipelineStatus(ctx, warm.ID, warm.Attempt)
+	if err != nil || status.GroupingPending || status.FinishedAt != nil || status.Matching.Pending != 1 {
+		t.Fatalf("warm scan did not wait for matching after its shared refresh: %+v, %v", status, err)
+	}
+}
+
 func TestScanPipelineWaitsForMatchingFollowupAndScheduledPublication(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

@@ -49,7 +49,7 @@ func registerManualReleaseSelection(api huma.API, selection *service.ManualRelea
 		if errors.Is(err, service.ErrManualReleaseSelectionInvalid) {
 			return nil, huma.Error422UnprocessableEntity("manual release selection is invalid")
 		}
-		if errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, service.ErrMatchingEvaluationDeferred) {
 			return nil, huma.Error409Conflict("incoming group or matching evaluation changed")
 		}
 		if err != nil {

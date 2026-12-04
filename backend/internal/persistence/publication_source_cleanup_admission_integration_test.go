@@ -54,6 +54,7 @@ func publicationSourceCleanupReadyFixtureFromResult(t *testing.T, f publicationE
 	t.Helper()
 	ctx := context.Background()
 	repo := NewSetupManagerRepository(f.db)
+	repo.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, f.db))
 	_, _, variantID, _ := pubSourceProtectionHoldWithFixture(t, f)
 	var hold PublicationSourceHold
 	if err := f.db.NewSelect().Model(&hold).Where("operation_id=?", f.guard.OperationID).Scan(ctx); err != nil {

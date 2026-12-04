@@ -24,8 +24,10 @@ type PublicationSourceCleanupAdmission struct {
 // PublicationSourceCleanupAdmissionResult contains either an admitted operation
 // identity or blockers explaining why no work was admitted.
 type PublicationSourceCleanupAdmissionResult struct {
-	OperationID uuid.UUID
-	Blockers    []string
+	OperationID               uuid.UUID
+	Blockers                  []string
+	analysisHold              bool
+	publicationHoldCandidates []PublicationSourceCleanupCandidate
 }
 
 type publicationSourceCleanupJobArgs struct {

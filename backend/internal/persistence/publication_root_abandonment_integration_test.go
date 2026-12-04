@@ -405,7 +405,8 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 		t.Fatalf("retry guarded source-republish inspection: %v", err)
 	}
 	var jobsAfter int
-	if err := f.db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &jobsAfter); err != nil || jobsAfter != jobsBefore+1 {
+	if err := f.db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &jobsAfter); err != nil || jobsAfter != jobsBefore ||
+		retried.RiverJobID == nil || *retried.RiverJobID != f.guard.RiverJobID {
 		t.Fatalf("guarded retry jobs = before:%d after:%d err:%v", jobsBefore, jobsAfter, err)
 	}
 	attempt, err = repo.ReadPublicationAttempt(ctx, f.guard.OperationID)

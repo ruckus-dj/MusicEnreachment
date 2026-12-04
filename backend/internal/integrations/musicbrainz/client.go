@@ -73,8 +73,9 @@ func websiteBaseURLHasAPIPath(path string) bool {
 }
 
 type CheckResult struct {
-	Success bool
-	Error   string
+	Success                bool
+	Error                  string
+	AuthenticationRejected bool
 }
 
 type Client struct {
@@ -101,9 +102,15 @@ func NewClientWithHTTPClient(httpClient *http.Client) *Client {
 	}
 	client := *httpClient
 	client.Timeout = RequestTimeout
+	previousRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 3 || len(via) == 0 || req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host {
+		if len(via) >= 3 || len(via) == 0 || req.URL.Scheme != "https" ||
+			(req.URL.Host != via[0].URL.Host &&
+				(via[0].URL.Scheme != "https" || originHost(req.URL) != originHost(via[0].URL))) {
 			return fmt.Errorf("too many redirects")
+		}
+		if previousRedirect != nil {
+			return previousRedirect(req, via)
 		}
 		return nil
 	}
@@ -113,6 +120,10 @@ func NewClientWithHTTPClient(httpClient *http.Client) *Client {
 }
 
 func (c *Client) CheckConnectivity(ctx context.Context, mode, baseURL string) CheckResult {
+	return c.CheckConnectivityWithBasicAuth(ctx, mode, baseURL, BasicAuth{})
+}
+
+func (c *Client) CheckConnectivityWithBasicAuth(ctx context.Context, mode, baseURL string, auth BasicAuth) CheckResult {
 	endpoint := OfficialEndpoint
 	if mode == "self-hosted" {
 		if baseURL == "" {
@@ -122,6 +133,13 @@ func (c *Client) CheckConnectivity(ctx context.Context, mode, baseURL string) Ch
 			return CheckResult{Success: false, Error: err.Error()}
 		}
 		endpoint = APIEndpoint(baseURL)
+	}
+	if mode != "self-hosted" {
+		auth = BasicAuth{}
+	}
+	httpClient, err := withBasicAuth(c.httpClient, endpoint, auth)
+	if err != nil {
+		return CheckResult{Success: false, Error: err.Error()}
 	}
 
 	checkURL := fmt.Sprintf("%s/artist/5b11f4ce-a62d-471e-81fc-a69a8278c7da?fmt=json", endpoint)
@@ -134,7 +152,7 @@ func (c *Client) CheckConnectivity(ctx context.Context, mode, baseURL string) Ch
 	req.Header.Set("User-Agent", "MeloTrove/0.1.0 (https://github.com/ruckus/MusicEnreachment)")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return CheckResult{Success: false, Error: "request timeout"}
@@ -144,7 +162,10 @@ func (c *Client) CheckConnectivity(ctx context.Context, mode, baseURL string) Ch
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return CheckResult{Success: false, Error: fmt.Sprintf("unexpected status: %d", resp.StatusCode)}
+		return CheckResult{
+			Error:                  fmt.Sprintf("unexpected status: %d", resp.StatusCode),
+			AuthenticationRejected: mode == "self-hosted" && auth.IsConfigured() && resp.StatusCode == http.StatusUnauthorized,
+		}
 	}
 
 	body := io.LimitReader(resp.Body, MaxResponseSize+1)

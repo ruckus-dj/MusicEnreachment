@@ -101,6 +101,13 @@ func TestHistoricalSourceScanRetryUsesCurrentGenerationPostgreSQL(t *testing.T) 
 	safeFailure := "safe scan failure"
 	operation := &persistence.Operation{ID: uuid.New(), Kind: service.SourceScanOperationKind, State: "failed", Stage: "traversing",
 		InputSnapshot: raw, TargetSourceRootID: &root.ID, Attempt: 1, FinishedAt: &finished, SafeError: &safeFailure}
+	var originalJobID int64
+	if err := database.NewRaw(`INSERT INTO river_job(kind,args,state,queue,attempt,finalized_at)
+		VALUES (?, jsonb_build_object('operation_id', ?::text), 'discarded', ?, 1, now()) RETURNING id`,
+		service.SourceScanJobKind, operation.ID.String(), service.SourceScanQueue).Scan(ctx, &originalJobID); err != nil {
+		t.Fatal(err)
+	}
+	operation.RiverJobID = &originalJobID
 	if err := manager.CreateOperation(ctx, operation); err != nil {
 		t.Fatal(err)
 	}
@@ -139,8 +146,8 @@ func TestHistoricalSourceScanRetryUsesCurrentGenerationPostgreSQL(t *testing.T) 
 	if refreshed.SourceRootID != root.ID || refreshed.SchemaVersion != service.SourceScanSnapshotVersion {
 		t.Fatalf("refreshed retry snapshot = %+v, want minimal root identity", refreshed)
 	}
-	if retried.Attempt != 2 || retried.RiverJobID == nil || retried.State != "queued" {
-		t.Fatalf("retry record = %+v, want queued attempt 2 with its new River job", retried)
+	if retried.Attempt != 2 || retried.RiverJobID == nil || *retried.RiverJobID != originalJobID || retried.State != "queued" {
+		t.Fatalf("retry record = %+v, want queued attempt 2 with its original River job %d", retried, originalJobID)
 	}
 	job, err := client.JobGet(ctx, *retried.RiverJobID)
 	if err != nil || job.Queue != service.SourceScanQueue {

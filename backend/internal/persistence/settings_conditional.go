@@ -23,17 +23,37 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsIfCurrent(
 	throttle *bool,
 	delaySeconds *float64,
 ) error {
+	return r.UpdateMusicBrainzSettingsWithAuth(ctx, expected, mode, baseURL, throttle, delaySeconds, nil)
+}
+
+func (r *SettingsRepository) UpdateMusicBrainzSettingsWithAuth(
+	ctx context.Context,
+	expected appsettings.MusicBrainzSettingsExpected,
+	mode, baseURL *string,
+	throttle *bool,
+	delaySeconds *float64,
+	edit *appsettings.MusicBrainzBasicAuthEdit,
+) error {
+	_, err := r.UpdateMusicBrainzSettingsWithIdentity(ctx, expected, mode, baseURL, throttle, delaySeconds, edit)
+	return err
+}
+
+func (r *SettingsRepository) UpdateMusicBrainzSettingsWithIdentity(
+	ctx context.Context,
+	expected appsettings.MusicBrainzSettingsExpected,
+	mode, baseURL *string,
+	throttle *bool,
+	delaySeconds *float64,
+	edit *appsettings.MusicBrainzBasicAuthEdit,
+) (string, error) {
 	if (mode == nil) != (baseURL == nil) || (expected.Mode == nil) != (expected.BaseURL == nil) {
-		return fmt.Errorf("MusicBrainz mode and base URL must be supplied together")
+		return "", fmt.Errorf("MusicBrainz mode and base URL must be supplied together")
 	}
 	if (mode == nil) != (expected.Mode == nil) {
-		return fmt.Errorf("expected MusicBrainz target must match the target update")
+		return "", fmt.Errorf("expected MusicBrainz target must match the target update")
 	}
 	if (throttle != nil && expected.SelfHostedThrottle == nil) || (delaySeconds != nil && expected.SelfHostedDelaySeconds == nil) {
-		return fmt.Errorf("expected MusicBrainz provider values are required for every changed field")
-	}
-	if mode == nil && throttle == nil && delaySeconds == nil {
-		return nil
+		return "", fmt.Errorf("expected MusicBrainz provider values are required for every changed field")
 	}
 	values := make(map[string]string, 6)
 	if mode != nil {
@@ -48,8 +68,9 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsIfCurrent(
 	if delaySeconds != nil {
 		values[appsettings.MusicBrainzSelfHostedDelayKey] = strconv.FormatFloat(*delaySeconds, 'f', -1, 64)
 	}
-	return r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if mode != nil {
+	var identity string
+	err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if mode != nil || edit != nil {
 			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 				return fmt.Errorf("lock output admission for MusicBrainz configuration: %w", err)
 			}
@@ -57,11 +78,40 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsIfCurrent(
 				return fmt.Errorf("lock source mutations for MusicBrainz configuration: %w", err)
 			}
 		}
-		if err := lockMusicBrainzIfNeeded(ctx, tx, values); err != nil {
-			return err
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext(?))", "musicbrainz-config"); err != nil {
+			return fmt.Errorf("lock MusicBrainz configuration: %w", err)
 		}
 		if err := checkMusicBrainzSettingsExpected(ctx, tx, expected, throttle != nil, delaySeconds != nil); err != nil {
 			return err
+		}
+		var count int
+		if err := tx.NewRaw("SELECT count(*) FROM app_setting WHERE setting_name IN (?, ?)", appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey).Scan(ctx, &count); err != nil {
+			return err
+		}
+		targetChanged := false
+		if mode != nil && count > 0 {
+			currentMode, currentURL := "public", ""
+			if saved, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzModeKey); err != nil {
+				return err
+			} else if saved != nil {
+				currentMode = *saved
+			}
+			if saved, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBaseURLKey); err != nil {
+				return err
+			} else if saved != nil {
+				currentURL = *saved
+			}
+			targetChanged = currentMode != *mode || currentURL != *baseURL
+		}
+		if edit != nil || targetChanged {
+			if expected.ConfigurationIdentity == nil {
+				return fmt.Errorf("%w: expected MusicBrainz identity is required", appsettings.ErrSettingsConflict)
+			}
+		}
+		if expected.ConfigurationIdentity != nil {
+			if err := checkExpectedSetting(ctx, tx, "?", appsettings.MusicBrainzConfigIdentityKey, *expected.ConfigurationIdentity, ""); err != nil {
+				return err
+			}
 		}
 		changed := false
 		if mode != nil {
@@ -69,6 +119,30 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsIfCurrent(
 			changed, err = preserveOrRotateMusicBrainzIdentity(ctx, tx, values)
 			if err != nil {
 				return fmt.Errorf("compare MusicBrainz provider target: %w", err)
+			}
+		}
+		if edit != nil {
+			currentMode, currentURL := "public", ""
+			if mode != nil {
+				currentMode, currentURL = *mode, *baseURL
+			} else {
+				m, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzModeKey)
+				if err != nil {
+					return err
+				}
+				if m != nil {
+					currentMode = *m
+				}
+				u, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBaseURLKey)
+				if err != nil {
+					return err
+				}
+				if u != nil {
+					currentURL = *u
+				}
+			}
+			if err := applyMusicBrainzBasicAuth(ctx, tx, currentMode, currentURL, edit, values); err != nil {
+				return err
 			}
 		}
 		names := make([]string, 0, len(values))
@@ -84,7 +158,7 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsIfCurrent(
 				return fmt.Errorf("set setting %q: %w", name, err)
 			}
 		}
-		if mode != nil {
+		if _, identityChanged := values[appsettings.MusicBrainzConfigIdentityKey]; identityChanged {
 			if err := syncMusicBrainzProviderSource(ctx, tx); err != nil {
 				return fmt.Errorf("synchronize MusicBrainz provider source: %w", err)
 			}
@@ -94,8 +168,19 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsIfCurrent(
 				return err
 			}
 		}
+		saved, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzConfigIdentityKey)
+		if err != nil {
+			return fmt.Errorf("read MusicBrainz configuration identity: %w", err)
+		}
+		if saved != nil {
+			identity = *saved
+		}
 		return nil
 	})
+	if err != nil {
+		return "", err
+	}
+	return identity, nil
 }
 
 func checkMusicBrainzSettingsExpected(ctx context.Context, tx bun.Tx, expected appsettings.MusicBrainzSettingsExpected, checkThrottle, checkDelay bool) error {

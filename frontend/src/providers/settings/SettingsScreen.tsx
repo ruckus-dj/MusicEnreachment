@@ -187,10 +187,6 @@ const backgroundLoadDraftFields: {
     "source-scan": "backgroundQueueSourceScan",
     "matching-local": "backgroundQueueMatchingLocal",
     "publication-preparation": "backgroundQueuePublicationPreparation",
-    "publication-assets": "backgroundQueuePublicationAssets",
-    "library-artist-photo": "backgroundQueueLibraryArtistPhoto",
-    "library-release-covers": "backgroundQueueLibraryReleaseCovers",
-    "provider-acoustid": "backgroundQueueProviderAcoustID",
   },
   subprocessLimit: "backgroundSubprocessLimit",
   selfHostedConcurrency: "backgroundSelfHostedConcurrency",
@@ -712,6 +708,22 @@ function useSettingsModel(): SettingsScreenData {
   const [draftStorageWarning, setDraftStorageWarning] = useState(false);
   const [operations, setOperations] = useState<OperationResponse[]>([]);
   const [acoustIDApplicationKey, setAcoustIDApplicationKey] = useState("");
+  const [authEnabledDraft, setAuthEnabledDraft] = useState<
+    boolean | undefined
+  >();
+  const [authUsername, setAuthUsername] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authConflict, setAuthConflict] = useState(false);
+  const authIdentity = useRef<string | undefined>(undefined);
+  const addressIdentity = useRef<string | null | undefined>(
+    restoredSettingsDraft?.musicBrainzURL &&
+      (restoredSettingsDraft.musicBrainzURL.value !==
+        restoredSettingsDraft.musicBrainzURL.baseline ||
+        restoredSettingsDraft.musicBrainzMode?.value !==
+          restoredSettingsDraft.musicBrainzMode?.baseline)
+      ? (restoredSettingsDraft.musicBrainzURL.configurationIdentity ?? null)
+      : undefined,
+  );
   const outputDirectory = useSectionDraft<string>(
     Object.is,
     restoredSettingsDraft?.outputDirectory,
@@ -1055,6 +1067,11 @@ function useSettingsModel(): SettingsScreenData {
                 value: musicDraft.value.baseURL,
                 baseline: musicDraft.baseline.baseURL,
                 revision: musicDraft.revision,
+                ...((musicDraft.value.baseURL !== musicDraft.baseline.baseURL ||
+                  musicDraft.value.mode !== musicDraft.baseline.mode) &&
+                typeof addressIdentity.current === "string"
+                  ? { configurationIdentity: addressIdentity.current }
+                  : {}),
               },
               musicBrainzDelay: {
                 value: musicDraft.value.selfHostedDelaySeconds,
@@ -1075,8 +1092,17 @@ function useSettingsModel(): SettingsScreenData {
     ]);
 
   const hasUnsavedSettingsTextDrafts = useCallback(
-    () => settingsDraftIsDirty(currentSettingsDraftSnapshot()),
-    [currentSettingsDraftSnapshot],
+    () =>
+      settingsDraftIsDirty(currentSettingsDraftSnapshot()) ||
+      authEnabledDraft !== undefined ||
+      authUsername.length > 0 ||
+      authPassword.length > 0,
+    [
+      currentSettingsDraftSnapshot,
+      authEnabledDraft,
+      authUsername,
+      authPassword,
+    ],
   );
 
   const shouldBlockNavigation = useCallback(
@@ -1452,6 +1478,11 @@ function useSettingsModel(): SettingsScreenData {
               value: musicValue.baseURL,
               baseline: musicBaseline.baseURL,
               revision: musicBrainz.revision,
+              ...((musicValue.baseURL !== musicBaseline.baseURL ||
+                musicValue.mode !== musicBaseline.mode) &&
+              typeof addressIdentity.current === "string"
+                ? { configurationIdentity: addressIdentity.current }
+                : {}),
             },
             musicBrainzDelay: {
               value: musicValue.selfHostedDelaySeconds,
@@ -2477,10 +2508,22 @@ function useSettingsModel(): SettingsScreenData {
   }
 
   function saveMusicBrainzMode(mode: UpdateMusicBrainzBodyMode) {
+    setAuthEnabledDraft(undefined);
+    setAuthUsername("");
+    setAuthPassword("");
+    authIdentity.current = undefined;
     const before = musicBrainz.snapshot();
     const beforeValue = before.value;
     const beforeBaseline = before.baseline;
     if (!beforeValue || !beforeBaseline) return;
+    if (
+      mode === beforeBaseline.mode &&
+      beforeValue.baseURL === beforeBaseline.baseURL
+    )
+      addressIdentity.current = undefined;
+    else if (addressIdentity.current === undefined)
+      addressIdentity.current =
+        state?.settings.musicbrainz_config_identity ?? null;
     if (mode === beforeBaseline.mode) {
       musicBrainz.update({ ...beforeValue, mode });
       return;
@@ -2517,6 +2560,13 @@ function useSettingsModel(): SettingsScreenData {
         ? replacement.baseURL
         : beforeBaseline.baseURL,
     };
+    const identity = (
+      currentSettings as typeof currentSettings & {
+        musicbrainz_config_identity?: string;
+      }
+    ).musicbrainz_config_identity;
+    if (identity !== undefined)
+      Object.assign(expected, { configuration_identity: identity });
     void mutate(
       () =>
         updateMusicbrainzSettings({
@@ -2610,6 +2660,12 @@ function useSettingsModel(): SettingsScreenData {
     const baseline = savedDraft.baseline;
     if (!payload || !baseline)
       return { status: "failed", group: "musicBrainz" };
+    const authSettings = state?.settings as
+      | {
+          musicbrainz_basic_auth_configured?: boolean;
+          musicbrainz_config_identity?: string;
+        }
+      | undefined;
     const delay = Number(payload.selfHostedDelaySeconds);
     const delayIsValid =
       payload.selfHostedDelaySeconds.trim() !== "" &&
@@ -2619,6 +2675,33 @@ function useSettingsModel(): SettingsScreenData {
     const targetChanged =
       payload.mode !== baseline.mode ||
       (payload.mode === "self-hosted" && payload.baseURL !== baseline.baseURL);
+    const savedAuth =
+      !targetChanged &&
+      Boolean(authSettings?.musicbrainz_basic_auth_configured);
+    const enabled = authEnabledDraft ?? savedAuth;
+    const authChanged =
+      payload.mode === "self-hosted" &&
+      (authEnabledDraft !== undefined ||
+        authUsername.length > 0 ||
+        authPassword.length > 0);
+    const discardConflictingAuth = () => {
+      setAuthUsername("");
+      setAuthPassword("");
+      setAuthEnabledDraft(undefined);
+      authIdentity.current = undefined;
+      setAuthConflict(true);
+    };
+    if (
+      authChanged &&
+      authIdentity.current !== undefined &&
+      authIdentity.current !== authSettings?.musicbrainz_config_identity
+    ) {
+      discardConflictingAuth();
+      return { status: "conflict", group: "musicBrainz" };
+    }
+    if (authChanged && enabled && (!authUsername.trim() || !authPassword)) {
+      return { status: "invalid", group: "musicBrainz" };
+    }
     const delayChanged =
       payload.mode === "self-hosted" &&
       payload.selfHostedDelaySeconds !== baseline.selfHostedDelaySeconds;
@@ -2649,18 +2732,31 @@ function useSettingsModel(): SettingsScreenData {
         message: settingsNotice("invalidMusicBrainzDelay"),
       };
     }
+    const identityConflict =
+      targetChanged &&
+      addressIdentity.current !== undefined &&
+      addressIdentity.current !== authSettings?.musicbrainz_config_identity;
     if (
-      (targetChanged || delayChanged || throttleChanged) &&
-      "musicBrainz" in conflictValues &&
+      (targetChanged || delayChanged || throttleChanged || authChanged) &&
+      ("musicBrainz" in conflictValues || identityConflict) &&
       !Object.hasOwn(authorizedConflictExpected.current, "musicBrainz")
     ) {
       const saved = state?.settings;
-      if (saved)
-        confirmConflictingSave(
-          "musicBrainz",
-          musicBrainzSavedSnapshot(saved),
-          () => void checkMusicBrainz(),
-        );
+      if (saved) {
+        const currentValue = musicBrainzSavedSnapshot(saved);
+        const onConfirm = () => {
+          if (!authChanged)
+            addressIdentity.current = saved.musicbrainz_config_identity;
+          void checkMusicBrainz();
+        };
+        if (identityConflict)
+          setConflictConfirmation({
+            group: "musicBrainz",
+            currentValue,
+            onConfirm,
+          });
+        else confirmConflictingSave("musicBrainz", currentValue, onConfirm);
+      }
       return {
         status: "confirmation_pending",
         group: "musicBrainz",
@@ -2670,9 +2766,11 @@ function useSettingsModel(): SettingsScreenData {
     }
     setError("");
     setNotice(null);
-    const shouldSaveDraft = targetChanged || delayChanged || throttleChanged;
+    const shouldSaveDraft =
+      targetChanged || delayChanged || throttleChanged || authChanged;
     let targetAccepted = false;
     let targetConfirmed = !shouldSaveDraft;
+    let checkIdentity: string | undefined;
     if (shouldSaveDraft) {
       musicBrainz.beginSave(savedDraft.revision);
       setBusy(true);
@@ -2700,6 +2798,9 @@ function useSettingsModel(): SettingsScreenData {
           self_hosted_delay_seconds?: number;
           self_hosted_throttle?: boolean;
           expected: UpdateMusicBrainzExpectedBody;
+          basic_auth?:
+            | { username: string; password: string }
+            | { clear: boolean };
         } = { expected };
         const submittedBaseURL =
           payload.mode === "public" ? "" : payload.baseURL;
@@ -2710,6 +2811,18 @@ function useSettingsModel(): SettingsScreenData {
           expected.base_url = replacingConflict
             ? replacement.baseURL
             : baseline.baseURL;
+        }
+        if (authChanged) {
+          body.basic_auth = enabled
+            ? { username: authUsername, password: authPassword }
+            : { clear: true };
+        }
+        if (authChanged || targetChanged) {
+          const identity =
+            (targetChanged ? addressIdentity.current : authIdentity.current) ??
+            authSettings?.musicbrainz_config_identity;
+          if (identity !== undefined)
+            Object.assign(expected, { configuration_identity: identity });
         }
         if (delayChanged) {
           body.self_hosted_delay_seconds = delay;
@@ -2725,6 +2838,15 @@ function useSettingsModel(): SettingsScreenData {
         }
         const saved = await updateMusicbrainzSettings(body);
         await acceptSettingsWrite(saved, 204);
+        checkIdentity =
+          saved.headers.get("X-MusicBrainz-Configuration-Identity") ||
+          undefined;
+        if (authChanged) {
+          setAuthUsername("");
+          setAuthPassword("");
+          setAuthEnabledDraft(undefined);
+          authIdentity.current = undefined;
+        }
         targetAccepted = true;
         try {
           await refreshState((fresh) => {
@@ -2776,6 +2898,7 @@ function useSettingsModel(): SettingsScreenData {
               );
           });
           targetConfirmed = true;
+          if (targetChanged) addressIdentity.current = undefined;
         } catch (reason) {
           throw new SettingsLocalizedError(
             settingsNotice("musicBrainzAcceptedRefreshFailed", {
@@ -2783,10 +2906,28 @@ function useSettingsModel(): SettingsScreenData {
             }),
           );
         }
+        if (!checkIdentity)
+          throw new SettingsLocalizedError(
+            settingsNotice("musicBrainzIdentityMissing"),
+          );
       }
-      const checked = settingsSuccessful(await checkSettingsMusicbrainz(), 200);
+      const checked = settingsSuccessful(
+        await checkSettingsMusicbrainz(
+          checkIdentity ? { configuration_identity: checkIdentity } : undefined,
+        ),
+        200,
+      );
       try {
-        await refreshState();
+        const fresh = await refreshState();
+        if (
+          checked.data.success &&
+          checkIdentity &&
+          (fresh.settings.musicbrainz_config_identity !== checkIdentity ||
+            !fresh.settings.musicbrainz_verified_at)
+        )
+          throw new SettingsLocalizedError(
+            settingsNotice("serverDidNotConfirmMusicBrainz"),
+          );
       } catch (reason) {
         throw new SettingsLocalizedError(
           settingsNotice("musicBrainzSavedRefreshFailed", {
@@ -2830,7 +2971,10 @@ function useSettingsModel(): SettingsScreenData {
         confirmationRead: targetConfirmed,
       };
     } catch (reason) {
-      setError(message(reason));
+      const authConflictDetected =
+        reason instanceof SettingsConflictError && authChanged;
+      if (authConflictDetected) discardConflictingAuth();
+      setError(authConflictDetected ? "" : message(reason));
       return {
         status:
           reason instanceof SettingsConflictError
@@ -2914,6 +3058,8 @@ function useSettingsModel(): SettingsScreenData {
         };
     }
 
+    if (authEnabledDraft !== undefined || authUsername || authPassword)
+      return { status: "invalid", group: "musicBrainz" };
     if (musicBrainz.dirty) return checkMusicBrainz();
     return { status: "saved", group: "all" };
   }
@@ -3573,6 +3719,30 @@ function useSettingsModel(): SettingsScreenData {
       ? backgroundLoadValues(backgroundLoad as BackgroundLoadNumbers)
       : emptyBackgroundLoadValues());
   const backgroundInvalid = backgroundLoadInvalidFields(backgroundValues);
+  const musicAuthSettings = state?.settings as
+    | {
+        musicbrainz_basic_auth_configured?: boolean;
+        musicbrainz_config_identity?: string;
+      }
+    | undefined;
+  const musicTargetUnchanged =
+    musicBrainz.value?.mode === musicBrainz.baseline?.mode &&
+    musicBrainz.value?.baseURL === musicBrainz.baseline?.baseURL;
+  const musicAuthConfigured = Boolean(
+    musicTargetUnchanged &&
+      musicAuthSettings?.musicbrainz_basic_auth_configured,
+  );
+  const musicAuthEnabled = authEnabledDraft ?? musicAuthConfigured;
+  const musicAuthIncomplete =
+    musicAuthEnabled &&
+    (!musicAuthConfigured ||
+      authUsername.length > 0 ||
+      authPassword.length > 0) &&
+    (!authUsername.trim() || !authPassword);
+  function rememberAuthIdentity() {
+    if (authIdentity.current === undefined)
+      authIdentity.current = musicAuthSettings?.musicbrainz_config_identity;
+  }
   const view: SettingsScreenViewProps = {
     locale,
     headingRef: heading,
@@ -3923,7 +4093,40 @@ function useSettingsModel(): SettingsScreenData {
                     delaySeconds:
                       musicBrainz.value?.selfHostedDelaySeconds ?? "0.5",
                     verifiedAt: state.settings.musicbrainz_verified_at ?? null,
-                    dirty: musicBrainz.dirty,
+                    dirty:
+                      musicBrainz.dirty ||
+                      authEnabledDraft !== undefined ||
+                      Boolean(authUsername || authPassword),
+                    checkDisabled: musicAuthIncomplete,
+                    basicAuth: {
+                      enabled: musicAuthEnabled,
+                      configured: musicAuthConfigured,
+                      username: authUsername,
+                      password: authPassword,
+                      disabled: effectiveBusy,
+                      error: authConflict
+                        ? t("musicBrainzAuthConflict")
+                        : undefined,
+                      onEnabledChange: (enabled) => {
+                        setAuthConflict(false);
+                        rememberAuthIdentity();
+                        setAuthEnabledDraft(
+                          enabled === musicAuthConfigured ? undefined : enabled,
+                        );
+                        setAuthUsername("");
+                        setAuthPassword("");
+                      },
+                      onUsernameChange: (value) => {
+                        setAuthConflict(false);
+                        rememberAuthIdentity();
+                        setAuthUsername(value);
+                      },
+                      onPasswordChange: (value) => {
+                        setAuthConflict(false);
+                        rememberAuthIdentity();
+                        setAuthPassword(value);
+                      },
+                    },
                   },
                   lrclib: {
                     enabled: lrclib.value ?? state.settings.lrclib_enabled,
@@ -3938,6 +4141,17 @@ function useSettingsModel(): SettingsScreenData {
                     void deleteAcoustIDApplicationKey(),
                   onMusicBrainzModeChange: saveMusicBrainzMode,
                   onMusicBrainzBaseURLChange: (baseURL) => {
+                    setAuthEnabledDraft(undefined);
+                    setAuthUsername("");
+                    setAuthPassword("");
+                    if (
+                      baseURL === musicBrainz.baseline?.baseURL &&
+                      musicBrainz.value?.mode === musicBrainz.baseline?.mode
+                    )
+                      addressIdentity.current = undefined;
+                    else if (addressIdentity.current === undefined)
+                      addressIdentity.current =
+                        musicAuthSettings?.musicbrainz_config_identity ?? null;
                     const currentValue = musicBrainz.value;
                     if (currentValue)
                       musicBrainz.update({ ...currentValue, baseURL });

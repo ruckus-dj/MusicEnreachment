@@ -39,6 +39,7 @@ const operationCompletionReceiptMigration = "20261203030000"
 const coverArtArchiveResumeMigration = "20261203050000"
 const artistPhotoAppleMusicMigration = "20261203060000"
 const releaseFrontAppleMusicMigration = "20261203070000"
+const publicationCleanupHoldWaitMigration = "20261204120000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
@@ -46,7 +47,7 @@ var currentMigrationNames = []string{
 	publicationAlbumArtworkMigration, operationChangeNotificationsMigration, dataChangeNotificationsMigration,
 	coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
 	operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
-	artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration,
+	artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -78,8 +79,10 @@ func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *te
 	assertMigrationGroup(t, group, currentMigrationNames[1:], "rolled back upgrade")
 	if relationName(t, db, "scan_pipeline_run") != nil || relationName(t, db, "incoming_group_member_location_location_idx") != nil ||
 		relationName(t, db, "publication_lyrics_lookup") != nil ||
+		relationName(t, db, "publication_source_cleanup_hold_wait") != nil ||
 		relationName(t, db, "operation") == nil || columnExists(t, db, "track_publication_attempt", "prepared_lyrics") ||
-		columnExists(t, db, "publication_automatic_album", "album_delivery") {
+		columnExists(t, db, "publication_automatic_album", "album_delivery") ||
+		columnExists(t, db, "publication_source_cleanup_request", "waiting_for_analysis") {
 		t.Fatal("rollback should remove only the additive schema")
 	}
 }
@@ -214,7 +217,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 		operationChangeNotificationsMigration, dataChangeNotificationsMigration, coverArtArchiveFrontLinkMigration,
 		publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
 		operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
-		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration,
+		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
 	}, "rolled back album handoffs and lyrics lookup")
 }
 

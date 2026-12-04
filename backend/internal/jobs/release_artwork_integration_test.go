@@ -108,12 +108,10 @@ func TestReleaseArtworkSharesAndPromotesOneDeliveryAheadOfSweep(t *testing.T) {
 	defer close(releasePhotos)
 	defer close(releaseCovers)
 
-	for range 2 {
-		select {
-		case <-photoStarted:
-		case <-ctx.Done():
-			t.Fatal("photo pool never filled")
-		}
+	select {
+	case <-photoStarted:
+	case <-ctx.Done():
+		t.Fatal("photo pool never filled")
 	}
 	select {
 	case mbid := <-coverStarted:

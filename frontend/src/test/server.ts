@@ -31,6 +31,8 @@ const defaultSettings: SetupStateBody = {
     publication_remove_sources: false,
     publication_auto_complete_albums: false,
     musicbrainz_mode: "public",
+    musicbrainz_basic_auth_configured: false,
+    musicbrainz_config_identity: "",
     musicbrainz_base_url: "",
     musicbrainz_self_hosted_throttle: false,
     musicbrainz_self_hosted_delay_seconds: 0.5,
@@ -51,13 +53,9 @@ const defaultHandlers = [
   http.get("/api/settings/background-load", () =>
     HttpResponse.json<BackgroundLoadSettings>({
       queue_workers: {
-        "source-scan": 1,
-        "matching-local": 1,
-        "publication-preparation": 2,
-        "publication-assets": 1,
-        "library-artist-photo": 2,
-        "library-release-covers": 1,
-        "provider-acoustid": 1,
+        "source-scan": 4,
+        "matching-local": 4,
+        "publication-preparation": 4,
       },
       subprocess_limit: 4,
       musicbrainz_self_hosted_concurrency: 4,

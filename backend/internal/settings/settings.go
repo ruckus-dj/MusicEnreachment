@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -40,6 +42,8 @@ const (
 	MusicBrainzModeKey                  = "musicbrainz_mode"
 	MusicBrainzBaseURLKey               = "musicbrainz_base_url"
 	MusicBrainzConfigIdentityKey        = "musicbrainz_config_identity"
+	MusicBrainzBasicAuthUsernameKey     = "musicbrainz_basic_auth_username"
+	MusicBrainzBasicAuthPasswordKey     = "musicbrainz_basic_auth_password"
 	MusicBrainzVerifiedAtKey            = "musicbrainz_verified_at"
 	LRCLIBEnabledKey                    = "lrclib_enabled"
 	SHA256EnabledKey                    = "sha256_enabled"
@@ -89,6 +93,16 @@ type conditionalMusicBrainzSettingsStore interface {
 	UpdateMusicBrainzSettingsIfCurrent(context.Context, MusicBrainzSettingsExpected, *string, *string, *bool, *float64) error
 }
 
+type musicBrainzBasicAuthStore interface {
+	ReadMusicBrainzBasicAuth(context.Context, MusicBrainzConfig) (musicbrainz.BasicAuth, error)
+	SetSetupMusicBrainzConfigWithAuth(context.Context, string, string, string, *MusicBrainzBasicAuthEdit, *string) (string, error)
+	UpdateMusicBrainzSettingsWithAuth(context.Context, MusicBrainzSettingsExpected, *string, *string, *bool, *float64, *MusicBrainzBasicAuthEdit) error
+}
+
+type musicBrainzSettingsIdentityStore interface {
+	UpdateMusicBrainzSettingsWithIdentity(context.Context, MusicBrainzSettingsExpected, *string, *string, *bool, *float64, *MusicBrainzBasicAuthEdit) (string, error)
+}
+
 type publicationPlanningSnapshotStore interface {
 	GetPublicationPlanningValues(context.Context) (map[string]string, error)
 }
@@ -123,10 +137,41 @@ type PlatformState struct {
 }
 
 type MusicBrainzConfig struct {
-	Mode       string // "public" or "self-hosted"
-	BaseURL    string // empty for public, HTTP(S) website URL with optional path prefix for self-hosted
-	Identity   string // changes when the effective provider target changes
-	VerifiedAt *time.Time
+	Mode                string // "public" or "self-hosted"
+	BaseURL             string // empty for public, HTTP(S) website URL with optional path prefix for self-hosted
+	Identity            string // changes when the effective provider target changes
+	VerifiedAt          *time.Time
+	BasicAuthConfigured bool
+}
+
+type MusicBrainzBasicAuthEdit struct {
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+	Clear    bool   `json:"clear,omitempty"`
+}
+
+type SetupMusicBrainzAuthUpdate struct {
+	BasicAuth                     *MusicBrainzBasicAuthEdit
+	ExpectedConfigurationIdentity *string
+}
+
+func ValidateMusicBrainzBasicAuth(mode, baseURL string, edit *MusicBrainzBasicAuthEdit) error {
+	if edit == nil {
+		return nil
+	}
+	if edit.Clear {
+		if edit.Username != "" || edit.Password != "" {
+			return fmt.Errorf("invalid MusicBrainz credentials")
+		}
+		return nil
+	}
+	parsed, err := url.Parse(baseURL)
+	if mode != "self-hosted" || err != nil || parsed.Scheme != "https" || musicbrainz.ValidateWebsiteBaseURL(baseURL) != nil || musicbrainz.IsPublicHost(parsed.Hostname()) ||
+		edit.Username == "" || edit.Password == "" || len(edit.Username) > 256 || len(edit.Password) > 4096 ||
+		strings.ContainsRune(edit.Username, ':') || strings.IndexFunc(edit.Username, unicode.IsControl) >= 0 || strings.IndexFunc(edit.Password, unicode.IsControl) >= 0 {
+		return fmt.Errorf("invalid MusicBrainz credentials")
+	}
+	return nil
 }
 
 // MusicBrainzSettingsExpected projects the saved provider target and any
@@ -136,6 +181,7 @@ type MusicBrainzSettingsExpected struct {
 	BaseURL                *string
 	SelfHostedThrottle     *bool
 	SelfHostedDelaySeconds *float64
+	ConfigurationIdentity  *string
 }
 
 type ConfigurationHealth struct {
@@ -156,6 +202,7 @@ type RuntimeSettings struct {
 	MusicBrainzMode                   string
 	MusicBrainzBaseURL                string
 	MusicBrainzConfigIdentity         string
+	MusicBrainzBasicAuthConfigured    bool
 	MusicBrainzVerifiedAt             *time.Time
 	LRCLIBEnabled                     bool
 	LogLevel                          string
@@ -178,6 +225,7 @@ type RuntimeSettingsValues struct {
 	HasAcoustIDApplicationKey      bool
 	AcoustIDApplicationKeyVerified bool
 	HasGitHubToken                 bool
+	MusicBrainzBasicAuthConfigured bool
 }
 
 func (r *Registry) ReadGitHubToken(ctx context.Context) (string, bool, error) {
@@ -251,13 +299,15 @@ func DefaultRuntimeSettingsExpected() RuntimeSettingsExpected {
 }
 
 type Registry struct {
-	store                  Store
-	level                  *slog.LevelVar
-	now                    func() time.Time
-	runtimeUpdateMu        sync.Mutex
-	concurrencyObserver    func(int)
-	backgroundLoadMu       sync.Mutex
-	backgroundLoadObserver func(BackgroundLoadSettings)
+	store                     Store
+	level                     *slog.LevelVar
+	now                       func() time.Time
+	runtimeUpdateMu           sync.Mutex
+	concurrencyObserver       func(int)
+	backgroundLoadMu          sync.Mutex
+	backgroundLoadObserver    func(BackgroundLoadSettings)
+	musicBrainzTargetMu       sync.Mutex
+	musicBrainzTargetObserver func(mode, baseURL string)
 }
 
 func New(store Store, level *slog.LevelVar) *Registry {
@@ -839,7 +889,22 @@ func parseMusicBrainzConfigValues(values map[string]string) (MusicBrainzConfig, 
 		}
 		verifiedAt = &parsed
 	}
-	return MusicBrainzConfig{Mode: mode, BaseURL: baseURL, Identity: identity, VerifiedAt: verifiedAt}, nil
+	return MusicBrainzConfig{Mode: mode, BaseURL: baseURL, Identity: identity, VerifiedAt: verifiedAt, BasicAuthConfigured: values["musicbrainz_basic_auth_configured"] == "true"}, nil
+}
+
+// ReadMusicBrainzBasicAuth returns credentials only for the exact saved snapshot.
+func (r *Registry) ReadMusicBrainzBasicAuth(ctx context.Context, config MusicBrainzConfig) (musicbrainz.BasicAuth, error) {
+	if store, ok := r.store.(musicBrainzBasicAuthStore); ok {
+		return store.ReadMusicBrainzBasicAuth(ctx, config)
+	}
+	current, err := r.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return musicbrainz.BasicAuth{}, err
+	}
+	if current.Mode != config.Mode || current.BaseURL != config.BaseURL || current.Identity != config.Identity || current.BasicAuthConfigured || config.BasicAuthConfigured {
+		return musicbrainz.BasicAuth{}, ErrSettingsConflict
+	}
+	return musicbrainz.BasicAuth{}, nil
 }
 
 func parseSnapshotSetting[T any](values map[string]string, definition settingDefinition[T]) (T, error) {
@@ -877,12 +942,18 @@ func (r *Registry) SetMusicBrainzConfig(ctx context.Context, mode, baseURL strin
 	if err != nil {
 		return err
 	}
-	return r.store.SetMany(ctx, map[string]string{
+	r.musicBrainzTargetMu.Lock()
+	defer r.musicBrainzTargetMu.Unlock()
+	if err := r.store.SetMany(ctx, map[string]string{
 		MusicBrainzModeKey:           mode,
 		MusicBrainzBaseURLKey:        baseURL,
 		MusicBrainzConfigIdentityKey: uuid.NewString(),
 		MusicBrainzVerifiedAtKey:     "",
-	})
+	}); err != nil {
+		return err
+	}
+	r.notifyMusicBrainzTarget(mode, baseURL)
+	return nil
 }
 
 // SetSetupMusicBrainzConfig saves the MusicBrainz provider target while Setup is
@@ -891,7 +962,7 @@ func (r *Registry) SetMusicBrainzConfig(ctx context.Context, mode, baseURL strin
 // identity and verification; a target change (including saving the initial
 // public default for the first time) rotates the identity and clears
 // verification.
-func (r *Registry) SetSetupMusicBrainzConfig(ctx context.Context, mode, baseURL string) (string, error) {
+func (r *Registry) SetSetupMusicBrainzConfig(ctx context.Context, mode, baseURL string, edits ...SetupMusicBrainzAuthUpdate) (string, error) {
 	mode, baseURL, err := normalizeMusicBrainzTarget(mode, baseURL)
 	if err != nil {
 		return "", err
@@ -899,6 +970,25 @@ func (r *Registry) SetSetupMusicBrainzConfig(ctx context.Context, mode, baseURL 
 	identity, err := serializeSetting(musicBrainzIdentitySetting, uuid.NewString())
 	if err != nil {
 		return "", err
+	}
+	r.musicBrainzTargetMu.Lock()
+	defer r.musicBrainzTargetMu.Unlock()
+	if len(edits) > 0 && (edits[0].BasicAuth != nil || edits[0].ExpectedConfigurationIdentity != nil) {
+		if edits[0].BasicAuth != nil && edits[0].ExpectedConfigurationIdentity == nil {
+			return "", fmt.Errorf("expected MusicBrainz identity is required")
+		}
+		if err := ValidateMusicBrainzBasicAuth(mode, baseURL, edits[0].BasicAuth); err != nil {
+			return "", err
+		}
+		store, ok := r.store.(musicBrainzBasicAuthStore)
+		if !ok {
+			return "", fmt.Errorf("MusicBrainz credential storage is unavailable")
+		}
+		persisted, err := store.SetSetupMusicBrainzConfigWithAuth(ctx, mode, baseURL, identity, edits[0].BasicAuth, edits[0].ExpectedConfigurationIdentity)
+		if err == nil {
+			r.notifyMusicBrainzTarget(mode, baseURL)
+		}
+		return persisted, err
 	}
 	if store, ok := r.store.(setupMusicBrainzConfigStore); ok {
 		persisted, err := store.SetSetupMusicBrainzConfig(ctx, mode, baseURL, identity)
@@ -908,6 +998,7 @@ func (r *Registry) SetSetupMusicBrainzConfig(ctx context.Context, mode, baseURL 
 		if _, err := serializeSetting(musicBrainzIdentitySetting, persisted); err != nil {
 			return "", fmt.Errorf("stored setup MusicBrainz identity: %w", err)
 		}
+		r.notifyMusicBrainzTarget(mode, baseURL)
 		return persisted, nil
 	}
 	// Isolated in-memory stores have no transaction in which Setup completion
@@ -928,13 +1019,31 @@ func (r *Registry) SetSetupMusicBrainzConfig(ctx context.Context, mode, baseURL 
 	if !exists {
 		return "", fmt.Errorf("setup MusicBrainz configuration identity was not persisted")
 	}
+	r.notifyMusicBrainzTarget(mode, baseURL)
 	return persisted, nil
 }
 
 // UpdateMusicBrainzSettings atomically applies the provider target group and
 // independently supplied throttle and delay fields against their saved values.
-func (r *Registry) UpdateMusicBrainzSettings(ctx context.Context, expected MusicBrainzSettingsExpected, mode, baseURL *string, throttle *bool, delaySeconds *float64) error {
-	if mode == nil && throttle == nil && delaySeconds == nil {
+func (r *Registry) UpdateMusicBrainzSettings(ctx context.Context, expected MusicBrainzSettingsExpected, mode, baseURL *string, throttle *bool, delaySeconds *float64, edits ...*MusicBrainzBasicAuthEdit) error {
+	return r.updateMusicBrainzSettings(ctx, expected, mode, baseURL, throttle, delaySeconds, nil, edits...)
+}
+
+func (r *Registry) UpdateMusicBrainzSettingsWithIdentity(ctx context.Context, expected MusicBrainzSettingsExpected, mode, baseURL *string, throttle *bool, delaySeconds *float64, edits ...*MusicBrainzBasicAuthEdit) (string, error) {
+	var identity string
+	err := r.updateMusicBrainzSettings(ctx, expected, mode, baseURL, throttle, delaySeconds, &identity, edits...)
+	return identity, err
+}
+
+func (r *Registry) updateMusicBrainzSettings(ctx context.Context, expected MusicBrainzSettingsExpected, mode, baseURL *string, throttle *bool, delaySeconds *float64, identity *string, edits ...*MusicBrainzBasicAuthEdit) error {
+	var edit *MusicBrainzBasicAuthEdit
+	if len(edits) > 0 {
+		edit = edits[0]
+	}
+	if edit != nil && expected.ConfigurationIdentity == nil {
+		return fmt.Errorf("expected MusicBrainz configuration identity is required")
+	}
+	if mode == nil && throttle == nil && delaySeconds == nil && edit == nil && identity == nil {
 		return nil
 	}
 	if (mode == nil) != (baseURL == nil) || (expected.Mode == nil) != (expected.BaseURL == nil) {
@@ -1006,7 +1115,47 @@ func (r *Registry) UpdateMusicBrainzSettings(ctx context.Context, expected Music
 	if !ok {
 		return fmt.Errorf("conditional MusicBrainz settings storage is unavailable")
 	}
-	return store.UpdateMusicBrainzSettingsIfCurrent(ctx, expected, mode, baseURL, throttle, delaySeconds)
+	r.musicBrainzTargetMu.Lock()
+	defer r.musicBrainzTargetMu.Unlock()
+	if identity != nil {
+		identityStore, ok := r.store.(musicBrainzSettingsIdentityStore)
+		if !ok {
+			return fmt.Errorf("MusicBrainz identity storage is unavailable")
+		}
+		var err error
+		*identity, err = identityStore.UpdateMusicBrainzSettingsWithIdentity(ctx, expected, mode, baseURL, throttle, delaySeconds, edit)
+		if err != nil {
+			return err
+		}
+	} else if edit != nil {
+		authStore, ok := r.store.(musicBrainzBasicAuthStore)
+		if !ok {
+			return fmt.Errorf("MusicBrainz credential storage is unavailable")
+		}
+		if err := authStore.UpdateMusicBrainzSettingsWithAuth(ctx, expected, mode, baseURL, throttle, delaySeconds, edit); err != nil {
+			return err
+		}
+	} else if err := store.UpdateMusicBrainzSettingsIfCurrent(ctx, expected, mode, baseURL, throttle, delaySeconds); err != nil {
+		return err
+	}
+	if mode != nil {
+		r.notifyMusicBrainzTarget(*mode, *baseURL)
+	}
+	return nil
+}
+
+// SetMusicBrainzTargetObserver installs a callback for committed target changes.
+// The callback must not re-enter target-setting methods.
+func (r *Registry) SetMusicBrainzTargetObserver(observer func(mode, baseURL string)) {
+	r.musicBrainzTargetMu.Lock()
+	defer r.musicBrainzTargetMu.Unlock()
+	r.musicBrainzTargetObserver = observer
+}
+
+func (r *Registry) notifyMusicBrainzTarget(mode, baseURL string) {
+	if r.musicBrainzTargetObserver != nil {
+		r.musicBrainzTargetObserver(mode, baseURL)
+	}
 }
 
 // MarkMusicBrainzVerified records successful connectivity check.
@@ -1211,6 +1360,7 @@ func parseRuntimeSettingsValues(snapshot RuntimeSettingsValues) (RuntimeSettings
 		MusicBrainzMode:                   musicBrainz.Mode,
 		MusicBrainzBaseURL:                musicBrainz.BaseURL,
 		MusicBrainzConfigIdentity:         musicBrainz.Identity,
+		MusicBrainzBasicAuthConfigured:    snapshot.MusicBrainzBasicAuthConfigured,
 		MusicBrainzVerifiedAt:             musicBrainz.VerifiedAt,
 		LRCLIBEnabled:                     lrclib,
 		LogLevel:                          logLevel,

@@ -1,6 +1,7 @@
 import { type ReactNode, useId } from "react";
 import { AppButton } from "../../components/AppButton";
 import { AppIcon } from "../../components/AppIcon";
+import type { MusicBrainzBasicAuthProps } from "./MusicBrainzBasicAuthFields";
 import {
   SetupMusicBrainzFields,
   type SetupMusicBrainzLocale,
@@ -85,6 +86,8 @@ export interface SetupProvidersViewProps {
   /** Optional provider-specific form; the parent owns its execution. */
   acoustID?: ReactNode;
   disabled?: boolean;
+  basicAuth?: MusicBrainzBasicAuthProps;
+  verifyDisabled?: boolean;
   /** Runs an explicit MusicBrainz connection check. */
   onVerify?: () => void;
   /** Requests a check after the URL field loses focus. */
@@ -103,6 +106,8 @@ export function SetupProvidersView({
   lrclib,
   acoustID,
   disabled,
+  basicAuth,
+  verifyDisabled,
   onVerify,
   onBaseURLBlur,
   onModeChange,
@@ -123,6 +128,8 @@ export function SetupProvidersView({
           verificationError={verificationError}
           verificationPending={verificationPending}
           disabled={disabled}
+          basicAuth={basicAuth}
+          verifyDisabled={verifyDisabled}
           onVerify={onVerify}
           onBaseURLBlur={onBaseURLBlur}
           onModeChange={onModeChange}

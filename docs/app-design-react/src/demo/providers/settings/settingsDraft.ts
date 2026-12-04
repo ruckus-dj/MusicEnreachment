@@ -44,10 +44,6 @@ export type SettingsTextDraft = {
   backgroundQueueSourceScan: string;
   backgroundQueueMatchingLocal: string;
   backgroundQueuePublicationPreparation: string;
-  backgroundQueuePublicationAssets: string;
-  backgroundQueueLibraryArtistPhoto: string;
-  backgroundQueueLibraryReleaseCovers: string;
-  backgroundQueueProviderAcoustID: string;
   backgroundSubprocessLimit: string;
   backgroundSelfHostedConcurrency: string;
 };
@@ -71,10 +67,6 @@ export const backgroundLoadDraftFields: {
     "source-scan": "backgroundQueueSourceScan",
     "matching-local": "backgroundQueueMatchingLocal",
     "publication-preparation": "backgroundQueuePublicationPreparation",
-    "publication-assets": "backgroundQueuePublicationAssets",
-    "library-artist-photo": "backgroundQueueLibraryArtistPhoto",
-    "library-release-covers": "backgroundQueueLibraryReleaseCovers",
-    "provider-acoustid": "backgroundQueueProviderAcoustID",
   },
   subprocessLimit: "backgroundSubprocessLimit",
   selfHostedConcurrency: "backgroundSelfHostedConcurrency",
@@ -102,13 +94,9 @@ const settingsTextDraftFields: SettingsDraftField[] = [
 ] as SettingsDraftField[];
 
 export const defaultBackgroundLoadTextDraft = {
-  backgroundQueueSourceScan: "1",
-  backgroundQueueMatchingLocal: "1",
-  backgroundQueuePublicationPreparation: "2",
-  backgroundQueuePublicationAssets: "1",
-  backgroundQueueLibraryArtistPhoto: "2",
-  backgroundQueueLibraryReleaseCovers: "1",
-  backgroundQueueProviderAcoustID: "1",
+  backgroundQueueSourceScan: "4",
+  backgroundQueueMatchingLocal: "4",
+  backgroundQueuePublicationPreparation: "4",
   backgroundSubprocessLimit: "4",
   backgroundSelfHostedConcurrency: "4",
 } as const;
@@ -148,10 +136,6 @@ export function backgroundLoadDraftPatch(
   | "backgroundQueueSourceScan"
   | "backgroundQueueMatchingLocal"
   | "backgroundQueuePublicationPreparation"
-  | "backgroundQueuePublicationAssets"
-  | "backgroundQueueLibraryArtistPhoto"
-  | "backgroundQueueLibraryReleaseCovers"
-  | "backgroundQueueProviderAcoustID"
   | "backgroundSubprocessLimit"
   | "backgroundSelfHostedConcurrency"
 > {
@@ -160,12 +144,6 @@ export function backgroundLoadDraftPatch(
     backgroundQueueMatchingLocal: values.queueWorkers["matching-local"],
     backgroundQueuePublicationPreparation:
       values.queueWorkers["publication-preparation"],
-    backgroundQueuePublicationAssets: values.queueWorkers["publication-assets"],
-    backgroundQueueLibraryArtistPhoto:
-      values.queueWorkers["library-artist-photo"],
-    backgroundQueueLibraryReleaseCovers:
-      values.queueWorkers["library-release-covers"],
-    backgroundQueueProviderAcoustID: values.queueWorkers["provider-acoustid"],
     backgroundSubprocessLimit: values.subprocessLimit,
     backgroundSelfHostedConcurrency: values.musicBrainzSelfHostedConcurrency,
   };

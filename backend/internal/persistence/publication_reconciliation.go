@@ -14,6 +14,20 @@ import (
 
 const PublicationReconciliationOperationKind = "publication_reconcile_v1"
 
+// PublicationReconciliationWakeChannel carries epoch:position wakeups after commit.
+const PublicationReconciliationWakeChannel = "publication_reconciliation_wake"
+
+// NotifyPublicationReconciliationPosition schedules a wakeup if tx commits.
+func NotifyPublicationReconciliationPosition(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID) error {
+	if tx.Tx == nil || epoch == uuid.Nil || position == uuid.Nil {
+		return fmt.Errorf("notify publication reconciliation: transaction, epoch, and position are required")
+	}
+	if _, err := tx.NewRaw(`SELECT pg_notify(?, ?)`, PublicationReconciliationWakeChannel, epoch.String()+":"+position.String()).Exec(ctx); err != nil {
+		return fmt.Errorf("notify publication reconciliation: %w", err)
+	}
+	return nil
+}
+
 // PublicationReconciliationSnapshot is source-free intent; settings are read by
 // the eventual operation consumer when it starts, not captured by producers.
 type PublicationReconciliationSnapshot struct {
@@ -94,6 +108,9 @@ func requestPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch 
 			if err := recordScanPipelineParkedPublicationSuccessor(ctx, tx, epoch, position, pendingOperation); err != nil {
 				return err
 			}
+			if err := NotifyPublicationReconciliationPosition(ctx, tx, epoch, position); err != nil {
+				return err
+			}
 			continue
 		}
 		if lookupErr != sql.ErrNoRows {
@@ -107,6 +124,9 @@ func requestPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch 
 			return fmt.Errorf("record publication reconciliation event: %w", err)
 		}
 		if err := recordScanPipelineParkedPublicationSuccessor(ctx, tx, epoch, position, operationID); err != nil {
+			return err
+		}
+		if err := NotifyPublicationReconciliationPosition(ctx, tx, epoch, position); err != nil {
 			return err
 		}
 	}

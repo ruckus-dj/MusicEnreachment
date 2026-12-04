@@ -70,7 +70,7 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	riverClient, listenerPool := startScanDispatchRiver(t, databaseURL, database, worker)
 	defer listenerPool.Close()
 	defer stopRiverClient(t, riverClient)
-	slot.RiverInserter = riverClient
+	slot.Client = riverClient
 	events, cancelEvents := riverClient.Subscribe(river.EventKindJobCompleted)
 	defer cancelEvents()
 	probes := filepath.Join(toolsRoot, "probe-log")
@@ -120,7 +120,10 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry the interrupted scan: %v", err)
 	}
-	// Retry commits a new job to the live worker, which may already have
+	if retried.RiverJobID == nil || *retried.RiverJobID != *queued.RiverJobID || retried.ID != queued.ID || retried.Attempt != queued.Attempt+1 {
+		t.Fatalf("retry = %+v, want same operation and River job with next attempt", retried)
+	}
+	// Retry rearms the original job for the live worker, which may already have
 	// populated this attempt's candidates. Assert cleanup after it finishes.
 	awaitRiverCompletion(t, ctx, events, *retried.RiverJobID)
 	requireScanDispatchCandidates(t, ctx, database, queued.ID, 0)
@@ -311,8 +314,8 @@ func requireScanRecoverySHASetting(t *testing.T, ctx context.Context, database *
 
 // scanRecoveryRiverSlot lets the operations service be built before the River
 // client exists, exactly as the composition root wires the application: the retry
-// inserts its job through the slot once River has started.
-type scanRecoveryRiverSlot struct{ persistence.RiverInserter }
+// rearms its job through the slot once River has started.
+type scanRecoveryRiverSlot struct{ *river.Client[*sql.Tx] }
 
 // scanRecoveryCandidates describes approved files of a source tree the way a
 // traversal would have stored them: the on-disk size and mtime plus the status

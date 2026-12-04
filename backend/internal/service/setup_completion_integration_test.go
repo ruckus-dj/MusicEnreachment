@@ -3,16 +3,19 @@
 package service_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -20,10 +23,11 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func completionFixture(t *testing.T, database *bun.DB, endpoint string, clock func() time.Time) (*service.SetupService, *settings.Registry, *service.GenreCatalogService) {
+func completionFixture(t *testing.T, database *bun.DB, server *httptest.Server, auth *settings.MusicBrainzBasicAuthEdit) (*service.SetupService, *settings.Registry, *service.GenreCatalogService) {
 	t.Helper()
 	river := openSourceScanRiver(t, database)
 	ctx := t.Context()
+	clock := time.Now
 	store := persistence.NewSettingsRepository(database)
 	registry := settings.NewRegistryWithClock(store, clock)
 	platform, err := registry.InitializePlatform(ctx, settings.Platform{GOOS: "linux", GOARCH: "amd64"})
@@ -32,20 +36,23 @@ func completionFixture(t *testing.T, database *bun.DB, endpoint string, clock fu
 	}
 	installations := persistence.NewSetupManagerRepository(database)
 	catalogRepo := persistence.NewGenreCatalogRepository(database, installations)
-	provider := service.NewProviderFactory(registry, nil, nil, http.DefaultClient, nil)
+	provider := service.NewProviderFactory(registry, nil, nil, server.Client(), nil)
 	catalog := service.NewGenreCatalogService(catalogRepo, registry, provider).
 		WithRefreshQueue(catalogRepo, river).WithOperations(service.NewOperations(installations)).WithSetupCompletion(registry)
-	setup := service.NewSetup(store, registry, platform, installations, nil).WithOutputReset(
+	setup := service.NewSetup(store, registry, platform, installations, musicbrainz.NewClientWithHTTPClient(server.Client())).WithOutputReset(
 		service.NewOutputReset(installations, settings.NewResetFilesystem(), []string{"analysis", "publication", "checks", "media"}),
 	).WithGenreCatalog(catalog)
 	toolsDirectory, outputDirectory := t.TempDir(), filepath.Join(t.TempDir(), "output")
 	if err := setup.SaveRuntimeUpdate(ctx, service.RuntimeUpdateRequest{ToolsDirectory: &toolsDirectory, OutputDirectory: &outputDirectory, PublicationFormat: setupCompletionStringPointer("mka")}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := setup.SaveMusicBrainz(ctx, "self-hosted", endpoint); err != nil {
+	identity, err := setup.SaveMusicBrainz(ctx, "self-hosted", server.URL, settings.SetupMusicBrainzAuthUpdate{
+		BasicAuth: auth, ExpectedConfigurationIdentity: setupCompletionStringPointer(""),
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.MarkMusicBrainzVerified(ctx); err != nil {
+	if err := setup.CheckSetupMusicBrainz(ctx, identity); err != nil {
 		t.Fatal(err)
 	}
 	for _, required := range []struct {
@@ -73,13 +80,47 @@ func completionFixture(t *testing.T, database *bun.DB, endpoint string, clock fu
 }
 
 func TestInitialOutputResetDirectoriesDoNotBlockSetupCompletion(t *testing.T) {
+	t.Run("unauthenticated", func(t *testing.T) {
+		testSetupCompletionWithMusicBrainz(t, nil, false)
+	})
+	t.Run("basic_auth", func(t *testing.T) {
+		testSetupCompletionWithMusicBrainz(t, &settings.MusicBrainzBasicAuthEdit{
+			Username: "test-user", Password: "setup-completion-test-password",
+		}, false)
+	})
+	t.Run("credentials_rotated_during_final_check", func(t *testing.T) {
+		testSetupCompletionWithMusicBrainz(t, &settings.MusicBrainzBasicAuthEdit{
+			Username: "test-user", Password: "setup-completion-test-password",
+		}, true)
+	})
+}
+
+func testSetupCompletionWithMusicBrainz(t *testing.T, auth *settings.MusicBrainzBasicAuthEdit, rotateDuringCheck bool) {
+	t.Helper()
 	database := testpostgres.OpenMigratedWithRiver(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var pauseFinalCheck atomic.Bool
+	probeStarted, resumeProbe := make(chan struct{}), make(chan struct{})
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth != nil {
+			username, password, ok := r.BasicAuth()
+			if !ok || username != auth.Username || password != auth.Password {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		}
 		var body string
 		switch r.URL.Path {
 		case "/ws/2/genre/all":
 			body = `{"genre-count":1,"genre-offset":0,"genres":[{"id":"11111111-1111-4111-8111-111111111111","name":"ambient"}]}`
 		case "/ws/2/artist/" + setupCompletionArtistID:
+			if pauseFinalCheck.Load() {
+				close(probeStarted)
+				select {
+				case <-resumeProbe:
+				case <-r.Context().Done():
+					return
+				}
+			}
 			body = `{"id":"` + setupCompletionArtistID + `"}`
 		default:
 			t.Errorf("unexpected MusicBrainz request: %s", r.URL)
@@ -91,10 +132,15 @@ func TestInitialOutputResetDirectoriesDoNotBlockSetupCompletion(t *testing.T) {
 			t.Error(err)
 		}
 	}))
+	if auth != nil {
+		server.StartTLS()
+	} else {
+		server.Start()
+	}
 	defer server.Close()
 
 	ctx := t.Context()
-	setup, registry, catalog := completionFixture(t, database, server.URL, time.Now)
+	setup, registry, catalog := completionFixture(t, database, server, auth)
 	state, err := setup.State(ctx)
 	if err != nil || !state.ConfigurationHealth.Healthy {
 		t.Fatalf("initial output reset made configuration unhealthy: %#v, %v", state.ConfigurationHealth, err)
@@ -166,8 +212,40 @@ func TestInitialOutputResetDirectoriesDoNotBlockSetupCompletion(t *testing.T) {
 	if err != nil || !state.GenreCatalog.Ready || state.GenreCatalog.Count != 1 {
 		t.Fatalf("published catalog did not unlock Setup: %+v, %v", state.GenreCatalog, err)
 	}
+	if rotateDuringCheck {
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		pauseFinalCheck.Store(true)
+		result := make(chan error, 1)
+		go func() { result <- setup.Complete(ctx, config.Identity) }()
+		select {
+		case <-probeStarted:
+		case err := <-result:
+			t.Fatalf("completion ended before the final authenticated probe: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		updatedIdentity, err := setup.SaveMusicBrainz(ctx, config.Mode, config.BaseURL, settings.SetupMusicBrainzAuthUpdate{
+			BasicAuth:                     &settings.MusicBrainzBasicAuthEdit{Username: auth.Username, Password: "rotated-test-password"},
+			ExpectedConfigurationIdentity: &config.Identity,
+		})
+		close(resumeProbe)
+		if err != nil || updatedIdentity == config.Identity {
+			t.Fatalf("could not rotate credentials during connectivity probe: %v", err)
+		}
+		if err := <-result; !errors.Is(err, settings.ErrSettingsConflict) {
+			t.Fatalf("completion accepted a stale connectivity probe: %v", err)
+		}
+		if completed, err := registry.SetupCompleted(ctx); err != nil || completed {
+			t.Fatalf("stale connectivity proof changed setup completion: completed=%v, error=%v", completed, err)
+		}
+		return
+	}
 	if err := setup.Complete(ctx, config.Identity); err != nil {
 		t.Fatalf("setup completion rejected the initial reset output: %v", err)
+	}
+	if completed, err := registry.SetupCompleted(ctx); err != nil || !completed {
+		t.Fatalf("setup completion was not saved: completed=%v, error=%v", completed, err)
 	}
 }
 

@@ -31,6 +31,7 @@ type ProviderOptions struct {
 	SelfHostedDelaySeconds float64
 	SelfHostedRateGate     *SelfHostedRateGate
 	HTTPClient             *http.Client
+	BasicAuth              BasicAuth
 }
 
 type Provider struct {
@@ -133,6 +134,10 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 		httpClient = &copyClient
 	}
 	httpClient = NewClientWithHTTPClient(httpClient).httpClient
+	httpClient, err := withBasicAuth(httpClient, endpoint, options.BasicAuth)
+	if err != nil {
+		return nil, err
+	}
 	client := mb.NewWithHTTPClient(mb.AppInfo{Name: "MeloTrove", Version: "0.1.0", URL: "https://github.com/ruckus/MusicEnreachment"}, httpClient)
 	client.SetUserAgent(providerUserAgent)
 	client.SetBaseURL(endpoint)

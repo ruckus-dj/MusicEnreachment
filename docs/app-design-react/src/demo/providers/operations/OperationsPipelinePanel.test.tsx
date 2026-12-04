@@ -16,7 +16,7 @@ const snapshot: OperationsPipelineSnapshot = {
       running: [{ kind: "scan_source", operationId }],
     },
     {
-      name: "provider-musicbrainz-public",
+      name: "provider-musicbrainz",
       busy: 1,
       limit: 1,
       ready: 0,
@@ -70,8 +70,8 @@ it("reports pool capacity, provider waits, subprocesses and identifiable runs", 
   const region = screen.getByRole("region", {
     name: "Background pipeline",
   });
-  const queues = within(region).getByRole("list", { name: "Queues" });
-  const scanPool = within(queues).getAllByText("Source scan")[0].closest("li");
+  const queues = within(region).getByRole("table", { name: "Queues" });
+  const scanPool = within(queues).getAllByText("Source scan")[0].closest("tr");
   if (!scanPool) throw new Error("Missing source scan pool");
   expect(scanPool).toHaveTextContent("1 / 1 busy");
   expect(scanPool).toHaveTextContent("2 ready");
@@ -85,6 +85,23 @@ it("reports pool capacity, provider waits, subprocesses and identifiable runs", 
   expect(runs).toHaveTextContent("1 error");
   expect(runs).toHaveTextContent("1 manual");
   expect(runs).toHaveTextContent("In progress");
+});
+
+it("keeps claims awaiting settlement distinct from the worker limit", () => {
+  render(
+    <OperationsPipelinePanel
+      locale="en"
+      pipeline={{
+        status: "ready",
+        pools: [
+          { name: "matching-local", busy: 5, limit: 4, ready: 2, running: [] },
+        ],
+      }}
+    />,
+  );
+  const row = screen.getByRole("row", { name: /^Local matching/ });
+  expect(row).toHaveTextContent("5 claimed · limit 4");
+  expect(row).toHaveTextContent("2 ready");
 });
 
 it("groups repeat deliveries that have no operation identity", () => {
@@ -109,8 +126,8 @@ it("groups repeat deliveries that have no operation identity", () => {
       }}
     />,
   );
-  const queue = screen.getByRole("list", { name: "Queues" });
-  expect(queue).toHaveTextContent("3 running");
+  const queue = screen.getByRole("table", { name: "Queues" });
+  expect(queue).toHaveTextContent("3 / 4 busy");
   expect(queue).toHaveTextContent("2 running");
   expect(within(queue).getAllByText("Source analysis")).toHaveLength(3);
   expect(queue).toHaveTextContent(`Operation ${operationId}`);
@@ -126,4 +143,45 @@ it("uses Russian product copy for headings, waits and runs", () => {
   expect(within(region).getByText("Прогоны сканирования")).toBeVisible();
   expect(within(region).getByText("Выполняется")).toBeVisible();
   expect(within(region).getByText("18 в ожидании")).toBeVisible();
+});
+
+it("only shows contract queues, including furnished provider limits", () => {
+  render(
+    <OperationsPipelinePanel
+      locale="en"
+      pipeline={{
+        status: "ready",
+        pools: [
+          { name: "provider-lrclib", busy: 1, limit: 1, ready: 2, running: [] },
+          {
+            name: "provider-cover-art-archive",
+            busy: 0,
+            limit: 1,
+            ready: 0,
+            running: [],
+          },
+          {
+            name: "pipeline-dispatch",
+            busy: 0,
+            limit: 99,
+            ready: 0,
+            running: [],
+          },
+          {
+            name: "unknown-technical",
+            busy: 0,
+            limit: 99,
+            ready: 0,
+            running: [],
+          },
+        ],
+      }}
+    />,
+  );
+  const table = screen.getByRole("table", { name: "Queues" });
+  expect(table).toHaveTextContent("LRCLIB requests");
+  expect(table).toHaveTextContent("1 / 1 busy");
+  expect(table).toHaveTextContent("Cover Art Archive requests");
+  expect(table).not.toHaveTextContent("pipeline-dispatch");
+  expect(table).not.toHaveTextContent("unknown-technical");
 });

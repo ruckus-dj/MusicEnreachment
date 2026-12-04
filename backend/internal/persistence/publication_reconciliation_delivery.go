@@ -75,25 +75,25 @@ type publicationReconciliationJob struct {
 	Args    json.RawMessage `bun:"args"`
 }
 
-// DispatchPendingPublicationReconciliations handles a bounded batch. Existing
-// requests are the only source of work: this never discovers local releases.
-// Each position has its own transaction and locks request -> event -> old job
-// -> operation. A busy dispatched event keeps its coalesced successor pending.
+// DispatchPendingPublicationReconciliations catches up existing requests in bounded pages.
 func (repository *SetupManagerRepository) DispatchPendingPublicationReconciliations(ctx context.Context, client RiverInserter) (int, error) {
 	if client == nil {
 		return 0, fmt.Errorf("dispatch publication reconciliations: River client is required")
 	}
-	if err := repository.wakeSettledPublicationReconciliations(ctx); err != nil {
-		return 0, err
-	}
-	var candidates []struct {
-		Epoch    uuid.UUID `bun:"output_epoch"`
-		Position uuid.UUID `bun:"position_id"`
-	}
-	if err := repository.db.NewRaw(`SELECT r.output_epoch,r.position_id
+	dispatched := 0
+	cursor := uuid.Nil
+	for {
+		var candidates []struct {
+			Epoch    uuid.UUID `bun:"output_epoch"`
+			Position uuid.UUID `bun:"position_id"`
+		}
+		if err := repository.db.NewRaw(`SELECT r.output_epoch,r.position_id
 		FROM publication_reconciliation_request r
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=r.output_epoch
-		WHERE EXISTS (SELECT 1 FROM publication_reconciliation_event e
+		WHERE r.position_id > ? AND ((r.parked_reason=? AND r.evaluated_generation>=r.requested_generation
+        AND EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id)
+        AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)) OR
+        (EXISTS (SELECT 1 FROM publication_reconciliation_event e
 			LEFT JOIN river_job j ON j.id=e.registered_job_id
 			WHERE e.output_epoch=r.output_epoch AND e.position_id=r.position_id
 			AND (e.state='pending' OR (e.state='dispatched' AND (j.id IS NULL OR j.state IN ('cancelled','discarded','completed')))))
@@ -101,140 +101,178 @@ func (repository *SetupManagerRepository) DispatchPendingPublicationReconciliati
 			JOIN river_job active_job ON active_job.id=active.registered_job_id
 			WHERE active.output_epoch=r.output_epoch AND active.position_id=r.position_id
 			AND active.state='dispatched' AND active_job.state NOT IN ('cancelled','discarded','completed'))
-		AND NOT (r.parked_reason IS NOT NULL AND r.evaluated_generation >= r.requested_generation)
-		ORDER BY r.position_id LIMIT 64`).Scan(ctx, &candidates); err != nil {
-		return 0, fmt.Errorf("select publication reconciliation dispatch batch: %w", err)
+		AND NOT (r.parked_reason IS NOT NULL AND r.evaluated_generation >= r.requested_generation)))
+		ORDER BY r.position_id LIMIT 64`, cursor, PublicationReconciliationBusyAttemptReason).Scan(ctx, &candidates); err != nil {
+			return dispatched, fmt.Errorf("select publication reconciliation dispatch batch: %w", err)
+		}
+		for _, candidate := range candidates {
+			changed, err := repository.DispatchPublicationReconciliationPosition(ctx, candidate.Epoch, candidate.Position, client)
+			if err != nil {
+				return dispatched, err
+			}
+			if changed {
+				dispatched++
+			}
+			cursor = candidate.Position
+		}
+		if len(candidates) < 64 {
+			return dispatched, nil
+		}
 	}
-	dispatched := 0
-	for _, candidate := range candidates {
-		changed := false
-		err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			current, err := lockPublicationReconciliationRequest(ctx, tx, candidate.Epoch, candidate.Position)
-			if err != nil || !current {
+}
+
+// DispatchPublicationReconciliationPosition dispatches only the requested position.
+func (repository *SetupManagerRepository) DispatchPublicationReconciliationPosition(ctx context.Context, epoch, position uuid.UUID, client RiverInserter) (bool, error) {
+	return repository.dispatchPublicationReconciliationPosition(ctx, epoch, position, client, 0)
+}
+
+// RecoverTerminalPublicationReconciliationJob settles the event still owned by
+// jobID, then dispatches any newer pending event for the same position.
+func (repository *SetupManagerRepository) RecoverTerminalPublicationReconciliationJob(ctx context.Context, jobID int64, client RiverInserter) (bool, error) {
+	if jobID <= 0 || client == nil {
+		return false, fmt.Errorf("recover terminal publication reconciliation: job and client are required")
+	}
+	var identity struct {
+		Epoch    uuid.UUID `bun:"output_epoch"`
+		Position uuid.UUID `bun:"position_id"`
+	}
+	err := repository.db.NewRaw(`SELECT output_epoch,position_id FROM publication_reconciliation_event WHERE registered_job_id=? AND state='dispatched'`, jobID).Scan(ctx, &identity)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("find terminal publication reconciliation: %w", err)
+	}
+	return repository.dispatchPublicationReconciliationPosition(ctx, identity.Epoch, identity.Position, client, jobID)
+}
+
+func (repository *SetupManagerRepository) dispatchPublicationReconciliationPosition(ctx context.Context, epoch, position uuid.UUID, client RiverInserter, expectedJobID int64) (bool, error) {
+	if client == nil || epoch == uuid.Nil || position == uuid.Nil {
+		return false, fmt.Errorf("dispatch publication reconciliation: client, epoch, and position are required")
+	}
+	changed := false
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		current, err := lockPublicationReconciliationRequest(ctx, tx, epoch, position)
+		if err != nil || !current {
+			return err
+		}
+		if expectedJobID == 0 {
+			if err := repository.wakeSettledPublicationReconciliationWith(ctx, tx, epoch, position); err != nil {
 				return err
 			}
-			var parked bool
-			if err := tx.NewRaw(`SELECT parked_reason IS NOT NULL AND evaluated_generation>=requested_generation FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`, candidate.Epoch, candidate.Position).Scan(ctx, &parked); err != nil {
-				return fmt.Errorf("recheck publication reconciliation parking: %w", err)
+		}
+		var parked bool
+		if err := tx.NewRaw(`SELECT parked_reason IS NOT NULL AND evaluated_generation>=requested_generation FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`, epoch, position).Scan(ctx, &parked); err != nil {
+			return fmt.Errorf("recheck publication reconciliation parking: %w", err)
+		}
+		if parked {
+			return nil
+		}
+		var events []publicationReconciliationEvent
+		if err := tx.NewRaw(`SELECT * FROM publication_reconciliation_event
+		WHERE output_epoch=? AND position_id=? AND state IN ('pending','dispatched')
+		ORDER BY CASE state WHEN 'dispatched' THEN 0 ELSE 1 END,created_at,id FOR UPDATE`, epoch, position).Scan(ctx, &events); err != nil {
+			return fmt.Errorf("lock publication reconciliation events: %w", err)
+		}
+		if len(events) == 0 {
+			return nil
+		}
+		event := events[0]
+		if expectedJobID != 0 && (event.State != "dispatched" || event.RegisteredJobID == nil || *event.RegisteredJobID != expectedJobID) {
+			return nil
+		}
+		if event.State == "dispatched" {
+			if event.RegisteredJobID == nil {
+				return fmt.Errorf("dispatched publication reconciliation has no registered job")
 			}
-			if parked {
-				return nil
-			}
-			var events []publicationReconciliationEvent
-			if err := tx.NewRaw(`SELECT * FROM publication_reconciliation_event
-				WHERE output_epoch=? AND position_id=? AND state IN ('pending','dispatched')
-				ORDER BY CASE state WHEN 'dispatched' THEN 0 ELSE 1 END,created_at,id FOR UPDATE`, candidate.Epoch, candidate.Position).Scan(ctx, &events); err != nil {
-				return fmt.Errorf("lock publication reconciliation events: %w", err)
-			}
-			if len(events) == 0 {
-				return nil
-			}
-			event := events[0]
-			if event.State == "dispatched" {
-				if event.RegisteredJobID == nil {
-					return fmt.Errorf("dispatched publication reconciliation has no registered job")
-				}
-				job, err := lockPublicationReconciliationJob(ctx, tx, *event.RegisteredJobID)
-				if err != nil {
-					return err
-				}
-				if job != nil && job.State != "cancelled" && job.State != "discarded" && job.State != "completed" {
-					return nil
-				}
-			}
-			op, err := repository.GetOperationForUpdate(ctx, tx, event.OperationID)
+			job, err := lockPublicationReconciliationJob(ctx, tx, *event.RegisteredJobID)
 			if err != nil {
 				return err
 			}
-			var held bool
+			if job != nil && job.State != "cancelled" && job.State != "discarded" && job.State != "completed" {
+				return nil
+			}
+		}
+		op, err := repository.GetOperationForUpdate(ctx, tx, event.OperationID)
+		if err != nil {
+			return err
+		}
+		var held bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM operation_tool_read_hold WHERE operation_id=?)`, event.OperationID).Scan(ctx, &held); err != nil {
+			return err
+		}
+		if held {
+			return nil
+		}
+		if event.State == "dispatched" {
+			if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event SET state='completed',completed_at=now(),delivery_claimed=false,claim_token=NULL WHERE id=?`, event.ID).Exec(ctx); err != nil {
+				return fmt.Errorf("settle terminal publication reconciliation event: %w", err)
+			}
+			if _, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='failed',safe_error='publication reconciliation delivery failed; manual intervention required',finished_at=now(),updated_at=now() WHERE id=?`, event.OperationID).Exec(ctx); err != nil {
+				return fmt.Errorf("fail terminal publication reconciliation operation: %w", err)
+			}
+			changed = true
+			if len(events) == 1 {
+				return nil
+			}
+			event = events[1]
+			op, err = repository.GetOperationForUpdate(ctx, tx, event.OperationID)
+			if err != nil {
+				return err
+			}
 			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM operation_tool_read_hold WHERE operation_id=?)`, event.OperationID).Scan(ctx, &held); err != nil {
 				return err
 			}
 			if held {
 				return nil
 			}
-			if op.Kind != PublicationReconciliationOperationKind || (op.State != "queued" && op.State != "running" && op.State != "failed") {
-				return fmt.Errorf("publication reconciliation operation is not dispatchable")
-			}
-			inserted, err := client.InsertTx(ctx, tx.Tx, PublicationReconciliationJobArgs{OperationID: event.OperationID}, nil)
-			if err != nil {
-				return fmt.Errorf("enqueue publication reconciliation: %w", err)
-			}
-			if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
-				return fmt.Errorf("enqueue publication reconciliation returned no job identity")
-			}
-			if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event SET state='dispatched',registered_job_id=?,
-				delivery_epoch=delivery_epoch+1,highest_delivery_attempt=0,delivery_claimed=false,claim_token=NULL WHERE id=?`, inserted.Job.ID, event.ID).Exec(ctx); err != nil {
-				return fmt.Errorf("register publication reconciliation job: %w", err)
-			}
-			if _, err := tx.NewRaw(`UPDATE operation SET river_job_id=?,state='queued',stage='queued',safe_error=NULL,
-				started_at=NULL,finished_at=NULL,updated_at=now(),attempt=attempt+CASE WHEN state='failed' THEN 1 ELSE 0 END WHERE id=?`, inserted.Job.ID, event.OperationID).Exec(ctx); err != nil {
-				return fmt.Errorf("register publication reconciliation operation: %w", err)
-			}
-			changed = true
-			return nil
-		})
+		}
+		if op.Kind != PublicationReconciliationOperationKind || (op.State != "queued" && op.State != "running" && op.State != "failed") {
+			return fmt.Errorf("publication reconciliation operation is not dispatchable")
+		}
+		inserted, err := client.InsertTx(ctx, tx.Tx, PublicationReconciliationJobArgs{OperationID: event.OperationID}, nil)
 		if err != nil {
-			return dispatched, err
+			return fmt.Errorf("enqueue publication reconciliation: %w", err)
 		}
-		if changed {
-			dispatched++
+		if inserted == nil || inserted.Job == nil || inserted.Job.ID <= 0 {
+			return fmt.Errorf("enqueue publication reconciliation returned no job identity")
 		}
-	}
-	return dispatched, nil
+		if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event SET state='dispatched',registered_job_id=?,
+		delivery_epoch=delivery_epoch+1,highest_delivery_attempt=0,delivery_claimed=false,claim_token=NULL WHERE id=?`, inserted.Job.ID, event.ID).Exec(ctx); err != nil {
+			return fmt.Errorf("register publication reconciliation job: %w", err)
+		}
+		if _, err := tx.NewRaw(`UPDATE operation SET river_job_id=?,state='queued',stage='queued',safe_error=NULL,
+		started_at=NULL,finished_at=NULL,updated_at=now(),attempt=attempt+CASE WHEN state='failed' THEN 1 ELSE 0 END WHERE id=?`, inserted.Job.ID, event.OperationID).Exec(ctx); err != nil {
+			return fmt.Errorf("register publication reconciliation operation: %w", err)
+		}
+		changed = true
+		return nil
+	})
+	return changed && err == nil, err
 }
 
-// wakeSettledPublicationReconciliations repairs only already-requested busy
-// obligations. It never discovers positions. The request-row lock protects the
-// decision and successor generation; the shared output gate fences output reset,
-// not concurrent settlement. The attempt check deliberately remains non-locking.
-func (repository *SetupManagerRepository) wakeSettledPublicationReconciliations(ctx context.Context) error {
-	var candidates []struct {
-		Epoch    uuid.UUID `bun:"output_epoch"`
-		Position uuid.UUID `bun:"position_id"`
+// wakeSettledPublicationReconciliationWith requires the request lock.
+func (repository *SetupManagerRepository) wakeSettledPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID) error {
+	var eligible bool
+	if err := tx.NewRaw(`SELECT COALESCE(r.parked_reason=?, false) AND r.evaluated_generation>=r.requested_generation
+   AND EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id)
+   AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)
+   FROM publication_reconciliation_request r WHERE r.output_epoch=? AND r.position_id=?`,
+		PublicationReconciliationBusyAttemptReason, epoch, position).Scan(ctx, &eligible); err != nil {
+		return fmt.Errorf("recheck settled busy publication reconciliation: %w", err)
 	}
-	if err := repository.db.NewRaw(`SELECT r.output_epoch,r.position_id
-		FROM publication_reconciliation_request r
-		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=r.output_epoch
-		WHERE r.parked_reason=? AND r.evaluated_generation>=r.requested_generation
-		AND EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope d
-			WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id)
-		AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)
-		ORDER BY r.position_id LIMIT 64`, PublicationReconciliationBusyAttemptReason).Scan(ctx, &candidates); err != nil {
-		return fmt.Errorf("select settled busy publication reconciliations: %w", err)
+	if !eligible {
+		return nil
 	}
-	for _, candidate := range candidates {
-		err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			current, err := lockPublicationReconciliationRequest(ctx, tx, candidate.Epoch, candidate.Position)
-			if err != nil || !current {
-				return err
-			}
-			var eligible bool
-			if err := tx.NewRaw(`SELECT r.parked_reason=? AND r.evaluated_generation>=r.requested_generation
-				AND EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id)
-				AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)
-				FROM publication_reconciliation_request r WHERE r.output_epoch=? AND r.position_id=?`,
-				PublicationReconciliationBusyAttemptReason, candidate.Epoch, candidate.Position).Scan(ctx, &eligible); err != nil {
-				return fmt.Errorf("recheck settled busy publication reconciliation: %w", err)
-			}
-			if !eligible {
-				return nil
-			}
-			var scopes []string
-			if err := tx.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? ORDER BY scope`, candidate.Epoch, candidate.Position).Scan(ctx, &scopes); err != nil {
-				return fmt.Errorf("read settled busy reconciliation scopes: %w", err)
-			}
-			if len(scopes) == 0 {
-				return nil
-			}
-			if err := repository.RequestPublicationReconciliationWith(ctx, tx, candidate.Epoch, []uuid.UUID{candidate.Position}, scopes); err != nil {
-				return fmt.Errorf("wake settled busy publication reconciliation: %w", err)
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
+	var scopes []string
+	if err := tx.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? ORDER BY scope`, epoch, position).Scan(ctx, &scopes); err != nil {
+		return fmt.Errorf("read settled busy reconciliation scopes: %w", err)
+	}
+	if len(scopes) == 0 {
+		return nil
+	}
+	if err := repository.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, scopes); err != nil {
+		return fmt.Errorf("wake settled busy publication reconciliation: %w", err)
 	}
 	return nil
 }
@@ -403,6 +441,9 @@ func (repository *SetupManagerRepository) parkPublicationReconciliationDeliveryW
 	if _, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='waiting',safe_error=?,finished_at=now(),updated_at=now() WHERE id=?`, reason, guard.OperationID).Exec(ctx); err != nil {
 		return false, err
 	}
+	if err := NotifyPublicationReconciliationPosition(ctx, tx, guard.OutputEpoch, guard.PositionID); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -479,6 +520,9 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationDe
 		return false, err
 	}
 	if _, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage='completed',safe_error=NULL,finished_at=now(),updated_at=now() WHERE id=?`, guard.OperationID).Exec(ctx); err != nil {
+		return false, err
+	}
+	if err := NotifyPublicationReconciliationPosition(ctx, tx, guard.OutputEpoch, guard.PositionID); err != nil {
 		return false, err
 	}
 	return true, nil

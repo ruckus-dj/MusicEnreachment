@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,7 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 	release := make(chan struct{})
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, &pipelineQueueProbe[service.ScanSourceJobArgs]{started: started, release: release})
-		river.AddWorker(workers, &pipelineQueueProbe[SourceAnalysisPendingDispatchArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[persistence.SourceAnalysisRootWakeArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[service.SourceAnalysisJobArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[persistence.IncomingMatchingReconcileJobArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[persistence.PublicationAutoAlbumArgs]{started: started, release: release})
@@ -35,9 +36,8 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 		river.AddWorker(workers, &pipelineQueueProbe[service.OperationJobArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[service.ProviderFetchOperationArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[CleanupArgs]{started: started, release: release})
-		river.AddWorker(workers, &pipelineQueueProbe[ArtistMatchingReviewRefreshArgs]{started: started, release: release})
-		river.AddWorker(workers, &pipelineQueueProbe[MatchingLocalRecheckArgs]{started: started, release: release})
-	}, NewCleanupPeriodicJob(), NewArtistMatchingReviewRefreshPeriodicJob(), NewMatchingLocalRecheckPeriodicJob())
+		river.AddWorker(workers, &pipelineQueueProbe[persistence.MatchingLocalRecheckDueArgs]{started: started, release: release})
+	}, NewCleanupPeriodicJob())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 		queue   string
 	}{
 		{args: service.ScanSourceJobArgs{OperationID: uuid.New()}, queue: service.SourceScanQueue},
-		{args: SourceAnalysisPendingDispatchArgs{}, queue: PipelineDispatchQueue},
+		{args: persistence.SourceAnalysisRootWakeArgs{RootID: uuid.New()}, queue: PipelineDispatchQueue},
 		{
 			args:    service.SourceAnalysisJobArgs{OperationID: uuid.New()},
 			options: &river.InsertOpts{Queue: service.SourceAnalysisQueue},
@@ -68,12 +68,8 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 			queue:   publication.PreparationQueue,
 		},
 		{args: service.OperationJobArgs{OperationID: uuid.New()}, queue: service.ToolsOperationQueue},
-		{args: service.ProviderFetchOperationArgs{OperationID: uuid.New()}, queue: service.ProviderFetchQueue},
-		{
-			args:    service.ProviderFetchOperationArgs{OperationID: uuid.New()},
-			options: &river.InsertOpts{Queue: service.MusicBrainzSelfHostedFetchQueue},
-			queue:   service.MusicBrainzSelfHostedFetchQueue,
-		},
+		{args: service.ProviderFetchOperationArgs{OperationID: uuid.New()}, queue: persistence.MusicBrainzFetchQueue},
+		{args: persistence.MatchingLocalRecheckDueArgs{RecheckID: uuid.New(), DueAt: time.Now().Add(-time.Second)}, queue: MatchingLocalRecheckQueue},
 		{
 			args:    service.ProviderFetchOperationArgs{OperationID: uuid.New()},
 			options: &river.InsertOpts{Queue: service.AcoustIDFetchQueue},
@@ -92,7 +88,7 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 		queued[inserted.Job.ID] = tt.queue
 	}
 	backlog, err := client.Insert(ctx, service.ProviderFetchOperationArgs{OperationID: uuid.New()}, &river.InsertOpts{
-		Queue: service.ProviderFetchQueue, Priority: 4,
+		Queue: persistence.MusicBrainzFetchQueue, Priority: 4,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -104,9 +100,7 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 	defer stopRiverClient(t, client)
 	defer close(release)
 	periodic := map[string]string{
-		(CleanupArgs{}).Kind():                     persistence.MaintenanceQueue,
-		(ArtistMatchingReviewRefreshArgs{}).Kind(): MatchingReviewQueue,
-		(MatchingLocalRecheckArgs{}).Kind():        MatchingLocalRecheckQueue,
+		(CleanupArgs{}).Kind(): persistence.MaintenanceQueue,
 	}
 	// All lanes must start before any lane can finish.
 	for len(queued)+len(periodic) > 0 {
@@ -202,7 +196,7 @@ func TestAutomaticAlbumRetryYieldsToReadyWork(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	first, second := uuid.New(), uuid.New()
-	albums := &serialAlbumFixture{first: first, attempts: make(chan uuid.UUID, 3)}
+	albums := &retryAlbumFixture{first: first, attempts: make(chan uuid.UUID, 3)}
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, NewPublicationAutoAlbumWorker(albums, albums))
 	})
@@ -220,36 +214,42 @@ func TestAutomaticAlbumRetryYieldsToReadyWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stopRiverClient(t, client)
-	for _, want := range []uuid.UUID{first, second, first} {
+	want := map[uuid.UUID]bool{first: true, second: true}
+	for i := range 3 {
 		select {
 		case got := <-albums.attempts:
-			if got != want {
-				t.Fatalf("admission attempt = %s, want %s", got, want)
+			if i == 2 {
+				if got != first {
+					t.Fatalf("retried album = %s, want %s", got, first)
+				}
+			} else if !want[got] {
+				t.Fatalf("initial admission %d unexpectedly repeated album %s", i+1, got)
+			} else {
+				delete(want, got)
 			}
 		case <-ctx.Done():
-			t.Fatalf("album %s never reached admission: %v", want, ctx.Err())
+			t.Fatalf("admission attempt %d did not arrive: %v", i+1, ctx.Err())
 		}
 	}
 }
 
-type serialAlbumFixture struct {
+type retryAlbumFixture struct {
 	first    uuid.UUID
-	failed   bool
+	failed   atomic.Bool
 	attempts chan uuid.UUID
 }
 
-func (*serialAlbumFixture) ReadPublicationAutoAlbumDelivery(_ context.Context, id, delivery uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error) {
+func (*retryAlbumFixture) ReadPublicationAutoAlbumDelivery(_ context.Context, id, delivery uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error) {
 	return &persistence.PublicationAutoAlbumRequest{ApplyOperationID: id, Delivery: delivery}, nil
 }
 
-func (*serialAlbumFixture) CompletePublicationAutoAlbumDelivery(context.Context, uuid.UUID, uuid.UUID, bool) error {
+func (*retryAlbumFixture) CompletePublicationAutoAlbumDelivery(context.Context, uuid.UUID, uuid.UUID, bool) error {
 	return nil
 }
 
-func (fixture *serialAlbumFixture) AdmitAutomaticAlbum(_ context.Context, request persistence.PublicationAutoAlbumRequest) error {
+func (fixture *retryAlbumFixture) AdmitAutomaticAlbum(_ context.Context, request persistence.PublicationAutoAlbumRequest) error {
 	fixture.attempts <- request.ApplyOperationID
-	if request.ApplyOperationID == fixture.first && !fixture.failed {
-		fixture.failed = true
+	if request.ApplyOperationID == fixture.first && fixture.failed.CompareAndSwap(false, true) {
 		return errors.New("temporary test error")
 	}
 	return nil

@@ -155,6 +155,11 @@ type workRiverClient interface {
 	RiverBatchInserter
 }
 
+// RiverRetrier re-arms an existing River delivery in the caller's transaction.
+type RiverRetrier interface {
+	JobRetryTx(context.Context, *sql.Tx, int64) (*rivertype.JobRow, error)
+}
+
 // WorkEnqueuer is the application insertion boundary. The checks run on the
 // same transaction as the River insert and any owning workflow changes.
 // Idle River periodic ticks deliberately do not use this enqueuer.
@@ -168,10 +173,28 @@ func NewWorkEnqueuer(db *sql.DB, client workRiverClient) *WorkEnqueuer {
 }
 
 func (e *WorkEnqueuer) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	// These are durable dispatch requests, not tool work. Their consumers must
+	// still pass normal admission before creating concrete work. They must be
+	// insertable even while an installation owns or is acquiring the gate.
+	switch args.(type) {
+	case SourceAnalysisRootWakeArgs, PublicationSourceCleanupRequestArgs:
+	default:
+		if err := admitWorkDuringToolInstallation(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	return e.client.InsertTx(ctx, tx, args, opts)
+}
+
+func (e *WorkEnqueuer) JobRetryTx(ctx context.Context, tx *sql.Tx, id int64) (*rivertype.JobRow, error) {
 	if err := admitWorkDuringToolInstallation(ctx, tx); err != nil {
 		return nil, err
 	}
-	return e.client.InsertTx(ctx, tx, args, opts)
+	client, ok := e.client.(RiverRetrier)
+	if !ok {
+		return nil, fmt.Errorf("retry River job: transactional retry is unavailable")
+	}
+	return client.JobRetryTx(ctx, tx, id)
 }
 
 func (e *WorkEnqueuer) InsertManyTx(ctx context.Context, tx *sql.Tx, params []river.InsertManyParams) ([]*rivertype.JobInsertResult, error) {

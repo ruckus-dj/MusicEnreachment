@@ -1141,17 +1141,42 @@ $$;
 CREATE FUNCTION public.guard_publication_reconciliation_event_update() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
+DECLARE
+    retry_allowed boolean := false;
 BEGIN
     IF NEW.id IS DISTINCT FROM OLD.id OR NEW.operation_id IS DISTINCT FROM OLD.operation_id
        OR NEW.output_epoch IS DISTINCT FROM OLD.output_epoch OR NEW.position_id IS DISTINCT FROM OLD.position_id THEN
         RAISE EXCEPTION 'publication reconciliation event identity is immutable' USING ERRCODE='23514';
+    END IF;
+    IF OLD.state = 'completed' AND NEW.state = 'dispatched'
+       AND NEW.registered_job_id IS NOT DISTINCT FROM OLD.registered_job_id
+       AND NEW.delivery_epoch = OLD.delivery_epoch + 1
+       AND NEW.highest_delivery_attempt = 0 AND NOT NEW.delivery_claimed
+       AND NEW.claim_token IS NULL AND NEW.completed_at IS NULL THEN
+        SELECT EXISTS (
+            SELECT 1 FROM public.operation o
+            JOIN public.publication_reconciliation_request r
+              ON r.output_epoch=OLD.output_epoch AND r.position_id=OLD.position_id
+            JOIN public.publication_namespace_state n ON n.singleton AND n.output_epoch=r.output_epoch
+            JOIN public.river_job j ON j.id=OLD.registered_job_id
+            WHERE o.id=OLD.operation_id AND o.kind='publication_reconcile_v1'
+              AND o.state='failed' AND o.stage='failed'
+              AND o.safe_error='publication reconciliation delivery failed; manual intervention required'
+              AND o.river_job_id=j.id AND j.state='available' AND j.kind='publication_reconcile_v1'
+              AND j.args->>'operation_id'=OLD.operation_id::text
+              AND r.requested_generation=OLD.observed_generation
+              AND NOT EXISTS (SELECT 1 FROM public.operation_tool_read_hold h WHERE h.operation_id=o.id)
+              AND NOT EXISTS (SELECT 1 FROM public.publication_reconciliation_event e
+                  WHERE e.output_epoch=OLD.output_epoch AND e.position_id=OLD.position_id
+                    AND e.id<>OLD.id AND e.state IN ('pending','dispatched'))
+        ) INTO retry_allowed;
     END IF;
     IF (OLD.state <> 'pending' AND NEW.observed_generation IS DISTINCT FROM OLD.observed_generation)
        OR NEW.observed_generation < OLD.observed_generation
        OR NEW.delivery_epoch < OLD.delivery_epoch
        OR (NEW.delivery_epoch=OLD.delivery_epoch AND NEW.highest_delivery_attempt < OLD.highest_delivery_attempt)
        OR (OLD.state <> 'pending' AND NEW.registered_job_id IS DISTINCT FROM OLD.registered_job_id AND NEW.delivery_epoch<=OLD.delivery_epoch)
-       OR (OLD.state IN ('completed','cancelled') AND NEW.state IS DISTINCT FROM OLD.state) THEN
+       OR (OLD.state IN ('completed','cancelled') AND NEW.state IS DISTINCT FROM OLD.state AND NOT retry_allowed) THEN
         RAISE EXCEPTION 'publication reconciliation event frontier cannot move backwards' USING ERRCODE='23514';
     END IF;
     RETURN NEW;

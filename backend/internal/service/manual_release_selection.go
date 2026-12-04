@@ -34,7 +34,7 @@ func (s *ManualReleaseSelectionService) Start(ctx context.Context, groupID, requ
 	if s == nil || s.repository == nil || s.groups == nil || s.providers == nil || s.river == nil || groupID == uuid.Nil || requestID == uuid.Nil || releaseMBID == uuid.Nil || expectedGroupRevision == "" || expectedEvaluationRevision != nil && *expectedEvaluationRevision == "" {
 		return nil, fmt.Errorf("%w: group, revisions, request, and release are required", ErrManualReleaseSelectionInvalid)
 	}
-	snapshot, err := s.groups.Snapshot(ctx)
+	snapshot, err := s.groups.snapshot(ctx, false)
 	if err != nil {
 		return nil, fmt.Errorf("read current incoming group snapshot: %w", err)
 	}

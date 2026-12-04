@@ -106,11 +106,14 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		for _, candidate := range candidates {
 			candidateByPath[candidate.RelativePath] = candidate
 		}
+		rootChanged := root.InventoryPath == nil || root.Stale() || root.Status != SourceRootStatusAvailable
+		inventoryChanged := rootChanged || len(candidates) != len(oldLocations)
 		missingObservedVariantIDs := make([]uuid.UUID, 0)
 		for _, location := range oldLocations {
 			candidate, seen := candidateByPath[location.RelativePath]
 			if !seen || root.Stale() || candidate.SizeBytes != location.SizeBytes ||
 				!sourceAnalysisMtime(candidate.Mtime).Equal(sourceAnalysisMtime(location.Mtime)) {
+				inventoryChanged = true
 				if err := recordScanPipelineAffectedLocation(ctx, tx, operation, location); err != nil {
 					return err
 				}
@@ -172,6 +175,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			if workErr != nil && workErr != sql.ErrNoRows {
 				return fmt.Errorf("apply source enumeration: read current work: %w", workErr)
 			}
+			inventoryChanged = true
 			work := SourceAnalysisWork{ID: uuid.New(), LocationID: locationID, SourceRootID: root.ID,
 				ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath, RelativePath: candidate.RelativePath,
 				SizeBytes: candidate.SizeBytes, Mtime: sourceAnalysisMtime(candidate.Mtime), SHA256Enabled: apply.SHA256Enabled,
@@ -211,10 +215,22 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			Where("id=?", root.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source enumeration: update root inventory: %w", err)
 		}
-		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
-			return fmt.Errorf("apply source enumeration: %w", err)
+		groupingPending := inventoryChanged
+		if inventoryChanged {
+			if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
+				return fmt.Errorf("apply source enumeration: %w", err)
+			}
+		} else {
+			// Share an outstanding refresh without advancing its revision. Take
+			// the same lock as the changed-inventory path before linking the scan.
+			if err := tx.NewRaw(`SELECT needs_refresh FROM incoming_grouping_state WHERE singleton FOR UPDATE`).Scan(ctx, &groupingPending); err != nil {
+				return fmt.Errorf("apply source enumeration: lock grouping state: %w", err)
+			}
+			if err := requestRotatedScanMatching(ctx, tx, operation, root.ID, generation); err != nil {
+				return fmt.Errorf("apply source enumeration: %w", err)
+			}
 		}
-		return recordScanPipelineInventory(ctx, tx, operation, root.ID, generation)
+		return recordScanPipelineInventory(ctx, tx, operation, root.ID, generation, inventoryChanged, groupingPending)
 	})
 }
 

@@ -113,3 +113,126 @@ func TestPublicationPreparedCandidateInputsDigestCanonicalizesJSONBReadbacks(t *
 		t.Fatalf("nil attempt digest = %q, want empty", got)
 	}
 }
+
+func TestSamePublicationPreparedResultRequiresCandidateMTime(t *testing.T) {
+	prepared := validPreparedCandidateForTest().Result
+	actual := prepared
+	if !samePublicationPreparedResult(prepared, actual) {
+		t.Fatal("identical prepared result was rejected")
+	}
+	changed := *prepared.InstalledOwnership.Identity.MTime + 1
+	actual.InstalledOwnership.Identity.MTime = &changed
+	if samePublicationPreparedResult(prepared, actual) {
+		t.Fatal("changed candidate mtime was accepted")
+	}
+	actual.InstalledOwnership.Identity.MTime = nil
+	if samePublicationPreparedResult(prepared, actual) {
+		t.Fatal("missing candidate mtime was accepted")
+	}
+}
+
+func TestPublicationPreparedCandidateInputsDigestBindsUpgradeCurrent(t *testing.T) {
+	attempt := &TrackPublicationAttempt{
+		FrozenInputs: json.RawMessage(`{"audio_upgrade":{"current":{"generation":"old","relative_path":"old.flac","ownership":{"size_bytes":10,"mtime":20,"sha256":"old"},"tags":{"TITLE":["old"]}}}}`),
+	}
+	digest := PublicationPreparedCandidateInputsDigest(attempt)
+	for _, current := range []string{
+		`{"generation":"new","relative_path":"old.flac","ownership":{"size_bytes":10,"mtime":20,"sha256":"old"},"tags":{"TITLE":["old"]}}`,
+		`{"generation":"old","relative_path":"new.flac","ownership":{"size_bytes":10,"mtime":20,"sha256":"old"},"tags":{"TITLE":["old"]}}`,
+		`{"generation":"old","relative_path":"old.flac","ownership":{"size_bytes":11,"mtime":20,"sha256":"old"},"tags":{"TITLE":["old"]}}`,
+		`{"generation":"old","relative_path":"old.flac","ownership":{"size_bytes":10,"mtime":21,"sha256":"old"},"tags":{"TITLE":["old"]}}`,
+		`{"generation":"old","relative_path":"old.flac","ownership":{"size_bytes":10,"mtime":20,"sha256":"new"},"tags":{"TITLE":["old"]}}`,
+		`{"generation":"old","relative_path":"old.flac","ownership":{"size_bytes":10,"mtime":20,"sha256":"old"},"tags":{"TITLE":["new"]}}`,
+	} {
+		attempt.FrozenInputs = json.RawMessage(`{"audio_upgrade":{"current":` + current + `}}`)
+		if got := PublicationPreparedCandidateInputsDigest(attempt); got == digest {
+			t.Fatalf("changed current witness retained digest: %s", current)
+		}
+	}
+}
+
+func TestPreparedUpgradeResultSeparatesCleanupProof(t *testing.T) {
+	input := PublicationInputs{AudioUpgrade: &PublicationAudioUpgradeInput{}}
+	prepared := validPreparedCandidateForTest().Result
+	actual := prepared
+	actual.ObsoleteOutputCleanup = &ObsoletePublicationOutputCleanupAdmission{}
+	if err := validateUpgradeCandidateResult(input, prepared); err != nil {
+		t.Fatal(err)
+	}
+	if !samePreparedResultForInput(input, prepared, actual) {
+		t.Fatal("installer cleanup proof changed candidate projection")
+	}
+	if samePreparedResultForInput(PublicationInputs{}, prepared, actual) {
+		t.Fatal("first audio accepted installer-only evidence")
+	}
+	if err := validateUpgradeCandidateResult(input, actual); err == nil {
+		t.Fatal("persisted upgrade candidate accepted cleanup proof")
+	}
+	actual = prepared
+	actual.InitialLyrics = &PublicationInitialLyricsProjection{}
+	if err := validateUpgradeCandidateResult(input, actual); err == nil {
+		t.Fatal("persisted upgrade candidate accepted lyrics outcome")
+	}
+	if samePreparedResultForInput(input, prepared, actual) {
+		t.Fatal("upgrade accepted changed lyrics projection")
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func(*PublicationResult)
+	}{
+		{"absence", func(r *PublicationResult) { r.ObsoleteOutputAbsent = &PublicationObsoleteOutputAbsent{} }},
+		{"cover", func(r *PublicationResult) { r.CoverEmbedding = &PublicationCoverEmbeddingProjection{} }},
+		{"republish", func(r *PublicationResult) {
+			r.SourceRepublishOptionalResult = &PublicationSourceRepublishOptionalResult{}
+		}},
+		{"preserved audio", func(r *PublicationResult) { r.PreservedAudioSHA256 = strings.Repeat("a", 64) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := prepared
+			test.mutate(&result)
+			if err := validateUpgradeCandidateResult(input, result); err == nil {
+				t.Fatal("upgrade receipt accepted unrelated evidence")
+			}
+		})
+	}
+}
+
+func TestAudioUpgradeObservationEligibility(t *testing.T) {
+	input := publicationAudioUpgradeFixture(t)
+	input.AudioUpgrade.Current.AudioFacts.ChannelLayout = "stereo"
+	input.AudioUpgrade.Current.AudioFacts.SampleRate = intPointer(44100)
+	facts := input.AudioUpgrade.Current.AudioFacts
+	facts.BitDepth = intPointer(24)
+	facts.SampleRate = intPointer(48000)
+	observation := PublicationStageObservation{
+		ActualAudio:    mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: facts}),
+		ActualMetadata: mustPublicationJSON(PublicationCommitMetadata{Version: 1, Tags: input.DesiredTags}),
+		ActualAssets:   mustPublicationJSON(input.AudioUpgrade.Current.Assets),
+	}
+	if !audioUpgradeObservationEligible(input, observation) {
+		t.Fatal("strictly improved and preserved observation rejected")
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func(*PublicationStageObservation)
+	}{
+		{"tags", func(o *PublicationStageObservation) {
+			o.ActualMetadata = mustPublicationJSON(PublicationCommitMetadata{Version: 1, Tags: map[string][]string{"title": {"other"}}})
+		}},
+		{"assets", func(o *PublicationStageObservation) {
+			o.ActualAssets = mustPublicationJSON(PublicationAssetOutcomes{Version: 1})
+		}},
+		{"equal quality", func(o *PublicationStageObservation) {
+			o.ActualAudio = mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: input.AudioUpgrade.Current.AudioFacts})
+		}},
+		{"invalid audio", func(o *PublicationStageObservation) { o.ActualAudio = json.RawMessage(`{}`) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			changed := observation
+			test.mutate(&changed)
+			if audioUpgradeObservationEligible(input, changed) {
+				t.Fatal("ineligible observation accepted")
+			}
+		})
+	}
+}

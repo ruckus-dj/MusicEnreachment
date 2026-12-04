@@ -52,6 +52,100 @@ func testDo(t *testing.T, client *http.Client, ctx context.Context, path string)
 	return done
 }
 
+func TestPoolUsageAndObserver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(1, 0)
+		changes := make(chan struct{}, 20)
+		pool.SetChangeObserver(func() {
+			// Reading usage from the callback must not deadlock.
+			pool.Usage()
+			changes <- struct{}{}
+		})
+		check := func(busy, limit, waiting int) {
+			t.Helper()
+			b, l, w := pool.Usage()
+			if b != busy || l != limit || w != waiting {
+				t.Fatalf("Usage() = (%d, %d, %d), want (%d, %d, %d)", b, l, w, busy, limit, waiting)
+			}
+		}
+		drain := func() int {
+			count := len(changes)
+			for range count {
+				<-changes
+			}
+			return count
+		}
+		client := &http.Client{Transport: pool.Transport(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			return testResponse(request, io.NopCloser(strings.NewReader("body"))), nil
+		}))}
+		check(0, 1, 0)
+		held, err := client.Do(testRequest(t, context.Background(), "/held"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(1, 1, 0)
+		if drain() == 0 {
+			t.Fatal("acquisition did not notify observer")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := testDo(t, client, ctx, "/waiting")
+		synctest.Wait()
+		check(1, 1, 1)
+		if drain() == 0 {
+			t.Fatal("queueing did not notify observer")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled request: %v", err)
+		}
+		check(1, 1, 0)
+		if drain() == 0 {
+			t.Fatal("cancellation did not notify observer")
+		}
+		if _, err := io.ReadAll(held.Body); err != nil {
+			t.Fatal(err)
+		}
+		check(0, 1, 0)
+		if drain() != 1 {
+			t.Fatal("EOF should notify once")
+		}
+		_ = held.Body.Close()
+		if drain() != 0 {
+			t.Fatal("close after EOF notified again")
+		}
+		pool.SetLimit(2)
+		check(0, 2, 0)
+		if drain() != 1 {
+			t.Fatal("limit change should notify once")
+		}
+		pool.SetChangeObserver(nil)
+	})
+}
+
+func TestPoolObserverConcurrentReplacement(t *testing.T) {
+	pool := providerpool.New(1, 0)
+	client := &http.Client{Transport: pool.Transport(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return testResponse(request, io.NopCloser(strings.NewReader(""))), nil
+	}))}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			pool.SetChangeObserver(func() { pool.Usage() })
+			pool.SetChangeObserver(nil)
+		}
+	}()
+	for range 100 {
+		response, err := client.Do(testRequest(t, context.Background(), "/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = response.Body.Close()
+	}
+	wg.Wait()
+}
+
 func TestPoolLimitsConcurrentRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := providerpool.New(2, 0)

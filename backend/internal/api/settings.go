@@ -43,11 +43,12 @@ type UpdateMusicBrainzInput struct {
 }
 
 type UpdateMusicBrainzBody struct {
-	Mode                   *string                        `json:"mode,omitempty" enum:"public,self-hosted"`
-	BaseURL                *string                        `json:"base_url,omitempty" maxLength:"2048"`
-	SelfHostedThrottle     *bool                          `json:"self_hosted_throttle,omitempty"`
-	SelfHostedDelaySeconds *float64                       `json:"self_hosted_delay_seconds,omitempty" minimum:"0" maximum:"60"`
-	Expected               *UpdateMusicBrainzExpectedBody `json:"expected"`
+	Mode                   *string                            `json:"mode,omitempty" enum:"public,self-hosted"`
+	BaseURL                *string                            `json:"base_url,omitempty" maxLength:"2048"`
+	SelfHostedThrottle     *bool                              `json:"self_hosted_throttle,omitempty"`
+	SelfHostedDelaySeconds *float64                           `json:"self_hosted_delay_seconds,omitempty" minimum:"0" maximum:"60"`
+	Expected               *UpdateMusicBrainzExpectedBody     `json:"expected"`
+	BasicAuth              *settings.MusicBrainzBasicAuthEdit `json:"basic_auth,omitempty"`
 }
 
 type UpdateMusicBrainzExpectedBody struct {
@@ -55,6 +56,7 @@ type UpdateMusicBrainzExpectedBody struct {
 	BaseURL                *string  `json:"base_url,omitempty" maxLength:"2048"`
 	SelfHostedThrottle     *bool    `json:"self_hosted_throttle,omitempty"`
 	SelfHostedDelaySeconds *float64 `json:"self_hosted_delay_seconds,omitempty" minimum:"0" maximum:"60"`
+	ConfigurationIdentity  *string  `json:"configuration_identity,omitempty"`
 }
 
 type UpdateLRCLIBInput struct {
@@ -98,6 +100,21 @@ type SetGitHubTokenBody struct {
 
 type CheckSettingsMusicBrainzOutput struct {
 	Body CheckMusicBrainzBody `json:"body"`
+}
+
+type CheckSettingsMusicBrainzInput struct {
+	ConfigurationIdentity    string `query:"configuration_identity"`
+	hasConfigurationIdentity bool
+}
+
+func (input *CheckSettingsMusicBrainzInput) Resolve(ctx huma.Context) []error {
+	url := ctx.URL()
+	input.hasConfigurationIdentity = url.Query().Has("configuration_identity")
+	return nil
+}
+
+type UpdateMusicBrainzOutput struct {
+	ConfigurationIdentity string `header:"X-MusicBrainz-Configuration-Identity"`
 }
 
 func registerSettings(api huma.API, setup *service.SetupService) {
@@ -212,8 +229,8 @@ func registerSettings(api huma.API, setup *service.SetupService) {
 
 	huma.Register(api, huma.Operation{
 		OperationID: "update-musicbrainz-settings", Method: http.MethodPut, Path: "/settings/musicbrainz",
-		Summary: "Update MusicBrainz mode and endpoint", Tags: []string{"Settings"},
-	}, func(ctx context.Context, input *UpdateMusicBrainzInput) (*struct{}, error) {
+		Summary: "Update MusicBrainz mode and endpoint", Tags: []string{"Settings"}, DefaultStatus: http.StatusNoContent,
+	}, func(ctx context.Context, input *UpdateMusicBrainzInput) (*UpdateMusicBrainzOutput, error) {
 		if err := requireSetupComplete(ctx, setup); err != nil {
 			return nil, err
 		}
@@ -225,7 +242,7 @@ func registerSettings(api huma.API, setup *service.SetupService) {
 			(input.Body.Expected != nil && (input.Body.Expected.Mode == nil) != (input.Body.Expected.BaseURL == nil)) {
 			return nil, huma.Error422UnprocessableEntity("MusicBrainz mode and base URL must be supplied together")
 		}
-		if input.Body.Expected == nil && (targetChanged || input.Body.SelfHostedThrottle != nil || input.Body.SelfHostedDelaySeconds != nil) {
+		if input.Body.Expected == nil && (targetChanged || input.Body.SelfHostedThrottle != nil || input.Body.SelfHostedDelaySeconds != nil || input.Body.BasicAuth != nil) {
 			return nil, huma.Error422UnprocessableEntity("expected MusicBrainz settings are required")
 		}
 		if targetChanged && (input.Body.Expected.Mode == nil || input.Body.Expected.BaseURL == nil) {
@@ -243,27 +260,41 @@ func registerSettings(api huma.API, setup *service.SetupService) {
 			expected.Mode, expected.BaseURL = input.Body.Expected.Mode, input.Body.Expected.BaseURL
 			expected.SelfHostedThrottle = input.Body.Expected.SelfHostedThrottle
 			expected.SelfHostedDelaySeconds = input.Body.Expected.SelfHostedDelaySeconds
+			expected.ConfigurationIdentity = input.Body.Expected.ConfigurationIdentity
 		}
-		if err := setup.SaveMusicBrainzSettings(ctx, input.Body.Mode, input.Body.BaseURL, expected, input.Body.SelfHostedThrottle, input.Body.SelfHostedDelaySeconds); err != nil {
+		identity, err := setup.SaveMusicBrainzSettingsWithIdentity(ctx, input.Body.Mode, input.Body.BaseURL, expected, input.Body.SelfHostedThrottle, input.Body.SelfHostedDelaySeconds, input.Body.BasicAuth)
+		if err != nil {
 			if errors.Is(err, service.ErrSettingsConflict) {
 				return nil, huma.Error409Conflict("MusicBrainz settings changed since this draft was opened")
 			}
 			return nil, huma.Error400BadRequest("MusicBrainz settings are invalid")
 		}
-		return nil, nil
+		return &UpdateMusicBrainzOutput{ConfigurationIdentity: identity}, nil
 	})
 
 	huma.Register(api, huma.Operation{
 		OperationID: "check-settings-musicbrainz", Method: http.MethodPost, Path: "/settings/musicbrainz/check",
 		Summary: "Check MusicBrainz connectivity", Tags: []string{"Settings"},
-	}, func(ctx context.Context, _ *struct{}) (*CheckSettingsMusicBrainzOutput, error) {
+	}, func(ctx context.Context, input *CheckSettingsMusicBrainzInput) (*CheckSettingsMusicBrainzOutput, error) {
 		if err := requireSetupComplete(ctx, setup); err != nil {
 			return nil, err
 		}
 		if err := requireSupportedPlatform(setup); err != nil {
 			return nil, err
 		}
-		if err := setup.CheckMusicBrainz(ctx); err != nil {
+		var err error
+		if input.hasConfigurationIdentity {
+			err = setup.CheckMusicBrainzWithIdentity(ctx, input.ConfigurationIdentity)
+		} else {
+			err = setup.CheckMusicBrainz(ctx)
+		}
+		if errors.Is(err, service.ErrSettingsConflict) {
+			return nil, huma.Error409Conflict("MusicBrainz configuration changed")
+		}
+		if errors.Is(err, service.ErrMusicBrainzAuthenticationRejected) {
+			return &CheckSettingsMusicBrainzOutput{Body: CheckMusicBrainzBody{Success: false, Error: "MusicBrainz authentication failed. Check your credentials."}}, nil
+		}
+		if err != nil {
 			return &CheckSettingsMusicBrainzOutput{Body: CheckMusicBrainzBody{Success: false, Error: "MusicBrainz connectivity check failed. Retry the check."}}, nil
 		}
 		return &CheckSettingsMusicBrainzOutput{Body: CheckMusicBrainzBody{Success: true}}, nil

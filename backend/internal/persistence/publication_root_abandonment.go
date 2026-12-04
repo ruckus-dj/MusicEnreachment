@@ -362,6 +362,11 @@ func abandonFailedPublicationsForRoot(ctx context.Context, tx bun.Tx, rootID uui
 	if _, err := tx.NewRaw(`DELETE FROM track_publication_attempt WHERE operation_id IN (?)`, bun.List(operations)).Exec(ctx); err != nil {
 		return err
 	}
+	for _, attempt := range attempts {
+		if err := NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.NewRaw(`DELETE FROM publication_execution_claim WHERE operation_id IN (?)`, bun.List(operations)).Exec(ctx); err != nil {
 		return err
 	}

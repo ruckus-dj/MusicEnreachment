@@ -57,11 +57,12 @@ type FirstPublicationSourceSelection struct {
 
 type FirstPublicationAdmission struct {
 	PublicationAdmission
-	PreviewDigest         string
-	PrepareFirst          PrepareFirstPublicationAdmission
-	SourceSelection       *FirstPublicationSourceSelection
-	DiscographyArtistMBID string
-	AutomaticAlbum        *PublicationAutoAlbumRequest
+	PreviewDigest          string
+	PrepareFirst           PrepareFirstPublicationAdmission
+	SourceSelection        *FirstPublicationSourceSelection
+	DiscographyArtistMBID  string
+	AutomaticAlbum         *PublicationAutoAlbumRequest
+	AutomaticAlbumPosition *AutomaticAlbumPositionAdmission
 	// AutomaticAlbumEditionMBID is the exact MusicBrainz edition the service
 	// prepared for the grant; uuid.Nil means the release was unlinked. Admission
 	// re-reads the binding under its locks and rejects a relink instead of
@@ -74,15 +75,22 @@ type FirstPublicationAdmission struct {
 	Receipt *MatchingReceiptPublicationSource
 }
 
+type AutomaticAlbumPositionAdmission struct {
+	Execution   AutomaticAlbumJobExecution
+	Fingerprint string
+	Lyrics      PublicationPreparedLyrics
+}
+
 type firstPublicationAdmissionHook struct {
-	digest                string
-	prepare               PrepareFirstPublicationAdmission
-	sourceSelection       *FirstPublicationSourceSelection
-	coverInput            *PublicationAttemptCoverInput
-	discographyArtistMBID string
-	automaticAlbum        *PublicationAutoAlbumRequest
-	automaticAlbumEdition uuid.UUID
-	receipt               *MatchingReceiptPublicationSource
+	digest                 string
+	prepare                PrepareFirstPublicationAdmission
+	sourceSelection        *FirstPublicationSourceSelection
+	coverInput             *PublicationAttemptCoverInput
+	discographyArtistMBID  string
+	automaticAlbum         *PublicationAutoAlbumRequest
+	automaticAlbumEdition  uuid.UUID
+	automaticAlbumPosition *AutomaticAlbumPositionAdmission
+	receipt                *MatchingReceiptPublicationSource
 }
 
 // AdmitFirstPublicationFromPreview binds native namespace planning to this same
@@ -135,6 +143,14 @@ func (repository *SetupManagerRepository) admitFirstPublicationFromPreview(ctx c
 			return uuid.Nil, fmt.Errorf("admit first publication: invalid matching receipt admission: %w", ErrPublicationAdmissionConflict)
 		}
 	}
+	var albumPosition *AutomaticAlbumPositionAdmission
+	if first.AutomaticAlbumPosition != nil {
+		position := *first.AutomaticAlbumPosition
+		if first.AutomaticAlbum == nil || position.Execution.ID <= 0 || position.Execution.Attempt <= 0 || position.Fingerprint == "" || position.Lyrics.Validate() != nil {
+			return uuid.Nil, fmt.Errorf("admit first publication: invalid automatic album position receipt: %w", ErrPublicationAdmissionConflict)
+		}
+		albumPosition = &position
+	}
 	var selection *FirstPublicationSourceSelection
 	if first.SourceSelection != nil {
 		copySelection := cloneFirstPublicationSourceSelection(*first.SourceSelection)
@@ -145,7 +161,7 @@ func (repository *SetupManagerRepository) admitFirstPublicationFromPreview(ctx c
 		copyReceipt := *first.Receipt
 		receipt = &copyReceipt
 	}
-	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, discographyArtistMBID: first.DiscographyArtistMBID, automaticAlbum: first.AutomaticAlbum, automaticAlbumEdition: first.AutomaticAlbumEditionMBID, receipt: receipt}
+	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, discographyArtistMBID: first.DiscographyArtistMBID, automaticAlbum: first.AutomaticAlbum, automaticAlbumEdition: first.AutomaticAlbumEditionMBID, automaticAlbumPosition: albumPosition, receipt: receipt}
 	return repository.AdmitPublication(ctx, request, client)
 }
 
@@ -291,6 +307,17 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 		}
 	}
 	if hook.automaticAlbum != nil {
+		if hook.automaticAlbumPosition != nil {
+			// Admission consumes the position in this transaction. Acquire
+			// the write lock before taking any shared reads of the grant.
+			row, _, err := lockAutomaticAlbumPrerequisites(ctx, tx, hook.automaticAlbum.ApplyOperationID, hook.automaticAlbum.Delivery)
+			if err != nil {
+				return nil, err
+			}
+			if row == nil {
+				return nil, ErrPublicationAdmissionConflict
+			}
+		}
 		if err := validatePublicationAutoAlbum(ctx, tx, request, hook.automaticAlbum); err != nil {
 			return nil, err
 		}
@@ -299,6 +326,21 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 		// the saved artwork to authorize installation.
 		if err := validateAutomaticAlbumArtworkGrant(ctx, tx, request.ExpectedReleaseID, hook.automaticAlbumEdition); err != nil {
 			return nil, err
+		}
+		if hook.automaticAlbumPosition != nil {
+			expected := hook.automaticAlbumPosition
+			ready, err := lockAutomaticAlbumReadyPosition(ctx, tx, AutomaticAlbumPositionArgs{
+				ApplyOperationID: hook.automaticAlbum.ApplyOperationID,
+				Delivery:         hook.automaticAlbum.Delivery,
+				PositionID:       request.PositionID,
+			}, expected.Execution)
+			if err != nil {
+				return nil, err
+			}
+			if ready == nil || ready.Input.PositionID != request.PositionID ||
+				ready.Input.Fingerprint != expected.Fingerprint || ready.Lyrics != expected.Lyrics {
+				return nil, fmt.Errorf("admit first publication: automatic album position changed: %w", ErrPublicationAdmissionConflict)
+			}
 		}
 	}
 	var snapshot FirstPublicationAdmissionSnapshot

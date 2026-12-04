@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/uptrace/bun"
@@ -29,6 +31,11 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 	testPublicationSourceExecution(t, "Track.flac", true, publicationDeliveryScenario{
 		skipStagedPreparation: true,
 		run: func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, jobID int64, source, output, target string, original []byte) {
+			client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager.SetRiverInserter(client)
 			exec := func(query string, args ...any) {
 				t.Helper()
 				if _, err := db.NewRaw(query, args...).Exec(ctx); err != nil {
@@ -182,6 +189,11 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 			if !samePath {
 				if data, err := os.ReadFile(predecessor); err != nil || !bytes.Equal(data, original) {
 					t.Fatalf("different-path move modified the predecessor before batch settlement: %v", err)
+				}
+				var finalizers int
+				if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'recheck_id'=? AND args->>'output_epoch'=?`,
+					persistence.MatchingRecheckMovedFinalizeJobKind, recheck.String(), attempt.Epoch.String()).Scan(ctx, &finalizers); err != nil || finalizers != 1 {
+					t.Fatalf("different-path finalizers=%d err=%v; want one exact job", finalizers, err)
 				}
 			}
 		},

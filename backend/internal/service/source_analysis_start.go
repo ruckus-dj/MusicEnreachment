@@ -138,7 +138,7 @@ func (s *SourceAnalysisOperations) RerunFingerprint(ctx context.Context, request
 	return s.enqueueSingleStep(ctx, detail, work, persistence.SourceStepFingerprint, true, toolsPinned)
 }
 
-// RetryOperation creates a fresh retry from the failed operation's own
+// RetryOperation re-arms the failed operation's existing delivery using its own
 // normalized snapshot. A single-step failure keeps its exact target, and an
 // automatic single-work batch retries only the steps this operation left
 // failed, preserving successful siblings. Legacy multi-work batches are
@@ -158,7 +158,7 @@ func (s *SourceAnalysisOperations) RetryOperation(ctx context.Context, originalI
 	}
 	switch snapshot.Mode {
 	case persistence.SourceAnalysisModeSingleStep:
-		return s.retrySingleStepOperation(ctx, original.ID, snapshot)
+		return s.retrySingleStepOperation(ctx, original, snapshot)
 	case persistence.SourceAnalysisModeBatch:
 		return s.retryBatchOperation(ctx, original, snapshot)
 	default:
@@ -166,7 +166,7 @@ func (s *SourceAnalysisOperations) RetryOperation(ctx context.Context, originalI
 	}
 }
 
-func (s *SourceAnalysisOperations) retrySingleStepOperation(ctx context.Context, originalID uuid.UUID, snapshot persistence.SourceAnalysisOperationSnapshot) (*persistence.Operation, error) {
+func (s *SourceAnalysisOperations) retrySingleStepOperation(ctx context.Context, original *persistence.Operation, snapshot persistence.SourceAnalysisOperationSnapshot) (*persistence.Operation, error) {
 	if snapshot.TargetWorkID == nil || snapshot.TargetStep == nil {
 		return nil, fmt.Errorf("retry source analysis operation: single-step target is required: %w", ErrSourceAnalysisStale)
 	}
@@ -179,7 +179,7 @@ func (s *SourceAnalysisOperations) retrySingleStepOperation(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	return s.enqueueSingleStepOperation(ctx, detail, work, step, false, tools, &originalID)
+	return s.enqueueSingleStepOperation(ctx, detail, work, step, false, tools, original)
 }
 
 // retryBatchOperation re-admits exactly the failed steps selected by the
@@ -232,8 +232,8 @@ func (s *SourceAnalysisOperations) retryBatchOperation(ctx context.Context, orig
 		return nil, fmt.Errorf("encode source analysis retry snapshot: %w", err)
 	}
 	operation := &persistence.Operation{
-		ID: uuid.New(), Kind: SourceAnalysisOperationKind, State: "queued", Stage: SourceAnalysisStageQueued,
-		InputSnapshot: raw, Attempt: 1, SourceAnalysisMode: retrySnapshot.Mode,
+		ID: original.ID, Kind: SourceAnalysisOperationKind, State: "queued", Stage: SourceAnalysisStageQueued,
+		InputSnapshot: raw, Attempt: original.Attempt, RiverJobID: original.RiverJobID, SourceAnalysisMode: retrySnapshot.Mode,
 		TargetSourceRootID: &detail.Root.ID,
 		ToolsReadRequired:  retrySnapshot.ToolsReadRequired, SourceAnalysisTools: tools,
 	}
@@ -273,10 +273,14 @@ func (s *SourceAnalysisOperations) enqueueSingleStep(ctx context.Context, detail
 	return s.enqueueSingleStepOperation(ctx, detail, work, step, rerun, pinnedTools, nil)
 }
 
-func (s *SourceAnalysisOperations) enqueueSingleStepOperation(ctx context.Context, detail *persistence.SourceLocationDetailSnapshot, work *persistence.SourceAnalysisWork, step persistence.SourceStepName, rerun bool, pinnedTools []persistence.SourceAnalysisToolSelection, retryFailedOperationID *uuid.UUID) (*persistence.Operation, error) {
+func (s *SourceAnalysisOperations) enqueueSingleStepOperation(ctx context.Context, detail *persistence.SourceLocationDetailSnapshot, work *persistence.SourceAnalysisWork, step persistence.SourceStepName, rerun bool, pinnedTools []persistence.SourceAnalysisToolSelection, retryOriginal *persistence.Operation) (*persistence.Operation, error) {
 	shaEnabled := work.SHA256Enabled
 	cacheOnly := false
 	stepValue := string(step)
+	var retryFailedOperationID *uuid.UUID
+	if retryOriginal != nil {
+		retryFailedOperationID = &retryOriginal.ID
+	}
 	snapshot := persistence.SourceAnalysisOperationSnapshot{
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion,
 		Mode:          persistence.SourceAnalysisModeSingleStep, WorkIDs: []uuid.UUID{work.ID},
@@ -295,6 +299,11 @@ func (s *SourceAnalysisOperations) enqueueSingleStepOperation(ctx context.Contex
 		TargetSourceRootID: &detail.Root.ID, TargetSourceLocationID: &detail.Location.ID,
 		TargetWorkID: &work.ID, TargetStep: &stepValue,
 		ToolsReadRequired: snapshot.ToolsReadRequired, RerunTarget: rerun, SourceAnalysisTools: pinnedTools,
+	}
+	if retryOriginal != nil {
+		operation.ID = retryOriginal.ID
+		operation.Attempt = retryOriginal.Attempt
+		operation.RiverJobID = retryOriginal.RiverJobID
 	}
 	return s.admit(ctx, operation)
 }

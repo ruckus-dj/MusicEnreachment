@@ -260,26 +260,18 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	if selected == nil {
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
-	if hasReceipt && selected.AssociationID != receiptValue.TrackSourceID {
-		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
-	}
-	var discographyArtist string
-	if service.artistDiscography != nil {
-		discographyArtist, err = firstPublicationDiscographyArtist(snapshot)
+	if preparedAlbum != nil && preparedAlbum.position != nil {
+		capture, err := automaticAlbumLyricsCapture(snapshot, selected, runtimeSettings.LRCLIBEnabled)
 		if err != nil {
 			return uuid.Nil, err
 		}
-		if discographyArtist != "" {
-			if album != nil {
-				if err := service.prepareAutomaticAlbumDiscography(ctx, album.ApplyOperationID, discographyArtist); err != nil {
-					return uuid.Nil, err
-				}
-			} else if err := service.startManualDiscography(ctx, discographyArtist); err != nil {
-				return uuid.Nil, err
-			}
+		if capture.Fingerprint != preparedAlbum.position.Fingerprint {
+			return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 		}
 	}
-
+	if hasReceipt && selected.AssociationID != receiptValue.TrackSourceID {
+		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
+	}
 	frozen := persistence.PublicationInputs{
 		Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 		IntentKind: "audio", SourceAuthorityMode: "automatic", Format: publication.AudioPublicationFormat(runtimeSettings.PublicationFormat),
@@ -316,7 +308,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	}
 	first := persistence.FirstPublicationAdmission{
 		PublicationAdmission: request, PreviewDigest: previewDigest, SourceSelection: associationIntent,
-		DiscographyArtistMBID: discographyArtist, AutomaticAlbum: album,
+		AutomaticAlbum: album,
 		PrepareFirst: func(ctx context.Context, authoritative persistence.FirstPublicationAdmissionSnapshot, actual persistence.PublicationAdmission) ([]persistence.PublicationNamespaceNode, error) {
 			if authoritative.Context == nil || authoritative.Context.Library == nil ||
 				authoritative.Context.Library.ActiveEpoch != expectedEpoch ||
@@ -343,12 +335,6 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			}
 			if preparedAlbum != nil && !sameAlbumCoverSelection(authoritative.Context.EffectiveCover, preparedAlbum.cover) {
 				return nil, ErrPublicationAlbumCoverChanged
-			}
-			if service.artistDiscography != nil {
-				freshArtist, err := firstPublicationDiscographyArtist(authoritative.Context)
-				if err != nil || freshArtist != discographyArtist {
-					return nil, persistence.ErrPublicationAdmissionConflict
-				}
 			}
 			if !sameInitialLyricsAuthority(authoritative.Context, frozen.InitialLyrics) {
 				return nil, persistence.ErrPublicationAdmissionConflict
@@ -397,6 +383,15 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			if transactionSource == nil {
 				return nil, persistence.ErrPublicationAdmissionConflict
 			}
+			if preparedAlbum != nil && preparedAlbum.position != nil {
+				capture, err := automaticAlbumLyricsCapture(authoritative.Context, transactionSource, transactionSettings.LRCLIBEnabled)
+				if err != nil {
+					return nil, err
+				}
+				if capture.Fingerprint != preparedAlbum.position.Fingerprint {
+					return nil, persistence.ErrPublicationAdmissionConflict
+				}
+			}
 			if hasReceipt && transactionSource.AssociationID != receiptValue.TrackSourceID {
 				return nil, persistence.ErrPublicationAdmissionConflict
 			}
@@ -437,6 +432,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	}
 	if album != nil {
 		first.AutomaticAlbumEditionMBID = preparedAlbum.editionMBID
+		first.AutomaticAlbumPosition = preparedAlbum.position
 		albumRepository, ok := service.repository.(interface {
 			AdmitAutomaticAlbumFirstPublication(context.Context, persistence.FirstPublicationAdmission, persistence.RiverInserter) (uuid.UUID, error)
 		})
@@ -481,34 +477,6 @@ func (service *LibraryPublications) startManualDiscography(ctx context.Context, 
 		return fmt.Errorf("%w: background discography preparation did not start", ErrPublicationArtistDiscography)
 	}
 	return &PublicationDiscographyPendingError{OperationID: operation.ID, ArtistMBID: artistMBID}
-}
-
-// prepareAutomaticAlbumDiscography hands automatic album discography to the
-// provider worker. A complete cache resumes the album immediately.
-func (service *LibraryPublications) prepareAutomaticAlbumDiscography(ctx context.Context, applyOperationID uuid.UUID, artistMBID string) error {
-	complete, err := service.artistDiscography.ArtistDiscographyComplete(ctx, artistMBID)
-	if err != nil {
-		if errors.Is(err, ErrPublicationArtistDiscography) {
-			return err
-		}
-		return fmt.Errorf("%w: %w", ErrPublicationArtistDiscography, err)
-	}
-	if !complete {
-		return &PublicationAlbumDiscographyRequiredError{ApplyOperationID: applyOperationID, ArtistMBID: artistMBID}
-	}
-	return nil
-}
-
-func firstPublicationDiscographyArtist(snapshot *persistence.LibraryFirstPublicationContext) (string, error) {
-	identity, _ := firstPublicationPrimaryArtistToken(snapshot, "ALBUM_PRIMARY_ARTIST_ID")
-	if identity.Err != nil || !identity.Present && len(snapshot.ReleasePrimaryCredits) != 0 {
-		return "", ErrPublicationArtistDiscography
-	}
-	mbid, _ := firstPublicationPrimaryArtistToken(snapshot, "ALBUM_PRIMARY_ARTIST_MBID")
-	if mbid.Err != nil {
-		return "", ErrPublicationArtistDiscography
-	}
-	return mbid.Value, nil
 }
 
 func initialLyricsAuthorityInput(snapshot *persistence.LibraryFirstPublicationContext) *persistence.PublicationInitialLyricsInput {

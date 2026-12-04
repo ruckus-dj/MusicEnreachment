@@ -22,6 +22,64 @@ type reconciliationDeliveryInserter struct {
 	args []PublicationReconciliationJobArgs
 }
 
+func TestDispatchPublicationReconciliationPositionPostgreSQL(t *testing.T) {
+	t.Parallel()
+	repo, ctx, epoch, position := reconciliationDeliveryFixture(t)
+	reconciliationDeliveryRequest(t, repo, ctx, epoch, position, []string{"scope"})
+	inserter := new(reconciliationDeliveryInserter)
+	for _, identity := range []struct{ epoch, position uuid.UUID }{
+		{epoch, uuid.New()},
+		{uuid.New(), position},
+	} {
+		changed, err := repo.DispatchPublicationReconciliationPosition(ctx, identity.epoch, identity.position, inserter)
+		if err != nil || changed {
+			t.Fatalf("unrelated dispatch changed=%v err=%v", changed, err)
+		}
+	}
+	changed, err := repo.DispatchPublicationReconciliationPosition(ctx, epoch, position, inserter)
+	if err != nil || !changed || len(inserter.ids) != 1 {
+		t.Fatalf("exact dispatch changed=%v jobs=%d err=%v", changed, len(inserter.ids), err)
+	}
+	changed, err = repo.DispatchPublicationReconciliationPosition(ctx, epoch, position, inserter)
+	if err != nil || changed || len(inserter.ids) != 1 {
+		t.Fatalf("duplicate dispatch changed=%v jobs=%d err=%v", changed, len(inserter.ids), err)
+	}
+}
+
+func TestRecoverTerminalPublicationReconciliationJobPostgreSQL(t *testing.T) {
+	t.Parallel()
+	repo, ctx, epoch, position := reconciliationDeliveryFixture(t)
+	reconciliationDeliveryRequest(t, repo, ctx, epoch, position, []string{"scope"})
+	inserter := new(reconciliationDeliveryInserter)
+	if changed, err := repo.DispatchPublicationReconciliationPosition(ctx, epoch, position, inserter); err != nil || !changed {
+		t.Fatalf("dispatch changed=%v err=%v", changed, err)
+	}
+	op, job := inserter.args[0].OperationID, inserter.ids[0]
+	if changed, err := repo.RecoverTerminalPublicationReconciliationJob(ctx, job, inserter); err != nil || changed {
+		t.Fatalf("nonterminal recovery changed=%v err=%v", changed, err)
+	}
+	if _, err := repo.db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, job); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := repo.RecoverTerminalPublicationReconciliationJob(ctx, job, inserter); err != nil || !changed {
+		t.Fatalf("terminal recovery changed=%v err=%v", changed, err)
+	}
+	var eventState, operationState, stage string
+	var dirty int
+	if err := repo.db.NewRaw(`SELECT e.state,o.state,o.stage FROM publication_reconciliation_event e JOIN operation o ON o.id=e.operation_id WHERE e.operation_id=?`, op).Scan(ctx, &eventState, &operationState, &stage); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.db.NewRaw(`SELECT count(*) FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=?`, epoch, position).Scan(ctx, &dirty); err != nil {
+		t.Fatal(err)
+	}
+	if eventState != "completed" || operationState != "failed" || stage != "failed" || dirty != 1 || len(inserter.ids) != 1 {
+		t.Fatalf("event=%s operation=%s/%s dirty=%d jobs=%d", eventState, operationState, stage, dirty, len(inserter.ids))
+	}
+	if changed, err := repo.RecoverTerminalPublicationReconciliationJob(ctx, job, inserter); err != nil || changed {
+		t.Fatalf("duplicate recovery changed=%v err=%v", changed, err)
+	}
+}
+
 func TestPublicationReconciliationDeliveryAttemptAndRepairFencesPostgreSQL(t *testing.T) {
 	t.Parallel()
 	repo, ctx, epoch, position := reconciliationDeliveryFixture(t)
@@ -105,10 +163,10 @@ func TestPublicationReconciliationDeliveryAttemptAndRepairFencesPostgreSQL(t *te
 	}
 	newOp, newJob := dispatch()
 	var eventEpoch int64
-	if err := repo.db.NewRaw(`SELECT delivery_epoch FROM publication_reconciliation_event WHERE operation_id=?`, newOp).Scan(ctx, &eventEpoch); err != nil || eventEpoch != 2 {
+	if err := repo.db.NewRaw(`SELECT delivery_epoch FROM publication_reconciliation_event WHERE operation_id=?`, newOp).Scan(ctx, &eventEpoch); err != nil || eventEpoch != 1 {
 		t.Fatalf("repaired event epoch=%d err=%v", eventEpoch, err)
 	}
-	if newOp != opID || newJob == jobID {
+	if newOp == opID || newJob == jobID {
 		t.Fatalf("repair identity op=%s job=%d previous=%s/%d", newOp, newJob, opID, jobID)
 	}
 	// Old delivery identity cannot affect the repaired dispatched event.

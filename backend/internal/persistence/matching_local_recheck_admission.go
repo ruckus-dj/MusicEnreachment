@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -219,7 +220,14 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: materialize layout and source veto: %w", err)
 		}
-		if err := enqueueReleaseArtistPhotosTx(ctx, tx, repository.riverInserter, localReleaseID); err != nil {
+		var due time.Time
+		if err := tx.NewRaw(`SELECT next_recheck_at FROM matching_local_recheck WHERE id=?`, recheckID).Scan(ctx, &due); err != nil {
+			return fmt.Errorf("read new Local recheck due: %w", err)
+		}
+		if err := enqueueMatchingLocalRecheckDueTx(ctx, tx, repository.riverInserter, recheckID, due); err != nil {
+			return err
+		}
+		if err := enqueueLibraryReleaseArtworkTx(ctx, tx, repository.riverInserter, localReleaseID); err != nil {
 			return err
 		}
 		if err := repository.requestLocalAutoAlbumPublication(ctx, tx, operationID, commit, generation, incumbent, decisionDigest); err != nil {

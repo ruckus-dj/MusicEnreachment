@@ -23,20 +23,14 @@ func (capture *genreCatalogInsertCapture) InsertTx(_ context.Context, _ *sql.Tx,
 	return nil, nil
 }
 
-func TestGenreCatalogQueueEnqueuerRoutesRefreshToDedicatedQueue(t *testing.T) {
+func TestGenreCatalogQueueEnqueuerRoutesRefreshToMusicBrainzQueue(t *testing.T) {
 	capture := &genreCatalogInsertCapture{}
 	enqueuer := NewGenreCatalogQueueEnqueuer(capture)
 	if _, err := enqueuer.InsertTx(context.Background(), nil, persistence.GenreCatalogRefreshArgs{}, &river.InsertOpts{MaxAttempts: 9}); err != nil {
 		t.Fatalf("InsertTx() error = %v", err)
 	}
-	if capture.opts == nil || capture.opts.Queue != GenreCatalogQueue || capture.opts.MaxAttempts != 9 {
-		t.Fatalf("insert options = %+v, want queue %q and MaxAttempts 9", capture.opts, GenreCatalogQueue)
-	}
-}
-
-func TestGenreCatalogDispatchTickUsesDedicatedQueue(t *testing.T) {
-	if got := (GenreCatalogRefreshDispatchArgs{}).InsertOpts().Queue; got != GenreCatalogQueue {
-		t.Fatalf("dispatch tick queue = %q, want %q", got, GenreCatalogQueue)
+	if capture.opts == nil || capture.opts.Queue != persistence.MusicBrainzFetchQueue || capture.opts.MaxAttempts != 9 {
+		t.Fatalf("insert options = %+v, want queue %q and MaxAttempts 9", capture.opts, persistence.MusicBrainzFetchQueue)
 	}
 }
 

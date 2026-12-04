@@ -144,7 +144,7 @@ func (repository *SetupManagerRepository) ReleasePublicationReconciliationTools(
 			return err
 		}
 		released = true
-		return nil
+		return NotifyPublicationReconciliationPosition(ctx, tx, guard.OutputEpoch, guard.PositionID)
 	})
 	return released && err == nil, err
 }

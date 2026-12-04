@@ -124,11 +124,17 @@ type SourceRootPatch struct {
 }
 
 type SourceInventoryRepository struct {
-	db bun.IDB
+	db            bun.IDB
+	riverInserter RiverInserter
 }
 
 func NewSourceInventoryRepository(db *bun.DB) *SourceInventoryRepository {
 	return &SourceInventoryRepository{db: db}
+}
+
+// SetRiverInserter wires transactional matching handoffs before workers start.
+func (repository *SourceInventoryRepository) SetRiverInserter(client RiverInserter) {
+	repository.riverInserter = client
 }
 
 // Stale reports whether the last successful inventory describes a configured

@@ -10,6 +10,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type SetupStateOutput struct {
@@ -45,6 +46,8 @@ type RuntimeSettingsResponse struct {
 	PublicationAutoCompleteAlbums     bool       `json:"publication_auto_complete_albums"`
 	MusicBrainzMode                   string     `json:"musicbrainz_mode"`
 	MusicBrainzBaseURL                string     `json:"musicbrainz_base_url"`
+	MusicBrainzConfigIdentity         string     `json:"musicbrainz_config_identity"`
+	MusicBrainzBasicAuthConfigured    bool       `json:"musicbrainz_basic_auth_configured"`
 	MusicBrainzVerifiedAt             *time.Time `json:"musicbrainz_verified_at,omitempty"`
 	LRCLIBEnabled                     bool       `json:"lrclib_enabled"`
 	SHA256Enabled                     bool       `json:"sha256_enabled"`
@@ -85,8 +88,10 @@ type SaveSetupMusicBrainzInput struct {
 }
 
 type SaveSetupMusicBrainzBody struct {
-	Mode    string `json:"mode" enum:"public,self-hosted"`
-	BaseURL string `json:"base_url" maxLength:"2048"`
+	Mode                          string                             `json:"mode" enum:"public,self-hosted"`
+	BaseURL                       string                             `json:"base_url" maxLength:"2048"`
+	BasicAuth                     *settings.MusicBrainzBasicAuthEdit `json:"basic_auth,omitempty"`
+	ExpectedConfigurationIdentity *string                            `json:"expected_configuration_identity,omitempty"`
 }
 
 type SetupMusicBrainzIdentityBody struct {
@@ -251,6 +256,9 @@ func RegisterSetup(api huma.API, setup *service.SetupService) {
 			if errors.Is(err, service.ErrSettingsConflict) {
 				return nil, huma.Error409Conflict("MusicBrainz configuration changed")
 			}
+			if errors.Is(err, service.ErrMusicBrainzAuthenticationRejected) {
+				return &CheckMusicBrainzOutput{Body: CheckMusicBrainzBody{Success: false, Error: "MusicBrainz authentication failed. Check your credentials."}}, nil
+			}
 			return &CheckMusicBrainzOutput{
 				Body: CheckMusicBrainzBody{
 					Success: false,
@@ -297,7 +305,7 @@ func RegisterSetup(api huma.API, setup *service.SetupService) {
 		if err := requireSupportedPlatform(setup); err != nil {
 			return nil, err
 		}
-		identity, err := setup.SaveMusicBrainz(ctx, input.Body.Mode, input.Body.BaseURL)
+		identity, err := setup.SaveMusicBrainz(ctx, input.Body.Mode, input.Body.BaseURL, settings.SetupMusicBrainzAuthUpdate{BasicAuth: input.Body.BasicAuth, ExpectedConfigurationIdentity: input.Body.ExpectedConfigurationIdentity})
 		if err != nil {
 			if errors.Is(err, service.ErrSettingsConflict) {
 				return nil, huma.Error409Conflict("setup configuration changed")
@@ -381,6 +389,8 @@ func setupStateOutput(state service.SetupState) *SetupStateOutput {
 				PublicationAutoCompleteAlbums:     state.Runtime.PublicationAutoCompleteAlbums,
 				MusicBrainzMode:                   state.Runtime.MusicBrainzMode,
 				MusicBrainzBaseURL:                state.Runtime.MusicBrainzBaseURL,
+				MusicBrainzConfigIdentity:         state.Runtime.MusicBrainzConfigIdentity,
+				MusicBrainzBasicAuthConfigured:    state.Runtime.MusicBrainzBasicAuthConfigured,
 				MusicBrainzVerifiedAt:             state.Runtime.MusicBrainzVerifiedAt,
 				LRCLIBEnabled:                     state.Runtime.LRCLIBEnabled,
 				SHA256Enabled:                     state.SHA256Enabled,

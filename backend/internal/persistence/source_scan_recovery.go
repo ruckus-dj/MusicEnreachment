@@ -82,39 +82,62 @@ func (repository *SetupManagerRepository) RecoverInterruptedSourceScan(ctx conte
 // already-applied interrupted scan and admits its new analysis work when River
 // is wired. The root's applied-operation marker is the receipt from scan apply.
 func (repository *SetupManagerRepository) FinishRecoveredSourceScanWithMatchingReconcileEvent(ctx context.Context, operationID uuid.UUID, expectedAttempt int, stage string) (bool, error) {
-	return repository.finishRecoveredSourceScan(ctx, operationID, expectedAttempt, stage, false)
+	return repository.finishRecoveredSourceScan(ctx, operationID, expectedAttempt, stage, false, 0)
 }
 
-// RecoverTerminalSourceScanHandoffs finishes applied scans whose River job
-// cannot retry the handoff. The periodic scan is a fallback, not a queue feeder.
+// RecoverTerminalSourceScanHandoffs catches up after subscribing to committed
+// River terminal notifications. It never redoes a traversal.
 func (repository *SetupManagerRepository) RecoverTerminalSourceScanHandoffs(ctx context.Context) error {
 	if _, ok := repository.riverInserter.(RiverBatchInserter); !ok {
 		return fmt.Errorf("recover terminal scan handoffs: River batch client is required")
 	}
-	var candidates []struct {
-		ID      uuid.UUID `bun:"id,type:uuid"`
-		Attempt int       `bun:"attempt"`
-	}
-	if err := repository.db.NewRaw(`SELECT scan.id,scan.attempt
-		FROM operation scan
-		JOIN source_root root ON root.id=scan.target_source_root_id AND root.last_applied_operation_id=scan.id
-		LEFT JOIN river_job job ON job.id=scan.river_job_id
-		WHERE scan.kind='scan_source' AND scan.state='running' AND scan.safe_error IS NULL
-		  AND (job.id IS NULL OR job.state IN ('completed','discarded','cancelled'))
-		ORDER BY scan.updated_at,scan.id LIMIT 8`).Scan(ctx, &candidates); err != nil {
-		return fmt.Errorf("list terminal scan handoffs: %w", err)
-	}
-	failures := make([]error, 0)
-	for _, candidate := range candidates {
-		if _, err := repository.finishRecoveredSourceScan(ctx, candidate.ID, candidate.Attempt, "succeeded", true); err != nil {
-			failures = append(failures, fmt.Errorf("recover terminal scan handoff %s: %w", candidate.ID, err))
+	var after uuid.UUID
+	for {
+		var candidates []struct {
+			ID      uuid.UUID `bun:"id,type:uuid"`
+			Attempt int       `bun:"attempt"`
+		}
+		if err := repository.db.NewRaw(`SELECT scan.id,scan.attempt
+			FROM operation scan LEFT JOIN river_job job ON job.id=scan.river_job_id
+			WHERE scan.kind='scan_source' AND scan.state IN ('queued','running')
+			  AND (job.id IS NULL OR job.state IN ('completed','discarded','cancelled'))
+			  AND scan.id>?
+			ORDER BY scan.id LIMIT 64`, after).Scan(ctx, &candidates); err != nil {
+			return fmt.Errorf("list terminal scan handoffs: %w", err)
+		}
+		if len(candidates) == 0 {
+			return nil
+		}
+		for _, candidate := range candidates {
+			if _, err := repository.finishRecoveredSourceScan(ctx, candidate.ID, candidate.Attempt, "succeeded", true, 0); err != nil {
+				return fmt.Errorf("recover terminal scan handoff %s: %w", candidate.ID, err)
+			}
+			after = candidate.ID
 		}
 	}
-	return errors.Join(failures...)
+}
+
+// RecoverTerminalSourceScanJob resumes the exact scan registered for a
+// committed terminal job. Newer deliveries of the same operation are fenced.
+func (repository *SetupManagerRepository) RecoverTerminalSourceScanJob(ctx context.Context, jobID int64) error {
+	var scan struct {
+		ID      uuid.UUID `bun:"id"`
+		Attempt int       `bun:"attempt"`
+	}
+	err := repository.db.NewRaw(`SELECT id,attempt FROM operation
+		WHERE river_job_id=? AND kind='scan_source' AND state IN ('queued','running')`, jobID).Scan(ctx, &scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("find scan for terminal job %d: %w", jobID, err)
+	}
+	_, err = repository.finishRecoveredSourceScan(ctx, scan.ID, scan.Attempt, "succeeded", true, jobID)
+	return err
 }
 
 func (repository *SetupManagerRepository) finishRecoveredSourceScan(
-	ctx context.Context, operationID uuid.UUID, expectedAttempt int, stage string, terminalOnly bool,
+	ctx context.Context, operationID uuid.UUID, expectedAttempt int, stage string, terminalOnly bool, expectedJobID int64,
 ) (bool, error) {
 	if operationID == uuid.Nil || expectedAttempt < 1 || stage == "" {
 		return false, fmt.Errorf("finish recovered source scan: valid operation identity, attempt, and stage are required")
@@ -145,8 +168,9 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 			return fmt.Errorf("finish recovered source scan: immutable source root does not match the operation")
 		}
 		root := new(SourceRoot)
-		if err := tx.NewRaw("SELECT * FROM source_root WHERE id = ? FOR UPDATE", snapshot.SourceRootID).Scan(ctx, root); err != nil {
-			return fmt.Errorf("finish recovered source scan: lock source root: %w", err)
+		rootErr := tx.NewRaw("SELECT * FROM source_root WHERE id = ? FOR UPDATE", snapshot.SourceRootID).Scan(ctx, root)
+		if rootErr != nil && (!terminalOnly || !errors.Is(rootErr, sql.ErrNoRows)) {
+			return fmt.Errorf("finish recovered source scan: lock source root: %w", rootErr)
 		}
 		operation := new(Operation)
 		if err := tx.NewRaw("SELECT * FROM operation WHERE id = ? FOR UPDATE", operationID).Scan(ctx, operation); err != nil {
@@ -159,32 +183,36 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 			return fmt.Errorf("finish recovered source scan: operation changed while acquiring the source root lock")
 		}
 		if terminalOnly {
+			if expectedJobID > 0 && (operation.RiverJobID == nil || *operation.RiverJobID != expectedJobID) {
+				return nil
+			}
 			terminal, err := scanHandoffDeliveryIsTerminal(ctx, tx, operation)
 			if err != nil || !terminal {
 				return err
 			}
 		}
-		if root.LastAppliedOperationID == nil || *root.LastAppliedOperationID != operationID {
+		applied := rootErr == nil && root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operationID && operation.SafeError == nil
+		if !applied {
 			if err := deleteSourceScanCandidates(ctx, tx, operationID); err != nil {
 				return fmt.Errorf("finish recovered source scan: delete unapplied candidates: %w", err)
 			}
-			return nil
-		}
-		var hasSuccessfulRetainedAnalysis bool
-		if err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM source_analysis_work work
-			JOIN source_analysis_step step ON step.work_id=work.id AND step.state='succeeded'
-			WHERE work.origin_scan_operation_id=?
-		)`, operationID).Scan(ctx, &hasSuccessfulRetainedAnalysis); err != nil {
-			return fmt.Errorf("finish recovered source scan: check retained successful analysis: %w", err)
+			if !terminalOnly {
+				return nil
+			}
 		}
 		if _, err := tx.NewRaw(`DELETE FROM operation_tool_read_hold WHERE operation_id=?`, operationID).Exec(ctx); err != nil {
 			return fmt.Errorf("finish recovered source scan: release tool holds: %w", err)
 		}
 		operation.ToolsReadRequired = false
-		operation.State = "succeeded"
-		operation.Stage = stage
-		operation.SafeError = nil
+		if applied {
+			operation.State, operation.Stage, operation.SafeError = "succeeded", stage, nil
+		} else {
+			operation.State, operation.Stage = "failed", "recovered"
+			if operation.SafeError == nil {
+				safeError := "Source scan was interrupted before completion. Retry the scan."
+				operation.SafeError = &safeError
+			}
+		}
 		operation.FinishedAt = ptrTime(time.Now().UTC())
 		operation.UpdatedAt = time.Now().UTC()
 		operation.TargetWorkID = nil
@@ -195,15 +223,18 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("finish recovered source scan: settle operation: %w", err)
 		}
-		if hasSuccessfulRetainedAnalysis {
-			if err := insertIncomingMatchingReconcileEvent(ctx, tx, operation, "scan_success"); err != nil {
+		if applied {
+			if err := insertSourceScanMatchingHandoff(ctx, tx, operation, repository.riverInserter); err != nil {
 				return fmt.Errorf("finish recovered source scan: persist matching reconciliation event: %w", err)
 			}
 		}
-		if analysis != nil {
+		if analysis != nil && applied {
 			if err := enqueueEnumeratedSourceAnalysis(ctx, tx, root.ID, operation.ID, analysis); err != nil {
 				return fmt.Errorf("finish recovered source scan: %w", err)
 			}
+		}
+		if err := enqueueSourceAnalysisRootWake(ctx, tx, snapshot.SourceRootID, repository.riverInserter); err != nil {
+			return fmt.Errorf("finish recovered source scan: %w", err)
 		}
 		if err := recordScanPipelineScanFinished(ctx, tx, operation); err != nil {
 			return err
@@ -215,9 +246,6 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 }
 
 func scanHandoffDeliveryIsTerminal(ctx context.Context, tx bun.Tx, scan *Operation) (bool, error) {
-	if scan.State != "running" || scan.SafeError != nil {
-		return false, nil
-	}
 	if scan.RiverJobID == nil {
 		return true, nil
 	}

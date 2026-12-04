@@ -21,14 +21,15 @@ import (
 )
 
 var (
-	ErrSettingsConflict                 = settings.ErrSettingsConflict
-	ErrSetupStateUnavailable            = errors.New("setup state is unavailable")
-	ErrGitHubTokenMalformed             = errors.New("GitHub token is malformed")
-	ErrGitHubTokenRejected              = errors.New("GitHub rejected the token")
-	ErrGitHubTokenValidationUnavailable = errors.New("GitHub token validation is unavailable")
-	ErrGitHubTokenRateLimited           = errors.New("GitHub token validation was rate limited")
-	ErrAcoustIDKeyRejected              = errors.New("AcoustID rejected the application key")
-	ErrAcoustIDKeyValidationUnavailable = errors.New("AcoustID application key validation is unavailable")
+	ErrSettingsConflict                  = settings.ErrSettingsConflict
+	ErrMusicBrainzAuthenticationRejected = errors.New("MusicBrainz authentication rejected")
+	ErrSetupStateUnavailable             = errors.New("setup state is unavailable")
+	ErrGitHubTokenMalformed              = errors.New("GitHub token is malformed")
+	ErrGitHubTokenRejected               = errors.New("GitHub rejected the token")
+	ErrGitHubTokenValidationUnavailable  = errors.New("GitHub token validation is unavailable")
+	ErrGitHubTokenRateLimited            = errors.New("GitHub token validation was rate limited")
+	ErrAcoustIDKeyRejected               = errors.New("AcoustID rejected the application key")
+	ErrAcoustIDKeyValidationUnavailable  = errors.New("AcoustID application key validation is unavailable")
 )
 
 type SetupState struct {
@@ -659,19 +660,32 @@ func (s *SetupService) CheckMusicBrainz(ctx context.Context) error {
 }
 
 func (s *SetupService) CheckSetupMusicBrainz(ctx context.Context, identity string) error {
+	if identity == "" {
+		return ErrSettingsConflict
+	}
+	return s.CheckMusicBrainzWithIdentity(ctx, identity)
+}
+
+func (s *SetupService) CheckMusicBrainzWithIdentity(ctx context.Context, identity string) error {
 	config, err := s.registry.GetMusicBrainzConfig(ctx)
 	if err != nil {
 		return fmt.Errorf("read setup MusicBrainz configuration: %w", err)
 	}
-	if identity == "" || config.Identity != identity {
+	if config.Identity != identity {
 		return ErrSettingsConflict
 	}
 	return s.checkMusicBrainz(ctx, config)
 }
 
 func (s *SetupService) checkMusicBrainz(ctx context.Context, config settings.MusicBrainzConfig) error {
-	result := s.musicbrainzClient.CheckConnectivity(ctx, config.Mode, config.BaseURL)
+	result, err := s.checkMusicBrainzConnectivity(ctx, config)
+	if err != nil {
+		return err
+	}
 	if !result.Success {
+		if result.AuthenticationRejected {
+			return ErrMusicBrainzAuthenticationRejected
+		}
 		return fmt.Errorf("MusicBrainz connectivity check failed: %s", result.Error)
 	}
 
@@ -682,8 +696,24 @@ func (s *SetupService) checkMusicBrainz(ctx context.Context, config settings.Mus
 	return nil
 }
 
-func (s *SetupService) SaveMusicBrainz(ctx context.Context, mode, baseURL string) (string, error) {
-	identity, err := s.registry.SetSetupMusicBrainzConfig(ctx, mode, baseURL)
+func (s *SetupService) checkMusicBrainzConnectivity(ctx context.Context, config settings.MusicBrainzConfig) (musicbrainz.CheckResult, error) {
+	auth, err := s.registry.ReadMusicBrainzBasicAuth(ctx, config)
+	if err != nil {
+		return musicbrainz.CheckResult{}, fmt.Errorf("read MusicBrainz credentials: %w", err)
+	}
+	if checker, ok := s.musicbrainzClient.(interface {
+		CheckConnectivityWithBasicAuth(context.Context, string, string, musicbrainz.BasicAuth) musicbrainz.CheckResult
+	}); ok {
+		return checker.CheckConnectivityWithBasicAuth(ctx, config.Mode, config.BaseURL, auth), nil
+	}
+	if config.BasicAuthConfigured {
+		return musicbrainz.CheckResult{}, fmt.Errorf("authenticated MusicBrainz checker is unavailable")
+	}
+	return s.musicbrainzClient.CheckConnectivity(ctx, config.Mode, config.BaseURL), nil
+}
+
+func (s *SetupService) SaveMusicBrainz(ctx context.Context, mode, baseURL string, updates ...settings.SetupMusicBrainzAuthUpdate) (string, error) {
+	identity, err := s.registry.SetSetupMusicBrainzConfig(ctx, mode, baseURL, updates...)
 	if err != nil {
 		return "", fmt.Errorf("save setup MusicBrainz settings: %w", err)
 	}
@@ -697,11 +727,19 @@ func (s *SetupService) StartGenreCatalogRefresh(ctx context.Context, identity st
 	return s.genreCatalog.StartSetupRefresh(ctx, identity)
 }
 
-func (s *SetupService) SaveMusicBrainzSettings(ctx context.Context, mode, baseURL *string, expected settings.MusicBrainzSettingsExpected, throttle *bool, delaySeconds *float64) error {
-	if err := s.registry.UpdateMusicBrainzSettings(ctx, expected, mode, baseURL, throttle, delaySeconds); err != nil {
+func (s *SetupService) SaveMusicBrainzSettings(ctx context.Context, mode, baseURL *string, expected settings.MusicBrainzSettingsExpected, throttle *bool, delaySeconds *float64, edits ...*settings.MusicBrainzBasicAuthEdit) error {
+	if err := s.registry.UpdateMusicBrainzSettings(ctx, expected, mode, baseURL, throttle, delaySeconds, edits...); err != nil {
 		return fmt.Errorf("save MusicBrainz settings: %w", err)
 	}
 	return nil
+}
+
+func (s *SetupService) SaveMusicBrainzSettingsWithIdentity(ctx context.Context, mode, baseURL *string, expected settings.MusicBrainzSettingsExpected, throttle *bool, delaySeconds *float64, edit *settings.MusicBrainzBasicAuthEdit) (string, error) {
+	identity, err := s.registry.UpdateMusicBrainzSettingsWithIdentity(ctx, expected, mode, baseURL, throttle, delaySeconds, edit)
+	if err != nil {
+		return "", fmt.Errorf("save MusicBrainz settings: %w", err)
+	}
+	return identity, nil
 }
 
 func (s *SetupService) SetLRCLIBEnabled(ctx context.Context, enabled bool) error {
@@ -739,8 +777,14 @@ func (s *SetupService) Complete(ctx context.Context, identity string) error {
 	if config.VerifiedAt == nil || (s.genreCatalog != nil && (!state.GenreCatalog.Ready || state.Runtime.MusicBrainzConfigIdentity != identity)) {
 		return settings.ErrSetupGenreCatalogNotReady
 	}
-	result := s.musicbrainzClient.CheckConnectivity(ctx, config.Mode, config.BaseURL)
+	result, err := s.checkMusicBrainzConnectivity(ctx, config)
+	if err != nil {
+		return err
+	}
 	if !result.Success {
+		if result.AuthenticationRejected {
+			return ErrMusicBrainzAuthenticationRejected
+		}
 		return fmt.Errorf("MusicBrainz connectivity check failed: %s", result.Error)
 	}
 	// Re-probe after the potentially slow request, against the exact paths

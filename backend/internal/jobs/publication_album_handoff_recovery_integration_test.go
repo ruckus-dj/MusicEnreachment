@@ -37,7 +37,7 @@ func TestRecoverAutomaticAlbumDiscographyReplansDiscardedDeliveryPostgreSQL(t *t
 		ProviderSourceID: uuid.New(), ArtistMBID: uuid.NewString(), ConfigurationIdentity: uuid.NewString(),
 	}
 	created, err := repository.DeferAutomaticAlbumDiscography(
-		ctx, applyID, args, client, &river.InsertOpts{Queue: persistence.MusicBrainzSelfHostedFetchQueue},
+		ctx, applyID, args, client, &river.InsertOpts{Queue: persistence.MusicBrainzFetchQueue},
 	)
 	if err != nil || !created {
 		t.Fatalf("defer automatic album = %v, %v", created, err)

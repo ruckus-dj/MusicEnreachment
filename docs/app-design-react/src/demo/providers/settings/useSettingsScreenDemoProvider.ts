@@ -147,13 +147,9 @@ export interface DemoSettings {
 
 export const initialDemoBackgroundLoad: BackgroundLoadNumbers = {
   queue_workers: {
-    "source-scan": 1,
-    "matching-local": 1,
-    "publication-preparation": 2,
-    "publication-assets": 1,
-    "library-artist-photo": 2,
-    "library-release-covers": 1,
-    "provider-acoustid": 1,
+    "source-scan": 4,
+    "matching-local": 4,
+    "publication-preparation": 4,
   },
   subprocess_limit: 4,
   musicbrainz_self_hosted_concurrency: 4,
@@ -447,6 +443,10 @@ export function useSettingsScreenDemoProvider({
   };
   const toolCatalog = useToolCatalogDemoProvider();
   const [acoustIDApplicationKey, setAcoustIDApplicationKey] = useState("");
+  const [authConfigured, setAuthConfigured] = useState(false);
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [authUsername, setAuthUsername] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
   const [notice, setNotice] = useState<NoticeKey | "" | "saved">("");
   const [confirming, setConfirming] = useState<{
     path: string;
@@ -1270,6 +1270,9 @@ export function useSettingsScreenDemoProvider({
       })
     )
       return;
+    setAuthConfigured(authEnabled);
+    setAuthUsername("");
+    setAuthPassword("");
     saveProviders(musicBrainzMode, musicBrainzURL, musicBrainzDelay);
   };
   const selectMusicBrainzMode = (
@@ -1820,6 +1823,24 @@ export function useSettingsScreenDemoProvider({
           verifiedAt: null,
           checked: musicBrainzIsVerified,
           dirty: providerDirty,
+          basicAuth: {
+            configured: authConfigured,
+            enabled: authEnabled,
+            username: authUsername,
+            password: authPassword,
+            disabled: pendingMusicBrainzCheck?.saving,
+            onEnabledChange: (enabled) => {
+              setAuthEnabled(enabled);
+              setAuthUsername("");
+              setAuthPassword("");
+            },
+            onUsernameChange: setAuthUsername,
+            onPasswordChange: setAuthPassword,
+          },
+          checkDisabled:
+            authEnabled &&
+            (!authConfigured || !!authUsername || !!authPassword) &&
+            (!authUsername.trim() || !authPassword),
         },
         lrclib: {
           enabled: settings.lrclibEnabled ?? true,
@@ -1835,9 +1856,20 @@ export function useSettingsScreenDemoProvider({
         onAcoustIDApplicationKeyChange: setAcoustIDApplicationKey,
         onSaveAcoustIDApplicationKey: saveAcoustIDApplicationKey,
         onDeleteAcoustIDApplicationKey: deleteAcoustIDApplicationKey,
-        onMusicBrainzModeChange: selectMusicBrainzMode,
-        onMusicBrainzBaseURLChange: (musicBrainzURL) =>
-          updateDraft({ musicBrainzURL }),
+        onMusicBrainzModeChange: (mode) => {
+          setAuthConfigured(false);
+          setAuthEnabled(false);
+          setAuthUsername("");
+          setAuthPassword("");
+          selectMusicBrainzMode(mode);
+        },
+        onMusicBrainzBaseURLChange: (musicBrainzURL) => {
+          setAuthConfigured(false);
+          setAuthEnabled(false);
+          setAuthUsername("");
+          setAuthPassword("");
+          updateDraft({ musicBrainzURL });
+        },
         onMusicBrainzThrottleChange: (musicBrainzThrottle) =>
           update({ musicBrainzThrottle }),
         onMusicBrainzDelaySecondsChange: (musicBrainzDelay) =>

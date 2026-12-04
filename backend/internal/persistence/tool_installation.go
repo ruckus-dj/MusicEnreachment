@@ -17,11 +17,17 @@ import (
 // ToolInstallationRepository owns managed tool installation records and their
 // activation. SetupManagerRepository embeds it temporarily for existing callers.
 type ToolInstallationRepository struct {
-	db *bun.DB
+	db            *bun.DB
+	riverInserter RiverInserter
 }
 
 func NewToolInstallationRepository(db *bun.DB) *ToolInstallationRepository {
 	return &ToolInstallationRepository{db: db}
+}
+
+// SetRiverInserter wires durable analysis wakes before workers start.
+func (repository *ToolInstallationRepository) SetRiverInserter(client RiverInserter) {
+	repository.riverInserter = client
 }
 
 func (repository *ToolInstallationRepository) ActivateInstallation(ctx context.Context, id uuid.UUID, packageKind, goos, goarch, activeSetting string) error {
@@ -48,7 +54,18 @@ func (repository *ToolInstallationRepository) ActivateInstallation(ctx context.C
 		} else if err != nil {
 			return fmt.Errorf("read setup completion: %w", err)
 		}
-		return repository.activateInstallationTx(ctx, tx, id, packageKind, goos, goarch, activeSetting)
+		var currentID string
+		err = tx.NewRaw("SELECT setting_value FROM app_setting WHERE setting_name = ?", activeSetting).Scan(ctx, &currentID)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("read active installation: %w", err)
+		}
+		if err := repository.activateInstallationTx(ctx, tx, id, packageKind, goos, goarch, activeSetting); err != nil {
+			return err
+		}
+		if currentID != id.String() {
+			return enqueuePendingSourceAnalysisRootWakes(ctx, tx, repository.riverInserter)
+		}
+		return nil
 	})
 }
 

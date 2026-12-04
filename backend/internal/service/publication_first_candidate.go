@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -34,7 +35,7 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 ) (resultErr error) {
 	store, ok := executor.repository.(publicationCandidateStore)
 	if !ok || executor.candidateJobs == nil || attempt.PreparedCandidate != nil || input.Audio == nil ||
-		attempt.ExpectedGeneration != nil || input.AudioUpgrade != nil || input.SourceRepublish != nil {
+		input.SourceRepublish != nil {
 		return errors.New("publication candidate preparation is unavailable")
 	}
 	manifest, nodes, err := publicationTarget(attempt.NamespaceManifest)
@@ -44,8 +45,26 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if !publicationTargetIsExactlyReserved(manifest, nodes) {
 		return persistence.ErrPublicationAdmissionConflict
 	}
-	if err := checkFirstPublicationCandidateCurrent(ctx, store, guard); err != nil {
-		return err
+	if input.AudioUpgrade == nil {
+		if attempt.ExpectedGeneration != nil {
+			return errors.New("publication candidate preparation is unavailable")
+		}
+		if err := checkFirstPublicationCandidateCurrent(ctx, store, guard); err != nil {
+			return err
+		}
+	} else {
+		current := input.AudioUpgrade.Current
+		expected, targetErr := audioUpgradeTargetRelativePath(current.RelativePath, input.Format, inputAudioFacts(input).AudioSourceFacts())
+		if input.Validate() != nil || attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != current.Generation ||
+			targetErr != nil || expected != manifest.RelativePath {
+			return persistence.ErrPublicationAdmissionConflict
+		}
+		if current.Ownership.SizeBytes == nil || *current.Ownership.SizeBytes > publicationStagingFinalBytes {
+			return errors.New("current publication exceeds the preparation size limit")
+		}
+		if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
+			return err
+		}
 	}
 	if _, err := executor.openSimpleAudioSource(ctx, guard, *input.Audio); err != nil {
 		return err
@@ -87,7 +106,31 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	}
 	preparation.PrivateAudioInput = true
 	preparation.AudioCandidateLimit = publicationStagingAudioBytes
-	prepared, err := preparation.Prepare(ctx, input, privateSource, work.absolute, filepath.Join(work.absolute, fileName))
+	var prepared PublicationSimplePreparationResult
+	if input.AudioUpgrade == nil {
+		prepared, err = preparation.Prepare(ctx, input, privateSource, work.absolute, filepath.Join(work.absolute, fileName))
+	} else {
+		current := input.AudioUpgrade.Current
+		parent, chain, openErr := openExistingPublicationParent(ctx, root, current.RelativePath)
+		if openErr != nil {
+			return openErr
+		}
+		defer closeOutputChain(chain)
+		mutation, ok := parent.(sourcefs.OutputMutation)
+		if !ok {
+			return errors.New("native current publication inspection is unavailable")
+		}
+		file, openErr := mutation.OpenExistingRegular(ctx, path.Base(current.RelativePath))
+		if openErr != nil {
+			return fmt.Errorf("open current audio-upgrade publication: %w", openErr)
+		}
+		inspection := filepath.Join(work.absolute, "current"+path.Ext(current.RelativePath))
+		copyErr := copyFrozenAudioUpgradeInspection(ctx, file, current.Ownership, inspection)
+		if err := errors.Join(copyErr, file.Close()); err != nil {
+			return err
+		}
+		prepared, err = preparation.PrepareAudioUpgrade(ctx, input, privateSource, inspection, work.absolute, filepath.Join(work.absolute, fileName))
+	}
 	if err != nil {
 		return err
 	}
@@ -175,7 +218,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	root sourcefs.OutputDirectory,
 ) (resultErr error) {
 	store, ok := executor.repository.(publicationCandidateStore)
-	if !ok || input.Audio == nil {
+	if !ok || input.Audio == nil || attempt.PreparedCandidate == nil {
 		return errors.New("publication candidate installation is unavailable")
 	}
 	receipt := attempt.PreparedCandidate
@@ -188,8 +231,16 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		receipt.InputsDigest != persistence.PublicationPreparedCandidateInputsDigest(attempt) {
 		return persistence.ErrPublicationAdmissionConflict
 	}
-	if err := checkFirstPublicationCandidateCurrent(ctx, store, guard); err != nil {
-		return err
+	if input.AudioUpgrade == nil {
+		if err := checkFirstPublicationCandidateCurrent(ctx, store, guard); err != nil {
+			return err
+		}
+	} else {
+		expected, targetErr := audioUpgradeTargetRelativePath(input.AudioUpgrade.Current.RelativePath, input.Format, inputAudioFacts(input).AudioSourceFacts())
+		if input.Validate() != nil || targetErr != nil || expected != manifest.RelativePath ||
+			attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != input.AudioUpgrade.Current.Generation {
+			return persistence.ErrPublicationAdmissionConflict
+		}
 	}
 	if _, err := executor.openSimpleAudioSource(ctx, guard, *input.Audio); err != nil {
 		return err
@@ -256,7 +307,47 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	if !ok {
 		return errors.New("native publication installation is unavailable")
 	}
-	committed, err := store.InstallPreparedPublicationCandidate(ctx, guard, receipt.Result, func(ctx context.Context) error {
+	result := receipt.Result
+	var oldInfo fs.FileInfo
+	var oldParent sourcefs.OutputDirectory
+	var oldChain []recoveryDirectory
+	var oldMutation sourcefs.OutputMutation
+	samePath := input.AudioUpgrade != nil && input.AudioUpgrade.Current.RelativePath == manifest.RelativePath
+	if input.AudioUpgrade != nil && (!alreadyMoved || !samePath) {
+		oldPath := input.AudioUpgrade.Current.RelativePath
+		oldParent, oldChain, err = openExistingPublicationParent(ctx, root, oldPath)
+		if err != nil {
+			return err
+		}
+		defer closeOutputChain(oldChain)
+		oldMutation, ok = oldParent.(sourcefs.OutputMutation)
+		if !ok {
+			return errors.New("native current publication inspection is unavailable")
+		}
+		oldInfo, err = reopenFrozenAudioUpgradePredecessor(ctx, oldMutation, path.Base(oldPath), input.AudioUpgrade.Current.Ownership)
+		if err != nil {
+			return err
+		}
+		if !samePath {
+			previous, readErr := executor.repository.ReadPublicationObsoleteOutputCandidate(ctx, guard, manifest.RelativePath)
+			if readErr != nil || previous == nil || previous.Publication.RelativePath != oldPath {
+				return errors.Join(readErr, persistence.ErrPublicationAdmissionConflict)
+			}
+			outputPath, configured, outputErr := executor.registry.GetOutputDirectory(ctx)
+			if outputErr != nil || !configured {
+				return errors.Join(outputErr, errors.New("publication output directory is unavailable"))
+			}
+			result.ObsoleteOutputCleanup, err = captureObsoletePublicationOutput(ctx, root, outputPath, previous.Publication, previous.NamespaceClaimID)
+			if err != nil {
+				return err
+			}
+			oldParentID, identityErr := oldParent.Identity(ctx)
+			if identityErr != nil || oldParentID != sourcefs.DirectoryIdentity(result.ObsoleteOutputCleanup.ParentIdentity) {
+				return errors.Join(identityErr, errors.New("audio-upgrade current parent changed"))
+			}
+		}
+	}
+	committed, err := store.InstallPreparedPublicationCandidate(ctx, guard, result, func(ctx context.Context) error {
 		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
 			return err
 		}
@@ -279,8 +370,25 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		if _, err := resolveSimpleAudioSourcePath(ctx, audio.ConfiguredRootPath, audio.RelativePath, audio.SizeBytes, audio.MTime); err != nil {
 			return err
 		}
+		if oldInfo != nil {
+			if err := verifyPublicationParentChain(ctx, root, oldChain); err != nil {
+				return err
+			}
+			current, err := reopenFrozenAudioUpgradePredecessor(ctx, oldMutation, path.Base(input.AudioUpgrade.Current.RelativePath), input.AudioUpgrade.Current.Ownership)
+			if err != nil || !samePublicationCandidateMeasurement(oldInfo, current) {
+				return errors.Join(err, errors.New("audio-upgrade current publication changed"))
+			}
+		}
 		if !alreadyMoved {
-			if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
+			if samePath {
+				replacer, ok := parent.(sourcefs.OutputAtomicReplace)
+				if !ok {
+					return errors.New("native atomic publication replacement is unavailable")
+				}
+				if err := replacer.AtomicReplaceExisting(ctx, work.dir, receipt.FileName, info, targetName, oldInfo); err != nil {
+					return fmt.Errorf("replace current publication with prepared candidate: %w", err)
+				}
+			} else if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
 				return fmt.Errorf("install prepared publication without replacing the target: %w", err)
 			}
 		}
@@ -304,6 +412,17 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	})
 	if err != nil || !committed {
 		return errors.Join(err, errors.New("prepared publication result was not committed"))
+	}
+	// The receipt is consumed only after a successful commit. Cleanup is
+	// best-effort and must not turn a committed publication into a failure.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	outputPath, configured, cleanupErr := executor.registry.GetOutputDirectory(cleanupCtx)
+	if cleanupErr == nil && configured {
+		cleanupErr = removeCommittedPublicationStaging(cleanupCtx, store, outputPath, *receipt, info)
+	}
+	if cleanupErr != nil {
+		slog.WarnContext(cleanupCtx, "clean committed publication staging", "error", cleanupErr)
 	}
 	return nil
 }

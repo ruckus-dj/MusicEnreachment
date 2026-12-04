@@ -5,8 +5,7 @@
  * The API uses snake_case transport fields; hosts map them to these camelCase
  * domain fields before binding the Operations screen. Pool names, operation
  * kinds, stage names and identifiers remain contract values: the view
- * translates known ones and falls back to the raw value for new queues or
- * kinds.
+ * shows only supported queues and translates known operation kinds.
  */
 
 export type OperationsPipelineStatus = "loading" | "ready" | "error";

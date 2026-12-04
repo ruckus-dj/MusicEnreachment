@@ -9,6 +9,8 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -17,6 +19,7 @@ import (
 // the number of jobs claimed, not how many already-claimed jobs may finish.
 type QueueWorkerLimits struct {
 	sourceAnalysis atomic.Int32
+	selfHostedMode atomic.Bool
 	background     atomic.Pointer[map[string]int]
 	backlogged     map[string]*atomic.Bool
 	change         atomic.Pointer[func()]
@@ -24,6 +27,7 @@ type QueueWorkerLimits struct {
 
 func NewQueueWorkerLimits(capacity WorkerCapacity) *QueueWorkerLimits {
 	limits := &QueueWorkerLimits{backlogged: make(map[string]*atomic.Bool)}
+	limits.selfHostedMode.Store(capacity.MusicBrainzUsesSelfHosted)
 	limits.SetSourceAnalysis(capacity.SourceAnalysis)
 	limits.ApplyBackgroundLoad(capacity.QueueWorkers, capacity.MusicBrainzSelfHosted)
 	for queue := range *limits.background.Load() {
@@ -45,9 +49,17 @@ func (l *QueueWorkerLimits) ApplyBackgroundLoad(queueWorkers map[string]int, sel
 			limits[queue] = value
 		}
 	}
-	limits[service.MusicBrainzSelfHostedFetchQueue] = selfHosted
+	limits[persistence.MusicBrainzFetchQueue] = selfHosted
 	l.background.Store(&limits)
 	l.signalChange()
+}
+
+// SetMusicBrainzSelfHosted changes future claims in the one MusicBrainz queue.
+// Each request still uses the transport policy for its actual destination.
+func (l *QueueWorkerLimits) SetMusicBrainzSelfHosted(enabled bool) {
+	if l.selfHostedMode.Swap(enabled) != enabled {
+		l.signalChange()
+	}
 }
 
 // SetChangeObserver installs a wake-up for changes to process-local limits.
@@ -71,13 +83,19 @@ func (l *QueueWorkerLimits) signalChange() {
 	}
 }
 
-// PipelineQueueLimits returns the live pool catalog in stable queue-name order.
-// It includes pools that are not user-configurable so the dashboard can show
-// every pool this process actually consumes.
+// PipelineQueueLimits returns the stages and provider queues relevant to an
+// operator. Transport-only providers and coordinators are reported separately.
 func (l *QueueWorkerLimits) PipelineQueueLimits() []service.PipelineQueueLimit {
 	queues := configuredQueues()
 	limits := make([]service.PipelineQueueLimit, 0, len(queues))
 	for name, config := range queues {
+		switch name {
+		case service.SourceScanQueue, service.SourceAnalysisQueue, persistence.MatchingLocalQueue,
+			publication.PreparationQueue, publication.Queue, publication.AssetsQueue,
+			persistence.MusicBrainzFetchQueue, service.AcoustIDFetchQueue, "incoming-grouping":
+		default:
+			continue
+		}
 		limit := config.MaxWorkers
 		if effective, adjustable := l.limit(name); adjustable {
 			limit = effective
@@ -91,6 +109,9 @@ func (l *QueueWorkerLimits) PipelineQueueLimits() []service.PipelineQueueLimit {
 func (l *QueueWorkerLimits) limit(queue string) (int, bool) {
 	if queue == service.SourceAnalysisQueue {
 		return int(l.sourceAnalysis.Load()), true
+	}
+	if queue == persistence.MusicBrainzFetchQueue && !l.selfHostedMode.Load() {
+		return 1, true
 	}
 	limit, ok := (*l.background.Load())[queue]
 	return limit, ok

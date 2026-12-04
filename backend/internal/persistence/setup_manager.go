@@ -109,6 +109,7 @@ func NewSetupManagerRepository(db *bun.DB) *SetupManagerRepository {
 // constructed and before workers start consuming jobs.
 func (repository *SetupManagerRepository) SetRiverInserter(client RiverInserter) {
 	repository.riverInserter = client
+	repository.ToolInstallationRepository.SetRiverInserter(client)
 }
 
 func (repository *SetupManagerRepository) CreateOperation(ctx context.Context, operation *Operation) error {
@@ -647,6 +648,11 @@ func (repository *SetupManagerRepository) FinalizeInstallation(ctx context.Conte
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("settle installation operation: %w", err)
 		}
+		if completionErr == nil {
+			if err := enqueuePendingSourceAnalysisRootWakes(ctx, tx, repository.riverInserter); err != nil {
+				return err
+			}
+		}
 		settled = true
 		return nil
 	})
@@ -715,6 +721,9 @@ func (repository *SetupManagerRepository) failInstallationDelivery(ctx context.C
 		operation.FinishedAt, operation.UpdatedAt = &now, now
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("settle failed installation operation: %w", err)
+		}
+		if err := enqueuePendingSourceAnalysisRootWakes(ctx, tx, repository.riverInserter); err != nil {
+			return err
 		}
 		changed = true
 		return nil
@@ -872,7 +881,7 @@ func (repository *SetupManagerRepository) FinishToolsRootMove(ctx context.Contex
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("finish tools root move: %w", err)
 		}
-		return nil
+		return enqueuePendingSourceAnalysisRootWakes(ctx, tx, repository.riverInserter)
 	})
 }
 
@@ -1155,6 +1164,7 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 		if err != nil {
 			return err
 		}
+		wasActiveMove := operation.Kind == "move_tools_root" && (operation.State == "queued" || operation.State == "running")
 		if err := transition(operation); err != nil {
 			return err
 		}
@@ -1212,6 +1222,11 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 		operation.UpdatedAt = time.Now().UTC()
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "river_job_id", "attempt", "started_at", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("transition operation: %w", err)
+		}
+		if wasActiveMove && operation.State == "failed" {
+			if err := enqueuePendingSourceAnalysisRootWakes(ctx, tx, repository.riverInserter); err != nil {
+				return err
+			}
 		}
 		if operation.Kind == sourceScanOperationKind && operation.FinishedAt != nil {
 			return recordScanPipelineScanFinished(ctx, tx, operation)
@@ -1366,9 +1381,52 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 			}
 			retryOptions = installationInsertOpts(retryOptions)
 		}
-		result, err := client.InsertTx(ctx, tx.Tx, args, retryOptions)
-		if err != nil {
-			return fmt.Errorf("insert retry River job: %w", err)
+		var jobID int64
+		if locked.Kind == "install" || locked.Kind == "move_tools_root" || locked.Kind == "activate" || locked.Kind == "delete" {
+			retrier, ok := client.(RiverRetrier)
+			if !ok {
+				return fmt.Errorf("retry operation: transactional River retry is unavailable")
+			}
+			if locked.RiverJobID == nil || locked.Attempt < 1 || args == nil || args.Kind() != "operation_v1" {
+				return fmt.Errorf("retry operation: original River delivery is unavailable")
+			}
+			expectedArgs, err := json.Marshal(struct {
+				OperationID uuid.UUID `json:"operation_id"`
+			}{locked.ID})
+			if err != nil {
+				return fmt.Errorf("retry operation: encode River identity: %w", err)
+			}
+			requestedArgs, err := json.Marshal(args)
+			if err != nil || string(requestedArgs) != string(expectedArgs) {
+				return fmt.Errorf("retry operation: invalid River arguments")
+			}
+			if options != nil && options.Queue != "" && options.Queue != "tools" {
+				return fmt.Errorf("retry operation: invalid River queue")
+			}
+			var state, kind, queue string
+			var argsMatch bool
+			if err := tx.NewRaw(`SELECT state, kind, queue, args = ?::jsonb FROM river_job WHERE id = ? FOR UPDATE`,
+				string(expectedArgs), *locked.RiverJobID).Scan(ctx, &state, &kind, &queue, &argsMatch); err != nil {
+				return fmt.Errorf("retry operation: lock original River job: %w", err)
+			}
+			if kind != "operation_v1" || queue != "tools" || !argsMatch ||
+				(state != "completed" && state != "discarded" && state != "cancelled") {
+				return fmt.Errorf("retry operation: original River delivery is not terminal or does not match")
+			}
+			job, err := retrier.JobRetryTx(ctx, tx.Tx, *locked.RiverJobID)
+			if err != nil {
+				return fmt.Errorf("retry operation: rearm River job: %w", err)
+			}
+			if job == nil || job.ID != *locked.RiverJobID || string(job.State) != "available" {
+				return fmt.Errorf("retry operation: River job was not rearmed")
+			}
+			jobID = job.ID
+		} else {
+			result, err := client.InsertTx(ctx, tx.Tx, args, retryOptions)
+			if err != nil {
+				return fmt.Errorf("insert retry River job: %w", err)
+			}
+			jobID = result.Job.ID
 		}
 		if locked.Kind == "install" || locked.Kind == "move_tools_root" {
 			oldJobID := int64(0)
@@ -1378,7 +1436,7 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 			claimResult, err := tx.NewRaw(`UPDATE tools_execution_claim
 				SET attempt = ?, river_job_id = ?, claimed_at = now()
 				WHERE operation_id = ? AND attempt = ? AND river_job_id = ? AND borrower = ? AND NOT borrowed`,
-				locked.Attempt+1, result.Job.ID, locked.ID, locked.Attempt, oldJobID, locked.Kind).Exec(ctx)
+				locked.Attempt+1, jobID, locked.ID, locked.Attempt, oldJobID, locked.Kind).Exec(ctx)
 			if err != nil {
 				return fmt.Errorf("handoff tools execution claim for retry: %w", err)
 			}
@@ -1410,7 +1468,7 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		locked.FinishedAt = nil
 		locked.BytesCompleted = 0
 		locked.BytesTotal = nil
-		locked.RiverJobID = &result.Job.ID
+		locked.RiverJobID = &jobID
 		locked.Attempt++
 		locked.UpdatedAt = time.Now().UTC()
 		locked.ProviderDeliveryClaimedAt = nil
@@ -1427,12 +1485,12 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 }
 
 // RequeueMatchingApplyOperation preserves the child's immutable intent while
-// replacing a dead or explicitly failed River delivery in the same transaction.
+// rearming a dead or explicitly failed River delivery in the same transaction.
 func (repository *SetupManagerRepository) RequeueMatchingApplyOperation(ctx context.Context, id uuid.UUID, client RiverInserter, args river.JobArgs, options *river.InsertOpts, recoverActive bool) (*Operation, error) {
-	return repository.requeueMatchingApplyOperation(ctx, id, client, args, options, recoverActive, 0)
+	return repository.requeueMatchingApplyOperation(ctx, id, client, args, options, recoverActive, 0, 0)
 }
 
-func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx context.Context, id uuid.UUID, client RiverInserter, args river.JobArgs, options *river.InsertOpts, recoverActive bool, recoveryAttempt int) (*Operation, error) {
+func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx context.Context, id uuid.UUID, client RiverInserter, args river.JobArgs, options *river.InsertOpts, recoverActive bool, recoveryAttempt int, recoveryJobID int64) (*Operation, error) {
 	if client == nil {
 		client = repository.riverInserter
 	}
@@ -1457,11 +1515,38 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		if err != nil {
 			return err
 		}
-		if recoveryAttempt != 0 && (current.Attempt != recoveryAttempt || (current.State != "queued" && current.State != "running")) {
+		if recoveryAttempt != 0 && (current.Attempt != recoveryAttempt || current.Stage != matchingApplyDeferredByToolInstall ||
+			(current.State != "queued" && current.State != "running")) {
 			return nil // A retry or settlement already superseded the recovery candidate.
 		}
 		if current.Kind != MatchingApplyOperationKind || (current.State != "failed" && (!recoverActive || (current.State != "queued" && current.State != "running"))) {
 			return fmt.Errorf("requeue matching apply: operation is not retryable")
+		}
+		if recoveryJobID != 0 && (current.RiverJobID == nil || *current.RiverJobID != recoveryJobID) {
+			return nil
+		}
+		var jobState string
+		if current.RiverJobID != nil {
+			err = tx.NewRaw(`SELECT state FROM river_job WHERE id=? AND kind=? AND queue=?
+				AND args=jsonb_build_object('operation_id', ?::text) FOR UPDATE`,
+				*current.RiverJobID, MatchingApplyOperationKind, MatchingLocalQueue, id.String()).Scan(ctx, &jobState)
+		} else {
+			err = sql.ErrNoRows
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			if recoverActive {
+				return nil
+			}
+			return fmt.Errorf("requeue matching apply: current River delivery is missing or invalid")
+		}
+		if err != nil {
+			return fmt.Errorf("requeue matching apply: lock current River delivery: %w", err)
+		}
+		if jobState != "completed" && jobState != "cancelled" && jobState != "discarded" {
+			if recoverActive {
+				return nil // River owns live deliveries and rescues interrupted workers.
+			}
+			return fmt.Errorf("requeue matching apply: current River delivery is not terminal")
 		}
 		var discriminator struct {
 			SchemaVersion int `json:"schema_version"`
@@ -1680,9 +1765,13 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 				return err
 			}
 		}
-		inserted, err := client.InsertTx(ctx, tx.Tx, args, options)
+		retrier, ok := client.(RiverRetrier)
+		if !ok {
+			return fmt.Errorf("requeue matching apply: River retry client is required")
+		}
+		retried, err := retrier.JobRetryTx(ctx, tx.Tx, *current.RiverJobID)
 		if err != nil {
-			if recoverActive && recoveryAttempt == 0 && errors.Is(err, ErrToolInstallationActive) {
+			if recoverActive && errors.Is(err, ErrToolInstallationActive) {
 				// Leave an exact, durable retry signal and continue recovering
 				// the other operations before River starts the installation.
 				if _, err := tx.NewUpdate().Model(current).Set("stage = ?", matchingApplyDeferredByToolInstall).
@@ -1691,21 +1780,29 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 				}
 				return nil
 			}
-			return fmt.Errorf("requeue matching apply: insert River job: %w", err)
+			return fmt.Errorf("requeue matching apply: retry River job: %w", err)
+		}
+		if retried == nil || retried.ID != *current.RiverJobID || retried.State != "available" {
+			return fmt.Errorf("requeue matching apply: River did not rearm the current delivery")
 		}
 		now := time.Now().UTC()
 		current.State, current.Stage = "queued", "retry:queued"
 		current.SafeError, current.StartedAt, current.FinishedAt = nil, nil, nil
-		current.RiverJobID = &inserted.Job.ID
 		current.ProviderDeliveryClaimedAt = nil
-		current.Attempt++
+		current.ProviderExecutionEpoch++
+		if !recoverActive {
+			current.Attempt++
+		}
 		current.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(current).Column("state", "stage", "safe_error", "started_at", "finished_at", "river_job_id", "provider_delivery_claimed_at", "attempt", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := tx.NewUpdate().Model(current).Column("state", "stage", "safe_error", "started_at", "finished_at", "provider_delivery_claimed_at", "provider_execution_epoch", "attempt", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("requeue matching apply: update operation: %w", err)
 		}
 		operation = current
 		return nil
 	})
+	if err == nil && operation == nil && !recoverActive {
+		return nil, fmt.Errorf("requeue matching apply: frozen authority is no longer current: %w", ErrIncomingMatchConflict)
+	}
 	return operation, err
 }
 

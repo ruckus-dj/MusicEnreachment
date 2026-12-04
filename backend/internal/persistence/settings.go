@@ -49,6 +49,9 @@ func (r *SettingsRepository) GetPublicationPlanningValues(ctx context.Context) (
 }
 
 func (r *SettingsRepository) Get(ctx context.Context, name string) (string, bool, error) {
+	if isMusicBrainzSecretSetting(name) {
+		return "", false, fmt.Errorf("MusicBrainz credentials require an exact configuration snapshot")
+	}
 	var setting AppSetting
 	err := r.db.NewSelect().Model(&setting).Where("setting_name = ?", name).Scan(ctx)
 	if err != nil {
@@ -65,6 +68,9 @@ func (r *SettingsRepository) Set(ctx context.Context, name, value string) error 
 }
 
 func (r *SettingsRepository) Delete(ctx context.Context, name string) error {
+	if isMusicBrainzConfigSetting(name) {
+		return fmt.Errorf("MusicBrainz configuration must be updated as a group")
+	}
 	if _, err := r.db.NewDelete().Model((*AppSetting)(nil)).Where("setting_name = ?", name).Exec(ctx); err != nil {
 		return fmt.Errorf("delete setting %q: %w", name, err)
 	}
@@ -174,6 +180,17 @@ func (r *SettingsRepository) ReadAcoustIDCredential(ctx context.Context) (string
 func (r *SettingsRepository) SetMany(ctx context.Context, values map[string]string) error {
 	if len(values) == 0 {
 		return nil
+	}
+	for name := range values {
+		if isMusicBrainzSecretSetting(name) {
+			return fmt.Errorf("MusicBrainz credentials require the dedicated update")
+		}
+	}
+	_, changesMode := values[appsettings.MusicBrainzModeKey]
+	_, changesAddress := values[appsettings.MusicBrainzBaseURLKey]
+	_, hasIdentity := values[appsettings.MusicBrainzConfigIdentityKey]
+	if (changesMode || changesAddress) && (!changesMode || !changesAddress || !hasIdentity) {
+		return fmt.Errorf("MusicBrainz target and configuration identity must be updated together")
 	}
 	values = cloneSettingValues(values)
 	_, toolsChange := values["tools_directory"]
@@ -340,6 +357,17 @@ func preserveOrRotateMusicBrainzIdentity(ctx context.Context, tx bun.Tx, values 
 		endpoint = current["musicbrainz_base_url"]
 	}
 	changed := before != musicBrainzProviderTarget(mode, endpoint)
+	currentMode := current["musicbrainz_mode"]
+	if currentMode == "" {
+		currentMode = "public"
+	}
+	if currentMode != mode || current["musicbrainz_base_url"] != endpoint {
+		if _, err := tx.NewDelete().Model((*AppSetting)(nil)).Where("setting_name IN (?)", bun.List([]string{appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey})).Exec(ctx); err != nil {
+			return false, fmt.Errorf("clear MusicBrainz credentials: %w", err)
+		}
+		values["musicbrainz_verified_at"] = ""
+		return changed, nil
+	}
 	if !changed {
 		if identity := current["musicbrainz_config_identity"]; identity != "" {
 			values["musicbrainz_config_identity"] = identity
@@ -365,6 +393,87 @@ func readOptionalSetting(ctx context.Context, tx bun.Tx, name string) (*string, 
 		return nil, err
 	}
 	return &value, nil
+}
+
+func applyMusicBrainzBasicAuth(ctx context.Context, tx bun.Tx, mode, baseURL string, edit *appsettings.MusicBrainzBasicAuthEdit, values map[string]string) error {
+	if edit == nil {
+		return nil
+	}
+	if err := appsettings.ValidateMusicBrainzBasicAuth(mode, baseURL, edit); err != nil {
+		return err
+	}
+	username, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBasicAuthUsernameKey)
+	if err != nil {
+		return err
+	}
+	password, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBasicAuthPasswordKey)
+	if err != nil {
+		return err
+	}
+	if edit.Clear {
+		if username == nil && password == nil {
+			return nil
+		}
+		if _, err := tx.NewDelete().Model((*AppSetting)(nil)).Where("setting_name IN (?)", bun.List([]string{appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey})).Exec(ctx); err != nil {
+			return fmt.Errorf("clear MusicBrainz credentials: %w", err)
+		}
+	} else {
+		if username != nil && password != nil && *username == edit.Username && *password == edit.Password {
+			return nil
+		}
+		for _, row := range []AppSetting{{Name: appsettings.MusicBrainzBasicAuthUsernameKey, Value: edit.Username}, {Name: appsettings.MusicBrainzBasicAuthPasswordKey, Value: edit.Password}} {
+			if _, err := tx.Tx.ExecContext(ctx, `INSERT INTO app_setting(setting_name, setting_value) VALUES ($1, $2) ON CONFLICT (setting_name) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = now()`, row.Name, row.Value); err != nil {
+				return fmt.Errorf("save MusicBrainz credentials")
+			}
+		}
+	}
+	values[appsettings.MusicBrainzConfigIdentityKey] = uuid.NewString()
+	values[appsettings.MusicBrainzVerifiedAtKey] = ""
+	return nil
+}
+
+func (r *SettingsRepository) ReadMusicBrainzBasicAuth(ctx context.Context, config appsettings.MusicBrainzConfig) (musicbrainz.BasicAuth, error) {
+	var auth musicbrainz.BasicAuth
+	err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+			return fmt.Errorf("lock MusicBrainz configuration: %w", err)
+		}
+		for _, field := range []struct{ name, value, fallback string }{
+			{appsettings.MusicBrainzModeKey, config.Mode, "public"},
+			{appsettings.MusicBrainzBaseURLKey, config.BaseURL, ""},
+			{appsettings.MusicBrainzConfigIdentityKey, config.Identity, ""},
+		} {
+			if err := checkExpectedSetting(ctx, tx, "?", field.name, field.value, field.fallback); err != nil {
+				return err
+			}
+		}
+		username, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBasicAuthUsernameKey)
+		if err != nil {
+			return err
+		}
+		password, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBasicAuthPasswordKey)
+		if err != nil {
+			return err
+		}
+		if username == nil && password == nil {
+			if config.BasicAuthConfigured {
+				return appsettings.ErrSettingsConflict
+			}
+			return nil
+		}
+		if username == nil || password == nil || !config.BasicAuthConfigured {
+			return appsettings.ErrSettingsConflict
+		}
+		if err := appsettings.ValidateMusicBrainzBasicAuth(config.Mode, config.BaseURL, &appsettings.MusicBrainzBasicAuthEdit{Username: *username, Password: *password}); err != nil {
+			return err
+		}
+		auth = musicbrainz.BasicAuth{Username: *username, Password: *password}
+		return nil
+	})
+	if err != nil {
+		return musicbrainz.BasicAuth{}, err
+	}
+	return auth, nil
 }
 
 func musicBrainzProviderTarget(mode, baseURL string) string {
@@ -395,6 +504,16 @@ func (r *SettingsRepository) GetMusicBrainzConfigValues(ctx context.Context) (ma
 		for _, row := range rows {
 			values[row.Name] = row.Value
 		}
+		var count int
+		if err := tx.NewRaw("SELECT count(*) FROM app_setting WHERE setting_name IN (?, ?)", appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey).Scan(ctx, &count); err != nil {
+			return err
+		}
+		if count != 0 && count != 2 {
+			return fmt.Errorf("invalid stored MusicBrainz credentials")
+		}
+		if count == 2 {
+			values["musicbrainz_basic_auth_configured"] = "true"
+		}
 		return nil
 	})
 	return values, err
@@ -416,9 +535,9 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 			Value string `bun:"setting_value"`
 		}
 		if err := tx.NewRaw(`SELECT setting_name,
-			CASE WHEN setting_name IN (?, ?) THEN '' ELSE setting_value END AS setting_value
+			CASE WHEN setting_name IN (?, ?, ?, ?) THEN '' ELSE setting_value END AS setting_value
 			FROM app_setting
-			WHERE setting_name IN (?)`, appsettings.AcoustIDApplicationKey, appsettings.GitHubTokenKey,
+			WHERE setting_name IN (?)`, appsettings.AcoustIDApplicationKey, appsettings.GitHubTokenKey, appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey,
 			bun.List([]string{
 				appsettings.ToolsDirectoryKey, appsettings.WorkDirectoryKey, appsettings.OutputDirectoryKey,
 				appsettings.OutputCaseSensitiveKey, appsettings.OutputUnicodeNormalizationKey, appsettings.PublicationFormatKey,
@@ -428,6 +547,7 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 				appsettings.LRCLIBEnabledKey, appsettings.LogLevelKey, appsettings.ActiveFFmpegInstallationKey, appsettings.ActiveFPCalcInstallationKey,
 				appsettings.SourceFileConcurrencyKey, appsettings.MatchingPairThresholdKey, appsettings.AcoustIDApplicationKey, appsettings.GitHubTokenKey,
 				appsettings.AcoustIDApplicationKeyVerifiedKey,
+				appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey,
 			})).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("read runtime settings snapshot: %w", err)
 		}
@@ -440,6 +560,8 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 				snapshot.AcoustIDApplicationKeyVerified = row.Value == "true"
 			case appsettings.GitHubTokenKey:
 				snapshot.HasGitHubToken = true
+			case appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey:
+				snapshot.MusicBrainzBasicAuthConfigured = true
 			default:
 				snapshot.Values[row.Name] = row.Value
 			}
@@ -905,6 +1027,14 @@ func (r *SettingsRepository) SetMusicBrainzVerifiedIfCurrent(ctx context.Context
 // the supplied identity and clears verification. Setup completion is locked
 // before the MusicBrainz configuration, and a write after completion is refused.
 func (r *SettingsRepository) SetSetupMusicBrainzConfig(ctx context.Context, mode, baseURL, identity string) (string, error) {
+	return r.setSetupMusicBrainzConfig(ctx, mode, baseURL, identity, nil, nil)
+}
+
+func (r *SettingsRepository) SetSetupMusicBrainzConfigWithAuth(ctx context.Context, mode, baseURL, identity string, edit *appsettings.MusicBrainzBasicAuthEdit, expected *string) (string, error) {
+	return r.setSetupMusicBrainzConfig(ctx, mode, baseURL, identity, edit, expected)
+}
+
+func (r *SettingsRepository) setSetupMusicBrainzConfig(ctx context.Context, mode, baseURL, identity string, edit *appsettings.MusicBrainzBasicAuthEdit, expected *string) (string, error) {
 	if identity == "" {
 		return "", fmt.Errorf("setup MusicBrainz configuration identity is required")
 	}
@@ -930,6 +1060,44 @@ func (r *SettingsRepository) SetSetupMusicBrainzConfig(ctx context.Context, mode
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext(?))", "musicbrainz-config"); err != nil {
 			return fmt.Errorf("lock MusicBrainz configuration: %w", err)
 		}
+		if edit != nil || expected != nil {
+			if expected == nil {
+				return fmt.Errorf("expected MusicBrainz identity is required")
+			}
+			if err := checkExpectedSetting(ctx, tx, "?", appsettings.MusicBrainzConfigIdentityKey, *expected, ""); err != nil {
+				return err
+			}
+		}
+		if edit == nil && expected == nil {
+			username, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBasicAuthUsernameKey)
+			if err != nil {
+				return err
+			}
+			password, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBasicAuthPasswordKey)
+			if err != nil {
+				return err
+			}
+			if username != nil || password != nil {
+				currentMode, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzModeKey)
+				if err != nil {
+					return err
+				}
+				currentURL, err := readOptionalSetting(ctx, tx, appsettings.MusicBrainzBaseURLKey)
+				if err != nil {
+					return err
+				}
+				savedMode, savedURL := "public", ""
+				if currentMode != nil {
+					savedMode = *currentMode
+				}
+				if currentURL != nil {
+					savedURL = *currentURL
+				}
+				if savedMode != mode || savedURL != baseURL {
+					return fmt.Errorf("%w: expected MusicBrainz identity is required", appsettings.ErrSettingsConflict)
+				}
+			}
+		}
 		values := map[string]string{
 			appsettings.MusicBrainzModeKey:           mode,
 			appsettings.MusicBrainzBaseURLKey:        baseURL,
@@ -939,6 +1107,9 @@ func (r *SettingsRepository) SetSetupMusicBrainzConfig(ctx context.Context, mode
 		changed, err := preserveOrRotateMusicBrainzIdentity(ctx, tx, values)
 		if err != nil {
 			return fmt.Errorf("compare MusicBrainz provider target: %w", err)
+		}
+		if err := applyMusicBrainzBasicAuth(ctx, tx, mode, baseURL, edit, values); err != nil {
+			return err
 		}
 		names := make([]string, 0, len(values))
 		for name := range values {
@@ -972,6 +1143,9 @@ func (r *SettingsRepository) SetSetupMusicBrainzConfig(ctx context.Context, mode
 
 // SetIfAbsent atomically writes a setting once and returns its persisted value.
 func (r *SettingsRepository) SetIfAbsent(ctx context.Context, name, value string) (string, error) {
+	if isMusicBrainzConfigSetting(name) {
+		return "", fmt.Errorf("MusicBrainz configuration must be updated as a group")
+	}
 	err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		_, err := tx.NewInsert().Model(&AppSetting{Name: name, Value: value}).On("CONFLICT (setting_name) DO NOTHING").Exec(ctx)
 		return err
@@ -981,6 +1155,19 @@ func (r *SettingsRepository) SetIfAbsent(ctx context.Context, name, value string
 	}
 	persisted, _, err := r.Get(ctx, name)
 	return persisted, err
+}
+
+func isMusicBrainzSecretSetting(name string) bool {
+	return name == appsettings.MusicBrainzBasicAuthUsernameKey || name == appsettings.MusicBrainzBasicAuthPasswordKey
+}
+
+func isMusicBrainzConfigSetting(name string) bool {
+	switch name {
+	case appsettings.MusicBrainzModeKey, appsettings.MusicBrainzBaseURLKey, appsettings.MusicBrainzConfigIdentityKey:
+		return true
+	default:
+		return isMusicBrainzSecretSetting(name)
+	}
 }
 
 // InitializePlatform serializes first starts and persists both immutable keys together.
@@ -1150,7 +1337,7 @@ func (r *SettingsRepository) CompleteSetupIfCurrent(ctx context.Context, expecte
 		}
 		for name, checked := range expected {
 			if saved, exists := values[name]; !exists || saved != checked {
-				return fmt.Errorf("setup configuration changed during final check")
+				return fmt.Errorf("%w: setup configuration changed during final check", appsettings.ErrSettingsConflict)
 			}
 		}
 		if firstCompletion {

@@ -54,7 +54,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         name: "source-scan",
         busy: 1,
-        limit: 1,
+        limit: 4,
         ready: 2,
         running: [{ kind: "scan_source", operationId: activeScanId }],
       },
@@ -72,9 +72,23 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         ],
       },
       {
+        name: "incoming-grouping",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "publication-preparation",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
         name: "matching-local",
         busy: 0,
-        limit: 1,
+        limit: 4,
         ready: 5,
         running: [],
       },
@@ -88,7 +102,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         ],
       },
       {
-        name: "provider-musicbrainz-public",
+        name: "provider-musicbrainz",
         busy: 1,
         limit: 1,
         ready: 2,
@@ -99,6 +113,13 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
             providerState: "waiting_limit",
           },
         ],
+      },
+      {
+        name: "provider-lrclib",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
       },
       {
         name: "provider-acoustid",
@@ -149,7 +170,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         name: "source-scan",
         busy: 1,
-        limit: 1,
+        limit: 4,
         ready: 1,
         running: [{ kind: "scan_source", operationId: activeScanId }],
       },
@@ -168,9 +189,23 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         ],
       },
       {
+        name: "incoming-grouping",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "publication-preparation",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
         name: "matching-local",
         busy: 1,
-        limit: 1,
+        limit: 4,
         ready: 4,
         running: [
           { kind: "matching_evaluation_v1", operationId: matchingOperationId },
@@ -186,7 +221,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         ],
       },
       {
-        name: "provider-musicbrainz-public",
+        name: "provider-musicbrainz",
         busy: 1,
         limit: 1,
         ready: 1,
@@ -197,6 +232,13 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
             providerState: "waiting_response",
           },
         ],
+      },
+      {
+        name: "provider-lrclib",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
       },
       {
         name: "provider-acoustid",
@@ -241,7 +283,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         name: "source-scan",
         busy: 0,
-        limit: 1,
+        limit: 4,
         ready: 0,
         running: [],
       },
@@ -253,9 +295,23 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         running: [{ kind: "analyze_source" }],
       },
       {
+        name: "incoming-grouping",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "publication-preparation",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
         name: "matching-local",
         busy: 1,
-        limit: 1,
+        limit: 4,
         ready: 0,
         running: [
           { kind: "matching_evaluation_v1", operationId: matchingOperationId },
@@ -271,7 +327,14 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         ],
       },
       {
-        name: "provider-musicbrainz-public",
+        name: "provider-musicbrainz",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "provider-lrclib",
         busy: 0,
         limit: 1,
         ready: 0,
@@ -326,7 +389,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         name: "source-scan",
         busy: 0,
-        limit: 1,
+        limit: 4,
         ready: 0,
         running: [],
       },
@@ -338,9 +401,23 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         running: [],
       },
       {
+        name: "incoming-grouping",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "publication-preparation",
+        busy: 0,
+        limit: 4,
+        ready: 0,
+        running: [],
+      },
+      {
         name: "matching-local",
         busy: 0,
-        limit: 1,
+        limit: 4,
         ready: 0,
         running: [],
       },
@@ -352,7 +429,14 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
         running: [],
       },
       {
-        name: "provider-musicbrainz-public",
+        name: "provider-musicbrainz",
+        busy: 0,
+        limit: 1,
+        ready: 0,
+        running: [],
+      },
+      {
+        name: "provider-lrclib",
         busy: 0,
         limit: 1,
         ready: 0,
@@ -399,6 +483,24 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
 ];
 
 const initialPipeline: OperationsPipelineSnapshot = { status: "loading" };
+
+function demoPipelineSnapshot(step: number): OperationsPipelineSnapshot {
+  const snapshot = pipelineSnapshots[step];
+  if (snapshot.status !== "ready") return snapshot;
+  return {
+    ...snapshot,
+    pools: [
+      ...(snapshot.pools ?? []).map((pool) =>
+        pool.name === "incoming-grouping" ? { ...pool, limit: 1 } : pool,
+      ),
+      ...[
+        "provider-apple-music",
+        "provider-cover-art-archive",
+        "provider-wikimedia",
+      ].map((name) => ({ name, busy: 0, limit: 1, ready: 0, running: [] })),
+    ],
+  };
+}
 
 export type RecoveredSnapshot = NonNullable<OriginalTrack["published"]>;
 
@@ -488,7 +590,7 @@ export function useOperationsDemoProvider({
   useEffect(() => {
     if (pipeline.status !== "loading") return;
     const timer = setTimeout(
-      () => setPipeline(pipelineSnapshots[0]),
+      () => setPipeline(demoPipelineSnapshot(0)),
       demoPipelineLoadingDelayMs,
     );
     return () => clearTimeout(timer);
@@ -499,7 +601,7 @@ export function useOperationsDemoProvider({
     const timer = setTimeout(() => {
       const next = pipelineStep + 1;
       setPipelineStep(next);
-      setPipeline(pipelineSnapshots[next]);
+      setPipeline(demoPipelineSnapshot(next));
     }, demoPipelineStepDelayMs);
     return () => clearTimeout(timer);
   }, [pipeline.status, pipelineStep]);

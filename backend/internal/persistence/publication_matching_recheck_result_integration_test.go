@@ -211,6 +211,38 @@ func writeMatchingRecheckOutput(t *testing.T, root, relativePath, contents strin
 	}}
 }
 
+func TestMatchingRecheckMixedReceiptsEnqueueOnLastSamePathPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	moved := preparePublicationResultFixture(t)
+	same := preparePublicationResultFixtureWithDatabase(t, moved.db, "same")
+	root := t.TempDir()
+	movedOld, movedClaim, movedSource, _ := seedMatchingRecheckMove(t, moved, root, false)
+	sameOld, sameClaim, sameSource, _ := seedMatchingRecheckMove(t, same, root, true)
+	recheck := seedMatchingRecheckBatch(t, moved.db, movedSource, sameSource)
+	seedMatchingRecheckReceipt(t, moved, recheck, movedOld, movedClaim, false)
+	seedMatchingRecheckReceipt(t, same, recheck, sameOld, sameClaim, true)
+	repository := NewSetupManagerRepository(moved.db)
+	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, moved.db))
+	for _, fixture := range []publicationExecutionFixture{moved, same} {
+		err := moved.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, &TrackPublicationAttempt{OperationID: fixture.guard.OperationID})
+			if err != nil {
+				return err
+			}
+			return repository.settlePublicationMatchingRecheckResultTx(ctx, tx, member)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var jobs int
+	if err := moved.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'recheck_id'=? AND args->>'output_epoch'=?`,
+		MatchingRecheckMovedFinalizeJobKind, recheck.String(), same.guard.Epoch.String()).Scan(ctx, &jobs); err != nil || jobs != 1 {
+		t.Fatalf("mixed receipts finalization jobs=%d err=%v", jobs, err)
+	}
+}
+
 func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -237,6 +269,18 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		}
 	}
 	commit(first, firstResult)
+	var jobs int
+	countFinalizeJobs := func() int {
+		t.Helper()
+		if err := first.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'recheck_id'=? AND args->>'output_epoch'=?`,
+			MatchingRecheckMovedFinalizeJobKind, recheck.String(), first.guard.Epoch.String()).Scan(ctx, &jobs); err != nil {
+			t.Fatal(err)
+		}
+		return jobs
+	}
+	if countFinalizeJobs() != 0 {
+		t.Fatal("partial receipt set enqueued finalization")
+	}
 	for _, id := range []uuid.UUID{firstOld.PositionID, first.guard.ExpectedPositionID} {
 		if used, err := matchingRecheckPublicationUsesPosition(ctx, first.db, firstOld.Epoch, id); err != nil || !used {
 			t.Fatalf("unsettled move endpoint %s is not protected: %v, %v", id, used, err)
@@ -274,7 +318,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	}
 	finalize := func() {
 		t.Helper()
-		if err := repository.FinalizeMatchingRecheckMovedOutputs(ctx, 1, capture); err != nil {
+		if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, capture); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -282,12 +326,33 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if captures != 0 {
 		t.Fatal("partial success reached native proof")
 	}
+	if err := repository.RecordMatchingRecheckMoveCandidate(ctx, second.guard, secondResult.Observation.RelativePath, secondResult.Observation.PayloadSHA256); err != nil {
+		t.Fatal(err)
+	}
+	failing := &sourceRepublishFailAfterRiverInsert{RiverInserter: newSourceRepublishRiverClient(t, ctx, first.db)}
+	repository.SetRiverInserter(failing)
+	if committed, err := repository.CommitPublicationResult(ctx, second.guard, secondResult); err == nil || committed {
+		t.Fatalf("failed enqueue committed receipt: committed=%v err=%v", committed, err)
+	}
+	var receiptCommitted bool
+	if err := first.db.NewRaw(`SELECT committed_at IS NOT NULL FROM matching_local_recheck_publication WHERE operation_id=?`, second.guard.OperationID).Scan(ctx, &receiptCommitted); err != nil || receiptCommitted || countFinalizeJobs() != 0 {
+		t.Fatalf("failed enqueue did not roll back receipt and job: committed=%v err=%v", receiptCommitted, err)
+	}
+	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, first.db))
 	commit(second, secondResult)
+	if countFinalizeJobs() != 1 {
+		t.Fatal("complete receipt set did not enqueue exact finalization")
+	}
+	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, uuid.New(), capture); err != nil || captures != 0 {
+		t.Fatalf("stale epoch reached native proof: captures=%d err=%v", captures, err)
+	}
 	secondTarget := filepath.Join(root, filepath.FromSlash(secondResult.Observation.RelativePath))
 	if err := os.Rename(secondTarget, secondTarget+".hidden"); err != nil {
 		t.Fatal(err)
 	}
-	finalize()
+	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, capture); !errors.Is(err, ErrMatchingRecheckMovedOutputPending) {
+		t.Fatalf("missing destination: got %v, want pending", err)
+	}
 	var predecessors int
 	if err := first.db.NewRaw(`SELECT count(*) FROM track_publication WHERE position_id IN (?,?)`, firstOld.PositionID, secondOld.PositionID).Scan(ctx, &predecessors); err != nil || predecessors != 2 {
 		t.Fatalf("missing destination retired predecessor: count=%d err=%v", predecessors, err)

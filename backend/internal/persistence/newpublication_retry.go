@@ -7,14 +7,13 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
 // RetryPublicationOperationAndEnqueue retries one failed first-audio or rewrite
 // publication under the same operation and frozen attempt. The operation, its
-// source hold identity transfer, and the new River job are committed atomically.
+// source hold identity transfer, and River delivery are committed atomically.
 func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ctx context.Context, id uuid.UUID, client RiverInserter) (*Operation, error) {
 	if client == nil {
 		return nil, errors.New("retry publication: River client is required")
@@ -110,14 +109,16 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		}
 
 		var held *PublicationSourceHold
+		var riverJob struct {
+			ID        int64  `bun:"id"`
+			Kind      string `bun:"kind"`
+			Queue     string `bun:"queue"`
+			State     string `bun:"state"`
+			Attempt   int    `bun:"attempt"`
+			ArgsMatch bool   `bun:"args_match"`
+		}
 		if operation.RiverJobID != nil {
-			var riverJob struct {
-				ID      int64  `bun:"id"`
-				Kind    string `bun:"kind"`
-				State   string `bun:"state"`
-				Attempt int    `bun:"attempt"`
-			}
-			err = tx.NewRaw(`SELECT id,kind,state,attempt FROM river_job WHERE id=? FOR UPDATE`, *operation.RiverJobID).Scan(ctx, &riverJob)
+			err = tx.NewRaw(`SELECT id,kind,queue,state,attempt,args = jsonb_build_object('operation_id', ?::text) AS args_match FROM river_job WHERE id=? FOR UPDATE`, id.String(), *operation.RiverJobID).Scan(ctx, &riverJob)
 			if errors.Is(err, sql.ErrNoRows) {
 				riverJob.State = "missing"
 			} else if err != nil {
@@ -174,25 +175,69 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			return err
 		}
 		preparedCandidate := attempt.PreparedCandidate != nil
-		requiresAssetPreparation := !preparedCandidate && publicationAttemptNeedsPreparedLyrics(attempt.FrozenInputs)
-		var jobArgs river.JobArgs = publication.TrackArgs{OperationID: id}
-		var insertOpts *river.InsertOpts
-		if requiresAssetPreparation {
-			jobArgs = publication.AssetsArgs{OperationID: id}
-		} else {
+		if !riverJob.ArgsMatch {
+			return errors.New("retry publication: original River delivery arguments do not match")
+		}
+		var jobID int64
+		switch riverJob.Kind {
+		case (publication.AssetsArgs{}).Kind():
+			if riverJob.Queue != publication.AssetsQueue || !publicationAttemptNeedsPreparedLyrics(attempt.FrozenInputs) || preparedCandidate {
+				return errors.New("retry publication: original asset delivery does not match the attempt")
+			}
+			if attempt.PreparedLyrics != nil {
+				// Assets are already committed: this is a stage handoff, not a
+				// retry of the registered asset delivery.
+				if err := attempt.PreparedLyrics.Validate(); err != nil {
+					return fmt.Errorf("retry publication: invalid prepared lyrics: %w", err)
+				}
+				trackInput, err := DecodePublicationInputs(attempt.FrozenInputs)
+				if err != nil {
+					return fmt.Errorf("retry publication: decode frozen install inputs: %w", err)
+				}
+				queue, err := publicationTrackQueue(ctx, tx, id, attempt, trackInput, false)
+				if err != nil {
+					return fmt.Errorf("retry publication: resolve install queue: %w", err)
+				}
+				result, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: id}, publication.TrackInsertOpts(queue))
+				if err != nil {
+					return fmt.Errorf("retry publication: insert handoff River job: %w", err)
+				}
+				if result == nil || result.Job == nil {
+					return errors.New("retry publication: River handoff job is missing")
+				}
+				jobID = result.Job.ID
+			}
+		case (publication.TrackArgs{}).Kind():
+			if !publicationAttemptReadyForTrackDelivery(attempt) {
+				return errors.New("retry publication: track delivery has no prepared lyrics")
+			}
 			trackInput, err := DecodePublicationInputs(attempt.FrozenInputs)
 			if err != nil {
 				return fmt.Errorf("retry publication: decode frozen install inputs: %w", err)
 			}
-			trackQueue, err := publicationTrackQueue(ctx, tx, id, attempt, trackInput, preparedCandidate)
+			trackQueue, err := publicationTrackQueue(ctx, tx, id, attempt, trackInput, false)
 			if err != nil {
 				return fmt.Errorf("retry publication: resolve install queue: %w", err)
 			}
-			insertOpts = publication.TrackInsertOpts(trackQueue)
+			if riverJob.Queue != trackQueue && (!preparedCandidate || riverJob.Queue != publication.Queue) {
+				return errors.New("retry publication: original track delivery has an unexpected queue")
+			}
+		default:
+			return errors.New("retry publication: original River delivery has an unexpected kind")
 		}
-		result, err := client.InsertTx(ctx, tx.Tx, jobArgs, insertOpts)
-		if err != nil {
-			return fmt.Errorf("retry publication: insert River job: %w", err)
+		if jobID == 0 {
+			retrier, ok := client.(RiverRetrier)
+			if !ok {
+				return errors.New("retry publication: transactional River retry is unavailable")
+			}
+			job, err := retrier.JobRetryTx(ctx, tx.Tx, *operation.RiverJobID)
+			if err != nil {
+				return fmt.Errorf("retry publication: rearm River job: %w", err)
+			}
+			if job == nil || job.ID != *operation.RiverJobID || string(job.State) != "available" {
+				return errors.New("retry publication: River job was not rearmed")
+			}
+			jobID = job.ID
 		}
 		operation.State = "queued"
 		operation.Stage = "queued"
@@ -201,7 +246,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		operation.FinishedAt = nil
 		operation.BytesCompleted = 0
 		operation.BytesTotal = nil
-		operation.RiverJobID = &result.Job.ID
+		operation.RiverJobID = &jobID
 		operation.Attempt++
 		if err := tx.NewRaw(`SELECT clock_timestamp()`).Scan(ctx, &operation.UpdatedAt); err != nil {
 			return fmt.Errorf("retry publication: read database clock: %w", err)
@@ -215,12 +260,12 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='queued' WHERE operation_id=?`, id).Exec(ctx); err != nil {
 				return fmt.Errorf("retry publication: queue frozen attempt: %w", err)
 			}
-		} else if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='queued',prepared_lyrics=NULL WHERE operation_id=?`, id).Exec(ctx); err != nil {
+		} else if _, err := tx.NewRaw(`UPDATE track_publication_attempt SET phase='queued' WHERE operation_id=?`, id).Exec(ctx); err != nil {
 			return fmt.Errorf("retry publication: queue frozen attempt: %w", err)
 		}
 		if held != nil {
 			held.ApplicationAttempt = operation.Attempt
-			held.RiverJobID = result.Job.ID
+			held.RiverJobID = jobID
 			if _, err := tx.NewInsert().Model(held).Exec(ctx); err != nil {
 				return fmt.Errorf("retry publication: transfer source hold: %w", err)
 			}

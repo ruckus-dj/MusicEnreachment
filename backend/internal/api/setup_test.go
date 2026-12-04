@@ -159,6 +159,16 @@ func (store apiSettingsStore) UpdateMusicBrainzSettingsIfCurrent(_ context.Conte
 	return nil
 }
 
+func (store apiSettingsStore) UpdateMusicBrainzSettingsWithIdentity(ctx context.Context, expected settings.MusicBrainzSettingsExpected, mode, baseURL *string, throttle *bool, delay *float64, edit *settings.MusicBrainzBasicAuthEdit) (string, error) {
+	if edit != nil {
+		return "", fmt.Errorf("credentials unavailable in test store")
+	}
+	if err := store.UpdateMusicBrainzSettingsIfCurrent(ctx, expected, mode, baseURL, throttle, delay); err != nil {
+		return "", err
+	}
+	return store[settings.MusicBrainzConfigIdentityKey], nil
+}
+
 func (store apiSettingsStore) SetIfAbsent(_ context.Context, key, value string) (string, error) {
 	if current, exists := store[key]; exists {
 		return current, nil

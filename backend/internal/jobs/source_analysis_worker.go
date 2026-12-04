@@ -49,6 +49,7 @@ type analysisWorkerRepository interface {
 	InvalidateSourceAnalysisWork(context.Context, persistence.SourceStepClaim, int) error
 	SettleNormalizedSourceAnalysisDelivery(context.Context, uuid.UUID, persistence.SourceAnalysisOperationDelivery, string, string, string) error
 	RecoverNormalizedSourceAnalysisDelivery(context.Context, uuid.UUID, persistence.SourceAnalysisOperationDelivery, string) error
+	SourceAnalysisDeliveryStepsComplete(context.Context, uuid.UUID, persistence.SourceAnalysisOperationDelivery) (bool, error)
 	CheckNormalizedSourceAnalysisToolHold(context.Context, uuid.UUID, uuid.UUID, int, int64, string) error
 }
 
@@ -130,6 +131,16 @@ func (worker *SourceAnalysisWorker) Work(ctx context.Context, job *river.Job[ser
 	}
 	delivery := persistence.SourceAnalysisOperationDelivery{Attempt: operation.Attempt, JobID: job.ID}
 	if operation.State == "running" {
+		complete, err := worker.repository.SourceAnalysisDeliveryStepsComplete(ctx, operation.ID, delivery)
+		if err != nil {
+			if errors.Is(err, persistence.ErrSourceAnalysisStale) {
+				return nil
+			}
+			return err
+		}
+		if complete {
+			return worker.settleDelivery(ctx, operation, job.ID, "succeeded", service.SourceAnalysisStageApplying, "")
+		}
 		rootID := operation.TargetSourceRootID
 		if err := worker.repository.RecoverNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, analysisSafeInterrupted); err != nil {
 			if errors.Is(err, persistence.ErrSourceAnalysisStale) {

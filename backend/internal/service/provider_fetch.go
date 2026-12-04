@@ -52,9 +52,7 @@ type automaticAlbumDiscographyRepository interface {
 }
 
 const (
-	ProviderFetchQueue              = persistence.MusicBrainzPublicFetchQueue
-	MusicBrainzSelfHostedFetchQueue = persistence.MusicBrainzSelfHostedFetchQueue
-	AcoustIDFetchQueue              = "provider-acoustid"
+	AcoustIDFetchQueue = "provider-acoustid"
 
 	acoustIDLookupOperationKind = "provider_acoustid_lookup"
 
@@ -81,7 +79,7 @@ type ProviderFetchOperationArgs struct {
 func (ProviderFetchOperationArgs) Kind() string { return "provider_fetch_v1" }
 
 func (ProviderFetchOperationArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: ProviderFetchQueue}
+	return river.InsertOpts{Queue: persistence.MusicBrainzFetchQueue}
 }
 
 type providerFetchIntent struct {

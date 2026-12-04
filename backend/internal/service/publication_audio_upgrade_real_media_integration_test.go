@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -179,6 +181,14 @@ func runAudioUpgradeCrashChild(t *testing.T, db *bun.DB, operationID uuid.UUID, 
 // The initial publication, reconciliation, audio-upgrade admission, candidate
 // validation, installation, and settlement all use the production services.
 func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *testing.T) {
+	testAudioUpgradeRealMultiImageCurrentPostgreSQL(t, false)
+}
+
+func TestPreparedAudioUpgradeChangedExtensionPostgreSQL(t *testing.T) {
+	testAudioUpgradeRealMultiImageCurrentPostgreSQL(t, true)
+}
+
+func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtension bool) {
 	ffmpegFromPath, err := exec.LookPath("ffmpeg")
 	if err != nil {
 		t.Skipf("native ffmpeg integration not executed: ffmpeg is unavailable: %v", err)
@@ -497,7 +507,10 @@ func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *t
 			}); err != nil {
 				t.Fatalf("request real publication reconciliation: %v", err)
 			}
-			inserter := reconciliationIntegrationInserter{}
+			inserter, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+			if err != nil {
+				t.Fatalf("create River inserter: %v", err)
+			}
 			repository.SetRiverInserter(inserter)
 			dispatched, err := repository.DispatchPendingPublicationReconciliations(ctx, inserter)
 			if err != nil || dispatched != 1 {
@@ -658,8 +671,14 @@ func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *t
 			// changed extension/path template. Admission must retain the old CURRENT
 			// as cleanup authority until the real delivery commits the new container.
 			oldCurrent := currentContext.Current
+			republishFormat := publication.AudioFormatMKA
+			republishExtension := "mka"
+			if changedExtension {
+				republishFormat = publication.AudioFormatM4A
+				republishExtension = "m4a"
+			}
 			if err := settingsRepo.SetMany(ctx, map[string]string{
-				settings.PublicationFormatKey:       string(publication.AudioFormatMKA),
+				settings.PublicationFormatKey:       string(republishFormat),
 				settings.PublicationPathTemplateKey: "Moved/current-inspection.{EXT}",
 			}); err != nil {
 				t.Fatalf("configure changed-path Matroska republish: %v", err)
@@ -703,7 +722,7 @@ func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *t
 			if err != nil || newContext == nil || newContext.Current == nil {
 				t.Fatalf("read republished CURRENT: %+v, %v", newContext, err)
 			}
-			if newContext.Current.Record.RelativePath != "Moved/current-inspection.mka" || newContext.Current.Record.Generation == committedGeneration {
+			if newContext.Current.Record.RelativePath != "Moved/current-inspection."+republishExtension || newContext.Current.Record.Generation == committedGeneration {
 				t.Fatalf("republished CURRENT path/generation = %q/%s", newContext.Current.Record.RelativePath, newContext.Current.Record.Generation)
 			}
 			newPath := filepath.Join(output, filepath.FromSlash(newContext.Current.Record.RelativePath))
@@ -722,7 +741,11 @@ func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *t
 					Name string `json:"format_name"`
 				} `json:"format"`
 			}
-			if err := json.Unmarshal(newProbe, &probeDocument); err != nil || len(probeDocument.Streams) != 1 || probeDocument.Streams[0].CodecType != "audio" || probeDocument.Streams[0].CodecName != "flac" || probeDocument.Streams[0].SampleRate != "48000" || probeDocument.Streams[0].BitsPerRawSample != "24" || !strings.Contains(probeDocument.Format.Name, "matroska") {
+			expectedCodec, expectedContainer := "flac", "matroska"
+			if changedExtension {
+				expectedCodec, expectedContainer = "alac", "mp4"
+			}
+			if err := json.Unmarshal(newProbe, &probeDocument); err != nil || len(probeDocument.Streams) != 1 || probeDocument.Streams[0].CodecType != "audio" || probeDocument.Streams[0].CodecName != expectedCodec || probeDocument.Streams[0].SampleRate != "48000" || probeDocument.Streams[0].BitsPerRawSample != "24" || !strings.Contains(probeDocument.Format.Name, expectedContainer) {
 				t.Fatalf("native Matroska/FLAC stream shape = %+v err=%v", probeDocument, err)
 			}
 			if _, err := os.Stat(destination); err != nil {
@@ -736,6 +759,11 @@ func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *t
 			// A manual matching result is a separate authority from the
 			// reconciliation that produced our earlier CURRENT.
 			beforeReceipt := newContext.Current
+			if changedExtension {
+				if err := settingsRepo.Set(ctx, settings.PublicationFormatKey, string(publication.AudioFormatSource)); err != nil {
+					t.Fatal(err)
+				}
+			}
 			beforeAuthority, err := repository.ReadPositionSourceAuthority(ctx, positionID)
 			if err != nil || beforeAuthority == nil {
 				t.Fatalf("read source authority before matching-receipt upgrade: %+v, %v", beforeAuthority, err)
@@ -781,9 +809,20 @@ func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *t
 				preview.SelectedSource.LocationID != receiptLocation || preview.SelectedSource.MediaVariantID != receiptVariant {
 				t.Fatalf("preview confirmed higher-quality source: %+v, %v", preview, err)
 			}
+			choice := FirstPublicationSourceChoice{LocationID: receiptLocation, MediaVariantID: receiptVariant, StreamIndex: preview.SelectedSource.StreamIndex}
+			if changedExtension {
+				repeated, err := republishService.PreviewFromMatchingReceipt(ctx, fixtureReleaseID, positionID, *receipt, &choice)
+				if err != nil || repeated.ConfirmationCapability == nil || repeated.ConfirmationCapability.Status != "ready" ||
+					preview.ContextDigest == "" || repeated.ContextDigest != preview.ContextDigest ||
+					strings.Join(repeated.ResolvedPathComponents, "/") != "Moved/current-inspection.flac" ||
+					repeated.Current == nil || repeated.Current.Record.RelativePath != "Moved/current-inspection.m4a" ||
+					repeated.Current.Record.Generation != beforeReceipt.Record.Generation {
+					t.Fatalf("repeated preview must bind the same unreserved target and CURRENT: %+v, %v", repeated, err)
+				}
+			}
 			op, err := republishService.AdmitFromMatchingReceipt(ctx, fixtureReleaseID, positionID, FirstPublicationConfirmation{
 				ExpectedEpoch: preview.Epoch, ExpectedGeneration: &beforeReceipt.Record.Generation, PreviewDigest: preview.ContextDigest, Receipt: receipt,
-				SourceChoice: &FirstPublicationSourceChoice{LocationID: receiptLocation, MediaVariantID: receiptVariant, StreamIndex: preview.SelectedSource.StreamIndex},
+				SourceChoice: &choice,
 			})
 			if err != nil {
 				t.Fatalf("admit confirmed higher-quality source: %v", err)
@@ -796,40 +835,185 @@ func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *t
 			if err != nil || receiptOp == nil || receiptOp.RiverJobID == nil {
 				t.Fatalf("read receipt upgrade operation: %+v, %v", receiptOp, err)
 			}
-			if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, *receiptOp.RiverJobID).Exec(ctx); err != nil {
+			// Production still routes upgrades serially. Force only this registered
+			// TrackArgs delivery onto the preparation queue to exercise the dormant
+			// preparation/installer handoff without changing production routing.
+			var jobKind, jobQueue string
+			if err := db.NewRaw(`SELECT kind,queue FROM river_job WHERE id=?`, *receiptOp.RiverJobID).Scan(ctx, &jobKind, &jobQueue); err != nil ||
+				jobKind != (publication.TrackArgs{}).Kind() || jobQueue != publication.Queue {
+				t.Fatalf("admitted upgrade River job = %q/%q, %v", jobKind, jobQueue, err)
+			}
+			if _, err := db.NewRaw(`UPDATE river_job SET queue=?,state='running',attempt=1,attempted_at=now() WHERE id=?`, publication.PreparationQueue, *receiptOp.RiverJobID).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}
-			interrupted := &interruptedReceiptUpgradeResultRepository{SetupManagerRepository: repository, interrupt: true}
-			receiptExecutor := newPublicationExecutor(interrupted, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands)
-			if err := receiptExecutor.ExecutePublicationDelivery(ctx, op, *receiptOp.RiverJobID, 1); !errors.Is(err, errReceiptUpgradeResultInterrupted) {
-				t.Fatalf("interrupt receipt publication after native replacement: %v", err)
+			receiptExecutor := NewPublicationExecutor(repository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).
+				WithPreparedCandidateInserter(inserter)
+			if err := receiptExecutor.ExecutePublicationPreparationDelivery(ctx, op, *receiptOp.RiverJobID, 1); err != nil {
+				t.Fatalf("prepare matching-receipt upgrade: %v", err)
 			}
-			installedBeforeRetry, err := os.ReadFile(newPath)
+			prepared, err := repository.ReadPublicationAttempt(ctx, op)
+			if err != nil || prepared == nil || prepared.PreparedCandidate == nil {
+				t.Fatalf("read durable upgrade receipt: %+v, %v", prepared, err)
+			}
+			candidate := prepared.PreparedCandidate
+			candidatePath := filepath.Join(output, publicationStagingTechnicalDir, publicationStagingDir, candidate.DirectoryName, candidate.FileName)
+			candidateBytes, err := os.ReadFile(candidatePath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=2,attempted_at=now() WHERE id=?`, *receiptOp.RiverJobID).Exec(ctx); err != nil {
+			beforeInstall, err := os.ReadFile(newPath)
+			if err != nil || reflect.DeepEqual(beforeInstall, candidateBytes) {
+				t.Fatalf("preparation changed CURRENT or failed to upgrade bytes: %v", err)
+			}
+			installOp, err := repository.GetOperation(ctx, op)
+			if err != nil || installOp == nil || installOp.RiverJobID == nil || *installOp.RiverJobID == *receiptOp.RiverJobID {
+				t.Fatalf("read installer handoff: %+v, %v", installOp, err)
+			}
+			installJob := *installOp.RiverJobID
+			installedPath := newPath
+			expectedRelative := beforeReceipt.Record.RelativePath
+			if changedExtension {
+				expectedRelative = "Moved/current-inspection.flac"
+				installedPath = filepath.Join(output, filepath.FromSlash(expectedRelative))
+				if _, err := os.Lstat(installedPath); !os.IsNotExist(err) {
+					t.Fatalf("changed-extension target must be absent before install: %v", err)
+				}
+			}
+			if err := db.NewRaw(`SELECT kind,queue FROM river_job WHERE id=?`, installJob).Scan(ctx, &jobKind, &jobQueue); err != nil ||
+				jobKind != (publication.TrackArgs{}).Kind() || jobQueue != publication.Queue {
+				t.Fatalf("installer River job = %q/%q, %v", jobKind, jobQueue, err)
+			}
+			deliver := func(executor *PublicationExecutor, attempt int) error {
+				t.Helper()
+				if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=?,attempted_at=now() WHERE id=?`, attempt, installJob).Exec(ctx); err != nil {
+					t.Fatal(err)
+				}
+				return executor.ExecutePublicationDelivery(ctx, op, installJob, attempt)
+			}
+			installAttempt := 1
+			if !changedExtension {
+				// Stat alone does not grant permission to replace CURRENT.
+				info, err := os.Stat(newPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeCurrent := func(content []byte) {
+					t.Helper()
+					if err := os.WriteFile(newPath, content, info.Mode().Perm()); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chtimes(newPath, info.ModTime(), info.ModTime()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stale := append([]byte(nil), beforeInstall...)
+				stale[0] ^= 1
+				writeCurrent(stale)
+				if err := deliver(receiptExecutor, installAttempt); err == nil || !strings.Contains(err.Error(), "current audio-upgrade publication") {
+					t.Fatalf("installer accepted a changed predecessor: %v", err)
+				}
+				preserved, err := os.ReadFile(newPath)
+				if err != nil || !reflect.DeepEqual(stale, preserved) {
+					t.Fatalf("refusing a stale predecessor must leave it untouched: %v", err)
+				}
+				writeCurrent(beforeInstall)
+				installAttempt++
+			}
+			if _, err := db.ExecContext(ctx, `CREATE FUNCTION reject_upgrade_settlement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected upgrade settlement failure'; END $$;
+				CREATE TRIGGER reject_upgrade_settlement BEFORE UPDATE ON track_publication FOR EACH ROW EXECUTE FUNCTION reject_upgrade_settlement()`); err != nil {
 				t.Fatal(err)
 			}
-			if err := receiptExecutor.ExecutePublicationDelivery(ctx, op, *receiptOp.RiverJobID, 2); err != nil {
+			installErr := deliver(receiptExecutor, installAttempt)
+			if _, err := db.ExecContext(ctx, `DROP TRIGGER reject_upgrade_settlement ON track_publication; DROP FUNCTION reject_upgrade_settlement()`); err != nil {
+				t.Fatal(err)
+			}
+			if installErr == nil || !strings.Contains(installErr.Error(), "injected upgrade settlement failure") {
+				t.Fatalf("interrupt receipt publication after native replacement: %v", installErr)
+			}
+			installedBeforeRetry, err := os.ReadFile(installedPath)
+			if err != nil || !reflect.DeepEqual(installedBeforeRetry, candidateBytes) {
+				t.Fatalf("replacement does not contain prepared bytes: %v", err)
+			}
+			rolledBack, err := repository.ReadPublicationAttempt(ctx, op)
+			if err != nil || rolledBack == nil || rolledBack.PreparedCandidate == nil {
+				t.Fatalf("rollback consumed candidate receipt: %+v, %v", rolledBack, err)
+			}
+			reopenedRepository := persistence.NewSetupManagerRepository(db)
+			reopenedRepository.SetRiverInserter(inserter)
+			reopened := NewPublicationExecutor(reopenedRepository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).
+				WithPreparedCandidateInserter(inserter)
+			retryAttempt := installAttempt + 1
+			if changedExtension {
+				// A byte-identical copy with the same stat facts cannot stand in
+				// for the staged inode that this receipt owns.
+				owned, err := os.Stat(installedPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				saved := installedPath + ".owned"
+				if err := os.Rename(installedPath, saved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(installedPath, installedBeforeRetry, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(installedPath, owned.ModTime(), owned.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				if err := deliver(reopened, retryAttempt); err == nil || !strings.Contains(err.Error(), "installation candidate does not match the prepared file") {
+					t.Fatalf("recovery adopted a foreign byte-identical file: %v", err)
+				}
+				old, err := repository.ReadLibraryPublicationContext(ctx, fixtureReleaseID, positionID)
+				if err != nil || old == nil || old.Current == nil || old.Current.Record.Generation != beforeReceipt.Record.Generation {
+					t.Fatalf("refusing a foreign file must preserve CURRENT: %+v, %v", old, err)
+				}
+				if err := os.Remove(installedPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(saved, installedPath); err != nil {
+					t.Fatal(err)
+				}
+				retryAttempt++
+			}
+			if err := deliver(reopened, retryAttempt); err != nil {
 				t.Fatalf("recover installed matching-receipt audio: %v", err)
 			}
-			if installedAfterRetry, err := os.ReadFile(newPath); err != nil || !reflect.DeepEqual(installedAfterRetry, installedBeforeRetry) {
+			if installedAfterRetry, err := os.ReadFile(installedPath); err != nil || !reflect.DeepEqual(installedAfterRetry, installedBeforeRetry) {
 				t.Fatalf("receipt recovery mutated its installed artifact: %v", err)
 			}
 			settled, err := repository.ReadLibraryPublicationContext(ctx, fixtureReleaseID, positionID)
 			if err != nil || settled == nil || settled.Current == nil ||
-				settled.Current.Record.Generation == beforeReceipt.Record.Generation || settled.Current.Record.RelativePath != beforeReceipt.Record.RelativePath ||
+				settled.Current.Record.Generation == beforeReceipt.Record.Generation || settled.Current.Record.RelativePath != expectedRelative ||
 				publication.CompareQuality(audioUpgradeQualityCandidate(settled.Current.Audio.Facts), audioUpgradeQualityCandidate(beforeReceipt.Audio.Facts)) != publication.QualityBetter ||
 				!reflect.DeepEqual(settled.Current.Metadata.Tags, beforeReceipt.Metadata.Tags) || !reflect.DeepEqual(settled.Current.Assets, beforeReceipt.Assets) {
 				t.Fatalf("settled confirmed upgrade must retain CURRENT metadata and improve audio: %+v, %v", settled, err)
+			}
+			var ownership persistence.PublicationCurrentOwnership
+			if err := json.Unmarshal(settled.Current.Record.Ownership, &ownership); err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256(installedBeforeRetry)
+			if ownership.Identity.SHA256 != hex.EncodeToString(digest[:]) || ownership.Identity.SizeBytes == nil || *ownership.Identity.SizeBytes != int64(len(installedBeforeRetry)) {
+				t.Fatalf("recovered ownership does not describe installed bytes: %+v", ownership)
+			}
+			if remaining, err := repository.ReadPublicationAttempt(ctx, op); err != nil || remaining != nil {
+				t.Fatalf("settlement did not consume receipt: %+v, %v", remaining, err)
 			}
 			afterAuthority, err := repository.ReadPositionSourceAuthority(ctx, positionID)
 			if err != nil || afterAuthority == nil || afterAuthority.Revision == beforeAuthority.Revision || afterAuthority.Mode != beforeAuthority.Mode ||
 				afterAuthority.SourceLocationID != receiptLocation || afterAuthority.MediaVariantID != receiptVariant {
 				t.Fatalf("settled authority must retain mode and bind the confirmed source: %+v, %v", afterAuthority, err)
 			}
-			afterArtwork, err := metadata.ReadArtworkSnapshot(ctx, newPath)
+			if changedExtension {
+				if oldBytes, err := os.ReadFile(newPath); err != nil || !reflect.DeepEqual(oldBytes, beforeInstall) {
+					t.Fatalf("changed-extension upgrade altered old CURRENT before cleanup: %v", err)
+				}
+				var cleanupCount int
+				if err := db.NewRaw(`SELECT count(*) FROM obsolete_publication_output_cleanup WHERE position_id=? AND relative_path=? AND generation=?`, positionID, beforeReceipt.Record.RelativePath, beforeReceipt.Record.Generation).Scan(ctx, &cleanupCount); err != nil || cleanupCount != 1 {
+					t.Fatalf("changed-extension upgrade cleanup witness count=%d err=%v", cleanupCount, err)
+				}
+			}
+			afterArtwork, err := metadata.ReadArtworkSnapshot(ctx, installedPath)
 			if err != nil || !sameArtworkSnapshot(afterArtwork, beforeArtwork) {
 				t.Fatalf("confirmed upgrade changed embedded artwork: %v", err)
 			}

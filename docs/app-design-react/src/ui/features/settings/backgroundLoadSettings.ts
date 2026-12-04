@@ -12,10 +12,6 @@ export const backgroundLoadQueueIDs = [
   "source-scan",
   "matching-local",
   "publication-preparation",
-  "publication-assets",
-  "library-artist-photo",
-  "library-release-covers",
-  "provider-acoustid",
 ] as const;
 
 export type BackgroundLoadQueueID = (typeof backgroundLoadQueueIDs)[number];
@@ -44,10 +40,6 @@ export const backgroundLoadQueueFieldIDs: Record<
   "source-scan": "queue:source-scan",
   "matching-local": "queue:matching-local",
   "publication-preparation": "queue:publication-preparation",
-  "publication-assets": "queue:publication-assets",
-  "library-artist-photo": "queue:library-artist-photo",
-  "library-release-covers": "queue:library-release-covers",
-  "provider-acoustid": "queue:provider-acoustid",
 };
 
 export const backgroundLoadFieldIDs: readonly BackgroundLoadFieldID[] = [

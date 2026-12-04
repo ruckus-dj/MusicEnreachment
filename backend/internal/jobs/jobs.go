@@ -44,9 +44,10 @@ func PrepareWithWorkers(ctx context.Context, databaseURL string, database *sql.D
 
 // WorkerCapacity holds the effective limits loaded before River starts.
 type WorkerCapacity struct {
-	SourceAnalysis        int
-	MusicBrainzSelfHosted int
-	QueueWorkers          map[string]int
+	SourceAnalysis            int
+	MusicBrainzSelfHosted     int
+	MusicBrainzUsesSelfHosted bool
+	QueueWorkers              map[string]int
 }
 
 func PrepareWithWorkersAndCapacity(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), capacity WorkerCapacity, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
@@ -109,6 +110,11 @@ func PrepareWithWorkerLimits(
 		Queues:       queues,
 		Middleware:   []rivertype.Middleware{requireConfiguredQueue(queues)},
 		PeriodicJobs: periodicJobs,
+		// A failed operation may own a River job that River considers completed.
+		// Stock age-based pruning cannot see that ownership and would break Retry.
+		CancelledJobRetentionPeriod: -1,
+		CompletedJobRetentionPeriod: -1,
+		DiscardedJobRetentionPeriod: -1,
 	})
 	if err != nil {
 		listenerPool.Close()

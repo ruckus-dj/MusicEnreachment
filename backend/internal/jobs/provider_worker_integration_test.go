@@ -103,8 +103,8 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		t.Fatal("first provider delivery has no River job")
 	}
 	firstJob, err := client.JobGet(ctx, *first.RiverJobID)
-	if err != nil || firstJob.Queue != service.MusicBrainzSelfHostedFetchQueue {
-		t.Fatalf("first provider job queue = %v, %v; want %q", firstJob, err, service.MusicBrainzSelfHostedFetchQueue)
+	if err != nil || firstJob.Queue != persistence.MusicBrainzFetchQueue {
+		t.Fatalf("first provider job queue = %v, %v; want %q", firstJob, err, persistence.MusicBrainzFetchQueue)
 	}
 	// A duplicate invocation carrying the original durable job identity sees
 	// the terminal operation and must not issue another provider request.
@@ -157,8 +157,8 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		t.Fatalf("provider retry did not get a new delivery: %+v", retried)
 	}
 	retryJob, err := client.JobGet(ctx, *retried.RiverJobID)
-	if err != nil || retryJob.Queue != service.MusicBrainzSelfHostedFetchQueue {
-		t.Fatalf("provider retry job = %+v, %v; want queue %q", retryJob, err, service.MusicBrainzSelfHostedFetchQueue)
+	if err != nil || retryJob.Queue != persistence.MusicBrainzFetchQueue {
+		t.Fatalf("provider retry job = %+v, %v; want queue %q", retryJob, err, persistence.MusicBrainzFetchQueue)
 	}
 	awaitRiverCompletion(t, ctx, events, *retried.RiverJobID)
 	assertOperationState(t, ctx, repo, retried.ID, "succeeded")
@@ -328,7 +328,7 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 	worker := NewProviderFetchWorker(fetch, service.NewOperations(repo))
 	client, listener, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
-	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 3})
+	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 3, MusicBrainzUsesSelfHosted: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -431,12 +431,11 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	worker := NewProviderFetchWorker(fetch, operations)
 	client, listenerPool, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
-	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 1})
+	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 1, MusicBrainzUsesSelfHosted: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer listenerPool.Close()
-	defer stopRiverClient(t, client)
 	fetch.WithDurableOperations(repo, client)
 	worker.fetch = fetch
 
@@ -468,16 +467,20 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 		}
 	}
 	events, stopEvents := client.Subscribe(river.EventKindJobCompleted)
-	defer stopEvents()
 	if err := client.Start(ctx); err != nil {
+		stopEvents()
 		t.Fatal(err)
 	}
+	defer stopRiverClient(t, client)
+	defer stopEvents()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	select {
 	case <-started:
 	case <-ctx.Done():
 		t.Fatalf("waiting for discography provider request: %v", ctx.Err())
 	}
-	close(release)
+	unblock()
 	if first.RiverJobID == nil {
 		t.Fatal("discography operation has no River job")
 	}

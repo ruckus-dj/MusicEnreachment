@@ -6,13 +6,9 @@ import {
 
 const load = {
   queue_workers: {
-    "source-scan": 1,
+    "source-scan": 4,
     "matching-local": 2,
-    "publication-preparation": 2,
-    "publication-assets": 1,
-    "library-artist-photo": 2,
-    "library-release-covers": 1,
-    "provider-acoustid": 1,
+    "publication-preparation": 4,
   },
   subprocess_limit: 6,
   musicbrainz_self_hosted_concurrency: 4,

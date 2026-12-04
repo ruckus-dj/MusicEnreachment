@@ -31,6 +31,25 @@ type PublicationResult struct {
 	ObsoleteOutputAbsent          *PublicationObsoleteOutputAbsent
 }
 
+// audioUpgradeObservationEligible checks only the frozen witness and candidate
+// projection. The caller must independently verify the live CURRENT witness.
+func audioUpgradeObservationEligible(input PublicationInputs, observation PublicationStageObservation) bool {
+	if !validAudioUpgradeExecution(input) {
+		return false
+	}
+	var metadata PublicationCommitMetadata
+	if strictMetadata(observation.ActualMetadata, &metadata) != nil ||
+		!sameJSONValue(mustPublicationJSON(metadata.Tags), mustPublicationJSON(input.DesiredTags)) {
+		return false
+	}
+	assets, err := DecodePublicationAssetOutcomes(observation.ActualAssets)
+	if err != nil || !sameJSONValue(mustPublicationJSON(assets), mustPublicationJSON(input.AudioUpgrade.Current.Assets)) {
+		return false
+	}
+	actualFacts, ok := publicationAudioFactsFromObservation(observation.ActualAudio)
+	return ok && automaticAudioUpgradeQualityBetter(actualFacts, input.AudioUpgrade.Current.AudioFacts)
+}
+
 // PublicationObsoleteOutputAbsent is transient proof that a source-republish
 // replaced CURRENT at a different path where its old output is definitely absent.
 type PublicationObsoleteOutputAbsent struct {
@@ -143,7 +162,7 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			if err := validatePublicationPreparedCandidateForCommit(attempt.PreparedCandidate, attempt, input, result); err != nil {
 				return fmt.Errorf("commit publication result: %w", err)
 			}
-			current, err := checkFirstPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
+			current, err := checkPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
 			if err != nil {
 				return err
 			}
@@ -284,6 +303,14 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 		if pathChanged && result.ObsoleteOutputCleanup == nil && result.ObsoleteOutputAbsent == nil {
 			return errors.New("commit publication result: superseded output cleanup or absence proof is required")
 		}
+		if install != nil && input.AudioUpgrade != nil && pathChanged {
+			if repository.riverInserter == nil {
+				return errors.New("commit publication result: River inserter is unavailable for obsolete output cleanup")
+			}
+			if err := lockPreparedUpgradeCleanupProofTx(ctx, tx, *result.ObsoleteOutputCleanup); err != nil {
+				return fmt.Errorf("commit publication result: validate upgrade cleanup authority: %w", err)
+			}
+		}
 		if input.ManualCover != nil && !manualCoverResultCurrent(ctx, tx, attempt.PositionID, *input.ManualCover) {
 			return nil
 		}
@@ -326,19 +353,7 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			}
 		}
 		if validAudioUpgradeExecution(input) {
-			var beforeMetadata, afterMetadata PublicationCommitMetadata
-			if previous == nil || strictMetadata(previous.ActualMetadata, &beforeMetadata) != nil || strictMetadata(observation.ActualMetadata, &afterMetadata) != nil ||
-				!sameJSONValue(mustPublicationJSON(beforeMetadata.Tags), mustPublicationJSON(input.AudioUpgrade.Current.Tags)) ||
-				!sameJSONValue(mustPublicationJSON(afterMetadata.Tags), mustPublicationJSON(input.DesiredTags)) {
-				return nil
-			}
-			beforeAssets, err := DecodePublicationAssetOutcomes(previous.ActualAssets)
-			if err != nil || !sameJSONValue(mustPublicationJSON(beforeAssets), mustPublicationJSON(input.AudioUpgrade.Current.Assets)) ||
-				!sameJSONValue(mustPublicationJSON(assets), mustPublicationJSON(input.AudioUpgrade.Current.Assets)) {
-				return nil
-			}
-			actualFacts, ok := publicationAudioFactsFromObservation(observation.ActualAudio)
-			if !ok || !automaticAudioUpgradeQualityBetter(actualFacts, input.AudioUpgrade.Current.AudioFacts) {
+			if previous == nil || !audioUpgradeObservationEligible(input, observation) {
 				return nil
 			}
 		}
@@ -363,11 +378,30 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				return errors.New("commit publication result: cover rewrite changed published metadata or lyrics")
 			}
 		}
+		var upgradeCover, upgradeLyrics json.RawMessage
+		if install != nil && validAudioUpgradeExecution(input) {
+			if len(previous.CoverEmbedding) != 0 {
+				projection, err := decodePublicationCoverEmbeddingProjection(previous.CoverEmbedding)
+				if err != nil {
+					return fmt.Errorf("commit publication result: decode current cover embedding: %w", err)
+				}
+				projection.Generation = attempt.CandidateGeneration
+				upgradeCover = mustPublicationJSON(projection)
+			}
+			if len(previous.InitialLyrics) != 0 {
+				var projection PublicationInitialLyricsProjection
+				if err := json.Unmarshal(previous.InitialLyrics, &projection); err != nil {
+					return fmt.Errorf("commit publication result: decode current lyrics summary: %w", err)
+				}
+				projection.Generation = attempt.CandidateGeneration
+				upgradeLyrics = mustPublicationJSON(projection)
+			}
+		}
 		if install != nil {
 			if err := install(ctx); err != nil {
 				return fmt.Errorf("commit publication result: native prepared install: %w", err)
 			}
-			if attempt.PreparedCandidate != nil && !samePublicationPreparedResult(attempt.PreparedCandidate.Result, result) {
+			if attempt.PreparedCandidate != nil && !samePreparedResultForInput(input, attempt.PreparedCandidate.Result, result) {
 				return fmt.Errorf("commit publication result: installed result does not match the prepared candidate receipt: %w", ErrPublicationAdmissionConflict)
 			}
 		}
@@ -398,6 +432,8 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				return errors.New("commit publication result: cover embedding does not match frozen receipt")
 			}
 			publication.CoverEmbedding = mustPublicationJSON(projection)
+		} else if install != nil && validAudioUpgradeExecution(input) {
+			publication.CoverEmbedding = upgradeCover
 		} else if previous != nil && len(previous.CoverEmbedding) != 0 {
 			previousProjection, err := decodePublicationCoverEmbeddingProjection(previous.CoverEmbedding)
 			if err != nil {
@@ -423,6 +459,8 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				return errors.New("commit publication result: invalid lyrics summary")
 			}
 			publication.InitialLyrics = mustPublicationJSON(projection)
+		} else if install != nil && validAudioUpgradeExecution(input) {
+			publication.InitialLyrics = upgradeLyrics
 		} else if !sourceRepublish && previous != nil && input.ManualLyrics == nil && len(previous.InitialLyrics) != 0 &&
 			(!plainTagOnlyRewrite(input) || plainRewriteLyricsUnchanged(*previous, observation, assets)) {
 			var projection PublicationInitialLyricsProjection
@@ -568,6 +606,9 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 		if _, err := tx.NewRaw(`DELETE FROM track_publication_attempt WHERE operation_id=?`, attempt.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("commit publication result: consume attempt: %w", err)
 		}
+		if err := NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID); err != nil {
+			return err
+		}
 		if previous != nil {
 			if _, err := tx.NewRaw(`DELETE FROM publication_namespace_reservation r
 				USING publication_namespace_claim c
@@ -595,7 +636,7 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			}
 		}
 		if member != nil {
-			if err := settlePublicationMatchingRecheckResultTx(ctx, tx, member); err != nil {
+			if err := repository.settlePublicationMatchingRecheckResultTx(ctx, tx, member); err != nil {
 				return err
 			}
 		}

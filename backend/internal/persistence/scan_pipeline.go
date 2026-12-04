@@ -9,9 +9,37 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// scanPipelineRetainedMemberWitnessSQL identifies automatic groups with a
+// current, unlinked member in the scanned inventory. The parameters are the
+// root ID and the just-applied scan generation.
+const scanPipelineRetainedMemberWitnessSQL = `SELECT DISTINCT groups.id AS group_id
+	FROM incoming_group_member_location member
+	JOIN source_location location ON location.id=member.location_id
+		AND location.source_root_id=member.source_root_id
+		AND location.relative_path=member.relative_path
+		AND location.size_bytes=member.size_bytes AND location.mtime=member.mtime
+		AND location.source_root_id=?
+		AND location.last_seen_scan_generation=?
+	JOIN source_root root ON root.id=location.source_root_id
+		AND root.configured_path=member.configured_path AND root.inventory_path=member.inventory_path
+	LEFT JOIN source_analysis_work work ON work.current_location_id=location.id AND work.location_id=location.id
+		AND work.invalidated_at IS NULL
+		AND work.source_root_id=root.id AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
+		AND work.relative_path=location.relative_path AND work.size_bytes=location.size_bytes AND work.mtime=location.mtime
+	LEFT JOIN source_analysis_step sha ON sha.work_id=work.id AND sha.step='sha256' AND sha.state='succeeded'
+	JOIN incoming_group groups ON groups.id=member.group_id
+	LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
+	WHERE groups.manual=false AND COALESCE(authority.mode,'automatic')='automatic'
+		AND member.work_id=COALESCE(work.id,location.id)
+		AND member.variant_id=COALESCE(sha.success_sha_variant_id,work.id,location.id)
+		AND NOT EXISTS (SELECT 1 FROM incoming_group_member_location witness
+			JOIN source_work_variant_identity identity ON identity.work_id=witness.work_id
+			JOIN track_source link ON link.media_variant_id=identity.media_variant_id
+			WHERE witness.group_id=member.group_id AND witness.variant_id=member.variant_id)`
+
 // recordScanPipelineInventory shares existing work rather than admitting it.
 // A completed step in a previous scan is neither queued nor counted again.
-func recordScanPipelineInventory(ctx context.Context, tx bun.IDB, scan *Operation, rootID uuid.UUID, generation int64) error {
+func recordScanPipelineInventory(ctx context.Context, tx bun.IDB, scan *Operation, rootID uuid.UUID, generation int64, inventoryChanged, groupingPending bool) error {
 	if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_analysis (scan_operation_id, scan_attempt, work_id, step, operation_id, outcome, settled_at)
 		SELECT run.scan_operation_id, run.scan_attempt, work.id, step.step, execution.id,
 			CASE WHEN step.state='not_requested' THEN 'skipped' END,
@@ -42,9 +70,45 @@ func recordScanPipelineInventory(ctx context.Context, tx bun.IDB, scan *Operatio
 		ON CONFLICT DO NOTHING`, scan.ID, scan.Attempt).Exec(ctx); err != nil {
 		return fmt.Errorf("attribute analysis folders to scan pipeline: %w", err)
 	}
-	if _, err := tx.NewRaw(`UPDATE scan_pipeline_run SET grouping_pending=true
-		WHERE scan_operation_id=? AND scan_attempt=?`, scan.ID, scan.Attempt).Exec(ctx); err != nil {
-		return fmt.Errorf("attribute grouping to scan pipeline: %w", err)
+	// Share already-outstanding requests on retained members even if analysis
+	// in another folder is still running. Changed inventories with recorded
+	// affected folders continue to use the grouping pass for attribution.
+	if _, err := tx.NewRaw(`WITH retained AS (`+scanPipelineRetainedMemberWitnessSQL+`)
+		INSERT INTO scan_pipeline_match_request
+		(scan_operation_id,scan_attempt,group_id,generation,manual)
+		SELECT run.scan_operation_id,run.scan_attempt,retained.group_id,request.requested_generation,false
+		FROM scan_pipeline_run run
+		CROSS JOIN retained
+		JOIN incoming_matching_generation request ON request.group_id=retained.group_id
+		WHERE run.scan_operation_id=? AND run.scan_attempt=?
+			AND request.requested_generation>request.reconciled_generation
+			AND (NOT ? OR (
+				NOT EXISTS (SELECT 1 FROM scan_pipeline_analysis analysis
+					WHERE analysis.scan_operation_id=run.scan_operation_id AND analysis.scan_attempt=run.scan_attempt)
+				AND NOT EXISTS (SELECT 1 FROM scan_pipeline_folder folder
+					WHERE folder.scan_operation_id=run.scan_operation_id AND folder.scan_attempt=run.scan_attempt)
+			))
+		ON CONFLICT DO NOTHING`, rootID, generation, scan.ID, scan.Attempt, inventoryChanged).Exec(ctx); err != nil {
+		return fmt.Errorf("attribute retained inventory matching requests to scan pipeline: %w", err)
+	}
+	if groupingPending {
+		if !inventoryChanged {
+			// A previous predecessor may have dirtied grouping before this scan
+			// applied. New groups are not yet visible to the retained-member join;
+			// let the pending refresh attribute them using this root's folders.
+			if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_folder (scan_operation_id,scan_attempt,root_id,folder)
+				SELECT DISTINCT run.scan_operation_id,run.scan_attempt,location.source_root_id,regexp_replace(location.relative_path,'[^/]+$','')
+				FROM scan_pipeline_run run
+				JOIN source_location location ON location.source_root_id=? AND location.last_seen_scan_generation=?
+				WHERE run.scan_operation_id=? AND run.scan_attempt=? ON CONFLICT DO NOTHING`,
+				rootID, generation, scan.ID, scan.Attempt).Exec(ctx); err != nil {
+				return fmt.Errorf("attribute retained inventory grouping folders to scan pipeline: %w", err)
+			}
+		}
+		if _, err := tx.NewRaw(`UPDATE scan_pipeline_run SET grouping_pending=true
+			WHERE scan_operation_id=? AND scan_attempt=?`, scan.ID, scan.Attempt).Exec(ctx); err != nil {
+			return fmt.Errorf("attribute grouping to scan pipeline: %w", err)
+		}
 	}
 	return nil
 }
@@ -85,9 +149,8 @@ func preserveScanPipelineOperationEnd(ctx context.Context, tx bun.IDB, operation
 }
 
 func completeScanPipelineGrouping(ctx context.Context, tx bun.IDB) error {
-	// The caller holds the grouping-state row lock. Producers set the marker
-	// only after invalidating under that same lock, so this clears only work
-	// covered by this refresh, not a later invalidation.
+	// Producers mark grouping pending and share an existing dirty revision under
+	// the same lock as this refresh. This cannot clear a later invalidation.
 	if _, err := tx.NewRaw(`WITH refresh AS (
 		UPDATE scan_pipeline_run SET grouping_pending=false,grouped_at=clock_timestamp() WHERE grouping_pending
 		RETURNING scan_operation_id,scan_attempt

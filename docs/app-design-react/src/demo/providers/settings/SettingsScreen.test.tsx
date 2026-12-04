@@ -420,10 +420,6 @@ describe.each(["ru", "en"] as const)("SettingsScreen (%s)", (locale) => {
       "source-scan",
       "matching-local",
       "publication-preparation",
-      "publication-assets",
-      "library-artist-photo",
-      "library-release-covers",
-      "provider-acoustid",
     ]);
 
     view.unmount();

@@ -34,6 +34,7 @@ import type {
   CheckMusicBrainzBody,
   CheckPathsBody,
   CheckPathsInputBody,
+  CheckSettingsMusicbrainzParams,
   CreateSourceBody,
   CurrentOperationsBody,
   DeleteSourceBody,
@@ -8382,15 +8383,25 @@ export type listCurrentOperationsResponse200 = {
   status: 200
 }
 
-export type listCurrentOperationsResponseDefault = {
+export type listCurrentOperationsResponse422 = {
   data: ErrorModel
-  status: Exclude<HTTPStatusCodes, 200>
+  status: 422
+}
+
+export type listCurrentOperationsResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type listCurrentOperationsResponse503 = {
+  data: ErrorModel
+  status: 503
 }
 
 export type listCurrentOperationsResponseSuccess = (listCurrentOperationsResponse200) & {
   headers: Headers;
 };
-export type listCurrentOperationsResponseError = (listCurrentOperationsResponseDefault) & {
+export type listCurrentOperationsResponseError = (listCurrentOperationsResponse422 | listCurrentOperationsResponse500 | listCurrentOperationsResponse503) & {
   headers: Headers;
 };
 
@@ -8516,15 +8527,20 @@ export type getOperationsPipelineResponse200 = {
   status: 200
 }
 
-export type getOperationsPipelineResponseDefault = {
+export type getOperationsPipelineResponse500 = {
   data: ErrorModel
-  status: Exclude<HTTPStatusCodes, 200>
+  status: 500
+}
+
+export type getOperationsPipelineResponse503 = {
+  data: ErrorModel
+  status: 503
 }
 
 export type getOperationsPipelineResponseSuccess = (getOperationsPipelineResponse200) & {
   headers: Headers;
 };
-export type getOperationsPipelineResponseError = (getOperationsPipelineResponseDefault) & {
+export type getOperationsPipelineResponseError = (getOperationsPipelineResponse500 | getOperationsPipelineResponse503) & {
   headers: Headers;
 };
 
@@ -11969,20 +11985,27 @@ export type checkSettingsMusicbrainzResponseError = (checkSettingsMusicbrainzRes
 
 export type checkSettingsMusicbrainzResponse = (checkSettingsMusicbrainzResponseSuccess | checkSettingsMusicbrainzResponseError)
 
-export const getCheckSettingsMusicbrainzUrl = () => {
+export const getCheckSettingsMusicbrainzUrl = (params?: CheckSettingsMusicbrainzParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/settings/musicbrainz/check`
+  return stringifiedParams.length > 0 ? `/api/settings/musicbrainz/check?${stringifiedParams}` : `/api/settings/musicbrainz/check`
 }
 
 /**
  * @summary Check MusicBrainz connectivity
  */
-export const checkSettingsMusicbrainz = async ( options?: RequestInit): Promise<checkSettingsMusicbrainzResponse> => {
+export const checkSettingsMusicbrainz = async (params?: CheckSettingsMusicbrainzParams, options?: RequestInit): Promise<checkSettingsMusicbrainzResponse> => {
 
-  const res = await fetch(getCheckSettingsMusicbrainzUrl(),
+  const res = await fetch(getCheckSettingsMusicbrainzUrl(params),
   {
     ...options,
     method: 'POST'
@@ -12005,8 +12028,8 @@ export const checkSettingsMusicbrainz = async ( options?: RequestInit): Promise<
 export const getCheckSettingsMusicbrainzMutationKey = () => ['checkSettingsMusicbrainz'] as const;
 
 export const getCheckSettingsMusicbrainzMutationOptions = <TError = ErrorModel,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>, TError,void, TContext>, fetch?: RequestInit}
-): UseMutationOptions<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>, TError,void, TContext> => {
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>, TError,CheckSettingsMusicbrainzMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>, TError,CheckSettingsMusicbrainzMutationVariables, TContext> => {
 
 const mutationKey = getCheckSettingsMusicbrainzMutationKey();
 const {mutation: mutationOptions, fetch: fetchOptions} = options ?
@@ -12018,10 +12041,10 @@ const {mutation: mutationOptions, fetch: fetchOptions} = options ?
 
 
 
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>, void> = () => {
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>, CheckSettingsMusicbrainzMutationVariables> = (props) => {
+          const {params} = props ?? {};
 
-
-          return  checkSettingsMusicbrainz(fetchOptions)
+          return  checkSettingsMusicbrainz(params,fetchOptions)
         }
 
 
@@ -12034,17 +12057,17 @@ const {mutation: mutationOptions, fetch: fetchOptions} = options ?
     export type CheckSettingsMusicbrainzMutationResult = NonNullable<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>>
 
     export type CheckSettingsMusicbrainzMutationError = ErrorModel
-
+    export type CheckSettingsMusicbrainzMutationVariables = {params?: CheckSettingsMusicbrainzParams}
 
     /**
  * @summary Check MusicBrainz connectivity
  */
 export const useCheckSettingsMusicbrainz = <TError = ErrorModel,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>, TError,void, TContext>, fetch?: RequestInit}
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof checkSettingsMusicbrainz>>, TError,CheckSettingsMusicbrainzMutationVariables, TContext>, fetch?: RequestInit}
  , queryClient?: QueryClient): UseMutationResult<
         Awaited<ReturnType<typeof checkSettingsMusicbrainz>>,
         TError,
-        void,
+        CheckSettingsMusicbrainzMutationVariables,
         TContext
       > => {
       return useMutation(getCheckSettingsMusicbrainzMutationOptions(options), queryClient);

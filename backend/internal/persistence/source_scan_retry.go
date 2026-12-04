@@ -46,7 +46,7 @@ func scanOperationMatchesCapture(captured, locked *Operation, rootID uuid.UUID) 
 
 // RetrySourceScanOperationAndEnqueue re-runs one failed scan of a source root as
 // a new complete traversal under the same operation id: the candidates of the
-// failed attempt are dropped and the next traversal job is inserted in one
+// failed attempt are dropped and the original traversal job is rearmed in one
 // transaction, so a retry that cannot be delivered leaves the operation failed
 // with its candidates intact and its immutable snapshot preserved.
 //
@@ -55,9 +55,13 @@ func scanOperationMatchesCapture(captured, locked *Operation, rootID uuid.UUID) 
 // serializes the path/generation check with edits and scan application; the
 // active-scan check prevents a retry from racing a new traversal. Disabled roots
 // and operations that are not failed scans are refused as well.
-func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx context.Context, id uuid.UUID, client RiverInserter, args river.JobArgs, options *river.InsertOpts) (*Operation, error) {
+func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx context.Context, id uuid.UUID, client RiverInserter, _ river.JobArgs, _ *river.InsertOpts) (*Operation, error) {
 	if client == nil {
 		return nil, fmt.Errorf("retry source scan: River client is required")
+	}
+	retrier, ok := client.(RiverRetrier)
+	if !ok {
+		return nil, fmt.Errorf("retry source scan: transactional River retry is unavailable")
 	}
 	var operation *Operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
@@ -109,15 +113,31 @@ func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx
 		if active {
 			return fmt.Errorf("retry source scan: %w", ErrSourceRootActiveScan)
 		}
+		if locked.RiverJobID == nil {
+			return fmt.Errorf("retry source scan: original River job is missing")
+		}
+		var state, kind string
+		var argsMatch bool
+		if err := tx.NewRaw(`SELECT state, kind, args = jsonb_build_object('operation_id', ?::text)
+			FROM river_job WHERE id = ? FOR UPDATE`, locked.ID.String(), *locked.RiverJobID).
+			Scan(ctx, &state, &kind, &argsMatch); err != nil {
+			return fmt.Errorf("retry source scan: lock original River job: %w", err)
+		}
+		if kind != "scan_source_v1" || !argsMatch || (state != "completed" && state != "discarded" && state != "cancelled") {
+			return fmt.Errorf("retry source scan: original River delivery is not the terminal scan delivery")
+		}
 		// Whatever the failed attempt left behind goes before the job that walks
 		// the tree again, so no candidate of the failed attempt can be applied.
 		if _, err := tx.NewDelete().Model((*SourceScanCandidate)(nil)).
 			Where("operation_id = ?", locked.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("retry source scan: drop the candidates of the failed attempt: %w", err)
 		}
-		result, err := client.InsertTx(ctx, tx.Tx, args, options)
+		job, err := retrier.JobRetryTx(ctx, tx.Tx, *locked.RiverJobID)
 		if err != nil {
-			return fmt.Errorf("retry source scan: insert River job: %w", err)
+			return fmt.Errorf("retry source scan: rearm River job: %w", err)
+		}
+		if job == nil || job.ID != *locked.RiverJobID || string(job.State) != "available" {
+			return fmt.Errorf("retry source scan: River job was not rearmed")
 		}
 		locked.State = "queued"
 		if !strings.HasPrefix(locked.Stage, "retry:") {
@@ -128,7 +148,6 @@ func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx
 		locked.FinishedAt = nil
 		locked.BytesCompleted = 0
 		locked.BytesTotal = nil
-		locked.RiverJobID = &result.Job.ID
 		locked.Attempt++
 		if err := tx.NewRaw("SELECT clock_timestamp()").Scan(ctx, &locked.UpdatedAt); err != nil {
 			return fmt.Errorf("retry source scan: read database clock: %w", err)

@@ -160,7 +160,7 @@ func TestCoverArtArchiveFrontLinkMigrationPreservesAndRestoresBytesPostgreSQL(t 
 	assertMigrationGroup(t, group, []string{
 		coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
 		operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
-		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration,
+		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
 	}, "rolled back front link")
 
 	var restored []byte

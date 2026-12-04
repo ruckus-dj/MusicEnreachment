@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -209,6 +210,44 @@ func TestPrepareAudioUpgradePreservesCurrentAssetsAndRejectsDriftOrNoImprovement
 	if !reflect.DeepEqual(preparedArtwork, artworkSnapshot) {
 		t.Fatalf("prepared artwork inventory differs from CURRENT: got %#v, want %#v", preparedArtwork.ArtworkInventory(), artworkSnapshot.ArtworkInventory())
 	}
+
+	t.Run("private extensionless source and candidate limit", func(t *testing.T) {
+		dir := t.TempDir()
+		privateSource := filepath.Join(dir, "source-input")
+		sourceBytes, err := os.ReadFile(newAudioPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(privateSource, sourceBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		command := &simplePreparationProbeCommand{}
+		staged := preparation
+		staged.Commands = command
+		staged.PrivateAudioInput = true
+		staged.AudioCandidateLimit = 1 << 20
+		tempDir := filepath.Join(dir, "staging")
+		_, err = staged.PrepareAudioUpgrade(ctx, input, privateSource, currentPath, tempDir, filepath.Join(dir, "candidate.flac"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(command.args, privateSource) || !slices.Contains(command.args, "-fs") || !slices.Contains(command.args, "1048576") {
+			t.Fatalf("ffmpeg arguments did not use private source and limit: %v", command.args)
+		}
+		entries, err := os.ReadDir(tempDir)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("staging scratch = %v, error = %v; want empty", entries, err)
+		}
+		after, err := os.ReadFile(privateSource)
+		if err != nil || !bytes.Equal(after, sourceBytes) {
+			t.Fatalf("private source changed: %v", err)
+		}
+		staged.AudioCandidateLimit = 1
+		_, err = staged.PrepareAudioUpgrade(ctx, input, privateSource, currentPath, tempDir, filepath.Join(dir, "oversize.flac"))
+		if err == nil || !strings.Contains(err.Error(), "candidate exceeds the preparation size limit") {
+			t.Fatalf("oversized candidate error = %v", err)
+		}
+	})
 
 	t.Run("preparation retry with already-installed candidate", func(t *testing.T) {
 		// Model redelivery after the first candidate was installed as CURRENT

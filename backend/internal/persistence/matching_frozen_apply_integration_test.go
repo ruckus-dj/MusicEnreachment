@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
@@ -43,6 +44,40 @@ func TestFrozenMatchingApplyUsesPublishedSnapshotAfterProviderRefreshPostgreSQL(
 			t.Fatal("stale frozen apply publication callback was not executed")
 		}
 	})
+}
+
+func TestFrozenMatchingApplyRetryRejectsStaleAuthorityPostgreSQL(t *testing.T) {
+	called := false
+	testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, func(fixture uniquePublicationApplyFixture) {
+		called = true
+		ctx, db := fixture.Context, fixture.Database
+		id := fixture.ChildOperation.ID
+		jobID := *fixture.ChildOperation.RiverJobID
+		if _, err := db.NewRaw(`UPDATE operation SET state='failed',stage='failed',safe_error='failed',finished_at=now() WHERE id=?`, id).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.NewRaw(`UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, jobID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.NewRaw(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=(SELECT river_job_id FROM operation WHERE id=?)`, fixture.ParentOperationID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.NewRaw(`UPDATE app_setting SET setting_value='stale-configuration' WHERE setting_name='musicbrainz_config_identity'`).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		client := openScanEnqueueRiver(t, db)
+		got, err := fixture.Repository.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false)
+		if got != nil || !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("stale explicit retry = %+v, %v; want matching conflict", got, err)
+		}
+		var state string
+		if err := db.NewRaw(`SELECT state FROM river_job WHERE id=?`, jobID).Scan(ctx, &state); err != nil || state != "discarded" {
+			t.Fatalf("stale retry modified delivery: %q, %v", state, err)
+		}
+	}, true)
+	if !called {
+		t.Fatal("publication callback was not executed")
+	}
 }
 
 // assertFrozenApplyFreshBaseline proves the published child applies from its
@@ -267,6 +302,14 @@ func assertSealedDecisionMatchesSnapshot(t *testing.T, ctx context.Context, fixt
 
 func runFrozenApplyWorker(t *testing.T, fixture uniquePublicationApplyFixture, operations *service.Operations, markRunning bool) {
 	t.Helper()
+	workers := river.NewWorkers()
+	river.AddWorker(workers, &jobs.LibraryEditionArtworkWorker{})
+	river.AddWorker(workers, &jobs.LibraryArtistPhotoWorker{})
+	client, err := river.NewClient(riverdatabasesql.New(fixture.Database.DB), &river.Config{Workers: workers})
+	if err != nil {
+		t.Fatalf("create frozen apply River client: %v", err)
+	}
+	fixture.Repository.SetRiverInserter(client)
 	if fixture.ChildOperation.RiverJobID == nil {
 		t.Fatal("frozen apply child has no River job")
 	}

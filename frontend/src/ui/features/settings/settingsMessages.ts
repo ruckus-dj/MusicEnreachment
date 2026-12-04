@@ -50,6 +50,10 @@ const english = {
     "Request interval must be a number from 0 to 60 seconds.",
   serverDidNotConfirmMusicBrainz:
     "The server did not confirm the submitted MusicBrainz settings.",
+  musicBrainzAuthConflict:
+    "MusicBrainz settings changed. Enter the credentials again for the refreshed configuration.",
+  musicBrainzIdentityMissing:
+    "The settings were saved, but their configuration identity was not returned. Check the connection again.",
   musicBrainzAcceptedRefreshFailed:
     "MusicBrainz settings were accepted by the server, but could not be confirmed by reading them: {detail}",
   musicBrainzSavedRefreshFailed:
@@ -195,6 +199,10 @@ const russian: Record<SettingsMessageKey, string> = {
     "Интервал запросов должен быть числом от 0 до 60 секунд.",
   serverDidNotConfirmMusicBrainz:
     "Сервер не подтвердил отправленные настройки MusicBrainz.",
+  musicBrainzAuthConflict:
+    "Настройки MusicBrainz изменились. Повторно введите учётные данные для обновлённой конфигурации.",
+  musicBrainzIdentityMissing:
+    "Настройки сохранены, но сервер не вернул идентификатор конфигурации. Повторите проверку подключения.",
   musicBrainzAcceptedRefreshFailed:
     "Настройки MusicBrainz приняты сервером, но не удалось подтвердить их чтением: {detail}",
   musicBrainzSavedRefreshFailed:

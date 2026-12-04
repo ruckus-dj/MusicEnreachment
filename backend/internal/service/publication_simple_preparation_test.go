@@ -681,6 +681,21 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 	}
 	commands := &simplePreparationProbeCommand{}
 	validator := RealPublicationStageValidator{Tools: publicationValidatorTools{}, MetadataReader: metadata.Reader{}, Probe: probe}
+	t.Run("candidate limit applies to initial and fallback builds", func(t *testing.T) {
+		preparation := PublicationSimplePreparation{
+			Commands: commands, FFmpegPath: "ffmpeg", Metadata: metadata.Writer{},
+			Validator: validator, AudioCandidateLimit: 1,
+		}
+		output := filepath.Join(t.TempDir(), "candidate.flac")
+		_, err := preparation.PrepareSourceRepublish(ctx, input, sourcePath, t.TempDir(), output)
+		if err == nil || !strings.Contains(err.Error(), "exceeds the preparation size limit") {
+			t.Fatalf("initial candidate error = %v, want size limit", err)
+		}
+		_, err = preparation.rebuildSourceRepublishCandidate(ctx, input, sourcePath, output, input.DesiredTags, nil)
+		if err == nil || !strings.Contains(err.Error(), "exceeds the preparation size limit") {
+			t.Fatalf("rebuilt candidate error = %v, want size limit", err)
+		}
+	})
 	run := func(writer PublicationMetadataWriter, output string) (PublicationSimplePreparationResult, error) {
 		return (PublicationSimplePreparation{Commands: commands, FFmpegPath: "ffmpeg", Metadata: writer, Validator: validator}).PrepareSourceRepublish(ctx, input, sourcePath, filepath.Join(t.TempDir(), "temporary"), output)
 	}

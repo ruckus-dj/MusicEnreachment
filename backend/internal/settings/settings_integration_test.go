@@ -4,6 +4,7 @@ package settings_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,59 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
 )
+
+func TestMusicBrainzCredentialsRotationAndTargetBinding(t *testing.T) {
+	ctx := context.Background()
+	repository := persistence.NewSettingsRepository(testpostgres.OpenMigrated(t))
+	registry := settings.New(repository, nil)
+	empty := ""
+	auth := &settings.MusicBrainzBasicAuthEdit{Username: "user", Password: "secret-one"}
+	identity, err := registry.SetSetupMusicBrainzConfig(ctx, "self-hosted", "https://mb.example", settings.SetupMusicBrainzAuthUpdate{BasicAuth: auth, ExpectedConfigurationIdentity: &empty})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil || !first.BasicAuthConfigured || first.Identity != identity {
+		t.Fatalf("first config: %+v, %v", first, err)
+	}
+	got, err := registry.ReadMusicBrainzBasicAuth(ctx, first)
+	if err != nil || got.Username != "user" || got.Password != "secret-one" {
+		t.Fatal("failed to read saved credentials")
+	}
+	if err := repository.Set(ctx, settings.MusicBrainzBaseURLKey, "https://different.example"); err == nil {
+		t.Fatal("generic URL-only write could rebind saved credentials")
+	}
+	if err := repository.Set(ctx, settings.MusicBrainzBasicAuthPasswordKey, "different"); err == nil {
+		t.Fatal("generic settings write could bypass credential validation")
+	}
+	if _, _, err := repository.Get(ctx, settings.MusicBrainzBasicAuthPasswordKey); err == nil {
+		t.Fatal("generic settings read could bypass credential snapshot fencing")
+	}
+	if err := registry.SetMusicBrainzVerified(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	auth.Password = "secret-two"
+	if err := registry.UpdateMusicBrainzSettings(ctx, settings.MusicBrainzSettingsExpected{ConfigurationIdentity: &identity}, nil, nil, nil, nil, auth); err != nil {
+		t.Fatal(err)
+	}
+	second, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil || second.Identity == identity || second.VerifiedAt != nil {
+		t.Fatalf("rotation: %+v, %v", second, err)
+	}
+	if _, err := registry.ReadMusicBrainzBasicAuth(ctx, first); !errors.Is(err, settings.ErrSettingsConflict) {
+		t.Fatalf("stale read: %v", err)
+	}
+	if err := registry.UpdateMusicBrainzSettings(ctx, settings.MusicBrainzSettingsExpected{ConfigurationIdentity: &identity}, nil, nil, nil, nil, auth); !errors.Is(err, settings.ErrSettingsConflict) {
+		t.Fatalf("stale update: %v", err)
+	}
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://other.example"); err != nil {
+		t.Fatal(err)
+	}
+	third, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil || third.BasicAuthConfigured {
+		t.Fatalf("credentials survived target change: %+v, %v", third, err)
+	}
+}
 
 func TestInitializePlatformRollsBackBothKeysWhenSecondInsertFails(t *testing.T) {
 	database := testpostgres.OpenMigrated(t)

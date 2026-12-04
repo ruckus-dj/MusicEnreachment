@@ -330,12 +330,7 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 		if err != nil {
 			return err
 		}
-		eligible, err := service.store.CoverArtArchiveGalleryEligible(bounded, mbid)
-		if err != nil {
-			return err
-		}
-		if shouldCheckProviderFront(state, time.Now()) ||
-			eligible && state.GalleryStatus != persistence.CoverArtArchiveGalleryComplete {
+		if shouldCheckProviderFront(state, time.Now()) {
 			if albumEdition != nil {
 				return &PublicationAlbumArtworkRequiredError{ReleaseMBID: mbid}
 			}

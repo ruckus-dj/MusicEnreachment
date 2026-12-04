@@ -304,5 +304,5 @@ func retireMatchingRecheckAbandonedAttempt(ctx context.Context, tx bun.Tx, membe
 			return fmt.Errorf("retire abandoned matching recheck attempt: %w", err)
 		}
 	}
-	return nil
+	return NotifyPublicationReconciliationPosition(ctx, tx, member.OutputEpoch, member.PositionID)
 }

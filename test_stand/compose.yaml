@@ -37,7 +37,7 @@ services:
       POSTGRES_USER: melotrove
       POSTGRES_PASSWORD: melotrove
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U melotrove -d melotrove"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "melotrove", "-d", "melotrove"]
       interval: 5s
       timeout: 5s
       retries: 10

@@ -14,11 +14,6 @@ import (
 )
 
 const (
-	// matchingLocalRecheckRunLimit bounds dispatched provider work per tick.
-	// Later ticks continue with the next earliest due obligations, so a large
-	// backlog never monopolizes one worker.
-	matchingLocalRecheckRunLimit = 4
-
 	// matchingLocalRecheckOutageDelay asks the provider again soon enough to
 	// notice recovery without treating the outage as a decision.
 	matchingLocalRecheckOutageDelay = 15 * time.Minute
@@ -115,9 +110,8 @@ func (args MatchingLocalRecheckSettlementArgs) providerSource() persistence.Auto
 // writes those facts itself. Every method keeps the exact source veto unless an
 // explicit settlement succeeds.
 type matchingLocalRecheckRepository interface {
-	ListDueMatchingLocalRechecks(context.Context, int) ([]uuid.UUID, error)
-	RetireSupersededMatchingLocalRecheck(context.Context, uuid.UUID) (bool, error)
-	ReadDueMatchingLocalRecheck(context.Context, uuid.UUID) (*persistence.MatchingLocalRecheckTarget, error)
+	RetireExactSupersededMatchingLocalRecheck(context.Context, uuid.UUID, time.Time) (bool, error)
+	ReadExactDueMatchingLocalRecheck(context.Context, uuid.UUID, time.Time) (*persistence.MatchingLocalRecheckTarget, error)
 	ReadMatchingLocalRecheckPublicationCandidates(context.Context, persistence.MatchingLocalRecheckTarget, persistence.MatchingLayoutDecision, uuid.UUID) ([]persistence.MatchingLocalRecheckPublicationCandidate, error)
 	RetainMatchingLocalAssignment(context.Context, persistence.MatchingLocalRecheckTarget, []persistence.MatchingProviderLayoutEvidence) error
 	PostponeMatchingLocalRecheck(context.Context, persistence.MatchingLocalRecheckTarget, time.Time) error
@@ -128,6 +122,38 @@ type matchingLocalRecheckRepository interface {
 	EnqueueMatchingLocalRecheckSettlement(context.Context, persistence.MatchingLocalRecheckTarget, persistence.AutomaticFallbackProviderSource, persistence.RiverInserter, river.JobArgs, *river.InsertOpts) (bool, error)
 }
 
+// RunMatchingLocalRecheckDue dispatches only the due version captured by the
+// delivery. Stale, settled and superseded deliveries do not inspect other rows.
+func (service *MatchingLocalRecheckService) RunMatchingLocalRecheckDue(ctx context.Context, id uuid.UUID, due time.Time) error {
+	if service == nil || service.repository == nil || service.retriever == nil {
+		return fmt.Errorf("local matching recheck service is unavailable")
+	}
+	if id == uuid.Nil || due.IsZero() {
+		return errors.New("local matching recheck due requires an ID and due time")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	retired, err := service.repository.RetireExactSupersededMatchingLocalRecheck(ctx, id, due)
+	if err != nil {
+		return fmt.Errorf("retire superseded Local matching recheck %s: %w", id, err)
+	}
+	if retired {
+		return nil
+	}
+	target, err := service.repository.ReadExactDueMatchingLocalRecheck(ctx, id, due)
+	if err != nil {
+		return fmt.Errorf("read due Local matching recheck %s: %w", id, err)
+	}
+	if target == nil {
+		return nil
+	}
+	if err := service.dispatch(ctx, target); err != nil {
+		return fmt.Errorf("dispatch Local matching recheck %s: %w", id, err)
+	}
+	return nil
+}
+
 // matchingLocalRecheckPublicationPreparer freezes one bounded source-free
 // provider-tag rewrite (or an exact no-op proof) for an already-published
 // incumbent position. It performs no admission; only the winning comparison
@@ -135,7 +161,6 @@ type matchingLocalRecheckRepository interface {
 type matchingLocalRecheckPublicationPreparer interface {
 	PrepareMatchingRecheckPublication(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) (*persistence.MatchingRecheckPublicationPreparation, error)
 	PrepareMatchingRecheckMovedPublication(context.Context, persistence.MatchingRecheckMoveSnapshot) (persistence.PublicationAdmission, error)
-	FinalizeMatchingRecheckMovedOutputs(context.Context) error
 }
 
 // matchingLocalRecheckMusicBrainzRetriever recovers the exact accepted
@@ -177,54 +202,6 @@ func (service *MatchingLocalRecheckService) WithPublicationAdmission(preparer ma
 		service.river = river
 	}
 	return service
-}
-
-// RunDueMatchingLocalRechecks dispatches a bounded batch of due obligations to
-// their captured provider queues. A broken row does not stop the rest of the
-// batch; unexpected failures are aggregated so the periodic job is retried.
-func (service *MatchingLocalRecheckService) RunDueMatchingLocalRechecks(ctx context.Context) error {
-	if service == nil || service.repository == nil || service.retriever == nil {
-		return fmt.Errorf("local matching recheck service is unavailable")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	ids, err := service.repository.ListDueMatchingLocalRechecks(ctx, matchingLocalRecheckRunLimit)
-	if err != nil {
-		return fmt.Errorf("list due Local matching rechecks: %w", err)
-	}
-	problems := make([]error, 0)
-	if service.publications != nil {
-		if err := service.publications.FinalizeMatchingRecheckMovedOutputs(ctx); err != nil {
-			problems = append(problems, fmt.Errorf("finalize Local recheck moved outputs: %w", err))
-		}
-	}
-	for _, id := range ids {
-		if err := ctx.Err(); err != nil {
-			problems = append(problems, err)
-			break
-		}
-		retired, err := service.repository.RetireSupersededMatchingLocalRecheck(ctx, id)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("retire superseded Local matching recheck %s: %w", id, err))
-			continue
-		}
-		if retired {
-			continue
-		}
-		target, err := service.repository.ReadDueMatchingLocalRecheck(ctx, id)
-		if err != nil {
-			problems = append(problems, fmt.Errorf("read due Local matching recheck %s: %w", id, err))
-			continue
-		}
-		if target == nil {
-			continue // Already settled, postponed or superseded by another writer.
-		}
-		if err := service.dispatch(ctx, target); err != nil {
-			problems = append(problems, fmt.Errorf("dispatch Local matching recheck %s: %w", id, err))
-		}
-	}
-	return errors.Join(problems...)
 }
 
 // dispatch enqueues one bounded retrieval on the provider queue selected by the

@@ -12,6 +12,47 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// SourceAnalysisDeliveryStepsComplete recognizes a delivery whose selected steps
+// committed before its terminal settlement failed. Only results produced by
+// this operation qualify; pending, in-flight, and foreign results do not.
+func (repository *SourceInventoryRepository) SourceAnalysisDeliveryStepsComplete(ctx context.Context, operationID uuid.UUID, delivery SourceAnalysisOperationDelivery) (bool, error) {
+	operation := new(Operation)
+	if err := repository.db.NewRaw(`SELECT * FROM operation WHERE id=?`, operationID).Scan(ctx, operation); err != nil {
+		return false, fmt.Errorf("check source analysis delivery completion: %w", err)
+	}
+	if operation.Attempt != delivery.Attempt || operation.RiverJobID == nil || *operation.RiverJobID != delivery.JobID {
+		return false, fmt.Errorf("check source analysis delivery completion: %w", ErrSourceAnalysisStale)
+	}
+	if operation.State != "running" {
+		return false, nil
+	}
+	snapshot, err := ValidateSourceAnalysisOperationContract(operation)
+	if err != nil {
+		return false, err
+	}
+	selected := snapshot.SelectedSteps
+	if snapshot.TargetStep != nil && snapshot.TargetWorkID != nil {
+		selected = []SourceAnalysisStepSelection{{WorkID: *snapshot.TargetWorkID, Step: SourceStepName(*snapshot.TargetStep)}}
+	}
+	if len(selected) == 0 {
+		return false, nil
+	}
+	for _, selection := range selected {
+		var complete bool
+		if err := repository.db.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM source_analysis_step
+			WHERE work_id=? AND step=? AND state='succeeded' AND last_operation_id=?
+			  AND execution_operation_id IS NULL AND execution_operation_attempt IS NULL AND execution_job_id IS NULL
+		)`, selection.WorkID, selection.Step, operationID).Scan(ctx, &complete); err != nil {
+			return false, fmt.Errorf("check source analysis delivery step: %w", err)
+		}
+		if !complete {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // RecoverNormalizedSourceAnalysisDelivery returns only the exact orphaned
 // delivery to pending work. A stale worker cannot clear fences or holds for a
 // retry that has already installed a newer attempt/job identity.
@@ -31,7 +72,7 @@ func (repository *SourceInventoryRepository) RecoverNormalizedSourceAnalysisDeli
 	if captured.Attempt != delivery.Attempt || captured.RiverJobID == nil || *captured.RiverJobID != delivery.JobID {
 		return fmt.Errorf("recover source analysis delivery: %w", ErrSourceAnalysisStale)
 	}
-	return recoverInterruptedNormalizedSourceAnalysis(ctx, repository.db, captured, delivery, safeError, true)
+	return recoverInterruptedNormalizedSourceAnalysis(ctx, repository.db, captured, delivery, safeError, true, repository.riverInserter)
 }
 
 func recoverInterruptedNormalizedSourceAnalysis(
@@ -41,6 +82,7 @@ func recoverInterruptedNormalizedSourceAnalysis(
 	delivery SourceAnalysisOperationDelivery,
 	safeError string,
 	strictFence bool,
+	client RiverInserter,
 ) error {
 	operationID := captured.ID
 	type heldWork struct {
@@ -56,6 +98,11 @@ func recoverInterruptedNormalizedSourceAnalysis(
 	return db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("recover source analysis: lock output admission gate: %w", err)
+		}
+		if client != nil {
+			if err := LockSourceAnalysisArtifactCleanupReservationsTx(ctx, tx); err != nil {
+				return err
+			}
 		}
 		rootIDs := make(map[uuid.UUID]struct{}, len(held)+1)
 		if captured.TargetSourceRootID != nil {
@@ -169,6 +216,11 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		}
 		if _, err := tx.NewRaw(`DELETE FROM operation_tool_read_hold WHERE operation_id=?`, operationID).Exec(ctx); err != nil {
 			return fmt.Errorf("recover source analysis: release tool holds: %w", err)
+		}
+		if client != nil {
+			if err := ResumeSourceAnalysisArtifactCleanupTx(ctx, tx, artifactWorkIDs, client); err != nil {
+				return fmt.Errorf("recover source analysis: %w", err)
+			}
 		}
 		now := time.Now().UTC()
 		operation.State = "failed"

@@ -18,7 +18,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 )
+
+var requestPool = providerpool.New(1, 0)
+
+// RequestPoolUsage reports the shared Cover Art Archive transport budget.
+func RequestPoolUsage() (busy, limit, waiting int) { return requestPool.Usage() }
+
+// SetRequestPoolObserver observes changes to the shared transport budget.
+func SetRequestPoolObserver(observer func()) { requestPool.SetChangeObserver(observer) }
 
 const (
 	officialEndpoint = "https://coverartarchive.org"
@@ -120,6 +129,7 @@ func newClient(client *http.Client, endpoint, testHost string) *Client {
 		clone := *client
 		client = &clone
 	}
+	client.Transport = requestPool.Transport(client.Transport)
 	previousRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 || !allowedRedirect(req.URL, testHost) {

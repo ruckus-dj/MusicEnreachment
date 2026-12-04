@@ -59,6 +59,80 @@ func TestMatchingTargetFenceDeliveryRejectsChangedCapturedSourcePostgreSQL(t *te
 	}
 }
 
+func TestMatchingDeliveryReleaseAllowsSameAttemptReclaimPostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := newAutomaticMatchingTargetFenceFixture(t)
+	if _, err := f.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, f.jobID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	claim, outcome, err := f.repository.ClaimMatchingDelivery(f.ctx, f.runID, 1, f.jobID, 1)
+	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+		t.Fatalf("initial claim: %+v outcome=%v err=%v", claim, outcome, err)
+	}
+	stale := claim
+	stale.ExecutionEpoch++
+	if released, err := f.repository.ReleaseMatchingDeliveryClaim(f.ctx, f.runID, 1, f.jobID, stale); err != nil || released {
+		t.Fatalf("stale release: released=%v err=%v", released, err)
+	}
+	if _, outcome, err := f.repository.ClaimMatchingDelivery(f.ctx, f.runID, 1, f.jobID, 1); err != nil || outcome != persistence.MatchingDeliveryBusy {
+		t.Fatalf("owner should remain busy: outcome=%v err=%v", outcome, err)
+	}
+	if released, err := f.repository.ReleaseMatchingDeliveryClaim(f.ctx, f.runID, 1, f.jobID, claim); err != nil || !released {
+		t.Fatalf("release: released=%v err=%v", released, err)
+	}
+	op, err := f.repository.GetOperation(f.ctx, f.runID)
+	if err != nil || op.Attempt != 1 || op.RiverJobID == nil || *op.RiverJobID != f.jobID || op.State != "running" {
+		t.Fatalf("release changed operation: %+v err=%v", op, err)
+	}
+	next, outcome, err := f.repository.ClaimMatchingDelivery(f.ctx, f.runID, 1, f.jobID, 1)
+	if err != nil || outcome != persistence.MatchingDeliveryClaimed || next.ExecutionEpoch <= claim.ExecutionEpoch {
+		t.Fatalf("same delivery reclaim: claim=%+v outcome=%v err=%v", next, outcome, err)
+	}
+	if released, err := f.repository.ReleaseMatchingDeliveryClaim(f.ctx, f.runID, 1, f.jobID, claim); err != nil || released {
+		t.Fatalf("old owner release after reclaim: released=%v err=%v", released, err)
+	}
+}
+
+func TestMatchingDeliveryDefersDirtyGroupingWithoutLosingRegistrationPostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := newAutomaticMatchingTargetFenceFixture(t)
+	for _, query := range []struct {
+		sql string
+		id  any
+	}{
+		{`UPDATE matching_run SET fence_version=1 WHERE id=?`, f.runID},
+		{`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, f.jobID},
+	} {
+		if _, err := f.db.ExecContext(f.ctx, query.sql, query.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim, outcome, err := f.repository.ClaimMatchingDelivery(f.ctx, f.runID, 1, f.jobID, 1)
+	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+		t.Fatalf("initial claim: %+v outcome=%v err=%v", claim, outcome, err)
+	}
+	if _, err := f.db.ExecContext(f.ctx, `UPDATE incoming_grouping_state SET needs_refresh=true WHERE singleton`); err != nil {
+		t.Fatal(err)
+	}
+	if released, err := f.repository.ReleaseMatchingDeliveryClaim(f.ctx, f.runID, 1, f.jobID, claim); err != nil || !released {
+		t.Fatalf("release: released=%v err=%v", released, err)
+	}
+	for range 2 {
+		if _, outcome, err := f.repository.ClaimMatchingDelivery(f.ctx, f.runID, 1, f.jobID, 1); err != nil || outcome != persistence.MatchingDeliveryGroupingDirty {
+			t.Fatalf("dirty grouping should defer the current delivery: outcome=%v err=%v", outcome, err)
+		}
+	}
+	if _, outcome, err := f.repository.ClaimMatchingDelivery(f.ctx, f.runID, 2, f.jobID, 1); err != nil || outcome != persistence.MatchingDeliveryNotClaimed {
+		t.Fatalf("unregistered attempt should not defer: outcome=%v err=%v", outcome, err)
+	}
+	if _, err := f.db.ExecContext(f.ctx, `UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton`); err != nil {
+		t.Fatal(err)
+	}
+	if next, outcome, err := f.repository.ClaimMatchingDelivery(f.ctx, f.runID, 1, f.jobID, 1); err != nil || outcome != persistence.MatchingDeliveryClaimed || next.ExecutionEpoch != claim.ExecutionEpoch+1 {
+		t.Fatalf("same delivery after refresh: %+v outcome=%v err=%v", next, outcome, err)
+	}
+}
+
 type automaticTargetFenceFixture struct {
 	ctx        context.Context
 	db         *bun.DB
@@ -225,6 +299,20 @@ func TestMatchingEvaluationRetryAdvancesDeliveryWithoutChangingTargetGenerationP
 	t.Parallel()
 	fixture := newAutomaticMatchingTargetFenceFixture(t)
 	ctx, db, repository := fixture.ctx, fixture.db, fixture.repository
+	client := openScanEnqueueRiver(t, db)
+	inserted, err := client.Insert(ctx, persistence.MatchingEvaluationWakeArgs{OperationID: fixture.runID}, nil)
+	if err != nil {
+		t.Fatalf("insert original matching delivery: %v", err)
+	}
+	if _, err := db.NewRaw(`UPDATE operation SET river_job_id=? WHERE id=?`, inserted.Job.ID, fixture.runID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE matching_run SET current_river_job_id=? WHERE id=?`, inserted.Job.ID, fixture.runID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, fixture.runID, inserted.Job.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	var before struct {
 		Attempt          int        `bun:"attempt"`
@@ -249,15 +337,20 @@ func TestMatchingEvaluationRetryAdvancesDeliveryWithoutChangingTargetGenerationP
 	if _, err := db.NewRaw(`UPDATE matching_run SET state='failed', updated_at=now() WHERE id=?`, fixture.runID).Exec(ctx); err != nil {
 		t.Fatalf("mark matching run failed: %v", err)
 	}
+	if _, err := db.NewRaw(`UPDATE river_job SET state='discarded', finalized_at=now() WHERE id=?`, before.CurrentJobID).Exec(ctx); err != nil {
+		t.Fatalf("finish original River job: %v", err)
+	}
+	if _, err := db.NewRaw(`UPDATE matching_delivery SET consumed_at=now() WHERE river_job_id=?`, before.CurrentJobID).Exec(ctx); err != nil {
+		t.Fatalf("consume original registration: %v", err)
+	}
 
-	client := openScanEnqueueRiver(t, db)
 	operations := service.NewOperationsWithRiver(repository, client)
 	retried, err := operations.Retry(ctx, fixture.runID)
 	if err != nil {
 		t.Fatalf("retry failed matching evaluation: %v", err)
 	}
 	if retried == nil || retried.State != "queued" || retried.Stage != "retry:evaluation_failed" ||
-		retried.Attempt != before.Attempt+1 || retried.RiverJobID == nil || *retried.RiverJobID == before.CurrentJobID {
+		retried.Attempt != before.Attempt+1 || retried.RiverJobID == nil || *retried.RiverJobID != before.CurrentJobID {
 		t.Fatalf("retried operation = %+v; want queued retry with the next attempt and delivery", retried)
 	}
 	job, err := client.JobGet(ctx, *retried.RiverJobID)
@@ -294,12 +387,79 @@ func TestMatchingEvaluationRetryAdvancesDeliveryWithoutChangingTargetGenerationP
 		after.CurrentRunID != nil && before.CurrentRunID != nil && *after.CurrentRunID != *before.CurrentRunID {
 		t.Fatalf("retry changed captured target generation: before=%+v after=%+v", before, after)
 	}
+	current, err := repository.IsMatchingDeliveryCurrent(ctx, fixture.runID, before.Attempt, before.CurrentJobID,
+		persistence.MatchingDeliveryClaim{ExecutionEpoch: before.ExecutionEpoch, RiverAttempt: 1})
+	if err != nil || current {
+		t.Fatalf("old execution claim remains current: current=%v err=%v", current, err)
+	}
 	var deliveryAttempt int
-	if err := db.NewRaw(`SELECT operation_attempt FROM matching_delivery WHERE run_id=? AND river_job_id=?`,
-		fixture.runID, *retried.RiverJobID).Scan(ctx, &deliveryAttempt); err != nil {
+	var consumed bool
+	if err := db.NewRaw(`SELECT operation_attempt, consumed_at IS NOT NULL FROM matching_delivery WHERE run_id=? AND river_job_id=?`,
+		fixture.runID, *retried.RiverJobID).Scan(ctx, &deliveryAttempt, &consumed); err != nil {
 		t.Fatalf("read registered retry delivery: %v", err)
 	}
-	if deliveryAttempt != retried.Attempt {
+	if deliveryAttempt != retried.Attempt || consumed {
 		t.Fatalf("retry delivery attempt = %d, want operation attempt %d", deliveryAttempt, retried.Attempt)
+	}
+}
+
+func TestMatchingEvaluationRetryRejectsUnverifiableDeliveryPostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := newAutomaticMatchingTargetFenceFixture(t)
+	client := openScanEnqueueRiver(t, f.db)
+	job, err := client.Insert(f.ctx, persistence.MatchingEvaluationWakeArgs{OperationID: f.runID}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := job.Job.ID
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := f.db.NewRaw(query, args...).Exec(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`UPDATE operation SET state='failed',safe_error='fixture',finished_at=now(),river_job_id=? WHERE id=?`, id, f.runID)
+	exec(`UPDATE matching_run SET state='failed',current_river_job_id=? WHERE id=?`, id, f.runID)
+	exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, f.runID, id)
+	exec(`UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, id)
+	var originalCount int
+	if err := f.db.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=?`, f.runID).Scan(f.ctx, &originalCount); err != nil {
+		t.Fatal(err)
+	}
+	operations := service.NewOperationsWithRiver(f.repository, client)
+	tests := []struct {
+		name   string
+		change func()
+		reset  func()
+	}{
+		{"active job", func() { exec(`UPDATE river_job SET state='running',finalized_at=NULL WHERE id=?`, id) }, func() { exec(`UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, id) }},
+		{"wrong arguments", func() { exec(`UPDATE river_job SET args='{}'::jsonb WHERE id=?`, id) }, func() {
+			exec(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text) WHERE id=?`, f.runID.String(), id)
+		}},
+		{"stale registration", func() { exec(`UPDATE matching_delivery SET operation_attempt=2 WHERE river_job_id=?`, id) }, func() { exec(`UPDATE matching_delivery SET operation_attempt=1 WHERE river_job_id=?`, id) }},
+		{"different current job", func() { exec(`UPDATE matching_run SET current_river_job_id=NULL WHERE id=?`, f.runID) }, func() { exec(`UPDATE matching_run SET current_river_job_id=? WHERE id=?`, id, f.runID) }},
+		{"missing job", func() {
+			exec(`UPDATE operation SET river_job_id=? WHERE id=?`, id+10000000, f.runID)
+			exec(`UPDATE matching_run SET current_river_job_id=? WHERE id=?`, id+10000000, f.runID)
+		}, func() {
+			exec(`UPDATE operation SET river_job_id=? WHERE id=?`, id, f.runID)
+			exec(`UPDATE matching_run SET current_river_job_id=? WHERE id=?`, id, f.runID)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.change()
+			defer tc.reset()
+			if _, err := operations.Retry(f.ctx, f.runID); err == nil {
+				t.Fatal("retry unexpectedly succeeded")
+			}
+			var attempt, count int
+			if err := f.db.NewRaw(`SELECT attempt,(SELECT count(*) FROM matching_delivery WHERE run_id=?) FROM operation WHERE id=?`, f.runID, f.runID).Scan(f.ctx, &attempt, &count); err != nil {
+				t.Fatal(err)
+			}
+			if attempt != 1 || count != originalCount {
+				t.Fatalf("rejected retry changed attempt or inserted a delivery: attempt=%d count=%d", attempt, count)
+			}
+		})
 	}
 }

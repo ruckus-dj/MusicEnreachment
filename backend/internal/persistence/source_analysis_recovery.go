@@ -33,5 +33,5 @@ func (repository *SetupManagerRepository) RecoverInterruptedSourceAnalysis(ctx c
 	if captured.SourceAnalysisMode == "" || captured.Attempt < 1 || captured.RiverJobID == nil {
 		return fmt.Errorf("recover source analysis: operation is not a valid normalized delivery")
 	}
-	return recoverInterruptedNormalizedSourceAnalysis(ctx, repository.db, captured, SourceAnalysisOperationDelivery{Attempt: captured.Attempt, JobID: *captured.RiverJobID}, safeError, false)
+	return recoverInterruptedNormalizedSourceAnalysis(ctx, repository.db, captured, SourceAnalysisOperationDelivery{Attempt: captured.Attempt, JobID: *captured.RiverJobID}, safeError, false, repository.riverInserter)
 }

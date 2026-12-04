@@ -87,7 +87,7 @@ func (preparation PublicationSimplePreparation) PrepareSourceRepublish(
 		return PublicationSimplePreparationResult{}, fmt.Errorf("create publication temporary directory: %w", err)
 	}
 	facts := input.Audio.AudioFacts.AudioSourceFacts()
-	if err := buildSimpleAudioCandidate(ctx, preparation.Commands, preparation.FFmpegPath, input.Format, facts, inputPath, outputPath); err != nil {
+	if err := preparation.buildAudioCandidate(ctx, input.Format, facts, inputPath, outputPath); err != nil {
 		return PublicationSimplePreparationResult{}, fmt.Errorf("build source republish candidate: %w", err)
 	}
 	if err := metadata.ClearArtwork(ctx, outputPath); err != nil {
@@ -219,7 +219,7 @@ func (preparation PublicationSimplePreparation) rebuildSourceRepublishCandidate(
 	if err := os.Remove(outputPath); err != nil {
 		return metadata.OptionalAssetsWriteResult{}, fmt.Errorf("remove failed source republish candidate: %w", err)
 	}
-	if err := buildSimpleAudioCandidate(ctx, preparation.Commands, preparation.FFmpegPath, input.Format, input.Audio.AudioFacts.AudioSourceFacts(), inputPath, outputPath); err != nil {
+	if err := preparation.buildAudioCandidate(ctx, input.Format, input.Audio.AudioFacts.AudioSourceFacts(), inputPath, outputPath); err != nil {
 		return metadata.OptionalAssetsWriteResult{}, fmt.Errorf("rebuild source republish audio candidate: %w", err)
 	}
 	if err := metadata.ClearArtwork(ctx, outputPath); err != nil {

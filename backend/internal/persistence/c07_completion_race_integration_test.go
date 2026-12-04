@@ -103,9 +103,13 @@ func newC07CompletionFixtureWithoutFPCalc(t *testing.T, ctx context.Context, db 
 		settings.PlatformGOOSKey: "linux", settings.PlatformGOARCHKey: "amd64",
 		settings.ToolsDirectoryKey: root, settings.OutputDirectoryKey: c07NormalizedTempDir(t),
 		settings.OutputCaseSensitiveKey: "true", settings.OutputUnicodeNormalizationKey: "none",
-		settings.PublicationFormatKey: "mka", settings.MusicBrainzModeKey: "public",
-		settings.MusicBrainzBaseURLKey: "", settings.MusicBrainzConfigIdentityKey: "",
+		settings.PublicationFormatKey:     "mka",
 		settings.MusicBrainzVerifiedAtKey: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := store.SetMany(ctx, map[string]string{
+		settings.MusicBrainzModeKey: "public", settings.MusicBrainzBaseURLKey: "", settings.MusicBrainzConfigIdentityKey: "",
+	}); err != nil {
+		t.Fatalf("seed MusicBrainz configuration: %v", err)
 	}
 	for key, value := range values {
 		if key == settings.ToolsDirectoryKey {

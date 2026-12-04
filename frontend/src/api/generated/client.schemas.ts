@@ -2059,6 +2059,12 @@ export interface MovePreflightInputBody {
   remove_old_files: boolean;
 }
 
+export interface MusicBrainzBasicAuthEdit {
+  clear?: boolean;
+  password?: string;
+  username?: string;
+}
+
 export interface OperationsBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -2165,6 +2171,8 @@ export interface RuntimeSettingsResponse {
   lrclib_enabled: boolean;
   matching_pair_threshold: number;
   musicbrainz_base_url: string;
+  musicbrainz_basic_auth_configured: boolean;
+  musicbrainz_config_identity: string;
   musicbrainz_mode: string;
   musicbrainz_self_hosted_delay_seconds: number;
   musicbrainz_self_hosted_throttle: boolean;
@@ -2225,6 +2233,8 @@ export interface SaveSetupMusicBrainzBody {
   readonly $schema?: string;
   /** @maxLength 2048 */
   base_url: string;
+  basic_auth?: MusicBrainzBasicAuthEdit;
+  expected_configuration_identity?: string;
   mode: SaveSetupMusicBrainzBodyMode;
 }
 
@@ -2602,6 +2612,7 @@ export const UpdateMusicBrainzExpectedBodyMode = {
 export interface UpdateMusicBrainzExpectedBody {
   /** @maxLength 2048 */
   base_url?: string;
+  configuration_identity?: string;
   mode?: UpdateMusicBrainzExpectedBodyMode;
   /**
      * @minimum 0
@@ -2616,6 +2627,7 @@ export interface UpdateMusicBrainzBody {
   readonly $schema?: string;
   /** @maxLength 2048 */
   base_url?: string;
+  basic_auth?: MusicBrainzBasicAuthEdit;
   expected: UpdateMusicBrainzExpectedBody;
   mode?: UpdateMusicBrainzBodyMode;
   /**
@@ -3005,6 +3017,10 @@ limit?: number;
  * @minimum 0
  */
 offset?: number;
+};
+
+export type CheckSettingsMusicbrainzParams = {
+configuration_identity?: string;
 };
 
 export type BrowseServerDirectoriesParams = {

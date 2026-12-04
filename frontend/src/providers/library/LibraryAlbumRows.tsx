@@ -26,7 +26,7 @@ import {
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
 import { libraryPositionSourceFacts } from "./libraryPositionSourceFacts";
-import { isUuid, libraryArtistRouteHref } from "./libraryRoute";
+import { libraryArtistRouteHref } from "./libraryRoute";
 import { useMissingReleaseGroupEditions } from "./MissingReleaseGroupRow";
 import {
   musicBrainzProviderHref,
@@ -83,14 +83,6 @@ function editionNote(release: LibraryReleaseSummary) {
   );
 }
 
-function releaseGroupArtwork(group: MissingReleaseGroupSummary | undefined) {
-  if (group?.provider_code !== "musicbrainz") return null;
-  const mbid = group.provider_key.trim().toLowerCase();
-  return isUuid(mbid)
-    ? `https://coverartarchive.org/release-group/${mbid}/front-250`
-    : null;
-}
-
 function albumEntry(
   item: LibraryReleaseItem,
   selectionControl: SelectionControl,
@@ -142,7 +134,7 @@ function albumEntry(
           ? getGetLibraryReleaseCoverThumbnailUrl(release.id, coverGeneration)
           : release
             ? exactMusicBrainzReleaseArtworkURL(release.provider_links)
-            : releaseGroupArtwork(group),
+            : null,
       selection: release
         ? selectionControl({ kind: "release", id: release.id })
         : null,

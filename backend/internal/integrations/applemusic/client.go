@@ -18,7 +18,17 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 )
+
+var requestPool = providerpool.New(1, 0)
+
+// RequestPoolUsage reports the shared Apple Music transport budget.
+func RequestPoolUsage() (busy, limit, waiting int) { return requestPool.Usage() }
+
+// SetRequestPoolObserver observes changes to the shared transport budget.
+func SetRequestPoolObserver(observer func()) { requestPool.SetChangeObserver(observer) }
 
 const (
 	defaultTimeout = 20 * time.Second
@@ -61,6 +71,7 @@ func NewClient(client *http.Client) *Client {
 		clone := *client
 		client = &clone
 	}
+	client.Transport = requestPool.Transport(client.Transport)
 	return &Client{httpClient: client}
 }
 

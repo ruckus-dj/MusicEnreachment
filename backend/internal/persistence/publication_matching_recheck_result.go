@@ -310,7 +310,7 @@ func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, mem
 // settlePublicationMatchingRecheckResultTx marks the exact receipt committed and
 // closes the recheck only once every publication receipt has committed. Closing
 // the recheck releases the durable source veto in the same transaction.
-func settlePublicationMatchingRecheckResultTx(ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember) error {
+func (repository *SetupManagerRepository) settlePublicationMatchingRecheckResultTx(ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember) error {
 	result, err := tx.NewRaw(`UPDATE matching_local_recheck_publication SET committed_at=now()
 		WHERE recheck_id=? AND operation_id=? AND output_epoch=? AND position_id=? AND candidate_generation=?
 			AND predecessor_position_id=? AND predecessor_generation=? AND predecessor_claim_id=?
@@ -327,7 +327,36 @@ func settlePublicationMatchingRecheckResultTx(ctx context.Context, tx bun.Tx, me
 	if rows != 1 {
 		return fmt.Errorf("commit publication result: matching recheck receipt changed: %w", ErrPublicationAdmissionConflict)
 	}
-	return closeMatchingRecheckAfterPublicationReceiptsTx(ctx, tx, member.RecheckID)
+	// Serialize the completeness check with other receipt settlements, including
+	// the case where the last receipt is a same-path member of a mixed set.
+	var state string
+	if err := tx.NewRaw(`SELECT state FROM matching_local_recheck WHERE id=? FOR UPDATE`, member.RecheckID).Scan(ctx, &state); err != nil {
+		return fmt.Errorf("commit publication result: lock matching recheck: %w", err)
+	}
+	if state != "publishing" {
+		return ErrPublicationAdmissionConflict
+	}
+	var pending, moved bool
+	if err := tx.NewRaw(`SELECT
+		EXISTS (SELECT 1 FROM matching_local_recheck_publication WHERE recheck_id=? AND committed_at IS NULL),
+		EXISTS (SELECT 1 FROM matching_local_recheck_publication WHERE recheck_id=? AND NOT same_path)`,
+		member.RecheckID, member.RecheckID).Scan(ctx, &pending, &moved); err != nil {
+		return fmt.Errorf("commit publication result: read matching recheck receipts: %w", err)
+	}
+	if pending {
+		return nil
+	}
+	if !moved {
+		return closeMatchingRecheckAfterPublicationReceiptsTx(ctx, tx, member.RecheckID)
+	}
+	if repository.riverInserter == nil {
+		return errors.New("commit publication result: matching recheck finalizer inserter is unavailable")
+	}
+	args := MatchingRecheckMovedFinalizeArgs{RecheckID: member.RecheckID, OutputEpoch: member.OutputEpoch}
+	if _, err := repository.riverInserter.InsertTx(ctx, tx.Tx, args, nil); err != nil {
+		return fmt.Errorf("commit publication result: enqueue matching recheck finalizer: %w", err)
+	}
+	return nil
 }
 
 // closeMatchingRecheckAfterPublicationReceiptsTx serializes receipt completion

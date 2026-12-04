@@ -19,6 +19,17 @@ func resolveInitialPublicationLyrics(
 	preparedSourceTags map[string][]string,
 	lookupMetadata lrclib.Metadata,
 ) (persistence.PublicationInitialLyricsAcquisitionRecord, error) {
+	return resolveInitialPublicationLyricsWithSetting(ctx, resolver, authority, preparedSourceTags, lookupMetadata, nil)
+}
+
+func resolveInitialPublicationLyricsWithSetting(
+	ctx context.Context,
+	resolver *PublicationLyricsResolver,
+	authority persistence.PublicationInitialLyricsInput,
+	preparedSourceTags map[string][]string,
+	lookupMetadata lrclib.Metadata,
+	enabled *bool,
+) (persistence.PublicationInitialLyricsAcquisitionRecord, error) {
 	record := persistence.PublicationInitialLyricsAcquisitionRecord{
 		Version:   persistence.PublicationInitialLyricsVersion,
 		Authority: authority,
@@ -30,10 +41,10 @@ func resolveInitialPublicationLyrics(
 		return record, nil
 	}
 
-	resolution, err := resolver.Resolve(ctx, PublicationLyricsResolutionRequest{
+	resolution, err := resolver.resolve(ctx, PublicationLyricsResolutionRequest{
 		SelectedSourceTags: cloneTagMap(preparedSourceTags),
 		Metadata:           lookupMetadata,
-	})
+	}, enabled)
 	if err != nil {
 		return persistence.PublicationInitialLyricsAcquisitionRecord{}, err
 	}

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -77,6 +79,14 @@ func TestPublicationReconciliationToolsAcquireCheckReleasePostgreSQL(t *testing.
 	if err == nil || acknowledged {
 		t.Fatalf("delivery acknowledged with hold: acknowledged=%v err=%v", acknowledged, err)
 	}
+	listener, err := pgx.Connect(ctx, testpostgres.URL(t, repo.db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close(ctx)
+	if _, err := listener.Exec(ctx, `LISTEN publication_reconciliation_wake`); err != nil {
+		t.Fatal(err)
+	}
 	wrongToken := guard
 	wrongToken.ClaimToken = uuid.New()
 	if released, err := repo.ReleasePublicationReconciliationTools(ctx, wrongToken, id); err != nil || released {
@@ -93,6 +103,15 @@ func TestPublicationReconciliationToolsAcquireCheckReleasePostgreSQL(t *testing.
 	}
 	if released, err := repo.ReleasePublicationReconciliationTools(ctx, guard, id); err != nil || !released {
 		t.Fatalf("original claim release after River retry=%v err=%v", released, err)
+	}
+	wakeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	notification, err := listener.WaitForNotification(wakeCtx)
+	if err != nil {
+		t.Fatalf("late release wake: %v", err)
+	}
+	if want := epoch.String() + ":" + position.String(); notification.Payload != want {
+		t.Fatalf("late release wake=%q, want %q", notification.Payload, want)
 	}
 	var holdCount int
 	var required bool

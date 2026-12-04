@@ -7,7 +7,7 @@ import (
 
 // AssetsQueue prepares optional lyrics before the installation job is enqueued.
 // Cover acquisition finishes before admission and has its own artwork workers.
-const AssetsQueue = "publication-assets"
+const AssetsQueue = "provider-lrclib"
 
 // AssetsArgs identifies the same operation that will later install the track.
 type AssetsArgs struct {

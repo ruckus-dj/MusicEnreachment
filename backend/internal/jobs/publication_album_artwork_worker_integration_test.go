@@ -21,6 +21,16 @@ type artworkHandoffRow struct {
 	JobID    sql.NullInt64 `bun:"artwork_job_id"`
 }
 
+func startArtworkExecution(t *testing.T, ctx context.Context, db *bun.DB, id int64) persistence.AutomaticAlbumJobExecution {
+	t.Helper()
+	execution := persistence.AutomaticAlbumJobExecution{ID: id}
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=attempt+1,attempted_at=clock_timestamp(),finalized_at=NULL
+		WHERE id=? RETURNING attempt,attempted_at`, id).Scan(ctx, &execution.Attempt, &execution.AttemptedAt); err != nil {
+		t.Fatalf("start artwork execution: %v", err)
+	}
+	return execution
+}
+
 func readArtworkHandoff(t *testing.T, ctx context.Context, db *bun.DB, applyID uuid.UUID) artworkHandoffRow {
 	t.Helper()
 	var row artworkHandoffRow
@@ -286,7 +296,9 @@ func TestAutomaticAlbumArtworkRecoveryAndStaleOwnerPostgreSQL(t *testing.T) {
 	if !second.JobID.Valid || second.JobID == first.JobID || second.Delivery != resumed {
 		t.Fatalf("second handoff = %+v; want a new owner on %s", second, resumed)
 	}
-	if err := repository.CompleteAutomaticAlbumArtwork(ctx, first.JobID.Int64, mbid, client); err != nil {
+	oldTime := time.Now()
+	oldExecution := persistence.AutomaticAlbumJobExecution{ID: first.JobID.Int64, Attempt: 1, AttemptedAt: &oldTime}
+	if err := repository.CompleteAutomaticAlbumArtwork(ctx, oldExecution, mbid, client); err != nil {
 		t.Fatalf("complete stale predecessor: %v", err)
 	}
 	if got := countAutomaticAlbumJobs(t, ctx, db, applyID); got != 1 {
@@ -296,12 +308,13 @@ func TestAutomaticAlbumArtworkRecoveryAndStaleOwnerPostgreSQL(t *testing.T) {
 		t.Fatalf("stale predecessor changed the current owner: %+v", current)
 	}
 
-	// The exact current owner wakes the album once after persisted absence.
+	// If the front commits but its wake is lost, the active gallery delivery
+	// cannot prevent recovery from waking the album from the saved front.
 	if err := library.MarkCoverArtArchiveFrontAbsent(ctx, mbid); err != nil {
 		t.Fatal(err)
 	}
-	if err := repository.CompleteAutomaticAlbumArtwork(ctx, second.JobID.Int64, mbid, client); err != nil {
-		t.Fatalf("complete exact artwork owner: %v", err)
+	if err := repository.RecoverAutomaticAlbumArtwork(ctx, client); err != nil {
+		t.Fatalf("recover exact active artwork owner: %v", err)
 	}
 	if got := countAutomaticAlbumJobs(t, ctx, db, applyID); got != 2 {
 		t.Fatalf("exact artwork owner created %d album jobs, want 2", got)
@@ -313,11 +326,18 @@ func TestAutomaticAlbumArtworkRecoveryAndStaleOwnerPostgreSQL(t *testing.T) {
 	if after := readArtworkHandoff(t, ctx, db, applyID); after.JobID.Valid || after.Delivery != next {
 		t.Fatalf("exact owner was not cleared: %+v", after)
 	}
+	var artworkJobState string
+	if err := db.NewRaw(`SELECT state FROM river_job WHERE id=?`, second.JobID.Int64).Scan(ctx, &artworkJobState); err != nil {
+		t.Fatal(err)
+	}
+	if artworkJobState != "available" {
+		t.Fatalf("album recovery disturbed the shared artwork job: %s", artworkJobState)
+	}
 
 	// Duplicate and stale completions must not wake again.
-	for _, jobID := range []int64{second.JobID.Int64, first.JobID.Int64} {
-		if err := repository.CompleteAutomaticAlbumArtwork(ctx, jobID, mbid, client); err != nil {
-			t.Fatalf("duplicate/stale completion %d: %v", jobID, err)
+	for _, execution := range []persistence.AutomaticAlbumJobExecution{startArtworkExecution(t, ctx, db, second.JobID.Int64), oldExecution} {
+		if err := repository.CompleteAutomaticAlbumArtwork(ctx, execution, mbid, client); err != nil {
+			t.Fatalf("duplicate/stale completion %d: %v", execution.ID, err)
 		}
 	}
 	if got := countAutomaticAlbumJobs(t, ctx, db, applyID); got != 2 {
@@ -438,9 +458,6 @@ func TestAutomaticAlbumArtworkRecoveryRetiresMissingReleasePostgreSQL(t *testing
 	if !exactOwner.JobID.Valid {
 		t.Fatal("exact artwork handoff has no owner")
 	}
-	if err := library.MarkCoverArtArchiveFrontAbsent(ctx, exactMBID); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		// The grant has no FK to local_release. Bypass the unrelated library
@@ -475,7 +492,26 @@ func TestAutomaticAlbumArtworkRecoveryRetiresMissingReleasePostgreSQL(t *testing
 	if current := readArtworkHandoff(t, ctx, db, exactApply); current.JobID != exactOwner.JobID || current.Delivery != exactDelivery {
 		t.Fatalf("stale recovery changed the exact owner: %+v", current)
 	}
-	if err := repository.CompleteAutomaticAlbumArtwork(ctx, exactOwner.JobID.Int64, exactMBID, client); err != nil {
+	if err := library.MarkCoverArtArchiveFrontAbsent(ctx, exactMBID); err != nil {
+		t.Fatal(err)
+	}
+	staleAttempt := startArtworkExecution(t, ctx, db, exactOwner.JobID.Int64)
+	execution := startArtworkExecution(t, ctx, db, exactOwner.JobID.Int64)
+	staleTime := execution
+	otherTime := execution.AttemptedAt.Add(time.Second)
+	staleTime.AttemptedAt = &otherTime
+	for _, stale := range []persistence.AutomaticAlbumJobExecution{staleAttempt, staleTime} {
+		if err := repository.CompleteAutomaticAlbumArtwork(ctx, stale, exactMBID, client); err != nil {
+			t.Fatalf("complete stale execution: %v", err)
+		}
+		if err := repository.FailAutomaticAlbumArtwork(ctx, stale, exactMBID); err != nil {
+			t.Fatalf("fail stale execution: %v", err)
+		}
+	}
+	if current := readArtworkHandoff(t, ctx, db, exactApply); current.JobID != exactOwner.JobID || current.Delivery != exactDelivery {
+		t.Fatalf("stale execution changed current owner: %+v", current)
+	}
+	if err := repository.CompleteAutomaticAlbumArtwork(ctx, execution, exactMBID, client); err != nil {
 		t.Fatalf("complete exact owner after stale recovery: %v", err)
 	}
 	if got := countAutomaticAlbumJobs(t, ctx, db, exactApply); got != 1 {

@@ -222,7 +222,7 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 				return err
 			}
 		}
-		return enqueueReleaseArtistPhotosTx(ctx, tx, repository.artistPhotoJobs, id)
+		return enqueueLibraryReleaseArtworkTx(ctx, tx, repository.artistPhotoJobs, id)
 	})
 	if err != nil {
 		return LibraryReleaseCreateResult{}, fmt.Errorf("create standalone release: %w", err)

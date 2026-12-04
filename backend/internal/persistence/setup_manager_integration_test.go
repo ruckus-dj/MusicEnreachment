@@ -427,6 +427,24 @@ func TestDeleteInstallationAndRetryUseConsistentOperationLockOrder(t *testing.T)
 	if err := repository.CreateOperation(ctx, operation); err != nil {
 		t.Fatal(err)
 	}
+	attachTerminalToolJob := func(operation *persistence.Operation) {
+		t.Helper()
+		if err := database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			job, err := client.InsertTx(ctx, tx.Tx, service.OperationJobArgs{OperationID: operation.ID}, nil)
+			if err != nil {
+				return err
+			}
+			operation.RiverJobID = &job.Job.ID
+			_, err = tx.ExecContext(ctx, "UPDATE operation SET river_job_id = ? WHERE id = ?", job.Job.ID, operation.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.JobCancel(ctx, *operation.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attachTerminalToolJob(operation)
 
 	inserter := riverInsertPause{RiverInserter: client, entered: make(chan struct{}), release: make(chan struct{})}
 	var releaseOnce sync.Once
@@ -521,6 +539,7 @@ func TestDeleteInstallationAndRetryUseConsistentOperationLockOrder(t *testing.T)
 	if err := repository.CreateOperation(ctx, activationOperation); err != nil {
 		t.Fatalf("create failed activation operation: %v", err)
 	}
+	attachTerminalToolJob(activationOperation)
 	activationInserter := riverInsertPause{RiverInserter: client, entered: make(chan struct{}), release: make(chan struct{})}
 	var activationReleaseOnce sync.Once
 	activationRelease := func() { activationReleaseOnce.Do(func() { close(activationInserter.release) }) }
@@ -606,6 +625,16 @@ func (inserter riverInsertPause) InsertTx(ctx context.Context, tx *sql.Tx, args 
 		return nil, ctx.Err()
 	}
 	return inserter.RiverInserter.InsertTx(ctx, tx, args, options)
+}
+
+func (inserter riverInsertPause) JobRetryTx(ctx context.Context, tx *sql.Tx, id int64) (*rivertype.JobRow, error) {
+	close(inserter.entered)
+	select {
+	case <-inserter.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return inserter.RiverInserter.(persistence.RiverRetrier).JobRetryTx(ctx, tx, id)
 }
 
 func waitForDatabaseLockWait(t *testing.T, ctx context.Context, database *bun.DB) {
@@ -736,6 +765,20 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 	if err := repository.CreateOperation(ctx, retryOperation); err != nil {
 		t.Fatalf("create failed operation: %v", err)
 	}
+	if err := database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		job, err := client.InsertTx(ctx, tx.Tx, service.OperationJobArgs{OperationID: retryOperation.ID}, nil)
+		if err != nil {
+			return err
+		}
+		retryOperation.RiverJobID = &job.Job.ID
+		_, err = tx.ExecContext(ctx, "UPDATE operation SET river_job_id = ? WHERE id = ?", job.Job.ID, retryOperation.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.JobCancel(ctx, *retryOperation.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := database.ExecContext(ctx, "UPDATE tool_installation SET state = 'failed' WHERE id = ?", retryInstallation.ID); err != nil {
 		t.Fatalf("mark retry target failed: %v", err)
 	}
@@ -743,11 +786,11 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 	if _, err := database.ExecContext(ctx, "UPDATE operation SET updated_at = ? WHERE id = ?", oldUpdatedAt, retryOperation.ID); err != nil {
 		t.Fatalf("set old retry timestamp: %v", err)
 	}
-	retried, err := repository.RetryOperationAndEnqueue(ctx, retryOperation.ID, client, transactionTestArgs{}, nil)
+	retried, err := repository.RetryOperationAndEnqueue(ctx, retryOperation.ID, client, service.OperationJobArgs{OperationID: retryOperation.ID}, nil)
 	if err != nil {
 		t.Fatalf("retry operation: %v", err)
 	}
-	if retried.Attempt != 2 || retried.TargetInstallationID == nil || *retried.TargetInstallationID != retryInstallation.ID || retried.RiverJobID == nil {
+	if retried.Attempt != 2 || retried.TargetInstallationID == nil || *retried.TargetInstallationID != retryInstallation.ID || retried.RiverJobID == nil || *retried.RiverJobID != *retryOperation.RiverJobID {
 		t.Fatalf("retried operation did not preserve its target and create attempt: %#v", retried)
 	}
 	if !retried.UpdatedAt.After(oldUpdatedAt) {
@@ -781,8 +824,8 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 	if err := database.QueryRowContext(ctx, "SELECT count(*) FROM river_job WHERE kind = ?", transactionTestArgs{}.Kind()).Scan(&jobs); err != nil {
 		t.Fatalf("count River jobs after retry rollback: %v", err)
 	}
-	if jobs != 2 {
-		t.Fatalf("River jobs after retry rollback = %d, want two committed jobs", jobs)
+	if jobs != 1 {
+		t.Fatalf("River jobs after retry rollback = %d, want one transaction-test job", jobs)
 	}
 	if _, err := client.JobCancel(ctx, *retried.RiverJobID); err != nil {
 		t.Fatal(err)
@@ -808,8 +851,8 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 	if err := database.QueryRowContext(ctx, "SELECT count(*) FROM river_job WHERE kind = ?", transactionTestArgs{}.Kind()).Scan(&jobsAfterInstall); err != nil {
 		t.Fatal(err)
 	}
-	if jobsAfterInstall != 3 {
-		t.Fatalf("River jobs after install start = %d, want 3", jobsAfterInstall)
+	if jobsAfterInstall != 2 {
+		t.Fatalf("River jobs after install start = %d, want 2", jobsAfterInstall)
 	}
 	if _, err := client.JobCancel(ctx, *installOperation.RiverJobID); err != nil {
 		t.Fatal(err)
@@ -834,7 +877,7 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 	if err := database.QueryRowContext(ctx, "SELECT count(*) FROM river_job WHERE kind = ?", transactionTestArgs{}.Kind()).Scan(&jobsAfterInstall); err != nil {
 		t.Fatal(err)
 	}
-	if jobsAfterInstall != 3 {
+	if jobsAfterInstall != 2 {
 		t.Fatalf("River job persisted after failed install creation: %d", jobsAfterInstall)
 	}
 

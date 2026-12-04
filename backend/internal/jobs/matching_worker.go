@@ -63,7 +63,7 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	switch outcome {
 	case persistence.MatchingDeliveryNotClaimed:
 		return nil
-	case persistence.MatchingDeliveryBusy:
+	case persistence.MatchingDeliveryBusy, persistence.MatchingDeliveryGroupingDirty:
 		return river.JobSnooze(time.Second)
 	case persistence.MatchingDeliveryClaimed:
 	default:
@@ -138,6 +138,9 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 				prepared, err = worker.evaluator.PrepareSealed(ctx, sealed)
 			}
 			if err != nil {
+				if errors.Is(err, service.ErrMatchingGroupingDirty) {
+					return worker.snoozeDirtyGrouping(ctx, operation, claim, job.ID)
+				}
 				if len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict) {
 					return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "prepare_evaluation", err)
 				}
@@ -267,6 +270,9 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	}
 	prepared, err := worker.evaluator.Prepare(ctx, plan.EvaluationQueryScope)
 	if err != nil {
+		if errors.Is(err, service.ErrMatchingGroupingDirty) {
+			return worker.snoozeDirtyGrouping(ctx, operation, claim, job.ID)
+		}
 		return err
 	}
 	changed, err := worker.evaluator.PublishForDelivery(ctx, worker.repository, prepared, operation.ID, operation.Attempt, job.ID, claim.ExecutionEpoch)
@@ -433,6 +439,9 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 	}
 	prepared, err := worker.evaluator.PrepareManualReleaseLookup(ctx, snapshot)
 	if err != nil {
+		if errors.Is(err, service.ErrMatchingGroupingDirty) {
+			return worker.snoozeDirtyGrouping(ctx, operation, claim, jobID)
+		}
 		return fail()
 	}
 	changed, err := worker.evaluator.PublishForDelivery(ctx, worker.repository, prepared, operation.ID, operation.Attempt, jobID, claim.ExecutionEpoch)
@@ -443,6 +452,20 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 		worker.operations.Notify(operation.ID)
 	}
 	return nil
+}
+
+func (worker *MatchingEvaluationWorker) snoozeDirtyGrouping(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64) error {
+	releaser, ok := worker.repository.(interface {
+		ReleaseMatchingDeliveryClaim(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim) (bool, error)
+	})
+	if !ok {
+		return fmt.Errorf("matching delivery claim release is unavailable")
+	}
+	released, err := releaser.ReleaseMatchingDeliveryClaim(ctx, operation.ID, operation.Attempt, jobID, claim)
+	if err != nil || !released {
+		return err
+	}
+	return river.JobSnooze(time.Second)
 }
 
 func manualRevisionMatches(left, right *string) bool {

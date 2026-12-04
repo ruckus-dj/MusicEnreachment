@@ -58,6 +58,8 @@ const state: SetupStateBody = {
     publication_remove_sources: false,
     publication_auto_complete_albums: false,
     musicbrainz_mode: "public",
+    musicbrainz_basic_auth_configured: false,
+    musicbrainz_config_identity: "",
     musicbrainz_base_url: "",
     musicbrainz_self_hosted_throttle: false,
     musicbrainz_self_hosted_delay_seconds: 0.5,

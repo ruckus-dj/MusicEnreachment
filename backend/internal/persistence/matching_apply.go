@@ -689,7 +689,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 	if err != nil {
 		return nil, err
 	}
-	if err := enqueueReleaseArtistPhotosTx(ctx, tx, client, localReleaseID); err != nil {
+	if err := enqueueLibraryReleaseArtworkTx(ctx, tx, client, localReleaseID); err != nil {
 		return nil, err
 	}
 	return positions, nil
@@ -1961,7 +1961,7 @@ func materializeFrozenMatchingApply(ctx context.Context, tx bun.Tx, client River
 			}
 		}
 	}
-	if err := enqueueReleaseArtistPhotosTx(ctx, tx, client, localReleaseID); err != nil {
+	if err := enqueueLibraryReleaseArtworkTx(ctx, tx, client, localReleaseID); err != nil {
 		return err
 	}
 	return persistFrozenMatchingLeftoverGroup(ctx, tx, snapshot)

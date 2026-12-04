@@ -361,6 +361,48 @@ func TestRuntimeRootsRespectActiveMoveAndKeepNonconflictingOutputUpdatesPostgreS
 		if err := setupRepository.CreateOperation(ctx, operation); err != nil {
 			t.Fatal(err)
 		}
+		if err := database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			job, err := client.InsertTx(ctx, tx.Tx, service.OperationJobArgs{OperationID: operation.ID}, nil)
+			if err != nil {
+				return err
+			}
+			operation.RiverJobID = &job.Job.ID
+			_, err = tx.ExecContext(ctx, "UPDATE operation SET river_job_id = ? WHERE id = ?", job.Job.ID, operation.ID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.JobCancel(ctx, *operation.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name, change, restore string
+		}{
+			{"live", "state = 'available', finalized_at = NULL", "state = 'cancelled', finalized_at = now()"},
+			{"wrong kind", "kind = 'other'", "kind = 'operation_v1'"},
+			{"wrong queue", "queue = 'default'", "queue = 'tools'"},
+			{"wrong args", `args = '{"operation_id":"00000000-0000-0000-0000-000000000000"}'::jsonb`, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := database.ExecContext(ctx, "UPDATE river_job SET "+tc.change+" WHERE id = ?", *operation.RiverJobID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := setupRepository.RetryOperationAndEnqueue(ctx, operation.ID, client, service.OperationJobArgs{OperationID: operation.ID}, nil); err == nil {
+					t.Fatal("retry accepted a live or mismatched delivery")
+				}
+				stored, err := setupRepository.GetOperation(ctx, operation.ID)
+				if err != nil || stored.State != "failed" || stored.Attempt != 1 || stored.RiverJobID == nil || *stored.RiverJobID != *operation.RiverJobID {
+					t.Fatalf("rejected retry changed operation: %#v, %v", stored, err)
+				}
+				if tc.restore == "" {
+					if _, err := database.ExecContext(ctx, `UPDATE river_job SET args = jsonb_build_object('operation_id', ?::text) WHERE id = ?`, operation.ID.String(), *operation.RiverJobID); err != nil {
+						t.Fatal(err)
+					}
+				} else if _, err := database.ExecContext(ctx, "UPDATE river_job SET "+tc.restore+" WHERE id = ?", *operation.RiverJobID); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 		if err := resetTestOutputRoot(t, ctx, settingsRepository, setupRepository, retryTarget); err != nil {
 			t.Fatal(err)
 		}
@@ -372,7 +414,7 @@ func TestRuntimeRootsRespectActiveMoveAndKeepNonconflictingOutputUpdatesPostgreS
 			t.Fatalf("rejected retry changed failed operation: operation=%#v err=%v", stored, err)
 		}
 		var jobs int
-		if err := database.NewRaw("SELECT count(*) FROM river_job WHERE args->>'operation_id' = ?", operation.ID.String()).Scan(ctx, &jobs); err != nil || jobs != 0 {
+		if err := database.NewRaw("SELECT count(*) FROM river_job WHERE args->>'operation_id' = ?", operation.ID.String()).Scan(ctx, &jobs); err != nil || jobs != 1 {
 			t.Fatalf("rejected retry left River jobs=%d err=%v", jobs, err)
 		}
 		if err := resetTestOutputRoot(t, ctx, settingsRepository, setupRepository, archiveOutput); err != nil {
@@ -382,7 +424,7 @@ func TestRuntimeRootsRespectActiveMoveAndKeepNonconflictingOutputUpdatesPostgreS
 		if err != nil {
 			t.Fatalf("retry after conflict cleared: %v", err)
 		}
-		if retried.State != "queued" || retried.Attempt != 2 {
+		if retried.State != "queued" || retried.Attempt != 2 || retried.RiverJobID == nil || *retried.RiverJobID != *operation.RiverJobID {
 			t.Fatalf("retry result = %s/%d, want queued/2", retried.State, retried.Attempt)
 		}
 		if _, err := database.NewRaw("DELETE FROM river_job WHERE args->>'operation_id' = ?", operation.ID.String()).Exec(ctx); err != nil {

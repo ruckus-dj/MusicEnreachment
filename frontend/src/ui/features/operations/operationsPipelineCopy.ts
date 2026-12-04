@@ -26,8 +26,7 @@ function russianErrors(count: number) {
  *
  * Counts and timestamps arrive already formatted for the locale. Queue names,
  * operation kinds and stage names stay API contract values unless this module
- * has product copy for them; an unknown value is shown unchanged so a new
- * backend queue remains identifiable.
+ * has product copy for them; only explicitly supported queues are shown.
  */
 interface OperationsPipelineCopy {
   title: string;
@@ -72,7 +71,9 @@ export const operationsPipelineCopy = {
     runInProgress: "In progress",
     noStages: "No stage details.",
     poolBusy: (busy, limit) =>
-      `${formatNumber("en", busy)} / ${formatNumber("en", limit)} busy`,
+      busy > limit
+        ? `${formatNumber("en", busy)} claimed · limit ${formatNumber("en", limit)}`
+        : `${formatNumber("en", busy)} / ${formatNumber("en", limit)} busy`,
     poolReady: (ready) => `${formatNumber("en", ready)} ready`,
     runningCount: (count) => `${formatNumber("en", count)} running`,
     operationId: (id) => `Operation ${id}`,
@@ -103,7 +104,9 @@ export const operationsPipelineCopy = {
     runInProgress: "Выполняется",
     noStages: "Нет данных об этапах.",
     poolBusy: (busy, limit) =>
-      `${formatNumber("ru", busy)} / ${formatNumber("ru", limit)} занято`,
+      busy > limit
+        ? `${formatNumber("ru", busy)} взято в работу · лимит ${formatNumber("ru", limit)}`
+        : `${formatNumber("ru", busy)} / ${formatNumber("ru", limit)} занято`,
     poolReady: (ready) => `${formatNumber("ru", ready)} готово`,
     runningCount: (count) => `${formatNumber("ru", count)} выполняется`,
     operationId: (id) => `Операция ${id}`,
@@ -122,60 +125,34 @@ export const operationsPipelineCopy = {
 
 const poolLabels: Record<string, LocalizedText> = {
   "source-scan": { en: "Source scan", ru: "Сканирование источников" },
-  "pipeline-dispatch": { en: "Dispatchers", ru: "Диспетчеры" },
   source_analysis: { en: "Source analysis", ru: "Анализ источников" },
   "incoming-grouping": { en: "Incoming grouping", ru: "Группировка входящих" },
-  "matching-handoff": {
-    en: "Matching dispatch",
-    ru: "Отправка задач сопоставления",
-  },
-  "matching-local": {
-    en: "Local matching",
-    ru: "Локальное сопоставление",
-  },
-  "matching-local-recheck": {
-    en: "Matching recheck",
-    ru: "Повторная проверка сопоставления",
-  },
-  "matching-review": {
-    en: "Matching review",
-    ru: "Фоновая сверка сопоставления",
-  },
-  publication: { en: "Publication", ru: "Публикация" },
+  "matching-local": { en: "Local matching", ru: "Локальное сопоставление" },
   "publication-preparation": {
     en: "Publication audio preparation",
     ru: "Подготовка аудиопубликации",
   },
-  "publication-assets": {
-    en: "Publication assets",
-    ru: "Материалы публикации",
-  },
-  "publication-auto-album": {
-    en: "Automatic album publication",
-    ru: "Автопубликация альбомов",
-  },
-  "library-artwork": { en: "Artwork walk", ru: "Обход обложек" },
-  "library-artist-photo": {
-    en: "Artist photos",
-    ru: "Фотографии артистов",
-  },
-  "library-release-covers": {
-    en: "Release covers",
-    ru: "Обложки изданий",
+  publication: { en: "Publication", ru: "Публикация" },
+  "provider-musicbrainz": {
+    en: "MusicBrainz requests",
+    ru: "Запросы MusicBrainz",
   },
   "provider-acoustid": { en: "AcoustID requests", ru: "Запросы AcoustID" },
-  "provider-musicbrainz-public": {
-    en: "Public MusicBrainz",
-    ru: "Публичный MusicBrainz",
+  "provider-lrclib": { en: "LRCLIB requests", ru: "Запросы LRCLIB" },
+  "provider-apple-music": {
+    en: "Apple Music requests",
+    ru: "Запросы Apple Music",
   },
-  "provider-musicbrainz-self-hosted": {
-    en: "Self-hosted MusicBrainz",
-    ru: "Собственный MusicBrainz",
+  "provider-cover-art-archive": {
+    en: "Cover Art Archive requests",
+    ru: "Запросы Cover Art Archive",
   },
-  tools: { en: "Tool operations", ru: "Операции с инструментами" },
-  maintenance: { en: "Maintenance", ru: "Обслуживание" },
-  "genre-catalog": { en: "Genre catalog", ru: "Каталог жанров" },
+  "provider-wikimedia": { en: "Wikimedia requests", ru: "Запросы Wikimedia" },
 };
+
+export function isOperationsPipelinePool(name: string) {
+  return Object.hasOwn(poolLabels, name);
+}
 
 const stageLabels: Record<string, LocalizedText> = {
   scan: { en: "Scan", ru: "Сканирование" },
@@ -195,29 +172,17 @@ const jobKindLabels: Record<string, LocalizedText> = {
   operation_v1: { en: "Operation", ru: "Операция" },
   provider_fetch_v1: { en: "Provider request", ru: "Запрос к провайдеру" },
   operation_cleanup_v1: { en: "Service cleanup", ru: "Служебная очистка" },
-  source_analysis_pending_dispatch_v1: {
-    en: "Analysis dispatch",
-    ru: "Диспетчеризация анализа",
+  incoming_matching_reconcile_v1: {
+    en: "Reconcile incoming matches",
+    ru: "Сверка входящих сопоставлений",
   },
-  matching_reconcile_dispatch_v1: {
-    en: "Matching dispatch",
-    ru: "Диспетчеризация сопоставления",
+  matching_local_recheck_due_v1: {
+    en: "Provisional Local match recheck",
+    ru: "Проверка временного сопоставления Local",
   },
-  matching_local_recheck_v1: {
-    en: "Local matching recheck",
-    ru: "Повторная проверка локального сопоставления",
-  },
-  matching_artist_review_refresh_v1: {
-    en: "Matching review refresh",
-    ru: "Обновление сверки сопоставления",
-  },
-  publication_source_cleanup_dispatch_v1: {
-    en: "Source cleanup dispatch",
-    ru: "Диспетчеризация очистки исходников",
-  },
-  publication_reconciliation_dispatch_v1: {
-    en: "Publication recovery dispatch",
-    ru: "Диспетчеризация восстановления публикаций",
+  matching_recheck_moved_finalize_v1: {
+    en: "Finalize a match replacement",
+    ru: "Завершение замены сопоставления",
   },
   library_artwork_dispatch_v1: {
     en: "Artwork dispatch",
@@ -239,9 +204,21 @@ const jobKindLabels: Record<string, LocalizedText> = {
     en: "Publication preparation",
     ru: "Подготовка публикации",
   },
-  publication_album_discography_v1: {
-    en: "Album discography",
-    ru: "Дискография альбома",
+  automatic_album_lyrics_v1: {
+    en: "First-publication lyrics",
+    ru: "Текст для первой публикации",
+  },
+  automatic_album_position_v1: {
+    en: "Queue a ready track for publication",
+    ru: "Постановка готового трека в очередь публикации",
+  },
+  source_analysis_root_wake_v1: {
+    en: "Admit pending source analysis",
+    ru: "Запуск ожидающего анализа источников",
+  },
+  publication_source_cleanup_request_v1: {
+    en: "Check source cleanup eligibility",
+    ru: "Проверка условий очистки исходников",
   },
   publication_auto_album_v1: {
     en: "Automatic album publication",
@@ -250,10 +227,6 @@ const jobKindLabels: Record<string, LocalizedText> = {
   genre_catalog_refresh_v1: {
     en: "Genre catalog refresh",
     ru: "Обновление каталога жанров",
-  },
-  genre_catalog_refresh_dispatch_v1: {
-    en: "Genre catalog dispatch",
-    ru: "Диспетчеризация каталога жанров",
   },
 };
 

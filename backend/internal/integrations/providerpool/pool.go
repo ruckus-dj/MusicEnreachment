@@ -21,6 +21,11 @@ type Pool struct {
 	mu        sync.Mutex
 	lastStart time.Time
 	now       func() time.Time
+
+	usageMu  sync.Mutex
+	busy     int
+	waiting  int
+	observer func()
 }
 
 // New constructs a pool admitting at most concurrency requests at a time.
@@ -40,7 +45,37 @@ func New(concurrency int, interval time.Duration) *Pool {
 
 // SetLimit changes admission without stopping existing HTTP responses.
 func (p *Pool) SetLimit(limit int) {
+	p.usageMu.Lock()
 	p.slots.SetLimit(limit)
+	p.usageMu.Unlock()
+	p.notifyChange()
+}
+
+// Usage returns a consistent snapshot of held permits, the limit, and waiters.
+func (p *Pool) Usage() (busy, limit, waiting int) {
+	if p == nil {
+		return 0, 0, 0
+	}
+	p.usageMu.Lock()
+	defer p.usageMu.Unlock()
+	return p.busy, p.slots.Limit(), p.waiting
+}
+
+// SetChangeObserver installs an optional wake-up callback for usage changes.
+// Callbacks may run concurrently and must not block.
+func (p *Pool) SetChangeObserver(observer func()) {
+	p.usageMu.Lock()
+	p.observer = observer
+	p.usageMu.Unlock()
+}
+
+func (p *Pool) notifyChange() {
+	p.usageMu.Lock()
+	observer := p.observer
+	p.usageMu.Unlock()
+	if observer != nil {
+		observer()
+	}
 }
 
 // Transport wraps base so each request holds a pool permit until its response
@@ -86,9 +121,39 @@ func closeRequestBody(req *http.Request) {
 }
 
 func (p *Pool) acquire(ctx context.Context) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p.usageMu.Lock()
+	p.waiting++
+	p.usageMu.Unlock()
+	p.notifyChange()
+
 	release, err := p.slots.Acquire(ctx)
+	p.usageMu.Lock()
+	p.waiting--
+	if err == nil {
+		p.busy++
+	}
+	p.usageMu.Unlock()
+	p.notifyChange()
 	if err != nil {
 		return nil, err
+	}
+	var once sync.Once
+	releaseSlot := release
+	release = func() {
+		changed := false
+		once.Do(func() {
+			p.usageMu.Lock()
+			p.busy--
+			p.usageMu.Unlock()
+			releaseSlot()
+			changed = true
+		})
+		if changed {
+			p.notifyChange()
+		}
 	}
 	if err := p.waitStart(ctx); err != nil {
 		release()

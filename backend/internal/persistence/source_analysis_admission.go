@@ -53,6 +53,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 	workIDs := append([]uuid.UUID(nil), snapshot.WorkIDs...)
 	sort.Slice(workIDs, func(i, j int) bool { return strings.Compare(workIDs[i].String(), workIDs[j].String()) < 0 })
 	ordinaryBatch := snapshot.Mode == SourceAnalysisModeBatch && snapshot.RetryFailedOperationID == nil
+	retrying := snapshot.RetryFailedOperationID != nil && *snapshot.RetryFailedOperationID == operation.ID
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockSourceAnalysisAdmissionEnvironment(ctx, tx); err != nil {
 			return fmt.Errorf("admit source analysis: %w", err)
@@ -300,6 +301,28 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return fmt.Errorf("admit source analysis: lock pinned installations: %w", err)
 			}
 		}
+		var original *Operation
+		if retrying {
+			original = new(Operation)
+			if err := tx.NewRaw(`SELECT * FROM operation WHERE id=? FOR UPDATE`, operation.ID).Scan(ctx, original); err != nil {
+				return fmt.Errorf("retry source analysis: lock original: %w", err)
+			}
+			originalSnapshot, err := ValidateSourceAnalysisOperationContract(original)
+			if err != nil || original.State != "failed" || original.RiverJobID == nil || original.Attempt < 1 ||
+				original.Attempt != operation.Attempt || operation.RiverJobID == nil || *original.RiverJobID != *operation.RiverJobID ||
+				originalSnapshot.Mode != snapshot.Mode || len(originalSnapshot.WorkIDs) != 1 || len(workIDs) != 1 || originalSnapshot.WorkIDs[0] != workIDs[0] {
+				return fmt.Errorf("retry source analysis: original operation changed: %w", ErrSourceAnalysisStale)
+			}
+			for _, row := range selected {
+				if originalSnapshot.Mode == SourceAnalysisModeSingleStep {
+					if originalSnapshot.TargetWorkID == nil || originalSnapshot.TargetStep == nil || *originalSnapshot.TargetWorkID != row.WorkID || *originalSnapshot.TargetStep != row.Step {
+						return fmt.Errorf("retry source analysis: step outside original target: %w", ErrSourceAnalysisStale)
+					}
+				} else if !selectsSourceAnalysisStep(originalSnapshot.SelectedSteps, row.WorkID, SourceStepName(row.Step)) {
+					return fmt.Errorf("retry source analysis: step outside original selection: %w", ErrSourceAnalysisStale)
+				}
+			}
+		}
 		for index := range selected {
 			var current selectedStep
 			if err := tx.NewRaw(`SELECT work_id,step,state,last_operation_id,input_snapshot FROM source_analysis_step WHERE work_id=? AND step=? FOR UPDATE`, selected[index].WorkID, selected[index].Step).Scan(ctx, &current); err != nil {
@@ -329,16 +352,59 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return fmt.Errorf("admit source analysis: %w", err)
 			}
 		}
-		job, err := client.InsertTx(ctx, tx.Tx, args, options)
-		if err != nil {
-			return fmt.Errorf("admit source analysis: insert River job: %w", err)
-		}
-		operation.RiverJobID = &job.Job.ID
-		if operation.Attempt == 0 {
-			operation.Attempt = 1
-		}
-		if _, err := tx.NewInsert().Model(operation).Exec(ctx); err != nil {
-			return fmt.Errorf("admit source analysis: insert operation: %w", err)
+		var jobID int64
+		if retrying {
+			retrier, ok := client.(RiverRetrier)
+			if !ok {
+				return fmt.Errorf("retry source analysis: transactional River retry is unavailable")
+			}
+			var state, kind string
+			var jobArgs json.RawMessage
+			if err := tx.NewRaw(`SELECT state,kind,args FROM river_job WHERE id=? FOR UPDATE`, *original.RiverJobID).Scan(ctx, &state, &kind, &jobArgs); err != nil {
+				return fmt.Errorf("retry source analysis: lock original River job: %w", err)
+			}
+			var identity SourceAnalysisJobArgs
+			if err := json.Unmarshal(jobArgs, &identity); err != nil || identity.OperationID != original.ID || kind != SourceAnalysisJobKind ||
+				(state != "completed" && state != "discarded" && state != "cancelled") {
+				return fmt.Errorf("retry source analysis: original River delivery is not terminal: %w", ErrSourceAnalysisStale)
+			}
+			job, err := retrier.JobRetryTx(ctx, tx.Tx, *original.RiverJobID)
+			if err != nil {
+				return fmt.Errorf("retry source analysis: rearm River job: %w", err)
+			}
+			if job.ID != *original.RiverJobID || string(job.State) != "available" {
+				return fmt.Errorf("retry source analysis: River job was not rearmed")
+			}
+			jobID = job.ID
+			operation.Attempt = original.Attempt + 1
+			operation.RiverJobID = &jobID
+			operation.InputSnapshot = original.InputSnapshot
+			operation.CreatedAt = original.CreatedAt
+			originalSnapshot, err := ValidateSourceAnalysisOperationContract(original)
+			if err != nil {
+				return err
+			}
+			operation.RerunTarget = *originalSnapshot.RerunTarget
+			if err := tx.NewRaw(`UPDATE operation SET state='queued',stage=?,attempt=?,safe_error=NULL,started_at=NULL,finished_at=NULL,
+				bytes_completed=0,bytes_total=NULL,target_source_root_id=?,target_source_location_id=?,target_work_id=?,target_step=?,
+				tools_read_required=?,rerun_target=?,updated_at=now() WHERE id=? RETURNING updated_at`,
+				operation.Stage, operation.Attempt, operation.TargetSourceRootID, operation.TargetSourceLocationID,
+				operation.TargetWorkID, operation.TargetStep, operation.ToolsReadRequired, operation.RerunTarget, operation.ID).Scan(ctx, &operation.UpdatedAt); err != nil {
+				return fmt.Errorf("retry source analysis: update operation: %w", err)
+			}
+		} else {
+			job, err := client.InsertTx(ctx, tx.Tx, args, options)
+			if err != nil {
+				return fmt.Errorf("admit source analysis: insert River job: %w", err)
+			}
+			jobID = job.Job.ID
+			operation.RiverJobID = &jobID
+			if operation.Attempt == 0 {
+				operation.Attempt = 1
+			}
+			if _, err := tx.NewInsert().Model(operation).Exec(ctx); err != nil {
+				return fmt.Errorf("admit source analysis: insert operation: %w", err)
+			}
 		}
 		for _, workID := range workIDs {
 			if _, err := tx.NewRaw(`INSERT INTO operation_source_work_hold(operation_id,work_id) VALUES (?,?)`, operation.ID, workID).Exec(ctx); err != nil {
@@ -359,7 +425,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 		for _, row := range selected {
 			if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='queued',input_snapshot=?::jsonb,safe_error=NULL,skip_reason=NULL,
 				execution_operation_id=?,execution_operation_attempt=?,execution_job_id=?,updated_at=now()
-				WHERE work_id=? AND step=?`, row.ProposedInput, operation.ID, operation.Attempt, job.Job.ID, row.WorkID, row.Step).Exec(ctx); err != nil {
+				WHERE work_id=? AND step=?`, row.ProposedInput, operation.ID, operation.Attempt, jobID, row.WorkID, row.Step).Exec(ctx); err != nil {
 				return fmt.Errorf("admit source analysis: queue %s step: %w", row.Step, err)
 			}
 			// Re-queueing a previously successful step (an explicit fingerprint

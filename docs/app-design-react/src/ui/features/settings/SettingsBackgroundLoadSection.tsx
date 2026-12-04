@@ -21,10 +21,6 @@ const english = {
   queueSourceScan: "Source scan",
   queueMatchingLocal: "Local matching",
   queuePublicationPreparation: "Publication audio preparation",
-  queuePublicationAssets: "Publication assets",
-  queueArtistPhoto: "Artist photos",
-  queueReleaseCovers: "Release covers",
-  queueAcoustId: "AcoustID requests",
   subprocessLimit: "Heavy subprocesses",
   subprocessHelp: "Shared limit for ffmpeg, ffprobe and fpcalc.",
   selfHostedConcurrency: "Self-hosted MusicBrainz concurrency",
@@ -50,10 +46,6 @@ const russian: BackgroundLoadCopy = {
   queueSourceScan: "Сканирование источников",
   queueMatchingLocal: "Локальное сопоставление",
   queuePublicationPreparation: "Подготовка аудиопубликации",
-  queuePublicationAssets: "Материалы публикации",
-  queueArtistPhoto: "Фотографии артистов",
-  queueReleaseCovers: "Обложки изданий",
-  queueAcoustId: "Запросы AcoustID",
   subprocessLimit: "Тяжёлые подпроцессы",
   subprocessHelp: "Общий лимит для ffmpeg, ffprobe и fpcalc.",
   selfHostedConcurrency: "Параллельные запросы к собственному MusicBrainz",
@@ -77,10 +69,6 @@ const queueLabelKeys: Record<BackgroundLoadQueueID, keyof BackgroundLoadCopy> =
     "source-scan": "queueSourceScan",
     "matching-local": "queueMatchingLocal",
     "publication-preparation": "queuePublicationPreparation",
-    "publication-assets": "queuePublicationAssets",
-    "library-artist-photo": "queueArtistPhoto",
-    "library-release-covers": "queueReleaseCovers",
-    "provider-acoustid": "queueAcoustId",
   };
 
 const sectionStyles = {

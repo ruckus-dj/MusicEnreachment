@@ -23,7 +23,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -210,16 +209,24 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		WithAcquisition(service.NewMatchingAcquisitionService(fixture.setup, fetch, inserter))
 	providerWorker := NewProviderFetchWorker(fetch, operations)
 	localRecheck := service.NewMatchingLocalRecheckService(candidates, fetch)
+	platform := tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}
+	publicationService := service.NewLibraryPublications(fixture.setup, fixture.registry, inserter, platform)
+	publicationAssets := service.NewPublicationAssetPreparer(fixture.setup, inserter,
+		service.NewPublicationLyricsResolver(fixture.registry, nil), fixture.registry, platform, nil)
 	client, pool, err := PrepareWithWorkers(ctx, fixture.databaseURL, db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, reconcileWorker)
 		river.AddWorker(workers, matchingWorker)
 		river.AddWorker(workers, providerWorker)
+		river.AddWorker(workers, NewMatchingLocalRecheckDueWorker(localRecheck))
 		river.AddWorker(workers, NewMatchingLocalRecheckFetchWorker(localRecheck))
 		river.AddWorker(workers, NewMatchingLocalRecheckSettlementWorker(localRecheck))
 		river.AddWorker(workers, &PublicationWorker{})
 		river.AddWorker(workers, &PublicationAssetWorker{})
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
+		river.AddWorker(workers, NewAutomaticAlbumPositionWorker(publicationService, fixture.setup, groups))
+		river.AddWorker(workers, NewAutomaticAlbumLyricsWorker(publicationAssets, fixture.setup))
 		river.AddWorker(workers, &LibraryArtistPhotoWorker{})
+		river.AddWorker(workers, &LibraryEditionArtworkWorker{})
 		river.AddWorker(workers, NewPublicationAlbumDiscographyWorker(fetch))
 	})
 	if err != nil {
@@ -398,8 +405,31 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 			t.Fatalf("disabled automatic album setting stored %d requests, %d attributed jobs, err=%v", albumRows, attributedRows, err)
 		}
 	}
-	if _, err := db.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=now() WHERE id=?`, recheckID).Exec(ctx); err != nil {
+	// Verify admission created the exact scheduled delivery before advancing the
+	// fixture's due version, without waiting for the real recheck interval.
+	var admittedDue time.Time
+	if err := db.NewRaw(`SELECT next_recheck_at FROM matching_local_recheck WHERE id=?`, recheckID).Scan(ctx, &admittedDue); err != nil {
 		t.Fatal(err)
+	}
+	admittedJob := matchingLocalRecheckDueJob(t, ctx, fixture, recheckID)
+	if !admittedJob.Args.DueAt.Equal(admittedDue) {
+		t.Fatalf("admitted due job=%s, recheck=%s", admittedJob.Args.DueAt, admittedDue)
+	}
+	var due time.Time
+	if err := db.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=now() WHERE id=? RETURNING next_recheck_at`, recheckID).Scan(ctx, &due); err != nil {
+		t.Fatal(err)
+	}
+	dueArgs, err := json.Marshal(persistence.MatchingLocalRecheckDueArgs{RecheckID: recheckID, DueAt: due})
+	if err != nil {
+		t.Fatal(err)
+	}
+	updateResult, err := db.NewRaw(`UPDATE river_job SET args=?::jsonb, scheduled_at=? WHERE id=?`,
+		string(dueArgs), due, admittedJob.ID).Exec(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := updateResult.RowsAffected(); err != nil || count != 1 {
+		t.Fatalf("advance exact due job: rows=%d err=%v", count, err)
 	}
 	healthy.Store(true)
 	coordinator := publication.NewCoordinator()
@@ -492,21 +522,22 @@ func driveMatchingLocalRecheckHandoff(
 	t *testing.T, ctx context.Context, fixture analysisDispatchFixture, runner *service.MatchingLocalRecheckService, recheckID uuid.UUID,
 ) {
 	t.Helper()
-	dispatchMatchingLocalRecheck(t, ctx, runner)
+	dispatchMatchingLocalRecheck(t, ctx, fixture, runner, recheckID)
 	fetchJobID := matchingLocalRecheckFetchJob(t, ctx, fixture, recheckID)
 	fetchArgs := executeMatchingLocalRecheckFetch(t, ctx, fixture, runner, fetchJobID)
 	executeMatchingLocalRecheckSettlement(t, ctx, fixture, runner, recheckID, fetchArgs.Due)
 }
 
 // driveBlockedMatchingLocalRecheckHandoff proves a provider wait occupies only
-// the provider queue: the retrieval blocks in HTTP while another dispatch tick
+// the provider queue: the retrieval blocks in HTTP while another exact delivery
 // completes without duplicating the retrieval or continuation.
 func driveBlockedMatchingLocalRecheckHandoff(
 	t *testing.T, ctx context.Context, fixture analysisDispatchFixture, runner *service.MatchingLocalRecheckService,
 	recheckID uuid.UUID, entered <-chan struct{}, release chan<- struct{}, whileBlocked func(),
 ) {
 	t.Helper()
-	dispatchMatchingLocalRecheck(t, ctx, runner)
+	dispatchMatchingLocalRecheck(t, ctx, fixture, runner, recheckID)
+	dueJob := matchingLocalRecheckDueJob(t, ctx, fixture, recheckID)
 	fetchJobID := matchingLocalRecheckFetchJob(t, ctx, fixture, recheckID)
 	fetchArgs := matchingLocalRecheckFetchArgs(t, ctx, fixture, fetchJobID)
 	setMatchingRiverJobRunning(t, ctx, fixture.database, fetchJobID)
@@ -523,7 +554,7 @@ func driveBlockedMatchingLocalRecheckHandoff(
 	}
 	dispatched := make(chan error, 1)
 	go func() {
-		dispatched <- NewMatchingLocalRecheckWorker(runner).Work(ctx, &river.Job[MatchingLocalRecheckArgs]{})
+		dispatched <- NewMatchingLocalRecheckDueWorker(runner).Work(ctx, dueJob)
 	}()
 	select {
 	case err := <-dispatched:
@@ -554,11 +585,26 @@ func driveBlockedMatchingLocalRecheckHandoff(
 	executeMatchingLocalRecheckSettlement(t, ctx, fixture, runner, recheckID, fetchArgs.Due)
 }
 
-func dispatchMatchingLocalRecheck(t *testing.T, ctx context.Context, runner *service.MatchingLocalRecheckService) {
+func dispatchMatchingLocalRecheck(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, runner *service.MatchingLocalRecheckService, recheckID uuid.UUID) {
 	t.Helper()
-	if err := NewMatchingLocalRecheckWorker(runner).Work(ctx, &river.Job[MatchingLocalRecheckArgs]{}); err != nil {
+	if err := NewMatchingLocalRecheckDueWorker(runner).Work(ctx, matchingLocalRecheckDueJob(t, ctx, fixture, recheckID)); err != nil {
 		t.Fatalf("dispatch Local matching recheck: %v", err)
 	}
+}
+
+func matchingLocalRecheckDueJob(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, recheckID uuid.UUID) *river.Job[persistence.MatchingLocalRecheckDueArgs] {
+	t.Helper()
+	var id int64
+	var raw []byte
+	if err := fixture.database.NewRaw(`SELECT id,args FROM river_job WHERE kind=? AND args->>'recheck_id'=? ORDER BY id DESC LIMIT 1`,
+		persistence.MatchingLocalRecheckDueJobKind, recheckID.String()).Scan(ctx, &id, &raw); err != nil {
+		t.Fatalf("read exact Local recheck due job: %v", err)
+	}
+	var args persistence.MatchingLocalRecheckDueArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		t.Fatal(err)
+	}
+	return &river.Job[persistence.MatchingLocalRecheckDueArgs]{JobRow: &rivertype.JobRow{ID: id, Attempt: 1}, Args: args}
 }
 
 func matchingLocalRecheckFetchJob(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, recheckID uuid.UUID) int64 {
@@ -572,7 +618,7 @@ func matchingLocalRecheckFetchJob(t *testing.T, ctx context.Context, fixture ana
 		persistence.MatchingLocalRecheckFetchJobKind, recheckID).Scan(ctx, &job); err != nil {
 		t.Fatalf("read dispatched provider retrieval: %v", err)
 	}
-	if job.Queue != persistence.MusicBrainzPublicFetchQueue && job.Queue != persistence.MusicBrainzSelfHostedFetchQueue {
+	if job.Queue != persistence.MusicBrainzFetchQueue {
 		t.Fatalf("provider retrieval queued on %q, want a MusicBrainz provider queue", job.Queue)
 	}
 	return job.ID
@@ -789,7 +835,7 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	client persistence.RiverInserter, jobID int64, album persistence.PublicationAutoAlbumRequest, artistMBID string,
 ) {
 	t.Helper()
-	injected := errors.New("roll back first publication after real River insert")
+	injected := errors.New("roll back lyrics enrollment after real River insert")
 	inserter := &abortLocalAlbumAdmission{RiverInserter: client, abort: injected}
 	publications := service.NewLibraryPublications(fixture.setup, fixture.registry, inserter,
 		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}).
@@ -802,7 +848,7 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 		JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1},
 		Args:   persistence.PublicationAutoAlbumArgs{ApplyOperationID: album.ApplyOperationID, Delivery: album.Delivery},
 	}
-	// Roll back after proving the real first admission reached enqueue. This
+	// Roll back after proving the real lyrics prerequisite reached enqueue. This
 	// preserves the no-CURRENT baseline needed by the MusicBrainz recheck below.
 	if err := worker.Work(ctx, job); !errors.Is(err, injected) || inserter.inserts != 1 {
 		preview, previewErr := publications.PreviewFirst(ctx, album.ReleaseID, album.Scope[0].PositionID)
@@ -833,49 +879,17 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		t.Fatalf("link the existing primary artist to MusicBrainz: rows=%d err=%v", rows, err)
 	}
-	if err := worker.Work(ctx, job); err != nil || inserter.inserts != 1 {
-		t.Fatalf("linked artist without a complete discography must defer without admitting publication: inserts=%d err=%v",
+	if err := worker.Work(ctx, job); !errors.Is(err, injected) || inserter.inserts != 2 {
+		t.Fatalf("linked artist without a complete discography must reach publication admission: inserts=%d err=%v",
 			inserter.inserts, err)
 	}
-	var providerJobID int64
-	var raw string
-	if err := fixture.database.NewRaw(`SELECT id,args::text FROM river_job WHERE kind=? AND queue=? AND args->>'apply_operation_id'=?`,
-		(persistence.PublicationAlbumDiscographyArgs{}).Kind(), service.MusicBrainzSelfHostedFetchQueue,
-		album.ApplyOperationID.String()).Scan(ctx, &providerJobID, &raw); err != nil {
-		t.Fatalf("read deferred discography provider job: %v", err)
+	if request, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, album.ApplyOperationID, album.Delivery); err != nil || request == nil {
+		t.Fatalf("rolled-back publication lost its album delivery: request=%+v err=%v", request, err)
 	}
-	var attributedJobID int64
-	if err := fixture.database.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=? AND completed_at IS NULL`,
-		album.ApplyOperationID).Scan(ctx, &attributedJobID); err != nil || attributedJobID != providerJobID {
-		t.Fatalf("scan pipeline must keep waiting for provider job %d: attributed job=%d err=%v",
-			providerJobID, attributedJobID, err)
-	}
-	if request, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, album.ApplyOperationID, album.Delivery); !errors.Is(err, persistence.ErrPublicationAlbumDeliveryStale) || request != nil {
-		t.Fatalf("predecessor album delivery still owns the request: request=%+v err=%v", request, err)
-	}
-	if err := worker.Work(ctx, job); err != nil {
-		t.Fatalf("replay predecessor album job: %v", err)
-	}
-	var providerArgs persistence.PublicationAlbumDiscographyArgs
-	if err := json.Unmarshal([]byte(raw), &providerArgs); err != nil {
-		t.Fatal(err)
-	}
-	setMatchingRiverJobRunning(t, ctx, fixture.database, providerJobID)
-	err = NewPublicationAlbumDiscographyWorker(fetch).Work(ctx, &river.Job[persistence.PublicationAlbumDiscographyArgs]{
-		JobRow: &rivertype.JobRow{ID: providerJobID, Attempt: 1, MaxAttempts: 5}, Args: providerArgs,
-	})
-	if !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
-		t.Fatalf("provider queue did not return a genuine temporary discography error: %v", err)
-	}
-	var snooze *river.JobSnoozeError
-	if errors.As(err, &snooze) {
-		t.Fatal("temporary discography dependency must not use a long snooze on a non-final attempt")
-	}
-	var retained bool
-	if err := fixture.database.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_automatic_album
-		WHERE apply_operation_id=? AND album_delivery=? AND discography_owner=?)`,
-		album.ApplyOperationID, album.Delivery, providerArgs.Owner).Scan(ctx, &retained); err != nil || !retained {
-		t.Fatalf("discography wait lost the Local album request or its ownership: retained=%t err=%v", retained, err)
+	var providerJobs int
+	if err := fixture.database.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?`,
+		(persistence.PublicationAlbumDiscographyArgs{}).Kind(), album.ApplyOperationID.String()).Scan(ctx, &providerJobs); err != nil || providerJobs != 0 {
+		t.Fatalf("publication must not wait for discography: jobs=%d err=%v", providerJobs, err)
 	}
 	if _, err := fixture.database.NewRaw(`DELETE FROM provider_local_artist WHERE provider_artist_id=?`, providerArtistID).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -894,7 +908,7 @@ func (inserter *abortLocalAlbumAdmission) InsertTx(ctx context.Context, tx *sql.
 		return result, err
 	}
 	switch args.(type) {
-	case publication.AssetsArgs, publication.TrackArgs:
+	case persistence.AutomaticAlbumLyricsArgs:
 		inserter.inserts++
 		return result, inserter.abort
 	default:

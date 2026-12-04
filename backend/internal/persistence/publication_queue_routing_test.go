@@ -20,6 +20,7 @@ func TestPublicationUsesPreparationQueueOnlyForFirstAudio(t *testing.T) {
 	}{
 		{name: "first audio", input: PublicationInputs{Audio: &PublicationAudioInput{}}, want: true},
 		{name: "existing generation", input: PublicationInputs{Audio: &PublicationAudioInput{}}, expectedGeneration: &generation},
+		{name: "audio upgrade remains on installer until candidate recovery is proven", input: PublicationInputs{Audio: &PublicationAudioInput{}, AudioUpgrade: &PublicationAudioUpgradeInput{}}, expectedGeneration: &generation},
 		{name: "matching recheck move", input: PublicationInputs{Audio: &PublicationAudioInput{}}, matchingMove: true},
 		{name: "rewrite", input: PublicationInputs{IntentKind: "rewrite"}},
 	} {

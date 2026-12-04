@@ -245,18 +245,15 @@ it("shows the background pipeline loading and advancing through live queue and r
   expect(within(region).getByText("Loading pipeline state…")).toBeVisible();
 
   advance(demoPipelineLoadingDelayMs);
-  const queues = within(region).getByRole("list", { name: "Queues" });
-  const scanPool = within(queues).getAllByText("Source scan")[0].closest("li");
-  if (!scanPool) throw new Error("Missing source scan pool");
-  expect(scanPool).toHaveTextContent("1 / 1 busy");
+  const queues = within(region).getByRole("table", { name: "Queues" });
+  const scanPool = within(queues).getByRole("row", { name: /^Source scan/ });
+  expect(scanPool).toHaveTextContent("1 / 4 busy");
   expect(scanPool).toHaveTextContent("2 ready");
-  expect(scanPool).toHaveTextContent("1 running");
   expect(scanPool).toHaveTextContent("5f1c2b7a…");
 
-  const musicBrainzPool = within(queues)
-    .getByText("Public MusicBrainz")
-    .closest("li");
-  if (!musicBrainzPool) throw new Error("Missing MusicBrainz pool");
+  const musicBrainzPool = within(queues).getByRole("row", {
+    name: /^MusicBrainz requests/,
+  });
   expect(musicBrainzPool).toHaveTextContent("Waiting for limit");
   expect(musicBrainzPool).toHaveTextContent("6a3c8e15…");
 

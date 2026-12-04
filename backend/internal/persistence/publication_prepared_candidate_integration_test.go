@@ -1,0 +1,164 @@
+//go:build integration
+
+package persistence
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+)
+
+// This fixture constructs a typed upgrade from a real admitted source and
+// CURRENT. It does not exercise the separate typed upgrade admission API.
+func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
+	ctx := context.Background()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	initializeRiver(t, ctx, db)
+	base := newFirstAdmissionFixture(t, ctx, db)
+	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_format','mka') ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+		t.Fatal(err)
+	}
+	fixture := seedSourceRepublishAdmissionFixture(t, base, "prepared-upgrade")
+	fixture.admission.Prepare = sourceRepublishAdmissionPlanner(t, base.selections[0].InstallationID, new(int), false)
+	client := newSourceRepublishRiverClient(t, ctx, db)
+	operation, err := base.repo.AdmitSourceRepublishRetainingSelection(ctx, fixture.admission, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := base.repo.ReadPublicationAttempt(ctx, operation)
+	if err != nil || attempt == nil {
+		t.Fatalf("read attempt: %v", err)
+	}
+	input, err := DecodePublicationInputs(attempt.FrozenInputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	republish := input.SourceRepublish
+	input.Version = PublicationAudioUpgradeInputsVersion
+	input.SourceAuthorityMode = fixture.authority.Mode
+	input.AudioUpgrade = &PublicationAudioUpgradeInput{
+		SourceAuthorityRevision: fixture.authority.Revision,
+		ReceiptTrackSourceID:    &republish.Association.ID,
+		Current:                 republish.Current,
+	}
+	input.SourceRepublish = nil
+	input.AudioUpgrade.Current.AudioFacts.ChannelLayout = "stereo"
+	input.AudioUpgrade.Current.AudioFacts.BitDepth = intPointer(16)
+	input.AudioUpgrade.Current.AudioFacts.SampleRate = intPointer(44100)
+	if err := input.Validate(); err != nil {
+		t.Fatalf("typed upgrade inputs: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE track_publication SET actual_audio=?::jsonb WHERE position_id=?`,
+		string(mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: input.AudioUpgrade.Current.AudioFacts})), fixture.position); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?`,
+		string(mustPublicationJSON(input)), operation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE publication_source_hold SET receipt_track_source_id=?,receipt_track_id=? WHERE operation_id=?`,
+		republish.Association.ID, fixture.track, operation); err != nil {
+		t.Fatal(err)
+	}
+	var job int64
+	if err := db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, operation).Scan(ctx, &job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, job); err != nil {
+		t.Fatal(err)
+	}
+	guard := PublicationDeliveryGuard{
+		OperationID: operation, ApplicationAttempt: 1, RiverJobID: job, RiverAttempt: 1,
+		ClaimUUID: uuid.New(), BootUUID: uuid.New(), DeliveryToken: uuid.NewString(),
+		Epoch: attempt.Epoch, CandidateGeneration: attempt.CandidateGeneration, ExpectedPositionID: fixture.position,
+	}
+	if outcome, err := base.repo.ClaimPublicationDelivery(ctx, guard); err != nil || outcome != PublicationDeliveryAcquired {
+		t.Fatalf("claim: %s %v", outcome, err)
+	}
+	attempt, err = base.repo.ReadPublicationAttempt(ctx, operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := validPreparedCandidateForTest()
+	candidate.InputsDigest = PublicationPreparedCandidateInputsDigest(attempt)
+	candidate.Result.Observation.RelativePath = input.AudioUpgrade.Current.RelativePath
+	candidate.Result.Observation.QualityPolicyVersion = input.QualityPolicyVersion
+	facts := input.AudioUpgrade.Current.AudioFacts
+	facts.BitDepth = intPointer(24)
+	facts.SampleRate = intPointer(48000)
+	candidate.Result.Observation.ActualAudio = mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: facts})
+	candidate.Result.Observation.ActualMetadata = mustPublicationJSON(PublicationCommitMetadata{Version: 1, Tags: input.DesiredTags})
+	candidate.Result.Observation.ActualAssets = mustPublicationJSON(input.AudioUpgrade.Current.Assets)
+	for _, test := range []struct {
+		name   string
+		mutate func(*PublicationStageObservation)
+	}{
+		{"equal quality", func(o *PublicationStageObservation) {
+			o.ActualAudio = mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: input.AudioUpgrade.Current.AudioFacts})
+		}},
+		{"changed tags", func(o *PublicationStageObservation) {
+			o.ActualMetadata = mustPublicationJSON(PublicationCommitMetadata{Version: 1, Tags: map[string][]string{"TITLE": {"other"}}})
+		}},
+		{"changed assets", func(o *PublicationStageObservation) {
+			assets := input.AudioUpgrade.Current.Assets
+			size := int64(4)
+			assets.Cover = PublicationCoverOutcome{State: PublicationAssetEmbedded, MIME: "image/jpeg", SizeBytes: &size, SHA256: strings.Repeat("a", 64)}
+			o.ActualAssets = mustPublicationJSON(assets)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bad := candidate
+			test.mutate(&bad.Result.Observation)
+			if ok, err := base.repo.CommitPublicationPreparedCandidate(ctx, client, guard, bad); ok || !errors.Is(err, ErrPublicationAdmissionConflict) {
+				t.Fatalf("invalid handoff = %v, %v", ok, err)
+			}
+			var count int
+			if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='publish_track_v1' AND args->>'operation_id'=?`, operation.String()).Scan(ctx, &count); err != nil || count != 1 {
+				t.Fatalf("jobs after rejected handoff = %d, %v", count, err)
+			}
+		})
+	}
+	if ok, err := base.repo.CommitPublicationPreparedCandidate(ctx, client, guard, candidate); err != nil || !ok {
+		t.Fatalf("valid upgrade handoff = %v, %v", ok, err)
+	}
+	if err := db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, operation).Scan(ctx, &job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, job); err != nil {
+		t.Fatal(err)
+	}
+	guard.RiverJobID = job
+	guard.ClaimUUID = uuid.New()
+	guard.DeliveryToken = uuid.NewString()
+	if outcome, err := base.repo.ClaimPublicationDelivery(ctx, guard); err != nil || outcome != PublicationDeliveryAcquired {
+		t.Fatalf("claim installer: %s %v", outcome, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE position_source_authority SET revision=? WHERE position_id=?`, uuid.New(), fixture.position); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	committed, err := base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
+		calls++
+		return nil
+	})
+	if err != nil || committed || calls != 0 {
+		t.Fatalf("stale install = %v, %v; callbacks=%d", committed, err, calls)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE position_source_authority SET revision=? WHERE position_id=?`, fixture.authority.Revision, fixture.position); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE track_publication SET initial_lyrics='{"generation":123}'::jsonb WHERE position_id=?`, fixture.position); err != nil {
+		t.Fatal(err)
+	}
+	committed, err = base.repo.InstallPreparedPublicationCandidate(ctx, guard, candidate.Result, func(context.Context) error {
+		calls++
+		return nil
+	})
+	if err == nil || committed || calls != 0 {
+		t.Fatalf("invalid carried lyrics install = %v, %v; callbacks=%d", committed, err, calls)
+	}
+}

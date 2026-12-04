@@ -26,8 +26,6 @@ const automaticAlbumArtworkPriority = 1
 
 const automaticAlbumArtworkRecoveryPageSize = 32
 
-const automaticAlbumArtworkRecoveryLimit = 128
-
 // automaticAlbumArtworkRetryCooldown is the minimum wait after a terminal cover
 // job before recovery re-plans the grant. A saved readiness answer still wakes
 // immediately; this only stops a failed worker from being reset every minute.
@@ -43,9 +41,8 @@ func lockAutomaticAlbumArtwork(ctx context.Context, database bun.IDB, releaseMBI
 }
 
 // automaticAlbumArtworkReady reports a definitive persisted answer for the exact
-// edition. The front must be present, or absent inside the same freshness window
-// the interactive path uses. A source-linked edition additionally needs a
-// complete gallery; an edition without live local sources skips that branch.
+// edition. Only the front is a publication input; the rest of the gallery can
+// finish independently.
 func automaticAlbumArtworkReady(ctx context.Context, database bun.IDB, releaseMBID string) (bool, error) {
 	mbid, err := canonicalCoverArtArchiveMBID(releaseMBID)
 	if err != nil {
@@ -54,35 +51,24 @@ func automaticAlbumArtworkReady(ctx context.Context, database bun.IDB, releaseMB
 	var state struct {
 		FrontStatus    string     `bun:"front_status"`
 		FrontCheckedAt *time.Time `bun:"front_checked_at"`
-		GalleryStatus  string     `bun:"gallery_status"`
 	}
-	err = database.NewRaw(`SELECT front_status,front_checked_at,gallery_status
+	err = database.NewRaw(`SELECT front_status,front_checked_at
 		FROM cover_art_archive_release WHERE release_mbid=?`, mbid).
-		Scan(ctx, &state.FrontStatus, &state.FrontCheckedAt, &state.GalleryStatus)
+		Scan(ctx, &state.FrontStatus, &state.FrontCheckedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("read automatic album artwork readiness: %w", err)
 	}
-	now := time.Now()
 	switch state.FrontStatus {
 	case CoverArtArchiveFrontPresent:
+		return true, nil
 	case CoverArtArchiveFrontAbsent:
-		if state.FrontCheckedAt == nil || !now.Before(state.FrontCheckedAt.Add(CoverArtArchiveFrontAbsentTTL)) {
-			return false, nil
-		}
+		return state.FrontCheckedAt != nil && time.Now().Before(state.FrontCheckedAt.Add(CoverArtArchiveFrontAbsentTTL)), nil
 	default:
 		return false, nil
 	}
-	eligible, err := coverArtArchiveGalleryEligible(ctx, database, mbid)
-	if err != nil {
-		return false, err
-	}
-	if !eligible {
-		return true, nil
-	}
-	return state.GalleryStatus == CoverArtArchiveGalleryComplete, nil
 }
 
 // DeferAutomaticAlbumArtwork records the exact shared cover job that the durable
@@ -118,11 +104,14 @@ func (repository *SetupManagerRepository) DeferAutomaticAlbumArtwork(ctx context
 		if err != nil {
 			return fmt.Errorf("hand off automatic album artwork: lock album: %w", err)
 		}
-		currentRaw, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, false)
+		currentRaw, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, true)
 		if err != nil {
 			return fmt.Errorf("hand off automatic album artwork: read exact edition: %w", err)
 		}
 		if !linked {
+			if handled, err := staleInitializedUnattachedArtworkGrant(ctx, tx, applyID, delivery); err != nil || handled {
+				return err
+			}
 			return wakeAutomaticAlbumFromArtwork(ctx, tx, client, applyID, delivery, nil)
 		}
 		current, err := canonicalCoverArtArchiveMBID(currentRaw)
@@ -130,6 +119,9 @@ func (repository *SetupManagerRepository) DeferAutomaticAlbumArtwork(ctx context
 			return fmt.Errorf("hand off automatic album artwork: read exact edition: %w", err)
 		}
 		if current != mbid {
+			if handled, err := staleInitializedUnattachedArtworkGrant(ctx, tx, applyID, delivery); err != nil || handled {
+				return err
+			}
 			return wakeAutomaticAlbumFromArtwork(ctx, tx, client, applyID, delivery, nil)
 		}
 		ready, err := automaticAlbumArtworkReady(ctx, tx, current)
@@ -137,6 +129,10 @@ func (repository *SetupManagerRepository) DeferAutomaticAlbumArtwork(ctx context
 			return err
 		}
 		if ready {
+			handled, err := markAutomaticAlbumCoverReadyTx(ctx, tx, client, applyID, delivery)
+			if err != nil || handled {
+				return err
+			}
 			return wakeAutomaticAlbumFromArtwork(ctx, tx, client, applyID, delivery, nil)
 		}
 		result, err := insertReleaseArtworkJobTx(ctx, tx, client,
@@ -162,15 +158,15 @@ func (repository *SetupManagerRepository) DeferAutomaticAlbumArtwork(ctx context
 }
 
 // CompleteAutomaticAlbumArtwork wakes every grant still owned by this exact
-// cover job after the shared worker has saved both front and gallery answers.
+// cover job after the shared worker has saved the definitive front answer.
 // The per-edition lock makes the readiness recheck and the attach transaction
 // mutually exclusive. A predecessor job, a moved delivery, or a newer owner is
 // never allowed to clear or wake the current grant.
-func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx context.Context, jobID int64, releaseMBID string, client RiverInserter) error {
+func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx context.Context, execution AutomaticAlbumJobExecution, releaseMBID string, client RiverInserter) error {
 	if repository == nil || repository.db == nil {
 		return errors.New("automatic album artwork completion is unavailable")
 	}
-	if jobID <= 0 || client == nil {
+	if execution.ID <= 0 || execution.Attempt <= 0 || execution.AttemptedAt == nil || client == nil {
 		return errors.New("automatic album artwork completion is incomplete")
 	}
 	mbid, err := canonicalCoverArtArchiveMBID(releaseMBID)
@@ -178,6 +174,7 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx cont
 		return fmt.Errorf("complete automatic album artwork: %w", err)
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		jobID := execution.ID
 		if err := lockAutomaticAlbumArtwork(ctx, tx, mbid); err != nil {
 			return err
 		}
@@ -193,10 +190,14 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx cont
 			ORDER BY apply_operation_id FOR UPDATE`, jobID).Scan(ctx, &owned); err != nil {
 			return fmt.Errorf("complete automatic album artwork: lock waiting grants: %w", err)
 		}
+		current, err := lockAutomaticAlbumArtworkExecution(ctx, tx, execution, mbid)
+		if err != nil || !current {
+			return err
+		}
 		var wake []candidate
 		readinessRequired := false
 		for _, row := range owned {
-			currentRaw, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, row.ReleaseID, false)
+			currentRaw, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, row.ReleaseID, true)
 			if errors.Is(err, ErrLibraryReleaseNotFound) {
 				// A delete raced the review or a stale synthetic grant lost its
 				// target. Retire only this exact owner and keep waking the
@@ -210,6 +211,12 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx cont
 				return fmt.Errorf("complete automatic album artwork: read exact edition: %w", err)
 			}
 			if !linked {
+				if handled, err := staleInitializedArtworkGrant(ctx, tx, row.ApplyID, row.Delivery, jobID); err != nil || handled {
+					if err != nil {
+						return err
+					}
+					continue
+				}
 				// An unlinked grant has no MusicBrainz artwork contract. Its
 				// obsolete cover ownership is still settled by a fresh album
 				// delivery that revalidates the current grant.
@@ -218,9 +225,20 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx cont
 			}
 			current, err := canonicalCoverArtArchiveMBID(currentRaw)
 			if err != nil {
+				if handled, staleErr := staleInitializedArtworkGrant(ctx, tx, row.ApplyID, row.Delivery, jobID); staleErr != nil || handled {
+					if staleErr != nil {
+						return staleErr
+					}
+				}
 				continue
 			}
 			if current != mbid {
+				if handled, err := staleInitializedArtworkGrant(ctx, tx, row.ApplyID, row.Delivery, jobID); err != nil || handled {
+					if err != nil {
+						return err
+					}
+					continue
+				}
 				// A stale edition cannot authorize the current grant. Clear the
 				// obsolete owner with a fresh delivery; the album worker
 				// revalidates the current binding and re-defers if needed.
@@ -243,6 +261,18 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx cont
 			}
 		}
 		for _, row := range wake {
+			handled, err := markAutomaticAlbumCoverReadyTx(ctx, tx, client, row.ApplyID, row.Delivery)
+			if err != nil {
+				return err
+			}
+			if handled {
+				if _, err := tx.NewRaw(`UPDATE publication_automatic_album SET artwork_job_id=NULL
+					WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id=?`,
+					row.ApplyID, row.Delivery, jobID).Exec(ctx); err != nil {
+					return fmt.Errorf("complete automatic album artwork: clear owner: %w", err)
+				}
+				continue
+			}
 			if err := wakeAutomaticAlbumFromArtwork(ctx, tx, client, row.ApplyID, row.Delivery, &jobID); err != nil {
 				return err
 			}
@@ -251,10 +281,149 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx cont
 	})
 }
 
+// MarkAutomaticAlbumCoverReady publishes a previously prepared cover answer
+// only while the grant and exact edition still match the preparation.
+func (repository *SetupManagerRepository) MarkAutomaticAlbumCoverReady(ctx context.Context, applyID, delivery, edition uuid.UUID, client RiverInserter) error {
+	if repository == nil || repository.db == nil || client == nil || applyID == uuid.Nil || delivery == uuid.Nil {
+		return errors.New("automatic album cover readiness is unavailable")
+	}
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if edition != uuid.Nil {
+			if err := lockAutomaticAlbumArtwork(ctx, tx, edition.String()); err != nil {
+				return err
+			}
+		}
+		var releaseID uuid.UUID
+		err := tx.NewRaw(`SELECT release_id FROM publication_automatic_album
+			WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL AND artwork_job_id IS NULL
+			FOR UPDATE`, applyID, delivery).Scan(ctx, &releaseID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrPublicationAlbumEditionChanged
+		}
+		if err != nil {
+			return fmt.Errorf("mark automatic album cover ready: lock grant: %w", err)
+		}
+		var lockedRelease uuid.UUID
+		err = tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE`, releaseID).Scan(ctx, &lockedRelease)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrPublicationAlbumEditionChanged
+		}
+		if err != nil {
+			return fmt.Errorf("mark automatic album cover ready: lock release: %w", err)
+		}
+		if err := validateAutomaticAlbumArtworkGrant(ctx, tx, releaseID, edition); err != nil {
+			return err
+		}
+		_, err = markAutomaticAlbumCoverReadyTx(ctx, tx, client, applyID, delivery)
+		return err
+	})
+}
+
+// staleInitializedArtworkGrant retires a superseded initialized grant without
+// waking work that would mistake the old cover for the current edition.
+func staleInitializedArtworkGrant(ctx context.Context, tx bun.Tx, applyID, delivery uuid.UUID, jobID int64) (bool, error) {
+	_, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, applyID, delivery)
+	if err != nil {
+		return false, err
+	}
+	for _, position := range scope {
+		if position.Prerequisites != nil {
+			return true, settleAutomaticAlbumArtworkGrant(ctx, tx, applyID, delivery, jobID, false)
+		}
+	}
+	return false, nil
+}
+
+func staleInitializedUnattachedArtworkGrant(ctx context.Context, tx bun.Tx, applyID, delivery uuid.UUID) (bool, error) {
+	_, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, applyID, delivery)
+	if err != nil {
+		return false, err
+	}
+	for _, position := range scope {
+		if position.Prerequisites == nil {
+			continue
+		}
+		result, err := tx.NewRaw(`DELETE FROM publication_automatic_album
+			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id IS NULL AND discography_owner IS NULL`,
+			applyID, delivery).Exec(ctx)
+		if err != nil {
+			return true, fmt.Errorf("settle stale automatic album artwork: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return true, err
+		}
+		if changed > 0 {
+			_, err = tx.NewRaw(`UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=false
+				WHERE apply_operation_id=? AND completed_at IS NULL`, applyID).Exec(ctx)
+		}
+		return true, err
+	}
+	return false, nil
+}
+
+// FailAutomaticAlbumArtwork settles only grants still owned by the exhausted
+// cover job. A changed edition is stale, rather than a failure of its cover.
+func (repository *SetupManagerRepository) FailAutomaticAlbumArtwork(ctx context.Context, execution AutomaticAlbumJobExecution, releaseMBID string) error {
+	if repository == nil || repository.db == nil || execution.ID <= 0 || execution.Attempt <= 0 || execution.AttemptedAt == nil {
+		return errors.New("automatic album artwork failure is unavailable")
+	}
+	mbid, err := canonicalCoverArtArchiveMBID(releaseMBID)
+	if err != nil {
+		return err
+	}
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		jobID := execution.ID
+		if err := lockAutomaticAlbumArtwork(ctx, tx, mbid); err != nil {
+			return err
+		}
+		var rows []struct {
+			ApplyID   uuid.UUID `bun:"apply_operation_id"`
+			Delivery  uuid.UUID `bun:"album_delivery"`
+			ReleaseID uuid.UUID `bun:"release_id"`
+		}
+		if err := tx.NewRaw(`SELECT apply_operation_id,album_delivery,release_id FROM publication_automatic_album
+			WHERE artwork_job_id=? AND discography_owner IS NULL ORDER BY apply_operation_id FOR UPDATE`, jobID).Scan(ctx, &rows); err != nil {
+			return fmt.Errorf("fail automatic album artwork: lock grants: %w", err)
+		}
+		current, err := lockAutomaticAlbumArtworkExecution(ctx, tx, execution, mbid)
+		if err != nil || !current {
+			return err
+		}
+		for _, row := range rows {
+			current, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, row.ReleaseID, true)
+			if err != nil && !errors.Is(err, ErrLibraryReleaseNotFound) {
+				return err
+			}
+			if err := settleAutomaticAlbumArtworkGrant(ctx, tx, row.ApplyID, row.Delivery, jobID, linked && current == mbid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// The edition lock and owned albums must be held before the River row: attaching
+// a duplicate cover job can promote that row while holding the same locks.
+func lockAutomaticAlbumArtworkExecution(ctx context.Context, tx bun.Tx, execution AutomaticAlbumJobExecution, mbid string) (bool, error) {
+	var id int64
+	err := tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND kind=? AND queue=? AND state='running'
+		AND attempt=? AND attempted_at=? AND args->>'release_mbid'=? FOR UPDATE`,
+		execution.ID, (LibraryEditionArtworkArgs{}).Kind(), LibraryReleaseCoversQueue,
+		execution.Attempt, execution.AttemptedAt, mbid).Scan(ctx, &id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock automatic album artwork execution: %w", err)
+	}
+	return true, nil
+}
+
 // RecoverAutomaticAlbumArtwork replans pending grants whose shared cover job is
 // gone, targets an obsolete edition, or has reached a terminal state. Active
-// matching work keeps ownership. Every candidate receives a fresh album delivery
-// so the existing read and admission guard revalidate the current exact grant;
+// cover work keeps ownership only while the front is not definitive. Every
+// resumed album gets a fresh delivery so admission revalidates the exact grant;
 // recovery never attaches new cover work before that revalidation. A saved
 // readiness answer wakes immediately. A terminal exact failure without readiness
 // waits for the retry cooldown, so recovery advances without resetting a failed
@@ -271,8 +440,7 @@ func (repository *SetupManagerRepository) RecoverAutomaticAlbumArtwork(ctx conte
 	absenceInterval := fmt.Sprintf("%d seconds", int(CoverArtArchiveFrontAbsentTTL/time.Second))
 	cooldownInterval := fmt.Sprintf("%d seconds", int(automaticAlbumArtworkRetryCooldown/time.Second))
 	lastApplyID := uuid.Nil
-	processed := 0
-	for processed < automaticAlbumArtworkRecoveryLimit {
+	for {
 		var candidates []struct {
 			ApplyID      uuid.UUID `bun:"apply_operation_id"`
 			Delivery     uuid.UUID `bun:"album_delivery"`
@@ -292,36 +460,14 @@ func (repository *SetupManagerRepository) RecoverAutomaticAlbumArtwork(ctx conte
 				AND album.apply_operation_id > ?
 				AND (
 					job.id IS NULL
+					OR release.id IS NULL
+					OR lower(job.args->>'release_mbid') IS DISTINCT FROM lower(release.provider_key)
+					OR cache.front_status='present'
+					OR (cache.front_status='absent' AND cache.front_checked_at > now() - ?::interval)
 					OR (
-						job.state IN ('available','pending','running','retryable','scheduled')
-						AND (
-							release.id IS NULL
-							OR lower(job.args->>'release_mbid') IS DISTINCT FROM lower(release.provider_key)
-						)
-					)
-					OR (
-						COALESCE(job.state NOT IN ('available','pending','running','retryable','scheduled'), true)
-						AND (
-							release.id IS NULL
-							OR (
-								(cache.front_status='present' OR
-									(cache.front_status='absent' AND cache.front_checked_at > now() - ?::interval))
-								AND (
-									NOT EXISTS (
-										SELECT 1 FROM release_track position
-										JOIN track_source association ON association.track_id=position.track_id
-										WHERE position.release_id=binding.local_release_id
-									)
-									OR cache.gallery_status='complete'
-								)
-							)
-							OR (
-								release.id IS NOT NULL
-								AND lower(job.args->>'release_mbid') IS DISTINCT FROM lower(release.provider_key)
-							)
-							OR job.finalized_at IS NULL
-							OR job.finalized_at <= now() - ?::interval
-						)
+						job.state NOT IN ('available','pending','running','retryable','scheduled')
+						AND (job.finalized_at IS NULL OR job.finalized_at <= now() - ?::interval
+							OR jsonb_path_exists(album.scope, '$[*].prerequisites'))
 					)
 				)
 			ORDER BY album.apply_operation_id LIMIT ?`,
@@ -337,13 +483,34 @@ func (repository *SetupManagerRepository) RecoverAutomaticAlbumArtwork(ctx conte
 				problems = append(problems, fmt.Errorf("recover automatic album artwork %s: %w", candidate.ApplyID, err))
 			}
 			lastApplyID = candidate.ApplyID
-			processed++
 		}
 		if len(candidates) < automaticAlbumArtworkRecoveryPageSize {
 			break
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// RecoverAutomaticAlbumArtworkJob closes a late grant or one whose cover
+// delivery could not commit its outcome before reaching a terminal state.
+func (repository *SetupManagerRepository) RecoverAutomaticAlbumArtworkJob(ctx context.Context, jobID int64, client RiverInserter) error {
+	var candidates []struct {
+		ApplyID  uuid.UUID `bun:"apply_operation_id"`
+		Delivery uuid.UUID `bun:"album_delivery"`
+	}
+	if err := repository.db.NewRaw(`SELECT album.apply_operation_id,album.album_delivery
+		FROM publication_automatic_album album JOIN river_job job ON job.id=album.artwork_job_id
+		WHERE job.id=? AND job.kind=? AND job.state IN ('completed','cancelled','discarded')
+			AND jsonb_path_exists(album.scope, '$[*].prerequisites')
+		ORDER BY album.apply_operation_id`, jobID, (LibraryEditionArtworkArgs{}).Kind()).Scan(ctx, &candidates); err != nil {
+		return fmt.Errorf("read terminal artwork grants: %w", err)
+	}
+	for _, row := range candidates {
+		if err := repository.recoverAutomaticAlbumArtworkCandidate(ctx, client, row.ApplyID, row.Delivery, jobID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (repository *SetupManagerRepository) recoverAutomaticAlbumArtworkCandidate(ctx context.Context, client RiverInserter, applyID, delivery uuid.UUID, artworkJobID int64) error {
@@ -361,7 +528,7 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumArtworkCandidate(
 		if err != nil {
 			return err
 		}
-		binding, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, current.ReleaseID, false)
+		binding, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, current.ReleaseID, true)
 		if errors.Is(err, ErrLibraryReleaseNotFound) {
 			// The target vanished. Retire only this exact owner as a stale
 			// cancellation; do not abort a healthy grant that happens to share
@@ -375,6 +542,9 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumArtworkCandidate(
 		if linked {
 			currentMBID, err = canonicalCoverArtArchiveMBID(binding)
 			if err != nil {
+				if handled, staleErr := staleInitializedArtworkGrant(ctx, tx, applyID, delivery, artworkJobID); staleErr != nil || handled {
+					return staleErr
+				}
 				// A still-present but unusable binding is not a missing target.
 				// Re-plan the grant instead of deleting durable intent.
 				return wakeAutomaticAlbumFromArtwork(ctx, tx, client, applyID, current.Delivery, &artworkJobID)
@@ -386,7 +556,7 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumArtworkCandidate(
 			FinalizedAt *time.Time `bun:"finalized_at"`
 		}
 		jobErr := tx.NewRaw(`SELECT state,args->>'release_mbid' AS release_mbid,finalized_at
-			FROM river_job WHERE id=?`, artworkJobID).Scan(ctx, &job.State, &job.ReleaseMBID, &job.FinalizedAt)
+			FROM river_job WHERE id=? FOR UPDATE`, artworkJobID).Scan(ctx, &job.State, &job.ReleaseMBID, &job.FinalizedAt)
 		if jobErr != nil && !errors.Is(jobErr, sql.ErrNoRows) {
 			return fmt.Errorf("read artwork job: %w", jobErr)
 		}
@@ -396,16 +566,52 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumArtworkCandidate(
 				job.State == "retryable" || job.State == "scheduled"
 		}
 		jobMBID, _ := canonicalCoverArtArchiveMBID(job.ReleaseMBID)
-		if linked {
-			if active && jobMBID == currentMBID {
+		if !linked || jobMBID != currentMBID {
+			if handled, err := staleInitializedArtworkGrant(ctx, tx, applyID, delivery, artworkJobID); err != nil || handled {
+				return err
+			}
+		}
+		_, scope, err := lockAutomaticAlbumPrerequisites(ctx, tx, applyID, delivery)
+		if err != nil {
+			return err
+		}
+		initialized := false
+		for _, position := range scope {
+			initialized = initialized || position.Prerequisites != nil
+		}
+		if active && jobMBID == currentMBID {
+			if initialized {
 				return nil
 			}
+		}
+		if initialized && jobErr == nil && (job.State == "discarded" || job.State == "cancelled") {
+			return settleAutomaticAlbumArtworkGrant(ctx, tx, applyID, delivery, artworkJobID, true)
+		}
+		if linked {
 			ready, err := automaticAlbumArtworkReady(ctx, tx, currentMBID)
 			if err != nil {
 				return err
 			}
 			if ready {
+				if jobMBID == currentMBID {
+					handled, err := markAutomaticAlbumCoverReadyTx(ctx, tx, client, applyID, delivery)
+					if err != nil {
+						return err
+					}
+					if handled {
+						_, err := tx.NewRaw(`UPDATE publication_automatic_album SET artwork_job_id=NULL
+							WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id=?`,
+							applyID, delivery, artworkJobID).Exec(ctx)
+						return err
+					}
+				}
 				return wakeAutomaticAlbumFromArtwork(ctx, tx, client, applyID, current.Delivery, &artworkJobID)
+			}
+			if active && jobMBID == currentMBID {
+				return nil
+			}
+			if initialized {
+				return settleAutomaticAlbumArtworkGrant(ctx, tx, applyID, delivery, artworkJobID, true)
 			}
 			// A terminal exact cover job gets a cooldown instead of an
 			// immediate retry reset. A missing job, an obsolete edition, or a

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -12,9 +11,6 @@ import (
 )
 
 const (
-	// SourceAnalysisArtifactCleanupDrainInterval paces automatic maintenance.
-	// Restart performs one immediate pass, then each tick drains one bounded batch.
-	SourceAnalysisArtifactCleanupDrainInterval = time.Minute
 	// SourceAnalysisArtifactCleanupDrainBatch bounds one automatic admission so a
 	// large backlog is drained through several fenced deliveries instead of one
 	// unbounded operation.
@@ -44,6 +40,26 @@ type SourceAnalysisArtifactCleanupDrain struct {
 
 func NewSourceAnalysisArtifactCleanupDrain(cleanup *SourceAnalysisArtifactCleanup, operations SourceAnalysisArtifactCleanupDrainOperations) *SourceAnalysisArtifactCleanupDrain {
 	return &SourceAnalysisArtifactCleanupDrain{cleanup: cleanup, operations: operations}
+}
+
+// RecoverAtStartup admits eligible artifacts in bounded deliveries until a
+// pass makes no progress. Call after interrupted-operation recovery and before
+// starting workers; it does not wait for cleanup deliveries to execute.
+func (drain *SourceAnalysisArtifactCleanupDrain) RecoverAtStartup(ctx context.Context) (int, error) {
+	total := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		admitted, err := drain.Drain(ctx)
+		total += admitted
+		if err != nil {
+			return total, fmt.Errorf("recover source analysis artifact cleanup: %w", err)
+		}
+		if admitted == 0 {
+			return total, nil
+		}
+	}
 }
 
 // Drain admits at most one bounded batch and reports how many artifacts were

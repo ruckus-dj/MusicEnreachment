@@ -285,11 +285,9 @@ func (detector *ArtistMatchingReviewRefreshDetector) refreshCandidate(ctx contex
 	// Evaluate from fresh reads. The publisher checks the exact sealed key set
 	// and revalidates the evaluated projection, not the probe snapshot above.
 	evaluator := *detector.evaluator
-	groups, ok := evaluator.groups.(*IncomingGroups)
-	if !ok {
+	if _, ok := evaluator.groups.(currentMatchingGroupingReader); !ok {
 		return fmt.Errorf("artist matching review refresh requires read-only grouping")
 	}
-	evaluator.groups = artistReviewGroupingReader{groups: groups}
 	var prepared PreparedMatchingEvaluation
 	if providerChanged && threshold != nil && detector.fetch != nil {
 		prepared, candidate.RefreshedProvider, err = detector.prepareRefreshedArtistReview(ctx, &evaluator, candidate, input, threshold)
@@ -399,14 +397,6 @@ func (detector *ArtistMatchingReviewRefreshDetector) prepareRefreshedArtistRevie
 		return retrieved.Snapshot, nil
 	}, threshold)
 	return prepared, evidence, err
-}
-
-type artistReviewGroupingReader struct {
-	groups *IncomingGroups
-}
-
-func (reader artistReviewGroupingReader) Snapshot(ctx context.Context) (IncomingGroupingSnapshot, error) {
-	return reader.groups.snapshot(ctx, false)
 }
 
 // artistReviewProviderDependencies compares the saved provider fence with the

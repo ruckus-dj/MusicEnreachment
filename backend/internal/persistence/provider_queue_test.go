@@ -13,11 +13,11 @@ func TestMusicBrainzFetchOptsUsesCapturedHost(t *testing.T) {
 		endpoint string
 		queue    string
 	}{
-		{name: "public", endpoint: "https://musicbrainz.org/ws/2", queue: MusicBrainzPublicFetchQueue},
-		{name: "public subdomain alias", endpoint: "https://MIRROR.MUSICBRAINZ.ORG.:8443/ws/2", queue: MusicBrainzPublicFetchQueue},
-		{name: "self-hosted", endpoint: "http://musicbrainz.internal:5000/example/ws/2", queue: MusicBrainzSelfHostedFetchQueue},
-		{name: "lookalike host is not public", endpoint: "https://notmusicbrainz.org/ws/2", queue: MusicBrainzSelfHostedFetchQueue},
-		{name: "unknown defaults to public", queue: MusicBrainzPublicFetchQueue},
+		{name: "public", endpoint: "https://musicbrainz.org/ws/2", queue: MusicBrainzFetchQueue},
+		{name: "public subdomain alias", endpoint: "https://MIRROR.MUSICBRAINZ.ORG.:8443/ws/2", queue: MusicBrainzFetchQueue},
+		{name: "self-hosted", endpoint: "http://musicbrainz.internal:5000/example/ws/2", queue: MusicBrainzFetchQueue},
+		{name: "lookalike host is not public", endpoint: "https://notmusicbrainz.org/ws/2", queue: MusicBrainzFetchQueue},
+		{name: "unknown defaults to public", queue: MusicBrainzFetchQueue},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			original := river.InsertOpts{

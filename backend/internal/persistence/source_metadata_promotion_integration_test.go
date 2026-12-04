@@ -74,6 +74,9 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 	}
 
 	groups := service.NewIncomingGroups(persistence.NewIncomingGroupingRepository(db))
+	if err := groups.RefreshIfNeeded(ctx); err != nil {
+		t.Fatal(err)
+	}
 	snapshot, err := groups.Snapshot(ctx)
 	if err != nil || len(snapshot.Groups) != 1 {
 		t.Fatalf("expected one visible group: %+v, %v", snapshot, err)

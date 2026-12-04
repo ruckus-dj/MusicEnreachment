@@ -20,7 +20,16 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 )
+
+var requestPool = providerpool.New(1, 0)
+
+// RequestPoolUsage reports the shared Wikimedia transport budget.
+func RequestPoolUsage() (busy, limit, waiting int) { return requestPool.Usage() }
+
+// SetRequestPoolObserver observes changes to the shared transport budget.
+func SetRequestPoolObserver(observer func()) { requestPool.SetChangeObserver(observer) }
 
 const (
 	commonsAPIEndpoint  = "https://commons.wikimedia.org/w/api.php"
@@ -150,6 +159,7 @@ func newResolver(client *http.Client, commonsEndpoint, wikidataEndpoint string, 
 	}
 	clone := *client
 	clone.Timeout = requestTimeout
+	clone.Transport = requestPool.Transport(clone.Transport)
 	resolver := &Resolver{
 		client:            &clone,
 		commonsEndpoint:   commonsEndpoint,

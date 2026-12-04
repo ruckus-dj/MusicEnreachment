@@ -65,6 +65,157 @@ function renderScreen(
 afterEach(() => {
   window.location.hash = "";
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+it.each([
+  "pipeline",
+  "current",
+] as const)("recovers a busy %s read after the last SSE wake without retrying the other route", async (busyRoute) => {
+  const streams: EventTarget[] = [];
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      constructor() {
+        super();
+        streams.push(this);
+      }
+      close() {}
+    },
+  );
+  let currentReads = 0;
+  let pipelineReads = 0;
+  let wake = false;
+  server.use(
+    http.get("/api/operations/current", () => {
+      currentReads += 1;
+      if (wake && busyRoute === "current" && currentReads === 2) {
+        return HttpResponse.json(
+          {},
+          { status: 503, headers: { "Retry-After": "1" } },
+        );
+      }
+      return HttpResponse.json({
+        operations: [
+          {
+            id: "running-id",
+            kind: "scan_source",
+            state: "running",
+            stage: "scan_files",
+            bytes_completed: 0,
+            target_label: wake ? "Fresh source" : "Initial source",
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:01:00Z",
+          },
+        ],
+        total: 1,
+      });
+    }),
+    http.get("/api/operations/pipeline", () => {
+      pipelineReads += 1;
+      if (wake && busyRoute === "pipeline" && pipelineReads === 2) {
+        return HttpResponse.json(
+          {},
+          { status: 503, headers: { "Retry-After": "1" } },
+        );
+      }
+      return HttpResponse.json({
+        pools: [
+          {
+            name: "provider-musicbrainz",
+            busy: 1,
+            limit: 1,
+            ready: 0,
+            running: [
+              {
+                kind: "provider_release_lookup",
+                provider_state: wake ? "waiting_response" : "waiting_limit",
+              },
+            ],
+          },
+        ],
+        subprocesses: { busy: 0, limit: 1 },
+        runs: [],
+      });
+    }),
+  );
+  renderScreen();
+  expect(await screen.findByText("Initial source")).toBeInTheDocument();
+  expect(await screen.findByText("Waiting for limit")).toBeInTheDocument();
+  const stream = streams[0];
+  if (!stream) throw new Error("Missing operations SSE connection.");
+  wake = true;
+  act(() =>
+    stream.dispatchEvent(
+      new Event(
+        busyRoute === "pipeline" ? "pipeline-changed" : "operation-changed",
+      ),
+    ),
+  );
+  await waitFor(
+    () => {
+      expect(
+        screen.getByText(
+          busyRoute === "pipeline" ? "Waiting for response" : "Fresh source",
+        ),
+      ).toBeInTheDocument();
+    },
+    { timeout: 3500 },
+  );
+  expect(busyRoute === "pipeline" ? pipelineReads : currentReads).toBe(3);
+  expect(busyRoute === "pipeline" ? currentReads : pipelineReads).toBe(1);
+});
+
+it("cancels a pending admission retry on unmount", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  let pipelineReads = 0;
+  server.use(
+    http.get("/api/operations/pipeline", () => {
+      pipelineReads += 1;
+      return HttpResponse.json(
+        {},
+        { status: 503, headers: { "Retry-After": "1" } },
+      );
+    }),
+  );
+  const view = renderScreen();
+  await waitFor(() => expect(pipelineReads).toBe(1));
+  view.unmount();
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  expect(pipelineReads).toBe(1);
+});
+
+it.each([
+  { retryAfter: "1", expectedReads: 3 },
+  { retryAfter: undefined, expectedReads: 1 },
+])("bounds busy retries and does not retry other 503 responses ($retryAfter)", async ({
+  retryAfter,
+  expectedReads,
+}) => {
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  let reads = 0;
+  server.use(
+    http.get("/api/operations/pipeline", () => {
+      reads += 1;
+      return HttpResponse.json(
+        {},
+        {
+          status: 503,
+          headers: retryAfter ? { "Retry-After": retryAfter } : {},
+        },
+      );
+    }),
+  );
+  renderScreen();
+  await waitFor(
+    () =>
+      expect(
+        screen.getByText("Could not load pipeline state."),
+      ).toBeInTheDocument(),
+    { timeout: 3500 },
+  );
+  expect(reads).toBe(expectedReads);
 });
 
 it("refreshes only the affected snapshot in batches and reconciles both on reconnect", async () => {
@@ -110,7 +261,7 @@ it("refreshes only the affected snapshot in batches and reconciles both on recon
       return HttpResponse.json({
         pools: [
           {
-            name: "provider-musicbrainz-public",
+            name: "provider-musicbrainz",
             busy: 1,
             limit: 1,
             ready: 3,

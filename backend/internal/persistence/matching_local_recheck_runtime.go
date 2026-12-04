@@ -66,6 +66,15 @@ func (repository *IncomingMatchCandidateRepository) ReadDueMatchingLocalRecheck(
 // It never releases a publishing obligation or treats an unavailable root,
 // changed analysis policy, or changed Local catalog as supersession.
 func (repository *IncomingMatchCandidateRepository) RetireSupersededMatchingLocalRecheck(ctx context.Context, id uuid.UUID) (bool, error) {
+	return repository.retireSupersededMatchingLocalRecheck(ctx, id, nil)
+}
+
+// RetireExactSupersededMatchingLocalRecheck fences retirement to one due version.
+func (repository *IncomingMatchCandidateRepository) RetireExactSupersededMatchingLocalRecheck(ctx context.Context, id uuid.UUID, due time.Time) (bool, error) {
+	return repository.retireSupersededMatchingLocalRecheck(ctx, id, &due)
+}
+
+func (repository *IncomingMatchCandidateRepository) retireSupersededMatchingLocalRecheck(ctx context.Context, id uuid.UUID, due *time.Time) (bool, error) {
 	var retired bool
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -76,7 +85,8 @@ func (repository *IncomingMatchCandidateRepository) RetireSupersededMatchingLoca
 		}
 		var snapshot string
 		err := tx.NewRaw(`SELECT incumbent_snapshot::text FROM matching_local_recheck
-			WHERE id=? AND state='waiting' AND next_recheck_at<=now() FOR UPDATE`, id).Scan(ctx, &snapshot)
+			WHERE id=? AND state='waiting' AND next_recheck_at<=now()
+			AND (?::timestamptz IS NULL OR next_recheck_at=?::timestamptz) FOR UPDATE`, id, due, due).Scan(ctx, &snapshot)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -227,12 +237,20 @@ func (repository *IncomingMatchCandidateRepository) PostponeMatchingLocalRecheck
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return fmt.Errorf("postpone Local matching recheck: lock provider configuration: %w", err)
 		}
-		_, err := tx.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=?
+		var updated time.Time
+		err := tx.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=?
 			WHERE id=? AND next_recheck_at=? AND state='waiting' AND next_recheck_at<?
 			AND COALESCE((SELECT setting_value FROM app_setting
-				WHERE setting_name='musicbrainz_config_identity'),'')=?`,
-			next, target.ID, target.Next, next, target.ProviderConfigurationIdentity).Exec(ctx)
-		return err
+				WHERE setting_name='musicbrainz_config_identity'),'')=?
+			RETURNING next_recheck_at`,
+			next, target.ID, target.Next, next, target.ProviderConfigurationIdentity).Scan(ctx, &updated)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return enqueueMatchingLocalRecheckDueTx(ctx, tx, repository.riverInserter, target.ID, updated)
 	})
 }
 

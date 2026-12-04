@@ -595,7 +595,8 @@ func copyHeldPublicationSource(ctx context.Context, input *persistence.Publicati
 		return fmt.Errorf("create private publication source copy: %w", err)
 	}
 	copyErr := source.Borrow(ctx, func(file *os.File) error {
-		written, err := io.Copy(output, io.LimitReader(file, input.SizeBytes))
+		reader := inspectionContextReader{ctx: ctx, reader: file}
+		written, err := io.Copy(output, io.LimitReader(reader, input.SizeBytes))
 		if err == nil && written != input.SizeBytes {
 			return io.ErrUnexpectedEOF
 		}
@@ -604,7 +605,10 @@ func copyHeldPublicationSource(ctx context.Context, input *persistence.Publicati
 	if copyErr == nil {
 		copyErr = validate()
 	}
-	syncErr := output.Sync()
+	var syncErr error
+	if copyErr == nil {
+		syncErr = output.Sync()
+	}
 	closeErr := output.Close()
 	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
 		_ = os.Remove(destination)

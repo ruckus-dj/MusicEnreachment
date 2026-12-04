@@ -20,6 +20,10 @@ import (
 // deterministic set instead of retrying one large batch.
 const matchingRecheckMovedOutputFinalizeLimit = 16
 
+// ErrMatchingRecheckMovedOutputPending means the exact receipt set still needs
+// proof before it can be finalized.
+var ErrMatchingRecheckMovedOutputPending = errors.New("matching recheck moved output proof is pending")
+
 // matchingRecheckMovedOutput is one committed different-path publication and
 // the predecessor CURRENT its receipt froze at admission. Retain records the
 // protected case: the CURRENT stays and only the membership is closed.
@@ -90,7 +94,7 @@ func (repository *SetupManagerRepository) FinalizeMatchingRecheckMovedOutputs(
 			problems = append(problems, err)
 			break
 		}
-		if err := repository.finalizeMatchingRecheckMovedOutputs(ctx, id, capture); err != nil {
+		if err := repository.finalizeMatchingRecheckMovedOutputs(ctx, id, uuid.Nil, capture); err != nil {
 			problems = append(problems, fmt.Errorf("finalize matching recheck moved outputs %s: %w", id, err))
 		}
 	}
@@ -117,6 +121,7 @@ func (repository *SetupManagerRepository) listFullyCommittedMatchingRecheckMoves
 func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputs(
 	ctx context.Context,
 	recheckID uuid.UUID,
+	expectedEpoch uuid.UUID,
 	capture func(context.Context, string, TrackPublication, uuid.UUID) (*ObsoletePublicationOutputCleanupAdmission, error),
 ) error {
 	outputs, err := repository.readMatchingRecheckMovedOutputs(ctx, recheckID)
@@ -125,6 +130,11 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputs(
 	}
 	if len(outputs) == 0 {
 		return nil
+	}
+	for _, output := range outputs {
+		if expectedEpoch != uuid.Nil && output.member.OutputEpoch != expectedEpoch {
+			return nil
+		}
 	}
 	if repository.riverInserter == nil {
 		return errors.New("finalize matching recheck moved outputs: River inserter is unavailable")
@@ -161,13 +171,48 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputs(
 		proofs[index] = proof
 	}
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		return repository.finalizeMatchingRecheckMovedOutputsTx(ctx, tx, recheckID, outputs, proofs)
+		return repository.finalizeMatchingRecheckMovedOutputsTx(ctx, tx, recheckID, expectedEpoch, outputs, proofs)
 	})
 	if errors.Is(err, ErrPublicationAdmissionConflict) {
 		// Drift keeps the predecessor CURRENT and the obligation pending.
 		return nil
 	}
 	return err
+}
+
+// FinalizeMatchingRecheckMovedOutputSet finalizes only the captured recheck and
+// epoch. A stale delivery is harmless and cannot authorize a newer output set.
+func (repository *SetupManagerRepository) FinalizeMatchingRecheckMovedOutputSet(
+	ctx context.Context,
+	recheckID, epoch uuid.UUID,
+	capture func(context.Context, string, TrackPublication, uuid.UUID) (*ObsoletePublicationOutputCleanupAdmission, error),
+) error {
+	if repository == nil || repository.db == nil || capture == nil {
+		return errors.New("finalize matching recheck moved output set: repository and capture are required")
+	}
+	if recheckID == uuid.Nil || epoch == uuid.Nil {
+		return errors.New("finalize matching recheck moved output set: recheck and epoch are required")
+	}
+	if err := repository.finalizeMatchingRecheckMovedOutputs(ctx, recheckID, epoch, capture); err != nil {
+		return err
+	}
+	var pending bool
+	err := repository.db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM matching_local_recheck r
+		JOIN publication_namespace_state ns ON ns.singleton=true AND ns.output_epoch=?
+		WHERE r.id=? AND r.state='publishing'
+			AND EXISTS (SELECT 1 FROM matching_local_recheck_publication p
+				WHERE p.recheck_id=r.id AND p.output_epoch=? AND NOT p.same_path AND p.committed_at IS NOT NULL)
+			AND NOT EXISTS (SELECT 1 FROM matching_local_recheck_publication p
+				WHERE p.recheck_id=r.id AND (p.output_epoch<>? OR p.committed_at IS NULL))
+	)`, epoch, recheckID, epoch, epoch).Scan(ctx, &pending)
+	if err != nil {
+		return fmt.Errorf("check matching recheck moved output pending: %w", err)
+	}
+	if pending {
+		return ErrMatchingRecheckMovedOutputPending
+	}
+	return nil
 }
 
 // readMatchingRecheckMovedOutputs freezes the capture inputs without holding
@@ -303,6 +348,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 	ctx context.Context,
 	tx bun.Tx,
 	recheckID uuid.UUID,
+	expectedEpoch uuid.UUID,
 	expected []matchingRecheckMovedOutput,
 	proofs []*ObsoletePublicationOutputCleanupAdmission,
 ) error {
@@ -333,6 +379,9 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 	var epoch uuid.UUID
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
 		return fmt.Errorf("finalize matching recheck moved outputs: lock output epoch: %w", err)
+	}
+	if expectedEpoch != uuid.Nil && epoch != expectedEpoch {
+		return ErrPublicationAdmissionConflict
 	}
 
 	var state string

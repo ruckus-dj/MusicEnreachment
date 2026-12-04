@@ -128,7 +128,58 @@ type OperationResponse struct {
 	CleanupResults         []service.SourceAnalysisArtifactCleanupItemResult `json:"cleanup_results,omitempty"`
 }
 
+// operationReadAdmission bounds both active reads and requests waiting for one.
+// Each admitted request still performs its own read, including after an SSE wake.
+type operationReadAdmission struct {
+	active chan struct{}
+	slots  chan struct{}
+}
+
+func newOperationReadAdmission(active int) *operationReadAdmission {
+	return &operationReadAdmission{
+		active: make(chan struct{}, active),
+		slots:  make(chan struct{}, active+2),
+	}
+}
+
+func (a *operationReadAdmission) middleware(api huma.API) func(huma.Context, func(huma.Context)) {
+	return func(ctx huma.Context, next func(huma.Context)) {
+		ctx.SetHeader("Cache-Control", "no-store")
+		requestContext := ctx.Context()
+		if requestContext.Err() != nil {
+			return
+		}
+		select {
+		case a.slots <- struct{}{}:
+			defer func() { <-a.slots }()
+		default:
+			ctx.SetHeader("Retry-After", "1")
+			_ = huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "operation read is busy")
+			return
+		}
+
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case a.active <- struct{}{}:
+			defer func() { <-a.active }()
+			if requestContext.Err() == nil {
+				next(ctx)
+			}
+		case <-requestContext.Done():
+			return
+		case <-timer.C:
+			if requestContext.Err() == nil {
+				ctx.SetHeader("Retry-After", "1")
+				_ = huma.WriteErr(api, ctx, http.StatusServiceUnavailable, "operation read is busy")
+			}
+		}
+	}
+}
+
 func registerOperations(api huma.API, operations *service.Operations, pipeline *service.OperationsPipeline, setup *service.SetupService, cleanup *service.SourceAnalysisArtifactCleanup, libraryDeletion LibraryDeletionAPI) {
+	currentAdmission := newOperationReadAdmission(2)
+	pipelineAdmission := newOperationReadAdmission(1)
 	huma.Register(api, huma.Operation{
 		OperationID: "list-operations", Method: http.MethodGet, Path: "/operations",
 		Summary: "List current operation snapshots", Tags: []string{"Operations"},
@@ -164,6 +215,7 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 	huma.Register(api, huma.Operation{
 		OperationID: "list-current-operations", Method: http.MethodGet, Path: "/operations/current",
 		Summary: "List current operation snapshots with attention filter", Tags: []string{"Operations"},
+		Errors: []int{http.StatusServiceUnavailable}, Middlewares: huma.Middlewares{currentAdmission.middleware(api)},
 	}, func(ctx context.Context, input *CurrentOperationsInput) (*CurrentOperationsOutput, error) {
 		if operations == nil {
 			return nil, huma.Error503ServiceUnavailable("operation service is unavailable")
@@ -189,6 +241,7 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 	huma.Register(api, huma.Operation{
 		OperationID: "getOperationsPipeline", Method: http.MethodGet, Path: "/operations/pipeline",
 		Summary: "Get the read-only background pipeline snapshot", Tags: []string{"Operations"},
+		Errors: []int{http.StatusServiceUnavailable}, Middlewares: huma.Middlewares{pipelineAdmission.middleware(api)},
 	}, func(ctx context.Context, _ *OperationsPipelineInput) (*OperationsPipelineOutput, error) {
 		if pipeline == nil {
 			return nil, huma.Error503ServiceUnavailable("operations pipeline is unavailable")

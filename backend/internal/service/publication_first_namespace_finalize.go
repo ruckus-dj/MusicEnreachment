@@ -105,6 +105,18 @@ func finalizeFirstPublicationMovedNamespace(ctx context.Context, snapshot *persi
 }
 
 func applyNamespaceDigest(preview *FirstPublicationPreview, manifest []persistence.PublicationNamespaceNode) error {
+	encoded, err := json.Marshal(semanticNamespaceNodes(manifest))
+	if err != nil {
+		return fmt.Errorf("encode semantic publication namespace: %w", err)
+	}
+	digest := sha256.Sum256(append([]byte(preview.ContextDigest+":"), encoded...))
+	preview.ContextDigest = hex.EncodeToString(digest[:])
+	return nil
+}
+
+// Only semantic names and scopes are stable before the reservation commits.
+// Native planning allocates fresh keys for unclaimed names on every pass.
+func semanticNamespaceNodes(manifest []persistence.PublicationNamespaceNode) []semanticNamespaceNode {
 	semantic := make([]semanticNamespaceNode, 0, len(manifest))
 	for _, node := range manifest {
 		kind := node.NodeKind
@@ -122,13 +134,7 @@ func applyNamespaceDigest(preview *FirstPublicationPreview, manifest []persisten
 		}
 		return semantic[i].Scope < semantic[j].Scope
 	})
-	encoded, err := json.Marshal(semantic)
-	if err != nil {
-		return fmt.Errorf("encode semantic publication namespace: %w", err)
-	}
-	digest := sha256.Sum256(append([]byte(preview.ContextDigest+":"), encoded...))
-	preview.ContextDigest = hex.EncodeToString(digest[:])
-	return nil
+	return semantic
 }
 
 func resolvedFileComponents(manifest []persistence.PublicationNamespaceNode) []string {

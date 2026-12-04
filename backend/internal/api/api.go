@@ -11,7 +11,7 @@ import (
 
 func New(router chi.Router) huma.API {
 	config := huma.DefaultConfig("MeloTrove API", "0.0.0")
-	config.Transformers = append(config.Transformers, redactAcoustIDKeyErrors)
+	config.Transformers = append(config.Transformers, redactAcoustIDKeyErrors, redactMusicBrainzInputErrors)
 	return humachi.New(router, config)
 }
 
@@ -34,6 +34,24 @@ func redactAcoustIDKeyErrors(ctx huma.Context, status string, response any) (any
 	}
 	errorResponse.Errors = nil
 	return errorResponse, nil
+}
+
+// Huma can include the raw body or invalid field value in pre-handler errors.
+// The MusicBrainz write endpoints accept passwords in that body.
+func redactMusicBrainzInputErrors(ctx huma.Context, status string, response any) (any, error) {
+	switch ctx.Operation().OperationID {
+	case "save-setup-musicbrainz", "update-musicbrainz-settings":
+	default:
+		return response, nil
+	}
+	model, ok := response.(*huma.ErrorModel)
+	if !ok || len(status) != 3 || status[0] != '4' || len(model.Errors) == 0 {
+		return response, nil
+	}
+	safe := *model
+	safe.Detail = "Invalid MusicBrainz settings request."
+	safe.Errors = nil
+	return &safe, nil
 }
 
 func HandlerWithSetup(setup *service.SetupService) http.Handler {

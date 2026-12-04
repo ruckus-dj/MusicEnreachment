@@ -1,5 +1,9 @@
 import { AppButton } from "../../components/AppButton";
 import { AppSwitch } from "../../components/AppSwitch";
+import {
+  MusicBrainzBasicAuthFields,
+  type MusicBrainzBasicAuthProps,
+} from "../setup/MusicBrainzBasicAuthFields";
 import { SettingsHelpDetails } from "./SettingsHelpDetails";
 
 const english = {
@@ -122,6 +126,7 @@ export interface SettingsProvidersSnapshot {
     checked?: boolean;
     checkDisabled?: boolean;
     dirty: boolean;
+    basicAuth?: MusicBrainzBasicAuthProps;
   };
   lrclib: {
     enabled: boolean;
@@ -352,6 +357,12 @@ export function SettingsProvidersSection({
               >
                 {copy.invalidBaseURL}
               </p>
+            )}
+            {musicBrainz.basicAuth && (
+              <MusicBrainzBasicAuthFields
+                locale={locale}
+                auth={musicBrainz.basicAuth}
+              />
             )}
             <AppSwitch
               label={copy.throttleMusicBrainz}

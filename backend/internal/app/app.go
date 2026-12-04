@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
 
@@ -16,10 +17,12 @@ import (
 	"github.com/google/uuid"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artistphoto"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -49,34 +52,19 @@ type riverAdmissionClient interface {
 
 type riverClientSlot struct{ riverAdmissionClient }
 
+func (slot *riverClientSlot) JobRetryTx(ctx context.Context, tx *sql.Tx, id int64) (*rivertype.JobRow, error) {
+	client, ok := slot.riverAdmissionClient.(persistence.RiverRetrier)
+	if !ok {
+		return nil, fmt.Errorf("transactional River retry is unavailable")
+	}
+	return client.JobRetryTx(ctx, tx, id)
+}
+
 type incomingMatchingReconcileDispatcher struct {
 	repository      *persistence.SourceInventoryRepository
 	matchingRuntime *persistence.SetupManagerRepository
 	river           persistence.RiverInserter
 	logger          *slog.Logger
-}
-
-type publicationReconciliationDispatcher struct {
-	repository *persistence.SetupManagerRepository
-	river      persistence.RiverInserter
-}
-
-type publicationSourceCleanupRequestDispatcher struct {
-	repository *persistence.SetupManagerRepository
-	river      persistence.RiverInserter
-}
-
-func (dispatcher publicationSourceCleanupRequestDispatcher) DispatchPendingPublicationSourceCleanupRequests(ctx context.Context) error {
-	_, err := dispatcher.repository.DispatchPendingPublicationSourceCleanupRequests(ctx, dispatcher.river)
-	return err
-}
-
-func (dispatcher publicationReconciliationDispatcher) DispatchPendingPublicationReconciliations(ctx context.Context) error {
-	_, err := dispatcher.repository.DispatchPendingPublicationReconciliations(ctx, dispatcher.river)
-	return errors.Join(err,
-		dispatcher.repository.RecoverAutomaticAlbumDiscography(ctx, dispatcher.river),
-		dispatcher.repository.RecoverAutomaticAlbumArtwork(ctx, dispatcher.river),
-	)
 }
 
 func (dispatcher incomingMatchingReconcileDispatcher) DispatchPendingMatchingReconciliations(ctx context.Context) error {
@@ -91,9 +79,9 @@ func (dispatcher incomingMatchingReconcileDispatcher) DispatchPendingMatchingRec
 	return dispatcher.repository.DispatchPendingMatchingReconciliations(ctx, dispatcher.river, dispatcher.logger)
 }
 
-// Startup does not wait for a queued installation: River hasn't started
-// yet. The periodic dispatchers retry the unchanged, durable work. Do not mask
-// a database error if a joined result also contains an admission conflict.
+// Startup does not wait for a queued installation: River hasn't started yet.
+// Its terminal notification wakes the durable handoffs. Do not mask a database
+// error if a joined result also contains an admission conflict.
 func onlyDeferredByToolInstallation(err error) bool {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, cause := range joined.Unwrap() {
@@ -107,6 +95,15 @@ func onlyDeferredByToolInstallation(err error) bool {
 		return onlyDeferredByToolInstallation(cause)
 	}
 	return err == persistence.ErrToolInstallationActive
+}
+
+// A committed installation terminal event wakes deferred handoffs. A normal
+// reservation is not a broken LISTEN connection.
+func parkDuringToolInstallation(err error) error {
+	if onlyDeferredByToolInstallation(err) {
+		return nil
+	}
+	return err
 }
 
 func (dispatcher incomingMatchingReconcileDispatcher) dispatchNew(ctx context.Context) error {
@@ -204,6 +201,10 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return fmt.Errorf("read background load limits: %w", err)
 	}
+	musicBrainzTarget, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return fmt.Errorf("read MusicBrainz target: %w", err)
+	}
 	tools.SetHeavySubprocessLimit(load.SubprocessLimit)
 	sourceFileConcurrency, concurrencyClamped, err := registry.LoadSourceFileConcurrency(ctx)
 	if err != nil {
@@ -247,7 +248,6 @@ func Run(ctx context.Context, config Config) error {
 		registry, registry, platform, riverSlot,
 	)
 	operationService, apiOperations, riverSlot := newOperationServices(setupManagerRepository, riverSlot, sourceAnalysis)
-	operationService.SetPendingDispatcher(sourceAnalysis)
 	genreCatalog.WithOperations(operationService)
 	providerFetch := service.NewProviderFetchService(registry, providerFactory, persistence.NewProviderCacheRepository(db)).WithDurableOperations(setupManagerRepository, riverSlot)
 	matchingReconcileDispatcher := incomingMatchingReconcileDispatcher{
@@ -263,23 +263,15 @@ func Run(ctx context.Context, config Config) error {
 		sourceInventory,
 	)
 	incomingMatchingReconcileWorker := jobs.NewIncomingMatchingReconcileWorker(sourceInventory, incomingMatchingReconciliation)
-	incomingMatchingReconcileDispatchWorker := jobs.NewIncomingMatchingReconcileDispatchWorker(matchingReconcileDispatcher)
-	sourceAnalysisPendingDispatchWorker := jobs.NewSourceAnalysisPendingDispatchWorker(sourceAnalysis).
-		WithTerminalScanRecovery(setupManagerRepository)
 	providerFetchWorker := jobs.NewProviderFetchWorker(providerFetch, operationService)
 	genreCatalogWorker := jobs.NewGenreCatalogWorker(genreCatalog)
-	genreCatalogRefreshDispatchWorker := jobs.NewGenreCatalogRefreshDispatchWorker(genreCatalog)
 	matchingEvaluation := service.NewMatchingEvaluationService(incomingGroups, persistence.NewIncomingGroupingRepository(db), persistence.NewProviderCacheRepository(db), persistence.NewIncomingMatchCandidateRepository(db), registry)
-	artistMatchingReviewRefresh := service.NewArtistMatchingReviewRefreshDetector(setupManagerRepository, matchingEvaluation, setupManagerRepository).
-		WithArtistRetrieval(providerFetch).WithWorkAdmission(setupManagerRepository.RunInlineWork)
-	artistMatchingReviewRefreshWorker := jobs.NewArtistMatchingReviewRefreshWorker(artistMatchingReviewRefresh)
 	matchingReview := service.NewMatchingReviewService(persistence.NewIncomingMatchCandidateRepository(db))
 	matchingWrites := persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(riverSlot)
 	matchingManual := service.NewMatchingManualService(matchingWrites)
 	matchingLocal := service.NewMatchingLocalService(matchingWrites)
 	libraryRepository := persistence.NewLibraryRepository(db).WithArtistPhotoJobs(riverSlot)
 	coverDerivatives := service.NewPublicationCoverDerivatives(libraryRepository)
-	libraryArtworkScheduler := service.NewLibraryArtworkScheduler(libraryRepository)
 	localProviderCatalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
 	libraryCatalog := service.NewLibraryCatalog(libraryRepository)
 	appleMusic := applemusic.NewClient(nil)
@@ -341,7 +333,7 @@ func Run(ctx context.Context, config Config) error {
 	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(persistence.NewMatchingLocalCatalogRepository(db))
 	incomingMatchingReconciliation.WithLocalFallback(localRecheckRepository, localFallbackCatalog)
 	localRecheck := service.NewMatchingLocalRecheckService(localRecheckRepository, providerFetch).WithPublicationAdmission(libraryPublications, riverSlot)
-	localRecheckWorker := jobs.NewMatchingLocalRecheckWorker(localRecheck)
+	localRecheckWorker := jobs.NewMatchingLocalRecheckDueWorker(localRecheck)
 	publicationBootUUID, err := uuid.NewRandom()
 	if err != nil {
 		return fmt.Errorf("create publication boot identity: %w", err)
@@ -366,12 +358,11 @@ func Run(ctx context.Context, config Config) error {
 	publicationReconciliationWorker := jobs.NewPublicationReconciliationWorker(setupManagerRepository, libraryPublications, operationService)
 	publicationAutoAlbumWorker := jobs.NewPublicationAutoAlbumWorker(setupManagerRepository, libraryPublications)
 	publicationAutoAlbumWorker.SetIncomingGroupsRefresher(incomingGroups)
-	publicationAutoAlbumWorker.SetDiscographyDeferrer(providerFetch)
 	publicationAutoAlbumWorker.SetArtworkDeferrer(setupManagerRepository, riverSlot)
-	publicationReconciliationDispatcher := publicationReconciliationDispatcher{repository: setupManagerRepository, river: riverSlot}
-	publicationReconciliationDispatchWorker := jobs.NewPublicationReconciliationDispatchWorker(publicationReconciliationDispatcher)
-	publicationSourceCleanupRequestDispatcher := publicationSourceCleanupRequestDispatcher{repository: setupManagerRepository, river: riverSlot}
-	publicationSourceCleanupDispatchWorker := jobs.NewPublicationSourceCleanupDispatchWorker(publicationSourceCleanupRequestDispatcher)
+	publicationSourceCleanupRequestWorker := jobs.NewPublicationSourceCleanupRequestWorker(
+		func(ctx context.Context, originID uuid.UUID) (persistence.PublicationSourceCleanupAdmissionResult, error) {
+			return setupManagerRepository.ConsumePublicationSourceCleanupRequest(ctx, originID, riverSlot)
+		})
 	artifactCleanup := service.NewSourceAnalysisArtifactCleanup(setupManagerRepository, riverSlot)
 	artifactCleanupDrain := service.NewSourceAnalysisArtifactCleanupDrain(artifactCleanup, setupManagerRepository)
 	sourceCleanupRetries := service.NewSourceCleanupRetries(setupManagerRepository, riverSlot)
@@ -386,7 +377,6 @@ func Run(ctx context.Context, config Config) error {
 	moveWorker := jobs.NewMoveWorker(setupManagerRepository, operationService, registry, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	}, tools.NewLifecycle(nil))
-	moveWorker.SetPendingDispatcher(sourceAnalysis)
 	installWorker.SetMoveWorker(moveWorker)
 	sourceRoots := service.NewSourceRoots(sourceInventory, registry)
 	scanWorker := jobs.NewSourceScanWorker(
@@ -400,15 +390,10 @@ func Run(ctx context.Context, config Config) error {
 	analysisWorker.WithInputPreparer(service.NewSourceAnalysisInputPreparer(
 		sourceInventory, persistence.NewSourceAnalysisArtifactRepository(db), registry, nil, nil,
 	))
-	analysisWorker.SetPendingDispatcher(sourceAnalysis)
 	artifactCleanupWorker := jobs.NewSourceAnalysisArtifactCleanupWorker(setupManagerRepository, operationService)
-	libraryArtistArtworkWorker := jobs.NewLibraryArtistArtworkWorker(
-		libraryRepository, providerFetch, releaseArtworkScheduler,
-	)
 	libraryArtistPhotoWorker := jobs.NewLibraryArtistPhotoWorker(libraryRepository, libraryArtistPhotos)
 	libraryEditionArtworkWorker := jobs.NewLibraryEditionArtworkWorker(providerArtwork)
 	libraryEditionArtworkWorker.SetPublicationArtworkCompleter(setupManagerRepository, riverSlot)
-	libraryArtworkDispatchWorker := jobs.NewLibraryArtworkDispatchWorker(libraryArtworkScheduler)
 
 	registerWorkers := func(workers *river.Workers) {
 		if !platform.Diagnostic && platform.Platform.Supported() {
@@ -423,43 +408,56 @@ func Run(ctx context.Context, config Config) error {
 		registerPublicationSourceCleanupWorkers(workers, publicationSourceCleanupWorkers)
 		river.AddWorker(workers, providerFetchWorker)
 		river.AddWorker(workers, publicationAutoAlbumWorker)
-		river.AddWorker(workers, jobs.NewPublicationAlbumDiscographyWorker(providerFetch))
+		river.AddWorker(workers, jobs.NewAutomaticAlbumPositionWorker(libraryPublications, setupManagerRepository, incomingGroups))
 		river.AddWorker(workers, genreCatalogWorker)
-		river.AddWorker(workers, genreCatalogRefreshDispatchWorker)
 		river.AddWorker(workers, matchingEvaluationWorker)
 		river.AddWorker(workers, matchingApplyWorker)
-		river.AddWorker(workers, artistMatchingReviewRefreshWorker)
 		river.AddWorker(workers, localRecheckWorker)
 		river.AddWorker(workers, jobs.NewMatchingLocalRecheckFetchWorker(localRecheck))
 		river.AddWorker(workers, jobs.NewMatchingLocalRecheckSettlementWorker(localRecheck))
+		river.AddWorker(workers, jobs.NewMatchingRecheckMovedFinalizeWorker(libraryPublications))
 		river.AddWorker(workers, publicationWorker)
 		river.AddWorker(workers, publicationAssetWorker)
+		river.AddWorker(workers, jobs.NewAutomaticAlbumLyricsWorker(publicationAssets, setupManagerRepository))
 		river.AddWorker(workers, publicationLyricsPreparationWorker)
 		registerLibraryDeletionWorker(workers, libraryDeletionWorker)
 		river.AddWorker(workers, obsoleteOutputCleanupWorker)
 		river.AddWorker(workers, publicationReconciliationWorker)
-		river.AddWorker(workers, publicationReconciliationDispatchWorker)
-		river.AddWorker(workers, publicationSourceCleanupDispatchWorker)
+		river.AddWorker(workers, publicationSourceCleanupRequestWorker)
 		river.AddWorker(workers, incomingMatchingReconcileWorker)
-		river.AddWorker(workers, incomingMatchingReconcileDispatchWorker)
-		river.AddWorker(workers, sourceAnalysisPendingDispatchWorker)
-		river.AddWorker(workers, libraryArtistArtworkWorker)
+		river.AddWorker(workers, jobs.NewSourceAnalysisRootWakeWorker(sourceAnalysis, setupManagerRepository))
 		river.AddWorker(workers, libraryArtistPhotoWorker)
 		river.AddWorker(workers, libraryEditionArtworkWorker)
-		river.AddWorker(workers, libraryArtworkDispatchWorker)
-		river.AddWorker(workers, jobs.NewCleanupWorker(setupManagerRepository))
 	}
 	queueLimits := jobs.NewQueueWorkerLimits(jobs.WorkerCapacity{
-		SourceAnalysis:        sourceFileConcurrency,
-		MusicBrainzSelfHosted: load.MusicBrainzSelfHostedConcurrency,
-		QueueWorkers:          load.QueueWorkers,
+		SourceAnalysis:            sourceFileConcurrency,
+		MusicBrainzSelfHosted:     load.MusicBrainzSelfHostedConcurrency,
+		MusicBrainzUsesSelfHosted: usesSelfHostedMusicBrainz(musicBrainzTarget.Mode, musicBrainzTarget.BaseURL),
+		QueueWorkers:              load.QueueWorkers,
 	})
 	operationsPipeline := service.NewOperationsPipeline(
 		setupManagerRepository, sourceInventory, queueLimits, tools.HeavySubprocessUsage,
-	).WithCoordinatorPools(groupingPool.PipelinePools)
+	).WithCoordinatorPools(func() []service.PipelinePool {
+		pools := providerTransportPipelinePools()
+		for _, pool := range groupingPool.PipelinePools() {
+			if pool.Name == "incoming-grouping" {
+				pools = append(pools, pool)
+			}
+		}
+		return pools
+	})
+	for _, setObserver := range []func(func()){
+		applemusic.SetRequestPoolObserver, coverart.SetRequestPoolObserver, artistphoto.SetRequestPoolObserver,
+	} {
+		setObserver(operationsPipeline.Notify)
+		defer setObserver(nil)
+	}
 	groupingPool.SetPipelineNotifier(operationsPipeline.Notify)
 	defer jobs.WireOperationsPipeline(operationsPipeline, queueLimits, incomingGroups)()
 	registry.WithConcurrencyObserver(queueLimits.SetSourceAnalysis)
+	registry.SetMusicBrainzTargetObserver(func(mode, baseURL string) {
+		queueLimits.SetMusicBrainzSelfHosted(usesSelfHostedMusicBrainz(mode, baseURL))
+	})
 	registry.SetBackgroundLoadObserver(func(next settings.BackgroundLoadSettings) {
 		tools.SetHeavySubprocessLimit(next.SubprocessLimit)
 		selfHostedPool.SetLimit(next.MusicBrainzSelfHostedConcurrency)
@@ -467,15 +465,6 @@ func Run(ctx context.Context, config Config) error {
 	})
 	riverClient, riverListenerPool, err := jobs.PrepareWithWorkerLimits(
 		ctx, config.DatabaseURL, sqldb, registerWorkers, queueLimits,
-		jobs.NewCleanupPeriodicJob(),
-		jobs.NewIncomingMatchingReconcileDispatchPeriodicJob(),
-		jobs.NewSourceAnalysisPendingDispatchPeriodicJob(),
-		jobs.NewPublicationReconciliationDispatchPeriodicJob(),
-		jobs.NewPublicationSourceCleanupDispatchPeriodicJob(),
-		jobs.NewGenreCatalogRefreshPeriodicJob(),
-		jobs.NewArtistMatchingReviewRefreshPeriodicJob(),
-		jobs.NewMatchingLocalRecheckPeriodicJob(),
-		jobs.NewLibraryArtworkDispatchPeriodicJob(),
 	)
 	if err != nil {
 		return err
@@ -487,6 +476,9 @@ func Run(ctx context.Context, config Config) error {
 		return fmt.Errorf("recover incoming groups: %w", err)
 	}
 	if err := jobs.InstallPipelineChangeTrigger(ctx, sqldb); err != nil {
+		return err
+	}
+	if err := jobs.InstallRiverTerminalTrigger(ctx, sqldb); err != nil {
 		return err
 	}
 	dataChanges := service.NewDataChanges()
@@ -506,8 +498,8 @@ func Run(ctx context.Context, config Config) error {
 	workEnqueuer := persistence.NewWorkEnqueuer(sqldb, riverClient)
 	riverSlot.riverAdmissionClient = workEnqueuer
 	setupManagerRepository.SetRiverInserter(workEnqueuer)
+	sourceInventory.SetRiverInserter(workEnqueuer)
 	scanWorker.SetAnalysisBatchInserter(workEnqueuer)
-	libraryArtworkScheduler.SetInserter(workEnqueuer)
 	if err := setupManagerRepository.RecoverMatchingRuntime(ctx, riverSlot); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("recover matching runtime: %w", err)
 	}
@@ -515,22 +507,60 @@ func Run(ctx context.Context, config Config) error {
 		setupManagerRepository.RiverJobLiveness, registry); err != nil {
 		return fmt.Errorf("reconcile interrupted operations: %w", err)
 	}
-	if err := genreCatalog.DispatchDueRefresh(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
-		return fmt.Errorf("recover genre catalog refresh: %w", err)
+	if err := setupManagerRepository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
+		logger.WarnContext(ctx, "clean up old operations at startup", "error", err)
 	}
-	if err := sourceAnalysis.DispatchPending(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
+	if err := setupManagerRepository.RunInlineWork(ctx, sourceAnalysis.DispatchPending); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("dispatch pending source analysis: %w", err)
-	}
-	if _, err := sourceInventory.EnsureStartupIncomingMatchingReconciliation(ctx); err != nil {
-		return fmt.Errorf("ensure startup incoming matching reconciliation: %w", err)
 	}
 	if err := matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
 		return fmt.Errorf("dispatch pending incoming matching reconciliations: %w", err)
 	}
-	if err := publicationReconciliationDispatcher.DispatchPendingPublicationReconciliations(ctx); err != nil && !onlyDeferredByToolInstallation(err) {
-		return fmt.Errorf("dispatch pending publication reconciliations: %w", err)
+	if err := publicationExecutor.SweepPublicationStaging(ctx); err != nil {
+		logger.WarnContext(ctx, "recover publication staging at startup", "error", err)
 	}
-
+	if _, err := artifactCleanupDrain.RecoverAtStartup(ctx); err != nil {
+		logger.WarnContext(ctx, "recover staged analysis artifacts at startup", "error", err)
+	}
+	catchUpSourceCleanup := func(ctx context.Context) error {
+		for {
+			more, err := setupManagerRepository.CatchUpPublicationSourceCleanupAfterAnalysis(ctx, riverSlot)
+			if err != nil || !more {
+				return err
+			}
+		}
+	}
+	catchUpLocalRechecks := func(ctx context.Context) error {
+		const pageSize = 128
+		for {
+			count, err := localRecheckRepository.RecoverMatchingLocalRecheckTerminals(ctx, pageSize)
+			if err != nil {
+				return err
+			}
+			if count < pageSize {
+				break
+			}
+		}
+		for {
+			count, err := localRecheckRepository.CatchUpMatchingLocalRecheckDueJobs(ctx, pageSize)
+			if err != nil || count < pageSize {
+				return err
+			}
+		}
+	}
+	catchUpTerminalHandoffs := func(ctx context.Context) error {
+		_, reconcileErr := setupManagerRepository.DispatchPendingPublicationReconciliations(ctx, riverSlot)
+		return parkDuringToolInstallation(errors.Join(setupManagerRepository.RecoverTerminalSourceScanHandoffs(ctx),
+			sourceInventory.RecoverTerminalSourceAnalysisDeliveries(ctx),
+			catchUpSourceCleanup(ctx),
+			setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequests(ctx, riverSlot),
+			setupManagerRepository.RecoverTerminalAutomaticAlbumPlanners(ctx),
+			setupManagerRepository.RecoverTerminalAutomaticAlbumChildren(ctx),
+			setupManagerRepository.RecoverAutomaticAlbumArtwork(ctx, riverSlot),
+			setupManagerRepository.RecoverTerminalPublications(ctx),
+			matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx),
+			catchUpLocalRechecks(ctx), reconcileErr))
+	}
 	handoffContext, stopHandoff := context.WithCancel(ctx)
 	handoffDone := make(chan struct{})
 	defer func() {
@@ -547,6 +577,100 @@ func Run(ctx context.Context, config Config) error {
 			logger,
 		)
 	}()
+	terminalDone := make(chan struct{})
+	defer func() {
+		stopHandoff()
+		<-terminalDone
+	}()
+	go func() {
+		defer close(terminalDone)
+		jobs.RunRiverTerminalListener(
+			handoffContext, riverListenerPool.Config().ConnConfig,
+			func(ctx context.Context, jobID int64) error {
+				var kind string
+				var toolInstall bool
+				err := sqldb.QueryRowContext(ctx, `SELECT kind,'melotrove-tool-installation'=ANY(tags)
+					FROM river_job WHERE id=$1 AND state IN ('completed','cancelled','discarded')`, jobID).Scan(&kind, &toolInstall)
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("read committed terminal job: %w", err)
+				}
+				if toolInstall {
+					return catchUpTerminalHandoffs(ctx)
+				}
+				switch kind {
+				case service.SourceScanJobKind:
+					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalSourceScanJob(ctx, jobID))
+				case persistence.SourceAnalysisJobKind:
+					if err := sourceInventory.RecoverTerminalSourceAnalysis(ctx, jobID); err != nil {
+						return parkDuringToolInstallation(err)
+					}
+					return parkDuringToolInstallation(setupManagerRepository.ResumePublicationSourceCleanupAfterAnalysis(ctx, jobID, riverSlot))
+				case (persistence.PublicationAutoAlbumArgs{}).Kind():
+					return setupManagerRepository.RecoverTerminalAutomaticAlbumPlanner(ctx, jobID)
+				case (persistence.AutomaticAlbumLyricsArgs{}).Kind(), (persistence.AutomaticAlbumPositionArgs{}).Kind():
+					return setupManagerRepository.RecoverTerminalAutomaticAlbumChild(ctx, jobID)
+				case (persistence.LibraryEditionArtworkArgs{}).Kind():
+					return parkDuringToolInstallation(setupManagerRepository.RecoverAutomaticAlbumArtworkJob(ctx, jobID, riverSlot))
+				case persistence.PublicationReconciliationOperationKind:
+					_, err := setupManagerRepository.RecoverTerminalPublicationReconciliationJob(ctx, jobID, riverSlot)
+					return parkDuringToolInstallation(err)
+				case (persistence.PublicationSourceCleanupRequestArgs{}).Kind():
+					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequest(ctx, jobID, riverSlot))
+				case persistence.IncomingMatchingReconcileJobKind:
+					return parkDuringToolInstallation(sourceInventory.RecoverMatchingReconciliationForTerminalJob(ctx, riverSlot, jobID))
+				case (persistence.MatchingEvaluationWakeArgs{}).Kind():
+					return parkDuringToolInstallation(setupManagerRepository.RecoverMatchingRuntimeForTerminalJob(ctx, riverSlot, jobID))
+				case persistence.MatchingApplyOperationKind:
+					return parkDuringToolInstallation(setupManagerRepository.RecoverMatchingApplyForTerminalJob(ctx, riverSlot, jobID))
+				case persistence.MatchingLocalRecheckDueJobKind, persistence.MatchingLocalRecheckFetchJobKind, persistence.MatchingLocalRecheckSettlementJobKind:
+					_, err := localRecheckRepository.RecoverMatchingLocalRecheckForTerminalJob(ctx, jobID)
+					return parkDuringToolInstallation(err)
+				default:
+					return setupManagerRepository.RecoverTerminalPublicationJob(ctx, jobID)
+				}
+			},
+			catchUpTerminalHandoffs,
+			logger,
+		)
+	}()
+	publicationCleanupHoldDone := make(chan struct{})
+	defer func() {
+		stopHandoff()
+		<-publicationCleanupHoldDone
+	}()
+	go func() {
+		defer close(publicationCleanupHoldDone)
+		jobs.RunPublicationCleanupHoldListener(handoffContext, riverListenerPool.Config().ConnConfig,
+			func(ctx context.Context, origin, location, work uuid.UUID) error {
+				return setupManagerRepository.WakePublicationCleanupHold(ctx, origin, location, work, riverSlot)
+			},
+			func(ctx context.Context) error {
+				return setupManagerRepository.CatchUpPublicationCleanupHoldWaits(ctx, riverSlot)
+			}, logger)
+	}()
+	publicationReconciliationDone := make(chan struct{})
+	defer func() {
+		stopHandoff()
+		<-publicationReconciliationDone
+	}()
+	go func() {
+		defer close(publicationReconciliationDone)
+		jobs.RunPublicationReconciliationListener(
+			handoffContext, riverListenerPool.Config().ConnConfig,
+			func(ctx context.Context, epoch, position uuid.UUID) error {
+				_, err := setupManagerRepository.DispatchPublicationReconciliationPosition(ctx, epoch, position, riverSlot)
+				return parkDuringToolInstallation(err)
+			},
+			func(ctx context.Context) error {
+				_, err := setupManagerRepository.DispatchPendingPublicationReconciliations(ctx, riverSlot)
+				return parkDuringToolInstallation(err)
+			},
+			logger,
+		)
+	}()
 	if err := riverClient.Start(ctx); err != nil {
 		return fmt.Errorf("start River: %w", err)
 	}
@@ -557,49 +681,15 @@ func Run(ctx context.Context, config Config) error {
 		_ = riverClient.Stop(shutdown)
 	}()
 	defer jobs.StartQueueWorkerWakeups(ctx, riverClient, queueLimits, logger)()
-	// Eligible staged artifacts are drained through the same fenced cleanup
-	// deliveries as the explicit endpoint. One bounded batch is admitted at
-	// startup and after each interval; failures are logged so maintenance can
-	// never prevent the server from serving, and a backlog is retried on the
-	// next tick.
-	artifactCleanupMaintenanceContext, stopArtifactCleanupMaintenance := context.WithCancel(ctx)
-	artifactCleanupMaintenanceDone := make(chan struct{})
-	defer func() {
-		stopArtifactCleanupMaintenance()
-		<-artifactCleanupMaintenanceDone
-	}()
-	go func() {
-		defer close(artifactCleanupMaintenanceDone)
-		ticker := time.NewTicker(service.SourceAnalysisArtifactCleanupDrainInterval)
-		defer ticker.Stop()
-		for {
-			if err := publicationExecutor.SweepPublicationStaging(artifactCleanupMaintenanceContext); err != nil {
-				if artifactCleanupMaintenanceContext.Err() == nil {
-					logger.Warn("sweep publication staging", "error", err)
-				}
-			}
-			admitted, err := artifactCleanupDrain.Drain(artifactCleanupMaintenanceContext)
-			if err != nil {
-				if artifactCleanupMaintenanceContext.Err() == nil {
-					logger.Warn("drain eligible staged analysis artifacts", "error", err)
-				}
-			} else if admitted > 0 {
-				logger.Info("admitted staged analysis artifact cleanup", "artifacts", admitted)
-			}
-			select {
-			case <-artifactCleanupMaintenanceContext.Done():
-				return
-			case <-ticker.C:
-			}
-		}
-	}()
 	toolCatalog := service.NewCatalogService(catalog, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	})
 	installOperations := service.NewInstallOperations(setupManagerRepository, catalog, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	}, workEnqueuer, registry)
-	installations := service.NewInstallations(persistence.NewToolInstallationRepository(db), platform.Platform, registry, tools.NewLifecycle(nil), registry)
+	installationRepository := persistence.NewToolInstallationRepository(db)
+	installationRepository.SetRiverInserter(workEnqueuer)
+	installations := service.NewInstallations(installationRepository, platform.Platform, registry, tools.NewLifecycle(nil), registry)
 	moveTools := service.NewMoveTools(setupManagerRepository, registry, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	}, workEnqueuer)
@@ -671,4 +761,31 @@ func Run(ctx context.Context, config Config) error {
 		return fmt.Errorf("serve HTTP: %w", serveErr)
 	}
 	return nil
+}
+
+func usesSelfHostedMusicBrainz(mode, baseURL string) bool {
+	if mode != "self-hosted" {
+		return false
+	}
+	endpoint, err := url.Parse(baseURL)
+	return err == nil && endpoint.Hostname() != "" && !musicbrainz.IsPublicHost(endpoint.Hostname())
+}
+
+func providerTransportPipelinePools() []service.PipelinePool {
+	sources := []struct {
+		name  string
+		usage func() (busy, limit, waiting int)
+	}{
+		{"provider-apple-music", applemusic.RequestPoolUsage},
+		{"provider-cover-art-archive", coverart.RequestPoolUsage},
+		{"provider-wikimedia", artistphoto.RequestPoolUsage},
+	}
+	pools := make([]service.PipelinePool, 0, len(sources))
+	for _, source := range sources {
+		busy, limit, waiting := source.usage()
+		pools = append(pools, service.PipelinePool{
+			Name: source.name, Busy: busy, Limit: limit, Ready: waiting,
+		})
+	}
+	return pools
 }

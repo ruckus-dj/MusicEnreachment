@@ -169,12 +169,7 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 		t.Fatalf("work before terminal-job recovery = %v, want %v", err, errScanBatchInsert)
 	}
 	setup.SetRiverInserter(client)
-	sourceAnalysis := service.NewSourceAnalysisOperations(
-		analysisDispatchRepository{SetupManagerRepository: setup, SourceInventoryRepository: inventory},
-		registry, registry, platform, client,
-	)
-	recovery := NewSourceAnalysisPendingDispatchWorker(sourceAnalysis).WithTerminalScanRecovery(setup)
-	if err := recovery.Work(ctx, nil); err != nil {
+	if err := setup.RecoverTerminalSourceScanJob(ctx, *interrupted.RiverJobID); err != nil {
 		t.Fatal(err)
 	}
 	if operation := readScanDispatchOperation(t, ctx, setup, interrupted.ID); operation.State != "running" {
@@ -183,7 +178,7 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded', finalized_at=now() WHERE id=?`, *interrupted.RiverJobID); err != nil {
 		t.Fatal(err)
 	}
-	if err := recovery.Work(ctx, nil); err != nil {
+	if err := setup.RecoverTerminalSourceScanJob(ctx, *interrupted.RiverJobID); err != nil {
 		t.Fatalf("recover discarded scan handoff: %v", err)
 	}
 	assertOperationStage(t, ctx, setup, interrupted.ID, "succeeded", scanSucceededStage)

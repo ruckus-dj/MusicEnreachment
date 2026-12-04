@@ -59,10 +59,9 @@ func CanonicalMusicBrainzArtistMBID(keys []string) string {
 	return mbid
 }
 
-// enqueueReleaseArtistPhotosTx admits jobs for eligible release artists before
-// the transaction exposing them commits. Recording-only credits do not add
-// artists to the library list.
-func enqueueReleaseArtistPhotosTx(ctx context.Context, tx bun.Tx, client RiverInserter, releaseID uuid.UUID) error {
+// enqueueLibraryReleaseArtworkTx admits the exact edition and visible release
+// artists in the transaction exposing them. It does not walk a discography.
+func enqueueLibraryReleaseArtworkTx(ctx context.Context, tx bun.Tx, client RiverInserter, releaseID uuid.UUID) error {
 	if client == nil {
 		return nil
 	}
@@ -94,5 +93,23 @@ func enqueueReleaseArtistPhotosTx(ctx context.Context, tx bun.Tx, client RiverIn
 			return fmt.Errorf("enqueue library artist photo for %s: %w", artist.ID, err)
 		}
 	}
-	return nil
+	edition, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, false)
+	if err != nil || !linked {
+		return err
+	}
+	mbid, err := canonicalCoverArtArchiveMBID(edition)
+	if err != nil {
+		return err
+	}
+	var ready bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM cover_art_archive_release
+		WHERE release_mbid=? AND front_status IN ('present', 'absent') AND gallery_status='complete'
+	)`, mbid).Scan(ctx, &ready); err != nil {
+		return fmt.Errorf("read edition artwork readiness: %w", err)
+	}
+	if !ready {
+		_, err = insertReleaseArtworkJobTx(ctx, tx, client, LibraryEditionArtworkArgs{ReleaseMBID: mbid}, ReleaseArtworkInsertOpts(4))
+	}
+	return err
 }

@@ -21,6 +21,48 @@ type matchingWorkerTestRepository struct {
 	consume                  bool
 }
 
+type matchingReleaseTestRepository struct {
+	*matchingWorkerTestRepository
+	released bool
+	err      error
+	calls    int
+}
+
+func (r *matchingReleaseTestRepository) ReleaseMatchingDeliveryClaim(_ context.Context, id uuid.UUID, attempt int, jobID int64, claim persistence.MatchingDeliveryClaim) (bool, error) {
+	r.calls++
+	if id != r.operation.ID || attempt != r.operation.Attempt || jobID != *r.operation.RiverJobID || claim.ExecutionEpoch != 7 {
+		return false, errors.New("incorrect delivery fence")
+	}
+	return r.released, r.err
+}
+
+func TestMatchingWorkerDirtyGroupingReleasesBeforeSnooze(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		released bool
+		err      error
+		snooze   bool
+	}{
+		{name: "released", released: true, snooze: true},
+		{name: "stale claim"},
+		{name: "release failed", err: errors.New("database unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := matchingWorkerTestOperation()
+			repo := &matchingReleaseTestRepository{matchingWorkerTestRepository: &matchingWorkerTestRepository{operation: op}, released: tc.released, err: tc.err}
+			worker := NewMatchingEvaluationWorker(repo, nil, nil)
+			err := worker.snoozeDirtyGrouping(context.Background(), op, persistence.MatchingDeliveryClaim{ExecutionEpoch: 7}, *op.RiverJobID)
+			var snooze *river.JobSnoozeError
+			if errors.As(err, &snooze) != tc.snooze || tc.err != nil && !errors.Is(err, tc.err) || tc.err == nil && !tc.snooze && err != nil {
+				t.Fatalf("release result: %v", err)
+			}
+			if repo.calls != 1 || repo.failCalls != 0 || repo.consumeCalls != 0 {
+				t.Fatalf("release=%d fail=%d consume=%d", repo.calls, repo.failCalls, repo.consumeCalls)
+			}
+		})
+	}
+}
+
 func (r *matchingWorkerTestRepository) GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error) {
 	return r.operation, nil
 }

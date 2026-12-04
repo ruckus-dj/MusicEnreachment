@@ -110,6 +110,108 @@ func (fixture *libraryArtworkProviderFixture) EnsureGallery(_ context.Context, m
 	return fixture.err
 }
 
+type artworkAlbumCompleterFunc func(context.Context, int64, string) error
+
+type artworkFailureFixture struct {
+	calls int
+}
+
+func (*artworkFailureFixture) CompleteAutomaticAlbumArtwork(context.Context, persistence.AutomaticAlbumJobExecution, string, persistence.RiverInserter) error {
+	return nil
+}
+
+func (fixture *artworkFailureFixture) FailAutomaticAlbumArtwork(context.Context, persistence.AutomaticAlbumJobExecution, string) error {
+	fixture.calls++
+	return nil
+}
+
+type artworkFailureProvider struct {
+	front, gallery error
+}
+
+func (fixture artworkFailureProvider) EnsureFront(context.Context, string) error {
+	return fixture.front
+}
+func (fixture artworkFailureProvider) EnsureGallery(context.Context, string) error {
+	return fixture.gallery
+}
+
+func TestLibraryEditionArtworkWorkerSettlesOnlyExhaustedFrontFailure(t *testing.T) {
+	failure := errors.New("failure")
+	for _, tc := range []struct {
+		name           string
+		front, gallery error
+		attempt, want  int
+	}{
+		{name: "front retry", front: failure, attempt: 1},
+		{name: "front exhausted", front: failure, attempt: 2, want: 1},
+		{name: "gallery exhausted", gallery: failure, attempt: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := NewLibraryEditionArtworkWorker(artworkFailureProvider{front: tc.front, gallery: tc.gallery})
+			settler := &artworkFailureFixture{}
+			worker.SetPublicationArtworkCompleter(settler, nil)
+			job := &river.Job[service.LibraryEditionArtworkArgs]{
+				JobRow: &rivertype.JobRow{ID: 1, Attempt: tc.attempt, MaxAttempts: 2},
+				Args:   service.LibraryEditionArtworkArgs{ReleaseMBID: uuid.NewString()},
+			}
+			if err := worker.Work(t.Context(), job); !errors.Is(err, failure) {
+				t.Fatalf("error = %v, want failure", err)
+			}
+			if settler.calls != tc.want {
+				t.Fatalf("failure settlements = %d, want %d", settler.calls, tc.want)
+			}
+		})
+	}
+}
+
+func (fn artworkAlbumCompleterFunc) CompleteAutomaticAlbumArtwork(ctx context.Context, execution persistence.AutomaticAlbumJobExecution, mbid string, _ persistence.RiverInserter) error {
+	return fn(ctx, execution.ID, mbid)
+}
+
+func TestLibraryEditionArtworkWorkerReleasesAlbumBeforeGallery(t *testing.T) {
+	edition := uuid.NewString()
+	artwork := &libraryArtworkProviderFixture{}
+	worker := NewLibraryEditionArtworkWorker(artwork)
+	handoffErr := errors.New("publication handoff failed")
+	worker.SetPublicationArtworkCompleter(artworkAlbumCompleterFunc(func(_ context.Context, id int64, mbid string) error {
+		if id != 3 || mbid != edition || len(artwork.front) != 1 || len(artwork.gallery) != 0 {
+			t.Fatalf("handoff did not follow only the front: id=%d mbid=%s artwork=%+v", id, mbid, artwork)
+		}
+		return handoffErr
+	}), nil)
+	job := &river.Job[service.LibraryEditionArtworkArgs]{
+		JobRow: &rivertype.JobRow{ID: 3},
+		Args:   service.LibraryEditionArtworkArgs{ReleaseMBID: edition},
+	}
+	if err := worker.Work(t.Context(), job); !errors.Is(err, handoffErr) {
+		t.Fatalf("worker error = %v; want handoff error", err)
+	}
+	if len(artwork.gallery) != 1 || artwork.gallery[0] != edition {
+		t.Fatalf("album handoff failure suppressed gallery: %v", artwork.gallery)
+	}
+}
+
+func TestLibraryEditionArtworkWorkerSnoozesFinalHandoffFailure(t *testing.T) {
+	handoffErr := errors.New("handoff")
+	worker := NewLibraryEditionArtworkWorker(&libraryArtworkProviderFixture{})
+	worker.SetPublicationArtworkCompleter(artworkAlbumCompleterFunc(func(context.Context, int64, string) error {
+		return handoffErr
+	}), nil)
+	job := &river.Job[service.LibraryEditionArtworkArgs]{
+		JobRow: &rivertype.JobRow{ID: 1, Attempt: 2, MaxAttempts: 2},
+		Args:   service.LibraryEditionArtworkArgs{ReleaseMBID: uuid.NewString()},
+	}
+	var snooze *river.JobSnoozeError
+	if err := worker.Work(t.Context(), job); !errors.As(err, &snooze) {
+		t.Fatalf("final handoff error = %v; want snooze", err)
+	}
+	job.Attempt--
+	if err := worker.Work(t.Context(), job); !errors.Is(err, handoffErr) {
+		t.Fatalf("retryable handoff error = %v; want original error", err)
+	}
+}
+
 func visibleArtworkArtist(id uuid.UUID, mbid string) *persistence.LibraryCatalogArtist {
 	return &persistence.LibraryCatalogArtist{
 		ID: id,

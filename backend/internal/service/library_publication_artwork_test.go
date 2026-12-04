@@ -304,7 +304,8 @@ func TestAdmitAutomaticAlbumPropagatesPendingArtwork(t *testing.T) {
 	edition := uuid.New()
 	repository.snapshot.ArtworkEditionMBID = edition
 	artwork := &artworkPreparationFixture{err: &PublicationAlbumArtworkRequiredError{ReleaseMBID: edition.String()}}
-	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
+	prerequisites := &automaticAlbumPrerequisiteFixture{}
+	service := newLibraryPublications(&automaticAlbumAdmissionRepository{repository, prerequisites}, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
 	err := service.AdmitAutomaticAlbum(context.Background(), request)
 	var pending *PublicationAlbumArtworkRequiredError
 	if !errors.As(err, &pending) || pending.ReleaseMBID != edition.String() {
@@ -313,11 +314,15 @@ func TestAdmitAutomaticAlbumPropagatesPendingArtwork(t *testing.T) {
 	if artwork.calls != 1 {
 		t.Fatalf("automatic album artwork calls = %d", artwork.calls)
 	}
+	if prerequisites.begins != 1 || prerequisites.marks != 0 || repository.manualCalls != 0 {
+		t.Fatalf("pending artwork: begins=%d marks=%d admissions=%d", prerequisites.begins, prerequisites.marks, repository.manualCalls)
+	}
 }
 
 func TestAdmitAutomaticAlbumReplansAfterArtworkEditionChanges(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
-	repository.snapshot.ArtworkEditionMBID = uuid.New()
+	edition := uuid.New()
+	repository.snapshot.ArtworkEditionMBID = edition
 	repository.snapshot.Sources[0].Selected = true
 	repository.snapshot.Sources[1].Selected = false
 	for index := range repository.snapshot.SourceAssociations {
@@ -329,10 +334,19 @@ func TestAdmitAutomaticAlbumReplansAfterArtworkEditionChanges(t *testing.T) {
 		Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: positionID, WorkIDs: []uuid.UUID{repository.snapshot.Sources[0].Input.WorkID}}},
 	}
 	artwork := &relinkingArtworkFixture{repository: repository, mbid: uuid.New()}
-	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).
+	prerequisites := &automaticAlbumPrerequisiteFixture{onMark: func(got uuid.UUID) error {
+		if got != repository.snapshot.ArtworkEditionMBID {
+			return persistence.ErrPublicationAlbumEditionChanged
+		}
+		return nil
+	}}
+	service := newLibraryPublications(&automaticAlbumAdmissionRepository{repository, prerequisites}, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).
 		WithPublicationArtwork(artwork)
 	if err := service.AdmitAutomaticAlbum(t.Context(), request); !errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
 		t.Fatalf("admission after relink = %v, want a fresh album plan", err)
+	}
+	if prerequisites.begins != 1 || prerequisites.marks != 1 || prerequisites.edition != edition || repository.manualCalls != 0 {
+		t.Fatalf("edition guard: prerequisites=%#v admissions=%d", prerequisites, repository.manualCalls)
 	}
 }
 
@@ -352,12 +366,16 @@ func TestAutomaticAlbumAdmissionUsesOnlySavedArtworkPath(t *testing.T) {
 	}
 	pending := &PublicationAlbumArtworkRequiredError{ReleaseMBID: uuid.NewString()}
 	artwork := &splitArtworkPreparationFixture{automaticErr: pending}
-	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
+	prerequisites := &automaticAlbumPrerequisiteFixture{}
+	service := newLibraryPublications(&automaticAlbumAdmissionRepository{repository, prerequisites}, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
 	if err := service.AdmitAutomaticAlbum(t.Context(), request); !errors.Is(err, pending) {
 		t.Fatalf("automatic preparation result = %v, want the cover handoff", err)
 	}
 	if artwork.automaticCalls != 1 || artwork.calls != 0 {
 		t.Fatalf("automatic/interactive artwork calls = %d/%d, want 1/0", artwork.automaticCalls, artwork.calls)
+	}
+	if prerequisites.begins != 1 || prerequisites.marks != 0 || repository.manualCalls != 0 {
+		t.Fatalf("pending artwork: begins=%d marks=%d admissions=%d", prerequisites.begins, prerequisites.marks, repository.manualCalls)
 	}
 }
 

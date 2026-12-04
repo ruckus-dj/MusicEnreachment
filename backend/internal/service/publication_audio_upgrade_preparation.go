@@ -76,15 +76,18 @@ func (preparation PublicationSimplePreparation) PrepareAudioUpgrade(
 	if input.Format == publication.AudioFormatM4A && sourceFacts.Lossless != nil && *sourceFacts.Lossless && sourceFacts.Codec != "alac" && preparation.FFprobePath == "" {
 		return PublicationSimplePreparationResult{}, errors.New("ALAC technical shape check requires pinned ffprobe")
 	}
-	inputDir, err := os.MkdirTemp(tempDir, ".new-audio-")
-	if err != nil {
-		return PublicationSimplePreparationResult{}, fmt.Errorf("create private audio-upgrade input directory: %w", err)
+	privateSource := newAudioPath
+	if !preparation.PrivateAudioInput {
+		inputDir, err := os.MkdirTemp(tempDir, ".new-audio-")
+		if err != nil {
+			return PublicationSimplePreparationResult{}, fmt.Errorf("create private audio-upgrade input directory: %w", err)
+		}
+		privateSource = filepath.Join(inputDir, "source."+string(sourceFacts.Container))
+		if err := copyCurrentPublication(newAudioPath, privateSource); err != nil {
+			return PublicationSimplePreparationResult{}, err
+		}
 	}
-	privateSource := filepath.Join(inputDir, "source."+string(sourceFacts.Container))
-	if err := copyCurrentPublication(newAudioPath, privateSource); err != nil {
-		return PublicationSimplePreparationResult{}, err
-	}
-	if err := buildSimpleAudioCandidate(ctx, preparation.Commands, preparation.FFmpegPath, input.Format, sourceFacts, privateSource, outputPath); err != nil {
+	if err := preparation.buildAudioCandidate(ctx, input.Format, sourceFacts, privateSource, outputPath); err != nil {
 		return PublicationSimplePreparationResult{}, fmt.Errorf("transform audio-upgrade candidate: %w", err)
 	}
 	if _, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(input.DesiredTags), nil); err != nil {

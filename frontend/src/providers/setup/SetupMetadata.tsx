@@ -91,20 +91,41 @@ export function SetupMetadataBinder({
   const [pending, setPending] = useState(false);
   const [verificationPending, setVerificationPending] = useState(false);
   const [keyPending, setKeyPending] = useState(false);
+  const configured = state.settings.musicbrainz_basic_auth_configured;
+  const [authEnabledDraft, setAuthEnabledDraft] = useState<
+    boolean | undefined
+  >();
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<SetupFeedback | null>(null);
   const submitting = useRef(false);
+  const draftIdentity = useRef<string | undefined>(undefined);
+  function rememberDraftIdentity() {
+    if (draftIdentity.current === undefined)
+      draftIdentity.current = state.musicbrainz_configuration_identity;
+  }
   const urlEdited = useRef(false);
   const alert = useRef<HTMLParagraphElement>(null);
   const changed =
     mode !== state.settings.musicbrainz_mode ||
     (mode === "self-hosted" ? baseURL : "") !==
       state.settings.musicbrainz_base_url;
+  const authEnabled = authEnabledDraft ?? (configured && !changed);
+  const authChanged =
+    mode === "self-hosted" &&
+    (authEnabled !== (configured && !changed) ||
+      username.length > 0 ||
+      password.length > 0);
+  const authIncomplete =
+    authEnabled &&
+    (username.length > 0 || password.length > 0 || !configured || changed) &&
+    (!username.trim() || !password);
   const verificationError =
     verificationFailure?.mode === mode &&
     verificationFailure.baseURL === (mode === "public" ? "" : baseURL)
       ? verificationFailure.feedback
       : null;
-  const providerBlocked = changed || verificationError !== null;
+  const providerBlocked = changed || authChanged || verificationError !== null;
   useSetupAlertFocus(alert, error);
   useEffect(() => {
     onConfigurationDirtyChange?.(providerBlocked);
@@ -129,9 +150,12 @@ export function SetupMetadataBinder({
   async function checkProvider(
     nextMode: UpdateMusicBrainzBodyMode,
     nextURL: string,
+    explicit = false,
   ) {
     if (disabled || submitting.current || keyPending) return;
+    if (explicit && nextMode === "self-hosted" && authIncomplete) return;
     let configurationSaved = false;
+    let conflict = false;
     const url = nextMode === "public" ? "" : nextURL;
     setVerificationPending(true);
     try {
@@ -141,22 +165,47 @@ export function SetupMetadataBinder({
         if (
           fresh.settings.musicbrainz_mode !== nextMode ||
           fresh.settings.musicbrainz_base_url !== url ||
+          (explicit && authChanged) ||
           !identity
         ) {
-          const saved = await saveSetupMusicbrainz({
+          const body = {
             mode: nextMode,
             base_url: url,
-          });
+            expected_configuration_identity:
+              draftIdentity.current ?? state.musicbrainz_configuration_identity,
+            ...(explicit && nextMode === "self-hosted" && authChanged
+              ? {
+                  basic_auth: authEnabled
+                    ? { username, password }
+                    : { clear: true },
+                }
+              : {}),
+          };
+          const saved = await saveSetupMusicbrainz(body);
+          if (saved.status === 409) conflict = true;
           if (saved.status !== 200) throw setupHttpError(saved);
           identity = saved.data.configuration_identity;
           configurationSaved = true;
+          draftIdentity.current = undefined;
+          if (explicit && authChanged) {
+            setUsername("");
+            setPassword("");
+            setAuthEnabledDraft(undefined);
+          }
         }
         if (!identity) throw setupMessage("musicBrainzIdentityMissing");
         const checked = await checkSetupMusicbrainz({
           configuration_identity: identity,
         });
+        if (checked.status === 409) conflict = true;
         if (checked.status !== 200) throw setupHttpError(checked);
-        if (!checked.data.success) throw setupMessage("musicBrainzUnavailable");
+        if (!checked.data.success)
+          throw setupMessage(
+            checked.data.error ===
+              "MusicBrainz authentication failed. Check your credentials."
+              ? "musicBrainzAuthRejected"
+              : "musicBrainzUnavailable",
+          );
         const verified = await refresh();
         if (
           verified.settings.musicbrainz_mode !== nextMode ||
@@ -169,12 +218,21 @@ export function SetupMetadataBinder({
       });
       onVerificationFailure(null);
     } catch (reason) {
+      if (conflict) {
+        setUsername("");
+        setPassword("");
+        setAuthEnabledDraft(undefined);
+        draftIdentity.current = undefined;
+      }
       onVerificationFailure({
         mode: nextMode,
         baseURL: url,
-        feedback: setupFeedback(reason, "musicBrainzUnavailable"),
+        feedback:
+          conflict && authChanged
+            ? setupMessage("musicBrainzCredentialsConflict")
+            : setupFeedback(reason, "musicBrainzUnavailable"),
       });
-      if (configurationSaved) {
+      if (configurationSaved || conflict) {
         // The saved endpoint changed even though verification did not pass.
         // Discard any earlier proof in the view, without masking the error.
         await refresh().catch(() => {});
@@ -216,13 +274,21 @@ export function SetupMetadataBinder({
     return () => onBusyChange?.(false);
   }, [pending, verificationPending, keyPending, onBusyChange]);
   function changeMode(next: UpdateMusicBrainzBodyMode) {
+    rememberDraftIdentity();
     urlEdited.current = false;
+    setUsername("");
+    setPassword("");
+    setAuthEnabledDraft(undefined);
     setMode(next);
     onDraftChange?.({ mode: next, baseURL, lrclib });
     if (next === "public") void checkProvider(next, "");
   }
   function changeBaseURL(next: string) {
+    rememberDraftIdentity();
     urlEdited.current = true;
+    setUsername("");
+    setPassword("");
+    setAuthEnabledDraft(undefined);
     setBaseURL(next);
     onDraftChange?.({ mode, baseURL: next, lrclib });
   }
@@ -235,11 +301,12 @@ export function SetupMetadataBinder({
       locale,
       mode,
       baseURL,
-      verification: changed
-        ? "changed"
-        : state.settings.musicbrainz_verified_at
-          ? "verified"
-          : "untested",
+      verification:
+        changed || authChanged
+          ? "changed"
+          : state.settings.musicbrainz_verified_at
+            ? "verified"
+            : "untested",
       verificationError:
         verificationError && !verificationPending
           ? setupFeedbackText(verificationError, locale)
@@ -247,9 +314,33 @@ export function SetupMetadataBinder({
       lrclib: { enabled: lrclib, onChange: changeLrclib },
       disabled: disabled || pending || verificationPending || keyPending,
       verificationPending,
+      basicAuth: {
+        enabled: authEnabled,
+        configured: configured && !changed,
+        username,
+        password,
+        disabled: disabled || pending || verificationPending || keyPending,
+        onEnabledChange: (enabled) => {
+          rememberDraftIdentity();
+          setAuthEnabledDraft(
+            enabled === (configured && !changed) ? undefined : enabled,
+          );
+          setUsername("");
+          setPassword("");
+        },
+        onUsernameChange: (value) => {
+          rememberDraftIdentity();
+          setUsername(value);
+        },
+        onPasswordChange: (value) => {
+          rememberDraftIdentity();
+          setPassword(value);
+        },
+      },
+      verifyDisabled: authIncomplete,
       onVerify: () => {
         urlEdited.current = false;
-        void checkProvider(mode, baseURL);
+        void checkProvider(mode, baseURL, true);
       },
       onBaseURLBlur: () => {
         if (!urlEdited.current || !baseURL.trim()) return;

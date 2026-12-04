@@ -163,6 +163,10 @@ export function useSetupScreenDemoProvider({
   );
   const [musicBrainzChanged, setMusicBrainzChanged] = useState(false);
   const [musicBrainzInvalid, setMusicBrainzInvalid] = useState(false);
+  const [authConfigured, setAuthConfigured] = useState(false);
+  const [authEnabled, setAuthEnabled] = useState(false);
+  const [authUsername, setAuthUsername] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
   const [musicBrainzVerificationPending, setMusicBrainzVerificationPending] =
     useState(false);
   const checkTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -234,7 +238,11 @@ export function useSetupScreenDemoProvider({
   });
   const providerVerified =
     settings.musicBrainzVerified === true &&
-    settings.musicBrainzVerifiedFingerprint === providerFingerprint;
+    settings.musicBrainzVerifiedFingerprint === providerFingerprint &&
+    authEnabled === authConfigured &&
+    !authUsername &&
+    !authPassword &&
+    !musicBrainzVerificationPending;
   const publicationReady = Boolean(
     outputPath &&
       format &&
@@ -712,9 +720,30 @@ export function useSetupScreenDemoProvider({
             : undefined,
           verificationPending: musicBrainzVerificationPending,
           disabled: platformMismatch || musicBrainzVerificationPending,
+          basicAuth: {
+            configured: authConfigured,
+            enabled: authEnabled,
+            username: authUsername,
+            password: authPassword,
+            disabled: platformMismatch || musicBrainzVerificationPending,
+            onEnabledChange: (enabled) => {
+              setAuthEnabled(enabled);
+              setAuthUsername("");
+              setAuthPassword("");
+            },
+            onUsernameChange: setAuthUsername,
+            onPasswordChange: setAuthPassword,
+          },
+          verifyDisabled:
+            authEnabled &&
+            (!authConfigured || !!authUsername || !!authPassword) &&
+            (!authUsername.trim() || !authPassword),
           lrclib: { enabled: lrclibDraft, onChange: changeLrclibDraft },
           onVerify: () => {
             urlEdited.current = false;
+            setAuthConfigured(authEnabled);
+            setAuthUsername("");
+            setAuthPassword("");
             checkProvider(musicBrainzMode, musicBrainzURL);
           },
           onBaseURLBlur: () => {
@@ -724,6 +753,10 @@ export function useSetupScreenDemoProvider({
             checkProvider("self-hosted", musicBrainzURL);
           },
           onModeChange: (mode) => {
+            setAuthConfigured(false);
+            setAuthEnabled(false);
+            setAuthUsername("");
+            setAuthPassword("");
             urlEdited.current = false;
             setMusicBrainzInvalid(false);
             setMusicBrainzChanged(true);
@@ -733,6 +766,10 @@ export function useSetupScreenDemoProvider({
             if (mode === "public") checkProvider("public", "");
           },
           onBaseURLChange: (musicBrainzURL) => {
+            setAuthConfigured(false);
+            setAuthEnabled(false);
+            setAuthUsername("");
+            setAuthPassword("");
             urlEdited.current = true;
             setMusicBrainzInvalid(false);
             setMusicBrainzChanged(true);

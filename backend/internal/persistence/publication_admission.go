@@ -546,7 +546,12 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	}
 	var jobArgs river.JobArgs = publication.TrackArgs{OperationID: operationID}
 	var insertOpts *river.InsertOpts
-	if publicationInputsRequireAssetPreparation(input) {
+	var preparedLyrics *PublicationPreparedLyrics
+	if request.firstAdmission != nil && request.firstAdmission.automaticAlbumPosition != nil {
+		lyrics := request.firstAdmission.automaticAlbumPosition.Lyrics
+		preparedLyrics = &lyrics
+	}
+	if publicationInputsRequireAssetPreparation(input) && preparedLyrics == nil {
 		jobArgs = publication.AssetsArgs{OperationID: operationID}
 	} else if publicationUsesPreparationQueue(input, request.ExpectedGeneration, request.matchingRecheckInstall()) {
 		insertOpts = publication.TrackInsertOpts(publication.PreparationQueue)
@@ -571,7 +576,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		Version int                        `json:"version"`
 		Nodes   []PublicationNamespaceNode `json:"nodes"`
 	}{Version: 1, Nodes: request.NamespaceManifest})
-	attempt := &TrackPublicationAttempt{OperationID: operationID, PositionID: request.PositionID, Epoch: epoch, ExpectedGeneration: request.ExpectedGeneration, CandidateGeneration: request.CandidateGeneration, IntentKind: request.IntentKind, Phase: "queued", ResumeMode: PublicationResumeModePrepare, MatchingConfidence: matchingConfidence, FrozenInputs: frozenInputs, NamespaceManifest: manifest}
+	attempt := &TrackPublicationAttempt{OperationID: operationID, PositionID: request.PositionID, Epoch: epoch, ExpectedGeneration: request.ExpectedGeneration, CandidateGeneration: request.CandidateGeneration, IntentKind: request.IntentKind, Phase: "queued", ResumeMode: PublicationResumeModePrepare, MatchingConfidence: matchingConfidence, FrozenInputs: frozenInputs, NamespaceManifest: manifest, PreparedLyrics: preparedLyrics}
 	if _, err := tx.NewInsert().Model(attempt).Exec(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: create attempt: %w", err)
 	}
@@ -629,6 +634,15 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 			if err := recordScanPipelinePublicationEvents(ctx, tx, operationID, epoch, positions); err != nil {
 				return uuid.Nil, err
 			}
+		}
+	}
+	if hook := request.firstAdmission; hook != nil && hook.automaticAlbumPosition != nil {
+		if err := completeAutomaticAlbumReadyPositionTx(ctx, tx, AutomaticAlbumPositionArgs{
+			ApplyOperationID: hook.automaticAlbum.ApplyOperationID,
+			Delivery:         hook.automaticAlbum.Delivery,
+			PositionID:       request.PositionID,
+		}, hook.automaticAlbumPosition.Execution, false); err != nil {
+			return uuid.Nil, err
 		}
 	}
 	return operationID, nil

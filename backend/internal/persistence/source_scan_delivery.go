@@ -135,15 +135,8 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 			operation.TargetSourceRootID == nil || *operation.TargetSourceRootID != rootID) {
 			return fmt.Errorf("finish source scan delivery: %w", ErrSourceAnalysisStale)
 		}
-		var hasSuccessfulRetainedAnalysis bool
-		if state == "succeeded" {
-			if err := tx.NewRaw(`SELECT EXISTS (
-				SELECT 1 FROM source_analysis_work work
-				JOIN source_analysis_step step ON step.work_id=work.id AND step.state='succeeded'
-				WHERE work.origin_scan_operation_id=?
-			)`, operationID).Scan(ctx, &hasSuccessfulRetainedAnalysis); err != nil {
-				return fmt.Errorf("finish source scan delivery: check retained successful analysis: %w", err)
-			}
+		if operation.TargetSourceRootID != nil {
+			rootID = *operation.TargetSourceRootID
 		}
 		if state == "failed" {
 			if _, err := tx.NewDelete().Model((*SourceScanCandidate)(nil)).Where("operation_id = ?", operationID).Exec(ctx); err != nil {
@@ -170,8 +163,8 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at", "target_work_id", "target_step", "target_source_root_id", "target_source_location_id", "tools_read_required", "rerun_target").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("finish source scan delivery: %w", err)
 		}
-		if state == "succeeded" && hasSuccessfulRetainedAnalysis {
-			if err := insertIncomingMatchingReconcileEvent(ctx, tx, operation, "scan_success"); err != nil {
+		if state == "succeeded" {
+			if err := insertSourceScanMatchingHandoff(ctx, tx, operation, repository.riverInserter); err != nil {
 				return fmt.Errorf("finish source scan delivery: persist matching reconciliation event: %w", err)
 			}
 		}
@@ -179,6 +172,9 @@ func (repository *SourceInventoryRepository) finishSourceScanDelivery(
 			if err := enqueueEnumeratedSourceAnalysis(ctx, tx, rootID, operationID, analysis); err != nil {
 				return fmt.Errorf("finish source scan delivery: %w", err)
 			}
+		}
+		if err := enqueueSourceAnalysisRootWake(ctx, tx, rootID, repository.riverInserter); err != nil {
+			return fmt.Errorf("finish source scan delivery: %w", err)
 		}
 		return recordScanPipelineScanFinished(ctx, tx, operation)
 	})

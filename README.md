@@ -180,6 +180,13 @@ Settings and does not reopen Setup. Settings also edits runtime, provider,
 logging and SHA-256 configuration and manages verified tool versions through
 explicit download, activation, deletion, and tools-root move operations.
 
+For a self-hosted MusicBrainz server protected by HTTP Basic Auth, enter the
+username and password in Setup or under Settings → MusicBrainz. Use the
+server's HTTPS website address, without `/ws/2` or credentials in the URL.
+In Settings, select **Save and check MusicBrainz** to apply and test the changes.
+MeloTrove does not display saved credentials or carry them over to a different
+MusicBrainz address.
+
 The tools root may contain unrelated files. MeloTrove writes and removes only
 exact paths for managed versions recorded in PostgreSQL (`ffmpeg/<version>/` and
 `fpcalc/<version>/`); it does not scan the tools root for unknown files or

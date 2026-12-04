@@ -826,17 +826,14 @@ it("uses selected covers before archive thumbnails without reading release detai
   const groupRow = screen.getByRole("row", {
     name: /Archive release group/,
   });
-  expect(groupRow.querySelector("img")).toHaveAttribute(
-    "src",
-    `https://coverartarchive.org/release-group/${secondArtistId}/front-250`,
-  );
+  expect(groupRow.querySelector("img")).toBeNull();
   expect(
     within(groupRow).getByRole("link", { name: "MusicBrainz" }),
   ).toHaveAttribute(
     "href",
     `https://musicbrainz.org/release-group/${secondArtistId}`,
   );
-  expect(container.querySelectorAll("img")).toHaveLength(9);
+  expect(container.querySelectorAll("img")).toHaveLength(6);
   expect(releaseDetailRequests).toBe(0);
 });
 

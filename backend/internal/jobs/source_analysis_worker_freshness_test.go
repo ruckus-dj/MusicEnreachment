@@ -22,6 +22,10 @@ type interruptedDeliveryRepository struct {
 	settled   bool
 }
 
+func (repository *interruptedDeliveryRepository) SourceAnalysisDeliveryStepsComplete(context.Context, uuid.UUID, persistence.SourceAnalysisOperationDelivery) (bool, error) {
+	return false, nil
+}
+
 func (repository *interruptedDeliveryRepository) GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error) {
 	return repository.operation, nil
 }

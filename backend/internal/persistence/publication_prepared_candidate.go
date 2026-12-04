@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
@@ -19,7 +20,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// PublicationPreparedCandidate is the exact private first-publication candidate
+// PublicationPreparedCandidate is the exact private audio candidate
 // that must be installed after a separate preparation delivery. Its identities
 // bind the staging leaf, the output root, and the candidate file without
 // retaining a source path. Result is prefilled from the validated candidate;
@@ -189,8 +190,8 @@ func (repository *SetupManagerRepository) HasPublicationPreparedCandidate(ctx co
 // CommitPublicationPreparedCandidate atomically records one prepared private
 // candidate and hands the same operation to the single-slot installation
 // delivery. It returns false without changing anything when the preparation
-// delivery is stale, already handed off, or no longer matches the exact first
-// audio contract. The old claim and source-hold river identity are removed and
+// delivery is stale, already handed off, or no longer matches an eligible audio
+// contract. The old claim and source-hold river identity are removed and
 // the hold is reinserted against the new job. Prepared lyrics are retained.
 func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 	ctx context.Context,
@@ -235,8 +236,14 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		if err != nil {
 			return fmt.Errorf("commit publication prepared candidate: %w", err)
 		}
-		if !publicationFirstAudioCandidateInput(attempt, input) {
+		if !publicationPreparedCandidateInput(attempt, input) {
 			return nil
+		}
+		if err := validateUpgradeCandidateResult(input, candidate.Result); err != nil {
+			return err
+		}
+		if input.AudioUpgrade != nil && !audioUpgradeObservationEligible(input, candidate.Result.Observation) {
+			return fmt.Errorf("commit publication prepared candidate: ineligible audio upgrade observation: %w", ErrPublicationAdmissionConflict)
 		}
 		if candidate.InputsDigest != PublicationPreparedCandidateInputsDigest(attempt) {
 			return fmt.Errorf("commit publication prepared candidate: inputs digest does not match the live attempt: %w", ErrPublicationAdmissionConflict)
@@ -249,7 +256,7 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 			candidate.Result.Observation.QualityPolicyVersion != input.QualityPolicyVersion {
 			return fmt.Errorf("commit publication prepared candidate: candidate observation does not match the frozen namespace or policy: %w", ErrPublicationAdmissionConflict)
 		}
-		current, err := checkFirstPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
+		current, err := checkPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
 		if err != nil {
 			return err
 		}
@@ -365,8 +372,9 @@ func (repository *SetupManagerRepository) CheckFirstPublicationCandidateCurrent(
 // InstallPreparedPublicationCandidate wraps the short native verification,
 // rename, and fsync callback together with result settlement in one
 // transaction. All database and candidate authority is validated before the
-// callback runs, and the current first-publication authorities are fenced for
-// the whole native mutation.
+// callback runs, and the relevant publication authorities are fenced for the
+// whole native mutation. The callback must verify the actual old output before
+// replacing it at the same path.
 func (repository *SetupManagerRepository) InstallPreparedPublicationCandidate(
 	ctx context.Context,
 	guard PublicationDeliveryGuard,
@@ -398,6 +406,109 @@ func publicationFirstAudioCandidateInput(attempt *TrackPublicationAttempt, input
 		input.ManualLyrics == nil && input.ProviderTags == nil && input.AutomaticLyricsRetry == nil &&
 		(input.SourceAuthorityMode == "manual" || input.SourceAuthorityMode == "automatic") &&
 		input.Validate() == nil
+}
+
+func publicationPreparedCandidateInput(attempt *TrackPublicationAttempt, input PublicationInputs) bool {
+	return publicationFirstAudioCandidateInput(attempt, input) ||
+		attempt != nil && attempt.ExpectedGeneration != nil && attempt.IntentKind == "audio" &&
+			validAudioUpgradeExecution(input) && *attempt.ExpectedGeneration == input.AudioUpgrade.Current.Generation
+}
+
+func validateUpgradeCandidateResult(input PublicationInputs, result PublicationResult) error {
+	if input.AudioUpgrade != nil && (result.PreservedAudioSHA256 != "" || result.InitialLyrics != nil ||
+		result.CoverEmbedding != nil || result.SourceRepublishOptionalResult != nil ||
+		result.ObsoleteOutputCleanup != nil || result.ObsoleteOutputAbsent != nil) {
+		return errors.New("prepared audio upgrade candidate contains installer-only or unrelated evidence")
+	}
+	return nil
+}
+
+func checkPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs) (bool, error) {
+	if input.AudioUpgrade == nil {
+		return checkFirstPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
+	}
+	if !publicationPreparedCandidateInput(attempt, input) {
+		return false, nil
+	}
+	var matching bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_local_recheck_publication WHERE operation_id=?)`, attempt.OperationID).Scan(ctx, &matching); err != nil || matching {
+		return false, err
+	}
+	hold := new(PublicationSourceHold)
+	if err := tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if hold.ApplicationAttempt != guard.ApplicationAttempt || hold.RiverJobID != guard.RiverJobID ||
+		hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio) {
+		return false, nil
+	}
+	if err := validateReceiptPublicationDeliverySource(ctx, tx, guard, input); err != nil {
+		return false, err
+	}
+	source := PublicationSourceSelection{
+		RootID: hold.SourceRootID, LocationID: hold.SourceLocationID, WorkID: hold.WorkID,
+		MediaVariantID: hold.MediaVariantID, ConfiguredPath: hold.ConfiguredPath,
+		InventoryPath: hold.InventoryPath, RelativePath: hold.RelativePath,
+		SizeBytes: hold.SizeBytes, MTime: hold.Mtime, HoldUUID: hold.HoldUUID,
+	}
+	var sourceErr error
+	if receipt := publicationReceiptTrackSourceID(input); receipt != nil {
+		sourceErr = validateAndLockReceiptPublicationSource(ctx, tx, attempt.PositionID, source, *input.Audio, *receipt)
+	} else {
+		sourceErr = validateAndLockPublicationSource(ctx, tx, attempt.PositionID, source, *input.Audio)
+	}
+	if sourceErr != nil {
+		if publicationCandidateAuthorityMismatch(sourceErr) {
+			return false, nil
+		}
+		return false, sourceErr
+	}
+	var current TrackPublication
+	if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	var authority PositionSourceAuthority
+	if err := tx.NewSelect().Model(&authority).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !audioUpgradeCurrent(current, authority, input, attempt.Epoch) {
+		return false, nil
+	}
+	var oldClaim PublicationNamespaceClaim
+	if err := tx.NewSelect().Model(&oldClaim).
+		Where("epoch=? AND relative_path=? AND node_kind='file' AND owner_position_id=?", current.Epoch, current.RelativePath, current.PositionID).
+		For("UPDATE").Scan(ctx); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	var oldReservation PublicationNamespaceReservation
+	if err := tx.NewSelect().Model(&oldReservation).
+		Where("namespace_claim_id=? AND position_id=? AND generation=?", oldClaim.ID, current.PositionID, current.Generation).
+		For("UPDATE").Scan(ctx); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	target, err := firstPublicationManifestFileNode(attempt)
+	if err == nil {
+		err = validatePublicationTargetNamespace(ctx, tx, attempt, target.CanonicalKey, target.RelativePath)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func firstPublicationManifestFileNode(attempt *TrackPublicationAttempt) (*PublicationNamespaceNode, error) {
@@ -559,8 +670,11 @@ func validatePublicationPreparedCandidateForCommit(
 	if err := candidate.Validate(); err != nil {
 		return err
 	}
-	if !publicationFirstAudioCandidateInput(attempt, input) {
-		return errors.New("prepared candidate attempt is not ordinary first audio")
+	if !publicationPreparedCandidateInput(attempt, input) {
+		return errors.New("prepared candidate attempt is not eligible audio")
+	}
+	if err := validateUpgradeCandidateResult(input, candidate.Result); err != nil {
+		return err
 	}
 	if candidate.InputsDigest != PublicationPreparedCandidateInputsDigest(attempt) {
 		return fmt.Errorf("prepared candidate inputs digest does not match the attempt: %w", ErrPublicationAdmissionConflict)
@@ -573,8 +687,57 @@ func validatePublicationPreparedCandidateForCommit(
 		candidate.Result.Observation.QualityPolicyVersion != input.QualityPolicyVersion {
 		return fmt.Errorf("prepared candidate observation does not match the frozen namespace or policy: %w", ErrPublicationAdmissionConflict)
 	}
-	if !samePublicationPreparedResult(candidate.Result, result) {
+	if !samePreparedResultForInput(input, candidate.Result, result) {
 		return fmt.Errorf("installed result does not match the prepared candidate receipt: %w", ErrPublicationAdmissionConflict)
+	}
+	return nil
+}
+
+func samePreparedResultForInput(input PublicationInputs, prepared, actual PublicationResult) bool {
+	if input.AudioUpgrade != nil {
+		actual.ObsoleteOutputCleanup = nil
+		actual.ObsoleteOutputAbsent = nil
+	}
+	return samePublicationPreparedResult(prepared, actual)
+}
+
+// lockPreparedUpgradeCleanupProofTx checks the old claim while it still belongs
+// to CURRENT. Cleanup admission repeats these checks after CURRENT is replaced.
+func lockPreparedUpgradeCleanupProofTx(ctx context.Context, tx bun.Tx, proof ObsoletePublicationOutputCleanupAdmission) error {
+	if !frozenPublicationRelativePath(proof.RelativePath) || !filepath.IsAbs(proof.NativePath) ||
+		proof.FileSize < 0 || proof.ModifiedAt.IsZero() || len(proof.SHA256) != sha256.Size ||
+		!validCleanupDirectoryIdentity(proof.OutputRootIdentity) || !validCleanupDirectoryIdentity(proof.ParentIdentity) ||
+		proof.OutputRootIdentity.Platform != proof.ParentIdentity.Platform {
+		return errors.New("invalid cleanup path or native identity")
+	}
+	var claim PublicationNamespaceClaim
+	if err := tx.NewSelect().Model(&claim).Where("id=? AND epoch=? AND relative_path=? AND node_kind='file' AND owner_position_id=?",
+		proof.NamespaceClaimID, proof.Epoch, proof.RelativePath, proof.PositionID).For("UPDATE").Scan(ctx); err != nil {
+		return err
+	}
+	var reservation PublicationNamespaceReservation
+	if err := tx.NewSelect().Model(&reservation).Where("namespace_claim_id=? AND position_id=? AND generation=?",
+		proof.NamespaceClaimID, proof.PositionID, proof.Generation).For("UPDATE").Scan(ctx); err != nil {
+		return err
+	}
+	var protected bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM publication_namespace_reservation r
+		WHERE r.namespace_claim_id=? AND NOT (r.position_id=? AND r.generation=?)
+		UNION ALL SELECT 1 FROM publication_root_abandonment a WHERE a.epoch=? AND ?=ANY(a.namespace_claim_ids)
+		UNION ALL SELECT 1 FROM obsolete_publication_output_cleanup o WHERE o.namespace_claim_id=?
+	)`, proof.NamespaceClaimID, proof.PositionID, proof.Generation, proof.Epoch, proof.NamespaceClaimID, proof.NamespaceClaimID).Scan(ctx, &protected); err != nil {
+		return err
+	}
+	if protected {
+		return errors.New("old namespace claim has another consumer")
+	}
+	var epoch uuid.UUID
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+		return err
+	}
+	if epoch != proof.Epoch {
+		return errors.New("namespace epoch changed")
 	}
 	return nil
 }
@@ -593,5 +756,6 @@ func samePublicationPreparedResult(prepared, actual PublicationResult) bool {
 	}
 	return prepared.InstalledOwnership.Version == actual.InstalledOwnership.Version &&
 		sameOptionalInt64(prepared.InstalledOwnership.Identity.SizeBytes, actual.InstalledOwnership.Identity.SizeBytes) &&
+		sameOptionalInt64(prepared.InstalledOwnership.Identity.MTime, actual.InstalledOwnership.Identity.MTime) &&
 		prepared.InstalledOwnership.Identity.SHA256 == actual.InstalledOwnership.Identity.SHA256
 }

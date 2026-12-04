@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
 )
 
@@ -15,7 +17,11 @@ func TestListDueMatchingLocalRechecksSkipsActiveHandoffsPostgreSQL(t *testing.T)
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	repository := NewIncomingMatchCandidateRepository(db)
+	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository := NewIncomingMatchCandidateRepository(db).WithRiverInserter(client)
 	operations := NewSetupManagerRepository(db)
 	configuration := uuid.NewString()
 	if err := NewSettingsRepository(db).Set(ctx, "musicbrainz_config_identity", configuration); err != nil {

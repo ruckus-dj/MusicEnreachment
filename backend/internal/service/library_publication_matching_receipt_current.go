@@ -493,7 +493,7 @@ func matchingReceiptAudioUpgradeDigest(plan *matchingReceiptAudioUpgradePlan) st
 		CurrentClaimID     uuid.UUID                                    `json:"current_claim_id"`
 		TargetRelativePath string                                       `json:"target_relative_path"`
 		OutputRoot         string                                       `json:"output_root"`
-		NamespaceManifest  []persistence.PublicationNamespaceNode       `json:"namespace_manifest"`
+		NamespaceManifest  []semanticNamespaceNode                      `json:"namespace_manifest"`
 		Tools              []persistence.SourceAnalysisToolSelection    `json:"tools"`
 		Frozen             persistence.PublicationInputs                `json:"frozen"`
 		AudioStatus        string                                       `json:"audio_status"`
@@ -501,7 +501,7 @@ func matchingReceiptAudioUpgradeDigest(plan *matchingReceiptAudioUpgradePlan) st
 		Blockers           []string                                     `json:"blockers"`
 	}{"melo:matching-receipt-audio-upgrade:v1", plan.ReleaseID, plan.PositionID, plan.Epoch, plan.Receipt, plan.ReceiptVariantID,
 		sourceAssociationID(plan.Source), plan.SourceSHA256, sourceQuality(plan.Source), plan.Choice, authority, plan.CurrentClaimID,
-		plan.TargetRelativePath, plan.OutputRoot, plan.NamespaceManifest, plan.Tools, plan.Frozen, plan.AudioStatus, plan.QualityStatus, plan.Blockers})
+		plan.TargetRelativePath, plan.OutputRoot, semanticNamespaceNodes(plan.NamespaceManifest), plan.Tools, plan.Frozen, plan.AudioStatus, plan.QualityStatus, plan.Blockers})
 	if err != nil {
 		return ""
 	}

@@ -94,7 +94,7 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 	if err := fetch.DeferArtistDiscography(ctx, applyID, delivery, artistID); err != nil {
 		t.Fatal(err)
 	}
-	if inserter.calls != 1 || inserter.opts[0] == nil || inserter.opts[0].Queue != persistence.MusicBrainzSelfHostedFetchQueue {
+	if inserter.calls != 1 || inserter.opts[0] == nil || inserter.opts[0].Queue != persistence.MusicBrainzFetchQueue {
 		t.Fatalf("provider handoff = calls:%d opts:%+v", inserter.calls, inserter.opts)
 	}
 	discographyArgs, ok := inserter.args[0].(persistence.PublicationAlbumDiscographyArgs)

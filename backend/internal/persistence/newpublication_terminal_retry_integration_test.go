@@ -28,10 +28,13 @@ func openPublicationRetryRiver(t *testing.T, ctx context.Context, database *bun.
 	return client
 }
 
-type insertThenFailPublicationRiverInserter struct{ RiverInserter }
+type retryThenFailPublicationRiverInserter struct {
+	RiverInserter
+	RiverRetrier
+}
 
-func (inserter insertThenFailPublicationRiverInserter) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
-	if _, err := inserter.RiverInserter.InsertTx(ctx, tx, args, opts); err != nil {
+func (inserter retryThenFailPublicationRiverInserter) JobRetryTx(ctx context.Context, tx *sql.Tx, id int64) (*rivertype.JobRow, error) {
+	if _, err := inserter.RiverRetrier.JobRetryTx(ctx, tx, id); err != nil {
 		return nil, err
 	}
 	return nil, errors.New("injected post-insert failure")
@@ -43,14 +46,14 @@ func TestRetryFailedPublicationRollsBackInsertedRiverJob(t *testing.T) {
 	pubSourceProtectionHoldWithFixture(t, f)
 	ctx := context.Background()
 	repository := NewSetupManagerRepository(f.db)
-	if _, err := f.db.NewRaw(`UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, f.guard.RiverJobID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE river_job SET state='cancelled',finalized_at=now(),queue=?,args=jsonb_build_object('operation_id',?::text) WHERE id=?`, publication.PreparationQueue, f.guard.OperationID.String(), f.guard.RiverJobID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.NewRaw(`UPDATE operation SET state='failed',stage='failed',safe_error='fixture failure',finished_at=now() WHERE id=?`, f.guard.OperationID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	client := openPublicationRetryRiver(t, ctx, f.db)
-	_, err := repository.RetryPublicationOperationAndEnqueue(ctx, f.guard.OperationID, insertThenFailPublicationRiverInserter{RiverInserter: client})
+	_, err := repository.RetryPublicationOperationAndEnqueue(ctx, f.guard.OperationID, retryThenFailPublicationRiverInserter{RiverInserter: client, RiverRetrier: client})
 	if err == nil {
 		t.Fatal("retry unexpectedly succeeded")
 	}
@@ -64,7 +67,7 @@ func TestRetryFailedPublicationRollsBackInsertedRiverJob(t *testing.T) {
 		f.guard.OperationID.String()).Scan(ctx, &newJobs); err != nil {
 		t.Fatal(err)
 	}
-	if state != "failed" || attempt != f.guard.ApplicationAttempt || newJobs != 0 {
+	if state != "failed" || attempt != f.guard.ApplicationAttempt || newJobs != 1 {
 		t.Fatalf("failed enqueue transaction left operation:%s attempt:%d new jobs:%d", state, attempt, newJobs)
 	}
 	var retained PublicationSourceHold
@@ -81,7 +84,7 @@ func TestConcurrentRetryFailedPublicationHasOneWinner(t *testing.T) {
 	f := newPublicationExecutionFixture(t)
 	ctx := context.Background()
 	repository := NewSetupManagerRepository(f.db)
-	if _, err := f.db.NewRaw(`UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, f.guard.RiverJobID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE river_job SET state='cancelled',finalized_at=now(),queue=?,args=jsonb_build_object('operation_id',?::text) WHERE id=?`, publication.PreparationQueue, f.guard.OperationID.String(), f.guard.RiverJobID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.NewRaw(`UPDATE operation SET state='failed',stage='failed',safe_error='fixture failure',finished_at=now() WHERE id=?`, f.guard.OperationID).Exec(ctx); err != nil {
@@ -124,7 +127,69 @@ func TestConcurrentRetryFailedPublicationHasOneWinner(t *testing.T) {
 		t.Fatalf("read retry operation = %+v, %v", retried, err)
 	}
 	job, err := client.JobGet(ctx, *retried.RiverJobID)
-	if err != nil || job.Kind != (publication.AssetsArgs{}).Kind() || job.Queue != publication.AssetsQueue {
-		t.Fatalf("retry River job = %+v, %v; want %s on queue %q", job, err, (publication.AssetsArgs{}).Kind(), publication.AssetsQueue)
+	if err != nil || job.ID != f.guard.RiverJobID || job.Kind != (publication.TrackArgs{}).Kind() || job.Queue != publication.PreparationQueue {
+		t.Fatalf("retry River job = %+v, %v; want original track on preparation queue", job, err)
+	}
+}
+
+func TestPublicationRetryRegisteredDeliveryShapes(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, queue, args string
+		lyrics                  bool
+		wantErr, handoff        bool
+	}{
+		{name: "track preparation", kind: "publish_track_v1", queue: publication.PreparationQueue, args: "valid", lyrics: true},
+		{name: "asset preparation", kind: "prepare_publication_assets_v1", queue: publication.AssetsQueue, args: "valid"},
+		{name: "committed assets handoff", kind: "prepare_publication_assets_v1", queue: publication.AssetsQueue, args: "valid", lyrics: true, handoff: true},
+		{name: "wrong queue", kind: "prepare_publication_assets_v1", queue: publication.Queue, args: "valid", wantErr: true},
+		{name: "wrong kind", kind: "other", queue: publication.PreparationQueue, args: "valid", wantErr: true},
+		{name: "wrong args", kind: "publish_track_v1", queue: publication.PreparationQueue, args: "invalid", lyrics: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPublicationExecutionFixture(t)
+			ctx := context.Background()
+			argsID := f.guard.OperationID.String()
+			if tc.args != "valid" {
+				argsID = "00000000-0000-0000-0000-000000000000"
+			}
+			if _, err := f.db.NewRaw(`UPDATE river_job SET state='cancelled',finalized_at=now(),kind=?,queue=?,args=jsonb_build_object('operation_id',?::text) WHERE id=?`,
+				tc.kind, tc.queue, argsID, f.guard.RiverJobID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.lyrics {
+				if _, err := f.db.NewRaw(`UPDATE track_publication_attempt SET prepared_lyrics=NULL WHERE operation_id=?`, f.guard.OperationID).Exec(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.db.NewRaw(`UPDATE operation SET state='failed',stage='failed',safe_error='fixture failure',finished_at=now() WHERE id=?`, f.guard.OperationID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			client := openPublicationRetryRiver(t, ctx, f.db)
+			got, err := NewSetupManagerRepository(f.db).RetryPublicationOperationAndEnqueue(ctx, f.guard.OperationID, client)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("invalid delivery was accepted")
+				}
+				got, err = NewSetupManagerRepository(f.db).GetOperation(ctx, f.guard.OperationID)
+				if err != nil || got.State != "failed" || got.Attempt != f.guard.ApplicationAttempt {
+					t.Fatalf("rejected retry changed operation: %+v, %v", got, err)
+				}
+				return
+			}
+			if err != nil || got.RiverJobID == nil || got.Attempt != f.guard.ApplicationAttempt+1 {
+				t.Fatalf("retry = %+v, %v", got, err)
+			}
+			if (*got.RiverJobID != f.guard.RiverJobID) != tc.handoff {
+				t.Fatalf("unexpected River identity: old %d new %d", f.guard.RiverJobID, *got.RiverJobID)
+			}
+			job, err := client.JobGet(ctx, *got.RiverJobID)
+			wantKind, wantQueue := tc.kind, tc.queue
+			if tc.handoff {
+				wantKind, wantQueue = (publication.TrackArgs{}).Kind(), publication.PreparationQueue
+			}
+			if err != nil || job.Kind != wantKind || job.Queue != wantQueue || string(job.State) != "available" {
+				t.Fatalf("retry job = %+v, %v", job, err)
+			}
+		})
 	}
 }

@@ -19,6 +19,8 @@ type matchingRecheckAbandonmentRepository interface {
 		func(context.Context, string, []persistence.MatchingRecheckAbandonmentPredecessor) error) error
 }
 
+const matchingLocalRecheckRunLimit = 4
+
 func (service *LibraryPublications) FinalizeMatchingRecheckMovedOutputs(ctx context.Context) error {
 	if service == nil || service.coordinator == nil {
 		return errors.New("matching recheck output settlement is unavailable")

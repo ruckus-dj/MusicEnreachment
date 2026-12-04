@@ -237,7 +237,7 @@ func TestProviderArtworkPreparesFirstPublicationOnlyAfterDefinitiveArchiveResult
 				t.Fatalf("gallery delivery: %v", err)
 			}
 			err := service.PrepareForAutomaticAlbum(ctx, releaseID, uuid.MustParse(mbid))
-			if tc.frontFail || tc.imageFail {
+			if tc.frontFail {
 				if !errors.As(err, &pending) || pending.ReleaseMBID != mbid || store.cover.SelectedGeneration != nil || store.cover.Revision != 1 {
 					t.Fatalf("temporary failure advanced cover authority: %+v, %v", store.cover, err)
 				}

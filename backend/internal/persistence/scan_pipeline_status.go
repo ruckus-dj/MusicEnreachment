@@ -95,6 +95,11 @@ type scanPipelineSuccessorStatus struct {
 }
 
 func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID, attempt int) (scanPipelineSuccessorStatus, error) {
+	// JIT compilation dominates this query's execution time for ordinary scans.
+	// Keep the setting local to this transaction so pooled connections retain their defaults.
+	if _, err := tx.NewRaw("SET LOCAL jit = off").Exec(ctx); err != nil {
+		return scanPipelineSuccessorStatus{}, fmt.Errorf("disable jit for scan pipeline successors: %w", err)
+	}
 	// Use the first disposition that covers the generation, not the current
 	// requested generation: future requests must not become descendants of an
 	// already observed/settled request. Followups are explicitly recorded by
@@ -186,7 +191,8 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			FROM work JOIN scan_pipeline_album album ON album.apply_operation_id=work.id
 			LEFT JOIN publication_automatic_album request USING(apply_operation_id)
 			LEFT JOIN river_job job ON job.id=album.job_id
-			CROSS JOIN LATERAL (SELECT request.discography_owner IS NOT NULL OR request.artwork_job_id IS NOT NULL AS owned) dependency
+			CROSS JOIN LATERAL (SELECT request.discography_owner IS NOT NULL OR request.artwork_job_id IS NOT NULL
+				OR COALESCE(jsonb_path_exists(request.scope, '$[*].prerequisites'), false) AS owned) dependency
 		),
 		manual_groups AS (
 			SELECT group_id FROM dispositions WHERE manual

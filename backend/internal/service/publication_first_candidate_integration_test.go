@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -450,11 +452,8 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 			t.Fatalf("installed bytes after restart = %d, %v; want %d", len(installed), err, len(candidateBytes))
 		}
 		stageDir := fixture.stagingDirectory(t, attempt)
-		if err := restarted.SweepPublicationStaging(fixture.ctx); err != nil {
-			t.Fatalf("sweep consumed staging after install: %v", err)
-		}
 		if _, err := os.Stat(stageDir); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("staging directory after sweep = %v, want removed", err)
+			t.Fatalf("staging directory after committed install = %v, want removed", err)
 		}
 	})
 }
@@ -778,15 +777,20 @@ func TestPublicationPreparationCancelLeavesLeaseFencedOrphanPostgreSQL(t *testin
 		if err != nil || !failed {
 			t.Fatalf("settle canceled preparation = %v, %v", failed, err)
 		}
-		retried, err := fixture.manager.RetryPublicationOperationAndEnqueue(fixture.ctx, fixture.operationID, libraryPublicationTestInserter{})
-		if err != nil || retried == nil || retried.ID != fixture.operationID || retried.Attempt != 2 {
+		client, err := river.NewClient(riverdatabasesql.New(fixture.db.DB), &river.Config{})
+		if err != nil {
+			t.Fatalf("create River retry client: %v", err)
+		}
+		retried, err := fixture.manager.RetryPublicationOperationAndEnqueue(fixture.ctx, fixture.operationID, client)
+		if err != nil || retried == nil || retried.ID != fixture.operationID || retried.Attempt != 2 ||
+			retried.RiverJobID == nil || *retried.RiverJobID != fixture.riverJobID {
 			t.Fatalf("retry canceled preparation = %+v, %v", retried, err)
 		}
 		fixture.prepareAssets(t)
-		fixture.startPreparation(t)
+		fixture.startRiverJob(t, fixture.riverJobID, 2, publication.PreparationQueue)
 		retryRunner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		retryExecutor := fixture.newExecutor(publication.NewCoordinator(), retryRunner, uuid.New())
-		if err := retryExecutor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+		if err := retryExecutor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 2); err != nil {
 			t.Fatal(err)
 		}
 		retryAttempt := fixture.readAttempt(t)

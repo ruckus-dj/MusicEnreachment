@@ -50,13 +50,9 @@ async function selectSettingsTab(name: string) {
 
 const backgroundLoad = {
   queue_workers: {
-    "source-scan": 1,
-    "matching-local": 1,
-    "publication-preparation": 2,
-    "publication-assets": 1,
-    "library-artist-photo": 2,
-    "library-release-covers": 1,
-    "provider-acoustid": 1,
+    "source-scan": 4,
+    "matching-local": 4,
+    "publication-preparation": 4,
   },
   subprocess_limit: 4,
   musicbrainz_self_hosted_concurrency: 4,
@@ -529,6 +525,544 @@ describe("SettingsScreen", () => {
         "Сначала задайте корректный базовый URL MusicBrainz.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("writes Basic Auth explicitly with the saved identity and never stores its draft", async () => {
+    let current = {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        musicbrainz_mode: "self-hosted",
+        musicbrainz_base_url: "https://saved.musicbrainz.test",
+        musicbrainz_basic_auth_configured: false,
+        musicbrainz_config_identity: "identity-1",
+      },
+    };
+    const writes = vi.fn();
+    const identities: Array<string | null> = [];
+    const checks = vi.fn(({ request }: { request: Request }) => {
+      identities.push(
+        new URL(request.url).searchParams.get("configuration_identity"),
+      );
+      return json({ success: true, error: "" });
+    });
+    server.use(
+      http.get("/api/settings", () => json(current)),
+      http.put("/api/settings/musicbrainz", async ({ request }) => {
+        const body = (await request.json()) as {
+          basic_auth?: { clear?: boolean };
+          base_url?: string;
+        };
+        writes(body);
+        current = {
+          ...current,
+          settings: {
+            ...current.settings,
+            musicbrainz_base_url:
+              body.base_url ?? current.settings.musicbrainz_base_url,
+            musicbrainz_basic_auth_configured: body.basic_auth
+              ? !body.basic_auth.clear
+              : current.settings.musicbrainz_basic_auth_configured,
+            musicbrainz_config_identity: `identity-${writes.mock.calls.length + 1}`,
+          },
+        };
+        return new HttpResponse(null, {
+          status: 204,
+          headers: {
+            "X-MusicBrainz-Configuration-Identity":
+              current.settings.musicbrainz_config_identity,
+          },
+        });
+      }),
+      http.post("/api/settings/musicbrainz/check", checks),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    fireEvent.click(
+      await screen.findByLabelText("Использовать HTTP Basic Auth"),
+    );
+    fireEvent.change(screen.getByLabelText("Имя пользователя"), {
+      target: { value: "listener" },
+    });
+    const save = screen.getByRole("button", {
+      name: "Сохранить и проверить MusicBrainz",
+    });
+    expect(save).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Пароль"), {
+      target: { value: "settings-secret-test" },
+    });
+    fireEvent.blur(screen.getByLabelText("Пароль"));
+    expect(writes).not.toHaveBeenCalled();
+    expect(JSON.stringify(localStorage)).not.toContain("settings-secret-test");
+    expect(JSON.stringify(sessionStorage)).not.toContain(
+      "settings-secret-test",
+    );
+    fireEvent.click(save);
+    await waitFor(() => expect(checks).toHaveBeenCalledTimes(1));
+    expect(writes).toHaveBeenNthCalledWith(1, {
+      expected: { configuration_identity: "identity-1" },
+      basic_auth: { username: "listener", password: "settings-secret-test" },
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText("Пароль")).toHaveValue(""),
+    );
+    fireEvent.click(screen.getByLabelText("Использовать HTTP Basic Auth"));
+    fireEvent.click(save);
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
+    expect(writes.mock.calls[1][0]).toEqual({
+      expected: { configuration_identity: "identity-2" },
+      basic_auth: { clear: true },
+    });
+    await waitFor(() => expect(checks).toHaveBeenCalledTimes(2));
+    expect(identities.slice(0, 2)).toEqual(["identity-2", "identity-3"]);
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(checks).toHaveBeenCalledTimes(3));
+    expect(writes).toHaveBeenCalledTimes(2);
+    fireEvent.change(screen.getByLabelText("Базовый URL MusicBrainz"), {
+      target: { value: "https://new.musicbrainz.test" },
+    });
+    fireEvent.click(save);
+    await waitFor(() => expect(checks).toHaveBeenCalledTimes(4));
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(screen.getByLabelText("Использовать HTTP Basic Auth"));
+    fireEvent.change(screen.getByLabelText("Имя пользователя"), {
+      target: { value: "new-user" },
+    });
+    fireEvent.change(screen.getByLabelText("Пароль"), {
+      target: { value: "new-secret" },
+    });
+    fireEvent.click(save);
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(4));
+    expect(writes.mock.calls[3][0]).toEqual({
+      expected: { configuration_identity: "identity-4" },
+      basic_auth: { username: "new-user", password: "new-secret" },
+    });
+    await waitFor(() => expect(checks).toHaveBeenCalledTimes(5));
+    expect(identities[4]).toBe("identity-5");
+  });
+
+  it("does not check an auth save if the accepted identity header is missing", async () => {
+    let current = {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        musicbrainz_mode: "self-hosted",
+        musicbrainz_base_url: "https://saved.musicbrainz.test",
+        musicbrainz_basic_auth_configured: false,
+        musicbrainz_config_identity: "one",
+      },
+    };
+    const checks = vi.fn(() => json({ success: true }));
+    server.use(
+      http.get("/api/settings", () => json(current)),
+      http.put("/api/settings/musicbrainz", () => {
+        current = {
+          ...current,
+          settings: {
+            ...current.settings,
+            musicbrainz_basic_auth_configured: true,
+            musicbrainz_config_identity: "two",
+          },
+        };
+        return new HttpResponse(null, { status: 204 });
+      }),
+      http.post("/api/settings/musicbrainz/check", checks),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    fireEvent.click(
+      await screen.findByLabelText("Использовать HTTP Basic Auth"),
+    );
+    fireEvent.change(screen.getByLabelText("Имя пользователя"), {
+      target: { value: "listener" },
+    });
+    fireEvent.change(screen.getByLabelText("Пароль"), {
+      target: { value: "secret" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(
+      await screen.findByText(/сервер не вернул идентификатор конфигурации/i),
+    ).toBeVisible();
+    expect(checks).not.toHaveBeenCalled();
+  });
+
+  it("discards credentials after a conflict and requires re-entry against the refreshed identity", async () => {
+    let current = {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        musicbrainz_mode: "self-hosted",
+        musicbrainz_base_url: "https://saved.musicbrainz.test",
+        musicbrainz_basic_auth_configured: false,
+        musicbrainz_config_identity: "one",
+      },
+    };
+    const writes = vi.fn();
+    server.use(
+      http.get("/api/settings", () => json(current)),
+      http.put("/api/settings/musicbrainz", async ({ request }) => {
+        writes(await request.json());
+        if (writes.mock.calls.length === 1) {
+          current = {
+            ...current,
+            settings: {
+              ...current.settings,
+              musicbrainz_config_identity: "two",
+            },
+          };
+          return HttpResponse.json(
+            { status: 409, title: "Conflict" },
+            { status: 409 },
+          );
+        }
+        return new HttpResponse(null, {
+          status: 204,
+          headers: { "X-MusicBrainz-Configuration-Identity": "three" },
+        });
+      }),
+      http.post("/api/settings/musicbrainz/check", () =>
+        json({ success: true }),
+      ),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    fireEvent.click(
+      await screen.findByLabelText("Использовать HTTP Basic Auth"),
+    );
+    fireEvent.change(screen.getByLabelText("Имя пользователя"), {
+      target: { value: "old-user" },
+    });
+    fireEvent.change(screen.getByLabelText("Пароль"), {
+      target: { value: "old-secret" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(
+      (await screen.findAllByText(/повторно введите учётные данные/i)).length,
+    ).toBeGreaterThan(0);
+    expect(screen.queryByLabelText("Пароль")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Использовать HTTP Basic Auth"));
+    fireEvent.change(screen.getByLabelText("Имя пользователя"), {
+      target: { value: "new-user" },
+    });
+    fireEvent.change(screen.getByLabelText("Пароль"), {
+      target: { value: "new-secret" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
+    expect(writes.mock.calls[1][0]).toEqual({
+      expected: { configuration_identity: "two" },
+      basic_auth: { username: "new-user", password: "new-secret" },
+    });
+  });
+
+  it("confirms an address replacement when only the saved identity changed", async () => {
+    let current = {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        musicbrainz_mode: "self-hosted",
+        musicbrainz_base_url: "https://old.musicbrainz.test",
+        musicbrainz_basic_auth_configured: true,
+        musicbrainz_config_identity: "one",
+      },
+    };
+    const writes = vi.fn();
+    server.use(
+      http.get("/api/settings", () => json(current)),
+      http.put("/api/settings/musicbrainz", async ({ request }) => {
+        writes(await request.json());
+        current = {
+          ...current,
+          settings: {
+            ...current.settings,
+            musicbrainz_base_url: "https://draft.musicbrainz.test",
+            musicbrainz_config_identity: "three",
+            musicbrainz_basic_auth_configured: false,
+          },
+        };
+        return new HttpResponse(null, {
+          status: 204,
+          headers: { "X-MusicBrainz-Configuration-Identity": "three" },
+        });
+      }),
+      http.post("/api/settings/musicbrainz/check", () =>
+        json({ success: true }),
+      ),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    fireEvent.change(await screen.findByLabelText("Базовый URL MusicBrainz"), {
+      target: { value: "https://draft.musicbrainz.test" },
+    });
+    current = {
+      ...current,
+      settings: {
+        ...current.settings,
+        musicbrainz_base_url: "https://old.musicbrainz.test",
+        musicbrainz_config_identity: "two",
+      },
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Обновить состояние" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Обновить состояние" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Заменить сохранённое значение?",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: "Заменить сохранённое значение",
+      }),
+    );
+    await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+    expect(writes.mock.calls[0][0]).toMatchObject({
+      base_url: "https://draft.musicbrainz.test",
+      expected: {
+        configuration_identity: "two",
+        base_url: "https://old.musicbrainz.test",
+      },
+    });
+    expect(writes.mock.calls[0][0]).not.toHaveProperty("basic_auth");
+  });
+
+  it("discards a stale clear intent even if another tab already cleared credentials", async () => {
+    let current = {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        musicbrainz_mode: "self-hosted",
+        musicbrainz_base_url: "https://saved.musicbrainz.test",
+        musicbrainz_basic_auth_configured: true,
+        musicbrainz_config_identity: "one",
+      },
+    };
+    const writes = vi.fn(() => new HttpResponse(null, { status: 204 }));
+    const checks = vi.fn(() => json({ success: true }));
+    server.use(
+      http.get("/api/settings", () => json(current)),
+      http.put("/api/settings/musicbrainz", writes),
+      http.post("/api/settings/musicbrainz/check", checks),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    fireEvent.click(
+      await screen.findByLabelText("Использовать HTTP Basic Auth"),
+    );
+    current = {
+      ...current,
+      settings: {
+        ...current.settings,
+        musicbrainz_basic_auth_configured: false,
+        musicbrainz_config_identity: "two",
+      },
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Обновить состояние" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Обновить состояние" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(
+      await screen.findByText(/повторно введите учётные данные/i),
+    ).toBeInTheDocument();
+    expect(writes).not.toHaveBeenCalled();
+    expect(checks).not.toHaveBeenCalled();
+  });
+
+  it("restores the address draft identity and asks before replacing rotated credentials", async () => {
+    let current = {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        musicbrainz_mode: "self-hosted",
+        musicbrainz_base_url: "https://old.musicbrainz.test",
+        musicbrainz_basic_auth_configured: true,
+        musicbrainz_config_identity: "one",
+      },
+    };
+    const writes = vi.fn(() => new HttpResponse(null, { status: 204 }));
+    server.use(
+      http.get("/api/settings", () => json(current)),
+      http.put("/api/settings/musicbrainz", writes),
+    );
+    const view = renderSettings();
+    await selectSettingsTab("Провайдеры");
+    fireEvent.change(await screen.findByLabelText("Базовый URL MusicBrainz"), {
+      target: { value: "https://draft.musicbrainz.test" },
+    });
+    await waitFor(() =>
+      expect(
+        readSettingsDraft(sessionStorage)?.musicBrainzURL
+          ?.configurationIdentity,
+      ).toBe("one"),
+    );
+    act(() => {
+      window.history.pushState(null, "", "#/library");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    const leave = await screen.findByRole("dialog", {
+      name: "Несохранённые настройки",
+    });
+    fireEvent.click(
+      within(leave).getByRole("button", { name: "Уйти, сохранив черновик" }),
+    );
+    await waitFor(() => expect(window.location.hash).toBe("#/library"));
+    view.unmount();
+    resetSettingsDraftMemory();
+    current = {
+      ...current,
+      settings: { ...current.settings, musicbrainz_config_identity: "two" },
+    };
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    expect(await screen.findByLabelText("Базовый URL MusicBrainz")).toHaveValue(
+      "https://draft.musicbrainz.test",
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(
+      await screen.findByRole("dialog", {
+        name: "Заменить сохранённое значение?",
+      }),
+    ).toBeVisible();
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it("retains the address identity after discarding conflicting credential drafts", async () => {
+    let current = {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        musicbrainz_mode: "self-hosted",
+        musicbrainz_base_url: "https://old.musicbrainz.test",
+        musicbrainz_basic_auth_configured: true,
+        musicbrainz_config_identity: "one",
+      },
+    };
+    const writes = vi.fn(() => new HttpResponse(null, { status: 204 }));
+    server.use(
+      http.get("/api/settings", () => json(current)),
+      http.put("/api/settings/musicbrainz", writes),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    fireEvent.change(await screen.findByLabelText("Базовый URL MusicBrainz"), {
+      target: { value: "https://draft.musicbrainz.test" },
+    });
+    fireEvent.click(screen.getByLabelText("Использовать HTTP Basic Auth"));
+    fireEvent.change(screen.getByLabelText("Имя пользователя"), {
+      target: { value: "user" },
+    });
+    fireEvent.change(screen.getByLabelText("Пароль"), {
+      target: { value: "secret" },
+    });
+    current = {
+      ...current,
+      settings: { ...current.settings, musicbrainz_config_identity: "two" },
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Обновить состояние" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Обновить состояние" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(
+      await screen.findByText(/повторно введите учётные данные/i),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(
+      await screen.findByRole("dialog", {
+        name: "Заменить сохранённое значение?",
+      }),
+    ).toBeVisible();
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "superseded",
+    "unverified",
+  ])("does not report success when the checked configuration is %s", async (result) => {
+    let current = {
+      ...settings,
+      settings: {
+        ...settings.settings,
+        musicbrainz_mode: "self-hosted",
+        musicbrainz_base_url: "https://old.musicbrainz.test",
+        musicbrainz_basic_auth_configured: false,
+        musicbrainz_config_identity: "one",
+      },
+    };
+    server.use(
+      http.get("/api/settings", () => json(current)),
+      http.put("/api/settings/musicbrainz", () => {
+        current = {
+          ...current,
+          settings: {
+            ...current.settings,
+            musicbrainz_basic_auth_configured: true,
+            musicbrainz_config_identity: "two",
+          },
+        };
+        return new HttpResponse(null, {
+          status: 204,
+          headers: { "X-MusicBrainz-Configuration-Identity": "two" },
+        });
+      }),
+      http.post("/api/settings/musicbrainz/check", () => {
+        current = {
+          ...current,
+          settings: {
+            ...current.settings,
+            musicbrainz_config_identity:
+              result === "superseded" ? "three" : "two",
+            musicbrainz_verified_at:
+              result === "unverified"
+                ? ""
+                : current.settings.musicbrainz_verified_at,
+          },
+        };
+        return json({ success: true });
+      }),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    fireEvent.click(
+      await screen.findByLabelText("Использовать HTTP Basic Auth"),
+    );
+    fireEvent.change(screen.getByLabelText("Имя пользователя"), {
+      target: { value: "user" },
+    });
+    fireEvent.change(screen.getByLabelText("Пароль"), {
+      target: { value: "secret" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(
+      await screen.findByText(/не удалось подтвердить состояние чтением/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("MusicBrainz проверен.")).not.toBeInTheDocument();
   });
 
   it("loads the staged work directory independently of the output directory", async () => {
@@ -1292,10 +1826,10 @@ describe("SettingsScreen", () => {
     const sourceScan = screen.getByRole("textbox", {
       name: /Сканирование источников/,
     });
-    expect(sourceScan).toHaveValue("1");
+    expect(sourceScan).toHaveValue("4");
     expect(
-      screen.getByRole("textbox", { name: /Фотографии артистов/ }),
-    ).toHaveValue("2");
+      screen.queryByRole("textbox", { name: /Фотографии артистов/ }),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByRole("textbox", { name: /Тяжёлые подпроцессы/ }),
     ).toHaveValue("4");
@@ -1409,7 +1943,7 @@ describe("SettingsScreen", () => {
       await screen.findByRole("textbox", {
         name: /Сканирование источников/,
       }),
-    ).toHaveValue("1");
+    ).toHaveValue("4");
   });
 
   it("focuses an invalid background field after closing the leave prompt", async () => {

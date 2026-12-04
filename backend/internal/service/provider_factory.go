@@ -58,6 +58,10 @@ func (f *ProviderFactory) LookupReleaseURLRelations(ctx context.Context, mbid st
 }
 
 func (f *ProviderFactory) musicBrainzForConfig(ctx context.Context, config settings.MusicBrainzConfig) (*musicbrainz.Provider, error) {
+	auth, err := f.registry.ReadMusicBrainzBasicAuth(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("read MusicBrainz credential configuration: %w", err)
+	}
 	throttle, delay, err := f.registry.GetMusicBrainzProviderSettings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read MusicBrainz provider settings: %w", err)
@@ -74,6 +78,7 @@ func (f *ProviderFactory) musicBrainzForConfig(ctx context.Context, config setti
 	}
 	return musicbrainz.NewProvider(musicbrainz.ProviderOptions{
 		BaseURL: baseURL, PublicGate: f.publicGate, HTTPClient: f.httpClient,
+		BasicAuth:              auth,
 		SelfHostedThrottle:     config.Mode == "self-hosted" && throttle,
 		SelfHostedDelaySeconds: delay, SelfHostedRateGate: f.selfHostedGate,
 	})

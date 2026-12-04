@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
@@ -99,12 +100,18 @@ func TestToolInstallationAndRiverWorkReserveAtomically(t *testing.T) {
 		if _, err := work.Insert(ctx, args, nil); !errors.Is(err, persistence.ErrToolInstallationActive) {
 			t.Fatalf("work raced uncommitted install: %v", err)
 		}
+		if _, err := work.Insert(ctx, persistence.PublicationSourceCleanupRequestArgs{OriginID: uuid.New()}, nil); err != nil {
+			t.Fatalf("cleanup dispatch blocked by uncommitted install: %v", err)
+		}
 		close(pausingClient.commit)
 		if err := <-result; err != nil {
 			t.Fatal(err)
 		}
 		if _, err := work.Insert(ctx, args, nil); !errors.Is(err, persistence.ErrToolInstallationActive) {
 			t.Fatalf("work ignored durable reservation: %v", err)
+		}
+		if _, err := work.Insert(ctx, persistence.PublicationSourceCleanupRequestArgs{OriginID: uuid.New()}, nil); err != nil {
+			t.Fatalf("cleanup dispatch blocked by committed install: %v", err)
 		}
 		if err := repo.RunInlineWork(ctx, func(context.Context) error {
 			return errors.New("inline work ran during installation")
@@ -176,6 +183,110 @@ func TestToolInstallationReservationEndsWithItsDelivery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInstallationSettlementWakesPendingAnalysisWhileClaimBorrowed(t *testing.T) {
+	for _, outcome := range []string{"failed", "succeeded"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx, db, repo, rawClient, toolsRoot := newToolInstallationAdmissionFixture(t)
+			work := persistence.NewWorkEnqueuer(db.DB, rawClient)
+			repo.SetRiverInserter(work)
+			install, err := enqueueToolInstallation(ctx, repo, work, toolsRoot, "8.0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running' WHERE id=?`, *install.RiverJobID); err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := repo.ClaimToolsExecutionDelivery(ctx, install.ID, install.Attempt, *install.RiverJobID, "install")
+			if err != nil || !claimed {
+				t.Fatalf("claim installation: %v, %v", claimed, err)
+			}
+
+			path := t.TempDir()
+			root := &persistence.SourceRoot{ID: uuid.New(), ConfiguredPath: path, DisplayName: "wake test", ProcessingMode: "in_place", Status: persistence.SourceRootStatusAvailable}
+			if err := persistence.NewSourceInventoryRepository(db).CreateSourceRoot(ctx, root); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.NewUpdate().Model((*persistence.SourceRoot)(nil)).Set("inventory_path=?", path).Set("scan_generation=1").Where("id=?", root.ID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			finished := time.Now().UTC()
+			scan := &persistence.Operation{ID: uuid.New(), Kind: "scan_source", State: "succeeded", Stage: "completed", InputSnapshot: []byte(`{}`), TargetSourceRootID: &root.ID, Attempt: 1, FinishedAt: &finished}
+			if _, err := db.NewInsert().Model(scan).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			stamp := time.Now().UTC().Truncate(time.Microsecond)
+			location := &persistence.SourceLocation{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "audio.flac", SizeBytes: 10, Mtime: stamp, LastSeenScanGeneration: 1, ProbeStatus: persistence.SourceProbeStatusAudio}
+			if _, err := db.NewInsert().Model(location).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			pending := &persistence.SourceAnalysisWork{ID: uuid.New(), LocationID: location.ID, CurrentLocationID: &location.ID, SourceRootID: root.ID, ConfiguredPath: path, InventoryPath: path, RelativePath: location.RelativePath, SizeBytes: 10, Mtime: stamp, OriginScanOperationID: scan.ID}
+			if _, err := db.NewInsert().Model(pending).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.NewInsert().Model(&persistence.SourceAnalysisStep{WorkID: pending.ID, Step: string(persistence.SourceStepProbe), State: "pending"}).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name, setting_value) VALUES ('setup_completed_at', 'fixture') ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+				t.Fatal(err)
+			}
+			settle := func() (bool, error) {
+				if outcome == "failed" {
+					return repo.FailInstallationDelivery(ctx, install.ID, install.Attempt, *install.RiverJobID, *install.TargetInstallationID, "verify", "fixture")
+				}
+				return repo.FinalizeInstallation(ctx, install.ID, install.Attempt, *install.RiverJobID, *install.TargetInstallationID, "ffmpeg", "linux", "amd64", "active_ffmpeg_installation_id", tools.VerificationResult{Version: "synthetic", Evidence: map[string]string{"ffmpeg": "synthetic"}}, time.Now().UTC())
+			}
+			repo.SetRiverInserter(persistence.NewWorkEnqueuer(db.DB, &failingWakeAdmissionClient{Client: rawClient}))
+			if _, err := settle(); !errors.Is(err, errAdmissionWakeInsert) {
+				t.Fatalf("settle with failed wake: %v", err)
+			}
+			var state string
+			if err := db.NewRaw("SELECT state FROM operation WHERE id=?", install.ID).Scan(ctx, &state); err != nil || state != "running" {
+				t.Fatalf("operation after rollback = %q, %v", state, err)
+			}
+			repo.SetRiverInserter(work)
+			changed, err := settle()
+			if err != nil || !changed {
+				t.Fatalf("settle installation: %v, %v", changed, err)
+			}
+			if err := db.NewRaw("SELECT state FROM operation WHERE id=?", install.ID).Scan(ctx, &state); err != nil || state != outcome {
+				t.Fatalf("operation state = %q, %v", state, err)
+			}
+			var count int
+			if err := db.NewRaw("SELECT count(*) FROM river_job WHERE kind=? AND args->>'root_id'=?", persistence.SourceAnalysisRootWakeJobKind, root.ID.String()).Scan(ctx, &count); err != nil || count != 1 {
+				t.Fatalf("wake count = %d, %v", count, err)
+			}
+			preflight := false
+			err = repo.RunInlineWork(ctx, func(context.Context) error {
+				preflight = true
+				return nil
+			})
+			if !errors.Is(err, persistence.ErrToolInstallationActive) || preflight {
+				t.Fatalf("wake preflight ran under borrowed claim: %v, %v", preflight, err)
+			}
+			if _, err := work.Insert(ctx, service.SourceAnalysisJobArgs{OperationID: uuid.New()}, nil); !errors.Is(err, persistence.ErrToolInstallationActive) {
+				t.Fatalf("analysis ignored borrowed claim: %v", err)
+			}
+			if err := repo.ReleaseToolsExecutionDelivery(ctx, install.ID, install.Attempt, *install.RiverJobID, "install"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := work.Insert(ctx, service.SourceAnalysisJobArgs{OperationID: uuid.New()}, nil); err != nil {
+				t.Fatalf("analysis blocked after claim release: %v", err)
+			}
+		})
+	}
+}
+
+var errAdmissionWakeInsert = errors.New("wake insertion failed")
+
+type failingWakeAdmissionClient struct{ *river.Client[*sql.Tx] }
+
+func (c *failingWakeAdmissionClient) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	if _, ok := args.(persistence.SourceAnalysisRootWakeArgs); ok {
+		return nil, errAdmissionWakeInsert
+	}
+	return c.Client.InsertTx(ctx, tx, args, opts)
 }
 
 type toolAdmissionTickArgs struct{}

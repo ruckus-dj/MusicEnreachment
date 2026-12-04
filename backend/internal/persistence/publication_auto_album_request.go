@@ -331,10 +331,26 @@ func (repository *SetupManagerRepository) CompletePublicationAutoAlbumDelivery(c
 	if applyID == uuid.Nil || delivery == uuid.Nil {
 		return ErrPublicationAlbumDeliveryStale
 	}
-	_, err := repository.db.NewRaw(`WITH request AS (
+	return completePublicationAutoAlbumDelivery(ctx, repository.db, applyID, delivery, failed)
+}
+
+func completePublicationAutoAlbumDelivery(ctx context.Context, db bun.IDB, applyID, delivery uuid.UUID, failed bool) error {
+	_, err := db.NewRaw(`WITH request AS (
 		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL AND artwork_job_id IS NULL
+	AND NOT (scope @> '[{"prerequisites":{"cover_ready":true}}]'::jsonb)
 		RETURNING apply_operation_id
 	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?
 	WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, applyID, delivery, failed).Exec(ctx)
 	return err
+}
+
+// AutomaticAlbumCoverAlreadyReleased distinguishes planning work from a grant
+// already handed off to child jobs, including a planner replay after commit.
+func (repository *SetupManagerRepository) AutomaticAlbumCoverAlreadyReleased(ctx context.Context, applyID, delivery uuid.UUID) (bool, error) {
+	var ready bool
+	err := repository.db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?
+		AND scope @> '[{"prerequisites":{"cover_ready":true}}]'::jsonb
+	)`, applyID, delivery).Scan(ctx, &ready)
+	return ready, err
 }

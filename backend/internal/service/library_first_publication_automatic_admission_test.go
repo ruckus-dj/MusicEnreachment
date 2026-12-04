@@ -69,6 +69,39 @@ type automaticAdmissionServiceRepository struct {
 	lastFirst     *persistence.FirstPublicationAdmission
 }
 
+type automaticAlbumPrerequisiteFixture struct {
+	request  persistence.PublicationAutoAlbumRequest
+	inputs   []persistence.AutomaticAlbumPositionInput
+	begins   int
+	marks    int
+	applyID  uuid.UUID
+	delivery uuid.UUID
+	edition  uuid.UUID
+	markErr  error
+	onMark   func(uuid.UUID) error
+}
+
+func (fixture *automaticAlbumPrerequisiteFixture) BeginAutomaticAlbumPrerequisites(_ context.Context, request persistence.PublicationAutoAlbumRequest, inputs []persistence.AutomaticAlbumPositionInput, _ persistence.RiverInserter) error {
+	fixture.begins++
+	fixture.request = request
+	fixture.inputs = inputs
+	return nil
+}
+
+func (fixture *automaticAlbumPrerequisiteFixture) MarkAutomaticAlbumCoverReady(_ context.Context, applyID, delivery, edition uuid.UUID, _ persistence.RiverInserter) error {
+	fixture.marks++
+	fixture.applyID, fixture.delivery, fixture.edition = applyID, delivery, edition
+	if fixture.onMark != nil {
+		return fixture.onMark(edition)
+	}
+	return fixture.markErr
+}
+
+type automaticAlbumAdmissionRepository struct {
+	*automaticAdmissionServiceRepository
+	*automaticAlbumPrerequisiteFixture
+}
+
 func (repository *automaticAdmissionServiceRepository) AdmitFirstPublicationFromPreview(_ context.Context, first persistence.FirstPublicationAdmission, _ persistence.RiverInserter) (uuid.UUID, error) {
 	repository.manualCalls++
 	repository.lastFirst = &first
@@ -144,7 +177,7 @@ func automaticAdmissionFixture(t *testing.T) (*automaticAdmissionServiceReposito
 	return repository, runtime, releaseID, positionID, guard
 }
 
-func TestAutomaticAlbumAdmissionPreparesCoverBeforePositionLoop(t *testing.T) {
+func TestAutomaticAlbumAdmissionEnrollsLyricsBeforeCover(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
 	repository.snapshot.EffectiveCover = persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}
 	repository.authoritative.EffectiveCover = repository.snapshot.EffectiveCover
@@ -155,27 +188,42 @@ func TestAutomaticAlbumAdmissionPreparesCoverBeforePositionLoop(t *testing.T) {
 		repository.snapshot.SourceAssociations[index].Selected = index == 0
 	}
 	request := persistence.PublicationAutoAlbumRequest{
-		OutputEpoch: guard.OutputEpoch, ReleaseID: releaseID,
+		ApplyOperationID: uuid.New(), Delivery: uuid.New(), OutputEpoch: guard.OutputEpoch, ReleaseID: releaseID,
 		Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: positionID, WorkIDs: []uuid.UUID{repository.snapshot.Sources[0].Input.WorkID}}},
 	}
-	acquisition := &artworkPreparationFixture{}
-	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(acquisition)
-	// The fixture intentionally lacks the album admission repository method, so
-	// the per-position loop fails after cover preparation. The failure must not
-	// be the optional cover error.
+	edition := uuid.New()
+	repository.snapshot.ArtworkEditionMBID = edition
+	prerequisites := &automaticAlbumPrerequisiteFixture{}
+	acquisition := &artworkPreparationFixture{onReady: func() {
+		if prerequisites.begins != 1 || prerequisites.marks != 0 {
+			t.Fatalf("during cover: begins=%d marks=%d", prerequisites.begins, prerequisites.marks)
+		}
+	}}
+	service := newLibraryPublications(&automaticAlbumAdmissionRepository{repository, prerequisites}, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(acquisition)
 	err := service.AdmitAutomaticAlbum(context.Background(), request)
 	if acquisition.calls != 1 || len(acquisition.releases) != 1 || acquisition.releases[0] != releaseID {
 		t.Fatalf("cover acquisition calls/releases = %d/%v", acquisition.calls, acquisition.releases)
 	}
-	if err == nil || errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-		t.Fatalf("automatic album result = %v", err)
+	if !errors.Is(err, ErrAutomaticAlbumPrerequisitesPending) {
+		t.Fatalf("automatic album result = %v, want prerequisites pending", err)
+	}
+	if prerequisites.request.ApplyOperationID != request.ApplyOperationID || prerequisites.request.Delivery != request.Delivery ||
+		len(prerequisites.inputs) != 1 || prerequisites.inputs[0].PositionID != positionID ||
+		prerequisites.inputs[0].Fingerprint == "" || len(prerequisites.inputs[0].LyricsInput) == 0 ||
+		prerequisites.marks != 1 || prerequisites.applyID != request.ApplyOperationID ||
+		prerequisites.delivery != request.Delivery || prerequisites.edition != edition || repository.manualCalls != 0 {
+		t.Fatalf("prerequisites = %#v, manual calls = %d", prerequisites, repository.manualCalls)
 	}
 
+	*prerequisites = automaticAlbumPrerequisiteFixture{}
 	acquisition = &artworkPreparationFixture{err: ErrProviderArtworkPending}
 	service.WithPublicationArtwork(acquisition)
 	err = service.AdmitAutomaticAlbum(t.Context(), request)
 	if !errors.Is(err, ErrProviderArtworkPending) || acquisition.calls != 1 {
 		t.Fatalf("while artwork is pending: calls=%d, error=%v; want stop before position admission", acquisition.calls, err)
+	}
+	if prerequisites.begins != 1 || prerequisites.marks != 0 || repository.manualCalls != 0 {
+		t.Fatalf("pending cover: begins=%d marks=%d admissions=%d", prerequisites.begins, prerequisites.marks, repository.manualCalls)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -192,6 +240,7 @@ func TestAutomaticAlbumAdmissionPreparesCoverBeforePositionLoop(t *testing.T) {
 
 type albumCoverPreparationRepository struct {
 	firstPreviewRepository
+	automaticAlbumPrerequisiteFixture
 	snapshots map[uuid.UUID]*persistence.LibraryFirstPublicationContext
 }
 
@@ -245,15 +294,23 @@ func TestAutomaticAlbumPreparesCoverFromNextEligiblePosition(t *testing.T) {
 	}
 	acquisition := &artworkPreparationFixture{}
 	service := newLibraryPublications(repository, firstPreviewSettings{format: "mka"}, libraryPublicationsTestRiver{}, tools.Platform{}).WithPublicationArtwork(acquisition)
-	_ = service.AdmitAutomaticAlbum(context.Background(), request)
+	if err := service.AdmitAutomaticAlbum(context.Background(), request); !errors.Is(err, ErrAutomaticAlbumPrerequisitesPending) {
+		t.Fatalf("automatic album result = %v", err)
+	}
 	if acquisition.calls != 1 || len(acquisition.releases) != 1 || acquisition.releases[0] != releaseID {
 		t.Fatalf("cover acquisition calls/releases = %d/%v", acquisition.calls, acquisition.releases)
+	}
+	if len(repository.inputs) != 1 || repository.inputs[0].PositionID != eligiblePosition {
+		t.Fatalf("enrolled positions = %#v", repository.inputs)
 	}
 }
 
 func TestManualFirstAdmissionRemainsOnPublicConfirmationPath(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
-	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
+	artistMBID := uuid.NewString()
+	repository.snapshot.ReleasePrimaryCredits[0].MBID = &artistMBID
+	discography := &manualDiscographyFixture{completeErr: errors.New("discography unavailable")}
+	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithArtistDiscography(discography)
 	choice, err := automaticFirstSourceChoice(repository.snapshot, publication.AudioFormatMKA)
 	if err != nil {
 		t.Fatal(err)
@@ -275,6 +332,9 @@ func TestManualFirstAdmissionRemainsOnPublicConfirmationPath(t *testing.T) {
 	}
 	if repository.manualCalls != 1 {
 		t.Fatalf("manual calls = %d", repository.manualCalls)
+	}
+	if discography.startCalls != 0 || discography.ensureCalls != 0 {
+		t.Fatalf("publication requested discography: start=%d, ensure=%d", discography.startCalls, discography.ensureCalls)
 	}
 	if repository.lastFirst == nil || repository.lastFirst.SourceSelection == nil || repository.lastFirst.SourceSelection.AssociationID != preview.SelectedSource.AssociationID {
 		t.Fatalf("explicit manual source intent = %#v", repository.lastFirst)

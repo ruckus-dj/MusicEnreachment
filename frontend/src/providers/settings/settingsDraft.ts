@@ -26,6 +26,7 @@ export type SettingsDraftValue = {
   value: string;
   baseline: string;
   revision: number;
+  configurationIdentity?: string;
 };
 export type SettingsDraftSnapshot = Partial<
   Record<SettingsDraftField, SettingsDraftValue>
@@ -92,7 +93,22 @@ export function readSettingsDraft(
           ))
       )
         return null;
-      snapshot[field] = { ...(entry as SettingsDraftValue) };
+      const draft = entry as SettingsDraftValue;
+      if (
+        field === "musicBrainzURL" &&
+        draft.configurationIdentity !== undefined &&
+        typeof draft.configurationIdentity !== "string"
+      )
+        return null;
+      snapshot[field] = {
+        value: draft.value,
+        baseline: draft.baseline,
+        revision: draft.revision,
+        ...(field === "musicBrainzURL" &&
+        draft.configurationIdentity !== undefined
+          ? { configurationIdentity: draft.configurationIdentity }
+          : {}),
+      };
     }
     return Object.keys(snapshot).length ? snapshot : null;
   } catch {

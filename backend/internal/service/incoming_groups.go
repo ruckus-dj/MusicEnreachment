@@ -84,6 +84,22 @@ func (groups *IncomingGroups) Snapshot(ctx context.Context) (IncomingGroupingSna
 	return groups.snapshot(ctx, true)
 }
 
+// snapshot never initiates a refresh. Strict callers defer while the persisted
+// grouping is dirty; reads can render its current, reconciled projection.
+func (groups *IncomingGroups) snapshot(ctx context.Context, allowDirty bool) (IncomingGroupingSnapshot, error) {
+	if groups == nil || groups.store == nil {
+		return IncomingGroupingSnapshot{}, fmt.Errorf("incoming grouping store is unavailable")
+	}
+	partition, err := groups.store.ReadPartition(ctx)
+	if err != nil {
+		return IncomingGroupingSnapshot{}, err
+	}
+	if partition.State.NeedsRefresh && !allowDirty {
+		return IncomingGroupingSnapshot{}, ErrMatchingGroupingDirty
+	}
+	return buildIncomingSnapshot(partition.State.Revision, partition.Captures, partition.Groups)
+}
+
 // Count returns the number of visible groups without refreshing or writing the
 // stored partition. When invalidated, use the same reconciliation as the list.
 func (groups *IncomingGroups) Count(ctx context.Context) (int, error) {
@@ -94,38 +110,11 @@ func (groups *IncomingGroups) Count(ctx context.Context) (int, error) {
 	if err != nil || current {
 		return count, err
 	}
-	partition, err := groups.store.ReadPartition(ctx)
-	if err != nil {
-		return 0, err
-	}
-	snapshot, err := buildIncomingSnapshot(partition.State.Revision, partition.Captures, partition.Groups)
+	snapshot, err := groups.Snapshot(ctx)
 	if err != nil {
 		return 0, err
 	}
 	return len(snapshot.Groups), nil
-}
-
-func (groups *IncomingGroups) snapshot(ctx context.Context, refresh bool) (IncomingGroupingSnapshot, error) {
-	if groups == nil || groups.store == nil {
-		return IncomingGroupingSnapshot{}, fmt.Errorf("incoming grouping store is unavailable")
-	}
-	partition, err := groups.store.ReadPartition(ctx)
-	if err != nil {
-		return IncomingGroupingSnapshot{}, err
-	}
-	if partition.State.NeedsRefresh {
-		if !refresh {
-			return IncomingGroupingSnapshot{}, ErrMatchingEvaluationDeferred
-		}
-		if err := groups.RefreshIfNeeded(ctx); err != nil {
-			return IncomingGroupingSnapshot{}, err
-		}
-		partition, err = groups.store.ReadPartition(ctx)
-		if err != nil {
-			return IncomingGroupingSnapshot{}, err
-		}
-	}
-	return buildIncomingSnapshot(partition.State.Revision, partition.Captures, partition.Groups)
 }
 
 func buildIncomingSnapshot(epoch int64, captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) (IncomingGroupingSnapshot, error) {

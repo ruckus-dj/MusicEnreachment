@@ -2,6 +2,10 @@ import { useState } from "react";
 import { Tooltip, TooltipTrigger } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
 import { AppIcon } from "../../components/AppIcon";
+import {
+  MusicBrainzBasicAuthFields,
+  type MusicBrainzBasicAuthProps,
+} from "./MusicBrainzBasicAuthFields";
 
 export type SetupMusicBrainzLocale = "en" | "ru";
 
@@ -20,6 +24,8 @@ export interface SetupMusicBrainzFieldsProps {
   verificationError?: string;
   verificationPending?: boolean;
   disabled?: boolean;
+  basicAuth?: MusicBrainzBasicAuthProps;
+  verifyDisabled?: boolean;
   /** Runs an explicit MusicBrainz connection check. */
   onVerify?: () => void;
   /** Requests a check after the URL field loses focus. */
@@ -87,6 +93,8 @@ export function SetupMusicBrainzFields({
   verificationError,
   verificationPending,
   disabled,
+  basicAuth,
+  verifyDisabled,
   onVerify,
   onBaseURLBlur,
   onModeChange,
@@ -105,7 +113,7 @@ export function SetupMusicBrainzFields({
   const verifyButton = onVerify && (
     <AppButton
       aria-busy={checking || undefined}
-      isDisabled={disabled || checking}
+      isDisabled={disabled || checking || verifyDisabled}
       onPress={onVerify}
       className={
         mode === "self-hosted"
@@ -203,7 +211,7 @@ export function SetupMusicBrainzFields({
               onKeyDown={(event) => {
                 if (event.key !== "Enter") return;
                 event.preventDefault();
-                if (!checking) onVerify?.();
+                if (!checking && !verifyDisabled) onVerify?.();
               }}
               autoComplete="off"
               spellCheck={false}
@@ -239,7 +247,7 @@ export function SetupMusicBrainzFields({
                   <AppButton
                     variant="icon"
                     aria-label={text.musicBrainzVerified}
-                    isDisabled={disabled}
+                    isDisabled={disabled || verifyDisabled}
                     onPress={onVerify}
                     className="h-auto min-h-0 w-9 min-w-9 shrink-0 rounded-none text-[var(--success)] hover:bg-[var(--success-soft)] pointer-coarse:min-h-10"
                   >
@@ -289,6 +297,9 @@ export function SetupMusicBrainzFields({
             </p>
           ) : null}
         </div>
+      )}
+      {mode === "self-hosted" && basicAuth && (
+        <MusicBrainzBasicAuthFields locale={locale} auth={basicAuth} />
       )}
       {mode !== "self-hosted" && verifyButton}
     </fieldset>
