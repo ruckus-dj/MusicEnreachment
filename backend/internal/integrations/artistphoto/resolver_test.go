@@ -72,7 +72,7 @@ func TestResolvePrefersExplicitCommonsImageAndSanitizesAttribution(t *testing.T)
 		if r.URL.Path != "/ws/2/artist/"+testArtistMBID {
 			t.Errorf("musicbrainz path = %q", r.URL.Path)
 		}
-		if got := r.URL.Query().Get("inc"); got != "url-rels" {
+		if got := r.URL.Query().Get("inc"); got != "genres url-rels" {
 			t.Errorf("musicbrainz includes = %q", got)
 		}
 		if got := r.Header.Get("User-Agent"); got != musicbrainz.UserAgent {

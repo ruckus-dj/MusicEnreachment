@@ -49,6 +49,30 @@ func NormalizeMusicBrainzArtistSearch(result musicbrainz.SearchResult) (persiste
 	return graph, nil
 }
 
+// NormalizeMusicBrainzArtistLookup retains the direct artist card independently
+// of the partial artist evidence embedded in other responses.
+func NormalizeMusicBrainzArtistLookup(result musicbrainz.LookupResult) (persistence.ProviderGraph, error) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(result.Entity.Raw, &raw); err != nil {
+		return persistence.ProviderGraph{}, fmt.Errorf("decode MusicBrainz artist: %w", err)
+	}
+	id, name := stringField(raw, "id"), stringField(raw, "name")
+	if !validMBIDString(id) || name == "" {
+		return persistence.ProviderGraph{}, fmt.Errorf("MusicBrainz artist is missing a valid id or name")
+	}
+	key := strings.ToLower(id)
+	graph := persistence.ProviderGraph{
+		Artists: []persistence.ProviderArtist{{
+			ID:          uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+key)),
+			ProviderKey: key, Name: name, RawSource: cloneJSON(result.Entity.Raw),
+		}},
+	}
+	if err := appendSourceEntity(&graph, "artist", id, name, raw, 3, true); err != nil {
+		return persistence.ProviderGraph{}, err
+	}
+	return graph, nil
+}
+
 // NormalizeMusicBrainzArtistReleaseBrowse adds only sparse release summaries;
 // an absent media/tracklist in a browse response is not evidence of deletion.
 func NormalizeMusicBrainzArtistReleaseBrowse(result musicbrainz.SearchResult) (persistence.ProviderGraph, error) {

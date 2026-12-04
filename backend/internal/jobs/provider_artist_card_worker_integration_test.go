@@ -1,0 +1,149 @@
+//go:build integration
+
+package jobs
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+)
+
+func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
+	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	var browseCalls, cardCalls atomic.Int32
+	var healthy atomic.Bool
+	started, unblock := make(chan struct{}), make(chan struct{})
+	unblockOnce := sync.OnceFunc(func() { close(unblock) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/artist/") {
+			if cardCalls.Add(1) == 1 {
+				close(started)
+				select {
+				case <-unblock:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if !healthy.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"` + artist + `","name":"Artist","genres":[]}`))
+			return
+		}
+		browseCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"release-count":0,"release-offset":0,"releases":[]}`))
+	}))
+	defer func() {
+		unblockOnce()
+		server.Close()
+	}()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	repo := persistence.NewSetupManagerRepository(db)
+	cache := persistence.NewProviderCacheRepository(db)
+	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	operations := service.NewOperations(repo)
+	providerWorker := NewProviderFetchWorker(fetch, operations)
+	client, pool, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, providerWorker)
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
+	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 2, MusicBrainzUsesSelfHosted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	fetch.WithDurableOperations(repo, client)
+	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted, river.EventKindJobFailed)
+	defer unsubscribe()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer stopRiverClient(t, client)
+	op, err := fetch.StartProviderOperation(ctx, "artist_release_browse", artist, 0, 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("artist lookup did not start")
+	}
+	awaitRiverCompletion(t, ctx, events, *op.RiverJobID)
+	completed := readScanDispatchOperation(t, ctx, repo, op.ID)
+	if completed.State != "succeeded" || browseCalls.Load() != 1 {
+		t.Fatalf("browse state=%s requests=%d", completed.State, browseCalls.Load())
+	}
+	page, err := fetch.CachedResponse(ctx, "artist-release-browse:"+artist+":0:100")
+	if err != nil || page == nil || len(page.Payload) == 0 {
+		t.Fatalf("accepted browse page = %+v, %v", page, err)
+	}
+	reused, err := fetch.StartProviderOperation(ctx, "artist_release_browse", artist, 0, 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitRiverCompletion(t, ctx, events, *reused.RiverJobID)
+	var cardJobs int
+	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, (persistence.MusicBrainzArtistCardArgs{}).Kind()).Scan(ctx, &cardJobs); err != nil {
+		t.Fatal(err)
+	}
+	if cardJobs != 1 || browseCalls.Load() != 1 {
+		t.Fatalf("active artist jobs=%d browse requests=%d", cardJobs, browseCalls.Load())
+	}
+	unblockOnce()
+	var cardJobID int64
+	for cardJobID == 0 {
+		select {
+		case event := <-events:
+			if event.Kind == river.EventKindJobFailed && event.Job.Kind == (persistence.MusicBrainzArtistCardArgs{}).Kind() {
+				cardJobID = event.Job.ID
+			}
+		case <-ctx.Done():
+			t.Fatal("artist job did not fail for retry")
+		}
+	}
+	healthy.Store(true)
+	if _, err := client.JobRetry(ctx, cardJobID); err != nil {
+		t.Fatal(err)
+	}
+	awaitRiverCompletion(t, ctx, events, cardJobID)
+	card, err := fetch.CachedResponse(ctx, "artist-lookup:"+artist)
+	if err != nil || card == nil || card.FetchedAt == nil || len(card.Payload) == 0 || browseCalls.Load() != 1 {
+		t.Fatalf("artist card=%+v browse requests=%d err=%v", card, browseCalls.Load(), err)
+	}
+	calls := cardCalls.Load()
+	if err := fetch.ExecuteArtistCard(ctx, persistence.MusicBrainzArtistCardArgs{
+		SourceID: card.ProviderSourceID, ConfigurationIdentity: "stale", ArtistMBID: artist,
+	}); err != nil || cardCalls.Load() != calls {
+		t.Fatalf("stale artist job made HTTP requests: calls=%d err=%v", cardCalls.Load(), err)
+	}
+	again, err := fetch.StartProviderOperation(ctx, "artist_release_browse", artist, 0, 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitRiverCompletion(t, ctx, events, *again.RiverJobID)
+	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, (persistence.MusicBrainzArtistCardArgs{}).Kind()).Scan(ctx, &cardJobs); err != nil {
+		t.Fatal(err)
+	}
+	if cardJobs != 2 || browseCalls.Load() != 1 {
+		t.Fatalf("completed artist job blocked new enqueue: jobs=%d browse=%d", cardJobs, browseCalls.Load())
+	}
+}

@@ -293,6 +293,157 @@ func TestLookupRejectsResponseForDifferentMBID(t *testing.T) {
 	}
 }
 
+func TestStandardLookupContracts(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	tests := []struct {
+		name     string
+		body     string
+		includes []string
+		lookup   func(*musicbrainz.Provider) (musicbrainz.LookupResult, error)
+	}{
+		{
+			name:     "artist",
+			body:     `{"id":"` + id + `","name":"Artist","sort-name":"Artist","genres":[{"name":"rock"}],"relations":[{"type":"image","url":{"resource":"https://example.com/image"}}]}`,
+			includes: []string{"genres", "url-rels"},
+			lookup: func(p *musicbrainz.Provider) (musicbrainz.LookupResult, error) {
+				return p.LookupArtist(t.Context(), id)
+			},
+		},
+		{
+			name:     "release",
+			body:     `{"id":"` + id + `","title":"Album","artist-credit":[{"name":"Artist"}],"media":[{"position":1,"tracks":[{"position":1,"title":"Track","recording":{"id":"` + id + `","title":"Track"}}]}],"label-info":[],"release-group":{"id":"` + id + `"},"genres":[],"relations":[]}`,
+			includes: []string{"artists", "artist-credits", "recordings", "labels", "release-groups", "genres", "isrcs", "recording-level-rels", "work-level-rels", "work-rels", "artist-rels", "url-rels"},
+			lookup: func(p *musicbrainz.Provider) (musicbrainz.LookupResult, error) {
+				return p.LookupRelease(t.Context(), id)
+			},
+		},
+		{
+			name:     "recording",
+			body:     `{"id":"` + id + `","title":"Track","length":120000,"artist-credit":[{"name":"Artist"}],"releases":[],"genres":[],"isrcs":[],"relations":[]}`,
+			includes: []string{"artists", "artist-credits", "releases", "genres", "isrcs", "work-level-rels", "work-rels", "artist-rels"},
+			lookup: func(p *musicbrainz.Provider) (musicbrainz.LookupResult, error) {
+				return p.LookupRecording(t.Context(), id)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/ws/2/"+tt.name+"/"+id {
+					t.Errorf("unexpected lookup path %q", r.URL.Path)
+				}
+				got := strings.Fields(r.URL.Query().Get("inc"))
+				slices.Sort(got)
+				want := slices.Clone(tt.includes)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Errorf("includes = %v, want %v", got, want)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+			provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := tt.lookup(provider)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(result.Raw) != tt.body || string(result.Entity.Raw) != tt.body {
+				t.Errorf("lookup did not preserve response fields: %s", result.Raw)
+			}
+		})
+	}
+}
+
+func TestStandardLookupRejectsMissingIdentityFields(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	tests := []struct {
+		name   string
+		body   string
+		lookup func(*musicbrainz.Provider) error
+	}{
+		{"artist missing id", `{"name":"Artist"}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupArtist(context.Background(), id)
+			return err
+		}},
+		{"artist missing name", `{"id":"` + id + `"}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupArtist(context.Background(), id)
+			return err
+		}},
+		{"release missing id", `{"title":"Album"}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupRelease(context.Background(), id)
+			return err
+		}},
+		{"release missing title", `{"id":"` + id + `"}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupRelease(context.Background(), id)
+			return err
+		}},
+		{"recording missing id", `{"title":"Track"}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupRecording(context.Background(), id)
+			return err
+		}},
+		{"recording missing title", `{"id":"` + id + `"}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupRecording(context.Background(), id)
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+			provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.lookup(provider); err == nil {
+				t.Fatal("lookup accepted response without identity field")
+			}
+		})
+	}
+}
+
+// This contract distinguishes a complete empty tracklist from an incomplete
+// response. Enforcement before replacing stored data belongs to M01.3.
+func TestReleaseLookupMediaCompletenessContract(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	tests := []struct {
+		name     string
+		body     string
+		complete bool
+	}{
+		{name: "missing", body: `{"id":"` + id + `","title":"Album"}`},
+		{name: "null", body: `{"id":"` + id + `","title":"Album","media":null}`},
+		{name: "empty", body: `{"id":"` + id + `","title":"Album","media":[]}`, complete: true},
+		{name: "medium without tracks", body: `{"id":"` + id + `","title":"Album","media":[{"position":1}]}`, complete: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+			provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := provider.LookupRelease(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.ReleaseMediaComplete != tt.complete {
+				t.Fatalf("complete = %t, want %t", result.ReleaseMediaComplete, tt.complete)
+			}
+		})
+	}
+}
+
 func TestLookupReleaseRequestsGenresAndRetainsRawGenres(t *testing.T) {
 	const releaseID = "11111111-1111-4111-8111-111111111111"
 	var inc string

@@ -635,6 +635,21 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 				WHERE provider_source_id = ? AND cache_key = ? AND generation = ? AND fetch_order = ?`, string(response.Payload), response.FetchedAt, response.Revision, ticket.ProviderSourceID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
 			return fmt.Errorf("apply successful provider response: save response: %w", err)
 		}
+		if strings.HasPrefix(ticket.CacheKey, "release-lookup:") {
+			artworkKey := "release-url-lookup-v1:" + strings.TrimPrefix(ticket.CacheKey, "release-lookup:")
+			if _, err := tx.NewRaw(`DELETE FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
+				ticket.ProviderSourceID, artworkKey).Exec(ctx); err != nil {
+				return fmt.Errorf("apply successful provider response: clear artwork lookup: %w", err)
+			}
+			if response.ReleaseURLRelationsIncluded {
+				if _, err := tx.NewRaw(`INSERT INTO provider_response_cache
+					(provider_source_id,provider_id,cache_key,payload,fetched_at,generation,fetch_order)
+					VALUES (?,?,?,jsonb_build_object('relations', COALESCE(NULLIF(?::jsonb->'relations', 'null'::jsonb), '[]'::jsonb)),?,?,?)`, ticket.ProviderSourceID, ticket.ProviderID, artworkKey,
+					string(response.Payload), response.FetchedAt, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
+					return fmt.Errorf("apply successful provider response: save artwork lookup: %w", err)
+				}
+			}
+		}
 		accepted, err := applyProviderSourceGraph(ctx, tx, ticket, response.Graph)
 		if err != nil {
 			return fmt.Errorf("apply successful provider response: save source projection: %w", err)

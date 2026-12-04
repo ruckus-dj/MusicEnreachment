@@ -115,6 +115,7 @@ func TestManualLookupCacheReuseRunsProviderWorkerAndSealsExactResponsePostgreSQL
 			persistence.NewIncomingMatchCandidateRepository(db), registry), operations)
 	client, listenerPool, err := jobs.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, providerWorker)
+		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(fetch))
 		river.AddWorker(workers, matchingWorker)
 	})
 	if err != nil {

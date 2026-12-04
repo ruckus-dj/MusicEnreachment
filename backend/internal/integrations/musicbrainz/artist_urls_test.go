@@ -16,9 +16,10 @@ func TestLookupReleaseURLRelationsUsesOnlyExactEdition(t *testing.T) {
 	for _, responseID := range []string{edition, "12345678-1234-4234-8234-123456789def"} {
 		t.Run(responseID, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/ws/2/release/"+edition || r.URL.Query().Get("inc") != "url-rels" {
+				if r.URL.Path != "/ws/2/release/"+edition {
 					t.Errorf("unexpected lookup %s", r.URL)
 				}
+				requireLookupIncludes(t, r.URL.Query().Get("inc"), "url-rels", "recordings", "genres")
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Exact Edition","relations":[
 					{"type":"streaming","url":{"resource":"https://music.apple.com/gb/album/42"}},

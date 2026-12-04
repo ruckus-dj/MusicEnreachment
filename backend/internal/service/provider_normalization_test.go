@@ -318,6 +318,30 @@ func TestNormalizeArtistSearchAndBrowseAreSparseAndPreserveRawFields(t *testing.
 	}
 }
 
+func TestNormalizeMusicBrainzArtistLookupRetainsDirectFields(t *testing.T) {
+	raw := json.RawMessage(`{"id":"` + artistMBID + `","name":"Artist","sort-name":"Artist, The","genres":[{"name":"rock"}],"relations":[]}`)
+	graph, err := NormalizeMusicBrainzArtistLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: raw}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(graph.Artists) != 1 || len(graph.Entities) != 1 {
+		t.Fatalf("artist lookup graph = %+v", graph)
+	}
+	entity := graph.Entities[0]
+	if entity.Kind != "artist" || entity.ProviderKey != artistMBID || entity.Authority != 3 || !entity.Complete {
+		t.Fatalf("artist lookup entity = %+v", entity)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(entity.Fields, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"name", "sort-name", "genres", "relations"} {
+		if _, ok := fields[field]; !ok {
+			t.Errorf("missing direct field %q", field)
+		}
+	}
+}
+
 func TestAppendSourceEntityMergesFieldAuthorityIndependently(t *testing.T) {
 	var graph persistence.ProviderGraph
 	if err := normalizeRecording(json.RawMessage(`{"id":"`+recordingMBID+`","title":"Recording","country":"GB"}`), &graph, 2, true); err != nil {

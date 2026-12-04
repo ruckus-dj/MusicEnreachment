@@ -69,6 +69,15 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 	var blocked atomic.Bool
 	blocked.Store(true)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws/2/artist/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+			if blocked.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Artist"}`))
+			return
+		}
 		if r.URL.Path != "/ws/2/release/" {
 			t.Errorf("unexpected MusicBrainz path: %s", r.URL.Path)
 		}
@@ -152,22 +161,25 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 	if err := worker.Work(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	if inserter.calls != 2 {
-		t.Fatalf("resume insert calls = %d, want 2", inserter.calls)
+	if inserter.calls != 3 {
+		t.Fatalf("card and resume insert calls = %d, want 3", inserter.calls)
 	}
-	resume, ok := inserter.args[1].(persistence.PublicationAutoAlbumArgs)
+	if _, ok := inserter.args[1].(persistence.MusicBrainzArtistCardArgs); !ok {
+		t.Fatalf("artist card args = %#v", inserter.args[1])
+	}
+	resume, ok := inserter.args[2].(persistence.PublicationAutoAlbumArgs)
 	if !ok || resume.ApplyOperationID != applyID || resume.Delivery == uuid.Nil || resume.Delivery == delivery || resume.DiscographyFailure != "" {
 		t.Fatalf("resume args = %#v", inserter.args[1])
 	}
-	if inserter.opts[1] == nil || inserter.opts[1].Queue != persistence.PublicationAutoAlbumQueue ||
-		!inserter.opts[1].UniqueOpts.ByArgs {
-		t.Fatalf("resume opts = %+v", inserter.opts[1])
+	if inserter.opts[2] == nil || inserter.opts[2].Queue != persistence.PublicationAutoAlbumQueue ||
+		!inserter.opts[2].UniqueOpts.ByArgs {
+		t.Fatalf("resume opts = %+v", inserter.opts[2])
 	}
 	if err := db.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &pointer); err != nil {
 		t.Fatal(err)
 	}
-	if pointer != 701 {
-		t.Fatalf("scan pointer after resume = %d, want 701", pointer)
+	if pointer != 702 {
+		t.Fatalf("scan pointer after resume = %d, want 702", pointer)
 	}
 	if request, err := repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery); !errors.Is(err, persistence.ErrPublicationAlbumDeliveryStale) || request != nil {
 		t.Fatalf("stale predecessor read = %+v, %v; want stale", request, err)
@@ -197,8 +209,11 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 	if err := worker.Work(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	if inserter.calls != 2 {
-		t.Fatalf("stale provider delivery inserted another resume: calls=%d", inserter.calls)
+	if inserter.calls != 4 {
+		t.Fatalf("stale delivery calls=%d, want another card admission only", inserter.calls)
+	}
+	if _, ok := inserter.args[3].(persistence.MusicBrainzArtistCardArgs); !ok {
+		t.Fatalf("stale provider delivery inserted another resume: %#v", inserter.args[3])
 	}
 }
 

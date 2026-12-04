@@ -48,6 +48,8 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 			body = `{"count":0,"offset":0,"created":"2026-01-01T00:00:00Z","recordings":[],"unknown_top_level":"preserve-recording-search"}`
 		case path == "/ws/2/artist" && r.URL.Query().Get("query") == "artist:lookup":
 			body = `{"count":1,"offset":0,"created":"2026-01-01T00:00:00Z","artists":[{"id":"33333333-3333-4333-8333-333333333333","name":"Fixture Artist","disambiguation":"band","unknown_top_level":"preserve-artist-search"}]}`
+		case path == "/ws/2/artist/33333333-3333-4333-8333-333333333333":
+			body = `{"id":"33333333-3333-4333-8333-333333333333","name":"Fixture Artist","genres":[]}`
 		case path == "/ws/2/release" && r.URL.Query().Get("artist") == "33333333-3333-4333-8333-333333333333":
 			body = `{"release-count":1,"release-offset":0,"releases":[{"id":"44444444-4444-4444-8444-444444444444","title":"Fixture Artist Album","date":"2001","disambiguation":"catalog edition","label-info":[{"catalog-number":"CAT-1"}],"unknown_top_level":"preserve-artist-release-browse"}]}`
 		case r.URL.Path == "/ws/2/release/11111111-1111-4111-8111-111111111111":
@@ -72,6 +74,7 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	worker := NewProviderFetchWorker(fetch, operations)
 	client, listenerPool, err := StartWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -255,6 +258,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	worker := NewProviderFetchWorker(fetch, service.NewOperations(repo))
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -328,6 +332,7 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 	worker := NewProviderFetchWorker(fetch, service.NewOperations(repo))
 	client, listener, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
 	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 3, MusicBrainzUsesSelfHosted: true})
 	if err != nil {
 		t.Fatal(err)
@@ -398,10 +403,17 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	artistID := "33333333-3333-4333-8333-333333333333"
 	releaseID := "44444444-4444-4444-8444-444444444444"
 	var requests atomic.Int32
+	var artistRequests atomic.Int32
 	started := make(chan struct{})
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimSuffix(r.URL.Path, "/")
+		if path == "/ws/2/artist/"+artistID {
+			artistRequests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"` + artistID + `","name":"Fixture Artist","genres":[]}`))
+			return
+		}
 		if path != "/ws/2/release" || r.URL.Query().Get("artist") != artistID {
 			t.Errorf("unexpected provider request: %s", r.URL.String())
 			w.WriteHeader(http.StatusNotFound)
@@ -431,6 +443,7 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	worker := NewProviderFetchWorker(fetch, operations)
 	client, listenerPool, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
 	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 1, MusicBrainzUsesSelfHosted: true})
 	if err != nil {
 		t.Fatal(err)

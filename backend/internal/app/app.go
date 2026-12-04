@@ -291,7 +291,7 @@ func Run(ctx context.Context, config Config) error {
 	coverArtClient := coverart.NewClient(nil)
 	releaseArtworkScheduler := service.NewReleaseArtworkScheduler(libraryRepository, riverSlot)
 	providerArtwork := service.NewProviderArtwork(libraryRepository, coverArtClient, releaseArtworkScheduler).
-		WithAppleMusic(providerFactory, appleMusic).
+		WithAppleMusic(providerFetch, appleMusic).
 		WithPublicationCoverDerivatives(coverDerivatives).
 		WithPublicationCoordinator(publicationCoordinator)
 	libraryReleaseCoverCandidates := service.NewReleaseCoverCandidates(libraryRepository, providerArtwork, libraryReleaseCovers)
@@ -407,6 +407,7 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, artifactCleanupWorker)
 		registerPublicationSourceCleanupWorkers(workers, publicationSourceCleanupWorkers)
 		river.AddWorker(workers, providerFetchWorker)
+		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(providerFetch))
 		river.AddWorker(workers, publicationAutoAlbumWorker)
 		river.AddWorker(workers, jobs.NewAutomaticAlbumPositionWorker(libraryPublications, setupManagerRepository, incomingGroups))
 		river.AddWorker(workers, genreCatalogWorker)

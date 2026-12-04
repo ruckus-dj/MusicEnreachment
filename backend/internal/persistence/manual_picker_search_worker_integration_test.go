@@ -74,6 +74,7 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	worker := jobs.NewProviderFetchWorker(fetch, operations)
 	client, listenerPool, err := jobs.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
+		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(fetch))
 	})
 	if err != nil {
 		t.Fatalf("prepare provider worker: %v", err)

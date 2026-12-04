@@ -71,8 +71,9 @@ type SearchResult struct {
 func (p *Provider) Endpoint() string { return p.endpoint }
 
 type LookupResult struct {
-	Entity Entity          `json:"entity"`
-	Raw    json.RawMessage `json:"-"`
+	Entity               Entity          `json:"entity"`
+	Raw                  json.RawMessage `json:"-"`
+	ReleaseMediaComplete bool            `json:"-"`
 }
 
 func NewProvider(options ProviderOptions) (*Provider, error) {
@@ -160,6 +161,40 @@ func (p *Provider) callContext(ctx context.Context) (context.Context, context.Ca
 	return context.WithValue(ctx, requestCollectorKey{}, collector), cancel, collector
 }
 
+func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, error) {
+	if !validMBID(id) {
+		return LookupResult{}, errors.New("invalid musicbrainz artist id")
+	}
+	ctx, cancel, collector := p.callContext(ctx)
+	defer cancel()
+	artist, err := p.client.LookupArtist(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
+		"genres", "url-rels",
+	}})
+	if err != nil {
+		return LookupResult{}, safeProviderError(ctx, err)
+	}
+	if err := validateCapturedResponse(collector); err != nil {
+		return LookupResult{}, err
+	}
+	rawBody := collector.last()
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &raw); err != nil {
+		return LookupResult{}, errors.New("invalid musicbrainz artist response")
+	}
+	var rawID, name string
+	if unmarshalString(raw["id"], &rawID) != nil || !validMBID(rawID) ||
+		!strings.EqualFold(rawID, id) || !strings.EqualFold(string(artist.ID), id) {
+		return LookupResult{}, errors.New("invalid musicbrainz lookup entity id")
+	}
+	if unmarshalString(raw["name"], &name) != nil || name != artist.Name || strings.TrimSpace(name) == "" {
+		return LookupResult{}, errors.New("invalid musicbrainz lookup entity name")
+	}
+	if _, _, err := parseScore(raw["score"]); err != nil {
+		return LookupResult{}, err
+	}
+	return LookupResult{Entity: projectEntity(raw, rawBody, string(artist.ID), "", artist.Name, artist.Score), Raw: cloneRaw(rawBody)}, nil
+}
+
 func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, error) {
 	if !validMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz release id")
@@ -168,7 +203,7 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	defer cancel()
 	release, err := p.client.LookupRelease(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
 		"artists", "artist-credits", "recordings", "labels", "release-groups", "genres", "isrcs",
-		"recording-level-rels", "work-level-rels", "work-rels", "artist-rels",
+		"recording-level-rels", "work-level-rels", "work-rels", "artist-rels", "url-rels",
 	}})
 	if err != nil {
 		return LookupResult{}, safeProviderError(ctx, err)
@@ -184,7 +219,13 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	if err := validateLookupEntity(raw, id, string(release.ID), release.Title); err != nil {
 		return LookupResult{}, err
 	}
-	return LookupResult{Entity: projectEntity(raw, rawBody, string(release.ID), release.Title, "", release.Score), Raw: cloneRaw(rawBody)}, nil
+	var media []json.RawMessage
+	mediaRaw := raw["media"]
+	mediaComplete := !isMissingOrNull(mediaRaw) && json.Unmarshal(mediaRaw, &media) == nil
+	return LookupResult{
+		Entity: projectEntity(raw, rawBody, string(release.ID), release.Title, "", release.Score),
+		Raw:    cloneRaw(rawBody), ReleaseMediaComplete: mediaComplete,
+	}, nil
 }
 
 func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult, error) {

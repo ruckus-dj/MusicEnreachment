@@ -48,6 +48,8 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist/"+artistID:
+			_, _ = w.Write([]byte(`{"id":"` + artistID + `","name":"Fixture Artist","genres":[]}`))
 		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist" && r.URL.Query().Get("query") == "artist:Fixture Artist":
 			requestMu.Lock()
 			artistSearches++
@@ -123,6 +125,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 		river.AddWorker(workers, &MatchingEvaluationWorker{})
 		river.AddWorker(workers, applyWorker)
 		river.AddWorker(workers, providerWorker)
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
 		river.AddWorker(workers, NewAutomaticAlbumPositionWorker(publications, repository, groups))
 		river.AddWorker(workers, NewAutomaticAlbumLyricsWorker(publicationAssets, repository))

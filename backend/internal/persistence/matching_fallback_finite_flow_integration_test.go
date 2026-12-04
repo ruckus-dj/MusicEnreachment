@@ -165,6 +165,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 			persistence.NewIncomingMatchCandidateRepository(fixture.db), registry), operations).WithAcquisition(acquisition)
 	client, listenerPool, err := jobs.PrepareWithWorkers(ctx, testpostgres.URL(t, fixture.db), fixture.db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, providerWorker)
+		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(fetch))
 		river.AddWorker(workers, matchingWorker)
 		river.AddWorker(workers, jobs.NewMatchingApplyWorker(fixture.repository, operations))
 		river.AddWorker(workers, &jobs.LibraryArtistPhotoWorker{})

@@ -158,12 +158,13 @@ type ProviderRefreshTicket struct {
 }
 
 type ProviderSuccessfulResponse struct {
-	Ticket    ProviderRefreshTicket
-	FetchedAt time.Time
-	Revision  string
-	Payload   json.RawMessage
-	Graph     ProviderGraph
-	Delivery  *ProviderDeliveryFence
+	Ticket                      ProviderRefreshTicket
+	FetchedAt                   time.Time
+	Revision                    string
+	Payload                     json.RawMessage
+	Graph                       ProviderGraph
+	Delivery                    *ProviderDeliveryFence
+	ReleaseURLRelationsIncluded bool
 }
 
 // ProviderDeliveryFence binds a cache write to the durable worker delivery that

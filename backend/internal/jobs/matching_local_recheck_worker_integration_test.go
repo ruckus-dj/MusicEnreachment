@@ -217,6 +217,7 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		river.AddWorker(workers, reconcileWorker)
 		river.AddWorker(workers, matchingWorker)
 		river.AddWorker(workers, providerWorker)
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
 		river.AddWorker(workers, NewMatchingLocalRecheckDueWorker(localRecheck))
 		river.AddWorker(workers, NewMatchingLocalRecheckFetchWorker(localRecheck))
 		river.AddWorker(workers, NewMatchingLocalRecheckSettlementWorker(localRecheck))
