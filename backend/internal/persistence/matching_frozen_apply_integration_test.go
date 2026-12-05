@@ -23,6 +23,10 @@ import (
 	"github.com/uptrace/bun"
 )
 
+func TestFallbackNonReviewSelectedLayoutWithoutReusableSearchRowsPostgreSQL(t *testing.T) {
+	testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, nil)
+}
+
 func TestFrozenMatchingApplyUsesPublishedSnapshotAfterProviderRefreshPostgreSQL(t *testing.T) {
 	t.Run("fresh apply baseline and idempotent redelivery", func(t *testing.T) {
 		callbackExecuted := false
@@ -32,6 +36,41 @@ func TestFrozenMatchingApplyUsesPublishedSnapshotAfterProviderRefreshPostgreSQL(
 		}, true)
 		if !callbackExecuted {
 			t.Fatal("fresh frozen apply publication callback was not executed")
+		}
+	})
+	t.Run("apply after discovery cache eviction", func(t *testing.T) {
+		called := false
+		testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, func(fixture uniquePublicationApplyFixture) {
+			called = true
+			ctx := fixture.Context
+			seal, found, err := fixture.Repository.GetMatchingFallbackAuthoritySeal(ctx, fixture.ParentOperationID, fixture.InputSnapshot.Authority.WaitRevision)
+			if err != nil || !found || len(seal.ProofHistory) != 2 {
+				t.Fatalf("read frozen provider history: found=%v err=%v", found, err)
+			}
+			for _, proof := range seal.ProofHistory {
+				calculation, err := fixture.Repository.GetMatchingFallbackCalculationReceipt(ctx, fixture.ParentOperationID, proof.AcquisitionRevision)
+				if err != nil || calculation == nil {
+					t.Fatalf("read calculation receipt: %v", err)
+				}
+				var stage persistence.MatchingFallbackCalculationContext
+				if err := json.Unmarshal(calculation.Context, &stage); err != nil {
+					t.Fatal(err)
+				}
+				_, err = fixture.Database.NewRaw(`DELETE FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
+					fixture.Source.ID, stage.SearchCacheKey).Exec(ctx)
+				if err != nil {
+					t.Fatalf("evict discovery cache: %v", err)
+				}
+				var count int
+				if err := fixture.Database.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
+					fixture.Source.ID, stage.SearchCacheKey).Scan(ctx, &count); err != nil || count != 0 {
+					t.Fatalf("discovery cache rows=%d err=%v", count, err)
+				}
+			}
+			assertFrozenApplyFreshBaseline(t, fixture)
+		}, true)
+		if !called {
+			t.Fatal("publication callback was not executed")
 		}
 	})
 	t.Run("refreshed provider projection rejects stale decision", func(t *testing.T) {

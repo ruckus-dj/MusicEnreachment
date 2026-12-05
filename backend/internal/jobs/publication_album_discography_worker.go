@@ -55,7 +55,12 @@ func (worker *PublicationAlbumDiscographyWorker) Work(ctx context.Context, job *
 		return nil
 	}
 	args := job.Args
+	args.JobID = job.ID
+	args.Attempt = job.Attempt
 	replan, err := worker.fetch.EnsureArtistDiscographyForDelivery(ctx, args)
+	if errors.Is(err, persistence.ErrArtistDiscographyOwnerStale) {
+		return nil
+	}
 	if err == nil || replan {
 		return worker.complete(ctx, args)
 	}

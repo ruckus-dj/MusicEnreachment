@@ -39,6 +39,10 @@ type providerMatchingWakeTransitionRepository interface {
 	TransitionProviderOperationForDeliveryWithMatchingWake(context.Context, uuid.UUID, int, int64, int64, persistence.RiverInserter, func(*persistence.Operation) error) (bool, error)
 }
 
+type libraryRecordingReplayTransitionRepository interface {
+	TransitionLibraryRecordingSearchReplay(context.Context, uuid.UUID, int, int64, int64, persistence.RiverInserter, func(*persistence.Operation) error) (bool, error)
+}
+
 type toolsExecutionClaimRepository interface {
 	ClaimToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) (bool, error)
 	ReleaseToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
@@ -425,6 +429,14 @@ func (s *Operations) SucceedForProviderDelivery(ctx context.Context, operation *
 }
 
 func (s *Operations) transitionForProviderDelivery(ctx context.Context, expected *persistence.Operation, epoch int64, state, stage, safe string) error {
+	return s.transitionForProviderDeliveryChecked(ctx, expected, epoch, state, stage, safe, false)
+}
+
+func (s *Operations) succeedLibraryRecordingReplay(ctx context.Context, operation *persistence.Operation, epoch int64, stage string) error {
+	return s.transitionForProviderDeliveryChecked(ctx, operation, epoch, "succeeded", stage, "", true)
+}
+
+func (s *Operations) transitionForProviderDeliveryChecked(ctx context.Context, expected *persistence.Operation, epoch int64, state, stage, safe string, libraryReplay bool) error {
 	if expected == nil || expected.RiverJobID == nil || epoch < 1 {
 		return fmt.Errorf("provider operation delivery identity is unavailable")
 	}
@@ -452,7 +464,13 @@ func (s *Operations) transitionForProviderDelivery(ctx context.Context, expected
 	}
 	var changed bool
 	var err error
-	if wakeRepository, ok := s.repository.(providerMatchingWakeTransitionRepository); ok {
+	if libraryReplay {
+		replayRepository, ok := s.repository.(libraryRecordingReplayTransitionRepository)
+		if !ok {
+			return fmt.Errorf("library recording search replay fencing is unavailable")
+		}
+		changed, err = replayRepository.TransitionLibraryRecordingSearchReplay(ctx, expected.ID, expected.Attempt, *expected.RiverJobID, epoch, s.river, transition)
+	} else if wakeRepository, ok := s.repository.(providerMatchingWakeTransitionRepository); ok {
 		changed, err = wakeRepository.TransitionProviderOperationForDeliveryWithMatchingWake(ctx, expected.ID, expected.Attempt, *expected.RiverJobID, epoch, s.river, transition)
 	} else {
 		changed, err = repository.TransitionProviderOperationForDelivery(ctx, expected.ID, expected.Attempt, *expected.RiverJobID, epoch, transition)

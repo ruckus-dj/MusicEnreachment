@@ -158,6 +158,9 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			}
 			changed, err := worker.evaluator.PublishForDelivery(ctx, worker.repository, prepared, operation.ID, operation.Attempt, job.ID, claim.ExecutionEpoch)
 			if err != nil {
+				if errors.Is(err, persistence.ErrMatchingDiscoveryProvenanceMissing) {
+					return worker.handleLegacyMatchingPublicationError(ctx, operation, claim, job.ID, err)
+				}
 				if len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict) {
 					return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "publish_evaluation", err)
 				}
@@ -181,6 +184,8 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 		if err != nil {
 			var safeError string
 			switch {
+			case errors.Is(err, service.ErrMatchingAcquisitionReceiptMissing):
+				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict):
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case errors.Is(err, service.ErrInvalidMatchingAcquisitionResponse):
@@ -238,6 +243,16 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	if worker.acquisition != nil {
 		changed, acquired, err := worker.acquisition.Advance(ctx, operation.ID, operation.Attempt, job.ID, claim)
 		if err != nil {
+			if errors.Is(err, service.ErrMatchingAcquisitionReceiptMissing) {
+				changed, failErr := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, "The saved matching evidence is unavailable. Matching must be planned again.")
+				if failErr != nil {
+					return failErr
+				}
+				if changed {
+					worker.operations.Notify(operation.ID)
+				}
+				return nil
+			}
 			if errors.Is(err, service.ErrInvalidMatchingAcquisitionResponse) {
 				slog.WarnContext(ctx, "accepted matching acquisition response is invalid", "operation", operation.ID, "cause", err)
 				changed, failErr := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, "The accepted provider response is invalid for matching.")
@@ -277,7 +292,7 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	}
 	changed, err := worker.evaluator.PublishForDelivery(ctx, worker.repository, prepared, operation.ID, operation.Attempt, job.ID, claim.ExecutionEpoch)
 	if err != nil {
-		return err
+		return worker.handleLegacyMatchingPublicationError(ctx, operation, claim, job.ID, err)
 	}
 	if changed {
 		worker.operations.Notify(operation.ID)
@@ -477,6 +492,21 @@ func manualRevisionMatches(left, right *string) bool {
 
 func (worker *MatchingEvaluationWorker) failInvalidPlan(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64) error {
 	changed, err := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim, "The saved matching evaluation plan is invalid or unsupported.")
+	if err != nil {
+		return err
+	}
+	if changed {
+		worker.operations.Notify(operation.ID)
+	}
+	return nil
+}
+
+func (worker *MatchingEvaluationWorker) handleLegacyMatchingPublicationError(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64, cause error) error {
+	if !errors.Is(cause, persistence.ErrMatchingDiscoveryProvenanceMissing) {
+		return cause
+	}
+	changed, err := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim,
+		"The saved matching evidence is unavailable. Matching must be planned again.")
 	if err != nil {
 		return err
 	}

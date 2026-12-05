@@ -5,18 +5,18 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"testing"
+	"time"
+
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
 	"github.com/uptrace/bun"
-	"testing"
-	"time"
 )
 
-func TestArtistMatchingKeepsAcceptedResponseAfterCacheReplacement(t *testing.T) {
+func TestArtistMatchingReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
 	t.Parallel()
 	accepted := json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
 	run := prepareAutomaticArtistReviewDelivery(t, accepted)
@@ -25,25 +25,72 @@ func TestArtistMatchingKeepsAcceptedResponseAfterCacheReplacement(t *testing.T) 
 		t.Fatalf("read accepted artist run: found=%t err=%v", found, err)
 	}
 	request := snapshot.Intent.InitialProviderInputs[0]
-	if _, err := run.db.NewRaw(`UPDATE provider_response_cache SET payload=?::jsonb,revision='artist-search-r2'
-		WHERE provider_source_id=? AND cache_key=?`, `{"count":1}`, run.source.source, request.CacheKey).Exec(run.ctx); err != nil {
-		t.Fatal(err)
+	var cached int
+	if err := run.db.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
+		run.source.source, request.CacheKey).Scan(run.ctx, &cached); err != nil || cached != 0 {
+		t.Fatalf("discovery unexpectedly stored a shared response: count=%d err=%v", cached, err)
 	}
 	receipt, err := run.repository.GetMatchingArtistResponse(run.ctx, run.admission.OriginalRunID, request.OperationID)
 	if err != nil || receipt == nil || !sameJSON(receipt.Payload, accepted) {
-		t.Fatalf("cache replacement changed accepted artist response: receipt=%+v err=%v", receipt, err)
+		t.Fatalf("accepted artist response missing: receipt=%+v err=%v", receipt, err)
+	}
+	foreign, err := run.repository.GetMatchingArtistResponse(run.ctx, uuid.New(), request.OperationID)
+	if err != nil || foreign != nil {
+		t.Fatalf("foreign owner read accepted response: receipt=%+v err=%v", foreign, err)
 	}
 	if _, err := run.db.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=NULL
 		WHERE parent_run_id=? AND request_id=?`, run.admission.OriginalRunID, request.OperationID).Exec(run.ctx); err == nil {
 		t.Fatal("accepted artist response was mutable")
 	}
 	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
-	if !errors.Is(err, persistence.ErrIncomingMatchConflict) || changed || !acquired {
-		t.Fatalf("reject stale empty search after cache replacement: changed=%t acquired=%t err=%v", changed, acquired, err)
+	if err != nil || !changed || !acquired {
+		t.Fatalf("park owned empty search without cache: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
 	snapshot, found, err = run.repository.GetMatchingAcquisition(run.ctx, run.admission.OriginalRunID)
-	if err != nil || !found || snapshot.Phase != "admitted" {
-		t.Fatalf("stale search advanced the acquisition: phase=%q found=%t err=%v", snapshot.Phase, found, err)
+	if err != nil || !found || snapshot.Phase != "waiting_policy" {
+		t.Fatalf("owned search did not park for review: phase=%q found=%t err=%v", snapshot.Phase, found, err)
+	}
+}
+
+func TestArtistMatchingNotFitReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
+	t.Parallel()
+	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":1,"offset":0,"artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Completely Different Performer"}]}`))
+	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
+	if err != nil || !changed || !acquired {
+		t.Fatalf("park not-fit artist: changed=%t acquired=%t err=%v", changed, acquired, err)
+	}
+	snapshot, found, err := run.repository.GetMatchingAcquisition(run.ctx, run.admission.OriginalRunID)
+	if err != nil || !found || snapshot.Phase != "waiting_policy" || !json.Valid(snapshot.Output) {
+		t.Fatalf("read not-fit review: snapshot=%+v found=%t err=%v", snapshot, found, err)
+	}
+	var output struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(snapshot.Output, &output); err != nil || output.Reason != "artist_not_fit" {
+		t.Fatalf("review reason=%q err=%v", output.Reason, err)
+	}
+}
+
+func TestArtistMatchingReviewRejectsChangedRequestAuthority(t *testing.T) {
+	t.Parallel()
+	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"artists":[]}`))
+	snapshot, found, err := run.repository.GetMatchingAcquisition(run.ctx, run.admission.OriginalRunID)
+	if err != nil || !found || len(snapshot.Intent.InitialProviderInputs) != 1 {
+		t.Fatalf("read acquisition: found=%t err=%v", found, err)
+	}
+	request := snapshot.Intent.InitialProviderInputs[0]
+	if _, err := run.db.NewRaw(`UPDATE operation SET input_snapshot=?::jsonb WHERE id=?`,
+		`{"schema_version":1,"query":"Other Artist","offset":0,"limit":10}`, request.OperationID).Exec(run.ctx); err != nil {
+		t.Fatalf("change request authority: %v", err)
+	}
+	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
+	if err == nil || changed || !acquired {
+		t.Fatalf("changed request authority accepted: changed=%t acquired=%t err=%v", changed, acquired, err)
+	}
+	var count int
+	if err := run.db.NewRaw(`SELECT count(*) FROM incoming_match_evaluation WHERE target_run_id=?`,
+		run.admission.OriginalRunID).Scan(run.ctx, &count); err != nil || count != 0 {
+		t.Fatalf("invalid authority published review: count=%d err=%v", count, err)
 	}
 }
 
@@ -389,12 +436,9 @@ func prepareAutomaticArtistDelivery(t *testing.T, payload json.RawMessage, outag
 			t.Fatalf("settle provider outage and wake matching: changed=%v err=%v", changed, err)
 		}
 	} else {
-		ticket, err := cache.BeginRefresh(ctx, sourceFixture.source, cacheKey, source.Identity)
-		if err != nil {
-			t.Fatalf("begin accepted artist-search cache generation: %v", err)
-		}
-		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-			Ticket: ticket, FetchedAt: time.Now().UTC(), Revision: "artist-search-r1", Payload: payload,
+		if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: sourceFixture.source, ProviderID: source.ProviderID, CacheKey: cacheKey, ConfigurationIdentity: source.Identity},
+			FetchedAt: time.Now().UTC(), Revision: "artist-search-r1", Payload: payload,
 			Delivery: &persistence.ProviderDeliveryFence{OperationID: providerOperation.ID, Attempt: 1, RiverJobID: providerJobID, ExecutionEpoch: providerEpoch},
 		}); err != nil {
 			t.Fatalf("persist accepted artist-search response: %v", err)

@@ -703,12 +703,21 @@ func validateSealedMatchingEvaluation(ctx context.Context, tx bun.Tx, runID uuid
 		return fmt.Errorf("publish matching evaluation: read accepted response provenance: %w", err)
 	}
 	acceptedCacheKeys := make(map[string]bool)
+	acceptedArtist, err := hasAcceptedArtistResponses(ctx, tx, runID)
+	if err != nil {
+		return fmt.Errorf("publish matching evaluation: read artist receipt authority: %w", err)
+	}
 	for _, row := range provenanceRows {
 		var provenance []matchingAcquisitionResponseProvenance
 		if err := json.Unmarshal(row.ResponseProvenance, &provenance); err != nil || len(provenance) != 1 || provenance[0].CacheKey == "" {
 			return fmt.Errorf("publish matching evaluation: accepted response provenance is invalid")
 		}
 		acceptedCacheKeys[provenance[0].CacheKey] = true
+		if acceptedArtist {
+			if _, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance[0]); err != nil {
+				return fmt.Errorf("publish matching evaluation: validate artist discovery receipt: %w", err)
+			}
+		}
 	}
 	if input.SchemaVersion == 2 {
 		if validateMatchingCatalogCacheKeys(ctx, tx, runID, input.CatalogCacheKeys) != nil || row.Revision < 2 ||
@@ -723,8 +732,14 @@ func validateSealedMatchingEvaluation(ctx context.Context, tx bun.Tx, runID uuid
 		return fmt.Errorf("publish matching evaluation: accepted response provenance is empty")
 	}
 	expectedCacheKeys := make(map[string]bool, len(acceptedCacheKeys))
-	for key := range acceptedCacheKeys {
-		expectedCacheKeys[key] = true
+	if acceptedArtist {
+		for _, key := range input.ReleaseLookupCacheKeys {
+			expectedCacheKeys[key] = true
+		}
+	} else {
+		for key := range acceptedCacheKeys {
+			expectedCacheKeys[key] = true
+		}
 	}
 	for memberID, keys := range input.EvidenceCacheKeysByFile {
 		if !memberIDs[memberID] || len(keys) == 0 {

@@ -126,24 +126,30 @@ func validateFallbackLayoutStageSearchTx(ctx context.Context, tx bun.Tx, scope M
 	if hex.EncodeToString(expectedDigest[:]) != receipt.PayloadSHA256 {
 		return errors.New("matching fallback layout history search receipt digest changed")
 	}
-	var payload json.RawMessage
-	var revision *string
-	err = tx.NewRaw(`SELECT payload,revision FROM provider_response_cache
-		WHERE provider_source_id=? AND provider_id=? AND cache_key=? AND payload IS NOT NULL`,
-		scope.ID, scope.ProviderID, receipt.CacheKey).Scan(ctx, &payload, &revision)
-	if errors.Is(err, sql.ErrNoRows) {
+	// Discovery is frozen at acceptance; a later cache refresh or eviction
+	// cannot change the search universe used by this calculation.
+	saved, err := getMatchingFallbackSearchReceipt(ctx, tx, stage.RunID, receipt.RequestID)
+	if err != nil {
+		return fmt.Errorf("validate fallback layout history: read accepted search receipt: %w", err)
+	}
+	if saved == nil {
 		return ErrIncomingMatchConflict
 	}
+	expected, err := json.Marshal(receipt)
 	if err != nil {
-		return fmt.Errorf("validate fallback layout history: read accepted search response: %w", err)
+		return fmt.Errorf("validate fallback layout history: encode search receipt: %w", err)
 	}
-	canonical, err := canonicalMatchingJSON(payload)
+	actual, err := json.Marshal(saved)
 	if err != nil {
-		return fmt.Errorf("validate fallback layout history: decode accepted search response: %w", err)
+		return fmt.Errorf("validate fallback layout history: encode saved search receipt: %w", err)
 	}
-	digest := sha256.Sum256(canonical)
-	if !equalOptionalString(revision, receipt.CacheRevision) || hex.EncodeToString(digest[:]) != receipt.PayloadSHA256 {
-		return fmt.Errorf("validate fallback layout history: accepted search changed: %w", ErrIncomingMatchConflict)
+	registration, err := loadFallbackRequestRegistration(ctx, tx, stage.RunID, stage.StageIndex, "search", receipt.RequestID)
+	if err != nil {
+		return fmt.Errorf("validate fallback layout history: read search registration: %w", err)
+	}
+	if !matchingJSONEqual(expected, actual) || registration.Kind != stage.SearchKind ||
+		!matchingJSONEqual(registration.CanonicalInput, stage.SearchInput) {
+		return fmt.Errorf("validate fallback layout history: accepted search receipt changed: %w", ErrIncomingMatchConflict)
 	}
 	return nil
 }

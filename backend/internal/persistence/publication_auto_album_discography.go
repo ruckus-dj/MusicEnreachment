@@ -21,6 +21,8 @@ type PublicationAlbumDiscographyArgs struct {
 	Owner                 uuid.UUID `json:"owner"`
 	ConfigurationIdentity string    `json:"configuration_identity"`
 	ProviderSourceID      uuid.UUID `json:"provider_source_id"`
+	JobID                 int64     `json:"-"`
+	Attempt               int       `json:"-"`
 }
 
 func (PublicationAlbumDiscographyArgs) Kind() string { return "publication_album_discography_v1" }
@@ -71,6 +73,14 @@ func (repository *SetupManagerRepository) DeferAutomaticAlbumDiscography(ctx con
 // settled album is a no-op. The next job has a fresh generation, so River
 // active uniqueness never points at the predecessor.
 func (repository *SetupManagerRepository) CompleteAutomaticAlbumDiscography(ctx context.Context, applyID, albumDelivery, owner uuid.UUID, client RiverInserter, failure string) (bool, error) {
+	return repository.completeAutomaticAlbumDiscography(ctx, applyID, albumDelivery, owner, client, failure, nil)
+}
+
+func (repository *SetupManagerRepository) CompleteAutomaticAlbumDiscographyForDelivery(ctx context.Context, args PublicationAlbumDiscographyArgs, client RiverInserter, failure string) (bool, error) {
+	return repository.completeAutomaticAlbumDiscography(ctx, args.ApplyOperationID, args.AlbumDelivery, args.Owner, client, failure, &args)
+}
+
+func (repository *SetupManagerRepository) completeAutomaticAlbumDiscography(ctx context.Context, applyID, albumDelivery, owner uuid.UUID, client RiverInserter, failure string, delivery *PublicationAlbumDiscographyArgs) (bool, error) {
 	if repository == nil || repository.db == nil {
 		return false, errors.New("automatic album discography resume is unavailable")
 	}
@@ -79,6 +89,17 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumDiscography(ctx 
 	}
 	resumed := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if delivery != nil {
+			fence := ArtistDiscographyOwner{Album: &ArtistDiscographyAlbumOwner{
+				ApplyOperationID: applyID, AlbumDelivery: albumDelivery, Owner: owner, JobID: delivery.JobID, Attempt: delivery.Attempt,
+			}}
+			if err := lockArtistDiscographyOwner(ctx, tx, fence, delivery.ProviderSourceID, delivery.ConfigurationIdentity, delivery.ArtistMBID); err != nil {
+				if errors.Is(err, ErrArtistDiscographyOwnerStale) {
+					return nil
+				}
+				return err
+			}
+		}
 		nextDelivery := uuid.New()
 		result, err := tx.NewRaw(`UPDATE publication_automatic_album
 			SET discography_owner=NULL,album_delivery=?

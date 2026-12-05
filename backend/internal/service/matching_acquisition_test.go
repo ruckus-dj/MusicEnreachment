@@ -107,10 +107,32 @@ func (matchingAcquisitionRiverFixture) InsertTx(context.Context, *sql.Tx, river.
 	return nil, nil
 }
 
+func TestAcceptedArtistResponseRequiresOwnedReceipt(t *testing.T) {
+	runID, requestID := uuid.New(), uuid.New()
+	key := "artist-search:0:100:artist"
+	repository := &matchingAcquisitionRepositoryFixture{}
+	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{key: []byte(`{"artists":[]}`)}}
+	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
+	legacy := persistence.MatchingAcquisitionIntent{SchemaVersion: 1}
+	if _, err := service.acceptedArtistResponse(context.Background(), legacy, runID, requestID, "provider_artist_search", key); err == nil {
+		t.Fatal("legacy acquisition used an unowned cache response")
+	}
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2}
+	repository.acceptArtistResponse(uuid.New(), "provider_artist_search", key, provider.responses[key])
+	if _, err := service.acceptedArtistResponse(context.Background(), intent, runID, requestID, "provider_artist_search", key); err == nil {
+		t.Fatal("another request's receipt satisfied the requested response")
+	}
+	repository.acceptArtistResponse(requestID, "provider_artist_search", key, provider.responses[key])
+	service = NewMatchingAcquisitionService(repository, &matchingAcquisitionProviderFixture{}, matchingAcquisitionRiverFixture{})
+	if _, err := service.acceptedArtistResponse(context.Background(), intent, runID, requestID, "provider_artist_search", key); err != nil {
+		t.Fatalf("owned receipt unavailable after restart: %v", err)
+	}
+}
+
 func TestMatchingAcquisitionPaginatesAcceptedCatalogToCatalogReady(t *testing.T) {
 	artistID := "11111111-1111-4111-8111-111111111111"
 	initialKey := "artist-search:0:100:artist"
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 1, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
 		OperationID: uuid.New(), Kind: "provider_artist_search", CacheKey: initialKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`),
 	}}}
@@ -179,7 +201,7 @@ func TestMatchingAcquisitionPaginatesAcceptedCatalogToCatalogReady(t *testing.T)
 func matchingAcquisitionCatalogFixture(artistID string, browsePayload []byte) (*matchingAcquisitionRepositoryFixture, *matchingAcquisitionProviderFixture, string) {
 	initialKey := "artist-search:0:100:artist"
 	searchID := uuid.New()
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 1, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
 		OperationID: searchID, Kind: "provider_artist_search", CacheKey: initialKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`),
 	}}}

@@ -45,12 +45,32 @@ func (evaluator *MatchingEvaluationService) prepareSealedForRun(ctx context.Cont
 		return PreparedMatchingEvaluation{}, fmt.Errorf("sealed matching scope differs from immutable target")
 	}
 	var provider matchingSealedProviderSnapshot
-	if len(fence.LayoutTarget) != 0 && !refreshReview {
+	if len(fence.LayoutTarget) != 0 {
 		accepted, ok := reader.(matchingArtistSnapshotReader)
 		if !ok {
 			return PreparedMatchingEvaluation{}, fmt.Errorf("accepted artist matching snapshot reader is unavailable")
 		}
 		provider = func(ctx context.Context, releases, responseKeys []string) (persistence.ProviderMatchingSnapshot, error) {
+			if refreshReview {
+				// Verify discovery against this run's immutable receipts, but
+				// rescore the sealed shortlist using current exact lookups.
+				owned, err := accepted.GetAcceptedArtistMatchingSnapshot(ctx, runID, nil, input.CatalogCacheKeys)
+				if err != nil {
+					return persistence.ProviderMatchingSnapshot{}, err
+				}
+				current, err := evaluator.provider.GetMusicBrainzMatchingSnapshot(ctx, owned.Source.Endpoint, owned.Source.ConfigurationIdentity, releases, input.ReleaseLookupCacheKeys)
+				if err != nil {
+					return persistence.ProviderMatchingSnapshot{}, err
+				}
+				if current.Source.ID != owned.Source.ID || current.Source.ProviderID != owned.Source.ProviderID ||
+					current.Source.Namespace != owned.Source.Namespace || current.Source.Endpoint != owned.Source.Endpoint ||
+					current.Source.ConfigurationIdentity != owned.Source.ConfigurationIdentity {
+					return persistence.ProviderMatchingSnapshot{}, persistence.ErrIncomingMatchConflict
+				}
+				observed := current
+				current.ObservedProjection = &observed
+				return current, nil
+			}
 			return accepted.GetAcceptedArtistMatchingSnapshot(ctx, runID, releases, responseKeys)
 		}
 	}
@@ -186,6 +206,13 @@ func (evaluator *MatchingEvaluationService) prepareSealed(ctx context.Context, i
 	providerSnapshot, err := provider(ctx, releaseKeys, evidenceKeys)
 	if err != nil {
 		return prepared, err
+	}
+	// Discovery responses are validated against the run's immutable receipts,
+	// not against mutable provider-cache revisions. Only lookup dependencies
+	// remain in the publication fence for accepted artist snapshots.
+	if providerSnapshot.ObservedProjection != nil {
+		evidenceKeys = append([]string(nil), input.ReleaseLookupCacheKeys...)
+		slices.Sort(evidenceKeys)
 	}
 	if len(providerSnapshot.Releases) != len(releaseKeys) {
 		return prepared, fmt.Errorf("sealed matching release graph is incomplete")

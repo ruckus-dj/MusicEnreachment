@@ -5,6 +5,7 @@ package persistence_test
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,6 +50,16 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if strings.HasPrefix(key, "recording-search:") {
+			err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+				Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: provider.ID, ConfigurationIdentity: config, CacheKey: key},
+				FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph,
+			})
+			if err != nil {
+				t.Fatalf("accept %s: %v", key, err)
+			}
+			return
+		}
 		ticket, err := cache.BeginRefresh(ctx, source.ID, key, config)
 		if err != nil {
 			t.Fatal(err)
@@ -75,12 +86,6 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 			{"name":"Search credit","artist":{"id":%q,"name":"Artist"}}]}`, recording, artist))
 		graph, err := service.NormalizeMusicBrainzRecordingSearch(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: body}}})
 		accept(key, json.RawMessage(`{"count":1,"offset":0,"recordings":[`+string(body)+`]}`), graph, err)
-		result, err := persistence.NewLibraryRepository(db).ReadLibraryRecordingSearchCache(ctx, source.ID, config, key, 0, 10)
-		if err != nil || result == nil || len(result.Items) != 1 || result.Items[0].Title != "Search hit" ||
-			len(result.Items[0].Artists) != 1 || result.Items[0].Artists[0].Name != "Search credit" ||
-			result.Items[0].DurationMS == nil || *result.Items[0].DurationMS != 120000 {
-			t.Fatalf("search did not use its own cached hit: %+v err=%v", result, err)
-		}
 	}
 	readShared := func() (title, raw string) {
 		t.Helper()
@@ -124,12 +129,17 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: provider.ID, ConfigurationIdentity: config, CacheKey: "recording-search:0:10:wrong"},
+		FetchedAt: time.Now().UTC(), Payload: markedPayload, Graph: markedGraph,
+	}); err == nil {
+		t.Fatal("discovery accepted authoritative recording metadata")
+	}
 	for _, denied := range []struct {
 		key     string
 		payload json.RawMessage
 	}{
 		{"release-lookup:" + editionA, markedPayload},
-		{"recording-search:0:10:wrong", markedPayload},
 		{"recording-lookup:" + editionB, markedPayload},
 		{"recording-lookup:" + recording, json.RawMessage(fmt.Sprintf(`{"id":%q}`, editionB))},
 	} {
@@ -216,6 +226,16 @@ func TestMusicBrainzNestedLookupsDoNotOverwriteCards(t *testing.T) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
+		}
+		if strings.HasPrefix(key, "artist-search:") || strings.HasPrefix(key, "artist-release-browse:") {
+			err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+				Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: provider.ID, ConfigurationIdentity: config, CacheKey: key},
+				FetchedAt: time.Now().UTC(), Payload: body, Graph: graph,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
 		}
 		ticket, err := cache.BeginRefresh(ctx, source.ID, key, config)
 		if err != nil {
@@ -391,12 +411,9 @@ func TestMusicBrainzNestedLookupsDoNotOverwriteCards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := cache.BeginRefresh(ctx, sourceB.ID, "artist-search:0:20:guest", "config-b")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"artists":[` + string(body) + `]}`), Graph: graph,
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: sourceB.ID, ProviderID: provider.ID, ConfigurationIdentity: "config-b", CacheKey: "artist-search:0:20:guest"},
+		FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"artists":[` + string(body) + `]}`), Graph: graph,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -405,12 +422,9 @@ func TestMusicBrainzNestedLookupsDoNotOverwriteCards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err = cache.BeginRefresh(ctx, sourceB.ID, "artist-release-browse:"+artist+":0:20", "config-b")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(body) + `]}`), Graph: graph,
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: sourceB.ID, ProviderID: provider.ID, ConfigurationIdentity: "config-b", CacheKey: "artist-release-browse:" + artist + ":0:20"},
+		FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(body) + `]}`), Graph: graph,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +433,7 @@ func TestMusicBrainzNestedLookupsDoNotOverwriteCards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err = cache.BeginRefresh(ctx, sourceB.ID, "recording-lookup:"+recording, "config-b")
+	ticket, err := cache.BeginRefresh(ctx, sourceB.ID, "recording-lookup:"+recording, "config-b")
 	if err != nil {
 		t.Fatal(err)
 	}

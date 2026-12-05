@@ -67,15 +67,25 @@ func (args MatchingLocalRecheckFetchArgs) providerSource() persistence.Automatic
 
 // MatchingLocalRecheckRetrievalResult is the bounded, accepted evidence handed
 // from the provider queue to the matching-local-recheck queue. The full provider
-// graph is never serialized: release keys plus exact cache keys reconstruct the
-// snapshot without HTTP.
+// graph is never serialized: canonical lookup keys reconstruct it without HTTP,
+// while run-owned search scores preserve discovery inputs for scoring.
 type MatchingLocalRecheckRetrievalResult struct {
-	Evidence   []persistence.MatchingProviderLayoutEvidence `json:"evidence,omitempty"`
-	Shortlist  []string                                     `json:"shortlist,omitempty"`
-	CacheKeys  []string                                     `json:"cache_keys,omitempty"`
-	SearchKeys map[uuid.UUID]MatchingSearchKeys             `json:"search_keys,omitempty"`
-	NoResult   bool                                         `json:"no_result,omitempty"`
-	Reason     string                                       `json:"reason,omitempty"`
+	Owner        *MatchingLocalRecheckContinuationOwner                `json:"owner,omitempty"`
+	Evidence     []persistence.MatchingProviderLayoutEvidence          `json:"evidence,omitempty"`
+	Shortlist    []string                                              `json:"shortlist,omitempty"`
+	CacheKeys    []string                                              `json:"cache_keys,omitempty"`
+	SearchKeys   map[uuid.UUID]MatchingSearchKeys                      `json:"search_keys,omitempty"`
+	SearchScores map[string]map[string]persistence.MatchingSearchScore `json:"search_scores"`
+	NoResult     bool                                                  `json:"no_result,omitempty"`
+	Reason       string                                                `json:"reason,omitempty"`
+}
+
+// MatchingLocalRecheckContinuationOwner binds discovery to the exact target
+// whose provider retrieval produced it, including a definitive empty result.
+type MatchingLocalRecheckContinuationOwner struct {
+	RecheckID uuid.UUID                         `json:"recheck_id"`
+	Due       time.Time                         `json:"due"`
+	Target    MatchingLocalRecheckTargetWitness `json:"target"`
 }
 
 // MatchingLocalRecheckSettlementArgs resumes scoring and settlement for the
@@ -282,7 +292,9 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckFetch(ctx
 		}
 		return service.enqueueSettlement(ctx, *target, source, MatchingLocalRecheckRetrievalResult{}, failure)
 	}
-	return service.enqueueSettlement(ctx, *target, source, matchingLocalRecheckRetrievalResult(retrieval), "")
+	result := matchingLocalRecheckRetrievalResult(retrieval)
+	result.Owner = &MatchingLocalRecheckContinuationOwner{RecheckID: args.RecheckID, Due: args.Due.UTC(), Target: args.Target}
+	return service.enqueueSettlement(ctx, *target, source, result, "")
 }
 
 // ExecuteMatchingLocalRecheckSettlement resumes scoring and settlement on the
@@ -316,7 +328,11 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 			return fmt.Errorf("unknown Local matching recheck retrieval failure %q", args.Failure)
 		}
 	}
-	retrieval, err := service.retriever.ResumeMatchingLocalRecheckMusicBrainz(ctx, source, args.Retrieval)
+	var retrieval MatchingLocalRecheckMusicBrainzRetrieval
+	err = validateLocalRecheckContinuationOwner(args)
+	if err == nil {
+		retrieval, err = service.retriever.ResumeMatchingLocalRecheckMusicBrainz(ctx, source, args.Retrieval)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -331,6 +347,15 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 		return errors.Join(fmt.Errorf("reload MusicBrainz Local recheck evidence: %w", err), service.postpone(ctx, *target, delay))
 	}
 	return service.settle(ctx, target, retrieval)
+}
+
+func validateLocalRecheckContinuationOwner(args MatchingLocalRecheckSettlementArgs) error {
+	owner := args.Retrieval.Owner
+	if owner == nil || owner.RecheckID == uuid.Nil || owner.RecheckID != args.RecheckID ||
+		owner.Due.IsZero() || !owner.Due.Equal(args.Due) || owner.Target != args.Target {
+		return fmt.Errorf("%w: discovery continuation owner is missing or changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+	}
+	return nil
 }
 
 func (service *MatchingLocalRecheckService) enqueueSettlement(ctx context.Context, target persistence.MatchingLocalRecheckTarget, source persistence.AutomaticFallbackProviderSource, retrieval MatchingLocalRecheckRetrievalResult, failure string) error {
@@ -534,12 +559,13 @@ func (witness MatchingLocalRecheckTargetWitness) matches(target *persistence.Mat
 
 func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrainzRetrieval) MatchingLocalRecheckRetrievalResult {
 	return MatchingLocalRecheckRetrievalResult{
-		Evidence:   retrieval.Evidence,
-		Shortlist:  retrieval.Shortlist,
-		CacheKeys:  retrieval.CacheKeys,
-		SearchKeys: retrieval.SearchKeys,
-		NoResult:   retrieval.NoResult,
-		Reason:     retrieval.Reason,
+		Evidence:     retrieval.Evidence,
+		Shortlist:    retrieval.Shortlist,
+		CacheKeys:    retrieval.CacheKeys,
+		SearchKeys:   retrieval.SearchKeys,
+		SearchScores: retrieval.Snapshot.SearchScores,
+		NoResult:     retrieval.NoResult,
+		Reason:       retrieval.Reason,
 	}
 }
 

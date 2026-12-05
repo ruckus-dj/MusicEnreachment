@@ -25,6 +25,11 @@ var ErrInvalidMatchingAcquisitionResponse = errors.New("invalid accepted matchin
 // must not read a failed dependency as a successful acquisition step.
 var ErrMatchingAcquisitionProviderFailed = errors.New("matching acquisition provider dependency failed")
 
+// ErrMatchingAcquisitionReceiptMissing means an immutable acquisition cannot
+// continue without re-admission; retrying the same delivery cannot create its
+// missing request-owned receipt.
+var ErrMatchingAcquisitionReceiptMissing = errors.New("matching acquisition receipt missing; replan required")
+
 type matchingAcquisitionRepository interface {
 	GetMatchingAcquisition(context.Context, uuid.UUID) (persistence.MatchingAcquisitionSnapshot, bool, error)
 	AdvanceMatchingAcquisitionForDelivery(context.Context, persistence.RiverInserter, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64, persistence.MatchingAcquisitionPhase, []persistence.MatchingProviderRequest) (bool, error)
@@ -40,7 +45,6 @@ type matchingReleaseHydrationStarter interface {
 }
 
 type matchingAcquisitionProvider interface {
-	CachedResponse(context.Context, string) (*persistence.ProviderCachedResponse, error)
 	PrepareOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error)
 }
 
@@ -317,8 +321,11 @@ func (acquisition *MatchingAcquisitionService) advanceFallbackSearch(ctx context
 	if err != nil {
 		return false, true, err
 	}
-	if receipt == nil || receipt.StageIndex != stageIndex || receipt.RunID != runID || receipt.RequestID != searchID {
-		return false, true, fmt.Errorf("immutable fallback search receipt is unavailable or mismatched")
+	if receipt == nil {
+		return false, true, fmt.Errorf("fallback search: %w", ErrMatchingAcquisitionReceiptMissing)
+	}
+	if receipt.StageIndex != stageIndex || receipt.RunID != runID || receipt.RequestID != searchID {
+		return false, true, fmt.Errorf("immutable fallback search receipt is mismatched")
 	}
 	var plan policy.TypedFallbackQueryPlan
 	if json.Unmarshal(snapshot.Intent.FallbackQueryPlan, &plan) != nil || stageIndex >= len(plan.Stages) {
@@ -615,17 +622,7 @@ func (acquisition *MatchingAcquisitionService) acceptedArtistResponse(
 	ctx context.Context, intent persistence.MatchingAcquisitionIntent, runID, requestID uuid.UUID, kind, cacheKey string,
 ) (*persistence.MatchingArtistResponse, error) {
 	if intent.SchemaVersion == 1 {
-		// Explicit legacy matching plans do not register automatic artist receipts.
-		cached, err := acquisition.providers.CachedResponse(ctx, cacheKey)
-		if err != nil {
-			return nil, err
-		}
-		if cached == nil || len(cached.Payload) == 0 {
-			return nil, fmt.Errorf("accepted %s response is unavailable", strings.TrimPrefix(kind, "provider_"))
-		}
-		return &persistence.MatchingArtistResponse{
-			Kind: kind, CacheKey: cacheKey, Payload: cached.Payload, Revision: cached.Revision,
-		}, nil
+		return nil, fmt.Errorf("legacy %s: %w", strings.TrimPrefix(kind, "provider_"), ErrMatchingAcquisitionReceiptMissing)
 	}
 	reader, ok := acquisition.repository.(matchingArtistResponseReader)
 	if !ok {
@@ -635,8 +632,11 @@ func (acquisition *MatchingAcquisitionService) acceptedArtistResponse(
 	if err != nil {
 		return nil, err
 	}
-	if response == nil || len(response.Payload) == 0 {
-		return nil, fmt.Errorf("accepted %s response is unavailable", strings.TrimPrefix(kind, "provider_"))
+	if response == nil {
+		return nil, fmt.Errorf("accepted %s: %w", strings.TrimPrefix(kind, "provider_"), ErrMatchingAcquisitionReceiptMissing)
+	}
+	if len(response.Payload) == 0 {
+		return nil, fmt.Errorf("accepted %s response is invalid", strings.TrimPrefix(kind, "provider_"))
 	}
 	if response.Kind != kind || response.CacheKey != cacheKey {
 		return nil, fmt.Errorf("accepted %s response does not match its request", strings.TrimPrefix(kind, "provider_"))

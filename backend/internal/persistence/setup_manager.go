@@ -923,24 +923,42 @@ func (repository *SetupManagerRepository) ClaimProviderOperationDelivery(ctx con
 // TransitionProviderOperationForDelivery applies a transition only for the
 // currently claimed execution, fencing work from an expired lease.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, false, transition)
 }
 
 // TransitionProviderOperationForDeliveryWithMatchingWake also settles matching
 // dependencies and records durable parent wake deliveries in the same commit.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDeliveryWithMatchingWake(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, transition)
 }
 
-func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
+// TransitionLibraryRecordingSearchReplay checks the owned result's current
+// MusicBrainz authority in the same transaction that commits the transition.
+func (repository *SetupManagerRepository) TransitionLibraryRecordingSearchReplay(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, true, transition)
+}
+
+func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, transition func(*Operation) error) (bool, error) {
 	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if libraryReplay {
+			// Configuration writers and discovery acceptance take this gate before
+			// operation/source locks. Preserve that order on replay.
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+				return fmt.Errorf("lock library recording search configuration: %w", err)
+			}
+		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, id)
 		if err != nil {
 			return err
 		}
 		if !isProviderOperationKind(operation.Kind) || operation.Attempt != attempt || operation.RiverJobID == nil || *operation.RiverJobID != riverJobID || operation.ProviderExecutionEpoch != epoch {
 			return nil
+		}
+		if libraryReplay {
+			if err := validateLibraryRecordingSearchReplay(ctx, tx, operation); err != nil {
+				return err
+			}
 		}
 		if err := transition(operation); err != nil {
 			return err

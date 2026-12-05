@@ -636,7 +636,7 @@ func TestMusicBrainzStableSourceIdentityAndConfigurationSwitchback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := cache.BeginRefresh(ctx, publicA.ID, "release-search:one", publicConfig.Identity)
+	ticket, err := cache.BeginRefresh(ctx, publicA.ID, "fixture-switchback", publicConfig.Identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -683,7 +683,7 @@ func TestMusicBrainzStableSourceIdentityAndConfigurationSwitchback(t *testing.T)
 	if publicAgain.ID != publicA.ID || publicAgain.ConfigurationIdentity == publicA.ConfigurationIdentity {
 		t.Fatalf("public source was not deterministically reused with the current config fence: first=%+v second=%+v", publicA, publicAgain)
 	}
-	cached, err := cache.GetCachedResponse(ctx, publicAgain.ID, "release-search:one")
+	cached, err := cache.GetCachedResponse(ctx, publicAgain.ID, "fixture-switchback")
 	var cachedPayload struct {
 		ID string `json:"id"`
 	}

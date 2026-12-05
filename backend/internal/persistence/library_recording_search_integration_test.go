@@ -1,0 +1,118 @@
+//go:build integration
+
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/uptrace/bun"
+)
+
+func TestLibraryRecordingSearchResultsBelongToOperations(t *testing.T) {
+	ctx := t.Context()
+	db := testpostgres.OpenMigrated(t)
+	cache := NewProviderCacheRepository(db)
+	provider := Provider{ID: uuid.New(), Code: "musicbrainz"}
+	if err := cache.CreateProvider(ctx, &provider); err != nil {
+		t.Fatal(err)
+	}
+	source := ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "test", Endpoint: "https://example.test/ws/2", ConfigurationIdentity: "test"}
+	if err := cache.CreateProviderSource(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity','test')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+		t.Fatal(err)
+	}
+	const key = "recording-search:0:10:same"
+	ticket := ProviderRefreshTicket{ProviderID: provider.ID, ProviderSourceID: source.ID, ConfigurationIdentity: "test", CacheKey: key}
+	ids := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+	for i, id := range ids {
+		if _, err := db.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
+			VALUES (?,'provider_recording_search','running','running','{"schema_version":1,"query":"same","offset":0,"limit":10}'::jsonb,?,1,?,'test',?)`, id, i+1, source.ID, key).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	capture := func(index int, title string, epoch int64) error {
+		body := json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[{"id":"00000000-0000-4000-8000-000000000001","title":%q,"length":120000,"artist-credit":[{"name":"Search credit","artist":{"id":"00000000-0000-4000-8000-000000000002","name":"Artist"}}],"extra":"not retained"}],"extra":"not retained"}`, title))
+		return db.RunInTx(ctx, &sql.TxOptions{}, func(ctx context.Context, tx bun.Tx) error {
+			return captureLibraryRecordingSearchResult(ctx, tx, ProviderDeliveryFence{OperationID: ids[index], Attempt: 1, RiverJobID: int64(index + 1), ExecutionEpoch: epoch}, ticket, body)
+		})
+	}
+	for i, title := range []string{"First", "Second"} {
+		if err := capture(i, title, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := capture(2, "wrong owner", 2); err == nil {
+		t.Fatal("stale delivery captured a result")
+	}
+	if err := capture(0, "Replay must not overwrite", 1); err != nil {
+		t.Fatal(err)
+	}
+	// Force the configuration change between the preliminary replay lookup and
+	// the terminal transaction. The latter must independently recheck the gate.
+	fence := ProviderDeliveryFence{OperationID: ids[0], Attempt: 1, RiverJobID: 1, ExecutionEpoch: 1}
+	if ok, err := cache.HasCapturedLibraryRecordingSearchResult(ctx, fence); err != nil || !ok {
+		t.Fatalf("capture missing before rotation: %v %v", ok, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value='rotated' WHERE setting_name='musicbrainz_config_identity'`); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := NewSetupManagerRepository(db).TransitionLibraryRecordingSearchReplay(ctx, ids[0], 1, 1, 1, nil, func(op *Operation) error {
+		op.State = "succeeded"
+		return nil
+	})
+	if changed || !errors.Is(err, ErrLibraryRecordingSearchConfigurationChanged) {
+		t.Fatalf("rotated replay committed: changed=%v err=%v", changed, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value='test' WHERE setting_name='musicbrainz_config_identity'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE provider_source SET configuration_identity='rotated' WHERE id=?`, source.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = NewSetupManagerRepository(db).TransitionLibraryRecordingSearchReplay(ctx, ids[0], 1, 1, 1, nil, func(op *Operation) error {
+		op.State = "succeeded"
+		return nil
+	})
+	if changed || !errors.Is(err, ErrLibraryRecordingSearchConfigurationChanged) {
+		t.Fatalf("changed source replay committed: changed=%v err=%v", changed, err)
+	}
+	if _, err := db.NewRaw(`UPDATE provider_source SET configuration_identity='test' WHERE id=?`, source.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, title := range []string{"First", "Second"} {
+		fence := ProviderDeliveryFence{OperationID: ids[i], Attempt: 1, RiverJobID: int64(i + 1), ExecutionEpoch: 1}
+		if ok, err := cache.HasCapturedLibraryRecordingSearchResult(ctx, fence); err != nil || !ok {
+			t.Fatalf("capture missing: %v %v", ok, err)
+		}
+		if _, err := db.NewRaw(`UPDATE operation SET state='succeeded',finished_at=now() WHERE id=?`, ids[i]).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		result, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, ids[i], source.ID, "test", key, 0, 10)
+		if err != nil || len(result.Items) != 1 || result.Items[0].Title != title ||
+			result.Items[0].DurationMS == nil || *result.Items[0].DurationMS != 120000 ||
+			len(result.Items[0].Artists) != 1 || result.Items[0].Artists[0].Name != "Search credit" {
+			t.Fatalf("operation %d: result=%+v err=%v", i, result, err)
+		}
+		var payload string
+		if err := db.NewRaw(`SELECT payload::text FROM library_recording_search_result WHERE operation_id=?`, ids[i]).Scan(ctx, &payload); err != nil || strings.Contains(payload, "not retained") {
+			t.Fatalf("unnecessary payload retained: %s (%v)", payload, err)
+		}
+	}
+	if _, err := db.NewRaw(`UPDATE operation SET state='succeeded',finished_at=now() WHERE id=?`, ids[2]).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, ids[2], source.ID, "test", key, 0, 10); !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+		t.Fatalf("missing result fell back to another operation: %v", err)
+	}
+}

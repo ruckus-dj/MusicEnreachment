@@ -36,7 +36,7 @@ func TestArtistMatchingReviewProviderDriftKeepsTheTenReleaseScope(t *testing.T) 
 		t.Fatalf("rebased lookup fence: drifted=%v, error=%v", drifted, err)
 	}
 	next.ReleaseKeys[1] = uuid.NewString()
-	if _, err := artistMatchingReviewProviderDrifted(previous, next); err == nil {
-		t.Fatal("an edition outside the saved shortlist was accepted")
+	if drifted, err := artistMatchingReviewProviderDrifted(previous, next); err != nil || !drifted {
+		t.Fatalf("changed shortlist must be treated as drift: drifted=%v err=%v", drifted, err)
 	}
 }

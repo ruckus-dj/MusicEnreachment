@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -129,14 +128,14 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	if len(first.InputSnapshot) == 0 || json.Valid(first.InputSnapshot) == false {
 		t.Fatalf("missing persisted intent: %s", first.InputSnapshot)
 	}
-	// Ordinary requests reuse a successfully cached payload and never call HTTP.
+	// Independent discovery requests each fetch; terminal redelivery above does not.
 	second := start(false)
-	if second.State != "succeeded" || second.Stage != "provider_cache_reused" || requests.Load() != 1 {
-		t.Fatalf("cache reuse state=%s/%s HTTP calls=%d", second.State, second.Stage, requests.Load())
+	if second.State != "succeeded" || second.Stage != "provider_response_saved" || requests.Load() != 2 {
+		t.Fatalf("second search state=%s/%s HTTP calls=%d", second.State, second.Stage, requests.Load())
 	}
 	before, err := cache.GetCurrentCachedResponse(ctx, *first.ProviderSourceID, *first.ProviderCacheKey, *first.ProviderConfigurationIdentity)
-	if err != nil || before == nil {
-		t.Fatalf("read cached response: response=%v err=%v", before, err)
+	if err != nil || before != nil {
+		t.Fatalf("shared search response=%v err=%v; want miss", before, err)
 	}
 	status.Store(http.StatusBadGateway)
 	beforeRefreshRequests := requests.Load()
@@ -148,15 +147,12 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		t.Fatalf("refresh failure operation: %#v", failed)
 	}
 	after, err := cache.GetCurrentCachedResponse(ctx, *first.ProviderSourceID, *first.ProviderCacheKey, *first.ProviderConfigurationIdentity)
-	if err != nil || after == nil {
-		t.Fatalf("read retained cache: response=%v err=%v", after, err)
-	}
-	if string(after.Payload) != string(before.Payload) || !reflect.DeepEqual(after.Revision, before.Revision) {
-		t.Fatalf("failed refresh changed cached response: before=%#v after=%#v", before, after)
+	if err != nil || after != nil {
+		t.Fatalf("shared search response after failed refresh=%v err=%v; want miss", after, err)
 	}
 
 	// All supported operation kinds dispatch through the same persisted intent
-	// and production worker path; the adapter's captured raw body survives cache.
+	// and production worker path. Only lookup responses use the shared cache.
 	status.Store(http.StatusOK)
 	retried, err := service.NewOperationsWithRiver(repo, client).Retry(ctx, failed.ID)
 	if err != nil {
@@ -192,11 +188,12 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 				t.Fatalf("operation state=%s/%s", finished.State, finished.Stage)
 			}
 			cached, err := cache.GetCurrentCachedResponse(ctx, *finished.ProviderSourceID, *finished.ProviderCacheKey, *finished.ProviderConfigurationIdentity)
-			if err != nil || cached == nil {
-				t.Fatalf("cached response=%v err=%v", cached, err)
-			}
-			if !json.Valid(cached.Payload) || !strings.Contains(string(cached.Payload), tc.wantRaw) {
-				t.Fatalf("raw response did not preserve unknown field: %s", cached.Payload)
+			if strings.HasSuffix(tc.kind, "_search") || tc.kind == "artist_release_browse" {
+				if err != nil || cached != nil {
+					t.Fatalf("shared discovery response=%v err=%v; want miss", cached, err)
+				}
+			} else if err != nil || cached == nil || !json.Valid(cached.Payload) || !strings.Contains(string(cached.Payload), tc.wantRaw) {
+				t.Fatalf("lookup raw response=%v err=%v; want %q", cached, err, tc.wantRaw)
 			}
 			if tc.entityKind != "" {
 				var fields string
@@ -694,11 +691,20 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 	defer cancel()
 	repo := persistence.NewSetupManagerRepository(db)
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	firstStarted, releaseFirst := make(chan struct{}), make(chan struct{})
+	firstStarted, secondStarted, releaseFirst := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	firstRelease, secondRelease := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
 	var sameKeyRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("query") == "artist:same" && sameKeyRequests.Add(1) == 1 {
-			close(firstStarted)
+		body := `{"count":0,"offset":0,"created":"2026-01-01T00:00:00Z","releases":[]}`
+		if r.URL.Query().Get("query") == "artist:same" {
+			switch sameKeyRequests.Add(1) {
+			case 1:
+				close(firstStarted)
+				body = `{"count":1,"offset":0,"created":"2026-01-01T00:00:00Z","releases":[{"id":"` + firstRelease + `","title":"First"}]}`
+			case 2:
+				close(secondStarted)
+				body = `{"count":1,"offset":0,"created":"2026-01-01T00:00:00Z","releases":[{"id":"` + secondRelease + `","title":"Second"}]}`
+			}
 			select {
 			case <-releaseFirst:
 			case <-r.Context().Done():
@@ -706,7 +712,7 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"count":0,"offset":0,"created":"2026-01-01T00:00:00Z","releases":[]}`))
+		_, _ = w.Write([]byte(body))
 	}))
 	defer server.Close()
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
@@ -752,6 +758,11 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 	}
 	duplicate := start("artist:same")
 	other := start("artist:other")
+	select {
+	case <-secondStarted:
+	case <-ctx.Done():
+		t.Fatal("second same-key search did not start independently")
+	}
 	remaining := map[int64]bool{*first.RiverJobID: true, *duplicate.RiverJobID: true, *other.RiverJobID: true}
 	for len(remaining) != 0 {
 		select {
@@ -760,17 +771,29 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 				assertOperationState(t, ctx, repo, other.ID, "succeeded")
 				unblock()
 			} else if remaining[*other.RiverJobID] {
-				t.Fatal("same-key delivery finished before the in-flight response was released")
+				t.Fatal("blocked same-key delivery finished before the different-key delivery")
 			}
 			delete(remaining, event.Job.ID)
 		case <-ctx.Done():
 			t.Fatalf("waiting for provider deliveries %v: %v", remaining, ctx.Err())
 		}
 	}
-	assertOperationState(t, ctx, repo, first.ID, "succeeded")
-	assertOperationState(t, ctx, repo, duplicate.ID, "succeeded")
-	if requests := sameKeyRequests.Load(); requests != 1 {
-		t.Fatalf("HTTP requests for the same key = %d; want one and cache reuse", requests)
+	for _, op := range []*persistence.Operation{first, duplicate} {
+		finished := readScanDispatchOperation(t, ctx, repo, op.ID)
+		if finished.State != "succeeded" || finished.Stage != "provider_response_saved" {
+			var safeError string
+			if finished.SafeError != nil {
+				safeError = *finished.SafeError
+			}
+			t.Fatalf("same-key search operation=%+v safe error=%q", finished, safeError)
+		}
+	}
+	if requests := sameKeyRequests.Load(); requests != 2 {
+		t.Fatalf("HTTP requests for the same key = %d; want two independent fetches", requests)
+	}
+	var accepted int
+	if err := db.NewRaw(`SELECT count(*) FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key IN (?, ?)`, *first.ProviderSourceID, firstRelease, secondRelease).Scan(ctx, &accepted); err != nil || accepted != 2 {
+		t.Fatalf("accepted independent release projections=%d err=%v; want both", accepted, err)
 	}
 }
 

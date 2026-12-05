@@ -5,6 +5,7 @@ package persistence_test
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,6 +39,12 @@ func TestM014SparseIdentitiesAndProvisionalTracks(t *testing.T) {
 	}
 	apply := func(key string, payload json.RawMessage, graph persistence.ProviderGraph) error {
 		t.Helper()
+		if strings.HasPrefix(key, "release-search:") {
+			return f.cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+				Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: f.source.ID, ProviderID: f.source.ProviderID, ConfigurationIdentity: "m014", CacheKey: key},
+				FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph,
+			})
+		}
 		ticket, err := f.cache.BeginRefresh(ctx, f.source.ID, key, "m014")
 		if err != nil {
 			t.Fatal(err)

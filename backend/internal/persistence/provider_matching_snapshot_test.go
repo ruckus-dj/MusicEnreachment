@@ -44,7 +44,7 @@ func TestMatchingLocalRecheckProviderRevisionBindsValuesNotObservationOrder(t *t
 				FieldEvidence: map[string]ProviderFieldEvidence{"title": {Authority: 2, FetchOrder: order}},
 				Tracks:        []MatchingReleaseTrack{{RecordingTitle: title, FetchOrder: order}},
 			}},
-			Responses: map[string]*ProviderCachedResponse{"query": {Payload: payload}},
+			Responses: map[string]*ProviderCachedResponse{"release-lookup:00000000-0000-4000-8000-000000000001": {Payload: payload}},
 		}
 	}
 	revision := func(value ProviderMatchingSnapshot) string {
@@ -67,6 +67,11 @@ func TestMatchingLocalRecheckProviderRevisionBindsValuesNotObservationOrder(t *t
 	if revision(snapshot(2, "Different song", payload)) == want ||
 		revision(snapshot(2, "Song", json.RawMessage(`{"recordings":[{}]}`))) == want {
 		t.Fatal("a changed layout or accepted response retained the same recheck evidence")
+	}
+	base.Responses["artist-search:0:1:query"] = &ProviderCachedResponse{Payload: json.RawMessage(`{"artists":[{"name":"other"}]}`)}
+	base.Responses["artist-release-browse:artist:0:100"] = &ProviderCachedResponse{Payload: json.RawMessage(`{"releases":[]}`)}
+	if got := revision(base); got != want {
+		t.Fatal("discovery noise invalidated recheck evidence")
 	}
 }
 

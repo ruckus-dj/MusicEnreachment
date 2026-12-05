@@ -22,7 +22,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestFallbackAcceptedReceiptIsStableAcrossCacheRefreshSQLPostgreSQL(t *testing.T) {
+func TestFallbackAcceptedReceiptIsStableAcrossDiscoverySQLPostgreSQL(t *testing.T) {
 	t.Parallel()
 	f := seedFallbackSQLRun(t, true)
 	ctx := f.ctx
@@ -47,13 +47,14 @@ func TestFallbackAcceptedReceiptIsStableAcrossCacheRefreshSQLPostgreSQL(t *testi
 	if _, err := f.db.NewRaw(`UPDATE operation SET state='running',stage='fetching_provider',started_at=now() WHERE id=?`, operation.ID).Exec(ctx); err != nil {
 		t.Fatalf("start provider delivery: %v", err)
 	}
-	ticket, err := cache.BeginRefresh(ctx, f.sourceID, f.cacheKey, f.identity)
-	if err != nil {
-		t.Fatalf("reserve accepted response: %v", err)
+	var providerID uuid.UUID
+	if err := f.db.NewRaw(`SELECT provider_id FROM provider_source WHERE id=?`, f.sourceID).Scan(ctx, &providerID); err != nil {
+		t.Fatal(err)
 	}
+	ticket := persistence.ProviderRefreshTicket{ProviderSourceID: f.sourceID, ProviderID: providerID, CacheKey: f.cacheKey, ConfigurationIdentity: f.identity}
 	accepted := json.RawMessage(`{"created":"2026-10-12T00:00:00Z","count":1,"offset":0,"recordings":[{"id":"recording-a","title":"Fallback Track"}]}`)
 	fence := persistence.ProviderDeliveryFence{OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
 		Ticket: ticket, FetchedAt: time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), Payload: accepted,
 		Graph: persistence.ProviderGraph{}, Delivery: &fence,
 	}); err != nil {
@@ -64,7 +65,7 @@ func TestFallbackAcceptedReceiptIsStableAcrossCacheRefreshSQLPostgreSQL(t *testi
 		t.Fatalf("read accepted receipt: receipt=%+v err=%v", receipt, err)
 	}
 	wantDigest := sha256.Sum256(receipt.Payload)
-	if receipt.PayloadSHA256 != hex.EncodeToString(wantDigest[:]) || receipt.CacheGeneration != ticket.Generation || receipt.ExecutionEpoch != epoch {
+	if receipt.PayloadSHA256 != hex.EncodeToString(wantDigest[:]) || receipt.ExecutionEpoch != epoch {
 		t.Fatalf("receipt is not bound to accepted response fence: %+v", receipt)
 	}
 	replayed, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence)
@@ -72,21 +73,17 @@ func TestFallbackAcceptedReceiptIsStableAcrossCacheRefreshSQLPostgreSQL(t *testi
 		t.Fatalf("replay accepted receipt: replay=%+v err=%v", replayed, err)
 	}
 
-	refresh, err := cache.BeginRefresh(ctx, f.sourceID, f.cacheKey, f.identity)
-	if err != nil {
-		t.Fatalf("reserve later cache refresh: %v", err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: refresh, FetchedAt: time.Date(2026, 10, 12, 0, 1, 0, 0, time.UTC),
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: ticket, FetchedAt: time.Date(2026, 10, 12, 0, 1, 0, 0, time.UTC),
 		Payload: json.RawMessage(`{"created":"2026-10-12T00:01:00Z","count":0,"offset":0,"recordings":[]}`),
 	}); err != nil {
-		t.Fatalf("replace mutable cache response: %v", err)
+		t.Fatalf("accept later discovery response: %v", err)
 	}
 	after, err := f.repository.GetMatchingFallbackSearchReceipt(ctx, f.runID, operation.ID)
 	current, cacheErr := cache.GetCachedResponse(ctx, f.sourceID, f.cacheKey)
-	if err != nil || cacheErr != nil || after == nil || current == nil || after.PayloadSHA256 != receipt.PayloadSHA256 ||
-		after.CacheGeneration != receipt.CacheGeneration || string(after.Payload) != string(receipt.Payload) || string(current.Payload) == string(receipt.Payload) {
-		t.Fatalf("cache refresh did not leave the receipt immutable: before=%+v after=%+v current=%+v err=%v cacheErr=%v", receipt, after, current, err, cacheErr)
+	if err != nil || cacheErr != nil || after == nil || current != nil || after.PayloadSHA256 != receipt.PayloadSHA256 ||
+		after.CacheGeneration != receipt.CacheGeneration || string(after.Payload) != string(receipt.Payload) {
+		t.Fatalf("later discovery changed the receipt or created shared cache: before=%+v after=%+v current=%+v err=%v cacheErr=%v", receipt, after, current, err, cacheErr)
 	}
 }
 

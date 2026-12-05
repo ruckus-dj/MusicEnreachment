@@ -3,25 +3,284 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
-// ArtistDiscographyCompletion is the accepted evidence that every page of one
-// MusicBrainz artist release browse was persisted. Callers build it only from
-// validated pages; it is never derived from a partial cache.
+// ArtistDiscographyCompletion describes a fully validated traversal. Callers
+// must build it from their own accepted pages, never from a shared page cache.
 type ArtistDiscographyCompletion struct {
 	ProviderSourceID      uuid.UUID
 	ProviderID            uuid.UUID
 	ConfigurationIdentity string
 	ArtistMBID            string
 	ReleaseCount          int
-	PageCacheKeys         []string
 	ReleaseKeys           []string
+	Owner                 *ArtistDiscographyOwner
+}
+
+// ArtistDiscographyOwner fences one durable compound traversal.
+// Exactly one of Operation or Album is populated.
+type ArtistDiscographyOwner struct {
+	Operation *ProviderDeliveryFence
+	Album     *ArtistDiscographyAlbumOwner
+}
+
+type ArtistDiscographyAlbumOwner struct {
+	ApplyOperationID uuid.UUID
+	AlbumDelivery    uuid.UUID
+	Owner            uuid.UUID
+	JobID            int64
+	Attempt          int
+}
+
+var ErrArtistDiscographyOwnerStale = errors.New("artist discography: owner delivery is stale")
+
+type ArtistDiscographyProgress struct {
+	Total       int
+	ReleaseKeys []string
+}
+
+func artistDiscographyOwnerKey(owner ArtistDiscographyOwner) (string, uuid.UUID) {
+	if owner.Operation != nil {
+		return "operation", owner.Operation.OperationID
+	}
+	if owner.Album != nil {
+		return "album", owner.Album.Owner
+	}
+	return "", uuid.Nil
+}
+
+func readArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, source uuid.UUID, identity, artist string) (*ArtistDiscographyProgress, error) {
+	kind, id := artistDiscographyOwnerKey(owner)
+	var savedSource uuid.UUID
+	var savedIdentity string
+	var savedArtist uuid.UUID
+	var total, offset int
+	var raw []byte
+	err := tx.NewRaw(`SELECT provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys
+		FROM artist_discography_checkpoint WHERE owner_kind=? AND owner_id=? FOR UPDATE`, kind, id).
+		Scan(ctx, &savedSource, &savedIdentity, &savedArtist, &total, &offset, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read artist discography checkpoint: %w", err)
+	}
+	var keys []string
+	if err := json.Unmarshal(raw, &keys); err != nil || savedSource != source || savedIdentity != identity ||
+		savedArtist.String() != artist || total < 0 || offset != len(keys) || offset > total {
+		return nil, errors.New("artist discography checkpoint is invalid")
+	}
+	return &ArtistDiscographyProgress{Total: total, ReleaseKeys: keys}, nil
+}
+
+func (repository *ProviderCacheRepository) LoadArtistDiscographyProgress(ctx context.Context, owner ArtistDiscographyOwner, source uuid.UUID, identity, artist string) (*ArtistDiscographyProgress, error) {
+	var progress *ArtistDiscographyProgress
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+			return err
+		}
+		var current string
+		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &current); err != nil {
+			return err
+		}
+		if current != identity {
+			return errors.New("artist discography: configuration changed")
+		}
+		if err := lockArtistDiscographyOwner(ctx, tx, owner, source, identity, artist); err != nil {
+			return err
+		}
+		var err error
+		progress, err = readArtistDiscographyProgress(ctx, tx, owner, source, identity, artist)
+		return err
+	})
+	return progress, err
+}
+
+func validateArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, response ProviderSuccessfulResponse, artist string, requested ArtistDiscographyProgress, previousOffset int) (ArtistDiscographyProgress, error) {
+	var empty ArtistDiscographyProgress
+	parts := strings.Split(response.Ticket.CacheKey, ":")
+	artistID, err := canonicalArtistMBID(artist)
+	if err != nil || artistID.String() != artist || len(parts) != 4 ||
+		parts[0] != "artist-release-browse" || parts[1] != artist {
+		return empty, errors.New("artist discography: invalid page key")
+	}
+	offset, err := strconv.Atoi(parts[2])
+	if err != nil || offset < 0 || strconv.Itoa(offset) != parts[2] || parts[3] != "100" || offset%100 != 0 {
+		return empty, errors.New("artist discography: invalid page cursor")
+	}
+	var page struct {
+		Total    *int              `json:"release-count"`
+		Offset   *int              `json:"release-offset"`
+		Releases []json.RawMessage `json:"releases"`
+	}
+	if err := json.Unmarshal(response.Payload, &page); err != nil || page.Total == nil || page.Offset == nil || page.Releases == nil ||
+		*page.Total < 0 || *page.Offset != offset || offset > *page.Total || len(page.Releases) > 100 ||
+		len(page.Releases) > *page.Total-offset || (offset+len(page.Releases) < *page.Total && len(page.Releases) != 100) {
+		return empty, errors.New("artist discography: invalid browse page")
+	}
+	previous, err := readArtistDiscographyProgress(ctx, tx, owner, response.Ticket.ProviderSourceID, response.Ticket.ConfigurationIdentity, artist)
+	if err != nil {
+		return empty, err
+	}
+	accepted := ArtistDiscographyProgress{Total: *page.Total, ReleaseKeys: make([]string, 0, len(page.Releases))}
+	if previous == nil {
+		if offset != 0 {
+			return empty, errors.New("artist discography: missing checkpoint")
+		}
+	} else {
+		if previous.Total != *page.Total || len(previous.ReleaseKeys) != offset || offset == previous.Total {
+			return empty, errors.New("artist discography: checkpoint changed")
+		}
+		accepted.ReleaseKeys = append(accepted.ReleaseKeys, previous.ReleaseKeys...)
+	}
+	seen := make(map[string]struct{}, len(accepted.ReleaseKeys)+len(page.Releases))
+	for _, key := range accepted.ReleaseKeys {
+		seen[key] = struct{}{}
+	}
+	pageKeys := make([]string, 0, len(page.Releases))
+	for _, raw := range page.Releases {
+		var release struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &release); err != nil {
+			return empty, errors.New("artist discography: invalid release")
+		}
+		id, err := uuid.Parse(release.ID)
+		if err != nil || !strings.EqualFold(release.ID, id.String()) {
+			return empty, errors.New("artist discography: invalid release id")
+		}
+		key := id.String()
+		if _, exists := seen[key]; exists {
+			return empty, errors.New("artist discography: duplicate release")
+		}
+		seen[key] = struct{}{}
+		pageKeys = append(pageKeys, key)
+		accepted.ReleaseKeys = append(accepted.ReleaseKeys, key)
+	}
+	if previousOffset != offset || requested.Total != accepted.Total || !slices.Equal(requested.ReleaseKeys, accepted.ReleaseKeys) {
+		return empty, errors.New("artist discography: requested progress does not match browse page")
+	}
+	if err := validateArtistDiscographyGraph(response.Graph, pageKeys, page.Releases); err != nil {
+		return empty, err
+	}
+	return accepted, nil
+}
+
+func validateArtistDiscographyGraph(graph ProviderGraph, keys []string, raw []json.RawMessage) error {
+	if len(graph.Releases) != len(keys) {
+		return errors.New("artist discography: release graph does not match browse page")
+	}
+	entities := make(map[string]json.RawMessage, len(keys))
+	for _, entity := range graph.Entities {
+		if entity.Kind != "release" {
+			continue
+		}
+		if _, duplicate := entities[entity.ProviderKey]; duplicate {
+			return errors.New("artist discography: duplicate release graph root")
+		}
+		entities[entity.ProviderKey] = entity.RawSource
+	}
+	if len(entities) != len(keys) {
+		return errors.New("artist discography: release entities do not match browse page")
+	}
+	for i, key := range keys {
+		root := graph.Releases[i]
+		if root.ProviderKey != key || root.ID != uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+key)) ||
+			!sameArtistDiscographyJSON(root.RawSource, raw[i]) || !sameArtistDiscographyJSON(entities[key], raw[i]) {
+			return errors.New("artist discography: release graph root does not match browse page")
+		}
+	}
+	return nil
+}
+
+func sameArtistDiscographyJSON(left, right json.RawMessage) bool {
+	var a, b any
+	leftDecoder := json.NewDecoder(strings.NewReader(string(left)))
+	leftDecoder.UseNumber()
+	rightDecoder := json.NewDecoder(strings.NewReader(string(right)))
+	rightDecoder.UseNumber()
+	return leftDecoder.Decode(&a) == nil && rightDecoder.Decode(&b) == nil && reflect.DeepEqual(a, b)
+}
+
+func saveArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, source uuid.UUID, identity, artist string, progress ArtistDiscographyProgress) error {
+	kind, id := artistDiscographyOwnerKey(owner)
+	keys, err := json.Marshal(progress.ReleaseKeys)
+	if err != nil {
+		return err
+	}
+	_, err = tx.NewRaw(`INSERT INTO artist_discography_checkpoint
+		(owner_kind,owner_id,provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys)
+		VALUES (?,?,?,?,?,?,?,?::jsonb)
+		ON CONFLICT (owner_kind,owner_id) DO UPDATE SET release_total=EXCLUDED.release_total,
+		next_offset=EXCLUDED.next_offset,release_keys=EXCLUDED.release_keys`,
+		kind, id, source, identity, artist, progress.Total, len(progress.ReleaseKeys), string(keys)).Exec(ctx)
+	return err
+}
+
+func lockArtistDiscographyOwner(ctx context.Context, tx bun.Tx, owner ArtistDiscographyOwner, sourceID uuid.UUID, identity, artist string) error {
+	if (owner.Operation == nil) == (owner.Album == nil) {
+		return errors.New("artist discography: invalid owner")
+	}
+	if fence := owner.Operation; fence != nil {
+		var kind, state, savedIdentity, key string
+		var attempt int
+		var jobID, epoch int64
+		var savedSource uuid.UUID
+		err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key
+			FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).
+			Scan(ctx, &kind, &state, &attempt, &jobID, &epoch, &savedSource, &savedIdentity, &key)
+		if err != nil {
+			return fmt.Errorf("artist discography: read operation owner: %w", err)
+		}
+		if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 ||
+			kind != "provider_artist_release_browse" || state != "running" || attempt != fence.Attempt ||
+			jobID != fence.RiverJobID || epoch != fence.ExecutionEpoch || savedSource != sourceID ||
+			savedIdentity != identity || key != "artist-discography:"+artist {
+			return ErrArtistDiscographyOwnerStale
+		}
+		return nil
+	}
+	album := owner.Album
+	if album.ApplyOperationID == uuid.Nil || album.AlbumDelivery == uuid.Nil || album.Owner == uuid.Nil || album.JobID < 1 || album.Attempt < 1 {
+		return errors.New("artist discography: invalid album delivery")
+	}
+	var locked uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM operation WHERE id=? FOR UPDATE`, album.ApplyOperationID).Scan(ctx, &locked); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrArtistDiscographyOwnerStale
+		}
+		return fmt.Errorf("artist discography: lock album operation: %w", err)
+	}
+	var current bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_automatic_album
+		WHERE apply_operation_id=? AND album_delivery=? AND discography_owner=? AND artwork_job_id IS NULL FOR UPDATE)`,
+		album.ApplyOperationID, album.AlbumDelivery, album.Owner).Scan(ctx, &current); err != nil {
+		return fmt.Errorf("artist discography: lock album owner: %w", err)
+	}
+	if !current {
+		return ErrArtistDiscographyOwnerStale
+	}
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM river_job WHERE id=? AND attempt=? AND state='running'
+		AND kind='publication_album_discography_v1' AND args->>'apply_operation_id'=? AND args->>'album_delivery'=?
+		AND args->>'owner'=? AND args->>'artist_mbid'=? AND args->>'provider_source_id'=? AND args->>'configuration_identity'=?
+		FOR UPDATE)`, album.JobID, album.Attempt, album.ApplyOperationID.String(), album.AlbumDelivery.String(),
+		album.Owner.String(), artist, sourceID.String(), identity).Scan(ctx, &current); err != nil {
+		return fmt.Errorf("artist discography: lock album job: %w", err)
+	}
+	if !current {
+		return ErrArtistDiscographyOwnerStale
+	}
+	return nil
 }
 
 // IsArtistDiscographyComplete reads the completion marker fenced by the current
@@ -59,8 +318,55 @@ func (repository *ProviderCacheRepository) IsArtistDiscographyComplete(ctx conte
 	return complete, nil
 }
 
+// IsArtistDiscographyCompleteForOwner checks an existing marker only for the
+// currently active delivery; a stale worker must not advance the handoff.
+func (repository *ProviderCacheRepository) IsArtistDiscographyCompleteForOwner(ctx context.Context, owner ArtistDiscographyOwner, sourceID uuid.UUID, identity, artist string) (bool, error) {
+	var complete bool
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+			return err
+		}
+		var current string
+		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &current); err != nil {
+			return err
+		}
+		if current != identity {
+			return errors.New("artist discography: configuration changed")
+		}
+		if err := lockArtistDiscographyOwner(ctx, tx, owner, sourceID, identity, artist); err != nil {
+			return err
+		}
+		return tx.NewRaw(`SELECT EXISTS(
+			SELECT 1 FROM provider_artist_discography completion
+			JOIN provider_source source ON source.id=completion.provider_source_id AND source.provider_id=completion.provider_id
+			WHERE completion.provider_source_id=? AND completion.configuration_identity=? AND completion.artist_mbid=?
+			AND source.configuration_identity=completion.configuration_identity)`, sourceID, identity, artist).Scan(ctx, &complete)
+	})
+	return complete, err
+}
+
+func (repository *ProviderCacheRepository) EnqueueArtistCardForDiscographyOwner(ctx context.Context, client RiverInserter, args MusicBrainzArtistCardArgs, owner ArtistDiscographyOwner) error {
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
+			return err
+		}
+		var identity string
+		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
+			return err
+		}
+		if identity != args.ConfigurationIdentity {
+			return errors.New("artist discography: configuration changed")
+		}
+		if err := lockArtistDiscographyOwner(ctx, tx, owner, args.SourceID, args.ConfigurationIdentity, args.ArtistMBID); err != nil {
+			return err
+		}
+		_, err := client.InsertTx(ctx, tx.Tx, args, nil)
+		return err
+	})
+}
+
 // CompleteArtistDiscography records completion only while the saved
-// configuration, bound source, every accepted page response, and every
+// configuration, bound source, and every
 // normalized release entity are present. It runs no network I/O and holds no
 // transaction open for the caller's browse requests.
 func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context.Context, completion ArtistDiscographyCompletion) error {
@@ -71,19 +377,8 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 	if completion.ProviderSourceID == uuid.Nil || completion.ProviderID == uuid.Nil || completion.ConfigurationIdentity == "" {
 		return fmt.Errorf("complete artist discography: source, provider, and configuration identity are required")
 	}
-	if completion.ReleaseCount < 0 || completion.ReleaseCount != len(completion.ReleaseKeys) || len(completion.PageCacheKeys) == 0 {
-		return fmt.Errorf("complete artist discography: release count and accepted pages are inconsistent")
-	}
-	pagePrefix := "artist-release-browse:" + artist.String() + ":"
-	seenPages := make(map[string]struct{}, len(completion.PageCacheKeys))
-	for _, key := range completion.PageCacheKeys {
-		if !strings.HasPrefix(key, pagePrefix) || len(key) == len(pagePrefix) {
-			return fmt.Errorf("complete artist discography: accepted page key is invalid")
-		}
-		if _, duplicate := seenPages[key]; duplicate {
-			return fmt.Errorf("complete artist discography: accepted page keys contain a duplicate")
-		}
-		seenPages[key] = struct{}{}
+	if completion.ReleaseCount < 0 || completion.ReleaseCount != len(completion.ReleaseKeys) {
+		return fmt.Errorf("complete artist discography: release count and accepted releases are inconsistent")
 	}
 	releaseKeys := make([]string, 0, len(completion.ReleaseKeys))
 	seenReleases := make(map[string]struct{}, len(completion.ReleaseKeys))
@@ -112,21 +407,24 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		if identity != completion.ConfigurationIdentity {
 			return fmt.Errorf("complete artist discography: configuration changed")
 		}
+		if completion.Owner != nil {
+			if err := lockArtistDiscographyOwner(ctx, tx, *completion.Owner, completion.ProviderSourceID, completion.ConfigurationIdentity, artist.String()); err != nil {
+				return err
+			}
+			progress, err := readArtistDiscographyProgress(ctx, tx, *completion.Owner, completion.ProviderSourceID, completion.ConfigurationIdentity, artist.String())
+			if err != nil {
+				return err
+			}
+			if progress == nil || progress.Total != completion.ReleaseCount || !slices.Equal(progress.ReleaseKeys, completion.ReleaseKeys) {
+				return errors.New("complete artist discography: owner checkpoint is incomplete")
+			}
+		}
 		var source ProviderSource
 		if err := tx.NewRaw(`SELECT id, provider_id, configuration_identity FROM provider_source WHERE id=? FOR SHARE`, completion.ProviderSourceID).Scan(ctx, &source); err != nil {
 			return fmt.Errorf("complete artist discography: read source: %w", err)
 		}
 		if source.ProviderID != completion.ProviderID || source.ConfigurationIdentity != completion.ConfigurationIdentity {
 			return fmt.Errorf("complete artist discography: source configuration changed")
-		}
-		var pages int
-		if err := tx.NewRaw(`SELECT count(*) FROM provider_response_cache
-			WHERE provider_source_id=? AND cache_key IN (?) AND payload IS NOT NULL AND jsonb_typeof(payload)='object'`,
-			completion.ProviderSourceID, bun.List(completion.PageCacheKeys)).Scan(ctx, &pages); err != nil {
-			return fmt.Errorf("complete artist discography: read accepted pages: %w", err)
-		}
-		if pages != len(completion.PageCacheKeys) {
-			return fmt.Errorf("complete artist discography: accepted pages are incomplete")
 		}
 		var releases int
 		if len(releaseKeys) > 0 {
@@ -147,6 +445,12 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 			completion.ProviderSourceID, completion.ProviderID, completion.ConfigurationIdentity, artist, completion.ReleaseCount).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("complete artist discography: save completion: %w", err)
+		}
+		if completion.Owner != nil {
+			kind, id := artistDiscographyOwnerKey(*completion.Owner)
+			if _, err := tx.NewRaw(`DELETE FROM artist_discography_checkpoint WHERE owner_kind=? AND owner_id=?`, kind, id).Exec(ctx); err != nil {
+				return fmt.Errorf("complete artist discography: remove checkpoint: %w", err)
+			}
 		}
 		return nil
 	})

@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -38,6 +39,13 @@ func TestExhaustedFallbackHydratesAcceptedEditionsOutsideScoringShortlist(t *tes
 	testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, true, nil)
 }
 
+func TestFallbackM021SearchReceiptsWithoutReusableRows(t *testing.T) {
+	testAutomaticFallbackFiniteFlowWithDatabase(t, false, false, false, false, nil, nil, nil,
+		func(_ *testing.T, _ context.Context, _ *bun.DB, _ *persistence.SetupManagerRepository, _ *service.MatchingAcquisitionService, _, _ uuid.UUID, _ int64, _ persistence.MatchingDeliveryClaim) {
+		},
+		false)
+}
+
 func testAutomaticFallbackFiniteFlowWithPublicationCallback(t *testing.T, historicalStageLookup, emptyPlan, exhaustPlan, publishReview bool, afterPublication func(uniquePublicationApplyFixture), publishUnique ...bool) {
 	testAutomaticFallbackFiniteFlowWithRecoveryCallback(t, historicalStageLookup, emptyPlan, exhaustPlan, publishReview, afterPublication, nil, publishUnique...)
 }
@@ -51,6 +59,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		t.Parallel()
 	}
 	uniquePublication := len(publishUnique) > 0 && publishUnique[0]
+	selectedLayoutFixture := !uniquePublication && !publishReview && hydrationCheck == nil
 	fixture := newAutomaticMatchingTargetFenceFixtureWithDatabase(t, database)
 	ctx, cancel := context.WithTimeout(fixture.ctx, 60*time.Second)
 	defer cancel()
@@ -71,6 +80,18 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 			t.Fatalf("set distinct source metadata for unique publication: %v", err)
 		}
 	}
+	if selectedLayoutFixture {
+		// Two source members need two distinguishable provider positions for a
+		// complete, unambiguous layout under the normal matching thresholds.
+		if _, err := fixture.db.NewRaw(`WITH ordered AS (
+			SELECT id,row_number() OVER (ORDER BY created_at,id) AS ordinal FROM media_metadata_result
+		) UPDATE media_metadata_result metadata SET observed_tags=jsonb_build_object(
+			'ALBUM',jsonb_build_array('Captured Album'),
+			'TITLE',jsonb_build_array(CASE ordered.ordinal WHEN 1 THEN 'Receipt Track' ELSE 'Second Receipt Track' END),
+			'DURATION',jsonb_build_array('180')) FROM ordered WHERE metadata.id=ordered.id`).Exec(ctx); err != nil {
+			t.Fatalf("set distinct source metadata for selected layout: %v", err)
+		}
+	}
 	grouping := persistence.NewIncomingGroupingRepository(fixture.db)
 	if err := service.NewIncomingGroups(grouping).Refresh(ctx); err != nil {
 		t.Fatalf("refresh incoming groups: %v", err)
@@ -89,7 +110,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 			t.Fatalf("decode saved source metadata: %v", err)
 		}
 	}
-	if uniquePublication {
+	if uniquePublication || selectedLayoutFixture {
 		captures, err := grouping.CurrentCaptures(ctx)
 		if err != nil {
 			t.Fatalf("read unique publication source captures: %v", err)
@@ -132,12 +153,23 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	const trackID = "90000000-0000-4000-8000-0000000000f2"
 	const recordingID = "90000000-0000-4000-8000-0000000000f3"
 	var uniqueLookupHTTPPayload []byte
+	stageZeroPayload := json.RawMessage(`{"created":"2026-10-12T00:00:00Z","count":0,"offset":0,"recordings":[]}`)
+	var searchPayload atomic.Value
+	searchPayload.Store(stageZeroPayload)
+	var searchRequests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/recording" || strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/release" {
+			searchRequests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(searchPayload.Load().(json.RawMessage))
+			return
+		}
 		if uniquePublication && r.URL.Path == "/ws/2/release/"+releaseID {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(uniqueLookupHTTPPayload)
 			return
 		}
+		t.Logf("unexpected provider request: %s", r.URL)
 		http.Error(w, fmt.Sprintf("unexpected provider request: %s", r.URL), http.StatusBadGateway)
 	}))
 	defer server.Close()
@@ -213,7 +245,6 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	var stageZeroKey string
 	var stageZeroID uuid.UUID
 	var stageZeroOperation *persistence.Operation
-	stageZeroPayload := json.RawMessage(`{"created":"2026-10-12T00:00:00Z","count":0,"offset":0,"recordings":[]}`)
 	stage := plan.Stages[0]
 	stageZero = &stage
 	providerKind, prefix, ok := policy.ProviderKindForFallbackStage(stage.Kind)
@@ -221,13 +252,6 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		t.Fatalf("no provider mapping for stage zero %q", stage.Kind)
 	}
 	stageZeroKey = fmt.Sprintf("%s:%d:%d:%s", prefix, stage.Offset, stage.Limit, stage.Query)
-	stageZeroTicket, err := cache.BeginRefresh(ctx, source.ID, stageZeroKey, config.Identity)
-	if err != nil {
-		t.Fatalf("reserve stage-zero cache response: %v", err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: stageZeroTicket, FetchedAt: time.Now().UTC(), Payload: stageZeroPayload}); err != nil {
-		t.Fatalf("accept empty stage-zero response: %v", err)
-	}
 	stageZeroInput, err := json.Marshal(struct {
 		SchemaVersion int    `json:"schema_version"`
 		Query         string `json:"query"`
@@ -270,9 +294,22 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	if err := providerWorker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{JobRow: &rivertype.JobRow{ID: *stageZeroOperation.RiverJobID, Attempt: 1}, Args: service.ProviderFetchOperationArgs{OperationID: stageZeroID}}); err != nil {
 		t.Fatalf("run real stage-zero provider worker: %v", err)
 	}
+	stageZeroOperation, err = fixture.repository.GetOperation(ctx, stageZeroID)
+	if err != nil || stageZeroOperation.State != "succeeded" {
+		t.Fatalf("stage-zero provider operation: operation=%+v err=%v", stageZeroOperation, err)
+	}
 	stageZeroReceipt, err := fixture.repository.GetMatchingFallbackSearchReceipt(ctx, parentID, stageZeroID)
 	if err != nil || stageZeroReceipt == nil || stageZeroReceipt.StageIndex != 0 || !jsonEqual(stageZeroReceipt.Payload, stageZeroPayload) {
 		t.Fatalf("read real stage-zero receipt: receipt=%+v err=%v", stageZeroReceipt, err)
+	}
+	var sharedRows, libraryRows int
+	if err := fixture.db.NewRaw(`SELECT
+		(SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?),
+		(SELECT count(*) FROM library_recording_search_result WHERE operation_id=?)`, source.ID, stageZeroKey, stageZeroID).Scan(ctx, &sharedRows, &libraryRows); err != nil {
+		t.Fatalf("check stage-zero ownership: %v", err)
+	}
+	if searchRequests.Load() != 1 || sharedRows != 0 || libraryRows != 0 {
+		t.Fatalf("stage-zero ownership: HTTP requests=%d shared rows=%d library rows=%d", searchRequests.Load(), sharedRows, libraryRows)
 	}
 
 	claimWake := func() (int64, persistence.MatchingDeliveryClaim) {
@@ -339,14 +376,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	if publishReview {
 		stageOnePayload = json.RawMessage(`{"created":"2026-10-12T00:00:00Z","count":0,"offset":0,"releases":[]}`)
 	}
-	stageOneKey := *stageOneOperation.ProviderCacheKey
-	stageOneTicket, err := cache.BeginRefresh(ctx, source.ID, stageOneKey, config.Identity)
-	if err != nil {
-		t.Fatalf("reserve stage-one response: %v", err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: stageOneTicket, FetchedAt: time.Now().UTC(), Payload: stageOnePayload}); err != nil {
-		t.Fatalf("accept stage-one response: %v", err)
-	}
+	searchPayload.Store(stageOnePayload)
 	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *stageOneOperation.RiverJobID).Exec(ctx); err != nil {
 		t.Fatalf("mark registered stage-one provider job running: %v", err)
 	}
@@ -356,6 +386,9 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	stageOneReceipt, err := fixture.repository.GetMatchingFallbackSearchReceipt(ctx, parentID, handoff.RequestID)
 	if err != nil || stageOneReceipt == nil || stageOneReceipt.StageIndex != 1 || stageOneReceipt.RequestID == stageZeroReceipt.RequestID {
 		t.Fatalf("read actual stage-one receipt: receipt=%+v err=%v", stageOneReceipt, err)
+	}
+	if err := fixture.db.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`, source.ID, *stageOneOperation.ProviderCacheKey).Scan(ctx, &sharedRows); err != nil || sharedRows != 0 || searchRequests.Load() != 2 {
+		t.Fatalf("stage-one ownership: HTTP requests=%d shared rows=%d err=%v", searchRequests.Load(), sharedRows, err)
 	}
 	wakeID, claim = claimWake()
 	advance(wakeID, claim)
@@ -372,12 +405,16 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 			if err != nil || request.RiverJobID == nil || request.ProviderCacheKey == nil {
 				t.Fatalf("read review test dependency: %v", err)
 			}
-			ticket, err := cache.BeginRefresh(ctx, source.ID, *request.ProviderCacheKey, config.Identity)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph}); err != nil {
-				t.Fatal(err)
+			if request.Kind == "provider_recording_search" || request.Kind == "provider_release_search" {
+				searchPayload.Store(payload)
+			} else {
+				ticket, err := cache.BeginRefresh(ctx, source.ID, *request.ProviderCacheKey, config.Identity)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			jobID := *request.RiverJobID
 			if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID).Exec(ctx); err != nil {
@@ -408,7 +445,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		if err != nil {
 			t.Fatal(err)
 		}
-		runAccepted(output.RequestID, json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[{"id":%q,"title":"Unrelated Song","releases":%s}]}`, recordingID, hitsJSON)), persistence.ProviderGraph{})
+		runAccepted(output.RequestID, json.RawMessage(fmt.Sprintf(`{"created":"2026-10-12T00:00:00Z","count":1,"offset":0,"recordings":[{"id":%q,"title":"Unrelated Song","releases":%s}]}`, recordingID, hitsJSON)), persistence.ProviderGraph{})
 		next() // Admit top-ten scoring lookups only.
 		runLookups := func(expected int) {
 			t.Helper()
@@ -517,6 +554,9 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		t.Fatalf("read registered release lookup: operation=%+v err=%v", lookupOperation, err)
 	}
 	lookupPayload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Captured Album","artist-credit":[{"name":"Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":%q,"position":1,"title":"Receipt Track","number":"1","length":180000,"recording":{"id":%q,"title":"Receipt Track","artist-credit":[{"name":"Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Artist"}}]}}]}]}`, releaseID, trackID, recordingID))
+	if selectedLayoutFixture {
+		lookupPayload = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Captured Album","artist-credit":[{"name":"Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Artist"}}],"media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[{"id":%q,"position":1,"title":"Receipt Track","number":"1","length":180000,"recording":{"id":%q,"title":"Receipt Track"}},{"id":"90000000-0000-4000-8000-0000000000f4","position":2,"title":"Second Receipt Track","number":"2","length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000f5","title":"Second Receipt Track"}}]}]}`, releaseID, trackID, recordingID))
+	}
 	if uniquePublication {
 		lookupPayload = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Captured Album","artist-credit":[{"name":"Release Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Release Artist"}}],"media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[{"id":"90000000-0000-4000-8000-0000000000fa","position":1,"number":"1","title":"Track Override Alpha","artist-credit":[{"name":"Track Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Track Artist"}}],"length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000fb","title":"Original Recording Alpha","artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}},{"id":"90000000-0000-4000-8000-0000000000fc","position":2,"number":"2","title":"Track Override Beta","artist-credit":[{"name":"Track Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Track Artist"}}],"length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000fd","title":"Original Recording Beta","artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}}]}]}`, releaseID))
 		uniqueLookupHTTPPayload = lookupPayload
@@ -642,6 +682,8 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 			expectedTrackByMember[member.MemberID] = trackByRecording["90000000-0000-4000-8000-0000000000fd"]
 		case "Receipt Track":
 			expectedTrackByMember[member.MemberID] = trackByRecording[recordingID]
+		case "Second Receipt Track":
+			expectedTrackByMember[member.MemberID] = trackByRecording["90000000-0000-4000-8000-0000000000f5"]
 		default:
 			t.Fatalf("unexpected captured source title in layout decision verification: %q", tags["TITLE"][0])
 		}

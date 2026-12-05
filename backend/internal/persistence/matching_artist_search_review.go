@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -60,30 +59,44 @@ func persistAutomaticArtistSearchReview(
 	if fmt.Sprintf("%x", searchDigest[:]) != provenance.PayloadSHA {
 		return fmt.Errorf("accepted search digest changed")
 	}
-	var namespace, cacheRevision string
-	var livePayload json.RawMessage
-	if err := tx.NewRaw(`SELECT source.namespace,cache.revision,cache.payload FROM provider_source source
-		JOIN provider_response_cache cache ON cache.provider_source_id=source.id AND cache.cache_key=?
-		WHERE source.id=?`, provenance.CacheKey, source.SourceID).Scan(ctx, &namespace, &cacheRevision, &livePayload); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrIncomingMatchConflict
-		}
-		return fmt.Errorf("read accepted artist-search cache fence: %w", err)
+	if len(intent.InitialProviderInputs) != 1 {
+		return fmt.Errorf("accepted artist-search receipt has no unique admitted request")
 	}
-	if !matchingJSONEqual(livePayload, payload) {
-		return ErrIncomingMatchConflict
+	initial := intent.InitialProviderInputs[0]
+	if initial.Kind != "provider_artist_search" || initial.OperationID != provenance.RequestID ||
+		initial.CacheKey != provenance.CacheKey || !matchingJSONEqual(initial.Input, request) {
+		return fmt.Errorf("accepted artist-search receipt does not belong to the admitted request")
 	}
-	if jsonObject(intent.LayoutTarget) {
-		receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance)
-		if err != nil {
-			return err
-		}
-		if !equalOptionalString(receipt.Revision, &cacheRevision) {
-			return ErrIncomingMatchConflict
-		}
+	receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance)
+	if err != nil {
+		return fmt.Errorf("accepted artist-search receipt is missing, foreign, or invalid: %w", err)
 	}
-	if namespace == "" || cacheRevision == "" {
-		return fmt.Errorf("accepted artist-search cache fence is incomplete")
+	if receipt.Kind != "provider_artist_search" || !matchingJSONEqual(receipt.Payload, payload) {
+		return fmt.Errorf("accepted artist-search receipt payload or kind differs from review evidence")
+	}
+	var authority struct {
+		Namespace string          `bun:"namespace"`
+		Request   json.RawMessage `bun:"input_snapshot"`
+	}
+	if err := tx.NewRaw(`SELECT source.namespace,child.input_snapshot
+		FROM matching_run run
+		JOIN provider_source source ON source.id=run.provider_source_id
+		JOIN matching_provider_dependency dependency ON dependency.parent_run_id=run.id
+		JOIN operation child ON child.id=dependency.request_id
+		WHERE run.id=? AND dependency.request_id=? AND dependency.cache_key=?
+		AND dependency.terminal_outcome='succeeded' AND dependency.settled_at IS NOT NULL
+		AND child.state='succeeded' AND child.kind='provider_artist_search' AND child.provider_execution_epoch>0
+		AND child.provider_source_id=run.provider_source_id
+		AND child.provider_configuration_identity=run.provider_configuration_identity
+		AND child.provider_cache_key=dependency.cache_key
+		AND source.id=? AND source.provider_id=? AND source.endpoint=?
+		AND source.configuration_identity=? AND run.provider_configuration_identity=?`,
+		runID, provenance.RequestID, provenance.CacheKey, source.SourceID, source.ProviderID, source.Endpoint, source.Identity, source.Identity).
+		Scan(ctx, &authority); err != nil {
+		return fmt.Errorf("accepted artist-search receipt has invalid or foreign terminal authority: %w", err)
+	}
+	if authority.Namespace == "" || !matchingJSONEqual(authority.Request, request) {
+		return fmt.Errorf("accepted artist-search receipt request or source is invalid")
 	}
 	var currentMembers []uuid.UUID
 	if err := tx.NewRaw(`SELECT variant_id FROM incoming_group_member WHERE group_id=? ORDER BY variant_id`, target.GroupID).Scan(ctx, &currentMembers); err != nil {
@@ -186,8 +199,8 @@ func persistAutomaticArtistSearchReview(
 		provider_source_id,provider_id,provider_configuration_identity,provider_namespace,provider_endpoint,cache_key,cache_revision,
 		provider_snapshot_revision,provider_fences,matching_authority_mode,matching_authority_revision,fence_version,target_run_id,target_capture,target_capture_digest)
 		VALUES (?,?,?::jsonb,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,'automatic',?,2,?,?,?)`, target.GroupID, uuid.NewString(), string(evidence), target.Revision,
-		target.Revision, groupingEpoch, intent.PolicyVersion, source.SourceID, source.ProviderID, source.Identity, namespace, source.Endpoint,
-		provenance.CacheKey, cacheRevision, provenance.PayloadSHA, string(providerFences), target.AuthorityRevision, runID, string(canonicalTarget), targetDigest).Exec(ctx); err != nil {
+		target.Revision, groupingEpoch, intent.PolicyVersion, source.SourceID, source.ProviderID, source.Identity, authority.Namespace, source.Endpoint,
+		provenance.CacheKey, receipt.Revision, provenance.PayloadSHA, string(providerFences), target.AuthorityRevision, runID, string(canonicalTarget), targetDigest).Exec(ctx); err != nil {
 		return fmt.Errorf("insert evaluated review header: %w", err)
 	}
 	for _, member := range target.Members {

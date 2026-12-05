@@ -13,6 +13,7 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,6 +22,11 @@ import (
 )
 
 var ErrIncomingMatchConflict = errors.New("incoming matching snapshot changed")
+
+// ErrMatchingDiscoveryProvenanceMissing marks legacy discovery scopes that
+// cannot be validated without re-planning. It remains a conflict for existing
+// apply paths, which must not materialize an unproven evaluation.
+var ErrMatchingDiscoveryProvenanceMissing = fmt.Errorf("owned discovery provenance is unavailable; replan required: %w", ErrIncomingMatchConflict)
 
 // ErrMatchingTargetNeedsRefresh defers a version-2 automatic delivery while
 // source grouping is dirty; the delivery must be retried after reconciliation.
@@ -884,14 +890,26 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 		return ErrIncomingMatchConflict
 	}
 	keys := make([]string, 0, len(queryRevisions))
+	liveKeys := make([]string, 0, len(queryRevisions))
 	for key := range queryRevisions {
 		if key == "" {
 			return ErrIncomingMatchConflict
 		}
 		keys = append(keys, key)
+		if acceptedArtist && !strings.HasPrefix(key, "release-lookup:") {
+			// Discovery is validated against the run-owned receipt and phase
+			// provenance below, not the mutable shared search cache.
+			continue
+		}
+		if legacyMatchingDiscoveryWithoutProvenance(acceptedArtist, evaluation.TargetFenceVersion, key) {
+			// Legacy discovery has no owned proof; it must be replanned.
+			return ErrMatchingDiscoveryProvenanceMissing
+		}
+		liveKeys = append(liveKeys, key)
 	}
 	sort.Strings(keys)
-	for _, key := range keys {
+	sort.Strings(liveKeys)
+	for _, key := range liveKeys {
 		var storedRevision sql.NullString
 		err := tx.NewRaw(`SELECT revision FROM provider_response_cache WHERE provider_source_id=? AND cache_key=? FOR SHARE`, fence.ProviderSourceID, key).Scan(ctx, &storedRevision)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -994,7 +1012,7 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 		}
 		releaseKeyByID[id] = key
 	}
-	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, fence.Endpoint, fence.ConfigurationIdentity, releaseKeys, keys, false)
+	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, fence.Endpoint, fence.ConfigurationIdentity, releaseKeys, liveKeys, false)
 	if err != nil || snapshot.Source.ID != fence.ProviderSourceID || len(snapshot.Releases) != len(releaseKeys) {
 		return matchConflict("provider_projection_scope", slog.String("expected_provider_source_id", fence.ProviderSourceID.String()),
 			slog.String("observed_provider_source_id", snapshot.Source.ID.String()), slog.Int("expected_release_count", len(releaseKeys)),
@@ -1041,6 +1059,12 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 		}
 	}
 	return nil
+}
+
+func legacyMatchingDiscoveryWithoutProvenance(acceptedArtist bool, targetFenceVersion int, key string) bool {
+	return !acceptedArtist && targetFenceVersion != 2 &&
+		(strings.HasPrefix(key, "artist-search:") || strings.HasPrefix(key, "artist-release-browse:") ||
+			strings.HasPrefix(key, "release-search:") || strings.HasPrefix(key, "recording-search:"))
 }
 
 func equalOptionalString(a, b *string) bool {

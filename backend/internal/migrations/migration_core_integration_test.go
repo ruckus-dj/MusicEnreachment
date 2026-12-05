@@ -41,6 +41,8 @@ const artistPhotoAppleMusicMigration = "20261203060000"
 const releaseFrontAppleMusicMigration = "20261203070000"
 const publicationCleanupHoldWaitMigration = "20261204120000"
 const providerSourceEntityChangeMigration = "20261204130000"
+const libraryRecordingSearchResultMigration = "20261204140000"
+const artistDiscographyCheckpointMigration = "20261204141000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
@@ -49,7 +51,7 @@ var currentMigrationNames = []string{
 	coverArtArchiveFrontLinkMigration, publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
 	operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
 	artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
-	providerSourceEntityChangeMigration,
+	providerSourceEntityChangeMigration, libraryRecordingSearchResultMigration, artistDiscographyCheckpointMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -220,7 +222,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 		publicationCoverDerivativeMigration, publicationPreparedCandidateMigration,
 		operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
 		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
-		providerSourceEntityChangeMigration,
+		providerSourceEntityChangeMigration, libraryRecordingSearchResultMigration, artistDiscographyCheckpointMigration,
 	}, "rolled back album handoffs and lyrics lookup")
 }
 

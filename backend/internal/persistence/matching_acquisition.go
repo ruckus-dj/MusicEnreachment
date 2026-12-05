@@ -1470,24 +1470,7 @@ func validateMatchingAcquisitionResponse(ctx context.Context, tx bun.Tx, runID u
 		}
 		return accepted.Kind, accepted.Payload, nil
 	}
-	var accepted struct {
-		Kind string          `bun:"kind"`
-		Body json.RawMessage `bun:"payload"`
-	}
-	if err := tx.NewRaw(`SELECT operation.kind, cache.payload FROM matching_provider_dependency dependency
-		JOIN operation ON operation.id=dependency.request_id
-		JOIN matching_run run ON run.id=dependency.parent_run_id
-	JOIN provider_response_cache cache ON cache.provider_source_id=run.provider_source_id AND cache.cache_key=dependency.cache_key
-		WHERE dependency.parent_run_id=? AND dependency.request_id=? AND dependency.cache_key=?
-		AND dependency.terminal_outcome='succeeded' AND cache.payload IS NOT NULL
-		FOR SHARE OF cache`, runID, response.RequestID, response.CacheKey).Scan(ctx, &accepted); err != nil {
-		return "", nil, fmt.Errorf("advance matching acquisition: response is not an accepted successful dependency: %w", err)
-	}
-	digest := sha256.Sum256(accepted.Body)
-	if fmt.Sprintf("%x", digest[:]) != response.PayloadSHA {
-		return "", nil, fmt.Errorf("advance matching acquisition: accepted response payload changed")
-	}
-	return accepted.Kind, accepted.Body, nil
+	return "", nil, fmt.Errorf("advance matching acquisition: owned response receipt is unavailable; replan required")
 }
 
 func validMatchingAcquisitionTransition(current, next string, children []MatchingProviderRequest) bool {

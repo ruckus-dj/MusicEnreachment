@@ -59,7 +59,6 @@ type ArtistMatchingReviewRefreshDetector struct {
 	frozen       frozenMatchingReviewRefreshStore
 	runs         matchingRunFenceReader
 	evaluator    *MatchingEvaluationService
-	fetch        *ProviderFetchService
 	cursor       uuid.UUID
 	frozenCursor uuid.UUID
 	pageSize     int
@@ -80,10 +79,9 @@ func (detector *ArtistMatchingReviewRefreshDetector) runCandidate(ctx context.Co
 	return work(ctx)
 }
 
-// WithArtistRetrieval lets a review rebuild the shortlist from accepted cache
-// responses without writing provider data or admitting an automatic run.
-func (detector *ArtistMatchingReviewRefreshDetector) WithArtistRetrieval(fetch *ProviderFetchService) *ArtistMatchingReviewRefreshDetector {
-	detector.fetch = fetch
+// WithArtistRetrieval is retained for existing wiring. Periodic review refresh
+// is read-only and never initiates provider requests.
+func (detector *ArtistMatchingReviewRefreshDetector) WithArtistRetrieval(_ *ProviderFetchService) *ArtistMatchingReviewRefreshDetector {
 	return detector
 }
 
@@ -234,7 +232,9 @@ func (detector *ArtistMatchingReviewRefreshDetector) refreshCandidate(ctx contex
 	provider := candidate.Provider
 	cacheKeys := make([]string, 0, len(provider.CacheRevisions))
 	for key := range provider.CacheRevisions {
-		cacheKeys = append(cacheKeys, key)
+		if strings.HasPrefix(key, "release-lookup:") {
+			cacheKeys = append(cacheKeys, key)
+		}
 	}
 	snapshot, err := detector.evaluator.provider.GetMusicBrainzMatchingSnapshot(
 		ctx, provider.Endpoint, provider.ConfigurationIdentity, provider.ReleaseKeys, cacheKeys,
@@ -246,7 +246,6 @@ func (detector *ArtistMatchingReviewRefreshDetector) refreshCandidate(ctx contex
 	if !sameProvider {
 		return nil
 	}
-	providerChanged := !unchanged
 	var threshold *float64
 	if candidate.PairThreshold != "" {
 		reader, ok := detector.evaluator.config.(interface {
@@ -266,9 +265,6 @@ func (detector *ArtistMatchingReviewRefreshDetector) refreshCandidate(ctx contex
 		unchanged = unchanged && canonical == candidate.PairThreshold
 		threshold = &current
 	}
-	if unchanged {
-		return nil
-	}
 	input, exists, err := detector.candidates.LoadArtistMatchingReviewRefreshScope(ctx, candidate)
 	if err != nil {
 		if isBenignArtistMatchingReviewRefreshError(err) {
@@ -282,28 +278,16 @@ func (detector *ArtistMatchingReviewRefreshDetector) refreshCandidate(ctx contex
 	if input.SchemaVersion != 2 || len(input.GroupIDs) != 1 || input.GroupIDs[0] != candidate.GroupID {
 		return fmt.Errorf("artist matching review refresh scope for group %s is not the sealed version-2 target", candidate.GroupID)
 	}
+	if unchanged && slices.Equal(provider.ReleaseKeys, input.ReleaseIDs) {
+		return nil
+	}
 	// Evaluate from fresh reads. The publisher checks the exact sealed key set
 	// and revalidates the evaluated projection, not the probe snapshot above.
 	evaluator := *detector.evaluator
 	if _, ok := evaluator.groups.(currentMatchingGroupingReader); !ok {
 		return fmt.Errorf("artist matching review refresh requires read-only grouping")
 	}
-	var prepared PreparedMatchingEvaluation
-	if providerChanged && threshold != nil && detector.fetch != nil {
-		prepared, candidate.RefreshedProvider, err = detector.prepareRefreshedArtistReview(ctx, &evaluator, candidate, input, threshold)
-	} else {
-		// A previous open retrieval may have replaced the original shortlist.
-		// With unchanged provider evidence, re-score that exact current scope.
-		var currentEvidence persistence.MatchingProviderLayoutEvidence
-		if threshold != nil && detector.fetch != nil {
-			currentEvidence = currentArtistReviewEvidence(provider, snapshot)
-			input.ReleaseIDs = currentEvidence.ReleaseKeys
-			input.CatalogCacheKeys = append(slices.Clone(currentEvidence.QueryKeys), currentEvidence.PageKeys...)
-			input.ReleaseLookupCacheKeys = currentEvidence.HydrationKeys
-			candidate.RefreshedProvider = &currentEvidence
-		}
-		prepared, err = evaluator.prepareSealedForRun(ctx, detector.runs, candidate.RunID, input, true, threshold)
-	}
+	prepared, err := evaluator.prepareSealedForRun(ctx, detector.runs, candidate.RunID, input, true, threshold)
 	if err != nil {
 		if isBenignArtistMatchingReviewRefreshError(err) {
 			return nil
@@ -325,78 +309,6 @@ func (detector *ArtistMatchingReviewRefreshDetector) refreshCandidate(ctx contex
 		return fmt.Errorf("publish artist matching review refresh for group %s: %w", candidate.GroupID, err)
 	}
 	return nil
-}
-
-func currentArtistReviewEvidence(fence persistence.IncomingMatchProviderFence, snapshot persistence.ProviderMatchingSnapshot) persistence.MatchingProviderLayoutEvidence {
-	evidence := persistence.MatchingProviderLayoutEvidence{
-		SchemaVersion: persistence.MatchingProviderLayoutEvidenceVersion, ProviderSourceID: fence.ProviderSourceID,
-		ProviderID: fence.ProviderID, Namespace: fence.Namespace, Endpoint: fence.Endpoint, ConfigurationIdentity: fence.ConfigurationIdentity,
-		ReleaseKeys: fence.ReleaseKeys, AcceptedProjectionRevision: snapshot.AcceptedProjectionRevision,
-	}
-	keys := make([]string, 0, len(snapshot.Responses))
-	for key := range snapshot.Responses {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
-		switch {
-		case strings.HasPrefix(key, "artist-search:"):
-			evidence.QueryKeys = append(evidence.QueryKeys, key)
-		case strings.HasPrefix(key, "artist-release-browse:"):
-			evidence.PageKeys = append(evidence.PageKeys, key)
-		case strings.HasPrefix(key, "release-lookup:"):
-			evidence.HydrationKeys = append(evidence.HydrationKeys, key)
-		}
-	}
-	return evidence
-}
-
-func (detector *ArtistMatchingReviewRefreshDetector) prepareRefreshedArtistReview(
-	ctx context.Context, evaluator *MatchingEvaluationService, candidate persistence.ArtistMatchingReviewRefreshCandidate,
-	input persistence.MatchingAcquisitionEvaluationInput, threshold *float64,
-) (PreparedMatchingEvaluation, *persistence.MatchingProviderLayoutEvidence, error) {
-	fence, found, err := detector.runs.GetMatchingRunFence(ctx, candidate.RunID)
-	if err != nil {
-		return PreparedMatchingEvaluation{}, nil, err
-	}
-	if !found || fence.Version != 2 || fence.GroupID != candidate.GroupID {
-		return PreparedMatchingEvaluation{}, nil, persistence.ErrIncomingMatchConflict
-	}
-	captures, _, err := persistence.DecodeMatchingLayoutTarget(fence.LayoutTarget, fence.GroupID, MatchingLayoutPolicyVersion)
-	if err != nil {
-		return PreparedMatchingEvaluation{}, nil, err
-	}
-	members, err := MatchingLayoutRetrievalMembers(captures)
-	if err != nil {
-		return PreparedMatchingEvaluation{}, nil, err
-	}
-	var query string
-	for _, cacheKey := range input.CatalogCacheKeys {
-		if value, ok := strings.CutPrefix(cacheKey, "artist-search:0:1:"); ok {
-			query = value
-			break
-		}
-	}
-	if query == "" {
-		return PreparedMatchingEvaluation{}, nil, persistence.ErrIncomingMatchConflict
-	}
-	// Review refresh may look at newer accepted inputs, but must not write
-	// provider data: ordinary provider fetches can wake publication work.
-	retrieved, err := detector.fetch.retrieveMatchingArtistCatalog(ctx, members, query, true, nil)
-	if err != nil {
-		return PreparedMatchingEvaluation{}, nil, err
-	}
-	if len(retrieved.Evidence) != 1 {
-		return PreparedMatchingEvaluation{}, nil, ErrMatchingEvaluationDeferred
-	}
-	evidence := &retrieved.Evidence[0]
-	input.ReleaseIDs = evidence.ReleaseKeys
-	input.CatalogCacheKeys = append(slices.Clone(evidence.QueryKeys), evidence.PageKeys...)
-	input.ReleaseLookupCacheKeys = evidence.HydrationKeys
-	prepared, err := evaluator.prepareSealed(ctx, input, &fence, func(context.Context, []string, []string) (persistence.ProviderMatchingSnapshot, error) {
-		return retrieved.Snapshot, nil
-	}, threshold)
-	return prepared, evidence, err
 }
 
 // artistReviewProviderDependencies compares the saved provider fence with the
@@ -421,10 +333,10 @@ func artistReviewProviderDependencies(fence persistence.IncomingMatchProviderFen
 	if len(expected) == 0 && fence.CacheKey != "" {
 		expected = map[string]*string{fence.CacheKey: fence.CacheRevision}
 	}
-	if len(snapshot.Responses) != len(expected) {
-		return true, false
-	}
 	for key, revision := range expected {
+		if !strings.HasPrefix(key, "release-lookup:") {
+			continue
+		}
 		response, present := snapshot.Responses[key]
 		if !present || !sameOptionalRevision(matchingCachedRevision(response), revision) {
 			return true, false

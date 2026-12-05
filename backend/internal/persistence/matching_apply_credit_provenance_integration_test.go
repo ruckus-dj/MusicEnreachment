@@ -38,7 +38,7 @@ func TestApplyCurrentMatchingEvaluationKeepsLegacyRecordingScopePositionOwnedPos
 		t.Fatalf("emulate pre-upgrade shared recording projection: %v", err)
 	}
 	cache := persistence.NewProviderCacheRepository(db)
-	queryKeys := []string{fixture.cacheKey, "release-search:b", "recording-search:a", "recording-search:b"}
+	queryKeys := []string{"release-lookup:" + fixture.releaseKeys[0], "release-lookup:" + fixture.releaseKeys[1]}
 	snapshot, err := cache.GetMusicBrainzMatchingSnapshot(ctx, "https://musicbrainz.example/ws/2", "incoming-match-integration",
 		fixture.releaseKeys, queryKeys)
 	if err != nil {

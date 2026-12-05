@@ -348,12 +348,17 @@ func (repository *ProviderCacheRepository) BeginRefresh(ctx context.Context, sou
 			return fmt.Errorf("begin provider refresh: configuration changed")
 		}
 		var source ProviderSource
-		if err := tx.NewRaw(`SELECT id, provider_id, namespace, endpoint, configuration_identity
-			FROM provider_source WHERE id = ? FOR SHARE`, sourceID).Scan(ctx, &source); err != nil {
+		var providerCode string
+		if err := tx.NewRaw(`SELECT s.id, s.provider_id, s.namespace, s.endpoint, s.configuration_identity, p.code
+			FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id = ? FOR SHARE OF s`, sourceID).
+			Scan(ctx, &source.ID, &source.ProviderID, &source.Namespace, &source.Endpoint, &source.ConfigurationIdentity, &providerCode); err != nil {
 			return fmt.Errorf("begin provider refresh: read source: %w", err)
 		}
 		if source.ConfigurationIdentity != expectedConfigurationIdentity {
 			return fmt.Errorf("begin provider refresh: source configuration changed")
+		}
+		if providerCode == "musicbrainz" && isMusicBrainzDiscoveryKey(cacheKey) {
+			return fmt.Errorf("begin provider refresh: MusicBrainz discovery is request-owned")
 		}
 		var generation, fetchOrder int64
 		if err := tx.NewRaw(`INSERT INTO provider_response_cache
@@ -722,6 +727,9 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		}
 		if source.ProviderID != ticket.ProviderID || source.ConfigurationIdentity != ticket.ConfigurationIdentity {
 			return fmt.Errorf("apply successful provider response: source configuration changed")
+		}
+		if providerCode == "musicbrainz" && isMusicBrainzDiscoveryKey(ticket.CacheKey) {
+			return fmt.Errorf("apply successful provider response: MusicBrainz discovery is request-owned")
 		}
 		var directEntity *ProviderSourceEntity
 		if providerCode == "musicbrainz" {
@@ -1132,57 +1140,6 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulAutomaticFallbackLoo
 		return nil
 	})
 	return captured, err
-}
-
-// CaptureManualPickerSearchReuse freezes the cache payload observed by a
-// registered picker delivery. The cache/configuration locks precede the
-// operation lock, matching the provider response write path.
-func (repository *ProviderCacheRepository) CaptureManualPickerSearchReuse(ctx context.Context, fence ProviderDeliveryFence, expected *ProviderCachedResponse) error {
-	if expected == nil || fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
-		return fmt.Errorf("capture manual picker cache reuse: delivery and cached response are required")
-	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return err
-		}
-		var identity string
-		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
-			return err
-		}
-		var configurationIdentity string
-		if err := tx.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=?`, expected.ProviderSourceID).Scan(ctx, &configurationIdentity); err != nil {
-			return err
-		}
-		if identity == "" || identity != configurationIdentity {
-			return fmt.Errorf("capture manual picker cache reuse: provider configuration changed")
-		}
-		current := new(ProviderCachedResponse)
-		if err := tx.NewRaw(`SELECT provider_source_id,provider_id,cache_key,payload,fetched_at,revision,generation,fetch_order FROM provider_response_cache WHERE provider_source_id=? AND cache_key=? FOR SHARE`, expected.ProviderSourceID, expected.CacheKey).Scan(ctx, current); err != nil {
-			return err
-		}
-		if current.Generation != expected.Generation || current.FetchOrder != expected.FetchOrder || !equalPayload(current.Payload, expected.Payload) || (current.Revision == nil) != (expected.Revision == nil) || current.Revision != nil && *current.Revision != *expected.Revision {
-			return fmt.Errorf("capture manual picker cache reuse: cached response changed")
-		}
-		var kind, state, operationIdentity, operationCacheKey string
-		var attempt int
-		var epoch int64
-		var jobID sql.NullInt64
-		var sourceID uuid.UUID
-		if err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_source_id,provider_configuration_identity,provider_cache_key,provider_execution_epoch FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &jobID, &sourceID, &operationIdentity, &operationCacheKey, &epoch); err != nil {
-			return err
-		}
-		if kind != "provider_artist_search" && kind != "provider_release_search" && kind != "provider_recording_search" && kind != "provider_artist_release_browse" {
-			return fmt.Errorf("capture manual picker cache reuse: operation is not a picker search")
-		}
-		if state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch || sourceID != expected.ProviderSourceID || operationIdentity != identity || operationCacheKey != expected.CacheKey {
-			return fmt.Errorf("capture manual picker cache reuse: delivery is stale")
-		}
-		ticket := ProviderRefreshTicket{ProviderSourceID: current.ProviderSourceID, ProviderID: current.ProviderID, CacheKey: current.CacheKey, Generation: current.Generation, ConfigurationIdentity: identity, FetchOrder: current.FetchOrder}
-		if err := repository.captureManualPickerSearchResult(ctx, tx, fence, ticket, current.Payload, nullableString(current.Revision)); err != nil {
-			return err
-		}
-		return repository.captureAutomaticFallbackSearchReceipt(ctx, tx, fence, ticket, current.Payload, nullableString(current.Revision))
-	})
 }
 
 // HasCapturedManualPickerSearchResult reports whether this currently claimed

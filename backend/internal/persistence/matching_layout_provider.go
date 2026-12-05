@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -19,10 +18,9 @@ import (
 const MatchingProviderLayoutEvidenceVersion = 1
 
 // MatchingProviderLayoutEvidence freezes the accepted MusicBrainz evidence a
-// Plan 14 layout stage used. QueryKeys, PageKeys, and HydrationKeys are each the
-// canonical union across every stage that contributed evidence, so a later
-// stage carries forward earlier accepted searches and pages, including stages
-// whose accepted result was negative, without those keys being lost.
+// layout stage used. QueryKeys and PageKeys identify owner-held discovery
+// evidence; their payloads are validated by the owning path, not the shared
+// cache. HydrationKeys identify the accepted canonical release lookups.
 //
 // AcceptedProjectionRevision is the direct digest of accepted response payloads
 // and provider projections (including accepted cache revisions); it deliberately
@@ -30,7 +28,7 @@ const MatchingProviderLayoutEvidenceVersion = 1
 // key that was never accepted has neither payload nor revision, and the snapshot
 // seeds absent keys identically, so both contribute the same nil revision and
 // empty payload digest. The revision is therefore not proof of acceptance:
-// validation separately requires payload for every listed key and treats a nil
+// validation separately requires payload for every lookup key and treats a nil
 // or empty payload as ErrIncomingMatchConflict. A new stage must seal only keys
 // that already have accepted payloads, never a reservation or an absent key
 // merely because the stage requested it. Freshness alone does not prove that
@@ -78,7 +76,13 @@ func MatchingLocalRecheckProviderRevision(snapshot ProviderMatchingSnapshot) (st
 		return "", fmt.Errorf("normalize matching recheck provider projection: %w", err)
 	}
 	hash := sha256.New()
-	hash.Write([]byte(acceptedProjectionRevision(nil, nil, snapshot.Responses)))
+	lookups := make(map[string]*ProviderCachedResponse)
+	for key, response := range snapshot.Responses {
+		if strings.HasPrefix(key, "release-lookup:") {
+			lookups[key] = response
+		}
+	}
+	hash.Write([]byte(acceptedProjectionRevision(nil, nil, lookups)))
 	hash.Write(projection)
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
@@ -180,7 +184,7 @@ func validateMatchingProviderLayoutEvidence(evidence MatchingProviderLayoutEvide
 		{"hydration", evidence.HydrationKeys},
 	}
 	seen := make(map[string]struct{})
-	keys := make([]string, 0, len(evidence.QueryKeys)+len(evidence.PageKeys)+len(evidence.HydrationKeys))
+	keys := make([]string, 0, len(evidence.HydrationKeys))
 	for _, list := range lists {
 		for index, key := range list.keys {
 			if key == "" || index > 0 && list.keys[index-1] >= key {
@@ -190,17 +194,21 @@ func validateMatchingProviderLayoutEvidence(evidence MatchingProviderLayoutEvide
 				return nil, errors.New("matching provider layout evidence cache keys must be unique across stages")
 			}
 			seen[key] = struct{}{}
-			keys = append(keys, key)
+			if list.label == "hydration" {
+				keys = append(keys, key)
+			}
 		}
 	}
-	if len(keys) == 0 {
+	if len(seen) == 0 {
 		return nil, errors.New("matching provider layout evidence requires accepted responses")
 	}
-	for _, key := range evidence.ReleaseKeys {
-		if _, ok := seen["release-lookup:"+key]; !ok {
+	if len(keys) != len(evidence.ReleaseKeys) {
+		return nil, errors.New("matching provider layout evidence requires exactly one lookup per release")
+	}
+	for index, key := range evidence.ReleaseKeys {
+		if keys[index] != "release-lookup:"+key {
 			return nil, fmt.Errorf("matching provider layout evidence has no lookup for release %q", key)
 		}
 	}
-	sort.Strings(keys)
 	return keys, nil
 }

@@ -13,7 +13,7 @@ import (
 func TestMatchingAcquisitionParksAcceptedEmptyArtistSearch(t *testing.T) {
 	searchID := uuid.New()
 	const cacheKey = "artist-search:0:100:unknown"
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 1, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
 		OperationID: searchID, Kind: "provider_artist_search", CacheKey: cacheKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"unknown","offset":0,"limit":100}`),
 	}}}
@@ -37,7 +37,7 @@ func TestMatchingAcquisitionParksAcceptedEmptyArtistSearch(t *testing.T) {
 func TestMatchingAcquisitionClassifiesMalformedAcceptedSearch(t *testing.T) {
 	const cacheKey = "artist-search:0:100:malformed"
 	searchID := uuid.New()
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 1, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
 		OperationID: searchID, Kind: "provider_artist_search", CacheKey: cacheKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"malformed","offset":0,"limit":100}`),
 	}}}
@@ -55,7 +55,7 @@ func TestMatchingAcquisitionClassifiesMalformedAcceptedSearch(t *testing.T) {
 func TestMatchingAcquisitionRejectsAcceptedSearchWithoutArtistName(t *testing.T) {
 	const cacheKey = "artist-search:0:100:missing-name"
 	searchID := uuid.New()
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 1, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
 		OperationID: searchID, Kind: "provider_artist_search", CacheKey: cacheKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"missing-name","offset":0,"limit":100}`),
 	}}}

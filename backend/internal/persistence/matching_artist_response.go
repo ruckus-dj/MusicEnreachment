@@ -45,7 +45,13 @@ func (repository *SetupManagerRepository) GetAcceptedArtistMatchingSnapshot(
 			}
 			return fmt.Errorf("read accepted artist matching source: %w", err)
 		}
-		current, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, source.ConfigurationIdentity, releaseKeys, responseKeys, false)
+		lookupKeys := make([]string, 0, len(responseKeys))
+		for _, key := range responseKeys {
+			if strings.HasPrefix(key, "release-lookup:") {
+				lookupKeys = append(lookupKeys, key)
+			}
+		}
+		current, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, source.ConfigurationIdentity, releaseKeys, lookupKeys, false)
 		if err != nil {
 			return err
 		}
@@ -104,6 +110,32 @@ func validateAcceptedMatchingArtistResponsesTx(
 		if receipt == nil {
 			return nil, fmt.Errorf("accepted artist matching response %q is missing", key)
 		}
+		if receipt.Kind != "provider_release_lookup" {
+			var phases []struct {
+				Provenance []byte `bun:"response_provenance"`
+			}
+			if err := tx.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase
+				WHERE run_id=? AND phase IN ('artist_catalog_page','catalog_ready')`, runID).Scan(ctx, &phases); err != nil {
+				return nil, fmt.Errorf("read accepted artist discovery provenance: %w", err)
+			}
+			found := false
+			for _, phase := range phases {
+				var provenance []matchingAcquisitionResponseProvenance
+				if json.Unmarshal(phase.Provenance, &provenance) != nil || len(provenance) != 1 {
+					return nil, errors.New("accepted artist discovery provenance is invalid")
+				}
+				if provenance[0].RequestID == requests[key] && provenance[0].CacheKey == key {
+					if found || fmt.Sprintf("%x", sha256.Sum256(receipt.Payload)) != provenance[0].PayloadSHA {
+						return nil, errors.New("accepted artist discovery receipt differs from provenance")
+					}
+					found = true
+				}
+			}
+			if !found {
+				return nil, errors.New("accepted artist discovery provenance is missing")
+			}
+			continue
+		}
 		accepted := current.Responses[key]
 		if accepted == nil || !matchingJSONEqual(accepted.Payload, receipt.Payload) ||
 			!equalOptionalString(accepted.Revision, receipt.Revision) {
@@ -115,9 +147,6 @@ func validateAcceptedMatchingArtistResponsesTx(
 				attrs = append(attrs, slog.Bool("response_missing", true))
 			}
 			return nil, matchConflict("accepted_artist_response", attrs...)
-		}
-		if receipt.Kind != "provider_release_lookup" {
-			continue
 		}
 		frozen := receipt.Projection
 		releaseKey := strings.TrimPrefix(key, "release-lookup:")

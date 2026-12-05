@@ -52,6 +52,7 @@ type MatchingLocalRecheckMusicBrainzRetrieval struct {
 	CacheKeys  []string
 	SearchKeys map[uuid.UUID]MatchingSearchKeys
 	Evidence   []persistence.MatchingProviderLayoutEvidence
+	Discovery  map[string][]byte
 	NoResult   bool
 	Reason     string
 }
@@ -92,14 +93,25 @@ func (service *ProviderFetchService) RetrieveMatchingLocalRecheckMusicBrainzAtSo
 	return result, nil
 }
 
-// ResumeMatchingLocalRecheckMusicBrainz reconstructs the frozen snapshot from
-// the accepted provider cache using only the durable evidence descriptors. It
-// performs no HTTP and fails closed if the captured configuration changed.
+// ResumeMatchingLocalRecheckMusicBrainz reconstructs canonical provider data
+// from the cache and restores run-owned search scores from the continuation.
+// It performs no HTTP and fails closed if the captured configuration changed.
 func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(
 	ctx context.Context,
 	source persistence.AutomaticFallbackProviderSource,
 	result MatchingLocalRecheckRetrievalResult,
 ) (MatchingLocalRecheckMusicBrainzRetrieval, error) {
+	if result.Owner == nil || result.Owner.RecheckID == uuid.Nil || result.Owner.Due.IsZero() {
+		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: discovery continuation owner is missing", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+	}
+	if len(result.SearchKeys) != 0 && result.SearchScores == nil {
+		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: accepted search scores are missing", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+	}
+	for _, key := range result.CacheKeys {
+		if !strings.HasPrefix(key, "release-lookup:") {
+			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: non-lookup continuation cache key", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+		}
+	}
 	if service == nil || service.registry == nil || service.cache == nil || service.factory == nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("MusicBrainz provider fetch service is unavailable")
 	}
@@ -143,6 +155,7 @@ func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: accepted response %q changed", ErrMatchingLocalRecheckMusicBrainzIncomplete, key)
 		}
 	}
+	snapshot.SearchScores = result.SearchScores
 	if err := validateLocalRecheckShortlist(snapshot, result.Shortlist); err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
@@ -343,6 +356,9 @@ func (service *ProviderFetchService) matchingCatalogPayload(ctx context.Context,
 	if !cachedOnly {
 		return fetch()
 	}
+	if !strings.HasPrefix(key, "release-lookup:") {
+		return nil, ErrMatchingLocalRecheckMusicBrainzIncomplete
+	}
 	response, err := service.CachedResponse(ctx, key)
 	if err != nil {
 		return nil, err
@@ -369,6 +385,7 @@ func (service *ProviderFetchService) finishLocalRecheckRetrieval(ctx context.Con
 			evidence.QueryKeys = append(evidence.QueryKeys, key)
 		}
 	}
+	keys = nil
 	for _, releaseID := range shortlist {
 		key := "release-lookup:" + releaseID
 		lookup, err := service.matchingCatalogPayload(ctx, cachedOnly, key, func() ([]byte, error) {
@@ -400,7 +417,8 @@ func (service *ProviderFetchService) finishLocalRecheckRetrieval(ctx context.Con
 	if err != nil {
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("read MusicBrainz recovery snapshot: %w", err)
 	}
-	for key, want := range expected {
+	for _, key := range keys {
+		want := expected[key]
 		response := snapshot.Responses[key]
 		var actual []byte
 		if response != nil {
@@ -409,6 +427,22 @@ func (service *ProviderFetchService) finishLocalRecheckRetrieval(ctx context.Con
 		frozen, frozenErr := canonicalFallbackJSON(want)
 		if response == nil || err != nil || frozenErr != nil || !bytes.Equal(actual, frozen) {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: accepted response %q changed", ErrMatchingLocalRecheckMusicBrainzIncomplete, key)
+		}
+	}
+	snapshot.SearchScores = make(map[string]map[string]persistence.MatchingSearchScore)
+	for key, payload := range expected {
+		kind := ""
+		if strings.HasPrefix(key, "release-search:") {
+			kind = "provider_release_search"
+		} else if strings.HasPrefix(key, "recording-search:") {
+			kind = "provider_recording_search"
+		}
+		if kind != "" {
+			scores, err := localRecheckSearchScores(payload, kind)
+			if err != nil {
+				return MatchingLocalRecheckMusicBrainzRetrieval{}, err
+			}
+			snapshot.SearchScores[key] = scores
 		}
 	}
 	if err := validateLocalRecheckShortlist(snapshot, shortlist); err != nil {
@@ -420,8 +454,45 @@ func (service *ProviderFetchService) finishLocalRecheckRetrieval(ctx context.Con
 	evidence.ReleaseKeys = shortlist
 	return MatchingLocalRecheckMusicBrainzRetrieval{
 		Snapshot: snapshot, Shortlist: shortlist, CacheKeys: keys, NoResult: noResult != "",
-		Reason: noResult, Evidence: []persistence.MatchingProviderLayoutEvidence{evidence},
+		Reason: noResult, Evidence: []persistence.MatchingProviderLayoutEvidence{evidence}, Discovery: expected,
 	}, nil
+}
+
+// localRecheckSearchScores preserves the score projection used by cached
+// searches, without retaining or rereading the shared discovery response.
+func localRecheckSearchScores(payload []byte, kind string) (map[string]persistence.MatchingSearchScore, error) {
+	var envelope struct {
+		Releases []struct {
+			ID    string   `json:"id"`
+			Score *float64 `json:"score"`
+		} `json:"releases"`
+		Recordings []struct {
+			ID    string   `json:"id"`
+			Score *float64 `json:"score"`
+		} `json:"recordings"`
+	}
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		return nil, fmt.Errorf("decode Local recheck search scores: %w", err)
+	}
+	items := envelope.Releases
+	if kind == "provider_recording_search" {
+		items = envelope.Recordings
+	}
+	scores := make(map[string]persistence.MatchingSearchScore, len(items))
+	for _, item := range items {
+		if item.ID == "" {
+			continue
+		}
+		score := persistence.MatchingSearchScore{}
+		if item.Score != nil {
+			if *item.Score < 0 || *item.Score > 100 {
+				return nil, fmt.Errorf("invalid MusicBrainz search score")
+			}
+			score = persistence.MatchingSearchScore{Value: *item.Score, Present: true}
+		}
+		scores[item.ID] = score
+	}
+	return scores, nil
 }
 
 func validateLocalRecheckShortlist(snapshot persistence.ProviderMatchingSnapshot, shortlist []string) error {

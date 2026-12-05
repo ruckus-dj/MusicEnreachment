@@ -5,9 +5,13 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,7 +71,10 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 	repository.SetRiverInserter(inserter)
 
 	var blocked atomic.Bool
+	var failSecond atomic.Bool
+	var firstPages atomic.Int32
 	blocked.Store(true)
+	failSecond.Store(true)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/ws/2/artist/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
 			if blocked.Load() {
@@ -85,8 +92,19 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if offset == 0 {
+			firstPages.Add(1)
+		} else if failSecond.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		releases := make([]string, 0)
+		for i := offset; i < min(offset+100, 101); i++ {
+			releases = append(releases, fmt.Sprintf(`{"id":"%08x-0000-4000-8000-000000000000","title":"Album"}`, i+1))
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"release-count":1,"release-offset":0,"releases":[{"id":"44444444-4444-4444-8444-444444444444","title":"Discography Album"}]}`))
+		_, _ = fmt.Fprintf(w, `{"release-count":101,"release-offset":%d,"releases":[%s]}`, offset, strings.Join(releases, ","))
 	}))
 	defer server.Close()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
@@ -110,6 +128,16 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 	if !ok || discographyArgs.Owner == uuid.Nil || discographyArgs.ApplyOperationID != applyID ||
 		discographyArgs.AlbumDelivery != delivery {
 		t.Fatalf("provider args = %#v", inserter.args[0])
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES (?,'matching_apply_v1','running','running','{}')`, applyID); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(discographyArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO river_job(id,kind,args,state,attempt,attempted_at) VALUES (700,?,?::jsonb,'running',1,now())`, discographyArgs.Kind(), string(encoded)); err != nil {
+		t.Fatal(err)
 	}
 	var pointer int64
 	if err := db.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &pointer); err != nil {
@@ -139,7 +167,7 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 		JobRow: &rivertype.JobRow{ID: 700, Attempt: 1, MaxAttempts: 3},
 		Args:   discographyArgs,
 	}
-	err := worker.Work(ctx, job)
+	err = worker.Work(ctx, job)
 	if !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
 		t.Fatalf("blocked provider error = %v", err)
 	}
@@ -147,6 +175,9 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 		t.Fatalf("blocked provider resumed the album early: calls=%d", inserter.calls)
 	}
 	job.Attempt = 3
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET attempt=3 WHERE id=700`); err != nil {
+		t.Fatal(err)
+	}
 	err = worker.Work(ctx, job)
 	var snooze *river.JobSnoozeError
 	if !errors.As(err, &snooze) {
@@ -158,8 +189,25 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 
 	blocked.Store(false)
 	job.Attempt = 1
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET attempt=1 WHERE id=700`); err != nil {
+		t.Fatal(err)
+	}
+	if err := worker.Work(ctx, job); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
+		t.Fatalf("partial traversal error = %v", err)
+	}
+	if firstPages.Load() != 1 {
+		t.Fatalf("first page requests = %d", firstPages.Load())
+	}
+	failSecond.Store(false)
+	job.Attempt = 2
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET attempt=2 WHERE id=700`); err != nil {
+		t.Fatal(err)
+	}
 	if err := worker.Work(ctx, job); err != nil {
 		t.Fatal(err)
+	}
+	if firstPages.Load() != 1 {
+		t.Fatalf("retry fetched first page %d times", firstPages.Load())
 	}
 	if inserter.calls != 3 {
 		t.Fatalf("card and resume insert calls = %d, want 3", inserter.calls)
@@ -209,11 +257,8 @@ func TestPublicationAlbumDiscographyWorkerProviderBlockAndResumePostgreSQL(t *te
 	if err := worker.Work(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	if inserter.calls != 4 {
-		t.Fatalf("stale delivery calls=%d, want another card admission only", inserter.calls)
-	}
-	if _, ok := inserter.args[3].(persistence.MusicBrainzArtistCardArgs); !ok {
-		t.Fatalf("stale provider delivery inserted another resume: %#v", inserter.args[3])
+	if inserter.calls != 3 {
+		t.Fatalf("stale delivery inserted a job: calls=%d", inserter.calls)
 	}
 }
 
@@ -247,6 +292,16 @@ func TestPublicationAlbumDiscographyWorkerReplansChangedConfigurationPostgreSQL(
 		t.Fatal(err)
 	}
 	args := inserter.args[0].(persistence.PublicationAlbumDiscographyArgs)
+	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES (?,'matching_apply_v1','running','running','{}')`, applyID); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO river_job(id,kind,args,state,attempt,attempted_at) VALUES (800,?,?::jsonb,'running',1,now())`, args.Kind(), string(encoded)); err != nil {
+		t.Fatal(err)
+	}
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://127.0.0.1:59999"); err != nil {
 		t.Fatal(err)
 	}

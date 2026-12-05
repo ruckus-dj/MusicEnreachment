@@ -118,7 +118,7 @@ func TestMatchingAcquisitionUnsupportedPhaseIgnoresStaleDeliveryOnly(t *testing.
 func TestMatchingAcquisitionArtistFitParksWithoutBrowsing(t *testing.T) {
 	const artistID = "11111111-1111-4111-8111-111111111111"
 	const searchKey = "artist-search:0:100:artist"
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 1, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
 		OperationID: uuid.New(), Kind: "provider_artist_search", CacheKey: searchKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`),
 	}}}
@@ -142,7 +142,7 @@ func TestMatchingAcquisitionArtistFitParksWithoutBrowsing(t *testing.T) {
 func TestMatchingAcquisitionArtistFitAllowsMatchingTopArtist(t *testing.T) {
 	const artistID = "11111111-1111-4111-8111-111111111111"
 	const searchKey = "artist-search:0:100:artist"
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 1, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
 		OperationID: uuid.New(), Kind: "provider_artist_search", CacheKey: searchKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`),
 	}}}

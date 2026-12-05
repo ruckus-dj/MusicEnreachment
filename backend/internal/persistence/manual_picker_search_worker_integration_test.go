@@ -140,35 +140,19 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 		t.Fatalf("resolve configured MusicBrainz source: %v", err)
 	}
 	payloadB := json.RawMessage(`{"created":"2026-01-02T03:04:05Z","count":1,"offset":0,"artists":[{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Replacement Artist","sort-name":"Replacement Artist","type":"Person","score":88}]}`)
-	ticket, err := cache.BeginRefresh(ctx, source.ID, cacheKey, config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payloadB,
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: cacheKey},
+		FetchedAt: time.Now().UTC(), Payload: payloadB,
 	}); err != nil {
-		t.Fatalf("replace artist search cache with response B: %v", err)
+		t.Fatalf("accept later artist search response B: %v", err)
 	}
 	current, err := cache.GetCurrentCachedResponse(ctx, source.ID, cacheKey, config.Identity)
-	if err != nil || current == nil {
-		t.Fatalf("current cache response = %+v err=%v; want replacement response B", current, err)
-	}
-	var replacement struct {
-		Count   int `json:"count"`
-		Artists []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"artists"`
-	}
-	if err := json.Unmarshal(current.Payload, &replacement); err != nil {
-		t.Fatalf("decode replacement cache response: %v", err)
-	}
-	if replacement.Count != 1 || len(replacement.Artists) != 1 || replacement.Artists[0].ID != "cccccccc-cccc-4ccc-8ccc-cccccccccccc" || replacement.Artists[0].Name != "Replacement Artist" {
-		t.Fatalf("cache did not contain response B: %+v", replacement)
+	if err != nil || current != nil {
+		t.Fatalf("shared search cache response = %+v err=%v; want absent", current, err)
 	}
 	stillFrozen, err := searches.Result(ctx, group.ID, operation.ID)
 	if err != nil || stillFrozen == nil || stillFrozen.PayloadSHA256 != frozen.PayloadSHA256 || string(stillFrozen.Payload) != string(frozen.Payload) {
-		t.Fatalf("manual result changed after cache replacement: result=%+v err=%v", stillFrozen, err)
+		t.Fatalf("manual result changed after later search: result=%+v err=%v", stillFrozen, err)
 	}
 	wrongGroup, err := repository.GetManualPickerSearchResult(ctx, uuid.New(), operation.ID)
 	if err != nil || wrongGroup != nil {

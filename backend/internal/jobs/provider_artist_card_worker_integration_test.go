@@ -89,23 +89,27 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	}
 	awaitRiverCompletion(t, ctx, events, *op.RiverJobID)
 	completed := readScanDispatchOperation(t, ctx, repo, op.ID)
-	if completed.State != "succeeded" || browseCalls.Load() != 1 {
-		t.Fatalf("browse state=%s requests=%d", completed.State, browseCalls.Load())
+	if completed.State != "succeeded" || completed.Stage != "provider_response_saved" || browseCalls.Load() != 1 {
+		t.Fatalf("browse state=%s/%s requests=%d", completed.State, completed.Stage, browseCalls.Load())
 	}
 	page, err := fetch.CachedResponse(ctx, "artist-release-browse:"+artist+":0:100")
-	if err != nil || page == nil || len(page.Payload) == 0 {
-		t.Fatalf("accepted browse page = %+v, %v", page, err)
+	if err != nil || page != nil {
+		t.Fatalf("shared browse page = %+v, %v; want miss", page, err)
 	}
 	reused, err := fetch.StartProviderOperation(ctx, "artist_release_browse", artist, 0, 100, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	awaitRiverCompletion(t, ctx, events, *reused.RiverJobID)
+	second := readScanDispatchOperation(t, ctx, repo, reused.ID)
+	if second.State != "succeeded" || second.Stage != "provider_response_saved" {
+		t.Fatalf("second browse state=%s/%s", second.State, second.Stage)
+	}
 	var cardJobs int
 	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, (persistence.MusicBrainzArtistCardArgs{}).Kind()).Scan(ctx, &cardJobs); err != nil {
 		t.Fatal(err)
 	}
-	if cardJobs != 1 || browseCalls.Load() != 1 {
+	if cardJobs != 1 || browseCalls.Load() != 2 {
 		t.Fatalf("active artist jobs=%d browse requests=%d", cardJobs, browseCalls.Load())
 	}
 	unblockOnce()
@@ -126,7 +130,7 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	}
 	awaitRiverCompletion(t, ctx, events, cardJobID)
 	card, err := fetch.CachedResponse(ctx, "artist-lookup:"+artist)
-	if err != nil || card == nil || card.FetchedAt == nil || len(card.Payload) == 0 || browseCalls.Load() != 1 {
+	if err != nil || card == nil || card.FetchedAt == nil || len(card.Payload) == 0 || browseCalls.Load() != 2 {
 		t.Fatalf("artist card=%+v browse requests=%d err=%v", card, browseCalls.Load(), err)
 	}
 	calls := cardCalls.Load()
@@ -140,10 +144,14 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitRiverCompletion(t, ctx, events, *again.RiverJobID)
+	third := readScanDispatchOperation(t, ctx, repo, again.ID)
+	if third.State != "succeeded" || third.Stage != "provider_response_saved" {
+		t.Fatalf("third browse state=%s/%s", third.State, third.Stage)
+	}
 	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, (persistence.MusicBrainzArtistCardArgs{}).Kind()).Scan(ctx, &cardJobs); err != nil {
 		t.Fatal(err)
 	}
-	if cardJobs != 2 || browseCalls.Load() != 1 {
+	if cardJobs != 2 || browseCalls.Load() != 3 {
 		t.Fatalf("completed artist job blocked new enqueue: jobs=%d browse=%d", cardJobs, browseCalls.Load())
 	}
 }

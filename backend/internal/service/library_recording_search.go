@@ -29,7 +29,7 @@ type libraryRecordingSearchOperationReader interface {
 }
 
 type libraryRecordingSearchRepository interface {
-	ReadLibraryRecordingSearchCache(context.Context, uuid.UUID, string, string, int, int) (*persistence.LibraryRecordingSearchCacheResult, error)
+	ReadLibraryRecordingSearchResult(context.Context, uuid.UUID, uuid.UUID, string, string, int, int) (*persistence.LibraryRecordingSearchCacheResult, error)
 }
 
 type LibraryRecordingSearch struct {
@@ -122,7 +122,7 @@ func (search *LibraryRecordingSearch) Result(ctx context.Context, operationID uu
 	if *operation.ProviderCacheKey != expectedKey {
 		return nil, ErrLibraryRecordingSearchConflict
 	}
-	cacheResult, err := search.repository.ReadLibraryRecordingSearchCache(ctx, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, expectedKey, intent.Offset, intent.Limit)
+	cacheResult, err := search.repository.ReadLibraryRecordingSearchResult(ctx, operationID, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, expectedKey, intent.Offset, intent.Limit)
 	if errors.Is(err, persistence.ErrLibraryRecordingSearchConfigurationChanged) {
 		return nil, ErrLibraryRecordingSearchConfigurationChanged
 	}

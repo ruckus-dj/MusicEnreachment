@@ -100,7 +100,7 @@ type incomingMatchFixture struct {
 	groupsRevision        string
 	acceptedProjectionRev string
 	cacheKey              string
-	cacheRevision         *string
+	lookupRevisions       map[string]*string
 	releaseKeys           []string
 	graph                 persistence.ProviderGraph
 }
@@ -251,13 +251,14 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 		t.Fatalf("normalize real provider release fixture: %v", err)
 	}
 	const cacheKey = "release-search:0:1:fixture"
-	ticket, err := cache.BeginRefresh(ctx, source.ID, cacheKey, identity)
+	searchRelease := json.RawMessage(`{"id":"` + releaseKey + `","title":"Fixture Album","score":100}`)
+	searchGraph, err := service.NormalizeMusicBrainzReleaseSearch(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: searchRelease}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: ticket, FetchedAt: time.Now().UTC(),
-		Payload: json.RawMessage(`{"releases":[{"id":"` + releaseKey + `","score":100}]}`), Graph: graph,
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: provider.ID, ConfigurationIdentity: identity, CacheKey: cacheKey},
+		FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(searchRelease) + `]}`), Graph: searchGraph,
 	}); err != nil {
 		t.Fatalf("persist accepted provider response and projection: %v", err)
 	}
@@ -292,7 +293,7 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 		t.Fatalf("persist second inspected release projection: %v", err)
 	}
 	releaseKeys := []string{releaseKey, secondReleaseKey}
-	queryKeys := []string{cacheKey, "recording-search:a", "recording-search:b", "release-search:b"}
+	queryKeys := []string{"release-lookup:" + releaseKey, "release-lookup:" + secondReleaseKey}
 	snapshot, err := cache.GetMusicBrainzMatchingSnapshot(ctx, source.Endpoint, identity, releaseKeys, queryKeys)
 	if err != nil || len(snapshot.Releases) != 2 || len(snapshot.Releases[0].Tracks) != 1 {
 		t.Fatalf("read accepted provider projection: snapshot=%#v err=%v", snapshot, err)
@@ -305,11 +306,14 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 		t.Fatalf("resolve persisted release ID for projected key %q: %v", snapshot.Releases[0].ProviderKey, err)
 	}
 	trackID := snapshot.Releases[0].Tracks[0].ID
-	cacheResponse, err := cache.GetCachedResponse(ctx, source.ID, cacheKey)
-	if err != nil || cacheResponse == nil {
-		t.Fatalf("read accepted cache revision: %v", err)
+	lookupRevisions := make(map[string]*string, len(queryKeys))
+	for _, key := range queryKeys {
+		cacheResponse, err := cache.GetCachedResponse(ctx, source.ID, key)
+		if err != nil || cacheResponse == nil || len(cacheResponse.Payload) == 0 {
+			t.Fatalf("read accepted lookup %q: %v", key, err)
+		}
+		lookupRevisions[key] = cacheResponse.Revision
 	}
-	cacheRevision := cacheResponse.Revision
 	return &incomingMatchFixture{
 		group: persistence.IncomingGroupingGroup{
 			ID: groupSnapshot.Groups[0].ID, Revision: groupSnapshot.Groups[0].Revision,
@@ -319,23 +323,20 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 		provider: provider.ID, source: source.ID, releaseID: releaseID, trackID: trackID, releaseKeys: releaseKeys,
 		sourceSHA256A: sourceSHA256ByWork[works[0].ID], sourceSHA256B: sourceSHA256ByWork[works[1].ID],
 		groupingEpoch: state.Revision, groupsRevision: groupRevision,
-		acceptedProjectionRev: snapshot.AcceptedProjectionRevision, cacheKey: cacheKey, cacheRevision: cacheRevision, graph: graph,
+		acceptedProjectionRev: snapshot.AcceptedProjectionRevision, cacheKey: cacheKey, lookupRevisions: lookupRevisions, graph: graph,
 	}
 }
 
 func (f *incomingMatchFixture) evaluation(candidates []persistence.IncomingMatchCandidate) persistence.IncomingMatchEvaluation {
+	lookupKey := "release-lookup:" + f.releaseKeys[0]
 	return persistence.IncomingMatchEvaluation{
 		ExpectedGroupsRevision: f.groupsRevision, ExpectedGroupingEpoch: f.groupingEpoch, PolicyVersion: "matching-rapidfuzz-v1",
 		Provider: persistence.IncomingMatchProviderFence{
 			ProviderID: f.provider, ProviderSourceID: f.source, Namespace: "incoming-match",
 			Endpoint: "https://musicbrainz.example/ws/2", ConfigurationIdentity: "incoming-match-integration",
-			CacheKey: f.cacheKey, CacheRevision: f.cacheRevision, AcceptedProjectionRevision: f.acceptedProjectionRev,
-			CacheRevisions: map[string]*string{
-				f.cacheKey:           f.cacheRevision,
-				"release-search:b":   nil,
-				"recording-search:a": nil, "recording-search:b": nil,
-			},
-			ReleaseKeys: append([]string(nil), f.releaseKeys...),
+			CacheKey: lookupKey, CacheRevision: f.lookupRevisions[lookupKey], AcceptedProjectionRevision: f.acceptedProjectionRev,
+			CacheRevisions: f.lookupRevisions,
+			ReleaseKeys:    append([]string(nil), f.releaseKeys...),
 		},
 		Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: f.group.ID, GroupRevision: f.group.Revision,
 			Members: []persistence.IncomingMatchMemberFence{
@@ -438,12 +439,9 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	browseTicket, err := cache.BeginRefresh(ctx, fixture.source, "artist-release-browse:cccccccc-cccc-4ccc-8ccc-cccccccccccc:0:20", "incoming-match-integration")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: browseTicket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(browse) + `]}`), Graph: browseGraph,
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: fixture.source, ProviderID: fixture.provider, ConfigurationIdentity: "incoming-match-integration", CacheKey: "artist-release-browse:cccccccc-cccc-4ccc-8ccc-cccccccccccc:0:20"},
+		FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(browse) + `]}`), Graph: browseGraph,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -489,12 +487,9 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		if searchErr != nil {
 			t.Fatal(searchErr)
 		}
-		searchTicket, searchErr := cache.BeginRefresh(ctx, fixture.source, "release-search:0:20:old", "incoming-match-integration")
-		if searchErr != nil {
-			t.Fatal(searchErr)
-		}
-		if searchErr = cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-			Ticket: searchTicket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(search) + `]}`), Graph: searchGraph,
+		if searchErr = cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: fixture.source, ProviderID: fixture.provider, ConfigurationIdentity: "incoming-match-integration", CacheKey: "release-search:0:20:old"},
+			FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(search) + `]}`), Graph: searchGraph,
 		}); searchErr != nil {
 			t.Fatal(searchErr)
 		}
