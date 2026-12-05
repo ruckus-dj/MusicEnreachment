@@ -483,6 +483,13 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 		}
 	}
 	if operation.Kind == "provider_release_lookup" {
+		captured, err := service.cache.ReplayManualLookupCapture(ctx, artistDelivery)
+		if err != nil {
+			return service.failProviderOperation(ctx, operations, operation, epoch, err)
+		}
+		if captured {
+			return succeed("provider_result_reused")
+		}
 		receipt, err := service.cache.ReplayAutomaticFallbackLookupReceipt(ctx, persistence.ProviderDeliveryFence{
 			OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch,
 		})
@@ -1012,6 +1019,13 @@ func fetchProviderResponseForConfig[T any](service *ProviderFetchService, ctx co
 	config settings.MusicBrainzConfig, source persistence.ProviderSource, cacheKey string,
 	request func(*musicbrainz.Provider) (T, persistence.ProviderGraph, []byte, string, error),
 ) (T, error) {
+	return fetchProviderResponseForConfigAccepted(service, ctx, config, source, cacheKey, request, nil)
+}
+
+func fetchProviderResponseForConfigAccepted[T any](service *ProviderFetchService, ctx context.Context,
+	config settings.MusicBrainzConfig, source persistence.ProviderSource, cacheKey string,
+	request func(*musicbrainz.Provider) (T, persistence.ProviderGraph, []byte, string, error), acceptedPayload *[]byte,
+) (T, error) {
 	var zero T
 	if config.Identity == "" || source.ID == uuid.Nil {
 		return zero, fmt.Errorf("MusicBrainz pinned provider configuration is incomplete")
@@ -1023,12 +1037,19 @@ func fetchProviderResponseForConfig[T any](service *ProviderFetchService, ctx co
 	if current.ID != source.ID {
 		return zero, fmt.Errorf("MusicBrainz provider source changed")
 	}
-	return fetchProviderResponsePinned(service, ctx, config, current, cacheKey, request)
+	return fetchProviderResponsePinnedAccepted(service, ctx, config, current, cacheKey, request, acceptedPayload)
 }
 
 func fetchProviderResponsePinned[T any](service *ProviderFetchService, ctx context.Context,
 	config settings.MusicBrainzConfig, source persistence.ProviderSource, cacheKey string,
 	request func(*musicbrainz.Provider) (T, persistence.ProviderGraph, []byte, string, error),
+) (T, error) {
+	return fetchProviderResponsePinnedAccepted(service, ctx, config, source, cacheKey, request, nil)
+}
+
+func fetchProviderResponsePinnedAccepted[T any](service *ProviderFetchService, ctx context.Context,
+	config settings.MusicBrainzConfig, source persistence.ProviderSource, cacheKey string,
+	request func(*musicbrainz.Provider) (T, persistence.ProviderGraph, []byte, string, error), acceptedPayload *[]byte,
 ) (T, error) {
 	var zero T
 	release, err := service.fetchGate.acquire(ctx, providerFetchKey{source.ID, cacheKey})
@@ -1051,11 +1072,15 @@ func fetchProviderResponsePinned[T any](service *ProviderFetchService, ctx conte
 	if len(payload) == 0 {
 		return zero, fmt.Errorf("MusicBrainz response body is missing")
 	}
-	if err := service.cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+	accepted, err := service.cache.ApplySuccessfulResponseWithAcceptedPayload(ctx, persistence.ProviderSuccessfulResponse{
 		Ticket: ticket, FetchedAt: service.now().UTC(), Revision: revision, Payload: payload, Graph: graph,
 		ReleaseURLRelationsIncluded: strings.HasPrefix(cacheKey, "release-lookup:"),
-	}); err != nil {
+	})
+	if err != nil {
 		return zero, fmt.Errorf("apply MusicBrainz response: %w", err)
+	}
+	if acceptedPayload != nil {
+		*acceptedPayload = accepted
 	}
 	return result, nil
 }

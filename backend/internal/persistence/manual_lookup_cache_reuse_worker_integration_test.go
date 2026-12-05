@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -37,14 +38,18 @@ func (inserter *manualCacheReuseRiverInserter) InsertTx(ctx context.Context, tx 
 }
 
 func TestManualLookupCacheReuseRunsProviderWorkerAndSealsExactResponsePostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false)
+	testManualLookupCacheReuseWorker(t, false, false)
 }
 
 func TestManualLookupCorruptPregapProjectionFailsClosedPostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, true)
+	testManualLookupCacheReuseWorker(t, true, false)
 }
 
-func testManualLookupCacheReuseWorker(t *testing.T, stalePregap bool) {
+func TestManualLookupWorkerReplaysUnsettledCaptureAfterReplacementPostgreSQL(t *testing.T) {
+	testManualLookupCacheReuseWorker(t, false, true)
+}
+
+func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterReplacement bool) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -159,6 +164,71 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap bool) {
 		t.Fatal("manual admission did not enqueue parent and lookup jobs")
 	}
 
+	var originalProjection []byte
+	var replacementResponse *persistence.ProviderCachedResponse
+	if replayAfterReplacement {
+		failing := &failMatchingWakeInserter{delegate: client, fail: true}
+		riverInserter.client = failing
+		job := &river.Job[service.ProviderFetchOperationArgs]{
+			JobRow: &rivertype.JobRow{ID: *child.Operation.RiverJobID, Attempt: 1},
+			Args:   service.ProviderFetchOperationArgs{OperationID: childID},
+		}
+		firstErr := providerWorker.Work(ctx, job)
+		if firstErr == nil {
+			t.Fatal("expected settlement failure after accepting manual lookup")
+		}
+		var before struct {
+			Payload    []byte `bun:"payload_sha256"`
+			Projection []byte `bun:"projection_sha256"`
+		}
+		if err := db.NewRaw(`SELECT payload_sha256,projection_sha256 FROM manual_matching_lookup_seal
+			WHERE request_id=? AND sealed_at IS NULL`, requestID).Scan(ctx, &before); err != nil {
+			t.Fatalf("read unsettled accepted receipt: %v (worker error: %v, requests=%d)", err, firstErr, requests.Load())
+		}
+		originalProjection = before.Projection
+		digest := sha256.Sum256(payloadA)
+		if string(before.Payload) != string(digest[:]) || requests.Load() != 0 {
+			t.Fatalf("first worker did not accept A: digest=%x requests=%d", before.Payload, requests.Load())
+		}
+		operation, err := repository.GetOperation(ctx, childID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		staleFence := persistence.ProviderDeliveryFence{OperationID: childID, Attempt: operation.Attempt,
+			RiverJobID: *operation.RiverJobID, ExecutionEpoch: operation.ProviderExecutionEpoch + 1}
+		if _, err := cache.ReplayManualLookupCapture(ctx, staleFence); err == nil {
+			t.Fatal("stale manual replay delivery was accepted")
+		}
+
+		payloadB := json.RawMessage(strings.Replace(string(payloadA), `"title": "Fixture Album"`, `"title": "Replacement Album"`, 1))
+		if string(payloadB) == string(payloadA) {
+			t.Fatal("replacement payload did not change")
+		}
+		graphB, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payloadB}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacement, err := cache.BeginRefresh(ctx, source.ID, cacheKey, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: replacement, FetchedAt: time.Now().UTC(), Payload: payloadB, Graph: graphB,
+		}); err != nil {
+			t.Fatalf("replace live cache with B: %v", err)
+		}
+		live, err := cache.GetCurrentCachedResponse(ctx, source.ID, cacheKey, identity)
+		if err != nil || live == nil || string(live.Payload) == string(payloadA) {
+			t.Fatalf("live cache did not change from A: response=%+v err=%v", live, err)
+		}
+		replacementResponse = live
+		// Expire the original claim to model River redelivery after a lost worker.
+		if _, err := db.NewRaw(`UPDATE operation SET provider_delivery_claimed_at=now()-interval '6 minutes' WHERE id=?`, childID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		riverInserter.client = client
+	}
+
 	workerStarted := time.Now()
 	if err := providerWorker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{
 		JobRow: &rivertype.JobRow{ID: *child.Operation.RiverJobID, Attempt: 1},
@@ -182,6 +252,9 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap bool) {
 		return
 	}
 	wantStage := "provider_cache_reused"
+	if replayAfterReplacement {
+		wantStage = "provider_result_reused"
+	}
 	if completed.State != "succeeded" || completed.Stage != wantStage {
 		t.Fatalf("operation completion = state %q stage %q; want succeeded/%s", completed.State, completed.Stage, wantStage)
 	}
@@ -210,5 +283,25 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap bool) {
 	wantDigest := sha256.Sum256(payloadA)
 	if string(seal.Payload) != string(wantDigest[:]) {
 		t.Fatalf("sealed payload digest %x, want accepted cached response A %x", seal.Payload, wantDigest)
+	}
+	if replayAfterReplacement {
+		if string(seal.Projection) != string(originalProjection) {
+			t.Fatalf("replayed receipt projection changed: got %x want %x", seal.Projection, originalProjection)
+		}
+		live, err := cache.GetCurrentCachedResponse(ctx, source.ID, cacheKey, identity)
+		if err != nil || live == nil || string(live.Payload) != string(replacementResponse.Payload) ||
+			live.Generation != replacementResponse.Generation || live.FetchedAt == nil || replacementResponse.FetchedAt == nil ||
+			!live.FetchedAt.Equal(*replacementResponse.FetchedAt) {
+			t.Fatalf("manual replay changed replacement cache: response=%+v err=%v", live, err)
+		}
+		snapshot, exists, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
+		if err != nil || !exists || snapshot.Pending {
+			t.Fatalf("read settled manual run: exists=%t snapshot=%+v err=%v", exists, snapshot, err)
+		}
+		evaluator := service.NewMatchingEvaluationService(service.NewIncomingGroups(grouping), grouping, cache,
+			persistence.NewIncomingMatchCandidateRepository(db), registry)
+		if _, err := evaluator.PrepareManualReleaseLookup(ctx, snapshot); err == nil || !strings.Contains(err.Error(), "accepted provider projection changed") {
+			t.Fatalf("manual evaluation did not reject stale A against replacement B: %v", err)
+		}
 	}
 }

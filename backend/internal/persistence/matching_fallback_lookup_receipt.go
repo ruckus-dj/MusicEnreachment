@@ -340,6 +340,20 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackLookupReceipt
 	if !containsString(in.ReleaseIDs, request.MBID) || !fallbackLookupManifestOwns(out.Lookups, fence.OperationID, request.MBID, cacheKey) {
 		return fmt.Errorf("lookup is not owned by the registered fallback hydration manifest")
 	}
+	existing, err := getMatchingFallbackLookupReceipt(ctx, tx, runID, fence.OperationID)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		if existing.StageIndex != stageIndex || existing.ProviderSourceID != sourceID || existing.ConfigurationIdentity != identity ||
+			existing.CacheKey != cacheKey || !matchingJSONEqual(existing.RequestInput, canonicalInput) ||
+			!matchingJSONEqual(existing.Payload, payload) || !equalOptionalString(existing.CacheRevision, nullablePointer(revision)) ||
+			existing.CacheGeneration != ticket.Generation || existing.FetchOrder != ticket.FetchOrder ||
+			existing.ExecutionEpoch != fence.ExecutionEpoch || existing.ProviderAttempt != fence.Attempt || existing.RiverJobID != fence.RiverJobID {
+			return errors.New("conflicting fallback lookup receipt recapture")
+		}
+		return nil
+	}
 	var source ProviderSource
 	if err := tx.NewRaw(`SELECT id,provider_id,endpoint,configuration_identity FROM provider_source WHERE id=?`, sourceID).Scan(ctx, &source); err != nil {
 		return err

@@ -28,6 +28,24 @@ type pendingGraphFixture struct {
 	releaseKey string
 }
 
+func pendingGraphAuthorityGraph(t *testing.T) ProviderGraph {
+	t.Helper()
+	graph := publicationProviderTagAuthorityGraph()
+	var fields map[string]any
+	if err := json.Unmarshal(graph.Entities[0].Fields, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["id"] = pendingGraphTestReleaseKey
+	var err error
+	graph.Entities[0].Fields, err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph.Entities[0].FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3}
+	graph.Entities[0].FieldEvidence["normalized_artist_credits"] = ProviderFieldEvidence{Authority: 3}
+	return graph
+}
+
 func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 	t.Helper()
 	ctx := context.Background()
@@ -54,18 +72,21 @@ func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 	if err := cache.CreateProviderSource(ctx, &source); err != nil {
 		t.Fatal(err)
 	}
-	graph := publicationProviderTagAuthorityGraph()
-	ticket, err := cache.BeginRefresh(ctx, source.ID, "release-search:0:1:pending-graph", pendingGraphTestIdentity)
+	graph := pendingGraphAuthorityGraph(t)
+	artist := graph.Artists[0]
+	artistEntity := graph.Entities[1]
+	graph.Entities = graph.Entities[:1]
+	graph.Artists[0] = ProviderArtist{ID: artist.ID, ProviderKey: artist.ProviderKey}
+	ticket, err := cache.BeginRefresh(ctx, source.ID, "release-lookup:"+pendingGraphTestReleaseKey, pendingGraphTestIdentity)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[{"id":"` + pendingGraphTestReleaseKey + `"}]}`), Graph: graph}); err != nil {
+	if err := cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: graph.Releases[0].RawSource, Graph: graph}); err != nil {
 		t.Fatal(err)
 	}
-	artist := graph.Artists[0]
 	artist.RawSource = json.RawMessage(`{"id":"` + artist.ProviderKey + `","name":"Artist","sort-name":"Artist"}`)
-	artistEntity := graph.Entities[1]
 	artistEntity.RawSource = artist.RawSource
+	artistEntity.Fields = artist.RawSource
 	artistRefresh, err := cache.BeginRefresh(ctx, source.ID, "artist-lookup:"+artist.ProviderKey, pendingGraphTestIdentity)
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +136,7 @@ func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, f
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph := publicationProviderTagAuthorityGraph()
+	graph := pendingGraphAuthorityGraph(t)
 	const refreshedTitle = "Refreshed provider release"
 	graph.Entities = graph.Entities[:1]
 	graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}

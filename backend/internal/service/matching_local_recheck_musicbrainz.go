@@ -372,8 +372,7 @@ func (service *ProviderFetchService) finishLocalRecheckRetrieval(ctx context.Con
 	for _, releaseID := range shortlist {
 		key := "release-lookup:" + releaseID
 		lookup, err := service.matchingCatalogPayload(ctx, cachedOnly, key, func() ([]byte, error) {
-			response, err := service.matchingRecheckLookupRelease(ctx, scope, releaseID)
-			return response.Raw, err
+			return service.matchingRecheckLookupRelease(ctx, scope, releaseID)
 		})
 		if err != nil {
 			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("look up MusicBrainz release %s: %w", releaseID, err)
@@ -518,8 +517,9 @@ func (service *ProviderFetchService) matchingRecheckSearchArtists(ctx context.Co
 }
 
 // matchingRecheckLookupRelease hydrates one shortlisted release.
-func (service *ProviderFetchService) matchingRecheckLookupRelease(ctx context.Context, scope *matchingLocalRecheckProviderScope, releaseID string) (musicbrainz.LookupResult, error) {
-	return fetchProviderResponseForConfig(service, ctx, scope.Config, scope.Source, "release-lookup:"+strings.ToLower(releaseID),
+func (service *ProviderFetchService) matchingRecheckLookupRelease(ctx context.Context, scope *matchingLocalRecheckProviderScope, releaseID string) ([]byte, error) {
+	var accepted []byte
+	_, err := fetchProviderResponseForConfigAccepted(service, ctx, scope.Config, scope.Source, "release-lookup:"+strings.ToLower(releaseID),
 		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
 			result, err := provider.LookupRelease(ctx, releaseID)
 			if err != nil {
@@ -527,7 +527,8 @@ func (service *ProviderFetchService) matchingRecheckLookupRelease(ctx context.Co
 			}
 			graph, err := NormalizeMusicBrainzReleaseLookup(result)
 			return result, graph, result.Raw, "", err
-		})
+		}, &accepted)
+	return accepted, err
 }
 
 // matchingRecheckFallbackSearch runs one artistless fallback stage.

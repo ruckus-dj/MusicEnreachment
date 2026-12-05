@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -447,10 +446,79 @@ func (repository *ProviderCacheRepository) GetCurrentCachedResponse(ctx context.
 	return response, err
 }
 
+// ReplayManualLookupCapture recognizes an already accepted manual lookup without
+// consulting mutable cache or projection data.
+func (repository *ProviderCacheRepository) ReplayManualLookupCapture(ctx context.Context, fence ProviderDeliveryFence) (bool, error) {
+	if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
+		return false, fmt.Errorf("replay manual lookup capture: delivery fence is required")
+	}
+	var manual bool
+	if err := repository.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_admission WHERE lookup_operation_id=?)`, fence.OperationID).Scan(ctx, &manual); err != nil || !manual {
+		return false, err
+	}
+	var captured bool
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return fmt.Errorf("replay manual lookup capture: lock configuration: %w", err)
+		}
+		var identity string
+		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
+			return fmt.Errorf("replay manual lookup capture: read configuration: %w", err)
+		}
+		var kind, state, operationIdentity, cacheKey string
+		var attempt int
+		var jobID sql.NullInt64
+		var epoch int64
+		var sourceID uuid.UUID
+		if err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_execution_epoch,provider_source_id,
+			provider_configuration_identity,provider_cache_key FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).
+			Scan(ctx, &kind, &state, &attempt, &jobID, &epoch, &sourceID, &operationIdentity, &cacheKey); err != nil {
+			return fmt.Errorf("replay manual lookup capture: read delivery: %w", err)
+		}
+		if kind != "provider_release_lookup" || state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch {
+			return fmt.Errorf("replay manual lookup capture: delivery is stale")
+		}
+		var source ProviderSource
+		if err := tx.NewRaw(`SELECT id,provider_id,configuration_identity FROM provider_source WHERE id=? FOR SHARE`, sourceID).Scan(ctx, &source); err != nil {
+			return fmt.Errorf("replay manual lookup capture: read source: %w", err)
+		}
+		if identity == "" || operationIdentity != identity || source.ConfigurationIdentity != identity {
+			return fmt.Errorf("replay manual lookup capture: provider configuration changed")
+		}
+		var requestID, selectedMBID uuid.UUID
+		var admissionKey string
+		if err := tx.NewRaw(`SELECT request_id,selected_release_mbid,cache_key FROM manual_matching_admission WHERE lookup_operation_id=?`,
+			fence.OperationID).Scan(ctx, &requestID, &selectedMBID, &admissionKey); err != nil {
+			return fmt.Errorf("replay manual lookup capture: read admission: %w", err)
+		}
+		if selectedMBID == uuid.Nil || admissionKey != cacheKey || cacheKey != "release-lookup:"+selectedMBID.String() {
+			return fmt.Errorf("replay manual lookup capture: admission scope changed")
+		}
+		var storedOperation, storedSource uuid.UUID
+		var storedIdentity, storedKey string
+		var payloadDigest, projectionDigest []byte
+		err := tx.NewRaw(`SELECT lookup_operation_id,provider_source_id,configuration_identity,cache_key,payload_sha256,projection_sha256
+			FROM manual_matching_lookup_seal WHERE request_id=?`, requestID).
+			Scan(ctx, &storedOperation, &storedSource, &storedIdentity, &storedKey, &payloadDigest, &projectionDigest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("replay manual lookup capture: read receipt: %w", err)
+		}
+		if storedOperation != fence.OperationID || storedSource != sourceID || storedIdentity != identity || storedKey != cacheKey ||
+			len(payloadDigest) != sha256.Size || len(projectionDigest) != sha256.Size {
+			return fmt.Errorf("replay manual lookup capture: receipt scope is invalid")
+		}
+		captured = true
+		return nil
+	})
+	return captured, err
+}
+
 // CaptureSuccessfulManualLookupReuse seals the exact cache response observed by
-// a durable manual lookup delivery. Cache/configuration gates are acquired
-// before the operation row so a concurrent refresh cannot substitute a newer
-// response between the cache read and receipt capture.
+// a durable manual lookup delivery. The operation row is locked before the
+// source and cache rows, matching the successful-response lock order.
 func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ctx context.Context, fence ProviderDeliveryFence, expected *ProviderCachedResponse) (bool, error) {
 	if expected == nil || fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 || expected.ProviderSourceID == uuid.Nil || expected.CacheKey == "" {
 		return false, fmt.Errorf("capture manual lookup cache reuse: delivery and cached response are required")
@@ -472,6 +540,18 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
 			return fmt.Errorf("capture manual lookup cache reuse: read configuration: %w", err)
 		}
+		var kind, state, configurationIdentity, cacheKey string
+		var attempt int
+		var executionEpoch int64
+		var riverJobID sql.NullInt64
+		var sourceID uuid.UUID
+		if err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_source_id,provider_configuration_identity,provider_cache_key,provider_execution_epoch
+				FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &riverJobID, &sourceID, &configurationIdentity, &cacheKey, &executionEpoch); err != nil {
+			return fmt.Errorf("capture manual lookup cache reuse: read delivery: %w", err)
+		}
+		if kind != "provider_release_lookup" || state != "running" || attempt != fence.Attempt || !riverJobID.Valid || riverJobID.Int64 != fence.RiverJobID || executionEpoch != fence.ExecutionEpoch || sourceID != expected.ProviderSourceID || configurationIdentity != identity || cacheKey != expected.CacheKey {
+			return fmt.Errorf("capture manual lookup cache reuse: delivery is stale")
+		}
 		var source ProviderSource
 		if err := tx.NewRaw(`SELECT id,provider_id,endpoint,configuration_identity FROM provider_source WHERE id=? FOR SHARE`, expected.ProviderSourceID).Scan(ctx, &source); err != nil {
 			return fmt.Errorf("capture manual lookup cache reuse: read source: %w", err)
@@ -487,18 +567,6 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 		if current.ProviderID != expected.ProviderID || current.CacheKey != expected.CacheKey || current.Revision != nil && expected.Revision != nil && *current.Revision != *expected.Revision || (current.Revision == nil) != (expected.Revision == nil) || !equalPayload(current.Payload, expected.Payload) {
 			return fmt.Errorf("capture manual lookup cache reuse: cached response changed")
 		}
-		var kind, state, configurationIdentity, cacheKey string
-		var attempt int
-		var executionEpoch int64
-		var riverJobID sql.NullInt64
-		var sourceID uuid.UUID
-		if err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_source_id,provider_configuration_identity,provider_cache_key,provider_execution_epoch
-			FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &riverJobID, &sourceID, &configurationIdentity, &cacheKey, &executionEpoch); err != nil {
-			return fmt.Errorf("capture manual lookup cache reuse: read delivery: %w", err)
-		}
-		if kind != "provider_release_lookup" || state != "running" || attempt != fence.Attempt || !riverJobID.Valid || riverJobID.Int64 != fence.RiverJobID || executionEpoch != fence.ExecutionEpoch || sourceID != source.ID || configurationIdentity != identity || cacheKey != expected.CacheKey {
-			return fmt.Errorf("capture manual lookup cache reuse: delivery is stale")
-		}
 		var requestID, selectedMBID uuid.UUID
 		if err := tx.NewRaw(`SELECT request_id,selected_release_mbid FROM manual_matching_admission WHERE lookup_operation_id=? AND cache_key=?`, fence.OperationID, expected.CacheKey).Scan(ctx, &requestID, &selectedMBID); err != nil {
 			return fmt.Errorf("capture manual lookup cache reuse: read manual admission: %w", err)
@@ -507,6 +575,13 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 			return fmt.Errorf("capture manual lookup cache reuse: selected release response is invalid")
 		}
 		if musicbrainz.ValidateLookupPayload("release", selectedMBID.String(), current.Payload) != nil {
+			return nil
+		}
+		exists, err := verifyManualLookupCapture(ctx, tx, requestID, fence.OperationID, source.ID, identity, expected.CacheKey, payloadDigest[:], expected.Revision)
+		if err != nil {
+			return fmt.Errorf("capture manual lookup cache reuse: %w", err)
+		}
+		if exists {
 			return nil
 		}
 		snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, identity, []string{selectedMBID.String()}, []string{expected.CacheKey}, false)
@@ -520,14 +595,8 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 		if accepted == nil || !equalPayload(accepted.Payload, expected.Payload) || !equalOptionalString(accepted.Revision, expected.Revision) {
 			return fmt.Errorf("capture manual lookup cache reuse: accepted response changed")
 		}
-		var sealed bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NOT NULL)`, requestID).Scan(ctx, &sealed); err != nil {
-			return fmt.Errorf("capture manual lookup cache reuse: check existing receipt: %w", err)
-		}
-		if !sealed {
-			if err := validatePregapReuseProjection(ctx, tx, source, expected.CacheKey, current.Payload); err != nil {
-				return fmt.Errorf("capture manual lookup cache reuse: %w", err)
-			}
+		if err := validatePregapReuseProjection(ctx, tx, source, expected.CacheKey, current.Payload); err != nil {
+			return fmt.Errorf("capture manual lookup cache reuse: %w", err)
 		}
 		projectionDigest, err := hex.DecodeString(snapshot.AcceptedProjectionRevision)
 		if err != nil || len(projectionDigest) != sha256.Size {
@@ -543,21 +612,33 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 		if n, err := result.RowsAffected(); err == nil && n == 1 {
 			captured = true
 		}
-		var storedOperation uuid.UUID
-		var storedSource uuid.UUID
-		var storedIdentity, storedKey string
-		var storedPayload, storedProjection []byte
-		var storedRevision sql.NullString
-		if err := tx.NewRaw(`SELECT lookup_operation_id,provider_source_id,configuration_identity,cache_key,payload_sha256,cache_revision,projection_sha256
-			FROM manual_matching_lookup_seal WHERE request_id=?`, requestID).Scan(ctx, &storedOperation, &storedSource, &storedIdentity, &storedKey, &storedPayload, &storedRevision, &storedProjection); err != nil {
-			return fmt.Errorf("capture manual lookup cache reuse: verify accepted receipt: %w", err)
-		}
-		if storedOperation != fence.OperationID || storedSource != source.ID || storedIdentity != identity || storedKey != expected.CacheKey || !equalPayload(storedPayload, payloadDigest[:]) || !equalOptionalString(nullStringPointer(storedRevision), expected.Revision) || !equalPayload(storedProjection, projectionDigest) {
-			return fmt.Errorf("capture manual lookup cache reuse: another response is already captured")
+		if _, err := verifyManualLookupCapture(ctx, tx, requestID, fence.OperationID, source.ID, identity, expected.CacheKey, payloadDigest[:], expected.Revision); err != nil {
+			return fmt.Errorf("capture manual lookup cache reuse: %w", err)
 		}
 		return nil
 	})
 	return captured, err
+}
+
+// verifyManualLookupCapture checks the immutable response identity without
+// comparing the projection to mutable current source data.
+func verifyManualLookupCapture(ctx context.Context, tx bun.Tx, requestID, operationID, sourceID uuid.UUID, identity, cacheKey string, payloadDigest []byte, revision *string) (bool, error) {
+	var storedOperation, storedSource uuid.UUID
+	var storedIdentity, storedKey string
+	var storedPayload []byte
+	var storedRevision sql.NullString
+	err := tx.NewRaw(`SELECT lookup_operation_id,provider_source_id,configuration_identity,cache_key,payload_sha256,cache_revision
+		FROM manual_matching_lookup_seal WHERE request_id=?`, requestID).Scan(ctx, &storedOperation, &storedSource, &storedIdentity, &storedKey, &storedPayload, &storedRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read accepted receipt: %w", err)
+	}
+	if storedOperation != operationID || storedSource != sourceID || storedIdentity != identity || storedKey != cacheKey || !equalPayload(storedPayload, payloadDigest) || !equalOptionalString(nullStringPointer(storedRevision), revision) {
+		return false, fmt.Errorf("another response is already captured")
+	}
+	return true, nil
 }
 
 func optionalStringValue(value *string) string {
@@ -582,13 +663,21 @@ func equalPayload(left, right []byte) bool {
 // graph only while both the reserved generation and source configuration remain
 // current. Failed requests must not call this method.
 func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.Context, response ProviderSuccessfulResponse) error {
+	_, err := repository.ApplySuccessfulResponseWithAcceptedPayload(ctx, response)
+	return err
+}
+
+// ApplySuccessfulResponseWithAcceptedPayload returns the payload accepted by the
+// same transaction, which may be an earlier payload when content is unchanged.
+func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPayload(ctx context.Context, response ProviderSuccessfulResponse) ([]byte, error) {
 	ticket := response.Ticket
 	if ticket.ProviderSourceID == uuid.Nil || ticket.ProviderID == uuid.Nil || ticket.CacheKey == "" || ticket.Generation < 1 || ticket.FetchOrder < 1 || ticket.ConfigurationIdentity == "" || response.FetchedAt.IsZero() {
-		return fmt.Errorf("apply successful provider response: refresh ticket and fetch time are required")
+		return nil, fmt.Errorf("apply successful provider response: refresh ticket and fetch time are required")
 	}
 	if err := validProviderJSON(response.Payload, true); err != nil {
-		return fmt.Errorf("apply successful provider response: invalid payload: %w", err)
+		return nil, fmt.Errorf("apply successful provider response: invalid payload: %w", err)
 	}
+	var acceptedPayload []byte
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply successful provider response: acquire output admission gate: %w", err)
@@ -634,6 +723,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 		if source.ProviderID != ticket.ProviderID || source.ConfigurationIdentity != ticket.ConfigurationIdentity {
 			return fmt.Errorf("apply successful provider response: source configuration changed")
 		}
+		var directEntity *ProviderSourceEntity
 		if providerCode == "musicbrainz" {
 			for _, kind := range []string{"artist", "release", "recording"} {
 				if key, ok := strings.CutPrefix(ticket.CacheKey, kind+"-lookup:"); ok {
@@ -648,6 +738,16 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 						if entity.Kind != kind || entity.ProviderKey != key || !providerLookupObjectIdentity(entity.Fields, key) || !providerLookupObjectIdentity(entity.RawSource, key) {
 							return fmt.Errorf("apply successful provider response: %s lookup graph identity differs from payload", kind)
 						}
+					}
+					if len(response.Graph.Entities) > 1 {
+						return fmt.Errorf("apply successful provider response: %s lookup has multiple source roots", kind)
+					}
+					if len(response.Graph.Entities) == 1 {
+						entity := &response.Graph.Entities[0]
+						if entity.Authority != 3 || entity.Name == "" {
+							return fmt.Errorf("apply successful provider response: %s lookup source root is not authoritative", kind)
+						}
+						directEntity = entity
 					}
 					for _, artist := range response.Graph.Artists {
 						if (artist.Name != "" || len(artist.Metadata) != 0 || len(artist.RawSource) != 0) && (kind != "artist" || artist.ProviderKey != key || !providerLookupObjectIdentity(artist.RawSource, key)) {
@@ -671,38 +771,114 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 			return err
 		}
 		var currentGeneration, currentFetchOrder int64
-		if err := tx.NewRaw(`SELECT generation, fetch_order FROM provider_response_cache
-			WHERE provider_source_id = ? AND cache_key = ? FOR UPDATE`, ticket.ProviderSourceID, ticket.CacheKey).Scan(ctx, &currentGeneration, &currentFetchOrder); err != nil {
+		var acceptedGeneration sql.NullInt64
+		var acceptedHash []byte
+		var cachedPayload []byte
+		var cachedRevision sql.NullString
+		if err := tx.NewRaw(`SELECT generation, fetch_order, accepted_generation, accepted_payload_sha256, payload, revision FROM provider_response_cache
+			WHERE provider_source_id = ? AND cache_key = ? FOR UPDATE`, ticket.ProviderSourceID, ticket.CacheKey).Scan(ctx, &currentGeneration, &currentFetchOrder, &acceptedGeneration, &acceptedHash, &cachedPayload, &cachedRevision); err != nil {
 			return fmt.Errorf("apply successful provider response: read refresh generation: %w", err)
 		}
 		if currentGeneration != ticket.Generation || currentFetchOrder != ticket.FetchOrder {
 			return fmt.Errorf("apply successful provider response: refresh generation is stale")
 		}
-		if _, err := tx.NewRaw(`UPDATE provider_response_cache SET payload = ?::jsonb, fetched_at = ?, revision = NULLIF(?, '')
-				WHERE provider_source_id = ? AND cache_key = ? AND generation = ? AND fetch_order = ?`, string(response.Payload), response.FetchedAt, response.Revision, ticket.ProviderSourceID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
-			return fmt.Errorf("apply successful provider response: save response: %w", err)
+		wireHash := sha256.Sum256(response.Payload)
+		replayed := acceptedGeneration.Valid && acceptedGeneration.Int64 == ticket.Generation
+		if replayed && !bytes.Equal(acceptedHash, wireHash[:]) {
+			return fmt.Errorf("apply successful provider response: accepted refresh payload conflicts with ticket")
 		}
-		if strings.HasPrefix(ticket.CacheKey, "release-lookup:") {
-			artworkKey := "release-url-lookup-v1:" + strings.TrimPrefix(ticket.CacheKey, "release-lookup:")
-			if _, err := tx.NewRaw(`DELETE FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
-				ticket.ProviderSourceID, artworkKey).Exec(ctx); err != nil {
-				return fmt.Errorf("apply successful provider response: clear artwork lookup: %w", err)
+		var decision providerContentDecision
+		if !replayed && directEntity != nil {
+			var err error
+			decision, err = inspectProviderContent(ctx, tx, ticket, *directEntity)
+			if err != nil {
+				return fmt.Errorf("apply successful provider response: inspect content: %w", err)
 			}
-			if response.ReleaseURLRelationsIncluded {
-				if _, err := tx.NewRaw(`INSERT INTO provider_response_cache
+		}
+		equal := !replayed && directEntity != nil && !decision.Changed
+		if equal {
+			if len(cachedPayload) == 0 {
+				return fmt.Errorf("apply successful provider response: equal content has no accepted payload")
+			}
+			if _, err := tx.NewRaw(`UPDATE provider_response_cache SET accepted_generation=?, accepted_payload_sha256=?
+				WHERE provider_source_id=? AND cache_key=?`, ticket.Generation, wireHash[:], ticket.ProviderSourceID, ticket.CacheKey).Exec(ctx); err != nil {
+				return fmt.Errorf("apply successful provider response: save accepted ticket: %w", err)
+			}
+		}
+		if replayed || equal {
+			response.Payload = cachedPayload
+			response.Revision = cachedRevision.String
+		}
+		acceptedPayload = append([]byte(nil), response.Payload...)
+		if !replayed && !equal {
+			if _, err := tx.NewRaw(`UPDATE provider_response_cache SET payload = ?::jsonb, fetched_at = ?, revision = NULLIF(?, ''),
+				accepted_generation = ?, accepted_payload_sha256 = ?
+				WHERE provider_source_id = ? AND cache_key = ? AND generation = ? AND fetch_order = ?`, string(response.Payload), response.FetchedAt, response.Revision, ticket.Generation, wireHash[:], ticket.ProviderSourceID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
+				return fmt.Errorf("apply successful provider response: save response: %w", err)
+			}
+			if directEntity == nil && strings.HasPrefix(ticket.CacheKey, "release-lookup:") {
+				artworkKey := "release-url-lookup-v1:" + strings.TrimPrefix(ticket.CacheKey, "release-lookup:")
+				if _, err := tx.NewRaw(`DELETE FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
+					ticket.ProviderSourceID, artworkKey).Exec(ctx); err != nil {
+					return fmt.Errorf("apply successful provider response: clear artwork lookup: %w", err)
+				}
+				if response.ReleaseURLRelationsIncluded {
+					if _, err := tx.NewRaw(`INSERT INTO provider_response_cache
 					(provider_source_id,provider_id,cache_key,payload,fetched_at,generation,fetch_order)
 					VALUES (?,?,?,jsonb_build_object('relations', COALESCE(NULLIF(?::jsonb->'relations', 'null'::jsonb), '[]'::jsonb)),?,?,?)`, ticket.ProviderSourceID, ticket.ProviderID, artworkKey,
-					string(response.Payload), response.FetchedAt, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
-					return fmt.Errorf("apply successful provider response: save artwork lookup: %w", err)
+						string(response.Payload), response.FetchedAt, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
+						return fmt.Errorf("apply successful provider response: save artwork lookup: %w", err)
+					}
 				}
 			}
 		}
-		accepted, err := applyProviderSourceGraph(ctx, tx, ticket, response.Graph)
-		if err != nil {
-			return fmt.Errorf("apply successful provider response: save source projection: %w", err)
+		var accepted acceptedProviderSourceChanges
+		if !replayed && !equal {
+			if directEntity != nil && decision.PreviousRevision == 0 {
+				// Discovery-only fields are not a direct-lookup baseline.
+				if directEntity.Kind == "release" {
+					for _, table := range []string{"provider_source_release_artist_credit", "provider_source_release_track"} {
+						if _, err := tx.NewRaw(`DELETE FROM `+table+` AS edge USING provider_release AS release, provider_source_entity AS entity
+							WHERE edge.provider_source_id=? AND edge.provider_id=? AND edge.release_id=release.id
+							AND release.provider_id=? AND release.provider_key=?
+							AND entity.provider_source_id=edge.provider_source_id AND entity.provider_id=edge.provider_id
+							AND entity.entity_kind='release' AND entity.provider_key=release.provider_key AND entity.content_revision IS NULL`,
+							ticket.ProviderSourceID, ticket.ProviderID, ticket.ProviderID, directEntity.ProviderKey).Exec(ctx); err != nil {
+							return fmt.Errorf("apply successful provider response: clear provisional release edges: %w", err)
+						}
+					}
+				}
+				if _, err := tx.NewRaw(`UPDATE provider_source_entity SET name='', fields='{}'::jsonb,
+					field_evidence='{}'::jsonb, raw_source='{}'::jsonb, authority=0, complete=false
+					WHERE provider_source_id=? AND entity_kind=? AND provider_key=? AND content_revision IS NULL`,
+					ticket.ProviderSourceID, directEntity.Kind, directEntity.ProviderKey).Exec(ctx); err != nil {
+					return fmt.Errorf("apply successful provider response: initialize direct source: %w", err)
+				}
+			}
+			var err error
+			accepted, err = applyProviderSourceGraph(ctx, tx, ticket, response.Graph)
+			if err != nil {
+				return fmt.Errorf("apply successful provider response: save source projection: %w", err)
+			}
+			if err := applyProviderGraph(ctx, tx, ticket, response.Graph, accepted); err != nil {
+				return fmt.Errorf("apply successful provider response: save graph: %w", err)
+			}
 		}
-		if err := applyProviderGraph(ctx, tx, ticket, response.Graph, accepted); err != nil {
-			return fmt.Errorf("apply successful provider response: save graph: %w", err)
+		if !replayed && directEntity != nil {
+			checkedAt := response.FetchedAt
+			if err := tx.NewRaw(`SELECT GREATEST(COALESCE(last_successful_check_at, ?), ?)
+				FROM provider_source_entity WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`,
+				checkedAt, checkedAt, ticket.ProviderSourceID, directEntity.Kind, directEntity.ProviderKey).Scan(ctx, &checkedAt); err != nil {
+				return fmt.Errorf("apply successful provider response: read content freshness: %w", err)
+			}
+			if err := recordProviderContent(ctx, tx, ticket, *directEntity, decision, checkedAt); err != nil {
+				return fmt.Errorf("apply successful provider response: record content: %w", err)
+			}
+			if directEntity.Kind == "release" && response.ReleaseURLRelationsIncluded {
+				if err := syncProviderReleaseArtwork(ctx, tx, ticket, response.FetchedAt); err != nil {
+					return fmt.Errorf("apply successful provider response: sync artwork lookup: %w", err)
+				}
+			}
 		}
 		if response.Delivery != nil {
 			if err := captureMatchingArtistResponse(ctx, tx, *response.Delivery, source, ticket.CacheKey,
@@ -718,10 +894,10 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 			if err := repository.captureAutomaticFallbackSearchReceipt(ctx, tx, *response.Delivery, ticket, response.Payload, response.Revision); err != nil {
 				return fmt.Errorf("apply successful provider response: capture automatic fallback search receipt: %w", err)
 			}
-			var selectedMBID uuid.UUID
-			manualErr := tx.NewRaw(`SELECT admission.selected_release_mbid FROM manual_matching_admission admission
+			var requestID, selectedMBID uuid.UUID
+			manualErr := tx.NewRaw(`SELECT admission.request_id,admission.selected_release_mbid FROM manual_matching_admission admission
 				JOIN operation ON operation.id=admission.lookup_operation_id
-				WHERE admission.lookup_operation_id=? AND admission.cache_key=? AND operation.kind='provider_release_lookup'`, response.Delivery.OperationID, ticket.CacheKey).Scan(ctx, &selectedMBID)
+				WHERE admission.lookup_operation_id=? AND admission.cache_key=? AND operation.kind='provider_release_lookup'`, response.Delivery.OperationID, ticket.CacheKey).Scan(ctx, &requestID, &selectedMBID)
 			if manualErr != nil && !errors.Is(manualErr, sql.ErrNoRows) {
 				return fmt.Errorf("apply successful provider response: resolve manual lookup: %w", manualErr)
 			}
@@ -729,59 +905,84 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 				if ticket.CacheKey != "release-lookup:"+strings.ToLower(selectedMBID.String()) || !response.Graph.Complete {
 					return fmt.Errorf("apply successful provider response: manual release projection is incomplete or mismatched")
 				}
-				projectionSnapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, ticket.ConfigurationIdentity,
-					[]string{selectedMBID.String()}, []string{ticket.CacheKey}, false)
+				var manualPayload []byte
+				if err := tx.NewRaw(`SELECT payload FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
+					ticket.ProviderSourceID, ticket.CacheKey).Scan(ctx, &manualPayload); err != nil {
+					return fmt.Errorf("apply successful provider response: read accepted manual response: %w", err)
+				}
+				payloadDigest := sha256.Sum256(manualPayload)
+				exists, err := verifyManualLookupCapture(ctx, tx, requestID, response.Delivery.OperationID, ticket.ProviderSourceID,
+					ticket.ConfigurationIdentity, ticket.CacheKey, payloadDigest[:], nullablePointer(response.Revision))
 				if err != nil {
-					return fmt.Errorf("apply successful provider response: read accepted manual projection: %w", err)
+					return fmt.Errorf("apply successful provider response: verify manual capture: %w", err)
 				}
-				if len(projectionSnapshot.Releases) != 1 || projectionSnapshot.Releases[0].ProviderKey != selectedMBID.String() || !projectionSnapshot.Releases[0].Complete {
-					return fmt.Errorf("apply successful provider response: accepted manual release projection is incomplete")
-				}
-				acceptedResponse := projectionSnapshot.Responses[ticket.CacheKey]
-				if acceptedResponse == nil || len(acceptedResponse.Payload) == 0 {
-					return fmt.Errorf("apply successful provider response: accepted manual response is missing")
-				}
-				var sealed bool
-				if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_lookup_seal seal
-					JOIN manual_matching_admission admission ON admission.request_id=seal.request_id
-					WHERE admission.lookup_operation_id=? AND seal.sealed_at IS NOT NULL)`, response.Delivery.OperationID).Scan(ctx, &sealed); err != nil {
-					return fmt.Errorf("apply successful provider response: check existing manual receipt: %w", err)
-				}
-				if !sealed {
+				if !exists {
+					projectionSnapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, ticket.ConfigurationIdentity,
+						[]string{selectedMBID.String()}, []string{ticket.CacheKey}, false)
+					if err != nil {
+						return fmt.Errorf("apply successful provider response: read accepted manual projection: %w", err)
+					}
+					if len(projectionSnapshot.Releases) != 1 || projectionSnapshot.Releases[0].ProviderKey != selectedMBID.String() || !projectionSnapshot.Releases[0].Complete {
+						return fmt.Errorf("apply successful provider response: accepted manual release projection is incomplete")
+					}
+					acceptedResponse := projectionSnapshot.Responses[ticket.CacheKey]
+					if acceptedResponse == nil || len(acceptedResponse.Payload) == 0 {
+						return fmt.Errorf("apply successful provider response: accepted manual response is missing")
+					}
 					if err := validatePregapReuseProjection(ctx, tx, source, ticket.CacheKey, acceptedResponse.Payload); err != nil {
 						return fmt.Errorf("apply successful provider response: validate manual projection: %w", err)
 					}
-				}
-				projectionDigest, err := hex.DecodeString(projectionSnapshot.AcceptedProjectionRevision)
-				if err != nil || len(projectionDigest) != sha256.Size {
-					return fmt.Errorf("apply successful provider response: accepted manual projection revision is invalid")
-				}
-				payloadDigest := sha256.Sum256(acceptedResponse.Payload)
-				if _, err := tx.NewRaw(`INSERT INTO manual_matching_lookup_seal
+					projectionDigest, err := hex.DecodeString(projectionSnapshot.AcceptedProjectionRevision)
+					if err != nil || len(projectionDigest) != sha256.Size {
+						return fmt.Errorf("apply successful provider response: accepted manual projection revision is invalid")
+					}
+					if _, err := tx.NewRaw(`INSERT INTO manual_matching_lookup_seal
 					(request_id,lookup_operation_id,provider_source_id,configuration_identity,cache_key,payload_sha256,cache_revision,projection_sha256)
 					SELECT admission.request_id,admission.lookup_operation_id,?,?,?, ?,NULLIF(?,''),?
 					FROM manual_matching_admission admission
 					WHERE admission.lookup_operation_id=? AND admission.cache_key=? AND EXISTS (
 						SELECT 1 FROM operation WHERE id=admission.lookup_operation_id AND kind='provider_release_lookup')
-					ON CONFLICT (request_id) DO UPDATE SET lookup_operation_id=EXCLUDED.lookup_operation_id,
-					provider_source_id=EXCLUDED.provider_source_id,configuration_identity=EXCLUDED.configuration_identity,
-					cache_key=EXCLUDED.cache_key,payload_sha256=EXCLUDED.payload_sha256,cache_revision=EXCLUDED.cache_revision,
-					projection_sha256=EXCLUDED.projection_sha256
-					WHERE manual_matching_lookup_seal.sealed_at IS NULL`, ticket.ProviderSourceID, ticket.ConfigurationIdentity, ticket.CacheKey,
-					payloadDigest[:], response.Revision, projectionDigest, response.Delivery.OperationID, ticket.CacheKey).Exec(ctx); err != nil {
-					return fmt.Errorf("apply successful provider response: capture manual lookup response: %w", err)
+					ON CONFLICT (request_id) DO NOTHING`, ticket.ProviderSourceID, ticket.ConfigurationIdentity, ticket.CacheKey,
+						payloadDigest[:], response.Revision, projectionDigest, response.Delivery.OperationID, ticket.CacheKey).Exec(ctx); err != nil {
+						return fmt.Errorf("apply successful provider response: capture manual lookup response: %w", err)
+					}
+					if _, err := verifyManualLookupCapture(ctx, tx, requestID, response.Delivery.OperationID, ticket.ProviderSourceID,
+						ticket.ConfigurationIdentity, ticket.CacheKey, payloadDigest[:], nullablePointer(response.Revision)); err != nil {
+						return fmt.Errorf("apply successful provider response: verify manual capture: %w", err)
+					}
 				}
 			}
 		}
-		if err := requestProviderRefreshPublicationReconciliation(ctx, tx, ticket, accepted); err != nil {
-			return fmt.Errorf("apply successful provider response: request publication reconciliation: %w", err)
+		if !replayed && !equal {
+			if err := requestProviderRefreshPublicationReconciliation(ctx, tx, ticket, accepted); err != nil {
+				return fmt.Errorf("apply successful provider response: request publication reconciliation: %w", err)
+			}
 		}
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return acceptedPayload, nil
+}
+
+// The companion represents effective source relations, not the most recent
+// wire payload, which can legitimately omit an already accepted field.
+func syncProviderReleaseArtwork(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, fetchedAt time.Time) error {
+	artworkKey := "release-url-lookup-v1:" + strings.TrimPrefix(ticket.CacheKey, "release-lookup:")
+	_, err := tx.NewRaw(`INSERT INTO provider_response_cache
+		(provider_source_id,provider_id,cache_key,payload,fetched_at,generation,fetch_order)
+		SELECT ?,?,?,jsonb_build_object('relations', COALESCE(NULLIF(fields->'relations', 'null'::jsonb), '[]'::jsonb)),?,?,?
+		FROM provider_source_entity
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?
+			AND jsonb_exists(fields, 'relations') AND (field_evidence->'relations'->>'authority')::int=3
+		ON CONFLICT (provider_source_id,cache_key) DO UPDATE SET
+			payload=EXCLUDED.payload, fetched_at=EXCLUDED.fetched_at,
+			generation=EXCLUDED.generation, fetch_order=EXCLUDED.fetch_order
+		WHERE provider_response_cache.payload IS DISTINCT FROM EXCLUDED.payload`,
+		ticket.ProviderSourceID, ticket.ProviderID, artworkKey, fetchedAt, ticket.Generation, ticket.FetchOrder,
+		ticket.ProviderSourceID, strings.TrimPrefix(ticket.CacheKey, "release-lookup:")).Exec(ctx)
+	return err
 }
 
 func validateDirectRecordingObservation(response ProviderSuccessfulResponse, providerCode, deliveryKind string) error {
@@ -867,6 +1068,18 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulAutomaticFallbackLoo
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
 			return err
 		}
+		var kind, state, opIdentity, cacheKey string
+		var attempt int
+		var epoch int64
+		var jobID sql.NullInt64
+		var sourceID uuid.UUID
+		if err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_source_id,provider_configuration_identity,provider_cache_key,provider_execution_epoch
+			FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &jobID, &sourceID, &opIdentity, &cacheKey, &epoch); err != nil {
+			return err
+		}
+		if kind != "provider_release_lookup" || state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch || sourceID != expected.ProviderSourceID || opIdentity != identity || cacheKey != expected.CacheKey {
+			return fmt.Errorf("capture fallback lookup cache reuse: delivery is stale")
+		}
 		var source ProviderSource
 		if err := tx.NewRaw(`SELECT id,provider_id,endpoint,configuration_identity FROM provider_source WHERE id=? FOR SHARE`, expected.ProviderSourceID).Scan(ctx, &source); err != nil {
 			return err
@@ -879,23 +1092,28 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulAutomaticFallbackLoo
 			FROM provider_response_cache WHERE provider_source_id=? AND cache_key=? FOR SHARE`, expected.ProviderSourceID, expected.CacheKey).Scan(ctx, current); err != nil {
 			return err
 		}
-		if current.Generation != expected.Generation || current.FetchOrder != expected.FetchOrder || !equalPayload(current.Payload, expected.Payload) ||
+		if !equalPayload(current.Payload, expected.Payload) ||
 			(current.Revision == nil) != (expected.Revision == nil) || current.Revision != nil && *current.Revision != *expected.Revision {
 			return fmt.Errorf("capture fallback lookup cache reuse: cached response changed")
 		}
-		var kind, state, opIdentity, cacheKey string
-		var attempt int
-		var epoch int64
-		var jobID sql.NullInt64
-		var sourceID uuid.UUID
-		if err := tx.NewRaw(`SELECT kind,state,attempt,river_job_id,provider_source_id,provider_configuration_identity,provider_cache_key,provider_execution_epoch
-			FROM operation WHERE id=? FOR UPDATE`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &jobID, &sourceID, &opIdentity, &cacheKey, &epoch); err != nil {
+		if !validReleaseLookupReuse(cacheKey, current.Payload) {
+			return nil
+		}
+		var runID uuid.UUID
+		if err := tx.NewRaw(`SELECT parent_run_id FROM matching_provider_dependency WHERE request_id=?`, fence.OperationID).Scan(ctx, &runID); err != nil {
 			return err
 		}
-		if kind != "provider_release_lookup" || state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch || sourceID != source.ID || opIdentity != identity || cacheKey != expected.CacheKey {
-			return fmt.Errorf("capture fallback lookup cache reuse: delivery is stale")
+		existing, err := getMatchingFallbackLookupReceipt(ctx, tx, runID, fence.OperationID)
+		if err != nil {
+			return err
 		}
-		if !validReleaseLookupReuse(cacheKey, current.Payload) {
+		if existing != nil {
+			ticket := ProviderRefreshTicket{ProviderSourceID: existing.ProviderSourceID, ProviderID: current.ProviderID, CacheKey: existing.CacheKey,
+				Generation: existing.CacheGeneration, ConfigurationIdentity: existing.ConfigurationIdentity, FetchOrder: existing.FetchOrder}
+			if err := repository.captureAutomaticFallbackLookupReceipt(ctx, tx, fence, ticket, current.Payload, nullableString(current.Revision)); err != nil {
+				return err
+			}
+			captured = true
 			return nil
 		}
 		if err := validatePregapReuseProjection(ctx, tx, source, cacheKey, current.Payload); err != nil {
@@ -1056,9 +1274,13 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			return acceptedProviderSourceChanges{}, err
 		}
 		var currentFields, currentEvidence, currentRaw string
-		if err := tx.NewRaw(`SELECT fields, field_evidence, raw_source FROM provider_source_entity
-			WHERE provider_source_id=? AND entity_kind=? AND provider_key=? FOR UPDATE`, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Scan(ctx, &currentFields, &currentEvidence, &currentRaw); err != nil {
+		var contentRevision sql.NullInt64
+		if err := tx.NewRaw(`SELECT fields, field_evidence, raw_source, content_revision FROM provider_source_entity
+			WHERE provider_source_id=? AND entity_kind=? AND provider_key=? FOR UPDATE`, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Scan(ctx, &currentFields, &currentEvidence, &currentRaw, &contentRevision); err != nil {
 			return acceptedProviderSourceChanges{}, err
+		}
+		if contentRevision.Valid && ticket.CacheKey != entity.Kind+"-lookup:"+entity.ProviderKey {
+			continue
 		}
 		storedFields := map[string]json.RawMessage{}
 		storedEvidence := map[string]ProviderFieldEvidence{}
@@ -1080,6 +1302,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 		if err := json.Unmarshal(json.RawMessage(fields), &incomingFields); err != nil {
 			return acceptedProviderSourceChanges{}, err
 		}
+		providerEffectiveName(entity, incomingFields)
 		changed := false
 		acceptedFieldChanged := false
 		collectionFields := map[string]string{
@@ -1122,7 +1345,13 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 				return
 			}
 			incomingAuthority := entity.Authority
-			if evidence, ok := entity.FieldEvidence[key]; ok {
+			evidenceKey := key
+			if key == "name" && entity.Name != "" && (entity.Kind == "release" || entity.Kind == "recording") {
+				if _, ok := entity.FieldEvidence["title"]; ok {
+					evidenceKey = "title"
+				}
+			}
+			if evidence, ok := entity.FieldEvidence[evidenceKey]; ok {
 				incomingAuthority = evidence.Authority
 			}
 			previous, exists := storedEvidence[key]
@@ -1159,9 +1388,6 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 				return acceptedProviderSourceChanges{}, err
 			}
 			raw = string(encoded)
-		}
-		if entity.Name != "" {
-			applyField("name", json.RawMessage(strconv.Quote(entity.Name)), true)
 		}
 		encodedFields, err := json.Marshal(storedFields)
 		if err != nil {
@@ -1292,10 +1518,15 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			ON CONFLICT (provider_id, provider_key) DO UPDATE SET
 			name=CASE WHEN ? THEN EXCLUDED.name ELSE provider_artist.name END,
 			metadata=CASE WHEN ? THEN EXCLUDED.metadata ELSE provider_artist.metadata END,
-			raw_source=CASE WHEN ? THEN EXCLUDED.raw_source ELSE provider_artist.raw_source END, updated_at=now()`,
+			raw_source=CASE WHEN ? THEN EXCLUDED.raw_source ELSE provider_artist.raw_source END, updated_at=now()
+			WHERE (? OR ? OR ?) AND NOT (? AND EXISTS (SELECT 1 FROM provider_source_entity
+				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=EXCLUDED.provider_key AND content_revision IS NOT NULL))`,
 			artist.ID, providerID, artist.ProviderKey, insertName, insertMetadata, insertRaw,
 			strings.HasPrefix(ticket.CacheKey, "artist-lookup:"),
-			!searchOrBrowse && len(artist.Metadata) > 0, !searchOrBrowse && len(artist.RawSource) > 0).Exec(ctx); err != nil {
+			!searchOrBrowse && len(artist.Metadata) > 0, !searchOrBrowse && len(artist.RawSource) > 0,
+			strings.HasPrefix(ticket.CacheKey, "artist-lookup:") && artist.Name != "",
+			!searchOrBrowse && len(artist.Metadata) > 0, !searchOrBrowse && len(artist.RawSource) > 0,
+			searchOrBrowse, ticket.ProviderSourceID).Exec(ctx); err != nil {
 			return err
 		}
 		inputID := artist.ID
@@ -1326,10 +1557,15 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			ON CONFLICT (provider_id, provider_key) DO UPDATE SET
 			title=CASE WHEN ? THEN EXCLUDED.title ELSE provider_release.title END,
 			metadata=CASE WHEN ? THEN EXCLUDED.metadata ELSE provider_release.metadata END,
-			raw_source=CASE WHEN ? THEN EXCLUDED.raw_source ELSE provider_release.raw_source END, updated_at=now()`,
+			raw_source=CASE WHEN ? THEN EXCLUDED.raw_source ELSE provider_release.raw_source END, updated_at=now()
+			WHERE (? OR ? OR ?) AND NOT (? AND EXISTS (SELECT 1 FROM provider_source_entity
+				WHERE provider_source_id=? AND entity_kind='release' AND provider_key=EXCLUDED.provider_key AND content_revision IS NOT NULL))`,
 			release.ID, providerID, release.ProviderKey, insertTitle, insertMetadata, insertRaw,
 			strings.HasPrefix(ticket.CacheKey, "release-lookup:"),
-			!searchOrBrowse && len(release.Metadata) > 0, !searchOrBrowse && len(release.RawSource) > 0).Exec(ctx); err != nil {
+			!searchOrBrowse && len(release.Metadata) > 0, !searchOrBrowse && len(release.RawSource) > 0,
+			strings.HasPrefix(ticket.CacheKey, "release-lookup:") && release.Title != "",
+			!searchOrBrowse && len(release.Metadata) > 0, !searchOrBrowse && len(release.RawSource) > 0,
+			searchOrBrowse, ticket.ProviderSourceID).Exec(ctx); err != nil {
 			return err
 		}
 		inputID := release.ID
@@ -1427,12 +1663,19 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			}
 			credits := evidence["__credits"]
 			tracks := evidence["__tracks"]
+			// Discovery collections remain available in the source fields for
+			// shortlists, but their provisional identities cannot back the
+			// permanent track registry or its foreign-keyed source edges.
+			canonicalTracks := tracksAccepted && !searchOrBrowse
+			if strings.HasPrefix(ticket.CacheKey, "release-lookup:") && tracks.Authority < 3 {
+				canonicalTracks = false
+			}
 			acceptedCollections[releaseID] = acceptedCollection{
 				releaseID:       releaseID,
 				creditAuthority: credits.Authority,
 				trackAuthority:  tracks.Authority,
 				credits:         creditsAccepted,
-				tracks:          tracksAccepted,
+				tracks:          canonicalTracks,
 			}
 		}
 	}
@@ -1441,6 +1684,10 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 	for _, track := range graph.Tracks {
 		if track.ID == uuid.Nil || track.ReleaseID == uuid.Nil || track.RecordingID == uuid.Nil || track.Medium < 0 || track.Position < 0 {
 			return fmt.Errorf("valid release track position is required")
+		}
+		accepted, ok := acceptedCollections[track.ReleaseID]
+		if !ok || !accepted.tracks {
+			continue
 		}
 		if id, ok := releaseIDs[track.ReleaseID]; ok {
 			track.ReleaseID = id

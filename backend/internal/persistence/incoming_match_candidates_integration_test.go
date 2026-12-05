@@ -261,6 +261,21 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 	}); err != nil {
 		t.Fatalf("persist accepted provider response and projection: %v", err)
 	}
+	// Search observations do not establish canonical track identities. Accept the
+	// actual lookup separately before this fixture consumes its track layout.
+	lookupGraph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: rawRelease}})
+	if err != nil {
+		t.Fatalf("normalize direct release fixture: %v", err)
+	}
+	lookupTicket, err := cache.BeginRefresh(ctx, source.ID, "release-lookup:"+releaseKey, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: lookupTicket, FetchedAt: time.Now().UTC(), Payload: rawRelease, Graph: lookupGraph,
+	}); err != nil {
+		t.Fatalf("persist direct release fixture: %v", err)
+	}
 	const secondReleaseKey = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 	secondRaw := json.RawMessage(`{"id":"` + secondReleaseKey + `","title":"Other Fixture Album","media":[]}`)
 	secondGraph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: secondRaw}})
@@ -464,6 +479,11 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 				t.Fatal(lookupErr)
 			}
 		}
+		var beforeSearch string
+		if err := db.NewRaw(`SELECT to_jsonb(entity)::text FROM provider_source_entity entity
+			WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, oldKey).Scan(ctx, &beforeSearch); err != nil {
+			t.Fatal(err)
+		}
 		search := json.RawMessage(`{"id":"` + oldKey + `","title":"Old edition","score":100,"artist-credit":[{"name":"Old credit","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Old Artist"}}]}`)
 		searchGraph, searchErr := service.NormalizeMusicBrainzReleaseSearch(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: search}}})
 		if searchErr != nil {
@@ -478,18 +498,42 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		}); searchErr != nil {
 			t.Fatal(searchErr)
 		}
-		var oldRowOrder, oldCreditOrder, newCreditOrder, scoreOrder int64
+		var afterSearch string
+		if err := db.NewRaw(`SELECT to_jsonb(entity)::text FROM provider_source_entity entity
+			WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, oldKey).Scan(ctx, &afterSearch); err != nil {
+			t.Fatal(err)
+		}
+		if afterSearch != beforeSearch {
+			t.Fatalf("search changed canonical release projection: before=%s after=%s", beforeSearch, afterSearch)
+		}
+		// Advance the older release's row with a direct lookup while omitting its
+		// artist credit, so the credit keeps its original field-evidence order.
+		updatedOld := json.RawMessage(`{"id":"` + oldKey + `","title":"Updated old edition","media":[]}`)
+		updatedGraph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: updatedOld}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updatedTicket, err := cache.BeginRefresh(ctx, fixture.source, "release-lookup:"+oldKey, "incoming-match-integration")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: updatedTicket, FetchedAt: time.Now().UTC(), Payload: updatedOld, Graph: updatedGraph,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var oldRowOrder, oldCreditOrder, newCreditOrder int64
 		if err := db.NewRaw(`SELECT old.fetch_order,(old.field_evidence->'artist-credit'->>'fetch_order')::bigint,
-			(newer.field_evidence->'artist-credit'->>'fetch_order')::bigint,(old.field_evidence->'score'->>'fetch_order')::bigint
+			(newer.field_evidence->'artist-credit'->>'fetch_order')::bigint
 			FROM provider_source_entity old JOIN provider_source_entity newer ON newer.provider_source_id=old.provider_source_id
 			WHERE old.provider_source_id=? AND old.entity_kind='release' AND old.provider_key=?
 			AND newer.entity_kind='release' AND newer.provider_key=?`, fixture.source, oldKey, newKey).
-			Scan(ctx, &oldRowOrder, &oldCreditOrder, &newCreditOrder, &scoreOrder); err != nil {
+			Scan(ctx, &oldRowOrder, &oldCreditOrder, &newCreditOrder); err != nil {
 			t.Fatal(err)
 		}
-		if oldRowOrder <= newCreditOrder || oldCreditOrder >= newCreditOrder || scoreOrder != searchTicket.FetchOrder {
-			t.Fatalf("fixture did not advance only old score: row=%d old credit=%d new credit=%d score=%d",
-				oldRowOrder, oldCreditOrder, newCreditOrder, scoreOrder)
+		if oldRowOrder != updatedTicket.FetchOrder || oldRowOrder <= newCreditOrder || oldCreditOrder >= newCreditOrder {
+			t.Fatalf("fixture did not preserve credit evidence order: row=%d old credit=%d new credit=%d",
+				oldRowOrder, oldCreditOrder, newCreditOrder)
 		}
 	}
 	var publicationRequestsBefore int

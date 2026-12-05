@@ -226,10 +226,11 @@ func (repository *ProviderCacheRepository) ReplayMatchingArtistResponse(ctx cont
 
 func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence ProviderDeliveryFence, source ProviderSource, key string, payload []byte, revision *string) error {
 	var rows []struct {
-		RunID uuid.UUID `bun:"parent_run_id"`
-		Kind  string    `bun:"kind"`
+		RunID    uuid.UUID      `bun:"parent_run_id"`
+		Kind     string         `bun:"kind"`
+		Existing sql.NullString `bun:"accepted_artist_response"`
 	}
-	if err := tx.NewRaw(`SELECT dependency.parent_run_id,child.kind `+artistResponseScope+`
+	if err := tx.NewRaw(`SELECT dependency.parent_run_id,child.kind,dependency.accepted_artist_response::text AS accepted_artist_response `+artistResponseScope+`
 		AND dependency.request_id=? AND dependency.cache_key=? AND dependency.terminal_outcome IS NULL
 		AND child.state='running' AND child.attempt=? AND child.river_job_id=? AND child.provider_execution_epoch=?
 		AND run.provider_source_id=? AND run.provider_configuration_identity=?
@@ -238,6 +239,32 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 		return fmt.Errorf("lock accepted artist matching dependency: %w", err)
 	}
 	if len(rows) == 0 {
+		return nil
+	}
+	missing := false
+	for _, row := range rows {
+		if !row.Existing.Valid {
+			missing = true
+			continue
+		}
+		var saved MatchingArtistResponse
+		if json.Unmarshal([]byte(row.Existing.String), &saved) != nil || saved.Kind != row.Kind ||
+			saved.CacheKey != key || !matchingJSONEqual(saved.Payload, payload) || !equalOptionalString(saved.Revision, revision) {
+			return errors.New("accepted artist matching response conflicts with saved response")
+		}
+		if saved.Kind == "provider_release_lookup" {
+			projection := saved.Projection
+			releaseKey := strings.TrimPrefix(key, "release-lookup:")
+			if !validReleaseLookupReuse(key, saved.Payload) || projection == nil ||
+				projection.Source.ID != source.ID || projection.Source.ConfigurationIdentity != source.ConfigurationIdentity ||
+				len(projection.Releases) != 1 || projection.Releases[0].ProviderKey != releaseKey || !projection.Releases[0].Complete ||
+				projection.Responses[key] == nil || !matchingJSONEqual(projection.Responses[key].Payload, saved.Payload) ||
+				!equalOptionalString(projection.Responses[key].Revision, saved.Revision) {
+				return errors.New("accepted artist matching lookup receipt is invalid")
+			}
+		}
+	}
+	if !missing {
 		return nil
 	}
 	receipt := MatchingArtistResponse{Kind: rows[0].Kind, CacheKey: key, Payload: payload, Revision: revision}
@@ -267,6 +294,9 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 		return err
 	}
 	for _, row := range rows {
+		if row.Existing.Valid {
+			continue
+		}
 		result, err := tx.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=?::jsonb
 			WHERE parent_run_id=? AND request_id=?
 				AND (accepted_artist_response IS NULL OR accepted_artist_response=?::jsonb)`,

@@ -155,7 +155,11 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		case "/ws/2/release":
 			_, _ = fmt.Fprintf(w, `{"release-count":1,"release-offset":0,"releases":[{"id":%q,"title":"Fixture Album"}]}`, releaseMBID)
 		case "/ws/2/release/" + releaseMBID:
-			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"55555555-5555-4555-8555-555555555555","number":"1","position":1,"title":"Fixture Track","recording":{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}]}}]}]}`, releaseMBID, artistMBID, artistMBID)
+			relations := ""
+			if !recheckPhase.Load() {
+				relations = `,"relations":[]`
+			}
+			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"55555555-5555-4555-8555-555555555555","number":"1","position":1,"title":"Fixture Track","recording":{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}]}}]}]%s}`, releaseMBID, artistMBID, artistMBID, relations)
 		default:
 			t.Errorf("unexpected MusicBrainz request: %s", r.URL)
 			http.NotFound(w, r)
@@ -469,6 +473,12 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		return
 	default:
 		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
+	}
+	if scenario == "same position" && mode == localRecheckProviderHealthy {
+		response, err := fetch.CachedResponse(ctx, "release-lookup:"+releaseMBID)
+		if err != nil || response == nil || !bytes.Contains(response.Payload, []byte(`"relations"`)) {
+			t.Fatalf("equal lookup must retain accepted relations: response=%+v err=%v", response, err)
+		}
 	}
 	if failureDelay > 0 {
 		verifyMatchingLocalRecheckPostponed(t, ctx, fixture, recheckID, failureDelay)

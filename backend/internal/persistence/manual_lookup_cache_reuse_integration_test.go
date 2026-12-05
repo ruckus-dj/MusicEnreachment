@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
@@ -33,6 +35,14 @@ func (inserter *failMatchingWakeInserter) InsertTx(ctx context.Context, tx *sql.
 }
 
 func TestManualLookupCacheReuseCapturesExactResponseBeforeSettlementPostgres(t *testing.T) {
+	testManualLookupReplayPreservesProjection(t, false)
+}
+
+func TestManualLookupApplyReplayPreservesProjectionPostgres(t *testing.T) {
+	testManualLookupReplayPreservesProjection(t, true)
+}
+
+func testManualLookupReplayPreservesProjection(t *testing.T, captureByApply bool) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
@@ -107,9 +117,75 @@ func TestManualLookupCacheReuseCapturesExactResponseBeforeSettlementPostgres(t *
 		t.Fatalf("read prepopulated accepted response: response=%+v err=%v", response, err)
 	}
 	fence := persistence.ProviderDeliveryFence{OperationID: childID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch}
+	if captureByApply {
+		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payloadA, Graph: fixture.graph, Delivery: &fence,
+		}); err != nil {
+			t.Fatalf("capture manual lookup through successful delivery: %v", err)
+		}
+	}
 	captured, err := cache.CaptureSuccessfulManualLookupReuse(ctx, fence, response)
-	if err != nil || !captured {
+	if err != nil || captured == captureByApply {
 		t.Fatalf("capture exact manual lookup response: captured=%t err=%v", captured, err)
+	}
+
+	// A stale delivery must be rejected before attempting to lock the cache row.
+	cacheLock, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cacheLock.NewRaw(`SELECT 1 FROM provider_response_cache WHERE provider_source_id=? AND cache_key=? FOR UPDATE`, source.ID, cacheKey).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stale := fence
+	stale.ExecutionEpoch++
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	_, staleErr := cache.CaptureSuccessfulManualLookupReuse(checkCtx, stale, response)
+	cancel()
+	if err := cacheLock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if staleErr == nil || !strings.Contains(staleErr.Error(), "delivery is stale") {
+		t.Fatalf("stale delivery while cache locked: %v", staleErr)
+	}
+
+	var originalProjection []byte
+	if err := db.NewRaw(`SELECT projection_sha256 FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NULL`, requestID).Scan(ctx, &originalProjection); err != nil {
+		t.Fatal(err)
+	}
+	artistPayload := json.RawMessage(`{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Changed Artist","sort-name":"Changed Artist"}`)
+	artistGraph, err := service.NormalizeMusicBrainzArtistLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: artistPayload}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	artistTicket, err := cache.BeginRefresh(ctx, source.ID, "artist-lookup:cccccccc-cccc-4ccc-8ccc-cccccccccccc", identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: artistTicket, FetchedAt: time.Now().UTC(), Payload: artistPayload, Graph: artistGraph,
+	}); err != nil {
+		t.Fatalf("change linked artist: %v", err)
+	}
+	updatedSnapshot, err := cache.GetMusicBrainzMatchingSnapshot(ctx, source.Endpoint, identity, []string{selected.String()}, []string{cacheKey})
+	if err != nil || updatedSnapshot.AcceptedProjectionRevision == fmt.Sprintf("%x", originalProjection) {
+		t.Fatalf("linked artist did not change current projection: revision=%s err=%v", updatedSnapshot.AcceptedProjectionRevision, err)
+	}
+	captured, err = cache.CaptureSuccessfulManualLookupReuse(ctx, fence, response)
+	if err != nil || captured {
+		t.Fatalf("replay cached manual capture after artist change: captured=%t err=%v", captured, err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payloadA, Graph: fixture.graph, Delivery: &fence,
+	}); err != nil {
+		t.Fatalf("replay same manual ticket after artist change: %v", err)
+	}
+	var replayProjection []byte
+	if err := db.NewRaw(`SELECT projection_sha256 FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NULL`, requestID).Scan(ctx, &replayProjection); err != nil {
+		t.Fatal(err)
+	}
+	if string(replayProjection) != string(originalProjection) {
+		t.Fatalf("manual replay changed projection digest: got %x want %x", replayProjection, originalProjection)
 	}
 
 	// Dependency wake insertion and the manual lookup seal share the provider

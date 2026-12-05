@@ -76,6 +76,21 @@ func TestProviderCacheGenerationAndGraphPersistenceWithPostgreSQL(t *testing.T) 
 	if err != nil || stored == nil || string(stored.Payload) != `[]` || stored.FetchedAt == nil || stored.Revision == nil || *stored.Revision != "r-empty" {
 		t.Fatalf("cached empty response = %+v, %v", stored, err)
 	}
+	replay := response
+	replay.FetchedAt = response.FetchedAt.Add(time.Hour)
+	replay.Revision = "different"
+	if err := repository.ApplySuccessfulResponse(ctx, replay); err != nil {
+		t.Fatalf("replay accepted response: %v", err)
+	}
+	replayed, err := repository.GetCachedResponse(ctx, source.ID, second.CacheKey)
+	if err != nil || replayed == nil || replayed.FetchedAt == nil || !replayed.FetchedAt.Equal(*stored.FetchedAt) ||
+		replayed.Revision == nil || *replayed.Revision != *stored.Revision {
+		t.Fatalf("replay changed cached response: before=%+v after=%+v err=%v", stored, replayed, err)
+	}
+	replay.Payload = json.RawMessage(`[ ]`)
+	if err := repository.ApplySuccessfulResponse(ctx, replay); err == nil {
+		t.Fatal("different wire payload for accepted ticket was accepted")
+	}
 	legacyGraph, err := repository.BeginRefresh(ctx, source.ID, "release/1", "cfg-1")
 	if err != nil {
 		t.Fatal(err)
