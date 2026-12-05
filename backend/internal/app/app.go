@@ -279,6 +279,7 @@ func Run(ctx context.Context, config Config) error {
 	libraryRecordingSearch := service.NewLibraryRecordingSearch(providerFetch, setupManagerRepository, libraryRepository)
 	libraryReleaseDetails := service.NewLibraryReleaseDetails(libraryRepository)
 	libraryProviderRefresh := service.NewLibraryProviderRefresh(libraryRepository, providerFetch)
+	libraryReleaseRematch := service.NewLibraryReleaseRematch(libraryRepository, providerFetch, registry)
 	libraryPrimaryArtists := service.NewLibraryPrimaryArtists(libraryRepository)
 	libraryMetadata := service.NewLibraryMetadataService(libraryRepository).WithPublicationCoordinator(publicationCoordinator)
 	libraryReleaseCovers := service.NewReleaseCovers(libraryRepository).
@@ -740,6 +741,7 @@ func Run(ctx context.Context, config Config) error {
 		LibraryCatalog:                libraryCatalog,
 		LibraryRecordingSearch:        libraryRecordingSearch,
 		LibraryProviderRefresh:        libraryProviderRefresh,
+		LibraryReleaseRematch:         libraryReleaseRematch,
 		GenreCatalog:                  genreCatalog,
 		LibraryPrimaryArtists:         libraryPrimaryArtists,
 		LibraryMetadata:               libraryMetadata,

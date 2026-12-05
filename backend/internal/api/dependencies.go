@@ -49,6 +49,7 @@ type Dependencies struct {
 	LibraryCatalog         *service.LibraryCatalog
 	LibraryRecordingSearch *service.LibraryRecordingSearch
 	LibraryProviderRefresh *service.LibraryProviderRefresh
+	LibraryReleaseRematch  *service.LibraryReleaseRematch
 	LibraryPrimaryArtists  *service.LibraryPrimaryArtists
 	LibraryMetadata        *service.LibraryMetadataService
 	LibraryReleaseCovers   *service.ReleaseCovers

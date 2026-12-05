@@ -40,6 +40,10 @@ import {
   PublicationCurrentSummaryView,
 } from "./PublicationCurrentSummaryView";
 import { PublicationTagSnapshotView } from "./PublicationTagSnapshotView";
+import {
+  type ReleaseRematchModel,
+  ReleaseRematchView,
+} from "./ReleaseRematchView";
 
 const buttonClass =
   "min-h-9 rounded border border-[var(--line)] bg-[var(--surface)] px-3 py-1 text-[var(--ink)] hover:enabled:border-[var(--accent)] hover:enabled:bg-[var(--raised)] disabled:border-[var(--line)] disabled:bg-[var(--raised)] disabled:text-[var(--muted)] max-[599px]:min-h-10";
@@ -394,6 +398,7 @@ export type TrackScreenNotFoundView = {
 
 export type TrackProviderRefreshModel = {
   issue?: string;
+  rematch?: ReleaseRematchModel;
   action?: {
     label: string;
     disabled: boolean;
@@ -409,10 +414,12 @@ export function TrackProviderRefreshView({
   action,
   genreError,
   issue,
+  rematch,
 }: TrackProviderRefreshModel) {
   return (
     <>
       {issue && <p className="my-2 text-sm wrap-anywhere">{issue}</p>}
+      {issue && rematch && <ReleaseRematchView {...rematch} />}
       {action && (
         <div className="space-y-2">
           <button

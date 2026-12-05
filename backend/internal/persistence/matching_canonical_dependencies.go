@@ -380,8 +380,11 @@ func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, dep
 		}
 		for _, ref := range deps.Entities[start:end] {
 			var aliased bool
-			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid::text=?)`, providerID, ref.Kind, ref.MBID).Scan(ctx, &aliased); err != nil {
-				return fmt.Errorf("check matching canonical alias: %w", err)
+			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid::text=?)
+				OR (?='release' AND EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+					AND previous.provider_id=? AND previous.provider_key=?))`,
+				providerID, ref.Kind, ref.MBID, ref.Kind, providerID, ref.MBID).Scan(ctx, &aliased); err != nil {
+				return fmt.Errorf("check matching canonical identity: %w", err)
 			}
 			if aliased {
 				return ErrMatchingCanonicalDependenciesStale

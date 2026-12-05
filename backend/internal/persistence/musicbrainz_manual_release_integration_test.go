@@ -1,0 +1,254 @@
+//go:build integration
+
+package persistence
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+)
+
+func TestManualReleaseRematchAuthorizationAndRetirementPostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	cache := NewProviderCacheRepository(db)
+	provider := Provider{ID: uuid.New(), Code: "musicbrainz"}
+	if err := cache.CreateProvider(ctx, &provider); err != nil {
+		t.Fatal(err)
+	}
+	source := ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "manual", Endpoint: "https://example.invalid", ConfigurationIdentity: "manual"}
+	if err := cache.CreateProviderSource(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity',?)`, source.ConfigurationIdentity)
+	local, artist, old, target, oldProvider := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO local_artist(id,name) VALUES (?,'artist')`, []any{artist}},
+		{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{local}},
+		{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'artist','')`, []any{local, artist}},
+		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'release')`, []any{oldProvider, provider.ID, old.String()}},
+		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, oldProvider, local}},
+		{`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,'release',?,'not_found',now(),1,1)`, []any{source.ID, source.ConfigurationIdentity, old}},
+	} {
+		if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewLibraryRepository(db)
+	if err := repo.AuthorizeLibraryReleaseRematch(ctx, local, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.AuthorizeLibraryReleaseRematch(ctx, uuid.New(), old); !errors.Is(err, ErrLibraryReleaseNotFound) {
+		t.Fatalf("wrong local owner authorized: %v", err)
+	}
+	if err := repo.AuthorizeLibraryReleaseRematch(ctx, local, target); !errors.Is(err, ErrLibraryReleaseNotFound) {
+		t.Fatalf("wrong MBID authorized: %v", err)
+	}
+	exec(`UPDATE musicbrainz_lookup_issue SET status='replacement_pending',replacement_mbid=? WHERE provider_source_id=? AND mbid=?`, target, source.ID, old)
+	if err := repo.AuthorizeLibraryReleaseRematch(ctx, local, old); !errors.Is(err, ErrLibraryReleaseNotFound) {
+		t.Fatalf("unblocked replacement authorized: %v", err)
+	}
+	exec(`UPDATE musicbrainz_lookup_issue SET merge_conflict_reason='cycle',merge_conflict_fetch_order=fetch_order WHERE provider_source_id=? AND mbid=?`, source.ID, old)
+	if err := repo.AuthorizeLibraryReleaseRematch(ctx, local, old); err != nil {
+		t.Fatalf("blocked replacement rejected: %v", err)
+	}
+	exec(`UPDATE musicbrainz_lookup_issue SET fetch_order=fetch_order+1 WHERE provider_source_id=? AND mbid=?`, source.ID, old)
+	if err := repo.AuthorizeLibraryReleaseRematch(ctx, local, old); !errors.Is(err, ErrLibraryReleaseNotFound) {
+		t.Fatalf("stale conflict authorized: %v", err)
+	}
+	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'retired target')`,
+		uuid.New(), provider.ID, target.String())
+	exec(`INSERT INTO musicbrainz_manual_release_receipt(request_id,provider_id,source_id,configuration_identity,local_release_id,retired_mbid,target_mbid,preview_digest,intent)
+		VALUES (?,?,?,?,?,?,?,?,'{}'::jsonb)`, uuid.New(), provider.ID, source.ID, source.ConfigurationIdentity, local, target, uuid.New(), strings.Repeat("a", 64))
+	if err := repo.AuthorizeLibraryReleaseRematch(ctx, local, old); err != nil {
+		t.Fatalf("replacement pointing to a retired target must allow choosing another candidate: %v", err)
+	}
+	detail, err := repo.ReadReleaseDetail(ctx, local)
+	if err != nil || detail.MusicBrainzIssue == nil || !detail.MusicBrainzIssue.CanRematch || detail.MusicBrainzIssue.ConflictReason != "target_manually_retired" {
+		t.Fatalf("manual eligibility disagrees with visible issue: %+v, %v", detail, err)
+	}
+	exec(`UPDATE musicbrainz_lookup_issue SET merge_conflict_fetch_order=fetch_order WHERE provider_source_id=? AND mbid=?`, source.ID, old)
+	exec(`UPDATE app_setting SET setting_value='different' WHERE setting_name='musicbrainz_config_identity'`)
+	if err := repo.AuthorizeLibraryReleaseRematch(ctx, local, old); !errors.Is(err, ErrLibraryReleaseNotFound) {
+		t.Fatalf("stale source authorized: %v", err)
+	}
+	exec(`INSERT INTO musicbrainz_manual_release_receipt(request_id,provider_id,source_id,configuration_identity,local_release_id,retired_mbid,target_mbid,preview_digest,intent) VALUES (?,?,?,?,?,?,?,?, '{}'::jsonb)`,
+		uuid.New(), provider.ID, source.ID, source.ConfigurationIdentity, local, old, target, strings.Repeat("a", 64))
+	checkRetired := func() (bool, error) {
+		var retired bool
+		err := db.NewRaw(`SELECT EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+` AND retired.provider_id=? AND retired.retired_mbid=?)`, provider.ID, old).Scan(ctx, &retired)
+		return retired, err
+	}
+	retired, err := checkRetired()
+	if err != nil || retired {
+		t.Fatalf("currently bound key retired: %v, %v", retired, err)
+	}
+	exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, provider.ID, oldProvider)
+	retired, err = checkRetired()
+	if err != nil || !retired {
+		t.Fatalf("withdrawn key not retired: %v, %v", retired, err)
+	}
+}
+
+func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	cache := NewProviderCacheRepository(db)
+	provider := Provider{ID: uuid.New(), Code: "musicbrainz"}
+	if err := cache.CreateProvider(ctx, &provider); err != nil {
+		t.Fatal(err)
+	}
+	source := ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "manual-move", Endpoint: "https://example.invalid", ConfigurationIdentity: "manual-move"}
+	if err := cache.CreateProviderSource(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity',?)`, source.ConfigurationIdentity)
+	graph := publicationProviderTagAuthorityGraph()
+	target := uuid.MustParse(graph.Releases[0].ProviderKey)
+	var fields map[string]any
+	if err := json.Unmarshal(graph.Entities[0].Fields, &fields); err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(graph.Releases[0].RawSource, &raw); err != nil {
+		t.Fatal(err)
+	}
+	fields["media"] = raw["media"]
+	fields["id"] = target.String()
+	raw["id"] = strings.ToUpper(target.String())
+	var err error
+	graph.Releases[0].RawSource, err = json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph.Entities[0].RawSource = graph.Releases[0].RawSource
+	graph.Entities[0].Fields, err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph.Entities[0].FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3}
+	graph.Entities = graph.Entities[:1]
+	graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}
+	ticket, err := cache.BeginRefresh(ctx, source.ID, "release-lookup:"+target.String(), source.ConfigurationIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now(), Payload: graph.Releases[0].RawSource, Graph: graph}); err != nil {
+		t.Fatal(err)
+	}
+	local, artist, recording, localTrack, position := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	old, oldRelease, oldTrack := uuid.New(), uuid.New(), uuid.New()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO local_artist(id,name) VALUES (?,'artist')`, []any{artist}},
+		{`INSERT INTO local_release(id,title) VALUES (?,'local title')`, []any{local}},
+		{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'artist','')`, []any{local, artist}},
+		{`INSERT INTO local_recording(id,title) VALUES (?,'local recording')`, []any{recording}},
+		{`INSERT INTO local_track(id,title) VALUES (?,'local track')`, []any{localTrack}},
+		{`INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,0)`, []any{position, local, localTrack, recording}},
+		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'old')`, []any{oldRelease, provider.ID, old.String()}},
+		{`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,displayed_number,present) VALUES (?,?,?,?,'1',false)`, []any{oldTrack, provider.ID, oldRelease, graph.Recordings[0].ID}},
+		{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, oldRelease, local}},
+		{`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, oldTrack, localTrack}},
+		{`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method) VALUES (?,?,?,'manual')`, []any{provider.ID, graph.Recordings[0].ID, recording}},
+		{`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,'release',?,'not_found',now(),1,1)`, []any{source.ID, source.ConfigurationIdentity, old}},
+	} {
+		if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewLibraryRepository(db)
+	intent := LibraryReleaseRematchIntent{Source: AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity}, LocalID: local, OldMBID: old, TargetMBID: target, FreshAfter: time.Now().Add(-time.Hour), Assignments: []LibraryReleaseRematchAssignment{{PositionID: position, TargetTrackID: graph.Tracks[0].ID}}}
+	candidate, err := repo.ReadLibraryReleaseRematchCandidate(ctx, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidate.Positions) != 1 || candidate.Positions[0].CompatibleTargetTrackID == nil || *candidate.Positions[0].CompatibleTargetTrackID != graph.Tracks[0].ID {
+		t.Fatalf("candidate compatibility: %+v", candidate)
+	}
+	otherRecording, otherKey := uuid.New(), uuid.New()
+	exec(`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'other')`, otherRecording, provider.ID, otherKey.String())
+	exec(`UPDATE provider_local_recording SET provider_recording_id=? WHERE provider_id=? AND local_recording_id=?`, otherRecording, provider.ID, recording)
+	candidate, err = repo.ReadLibraryReleaseRematchCandidate(ctx, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if candidate.Positions[0].CompatibleTargetTrackID != nil {
+		t.Fatalf("unrelated recording marked compatible: %+v", candidate.Positions[0])
+	}
+	if _, err := repo.PreviewLibraryReleaseRematch(ctx, intent); !errors.Is(err, ErrLibraryReleaseRematchConflict) {
+		t.Fatalf("unrelated recording preview: %v", err)
+	}
+	exec(`UPDATE provider_local_recording SET provider_recording_id=? WHERE provider_id=? AND local_recording_id=?`, graph.Recordings[0].ID, provider.ID, recording)
+	digest, err := repo.PreviewLibraryReleaseRematch(ctx, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmation := LibraryReleaseRematchConfirmation{RequestID: uuid.New(), PreviewDigest: digest}
+	exec(`UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, position)
+	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, ErrLibraryReleaseRematchConflict) {
+		t.Fatalf("changed position accepted stale preview: %v", err)
+	}
+	digest, err = repo.PreviewLibraryReleaseRematch(ctx, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmation.PreviewDigest = digest
+	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	var releaseID, trackID, positionTrack uuid.UUID
+	var title string
+	if err := db.NewRaw(`SELECT b.provider_release_id,t.provider_track_id,p.track_id,l.title FROM provider_local_release b JOIN provider_local_track t ON t.provider_id=b.provider_id AND t.local_track_id=? JOIN release_track p ON p.id=? JOIN local_release l ON l.id=b.local_release_id WHERE b.provider_id=? AND b.local_release_id=?`, localTrack, position, provider.ID, local).Scan(ctx, &releaseID, &trackID, &positionTrack, &title); err != nil {
+		t.Fatal(err)
+	}
+	if releaseID != graph.Releases[0].ID || trackID != graph.Tracks[0].ID || positionTrack != localTrack || title != "local title" {
+		t.Fatalf("unexpected moved state: %s %s %s %q", releaseID, trackID, positionTrack, title)
+	}
+	var receipts, issues, aliases int
+	if err := db.NewRaw(`SELECT (SELECT count(*) FROM musicbrainz_manual_release_receipt WHERE request_id=?), (SELECT count(*) FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND mbid=?), (SELECT count(*) FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind='release' AND old_mbid=?)`, confirmation.RequestID, source.ID, old, provider.ID, old).Scan(ctx, &receipts, &issues, &aliases); err != nil {
+		t.Fatal(err)
+	}
+	if receipts != 1 || issues != 1 || aliases != 0 {
+		t.Fatalf("receipts=%d issues=%d aliases=%d", receipts, issues, aliases)
+	}
+}

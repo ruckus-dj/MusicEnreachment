@@ -116,6 +116,8 @@ type providerFetchIntent struct {
 	// InitialAcquisition requires a canonical direct release card, not merely
 	// a successful legacy raw cache response.
 	InitialAcquisition bool `json:"initial_acquisition,omitempty"`
+	// RematchCandidate requires a fresh, canonical direct release observation.
+	RematchCandidate bool `json:"rematch_candidate,omitempty"`
 }
 
 func NewProviderFetchService(registry *settings.Registry, factory *ProviderFactory, cache *persistence.ProviderCacheRepository) *ProviderFetchService {
@@ -251,6 +253,28 @@ func (service *ProviderFetchService) StartProviderOperation(ctx context.Context,
 		return nil, err
 	}
 	return operation, nil
+}
+
+// StartMusicBrainzRematchCandidate acquires an exact release independently of
+// any local release binding. The caller is responsible for authorizing scope.
+func (service *ProviderFetchService) StartMusicBrainzRematchCandidate(ctx context.Context, localID, oldMBID, mbid uuid.UUID) (*persistence.Operation, error) {
+	if localID == uuid.Nil || oldMBID == uuid.Nil || mbid == uuid.Nil || oldMBID == mbid {
+		return nil, errors.New("invalid MusicBrainz release id")
+	}
+	starter, ok := service.operations.(activeProviderOperationStarter)
+	if !ok || service.river == nil {
+		return nil, errors.New("durable provider operations are unavailable")
+	}
+	operation, err := service.PrepareOperation(ctx, "release_lookup", mbid.String(), 0, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	operation.InputSnapshot, err = json.Marshal(providerFetchIntent{SchemaVersion: 1, MBID: mbid.String(), RematchCandidate: true})
+	if err != nil {
+		return nil, fmt.Errorf("encode provider operation intent: %w", err)
+	}
+	operation.RematchAdmission = &persistence.LibraryReleaseRematchAdmission{LocalReleaseID: localID, OldMBID: oldMBID}
+	return starter.StartOrReuseActiveProviderOperation(ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID})
 }
 
 // StartMusicBrainzReleaseRefresh admits a release lookup using the MBID resolved
@@ -448,6 +472,12 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("provider operation intent has trailing data"))
 	}
+	if intent.RematchCandidate && (intent.TTLRefresh || intent.InitialAcquisition || intent.Discography ||
+		intent.Query != "" || intent.Offset != 0 || intent.Limit != 0 || operation.ProviderExplicitRefresh ||
+		operation.Kind != "provider_release_lookup" || !validProviderMBID(intent.MBID) ||
+		*operation.ProviderCacheKey != "release-lookup:"+intent.MBID) {
+		return service.failProviderOperation(ctx, operations, operation, epoch, errors.New("invalid rematch candidate intent"))
+	}
 	if intent.Discography {
 		return service.executeArtistDiscographyOperation(ctx, operations, operation, epoch, intent.MBID, intent.TTLRefresh)
 	}
@@ -491,7 +521,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	artistDelivery := persistence.ProviderDeliveryFence{
 		OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch,
 	}
-	if artistResponseKind && !intent.InitialAcquisition {
+	if artistResponseKind && !intent.InitialAcquisition && !intent.RematchCandidate {
 		replayed, err := service.cache.ReplayMatchingArtistResponse(ctx, artistDelivery)
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)
@@ -524,7 +554,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			return err
 		}
 	}
-	if operation.Kind == "provider_release_lookup" && !intent.InitialAcquisition {
+	if operation.Kind == "provider_release_lookup" && !intent.InitialAcquisition && !intent.RematchCandidate {
 		captured, err := service.cache.ReplayManualLookupCapture(ctx, artistDelivery)
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)
@@ -553,7 +583,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			return succeed("provider_result_reused")
 		}
 	}
-	if !intent.TTLRefresh && !intent.InitialAcquisition && !isDiscoveryKey(*operation.ProviderCacheKey) {
+	if !intent.TTLRefresh && !intent.InitialAcquisition && !intent.RematchCandidate && !isDiscoveryKey(*operation.ProviderCacheKey) {
 		response, err := service.cache.GetCurrentCachedResponse(ctx, *operation.ProviderSourceID, *operation.ProviderCacheKey, *operation.ProviderConfigurationIdentity)
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)
@@ -622,7 +652,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if err != nil {
 		return service.failProviderOperation(ctx, operations, operation, epoch, err)
 	}
-	if intent.TTLRefresh || intent.InitialAcquisition {
+	if intent.TTLRefresh || intent.InitialAcquisition || intent.RematchCandidate {
 		kind := strings.TrimPrefix(operation.Kind, "provider_")
 		kind = strings.TrimSuffix(kind, "_lookup")
 		if (kind != "artist" && kind != "release" && kind != "recording") ||
@@ -633,6 +663,8 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			mode := persistence.MusicBrainzReserveTTL
 			if intent.InitialAcquisition {
 				mode = persistence.MusicBrainzReserveInitialRelease
+			} else if intent.RematchCandidate {
+				mode = persistence.MusicBrainzReserveRematchCandidate
 			}
 			var fresh bool
 			var err error
@@ -646,7 +678,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			return nil
 		})
 	}
-	if !intent.TTLRefresh && !intent.InitialAcquisition && !isDiscoveryKey(ticket.CacheKey) {
+	if !intent.TTLRefresh && !intent.InitialAcquisition && !intent.RematchCandidate && !isDiscoveryKey(ticket.CacheKey) {
 		ticket, err = service.cache.BeginRefresh(ctx, source.ID, ticket.CacheKey, config.Identity)
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)

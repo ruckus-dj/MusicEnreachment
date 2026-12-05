@@ -62,6 +62,7 @@ type MusicBrainzLookupIssueResponse struct {
 	ReplacementMBID *string   `json:"replacement_mbid,omitempty"`
 	ObservedAt      time.Time `json:"observed_at"`
 	ConflictReason  string    `json:"conflict_reason,omitempty"`
+	CanRematch      bool      `json:"can_rematch,omitempty"`
 }
 
 type LibraryReleaseMediumResponse struct {

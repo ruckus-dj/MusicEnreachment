@@ -910,8 +910,9 @@ func requireCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, r
 	var old bool
 	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_release r
 		JOIN musicbrainz_accepted_alias a ON a.provider_id=r.provider_id AND a.entity_kind='release' AND a.old_mbid::text=lower(r.provider_key)
-		WHERE r.provider_id=? AND r.id=?)`, providerID, releaseID).Scan(ctx, &old); err != nil {
-		return fmt.Errorf("check matching release alias: %w", err)
+		WHERE r.provider_id=? AND r.id=?) OR EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+			AND previous.provider_id=? AND previous.id=?)`, providerID, releaseID, providerID, releaseID).Scan(ctx, &old); err != nil {
+		return fmt.Errorf("check matching release identity: %w", err)
 	}
 	if old {
 		return ErrIncomingMatchConflict

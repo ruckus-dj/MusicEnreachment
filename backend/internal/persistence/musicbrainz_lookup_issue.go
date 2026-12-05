@@ -24,6 +24,7 @@ type MusicBrainzLookupIssue struct {
 	ReplacementMBID string
 	ObservedAt      time.Time
 	ConflictReason  string `bun:"conflict_reason"`
+	CanRematch      bool   `bun:"can_rematch"`
 }
 
 // ReleaseMusicBrainzLookupIssueDelivery makes only the unsettled lookup

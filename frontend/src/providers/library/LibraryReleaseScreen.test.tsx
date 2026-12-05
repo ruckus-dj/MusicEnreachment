@@ -1099,6 +1099,126 @@ it.each([
   ).toBeVisible();
 });
 
+it("rematches an unavailable linked release only after a checked preview", async () => {
+  const storage = createMemoryStorage();
+  storage.setItem("melotrove-language", "en");
+  vi.stubGlobal("localStorage", storage);
+  const old = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const target = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  let confirmed = false;
+  const requests: unknown[] = [];
+  installReleaseHandlers(release(false));
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () =>
+      HttpResponse.json({
+        ...release(false, "generation-1", true),
+        provider_links: [
+          {
+            provider_code: "musicbrainz",
+            provider_key: confirmed ? target : old,
+            method: "manual",
+          },
+        ],
+        ...(confirmed
+          ? {}
+          : {
+              musicbrainz_issue: {
+                status: "not_found",
+                can_rematch: true,
+                observed_at: "2026-11-11T10:00:00Z",
+              },
+            }),
+      }),
+    ),
+    http.post(
+      "*/api/library/releases/:releaseId/musicbrainz-rematch/lookup",
+      () =>
+        HttpResponse.json({ id: "op", state: "succeeded" }, { status: 202 }),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/musicbrainz-rematch/candidate",
+      () =>
+        HttpResponse.json({
+          local_id: releaseID,
+          old_mbid: old,
+          target_mbid: target,
+          positions: [
+            {
+              position_id: positionID,
+              medium: 1,
+              position: 1,
+              compatible_target_track_id: "target-track",
+            },
+          ],
+          tracks: [
+            {
+              target_track_id: "target-track",
+              medium: 1,
+              position: 1,
+              track_mbid: "native-track",
+              recording_mbid: "recording",
+            },
+          ],
+        }),
+    ),
+    http.post(
+      "*/api/library/releases/:releaseId/musicbrainz-rematch/preview",
+      async ({ request }) => {
+        requests.push(await request.json());
+        return HttpResponse.json({ preview_digest: "x".repeat(64) });
+      },
+    ),
+    http.post(
+      "*/api/library/releases/:releaseId/musicbrainz-rematch/confirm",
+      async ({ request }) => {
+        requests.push(await request.json());
+        confirmed = true;
+        return new HttpResponse(null, { status: 204 });
+      },
+    ),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(releaseScreenTree(releaseID, undefined, client));
+  fireEvent.click(await screen.findByRole("button", { name: "Details" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Rematch release" }),
+  );
+  fireEvent.change(screen.getByLabelText("MusicBrainz release MBID or URL"), {
+    target: { value: target },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Load release" }));
+  const selector = await screen.findByRole("combobox", {
+    name: /Position One/,
+  });
+  expect(
+    screen.getByRole("button", { name: "Preview replacement" }),
+  ).toBeDisabled();
+  fireEvent.change(selector, { target: { value: "target-track" } });
+  fireEvent.click(screen.getByRole("button", { name: "Preview replacement" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Confirm replacement" }),
+  );
+  await waitFor(() => expect(confirmed).toBe(true));
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toEqual(
+    expect.objectContaining({
+      old_mbid: old,
+      target_mbid: target,
+      preview_digest: "x".repeat(64),
+      assignments: [
+        { position_id: positionID, target_track_id: "target-track" },
+      ],
+    }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Rematch release" }),
+    ).not.toBeInTheDocument(),
+  );
+});
+
 it("reports a fresh MusicBrainz release without subscribing to an operation", async () => {
   const storage = createMemoryStorage();
   storage.setItem("melotrove-language", "en");

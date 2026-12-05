@@ -678,6 +678,7 @@ export interface LibraryArtistCreditResponse {
 }
 
 export interface MusicBrainzLookupIssueResponse {
+  can_rematch?: boolean;
   conflict_reason?: string;
   observed_at: string;
   replacement_mbid?: string;
@@ -1561,6 +1562,75 @@ export interface LibraryReleasePage {
   offset: number;
   summary: LibraryCatalogSummary;
   total: number;
+}
+
+export interface LibraryReleaseRematchAssignment {
+  position_id: string;
+  target_track_id: string;
+}
+
+export interface LibraryReleaseRematchPosition {
+  compatible_target_track_id?: string;
+  medium: number;
+  position: number;
+  position_id: string;
+}
+
+export interface LibraryReleaseRematchTargetTrack {
+  medium: number;
+  position: number;
+  recording_mbid: string;
+  target_track_id: string;
+  track_mbid: string;
+}
+
+export interface LibraryReleaseRematchCandidate {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  local_id: string;
+  old_mbid: string;
+  /** @nullable */
+  positions: LibraryReleaseRematchPosition[] | null;
+  target_mbid: string;
+  /** @nullable */
+  tracks: LibraryReleaseRematchTargetTrack[] | null;
+}
+
+export interface LibraryReleaseRematchChange {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** @nullable */
+  assignments: LibraryReleaseRematchAssignment[] | null;
+  old_mbid: string;
+  target_mbid: string;
+}
+
+export interface LibraryReleaseRematchConfirmInputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** @nullable */
+  assignments: LibraryReleaseRematchAssignment[] | null;
+  old_mbid: string;
+  /**
+     * @minLength 64
+     * @maxLength 64
+     */
+  preview_digest: string;
+  request_id: string;
+  target_mbid: string;
+}
+
+export interface LibraryReleaseRematchPreviewOutputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  preview_digest: string;
+}
+
+export interface LibraryReleaseRematchSelection {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  old_mbid: string;
+  target_mbid: string;
 }
 
 export interface LibrarySelectionPositionResponse {
@@ -2884,6 +2954,11 @@ export const ListLibraryReleasesAvailability = {
   available: 'available',
   missing: 'missing',
 } as const;
+
+export type GetLibraryReleaseRematchCandidateParams = {
+old_mbid: string;
+target_mbid: string;
+};
 
 export type GetLibraryFirstPublicationPreviewParams = {
 workflow?: string;

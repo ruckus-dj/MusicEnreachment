@@ -133,15 +133,24 @@ func TestMusicBrainzTTLAdmissionRollbackAndBindingPostgreSQL(t *testing.T) {
 	if priority != 4 {
 		t.Fatalf("stale binding promoted job to priority %d", priority)
 	}
+	snapshot := stale.InputSnapshot
+	stale.InputSnapshot = nil // Legacy ordinary admission may not carry an intent.
 	if _, err := repo.StartOrReuseActiveProviderOperation(ctx, stale, client, args(stale)); !errors.Is(err, ErrMusicBrainzReleaseBindingChanged) {
 		t.Fatalf("ordinary reuse with stale binding = %v, want binding changed", err)
 	}
+	stale.InputSnapshot = snapshot
 	if n := count(`SELECT count(*) FROM operation WHERE provider_cache_key=?`, *retry.ProviderCacheKey); n != 1 {
 		t.Fatalf("expected only original operation, got %d", n)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE provider_release SET provider_key=? WHERE id=?`, mbid.String(), providerReleaseID); err != nil {
 		t.Fatal(err)
 	}
+	stale.InputSnapshot = nil
+	ordinary, err := repo.StartOrReuseActiveProviderOperation(ctx, stale, client, args(stale))
+	if err != nil || ordinary.ID != retry.ID {
+		t.Fatalf("ordinary nil-intent reuse = %+v, %v", ordinary, err)
+	}
+	stale.InputSnapshot = snapshot
 	promoted, err := repo.AdmitMusicBrainzTTL(ctx, stale, client, args(stale), ttl, now, 1)
 	if err != nil || promoted.Status != MusicBrainzTTLReused || promoted.Operation.ID != retry.ID {
 		t.Fatalf("valid binding promotion = %+v, %v", promoted, err)

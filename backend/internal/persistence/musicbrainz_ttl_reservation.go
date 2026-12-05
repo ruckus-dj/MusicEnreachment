@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -18,6 +19,7 @@ type MusicBrainzReservationMode int
 const (
 	MusicBrainzReserveTTL MusicBrainzReservationMode = iota
 	MusicBrainzReserveInitialRelease
+	MusicBrainzReserveRematchCandidate
 )
 
 // ReserveMusicBrainzCardIfNeeded checks current evidence and reserves its
@@ -26,7 +28,7 @@ const (
 func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string, mode MusicBrainzReservationMode) (ProviderRefreshTicket, bool, error) {
 	var ticket ProviderRefreshTicket
 	if sourceID == uuid.Nil || identity == "" || !validCanonicalKey(MatchingCanonicalKey{Kind: kind, MBID: mbid}) ||
-		mode < MusicBrainzReserveTTL || mode > MusicBrainzReserveInitialRelease || (mode != MusicBrainzReserveTTL && kind != "release") {
+		mode < MusicBrainzReserveTTL || mode > MusicBrainzReserveRematchCandidate || (mode != MusicBrainzReserveTTL && kind != "release") {
 		return ticket, false, errors.New("invalid MusicBrainz conditional reservation")
 	}
 	var fresh bool
@@ -64,14 +66,15 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 			}
 		}
 		var card struct {
-			Name     string        `bun:"name"`
-			Fields   []byte        `bun:"fields"`
-			Evidence []byte        `bun:"field_evidence"`
-			Complete bool          `bun:"complete"`
-			Revision sql.NullInt64 `bun:"content_revision"`
-			Checked  sql.NullTime  `bun:"last_successful_check_at"`
+			Name      string        `bun:"name"`
+			Authority int           `bun:"authority"`
+			Fields    []byte        `bun:"fields"`
+			Evidence  []byte        `bun:"field_evidence"`
+			Complete  bool          `bun:"complete"`
+			Revision  sql.NullInt64 `bun:"content_revision"`
+			Checked   sql.NullTime  `bun:"last_successful_check_at"`
 		}
-		err := tx.NewRaw(`SELECT name,fields,field_evidence,complete,content_revision,last_successful_check_at FROM provider_source_entity
+		err := tx.NewRaw(`SELECT name,authority,fields,field_evidence,complete,content_revision,last_successful_check_at FROM provider_source_entity
 			WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`, sourceID, kind, mbid).Scan(ctx, &card)
 		exists := err == nil
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -84,9 +87,9 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 		}
 		due := versioned && card.Checked.Valid && !card.Checked.Time.After(now.Add(-time.Duration(hours)*time.Hour))
 		canonical := false
-		if versioned && mode == MusicBrainzReserveInitialRelease {
+		if versioned && (mode == MusicBrainzReserveInitialRelease || mode == MusicBrainzReserveRematchCandidate) {
 			_, canonical, err = canonicalMatchingDirectFields(kind, card.Name, card.Fields, card.Evidence, card.Complete)
-			if err != nil {
+			if err != nil && mode == MusicBrainzReserveInitialRelease {
 				return err
 			}
 		}
@@ -104,6 +107,30 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 			}
 		case MusicBrainzReserveInitialRelease:
 			fresh = canonical
+		case MusicBrainzReserveRematchCandidate:
+			if canonical && card.Authority == 3 && card.Checked.Valid && !due {
+				var payload []byte
+				err := tx.NewRaw(`SELECT c.payload FROM provider_response_cache c
+				JOIN provider_source_entity e ON e.provider_source_id=c.provider_source_id AND e.provider_id=c.provider_id
+					AND e.entity_kind=? AND e.provider_key=?
+				JOIN provider_release p ON p.provider_id=c.provider_id AND p.provider_key=e.provider_key
+				WHERE c.provider_source_id=? AND c.provider_id=? AND c.cache_key=?
+					AND c.accepted_generation IS NOT NULL AND c.accepted_configuration_identity=?
+					AND e.raw_source=c.payload
+					AND NOT EXISTS (
+					SELECT 1 FROM musicbrainz_lookup_issue i
+					WHERE i.provider_source_id=? AND i.configuration_identity=? AND i.entity_kind=?
+						AND i.mbid=?::uuid
+				) AND NOT EXISTS (
+					SELECT 1 FROM musicbrainz_accepted_alias a
+					WHERE a.provider_id=? AND a.entity_kind=? AND a.old_mbid=?::uuid
+				)`, kind, mbid, sourceID, source.ProviderID, kind+"-lookup:"+mbid, identity,
+					sourceID, identity, kind, mbid, source.ProviderID, kind, mbid).Scan(ctx, &payload)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("reserve MusicBrainz card: read candidate proof: %w", err)
+				}
+				fresh = err == nil && musicbrainz.ValidateLookupPayload(kind, mbid, payload) == nil
+			}
 		}
 		if fresh {
 			return nil

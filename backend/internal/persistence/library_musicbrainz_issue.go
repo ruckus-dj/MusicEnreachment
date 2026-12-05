@@ -13,6 +13,9 @@ import (
 
 const libraryMusicBrainzConflictReason = `CASE
 	WHEN issue.merge_conflict_fetch_order=issue.fetch_order THEN COALESCE(issue.merge_conflict_reason,'')
+	WHEN issue.entity_kind='release' AND EXISTS (SELECT 1 ` + musicBrainzRetiredReleaseFrom + `
+		AND previous.provider_id=source.provider_id AND previous.provider_key=issue.replacement_mbid::text)
+		THEN 'target_manually_retired'
 	WHEN target.status='not_found' THEN 'replacement_target_not_found'
 	WHEN target.status='replacement_pending' OR target_alias.old_mbid IS NOT NULL THEN 'target_is_alias_or_cycle'
 	ELSE '' END`
@@ -27,6 +30,9 @@ const libraryMusicBrainzIssueSource = `FROM musicbrainz_lookup_issue issue
 	LEFT JOIN musicbrainz_accepted_alias target_alias ON target_alias.provider_id=source.provider_id
 		AND target_alias.entity_kind=issue.entity_kind AND target_alias.old_mbid=issue.replacement_mbid`
 
+const libraryMusicBrainzRematchAllowed = `(issue.entity_kind='release' AND (issue.status='not_found' OR
+	(issue.status='replacement_pending' AND (` + libraryMusicBrainzConflictReason + `) <> '')))`
+
 // readLibraryMusicBrainzIssue only reports observations for an exact, current
 // binding and the active provider configuration.
 func readLibraryMusicBrainzIssue(ctx context.Context, db bun.IDB, kind, mbid string) (*MusicBrainzLookupIssue, error) {
@@ -35,10 +41,10 @@ func readLibraryMusicBrainzIssue(ctx context.Context, db bun.IDB, kind, mbid str
 	}
 	issue := new(MusicBrainzLookupIssue)
 	err := db.NewRaw(`SELECT issue.status, COALESCE(issue.replacement_mbid::text, ''), issue.observed_at,
-		`+libraryMusicBrainzConflictReason+` `+libraryMusicBrainzIssueSource+`
+		`+libraryMusicBrainzConflictReason+`, `+libraryMusicBrainzRematchAllowed+` `+libraryMusicBrainzIssueSource+`
 		WHERE issue.entity_kind=? AND issue.mbid=?
 		ORDER BY issue.observed_at DESC, issue.provider_source_id LIMIT 1`, kind, mbid).
-		Scan(ctx, &issue.Status, &issue.ReplacementMBID, &issue.ObservedAt, &issue.ConflictReason)
+		Scan(ctx, &issue.Status, &issue.ReplacementMBID, &issue.ObservedAt, &issue.ConflictReason, &issue.CanRematch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

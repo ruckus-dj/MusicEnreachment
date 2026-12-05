@@ -30,7 +30,7 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 	const secondTrack = "ffffffff-ffff-4fff-8fff-ffffffffffff"
 
 	for _, conflict := range []bool{false, true} {
-		name := "same_native_positions"
+		name := "same_native_positions_uppercase_target"
 		if conflict {
 			name = "target_positions_swapped"
 		}
@@ -54,11 +54,15 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 				if key == target && conflict {
 					track1, track2 = track2, track1
 				}
+				wireID := key
+				if key == target && !conflict {
+					wireID = strings.ToUpper(key)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				fmt.Fprintf(w, `{"id":%q,"title":"MusicBrainz edition","media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[
 					{"id":%q,"position":1,"number":"1","title":"One","recording":{"id":%q,"title":"Shared"}},
 					{"id":%q,"position":2,"number":"2","title":"Two","recording":{"id":%q,"title":"Shared"}}
-				]}]}`, key, track1, recording, track2, recording)
+				]}]}`, wireID, track1, recording, track2, recording)
 			}))
 			defer server.Close()
 			registry := settings.New(persistence.NewSettingsRepository(db), nil)

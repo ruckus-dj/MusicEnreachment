@@ -16,7 +16,7 @@ import (
 	"github.com/uptrace/bun/migrate"
 )
 
-const initialSchemaMigration = "20261205160000"
+const initialSchemaMigration = "20261205170000"
 
 var currentMigrationNames = []string{initialSchemaMigration}
 

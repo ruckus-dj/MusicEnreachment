@@ -86,6 +86,7 @@ import {
   releaseOverviewCredits,
   releaseOverviewMedia,
 } from "./LibraryReleaseFacts";
+import { rematchOldMBID } from "./libraryReleaseRematchIdentity";
 import { libraryArtistRouteHref } from "./libraryRoute";
 import {
   musicBrainzIssueText,
@@ -101,6 +102,7 @@ import {
   ReleaseMetadataEditor,
   ScopedLibraryMetadataEditor,
 } from "./ReleaseMetadataEditor";
+import { useLibraryReleaseRematch } from "./useLibraryReleaseRematch";
 
 type PositionData = {
   metadata?: LibraryMetadataResponse;
@@ -569,6 +571,26 @@ export function LibraryReleaseScreen({
     },
     [],
   );
+
+  const rematch = useLibraryReleaseRematch({
+    releaseId,
+    oldMBID:
+      loadedReleaseID === releaseId
+        ? rematchOldMBID(release?.provider_links, release?.musicbrainz_issue)
+        : undefined,
+    website: musicBrainzBaseURL,
+    locale,
+    positions: release?.tracks ?? [],
+    onConfirmed: async () => {
+      const requestScope = scope.current;
+      setGenreContextGeneration((generation) => generation + 1);
+      const detail = await refreshReleaseDetail(requestScope);
+      if (!detail || !mounted.current || scope.current !== requestScope) return;
+      await Promise.all(
+        (detail.tracks ?? []).map((track) => refreshPosition(track.id)),
+      );
+    },
+  });
 
   useDataChangeSubscription(async (changes: readonly DataChange[]) => {
     if (!mounted.current) return;
@@ -1760,6 +1782,7 @@ export function LibraryReleaseScreen({
     currentRefresh && (musicBrainzRefresh.pending || musicBrainzRefresh.active);
   const issue = release.musicbrainz_issue;
   const providerRefresh: TrackProviderRefreshModel = {
+    rematch,
     issue:
       issue?.status === "not_found"
         ? text("musicBrainzNotFound")

@@ -263,6 +263,8 @@ func musicBrainzPendingTargetState(ctx context.Context, tx bun.Tx, sourceID uuid
 		EXISTS (SELECT 1 FROM musicbrainz_lookup_issue i
 			WHERE i.provider_source_id=s.id AND i.configuration_identity=? AND i.entity_kind=?
 				AND i.status='replacement_pending' AND i.replacement_mbid=?::uuid
+				AND (i.entity_kind<>'release' OR NOT EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+					AND previous.provider_id=s.provider_id AND previous.provider_key=i.mbid::text))
 				AND NOT EXISTS (SELECT 1 FROM provider_response_cache c
 					JOIN provider_source_entity e ON e.provider_source_id=c.provider_source_id AND e.provider_id=c.provider_id
 						AND e.entity_kind=i.entity_kind AND e.provider_key=i.replacement_mbid::text
@@ -271,8 +273,10 @@ func musicBrainzPendingTargetState(ctx context.Context, tx bun.Tx, sourceID uuid
 						AND c.accepted_configuration_identity=? AND e.last_successful_check_at >= i.observed_at)),
 		EXISTS (SELECT 1 FROM musicbrainz_accepted_alias a
 			WHERE a.provider_id=s.provider_id AND a.entity_kind=? AND a.old_mbid=?::uuid)
+		OR (?='release' AND EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+			AND previous.provider_id=s.provider_id AND previous.provider_key=?))
 		FROM provider_source s WHERE s.id=?`,
-		identity, kind, mbid, kind+"-lookup:"+mbid, identity, kind, mbid, sourceID).Scan(ctx, &pending, &aliased)
+		identity, kind, mbid, kind+"-lookup:"+mbid, identity, kind, mbid, kind, mbid, sourceID).Scan(ctx, &pending, &aliased)
 	if err != nil {
 		return false, false, fmt.Errorf("check MusicBrainz pending target: %w", err)
 	}
@@ -311,6 +315,8 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 		WHERE e.provider_source_id=? AND e.content_revision IS NOT NULL AND e.last_successful_check_at IS NOT NULL
 			AND e.entity_kind IN ('artist', 'release', 'recording')
 			AND e.provider_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+			AND (e.entity_kind<>'release' OR NOT EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+				AND previous.provider_id=e.provider_id AND previous.provider_key=e.provider_key))
 		UNION ALL
 		SELECT 'artist_discography', artist_mbid::text, last_verified_at,
 			'provider_artist_release_browse', 'artist-discography:' || artist_mbid::text
@@ -322,7 +328,10 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 			'provider_' || i.entity_kind || '_lookup',
 			i.entity_kind || '-lookup:' || i.replacement_mbid::text
 		FROM musicbrainz_lookup_issue i
+		JOIN provider_source source ON source.id=i.provider_source_id AND source.configuration_identity=i.configuration_identity
 		WHERE i.provider_source_id=? AND i.configuration_identity=? AND i.status='replacement_pending'
+			AND (i.entity_kind<>'release' OR NOT EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+				AND previous.provider_id=source.provider_id AND previous.provider_key IN (i.mbid::text,i.replacement_mbid::text)))
 			AND NOT EXISTS (
 				SELECT 1 FROM provider_response_cache response
 				JOIN provider_source_entity checked ON checked.provider_source_id=response.provider_source_id

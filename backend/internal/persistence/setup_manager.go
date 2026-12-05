@@ -62,10 +62,12 @@ type Operation struct {
 	// MusicBrainzReleaseBinding is transient admission authority for a local
 	// release refresh. It is validated under row locks before River insertion.
 	MusicBrainzReleaseBinding *MusicBrainzReleaseBinding `bun:"-"`
-	ProviderCacheKey          *string                    `bun:"provider_cache_key,nullzero"`
-	ProviderExplicitRefresh   bool                       `bun:"provider_explicit_refresh"`
-	ProviderDeliveryClaimedAt *time.Time                 `bun:"provider_delivery_claimed_at,nullzero"`
-	ProviderExecutionEpoch    int64                      `bun:"provider_execution_epoch"`
+	// RematchAdmission is transient authorization, never operation intent.
+	RematchAdmission          *LibraryReleaseRematchAdmission `bun:"-" json:"-"`
+	ProviderCacheKey          *string                         `bun:"provider_cache_key,nullzero"`
+	ProviderExplicitRefresh   bool                            `bun:"provider_explicit_refresh"`
+	ProviderDeliveryClaimedAt *time.Time                      `bun:"provider_delivery_claimed_at,nullzero"`
+	ProviderExecutionEpoch    int64                           `bun:"provider_execution_epoch"`
 	// TargetWorkID and TargetStep are both present only for a single-step
 	// operation; batch operations select their work items in the snapshot.
 	TargetWorkID      *uuid.UUID `bun:"target_work_id,type:uuid,nullzero"`
@@ -88,6 +90,11 @@ type Operation struct {
 type MusicBrainzReleaseBinding struct {
 	LocalReleaseID uuid.UUID
 	MBID           string
+}
+
+type LibraryReleaseRematchAdmission struct {
+	LocalReleaseID uuid.UUID
+	OldMBID        uuid.UUID
 }
 
 type SetupManagerRepository struct {

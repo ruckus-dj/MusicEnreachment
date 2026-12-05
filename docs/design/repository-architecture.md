@@ -150,8 +150,8 @@ hooks и mock-сценарии в `frontend/src/api/generated/`. Эта кома
 создаёт актуальную схему сразу, без переноса данных из дорелизных схем:
 
 ```text
-20261205160000_baseline.tx.up.sql
-20261205160000_baseline.tx.down.sql
+20261205170000_baseline.tx.up.sql
+20261205170000_baseline.tx.down.sql
 ```
 
 При запуске сервер вызывает `migrations.Apply`: проверяет историю Bun и

@@ -127,7 +127,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			WHERE e.provider_source_id=? AND e.provider_id=? AND e.entity_kind=? AND e.provider_key=?
 			  AND (e.entity_kind<>'release' OR e.complete) AND e.authority=3
 			  AND e.content_revision=? AND c.accepted_generation=?
-			  AND c.accepted_payload_sha256=? AND c.payload->>'id'=?
+			  AND c.accepted_payload_sha256=? AND lower(c.payload->>'id')=?
 			  AND c.accepted_configuration_identity=?
 			  AND e.raw_source=c.payload
 			  AND EXISTS (SELECT 1 FROM musicbrainz_lookup_issue redirect
@@ -147,6 +147,18 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		if !witness {
 			return fmt.Errorf("target witness is not current: %w", errMusicBrainzMergeStale)
+		}
+		if input.Kind == "release" {
+			var oldRetired, targetRetired bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+				AND previous.provider_id=? AND previous.provider_key=?), EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+				AND previous.provider_id=? AND previous.provider_key=?)`,
+				source.ProviderID, input.OldMBID, source.ProviderID, input.TargetMBID).Scan(ctx, &oldRetired, &targetRetired); err != nil {
+				return fmt.Errorf("check manually retired MusicBrainz release: %w", err)
+			}
+			if oldRetired || targetRetired {
+				return fmt.Errorf("release was manually retired: %w", errMusicBrainzMergeStale)
+			}
 		}
 		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM musicbrainz_accepted_alias
 			WHERE provider_id=? AND entity_kind=? AND old_mbid=?)`, source.ProviderID, input.Kind, input.TargetMBID).Scan(ctx, &valid); err != nil {

@@ -40,12 +40,14 @@ func (repository *ProviderCacheRepository) ReconcileMusicBrainzReplacements(
 			AND e.content_revision IS NOT NULL AND e.last_successful_check_at>=?
 			AND c.accepted_configuration_identity=i.configuration_identity
 			AND c.accepted_generation IS NOT NULL AND c.accepted_payload_sha256 IS NOT NULL
-			AND c.payload->>'id'=i.replacement_mbid::text AND e.raw_source=c.payload
+			AND lower(c.payload->>'id')=i.replacement_mbid::text AND e.raw_source=c.payload
 			AND e.last_successful_check_at>=i.observed_at
 			AND NOT EXISTS (
 				SELECT 1 FROM musicbrainz_accepted_alias accepted
 				WHERE accepted.provider_id=s.provider_id AND accepted.entity_kind=i.entity_kind AND accepted.old_mbid=i.mbid
 			)
+			AND (i.entity_kind<>'release' OR NOT EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
+				AND previous.provider_id=s.provider_id AND previous.provider_key IN (i.mbid::text,i.replacement_mbid::text)))
 			AND NOT EXISTS (
 				SELECT 1 FROM musicbrainz_lookup_issue blocked
 				WHERE blocked.provider_source_id=i.provider_source_id AND blocked.configuration_identity=i.configuration_identity

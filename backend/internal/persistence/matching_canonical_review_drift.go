@@ -33,7 +33,10 @@ const matchingCanonicalDriftPredicate = `EXISTS (
  LEFT JOIN provider_source_entity e ON d.entity_kind<>'artist_discography' AND e.provider_source_id=d.provider_source_id AND e.entity_kind=d.entity_kind AND e.provider_key=d.provider_key AND e.content_revision>0
  LEFT JOIN provider_artist_discography disc ON d.entity_kind='artist_discography' AND disc.provider_source_id=d.provider_source_id AND disc.configuration_identity=d.configuration_identity AND disc.artist_mbid=CASE WHEN d.entity_kind='artist_discography' AND d.provider_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN d.provider_key::uuid END AND disc.content_revision>0 AND disc.release_mbids IS NOT NULL AND disc.release_hints IS NOT NULL AND disc.last_verified_at IS NOT NULL
  WHERE d.group_id=h.group_id AND d.evaluation_revision=h.evaluation_revision
-	 AND (p.id IS NULL OR a.setting_name IS NULL OR EXISTS (SELECT 1 FROM musicbrainz_accepted_alias alias WHERE alias.provider_id=p.id AND alias.entity_kind=CASE WHEN d.entity_kind='artist_discography' THEN 'artist' ELSE d.entity_kind END AND alias.old_mbid::text=d.provider_key) OR (d.entity_kind='artist_discography' AND d.provider_key !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') OR d.observed_revision IS DISTINCT FROM CASE WHEN d.entity_kind='artist_discography' THEN disc.content_revision ELSE e.content_revision END)
+  AND (p.id IS NULL OR a.setting_name IS NULL OR EXISTS (SELECT 1 FROM musicbrainz_accepted_alias alias WHERE alias.provider_id=p.id AND alias.entity_kind=CASE WHEN d.entity_kind='artist_discography' THEN 'artist' ELSE d.entity_kind END AND alias.old_mbid::text=d.provider_key)
+		OR (d.entity_kind='release' AND EXISTS (SELECT 1 ` + musicBrainzRetiredReleaseFrom + `
+			AND previous.provider_id=p.id AND previous.provider_key=d.provider_key))
+		OR (d.entity_kind='artist_discography' AND d.provider_key !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') OR d.observed_revision IS DISTINCT FROM CASE WHEN d.entity_kind='artist_discography' THEN disc.content_revision ELSE e.content_revision END)
 )`
 
 // Threshold drift is meaningful only for recognizable automatic layouts with a

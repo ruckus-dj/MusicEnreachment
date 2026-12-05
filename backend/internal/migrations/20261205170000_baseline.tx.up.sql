@@ -11622,3 +11622,21 @@ CREATE TABLE public.musicbrainz_accepted_alias (
     CHECK (old_mbid <> target_mbid)
 );
 CREATE INDEX musicbrainz_accepted_alias_target_idx ON public.musicbrainz_accepted_alias (provider_id, entity_kind, target_mbid);
+
+-- Explicit user corrections are not provider aliases. The receipt is also a
+-- durable retirement witness for the withdrawn release key.
+CREATE TABLE public.musicbrainz_manual_release_receipt (
+    request_id uuid PRIMARY KEY,
+    provider_id uuid NOT NULL REFERENCES public.provider(id) ON DELETE CASCADE,
+    source_id uuid NOT NULL REFERENCES public.provider_source(id) ON DELETE CASCADE,
+    configuration_identity text NOT NULL CHECK (configuration_identity <> ''),
+    local_release_id uuid NOT NULL,
+    retired_mbid uuid NOT NULL,
+    target_mbid uuid NOT NULL,
+    preview_digest text NOT NULL CHECK (preview_digest ~ '^[0-9a-f]{64}$'),
+    intent jsonb NOT NULL CHECK (jsonb_typeof(intent) = 'object'),
+    confirmed_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (retired_mbid <> target_mbid)
+);
+CREATE INDEX musicbrainz_manual_release_receipt_retired_idx
+    ON public.musicbrainz_manual_release_receipt (provider_id, retired_mbid);

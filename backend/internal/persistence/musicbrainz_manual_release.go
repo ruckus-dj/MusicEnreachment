@@ -1,0 +1,458 @@
+package persistence
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+var ErrLibraryReleaseRematchConflict = errors.New("musicbrainz manual release rematch conflicts with the current state")
+var errMusicBrainzManualReleaseConflict = ErrLibraryReleaseRematchConflict
+
+type LibraryReleaseRematchAssignment struct {
+	PositionID    uuid.UUID `json:"position_id"`
+	TargetTrackID uuid.UUID `json:"target_track_id"`
+}
+
+type LibraryReleaseRematchIntent struct {
+	Source      AutomaticFallbackProviderSource
+	LocalID     uuid.UUID
+	OldMBID     uuid.UUID
+	TargetMBID  uuid.UUID
+	Assignments []LibraryReleaseRematchAssignment
+	FreshAfter  time.Time
+}
+
+type LibraryReleaseRematchConfirmation struct {
+	RequestID     uuid.UUID
+	PreviewDigest string
+}
+
+type LibraryReleaseRematchPosition struct {
+	PositionID              uuid.UUID  `json:"position_id" bun:"position_id"`
+	Medium                  int        `json:"medium" bun:"medium"`
+	Position                int        `json:"position" bun:"position"`
+	CompatibleTargetTrackID *uuid.UUID `json:"compatible_target_track_id,omitempty" bun:"-"`
+	OldReleaseID            *uuid.UUID `json:"-" bun:"old_release_id"`
+	OldRecordingKey         string     `json:"-" bun:"old_recording_key"`
+	LocalRecordingKey       string     `json:"-" bun:"local_recording_key"`
+	Shared                  bool       `json:"-" bun:"shared"`
+}
+
+type LibraryReleaseRematchTargetTrack struct {
+	TargetTrackID uuid.UUID `json:"target_track_id"`
+	Medium        int       `json:"medium"`
+	Position      int       `json:"position"`
+	RecordingMBID string    `json:"recording_mbid"`
+	TrackMBID     string    `json:"track_mbid"`
+}
+
+type LibraryReleaseRematchCandidate struct {
+	LocalID    uuid.UUID                          `json:"local_id"`
+	OldMBID    uuid.UUID                          `json:"old_mbid"`
+	TargetMBID uuid.UUID                          `json:"target_mbid"`
+	Positions  []LibraryReleaseRematchPosition    `json:"positions"`
+	Tracks     []LibraryReleaseRematchTargetTrack `json:"tracks"`
+}
+
+type musicBrainzManualReleaseInput struct {
+	Source                       AutomaticFallbackProviderSource
+	LocalID, OldMBID, TargetMBID uuid.UUID
+	Assignments                  map[uuid.UUID]uuid.UUID
+	FreshAfter                   time.Time
+}
+
+func manualReleaseInput(intent LibraryReleaseRematchIntent) (musicBrainzManualReleaseInput, error) {
+	input := musicBrainzManualReleaseInput{Source: intent.Source, LocalID: intent.LocalID, OldMBID: intent.OldMBID, TargetMBID: intent.TargetMBID, FreshAfter: intent.FreshAfter, Assignments: make(map[uuid.UUID]uuid.UUID, len(intent.Assignments))}
+	for _, assignment := range intent.Assignments {
+		if assignment.PositionID == uuid.Nil || assignment.TargetTrackID == uuid.Nil {
+			return input, ErrLibraryReleaseRematchConflict
+		}
+		if _, exists := input.Assignments[assignment.PositionID]; exists {
+			return input, ErrLibraryReleaseRematchConflict
+		}
+		input.Assignments[assignment.PositionID] = assignment.TargetTrackID
+	}
+	return input, nil
+}
+
+// AuthorizeLibraryReleaseRematch only admits recovery for the currently bound
+// release and its current configured source's unresolved direct lookup issue.
+func (repository *LibraryRepository) AuthorizeLibraryReleaseRematch(ctx context.Context, localReleaseID, oldMBID uuid.UUID) error {
+	return authorizeLibraryReleaseRematchTx(ctx, repository.db, localReleaseID, oldMBID, uuid.Nil, "")
+}
+
+const libraryMusicBrainzRematchBinding = ` JOIN provider_release old ON old.provider_id=source.provider_id AND old.provider_key=issue.mbid::text
+	JOIN provider_local_release b ON (b.provider_id,b.provider_release_id)=(old.provider_id,old.id)`
+
+// Authorize again inside the durable admission transaction when an exact
+// source is captured. That caller holds the configured source write fence.
+func authorizeLibraryReleaseRematchTx(ctx context.Context, db bun.IDB, localReleaseID, oldMBID, sourceID uuid.UUID, configurationIdentity string) error {
+	var exists bool
+	err := db.NewRaw(`SELECT EXISTS (SELECT 1 `+libraryMusicBrainzIssueSource+libraryMusicBrainzRematchBinding+`
+		WHERE b.local_release_id=? AND issue.mbid=? AND (NOT ? OR (source.id=? AND issue.configuration_identity=?))
+		AND `+libraryMusicBrainzRematchAllowed+`)`, localReleaseID, oldMBID, sourceID != uuid.Nil, sourceID, configurationIdentity).Scan(ctx, &exists)
+	if err != nil {
+		return fmt.Errorf("authorize manual release rematch: %w", err)
+	}
+	if !exists {
+		return ErrLibraryReleaseNotFound
+	}
+	return nil
+}
+
+func (repository *LibraryRepository) PreviewLibraryReleaseRematch(ctx context.Context, intent LibraryReleaseRematchIntent) (string, error) {
+	input, err := manualReleaseInput(intent)
+	if err != nil {
+		return "", err
+	}
+	return repository.previewMusicBrainzManualRelease(ctx, input)
+}
+
+func (repository *LibraryRepository) ConfirmLibraryReleaseRematch(ctx context.Context, intent LibraryReleaseRematchIntent, confirmation LibraryReleaseRematchConfirmation) error {
+	input, err := manualReleaseInput(intent)
+	if err != nil {
+		return err
+	}
+	return repository.confirmMusicBrainzManualRelease(ctx, confirmation.RequestID, input, confirmation.PreviewDigest)
+}
+
+// ReadLibraryReleaseRematchCandidate returns only tracks proven by the exact
+// accepted target response. Reading the candidate does not change bindings.
+func (repository *LibraryRepository) ReadLibraryReleaseRematchCandidate(ctx context.Context, intent LibraryReleaseRematchIntent) (LibraryReleaseRematchCandidate, error) {
+	input, err := manualReleaseInput(intent)
+	if err != nil {
+		return LibraryReleaseRematchCandidate{}, err
+	}
+	input.Assignments = nil
+	result := LibraryReleaseRematchCandidate{LocalID: input.LocalID, OldMBID: input.OldMBID, TargetMBID: input.TargetMBID}
+	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		state, err := lockMusicBrainzManualReleaseScope(ctx, tx, input)
+		if err != nil {
+			return err
+		}
+		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state)
+		if err != nil {
+			return err
+		}
+		if err := tx.NewRaw(`SELECT p.id AS position_id,p.medium,p.position,
+			old_track.release_id AS old_release_id,
+			COALESCE(old_recording.provider_key,'') AS old_recording_key,
+			COALESCE(local_recording.provider_key,'') AS local_recording_key,
+			EXISTS (SELECT 1 FROM release_track other WHERE other.track_id=p.track_id AND other.id<>p.id) AS shared
+			FROM release_track p
+			LEFT JOIN provider_local_track b ON b.provider_id=? AND b.local_track_id=p.track_id
+			LEFT JOIN provider_release_track old_track ON (old_track.provider_id,old_track.id)=(b.provider_id,b.provider_track_id)
+			LEFT JOIN provider_recording old_recording ON (old_recording.provider_id,old_recording.id)=(old_track.provider_id,old_track.recording_id)
+			LEFT JOIN provider_local_recording r ON r.provider_id=? AND r.local_recording_id=p.recording_id
+			LEFT JOIN provider_recording local_recording ON (local_recording.provider_id,local_recording.id)=(r.provider_id,r.provider_recording_id)
+			WHERE p.release_id=? ORDER BY p.medium,p.position,p.id`, input.Source.ProviderID, input.Source.ProviderID, input.LocalID).Scan(ctx, &result.Positions); err != nil {
+			return err
+		}
+		tracks, err := readMusicBrainzReleaseMergeTracks(ctx, tx, input.Source.ID, input.Source.ProviderID, state.TargetProviderID, input.TargetMBID.String())
+		if err != nil {
+			return err
+		}
+		if len(tracks) == 0 || len(result.Positions) == 0 {
+			return ErrLibraryReleaseRematchConflict
+		}
+		for slot, track := range tracks {
+			result.Tracks = append(result.Tracks, LibraryReleaseRematchTargetTrack{TargetTrackID: track.TrackID, Medium: slot[0], Position: slot[1], RecordingMBID: track.RecordingKey, TrackMBID: track.NativeKey})
+		}
+		for i := range result.Positions {
+			position := &result.Positions[i]
+			track, exists := tracks[[2]int{position.Medium, position.Position}]
+			if !exists || position.Shared || position.OldReleaseID == nil || *position.OldReleaseID != state.OldProviderID {
+				continue
+			}
+			equal, err := musicBrainzMergedRecordingKeysEqual(ctx, tx, input.Source.ProviderID, position.OldRecordingKey, position.LocalRecordingKey, track.RecordingKey)
+			if err != nil {
+				return err
+			}
+			if !equal {
+				continue
+			}
+			var occupied bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_local_track WHERE provider_id=? AND provider_track_id=?)`, input.Source.ProviderID, track.TrackID).Scan(ctx, &occupied); err != nil {
+				return err
+			}
+			if !occupied {
+				id := track.TrackID
+				position.CompatibleTargetTrackID = &id
+			}
+		}
+		sort.Slice(result.Tracks, func(i, j int) bool {
+			if result.Tracks[i].Medium != result.Tracks[j].Medium {
+				return result.Tracks[i].Medium < result.Tracks[j].Medium
+			}
+			return result.Tracks[i].Position < result.Tracks[j].Position
+		})
+		return nil
+	})
+	return result, err
+}
+
+type musicBrainzManualReleaseState struct {
+	SourceID         uuid.UUID
+	Configuration    string
+	OutputEpoch      uuid.UUID
+	IssueFetchOrder  int64
+	LocalID          uuid.UUID
+	OldProviderID    uuid.UUID
+	TargetProviderID uuid.UUID
+	TargetRevision   int64
+	TargetGeneration int64
+	TargetSHA256     []byte
+	Tracks           []musicBrainzManualReleaseTrackPlan
+}
+
+// previewMusicBrainzManualRelease is intentionally not exposed yet. The
+// caller needs an independent target-acquisition API and exact candidate rows.
+func (repository *LibraryRepository) previewMusicBrainzManualRelease(ctx context.Context, input musicBrainzManualReleaseInput) (string, error) {
+	if len(input.Assignments) == 0 {
+		return "", ErrLibraryReleaseRematchConflict
+	}
+	var digest string
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		state, err := lockMusicBrainzManualReleaseScope(ctx, tx, input)
+		if err != nil {
+			return err
+		}
+		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state)
+		if err != nil {
+			return err
+		}
+		digest, err = musicBrainzManualReleaseDigest(state)
+		return err
+	})
+	return digest, err
+}
+
+func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
+	ctx context.Context, requestID uuid.UUID, input musicBrainzManualReleaseInput, previewDigest string,
+) error {
+	if requestID == uuid.Nil || len(previewDigest) != 64 {
+		return errMusicBrainzManualReleaseConflict
+	}
+	intent, err := json.Marshal(struct {
+		ProviderID  uuid.UUID
+		LocalID     uuid.UUID
+		OldMBID     uuid.UUID
+		TargetMBID  uuid.UUID
+		Assignments map[uuid.UUID]uuid.UUID
+	}{input.Source.ProviderID, input.LocalID, input.OldMBID, input.TargetMBID, input.Assignments})
+	if err != nil {
+		return fmt.Errorf("encode musicbrainz manual release rematch intent: %w", err)
+	}
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		replayed, err := readMusicBrainzManualReleaseReplay(ctx, tx, requestID, previewDigest, intent)
+		if err != nil || replayed {
+			return err
+		}
+		state, err := lockMusicBrainzManualReleaseScope(ctx, tx, input)
+		if err != nil {
+			return err
+		}
+		replayed, err = readMusicBrainzManualReleaseReplay(ctx, tx, requestID, previewDigest, intent)
+		if err != nil || replayed {
+			return err
+		}
+		state, err = readMusicBrainzManualReleaseState(ctx, tx, input, state)
+		if err != nil {
+			return err
+		}
+		actual, err := musicBrainzManualReleaseDigest(state)
+		if err != nil {
+			return err
+		}
+		if actual != previewDigest {
+			return errMusicBrainzManualReleaseConflict
+		}
+		if err := applyMusicBrainzManualReleaseBindings(ctx, tx, input.Source.ProviderID, state); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO musicbrainz_manual_release_receipt
+			(request_id,provider_id,source_id,configuration_identity,local_release_id,retired_mbid,target_mbid,preview_digest,intent)
+			VALUES (?,?,?,?,?,?,?,?,?::jsonb)`, requestID, input.Source.ProviderID, input.Source.ID, state.Configuration,
+			input.LocalID, input.OldMBID, input.TargetMBID, previewDigest, string(intent)); err != nil {
+			return fmt.Errorf("save musicbrainz manual release rematch receipt: %w", err)
+		}
+		return notifyMusicBrainzLookupIssueChange(ctx, tx, input.Source.ProviderID, "release", input.TargetMBID.String())
+	})
+}
+
+func readMusicBrainzManualReleaseReplay(ctx context.Context, tx bun.Tx, id uuid.UUID, digest string, intent []byte) (bool, error) {
+	var same bool
+	err := tx.NewRaw(`SELECT (preview_digest=? AND intent=?::jsonb)
+		FROM musicbrainz_manual_release_receipt WHERE request_id=?`, digest, string(intent), id).Scan(ctx, &same)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read musicbrainz manual release rematch receipt: %w", err)
+	}
+	if !same {
+		return false, errMusicBrainzManualReleaseConflict
+	}
+	return true, nil
+}
+
+func lockMusicBrainzManualReleaseScope(
+	ctx context.Context, tx bun.Tx, input musicBrainzManualReleaseInput,
+) (musicBrainzManualReleaseState, error) {
+	var state musicBrainzManualReleaseState
+	if input.LocalID == uuid.Nil || input.OldMBID == uuid.Nil || input.TargetMBID == uuid.Nil ||
+		input.OldMBID == input.TargetMBID || input.FreshAfter.IsZero() {
+		return state, errMusicBrainzManualReleaseConflict
+	}
+	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+		return state, err
+	}
+	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		return state, err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+		return state, err
+	}
+	source := input.Source
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?),hashtext(?))`,
+		"musicbrainz-merge", source.ProviderID.String()); err != nil {
+		return state, err
+	}
+	err := tx.NewRaw(`SELECT s.id FROM provider_source s JOIN provider p ON p.id=s.provider_id
+		JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
+		WHERE s.id=? AND s.provider_id=? AND p.code='musicbrainz' AND s.endpoint=? AND s.configuration_identity=?
+		FOR UPDATE OF s`, source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &state.SourceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return state, errMusicBrainzManualReleaseConflict
+	}
+	if err != nil {
+		return state, fmt.Errorf("lock source for manual musicbrainz release rematch: %w", err)
+	}
+	state.Configuration, state.LocalID = source.ConfigurationIdentity, input.LocalID
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).
+		Scan(ctx, &state.OutputEpoch); err != nil {
+		return state, fmt.Errorf("lock publication namespace for manual musicbrainz release rematch: %w", err)
+	}
+	return state, nil
+}
+
+func readMusicBrainzManualReleaseState(ctx context.Context, tx bun.Tx, input musicBrainzManualReleaseInput,
+	state musicBrainzManualReleaseState,
+) (musicBrainzManualReleaseState, error) {
+	source := input.Source
+	err := tx.NewRaw(`SELECT old.id,issue.fetch_order `+libraryMusicBrainzIssueSource+libraryMusicBrainzRematchBinding+`
+		WHERE source.id=? AND issue.configuration_identity=? AND issue.mbid=?
+			AND b.provider_id=? AND b.local_release_id=? AND `+libraryMusicBrainzRematchAllowed+`
+		FOR UPDATE OF b`, source.ID, source.ConfigurationIdentity, input.OldMBID,
+		source.ProviderID, input.LocalID).Scan(ctx, &state.OldProviderID, &state.IssueFetchOrder)
+	if errors.Is(err, sql.ErrNoRows) {
+		return state, errMusicBrainzManualReleaseConflict
+	}
+	if err != nil {
+		return state, fmt.Errorf("read incumbent for manual musicbrainz release rematch: %w", err)
+	}
+	err = tx.NewRaw(`SELECT p.id,e.content_revision,c.accepted_generation,c.accepted_payload_sha256
+		FROM provider_release p
+		JOIN provider_source_entity e ON e.provider_source_id=? AND e.provider_id=p.provider_id
+			AND e.entity_kind='release' AND e.provider_key=p.provider_key
+		JOIN provider_response_cache c ON c.provider_source_id=e.provider_source_id AND c.provider_id=p.provider_id
+			AND c.cache_key='release-lookup:' || p.provider_key
+		WHERE p.provider_id=? AND p.provider_key=? AND e.complete AND e.authority=3
+			AND e.content_revision IS NOT NULL AND e.last_successful_check_at>=?
+			AND c.accepted_generation IS NOT NULL AND c.accepted_payload_sha256 IS NOT NULL
+			AND c.accepted_configuration_identity=? AND lower(c.payload->>'id')=p.provider_key AND e.raw_source=c.payload
+			AND NOT EXISTS (SELECT 1 FROM provider_local_release bound WHERE bound.provider_id=p.provider_id AND bound.provider_release_id=p.id)
+			AND NOT EXISTS (SELECT 1 FROM musicbrainz_accepted_alias a WHERE a.provider_id=p.provider_id AND a.entity_kind='release' AND a.old_mbid=?::uuid)
+			AND NOT EXISTS (SELECT 1 FROM musicbrainz_lookup_issue issue
+				WHERE issue.provider_source_id=e.provider_source_id AND issue.configuration_identity=c.accepted_configuration_identity
+					AND issue.entity_kind='release' AND issue.mbid=?::uuid)`,
+		source.ID, source.ProviderID, input.TargetMBID.String(), input.FreshAfter, source.ConfigurationIdentity,
+		input.TargetMBID, input.TargetMBID).Scan(ctx, &state.TargetProviderID, &state.TargetRevision, &state.TargetGeneration, &state.TargetSHA256)
+	if errors.Is(err, sql.ErrNoRows) {
+		return state, errMusicBrainzManualReleaseConflict
+	}
+	if err != nil {
+		return state, fmt.Errorf("read target for manual musicbrainz release rematch: %w", err)
+	}
+	var blocked bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM release_track p WHERE p.release_id=? AND (
+			EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=p.id)
+			OR EXISTS (SELECT 1 FROM matching_local_recheck_publication r
+				WHERE (r.position_id=p.id OR r.predecessor_position_id=p.id) AND r.committed_at IS NULL)
+			OR EXISTS (SELECT 1 FROM track_source src
+				JOIN matching_local_recheck_source held ON held.media_variant_id=src.media_variant_id
+				WHERE src.track_id=p.track_id)
+		)
+	)`, input.LocalID).Scan(ctx, &blocked); err != nil {
+		return state, fmt.Errorf("check retained publication authority for manual musicbrainz release rematch: %w", err)
+	}
+	if blocked {
+		return state, errMusicBrainzManualReleaseConflict
+	}
+
+	if input.Assignments == nil {
+		return state, nil
+	}
+	tracks, reason, err := planMusicBrainzManualReleaseTracks(ctx, tx, source.ID, source.ProviderID,
+		state.OldProviderID, state.TargetProviderID, state.LocalID, input.TargetMBID.String(), input.Assignments)
+	if err != nil {
+		return state, err
+	}
+	if reason != "" {
+		return state, fmt.Errorf("%s: %w", reason, errMusicBrainzManualReleaseConflict)
+	}
+	state.Tracks = tracks
+	return state, nil
+}
+
+func musicBrainzManualReleaseDigest(state musicBrainzManualReleaseState) (string, error) {
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return "", fmt.Errorf("encode musicbrainz manual rematch witness: %w", err)
+	}
+	hash := sha256.Sum256(raw)
+	return hex.EncodeToString(hash[:]), nil
+}
+
+// applyMusicBrainzManualReleaseBindings is only part of confirmation. The
+// caller must compare the freshly planned digest, then persist an immutable
+// request receipt in this transaction. It does not update local music data.
+func applyMusicBrainzManualReleaseBindings(ctx context.Context, tx bun.Tx, providerID uuid.UUID, state musicBrainzManualReleaseState) error {
+	for _, track := range state.Tracks {
+		if track.OldTrackID == nil {
+			return errMusicBrainzManualReleaseConflict
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE provider_local_track
+			SET provider_track_id=?, method='manual', policy_version=NULL
+			WHERE provider_id=? AND provider_track_id=? AND local_track_id=?`,
+			track.TargetTrackID, providerID, *track.OldTrackID, track.LocalTrackID)
+		if err != nil {
+			return fmt.Errorf("move explicit musicbrainz track binding: %w", err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return errors.Join(err, errMusicBrainzManualReleaseConflict)
+		}
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE provider_local_release
+		SET provider_release_id=?, method='manual', policy_version=NULL
+		WHERE provider_id=? AND provider_release_id=? AND local_release_id=?`,
+		state.TargetProviderID, providerID, state.OldProviderID, state.LocalID)
+	if err != nil {
+		return fmt.Errorf("move explicit musicbrainz release binding: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.Join(err, errMusicBrainzManualReleaseConflict)
+	}
+	return nil
+}

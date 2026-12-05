@@ -42,6 +42,7 @@ import type {
   GenreCatalogSearchBody,
   GenreCatalogStatus,
   GetLibraryFirstPublicationPreviewParams,
+  GetLibraryReleaseRematchCandidateParams,
   IncomingGroupCountOutputBody,
   IncomingGroupReturnAutomaticResult,
   IncomingGroupingEditBody,
@@ -85,6 +86,11 @@ import type {
   LibraryReleaseGroupEditionsResponse,
   LibraryReleaseMetadataGetResponse,
   LibraryReleasePage,
+  LibraryReleaseRematchCandidate,
+  LibraryReleaseRematchChange,
+  LibraryReleaseRematchConfirmInputBody,
+  LibraryReleaseRematchPreviewOutputBody,
+  LibraryReleaseRematchSelection,
   LibrarySelectionResolveInputBody,
   LibrarySelectionResponse,
   LibraryTagComparisonResponse,
@@ -6643,6 +6649,593 @@ export const useRefreshLibraryReleaseMusicbrainz = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getRefreshLibraryReleaseMusicbrainzMutationOptions(options), queryClient);
+    }
+
+export type getLibraryReleaseRematchCandidateResponse200 = {
+  data: LibraryReleaseRematchCandidate
+  status: 200
+}
+
+export type getLibraryReleaseRematchCandidateResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getLibraryReleaseRematchCandidateResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getLibraryReleaseRematchCandidateResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type getLibraryReleaseRematchCandidateResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getLibraryReleaseRematchCandidateResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getLibraryReleaseRematchCandidateResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getLibraryReleaseRematchCandidateResponseSuccess = (getLibraryReleaseRematchCandidateResponse200) & {
+  headers: Headers;
+};
+export type getLibraryReleaseRematchCandidateResponseError = (getLibraryReleaseRematchCandidateResponse400 | getLibraryReleaseRematchCandidateResponse404 | getLibraryReleaseRematchCandidateResponse409 | getLibraryReleaseRematchCandidateResponse422 | getLibraryReleaseRematchCandidateResponse500 | getLibraryReleaseRematchCandidateResponse503) & {
+  headers: Headers;
+};
+
+export type getLibraryReleaseRematchCandidateResponse = (getLibraryReleaseRematchCandidateResponseSuccess | getLibraryReleaseRematchCandidateResponseError)
+
+export const getGetLibraryReleaseRematchCandidateUrl = (releaseId: string,
+    params: GetLibraryReleaseRematchCandidateParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/library/releases/${releaseId}/musicbrainz-rematch/candidate?${stringifiedParams}` : `/api/library/releases/${releaseId}/musicbrainz-rematch/candidate`
+}
+
+/**
+ * @summary Read a verified MusicBrainz edition and exact local positions
+ */
+export const getLibraryReleaseRematchCandidate = async (releaseId: string,
+    params: GetLibraryReleaseRematchCandidateParams, options?: RequestInit): Promise<getLibraryReleaseRematchCandidateResponse> => {
+
+  const res = await fetch(getGetLibraryReleaseRematchCandidateUrl(releaseId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getLibraryReleaseRematchCandidateResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getLibraryReleaseRematchCandidateResponse
+}
+
+
+
+
+
+export const getGetLibraryReleaseRematchCandidateQueryKey = (releaseId: string,
+    params?: GetLibraryReleaseRematchCandidateParams,) => {
+    return [
+    `/api/library/releases/${releaseId}/musicbrainz-rematch/candidate`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getGetLibraryReleaseRematchCandidateQueryOptions = <TData = Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError = ErrorModel>(releaseId: string,
+    params: GetLibraryReleaseRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetLibraryReleaseRematchCandidateQueryKey(releaseId,params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>> = ({ signal }) => getLibraryReleaseRematchCandidate(releaseId,params, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetLibraryReleaseRematchCandidateQueryResult = NonNullable<Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>>
+export type GetLibraryReleaseRematchCandidateQueryError = ErrorModel
+
+
+export function useGetLibraryReleaseRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError = ErrorModel>(
+ releaseId: string,
+    params: GetLibraryReleaseRematchCandidateParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>,
+          TError,
+          Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetLibraryReleaseRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError = ErrorModel>(
+ releaseId: string,
+    params: GetLibraryReleaseRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>,
+          TError,
+          Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetLibraryReleaseRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError = ErrorModel>(
+ releaseId: string,
+    params: GetLibraryReleaseRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read a verified MusicBrainz edition and exact local positions
+ */
+
+export function useGetLibraryReleaseRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError = ErrorModel>(
+ releaseId: string,
+    params: GetLibraryReleaseRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryReleaseRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetLibraryReleaseRematchCandidateQueryOptions(releaseId,params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type confirmLibraryReleaseRematchResponse204 = {
+  data: void
+  status: 204
+}
+
+export type confirmLibraryReleaseRematchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type confirmLibraryReleaseRematchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type confirmLibraryReleaseRematchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type confirmLibraryReleaseRematchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type confirmLibraryReleaseRematchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type confirmLibraryReleaseRematchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type confirmLibraryReleaseRematchResponseSuccess = (confirmLibraryReleaseRematchResponse204) & {
+  headers: Headers;
+};
+export type confirmLibraryReleaseRematchResponseError = (confirmLibraryReleaseRematchResponse400 | confirmLibraryReleaseRematchResponse404 | confirmLibraryReleaseRematchResponse409 | confirmLibraryReleaseRematchResponse422 | confirmLibraryReleaseRematchResponse500 | confirmLibraryReleaseRematchResponse503) & {
+  headers: Headers;
+};
+
+export type confirmLibraryReleaseRematchResponse = (confirmLibraryReleaseRematchResponseSuccess | confirmLibraryReleaseRematchResponseError)
+
+export const getConfirmLibraryReleaseRematchUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/musicbrainz-rematch/confirm`
+}
+
+/**
+ * @summary Confirm an exact MusicBrainz release rematch preview
+ */
+export const confirmLibraryReleaseRematch = async (releaseId: string,
+    libraryReleaseRematchConfirmInputBody: NonReadonly<LibraryReleaseRematchConfirmInputBody>, options?: RequestInit): Promise<confirmLibraryReleaseRematchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getConfirmLibraryReleaseRematchUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(libraryReleaseRematchConfirmInputBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmLibraryReleaseRematchResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as confirmLibraryReleaseRematchResponse
+}
+
+
+
+
+
+export const getConfirmLibraryReleaseRematchMutationKey = () => ['confirmLibraryReleaseRematch'] as const;
+
+export const getConfirmLibraryReleaseRematchMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmLibraryReleaseRematch>>, TError,ConfirmLibraryReleaseRematchMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof confirmLibraryReleaseRematch>>, TError,ConfirmLibraryReleaseRematchMutationVariables, TContext> => {
+
+const mutationKey = getConfirmLibraryReleaseRematchMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof confirmLibraryReleaseRematch>>, ConfirmLibraryReleaseRematchMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  confirmLibraryReleaseRematch(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ConfirmLibraryReleaseRematchMutationResult = NonNullable<Awaited<ReturnType<typeof confirmLibraryReleaseRematch>>>
+    export type ConfirmLibraryReleaseRematchMutationBody = NonReadonly<LibraryReleaseRematchConfirmInputBody>
+    export type ConfirmLibraryReleaseRematchMutationError = ErrorModel
+    export type ConfirmLibraryReleaseRematchMutationVariables = {releaseId: string;data: NonReadonly<LibraryReleaseRematchConfirmInputBody>}
+
+    /**
+ * @summary Confirm an exact MusicBrainz release rematch preview
+ */
+export const useConfirmLibraryReleaseRematch = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmLibraryReleaseRematch>>, TError,ConfirmLibraryReleaseRematchMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof confirmLibraryReleaseRematch>>,
+        TError,
+        ConfirmLibraryReleaseRematchMutationVariables,
+        TContext
+      > => {
+      return useMutation(getConfirmLibraryReleaseRematchMutationOptions(options), queryClient);
+    }
+
+export type startLibraryReleaseRematchLookupResponse202 = {
+  data: OperationResponse
+  status: 202
+}
+
+export type startLibraryReleaseRematchLookupResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type startLibraryReleaseRematchLookupResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type startLibraryReleaseRematchLookupResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type startLibraryReleaseRematchLookupResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type startLibraryReleaseRematchLookupResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type startLibraryReleaseRematchLookupResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type startLibraryReleaseRematchLookupResponseSuccess = (startLibraryReleaseRematchLookupResponse202) & {
+  headers: Headers;
+};
+export type startLibraryReleaseRematchLookupResponseError = (startLibraryReleaseRematchLookupResponse400 | startLibraryReleaseRematchLookupResponse404 | startLibraryReleaseRematchLookupResponse409 | startLibraryReleaseRematchLookupResponse422 | startLibraryReleaseRematchLookupResponse500 | startLibraryReleaseRematchLookupResponse503) & {
+  headers: Headers;
+};
+
+export type startLibraryReleaseRematchLookupResponse = (startLibraryReleaseRematchLookupResponseSuccess | startLibraryReleaseRematchLookupResponseError)
+
+export const getStartLibraryReleaseRematchLookupUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/musicbrainz-rematch/lookup`
+}
+
+/**
+ * @summary Look up a proposed MusicBrainz edition for manual rematching
+ */
+export const startLibraryReleaseRematchLookup = async (releaseId: string,
+    libraryReleaseRematchSelection: NonReadonly<LibraryReleaseRematchSelection>, options?: RequestInit): Promise<startLibraryReleaseRematchLookupResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getStartLibraryReleaseRematchLookupUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(libraryReleaseRematchSelection)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: startLibraryReleaseRematchLookupResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as startLibraryReleaseRematchLookupResponse
+}
+
+
+
+
+
+export const getStartLibraryReleaseRematchLookupMutationKey = () => ['startLibraryReleaseRematchLookup'] as const;
+
+export const getStartLibraryReleaseRematchLookupMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof startLibraryReleaseRematchLookup>>, TError,StartLibraryReleaseRematchLookupMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof startLibraryReleaseRematchLookup>>, TError,StartLibraryReleaseRematchLookupMutationVariables, TContext> => {
+
+const mutationKey = getStartLibraryReleaseRematchLookupMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof startLibraryReleaseRematchLookup>>, StartLibraryReleaseRematchLookupMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  startLibraryReleaseRematchLookup(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type StartLibraryReleaseRematchLookupMutationResult = NonNullable<Awaited<ReturnType<typeof startLibraryReleaseRematchLookup>>>
+    export type StartLibraryReleaseRematchLookupMutationBody = NonReadonly<LibraryReleaseRematchSelection>
+    export type StartLibraryReleaseRematchLookupMutationError = ErrorModel
+    export type StartLibraryReleaseRematchLookupMutationVariables = {releaseId: string;data: NonReadonly<LibraryReleaseRematchSelection>}
+
+    /**
+ * @summary Look up a proposed MusicBrainz edition for manual rematching
+ */
+export const useStartLibraryReleaseRematchLookup = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof startLibraryReleaseRematchLookup>>, TError,StartLibraryReleaseRematchLookupMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof startLibraryReleaseRematchLookup>>,
+        TError,
+        StartLibraryReleaseRematchLookupMutationVariables,
+        TContext
+      > => {
+      return useMutation(getStartLibraryReleaseRematchLookupMutationOptions(options), queryClient);
+    }
+
+export type previewLibraryReleaseRematchResponse200 = {
+  data: LibraryReleaseRematchPreviewOutputBody
+  status: 200
+}
+
+export type previewLibraryReleaseRematchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type previewLibraryReleaseRematchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type previewLibraryReleaseRematchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type previewLibraryReleaseRematchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type previewLibraryReleaseRematchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type previewLibraryReleaseRematchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type previewLibraryReleaseRematchResponseSuccess = (previewLibraryReleaseRematchResponse200) & {
+  headers: Headers;
+};
+export type previewLibraryReleaseRematchResponseError = (previewLibraryReleaseRematchResponse400 | previewLibraryReleaseRematchResponse404 | previewLibraryReleaseRematchResponse409 | previewLibraryReleaseRematchResponse422 | previewLibraryReleaseRematchResponse500 | previewLibraryReleaseRematchResponse503) & {
+  headers: Headers;
+};
+
+export type previewLibraryReleaseRematchResponse = (previewLibraryReleaseRematchResponseSuccess | previewLibraryReleaseRematchResponseError)
+
+export const getPreviewLibraryReleaseRematchUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/musicbrainz-rematch/preview`
+}
+
+/**
+ * @summary Preview explicit MusicBrainz release position assignments
+ */
+export const previewLibraryReleaseRematch = async (releaseId: string,
+    libraryReleaseRematchChange: NonReadonly<LibraryReleaseRematchChange>, options?: RequestInit): Promise<previewLibraryReleaseRematchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getPreviewLibraryReleaseRematchUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(libraryReleaseRematchChange)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: previewLibraryReleaseRematchResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as previewLibraryReleaseRematchResponse
+}
+
+
+
+
+
+export const getPreviewLibraryReleaseRematchMutationKey = () => ['previewLibraryReleaseRematch'] as const;
+
+export const getPreviewLibraryReleaseRematchMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewLibraryReleaseRematch>>, TError,PreviewLibraryReleaseRematchMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof previewLibraryReleaseRematch>>, TError,PreviewLibraryReleaseRematchMutationVariables, TContext> => {
+
+const mutationKey = getPreviewLibraryReleaseRematchMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof previewLibraryReleaseRematch>>, PreviewLibraryReleaseRematchMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  previewLibraryReleaseRematch(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PreviewLibraryReleaseRematchMutationResult = NonNullable<Awaited<ReturnType<typeof previewLibraryReleaseRematch>>>
+    export type PreviewLibraryReleaseRematchMutationBody = NonReadonly<LibraryReleaseRematchChange>
+    export type PreviewLibraryReleaseRematchMutationError = ErrorModel
+    export type PreviewLibraryReleaseRematchMutationVariables = {releaseId: string;data: NonReadonly<LibraryReleaseRematchChange>}
+
+    /**
+ * @summary Preview explicit MusicBrainz release position assignments
+ */
+export const usePreviewLibraryReleaseRematch = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewLibraryReleaseRematch>>, TError,PreviewLibraryReleaseRematchMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof previewLibraryReleaseRematch>>,
+        TError,
+        PreviewLibraryReleaseRematchMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPreviewLibraryReleaseRematchMutationOptions(options), queryClient);
     }
 
 export type previewLibraryPublicationDeletionResponse200 = {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,5 +171,139 @@ func TestManualReleaseAcquisitionAndTTLDoNotReuseOrdinaryWork(t *testing.T) {
 	deliver(forced)
 	if requests.Load() != 4 {
 		t.Fatalf("explicit ordinary lookup did not fetch fresh release: %d", requests.Load())
+	}
+}
+
+func TestRematchCandidateWorkerAcquiresExactRelease(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	id := uuid.New()
+	var requests, status atomic.Int32
+	status.Store(http.StatusOK)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path != "/ws/2/release/"+id.String() {
+			t.Errorf("unexpected request: %s", r.URL)
+		}
+		if status.Load() != http.StatusOK {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":%q,"title":"Fixture","media":[]}`, id)
+	}))
+	defer server.Close()
+	repo := persistence.NewSetupManagerRepository(db)
+	cache := persistence.NewProviderCacheRepository(db)
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	scope, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localID, oldMBID, oldReleaseID, artistID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		for _, step := range []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO local_artist(id,name) VALUES (?,'Artist')`, []any{artistID}},
+			{`INSERT INTO local_release(id,title) VALUES (?,'Old')`, []any{localID}},
+			{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase) VALUES (?,0,?,'Artist','')`, []any{localID, artistID}},
+			{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Old')`, []any{oldReleaseID, scope.ProviderID, oldMBID.String()}},
+			{`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, []any{scope.ProviderID, oldReleaseID, localID}},
+			{`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,'release',?,'not_found',now(),1,1)`, []any{scope.ID, scope.ConfigurationIdentity, oldMBID}},
+		} {
+			if _, err := tx.ExecContext(ctx, step.query, step.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, NewProviderFetchWorker(fetch, nil))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	fetch.WithDurableOperations(repo, client)
+	worker := NewProviderFetchWorker(fetch, service.NewOperationsWithRiver(repo, client))
+	ordinary, err := fetch.StartProviderOperation(ctx, "release_lookup", id.String(), 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const callers = 8
+	results := make([]*persistence.Operation, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = fetch.StartMusicBrainzRematchCandidate(ctx, localID, oldMBID, id)
+		}()
+	}
+	wg.Wait()
+	for i, op := range results {
+		if errs[i] != nil || op == nil || op.ID != results[0].ID || op.ID == ordinary.ID {
+			t.Fatalf("candidate %d = %+v, %v", i, op, errs[i])
+		}
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND entity_kind='release' AND mbid=?`, scope.ID, oldMBID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetch.StartMusicBrainzRematchCandidate(ctx, localID, oldMBID, id); !errors.Is(err, persistence.ErrLibraryReleaseNotFound) {
+		t.Fatalf("resolved issue reused active candidate: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order) VALUES (?,?,'release',?,'not_found',now(),1,1)`, scope.ID, scope.ConfigurationIdentity, oldMBID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetch.StartMusicBrainzRematchCandidate(ctx, uuid.New(), oldMBID, id); !errors.Is(err, persistence.ErrLibraryReleaseNotFound) {
+		t.Fatalf("unbound release reused active candidate: %v", err)
+	}
+	deliver := func(op *persistence.Operation, want string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *op.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{
+			JobRow: &rivertype.JobRow{ID: *op.RiverJobID},
+			Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := repo.GetOperation(ctx, op.ID)
+		if err != nil || got.State != want {
+			t.Fatalf("delivery = %+v, %v; want %s", got, err, want)
+		}
+	}
+	deliver(results[0], "succeeded")
+	next, err := fetch.StartMusicBrainzRematchCandidate(ctx, localID, oldMBID, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliver(next, "succeeded")
+	if requests.Load() != 1 {
+		t.Fatalf("fresh candidate caused duplicate requests: %d", requests.Load())
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET last_successful_check_at=now()-interval '100 years' WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, *next.ProviderSourceID, id.String()); err != nil {
+		t.Fatal(err)
+	}
+	status.Store(http.StatusNotFound)
+	next, err = fetch.StartMusicBrainzRematchCandidate(ctx, localID, oldMBID, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliver(next, "failed")
+	issue, err := cache.GetMusicBrainzLookupIssue(ctx, *next.ProviderSourceID, *next.ProviderConfigurationIdentity, "release", id.String())
+	if err != nil || issue == nil || issue.Status != persistence.MusicBrainzLookupNotFound || requests.Load() != 2 {
+		t.Fatalf("not-found issue = %+v, %v; requests = %d", issue, err, requests.Load())
 	}
 }

@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -37,6 +38,17 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 		*operation.ProviderConfigurationIdentity,
 		*operation.ProviderCacheKey,
 	)
+	var intent struct {
+		RematchCandidate bool `json:"rematch_candidate"`
+	}
+	if len(strings.TrimSpace(string(operation.InputSnapshot))) != 0 {
+		if err := json.Unmarshal(operation.InputSnapshot, &intent); err != nil {
+			return nil, fmt.Errorf("decode provider operation intent: %w", err)
+		}
+	}
+	if intent.RematchCandidate != (operation.RematchAdmission != nil) {
+		return nil, errors.New("rematch candidate admission authority is required")
+	}
 	result := operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		// Match createOperationAndEnqueueTx and TTL admission: never take the
@@ -44,12 +56,42 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("lock provider output admission gate: %w", err)
 		}
+		if intent.RematchCandidate {
+			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+				return fmt.Errorf("lock rematch source mutations: %w", err)
+			}
+		}
 		configLock := "musicbrainz-config"
 		if operation.Kind == "provider_acoustid_lookup" {
 			configLock = "acoustid-config"
 		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, configLock); err != nil {
 			return fmt.Errorf("lock provider configuration: %w", err)
+		}
+		if intent.RematchCandidate {
+			var sourceID uuid.UUID
+			err := tx.NewRaw(`SELECT s.id FROM provider_source s JOIN provider p ON p.id=s.provider_id
+				JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
+				WHERE s.id=? AND s.configuration_identity=? AND p.code='musicbrainz' FOR UPDATE OF s`,
+				*operation.ProviderSourceID, *operation.ProviderConfigurationIdentity).Scan(ctx, &sourceID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrLibraryReleaseNotFound
+			}
+			if err != nil {
+				return fmt.Errorf("lock rematch provider source: %w", err)
+			}
+			scope := operation.RematchAdmission
+			if err := repository.ValidateMusicBrainzReleaseBindingTx(ctx, tx, MusicBrainzReleaseBinding{
+				LocalReleaseID: scope.LocalReleaseID, MBID: scope.OldMBID.String(),
+			}); err != nil {
+				if errors.Is(err, ErrMusicBrainzReleaseBindingChanged) {
+					return ErrLibraryReleaseNotFound
+				}
+				return err
+			}
+			if err := authorizeLibraryReleaseRematchTx(ctx, tx, scope.LocalReleaseID, scope.OldMBID, sourceID, *operation.ProviderConfigurationIdentity); err != nil {
+				return err
+			}
 		}
 		if operation.MusicBrainzReleaseBinding != nil {
 			if err := repository.ValidateMusicBrainzReleaseBindingTx(ctx, tx, *operation.MusicBrainzReleaseBinding); err != nil {
@@ -60,12 +102,18 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 			return fmt.Errorf("lock active provider operation key: %w", err)
 		}
 		existing := new(Operation)
-		err := tx.NewSelect().Model(existing).
+		query := tx.NewSelect().Model(existing).
 			Where("kind = ?", operation.Kind).
 			Where("provider_source_id = ?", *operation.ProviderSourceID).
 			Where("provider_configuration_identity = ?", *operation.ProviderConfigurationIdentity).
 			Where("provider_cache_key = ?", *operation.ProviderCacheKey).
-			Where("state IN ('queued', 'running')").
+			Where("state IN ('queued', 'running')")
+		if intent.RematchCandidate {
+			// Ordinary lookups may reuse raw or stale cache and cannot satisfy
+			// the stronger candidate acquisition contract.
+			query = query.Where("input_snapshot @> ?::jsonb", `{"rematch_candidate":true}`)
+		}
+		err := query.
 			Order("created_at DESC").
 			Limit(1).
 			Scan(ctx)
