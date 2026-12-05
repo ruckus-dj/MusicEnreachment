@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -38,18 +39,34 @@ func (inserter *manualCacheReuseRiverInserter) InsertTx(ctx context.Context, tx 
 }
 
 func TestManualLookupCacheReuseRunsProviderWorkerAndSealsExactResponsePostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false, false)
+	testManualLookupCacheReuseWorker(t, false, false, false)
 }
 
 func TestManualLookupCorruptPregapProjectionFailsClosedPostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, true, false)
+	testManualLookupCacheReuseWorker(t, true, false, false)
+}
+
+func TestManualLookupRawCacheWithoutCanonicalReadinessFetchesPostgreSQL(t *testing.T) {
+	testManualLookupCacheReuseWorker(t, false, false, false, false, false, true)
 }
 
 func TestManualLookupWorkerReplaysUnsettledCaptureAfterReplacementPostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false, true)
+	testManualLookupCacheReuseWorker(t, false, true, false)
 }
 
-func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterReplacement bool) {
+func TestManualLookupSelectedReleaseChangesBeforePublicationPostgreSQL(t *testing.T) {
+	testManualLookupCacheReuseWorker(t, false, false, true)
+}
+
+func TestManualLookupCanonicalReviewRefreshPostgreSQL(t *testing.T) {
+	testManualLookupCacheReuseWorker(t, false, false, false, true)
+}
+
+func TestManualLookupPublicationTakesMutationGateBeforeProviderSourcePostgreSQL(t *testing.T) {
+	testManualLookupCacheReuseWorker(t, false, false, false, false, true)
+}
+
+func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterReplacement, changeBeforePublish bool, refreshReview ...bool) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -113,6 +130,16 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		t.Fatalf("read accepted cache response: response=%+v err=%v", acceptedResponse, err)
 	}
 	payloadA = acceptedResponse.Payload
+	missingCanonical := len(refreshReview) > 2 && refreshReview[2]
+	if missingCanonical {
+		if _, err := db.NewRaw(`UPDATE provider_response_cache SET accepted_generation=NULL, accepted_payload_sha256=NULL WHERE provider_source_id=? AND cache_key=?`, source.ID, cacheKey).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		response, err := cache.GetCurrentCachedResponse(ctx, source.ID, cacheKey, config.Identity)
+		if err != nil || response != nil {
+			t.Fatalf("unaccepted cache response = %+v, %v; want miss", response, err)
+		}
+	}
 
 	grouping := persistence.NewIncomingGroupingRepository(db)
 	state, err := grouping.State(ctx)
@@ -246,8 +273,14 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 			t.Fatalf("corrupt projection: state=%q requests=%d", completed.State, requests.Load())
 		}
 		var seals int
-		if err := db.NewRaw(`SELECT count(*) FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NOT NULL`, requestID).Scan(ctx, &seals); err != nil || seals != 0 {
+		if err := db.NewRaw(`SELECT count(*) FROM manual_matching_lookup_seal WHERE request_id=?`, requestID).Scan(ctx, &seals); err != nil || seals != 0 {
 			t.Fatalf("corrupt projection captured %d seals: %v", seals, err)
+		}
+		return
+	}
+	if missingCanonical {
+		if completed.State != "succeeded" || completed.Stage != "provider_response_saved" || requests.Load() != 1 {
+			t.Fatalf("missing canonical readiness: state=%q stage=%q requests=%d", completed.State, completed.Stage, requests.Load())
 		}
 		return
 	}
@@ -269,6 +302,9 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		t.Fatalf("cache reuse finished_at %v outside worker window [%v, %v]", completed.FinishedAt, workerStarted, workerFinished)
 	}
 	wantRequests := int32(0)
+	if stalePregap {
+		wantRequests = 1
+	}
 	if requests.Load() != wantRequests {
 		t.Fatalf("delivery made %d provider HTTP requests, want %d", requests.Load(), wantRequests)
 	}
@@ -300,8 +336,175 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		}
 		evaluator := service.NewMatchingEvaluationService(service.NewIncomingGroups(grouping), grouping, cache,
 			persistence.NewIncomingMatchCandidateRepository(db), registry)
-		if _, err := evaluator.PrepareManualReleaseLookup(ctx, snapshot); err == nil || !strings.Contains(err.Error(), "accepted provider projection changed") {
+		if _, err := evaluator.PrepareManualReleaseLookup(ctx, snapshot); err == nil || !strings.Contains(err.Error(), "canonical receipt is stale") {
 			t.Fatalf("manual evaluation did not reject stale A against replacement B: %v", err)
+		}
+	}
+
+	if !stalePregap && !replayAfterReplacement {
+		// A new raw receipt with identical canonical content must not prevent
+		// the captured manual proposal from being published.
+		payloadB := json.RawMessage(string(payloadA[:len(payloadA)-1]) + `,"fixture":"equivalent"}`)
+		replacement, err := cache.BeginRefresh(ctx, source.ID, cacheKey, identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: replacement, FetchedAt: time.Now().UTC(), Payload: payloadB, Graph: fixture.graph,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var wakeID int64
+		if err := db.NewRaw(`SELECT river_job_id FROM matching_delivery WHERE run_id=? AND river_job_id<>? ORDER BY river_job_id DESC LIMIT 1`, parent.ID, *parent.RiverJobID).Scan(ctx, &wakeID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, wakeID); err != nil {
+			t.Fatal(err)
+		}
+		if len(refreshReview) > 1 && refreshReview[1] {
+			snapshot, exists, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
+			if err != nil || !exists {
+				t.Fatalf("read manual receipt: exists=%t err=%v", exists, err)
+			}
+			evaluator := service.NewMatchingEvaluationService(service.NewIncomingGroups(grouping), grouping, cache,
+				persistence.NewIncomingMatchCandidateRepository(db), registry)
+			prepared, err := evaluator.PrepareManualReleaseLookup(ctx, snapshot)
+			if err != nil {
+				t.Fatalf("prepare manual proposal: %v", err)
+			}
+			claim, outcome, err := repository.ClaimMatchingDelivery(ctx, parent.ID, parent.Attempt, wakeID, 1)
+			if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+				t.Fatalf("claim matching delivery: outcome=%v err=%v", outcome, err)
+			}
+			testCtx, testCancel := context.WithTimeout(ctx, 10*time.Second)
+			defer testCancel()
+			gate, err := db.BeginTx(testCtx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gate.Rollback()
+			// These are the production toolsCoordinationNamespace and
+			// sourceFingerprintMutationGateKey advisory-lock keys.
+			if _, err := gate.ExecContext(testCtx, `SELECT pg_advisory_xact_lock(?, ?)`, int32(0x4d545256), int32(4)); err != nil {
+				t.Fatal(err)
+			}
+			var gatePID int
+			if err := gate.QueryRowContext(testCtx, `SELECT pg_backend_pid()`).Scan(&gatePID); err != nil {
+				t.Fatal(err)
+			}
+			type publishResult struct {
+				published bool
+				err       error
+			}
+			result := make(chan publishResult, 1)
+			go func() {
+				published, err := evaluator.PublishForDelivery(testCtx, repository, prepared, parent.ID, parent.Attempt, wakeID, claim.ExecutionEpoch)
+				result <- publishResult{published, err}
+			}()
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				var waiting bool
+				err := db.NewRaw(`SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity
+					WHERE datname=current_database() AND ?=ANY(pg_blocking_pids(pid))
+					  AND wait_event='advisory' AND query LIKE '%pg_advisory_xact_lock%'
+				)`, gatePID).Scan(testCtx, &waiting)
+				if err != nil {
+					t.Fatalf("inspect blocked publisher: %v", err)
+				}
+				if waiting {
+					break
+				}
+				select {
+				case res := <-result:
+					t.Fatalf("publication finished before waiting on mutation gate: %+v", res)
+				case <-testCtx.Done():
+					t.Fatalf("publisher did not wait on mutation gate: %v", testCtx.Err())
+				case <-ticker.C:
+				}
+			}
+			var lockedID uuid.UUID
+			if err := gate.QueryRowContext(testCtx, `SELECT id FROM provider_source WHERE id=? FOR UPDATE NOWAIT`, source.ID).Scan(&lockedID); err != nil {
+				t.Fatalf("publisher locked provider source before mutation gate: %v", err)
+			}
+			if err := gate.Rollback(); err != nil {
+				t.Fatalf("release mutation gate: %v", err)
+			}
+			select {
+			case res := <-result:
+				if res.err != nil || !res.published {
+					t.Fatalf("publication after gate release: %+v", res)
+				}
+			case <-testCtx.Done():
+				t.Fatalf("publication did not finish after gate release: %v", testCtx.Err())
+			}
+			header, _, err := persistence.NewIncomingMatchCandidateRepository(db).Get(ctx, group.ID)
+			if err != nil || header == nil || header.CanonicalDependencies == nil {
+				t.Fatalf("published proposal missing canonical dependencies: header=%+v err=%v", header, err)
+			}
+			return
+		}
+		if changeBeforePublish {
+			snapshot, exists, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
+			if err != nil || !exists {
+				t.Fatalf("read manual receipt: exists=%t err=%v", exists, err)
+			}
+			evaluator := service.NewMatchingEvaluationService(service.NewIncomingGroups(grouping), grouping, cache,
+				persistence.NewIncomingMatchCandidateRepository(db), registry)
+			prepared, err := evaluator.PrepareManualReleaseLookup(ctx, snapshot)
+			if err != nil {
+				t.Fatalf("prepare manual proposal: %v", err)
+			}
+			claim, outcome, err := repository.ClaimMatchingDelivery(ctx, parent.ID, parent.Attempt, wakeID, 1)
+			if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+				t.Fatalf("claim matching delivery: outcome=%v err=%v", outcome, err)
+			}
+			var sealedCanonical string
+			if err := db.NewRaw(`SELECT canonical_dependencies::text FROM manual_matching_lookup_seal WHERE request_id=?`, requestID).Scan(ctx, &sealedCanonical); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE manual_matching_lookup_seal SET canonical_dependencies=NULL WHERE request_id=?`, requestID); err != nil {
+				t.Fatal(err)
+			}
+			published, err := evaluator.PublishForDelivery(ctx, repository, prepared, parent.ID, parent.Attempt, wakeID, claim.ExecutionEpoch)
+			if published || !errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) {
+				t.Fatalf("legacy receipt publication: published=%t err=%v", published, err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE manual_matching_lookup_seal SET canonical_dependencies=?::jsonb WHERE request_id=?`, sealedCanonical, requestID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET name='Changed',content_revision=content_revision+1 WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, selected.String()); err != nil {
+				t.Fatal(err)
+			}
+			published, err = evaluator.PublishForDelivery(ctx, repository, prepared, parent.ID, parent.Attempt, wakeID, claim.ExecutionEpoch)
+			if published || !errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) {
+				t.Fatalf("changed selected release publication: published=%t err=%v", published, err)
+			}
+			header, _, err := persistence.NewIncomingMatchCandidateRepository(db).Get(ctx, group.ID)
+			if err != nil || header != nil {
+				t.Fatalf("stale manual proposal was published: header=%+v err=%v", header, err)
+			}
+			return
+		}
+		if err := matchingWorker.Work(ctx, &river.Job[service.MatchingEvaluationOperationArgs]{
+			JobRow: &rivertype.JobRow{ID: wakeID, Attempt: 1},
+			Args:   service.MatchingEvaluationOperationArgs{OperationID: parent.ID},
+		}); err != nil {
+			t.Fatalf("publish manual proposal after equivalent refresh: %v", err)
+		}
+		header, _, err := persistence.NewIncomingMatchCandidateRepository(db).Get(ctx, group.ID)
+		if err != nil || header == nil || header.CanonicalDependencies == nil {
+			state, _ := repository.GetOperation(ctx, parent.ID)
+			t.Fatalf("manual proposal was not published with canonical dependencies: header=%+v operation=%+v err=%v", header, state, err)
+		}
+		if len(refreshReview) > 0 && refreshReview[0] {
+			// The fixture calls workers directly, outside River's executor. Model
+			// River finalizing the initial parent delivery and completed wake.
+			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed', finalized_at=now() WHERE id IN (?, ?)`, *parent.RiverJobID, wakeID); err != nil {
+				t.Fatalf("finalize manual matching deliveries: %v", err)
+			}
+			testManualLookupCanonicalReviewRefresh(t, ctx, db, fixture, repository, grouping, cache, registry, source, identity, cacheKey, payloadA, requestID, &requests)
 		}
 	}
 }

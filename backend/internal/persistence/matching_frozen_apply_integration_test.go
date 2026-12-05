@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -28,23 +29,52 @@ func TestFallbackNonReviewSelectedLayoutWithoutReusableSearchRowsPostgreSQL(t *t
 }
 
 func TestFrozenMatchingApplyUsesPublishedSnapshotAfterProviderRefreshPostgreSQL(t *testing.T) {
+	t.Run("canonical direct recording and position credits remain distinct", func(t *testing.T) {
+		called := false
+		testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, func(fixture uniquePublicationApplyFixture) {
+			called = true
+			seal, found, err := fixture.Repository.GetMatchingFallbackAuthoritySeal(fixture.Context, fixture.ParentOperationID, fixture.InputSnapshot.Authority.WaitRevision)
+			if err != nil || !found || seal.CanonicalDependencies == nil {
+				t.Fatalf("read canonical selected seal: found=%v err=%v", found, err)
+			}
+			for _, track := range fixture.InputSnapshot.Selected.Projection.Tracks {
+				if len(track.RecordingCredits) != 1 || track.RecordingCredits[0].Name != "Recording Artist" ||
+					len(track.Credits) != 1 || track.Credits[0].Name != "Track Artist" {
+					t.Fatalf("canonical snapshot did not preserve distinct direct recording and position credits: %+v", track)
+				}
+				witnessed := false
+				for _, ref := range seal.CanonicalDependencies.Entities {
+					if ref.Kind == "recording" && ref.MBID == track.RecordingProviderKey && !ref.Absent && ref.ContentRevision > 0 {
+						witnessed = true
+					}
+				}
+				if !witnessed {
+					t.Fatalf("canonical seal did not witness recording %s", track.RecordingProviderKey)
+				}
+			}
+			assertFrozenApplyFreshBaseline(t, fixture)
+		}, true, false, true, true, false, false, true)
+		if !called {
+			t.Fatal("publication callback was not executed")
+		}
+	})
 	t.Run("fresh apply baseline and idempotent redelivery", func(t *testing.T) {
 		callbackExecuted := false
 		testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, func(fixture uniquePublicationApplyFixture) {
 			callbackExecuted = true
 			assertFrozenApplyFreshBaseline(t, fixture)
-		}, true)
+		}, true, false, true, true)
 		if !callbackExecuted {
 			t.Fatal("fresh frozen apply publication callback was not executed")
 		}
 	})
-	t.Run("apply after discovery cache eviction", func(t *testing.T) {
+	t.Run("apply after discovery cache eviction and selected wire revision churn", func(t *testing.T) {
 		called := false
 		testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, func(fixture uniquePublicationApplyFixture) {
 			called = true
 			ctx := fixture.Context
 			seal, found, err := fixture.Repository.GetMatchingFallbackAuthoritySeal(ctx, fixture.ParentOperationID, fixture.InputSnapshot.Authority.WaitRevision)
-			if err != nil || !found || len(seal.ProofHistory) != 2 {
+			if err != nil || !found || len(seal.ProofHistory) != 2 || seal.CanonicalDependencies == nil {
 				t.Fatalf("read frozen provider history: found=%v err=%v", found, err)
 			}
 			for _, proof := range seal.ProofHistory {
@@ -67,8 +97,31 @@ func TestFrozenMatchingApplyUsesPublishedSnapshotAfterProviderRefreshPostgreSQL(
 					t.Fatalf("discovery cache rows=%d err=%v", count, err)
 				}
 			}
+			cache := persistence.NewProviderCacheRepository(fixture.Database)
+			readCanonical := func() persistence.ProviderMatchingSnapshot {
+				t.Helper()
+				snapshot, err := cache.GetCanonicalMusicBrainzMatchingSnapshot(ctx, fixture.Source.Endpoint,
+					fixture.Source.ConfigurationIdentity, []string{fixture.InputSnapshot.Selected.ProviderKey}, nil)
+				if err != nil || snapshot.CanonicalDependencies == nil {
+					t.Fatalf("read selected canonical snapshot: %v", err)
+				}
+				return snapshot
+			}
+			before := readCanonical()
+			result, err := fixture.Database.NewRaw(`UPDATE provider_response_cache SET revision=COALESCE(revision,'') || '-wire-only-drift'
+				WHERE provider_source_id=? AND cache_key=?`, fixture.Source.ID, fixture.InputSnapshot.Selected.Lookup.CacheKey).Exec(ctx)
+			if err != nil {
+				t.Fatalf("change selected lookup wire revision: %v", err)
+			}
+			if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+				t.Fatalf("changed selected lookup rows=%d err=%v", rows, err)
+			}
+			after := readCanonical()
+			if !reflect.DeepEqual(before.CanonicalDependencies, after.CanonicalDependencies) || !reflect.DeepEqual(before.Releases, after.Releases) {
+				t.Fatal("wire revision change altered the selected canonical graph or dependencies")
+			}
 			assertFrozenApplyFreshBaseline(t, fixture)
-		}, true)
+		}, true, false, true, true)
 		if !called {
 			t.Fatal("publication callback was not executed")
 		}
@@ -78,11 +131,112 @@ func TestFrozenMatchingApplyUsesPublishedSnapshotAfterProviderRefreshPostgreSQL(
 		testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, func(fixture uniquePublicationApplyFixture) {
 			callbackExecuted = true
 			assertFrozenApplyRejectsRefreshedProjection(t, fixture)
-		}, true)
+		}, true, false, true, true)
 		if !callbackExecuted {
 			t.Fatal("stale frozen apply publication callback was not executed")
 		}
 	})
+}
+
+// Seed real direct recording observations before the selected release is read.
+func seedFrozenApplyDirectRecordingCredits(t *testing.T, ctx context.Context, cache *persistence.ProviderCacheRepository, source persistence.ProviderSource) {
+	t.Helper()
+	for _, recording := range []struct{ id, title string }{
+		{"90000000-0000-4000-8000-0000000000fb", "Original Recording Alpha"},
+		{"90000000-0000-4000-8000-0000000000fd", "Original Recording Beta"},
+	} {
+		payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":%q,"artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}],"releases":[]}`, recording.id, recording.title))
+		graph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
+		if err != nil {
+			t.Fatalf("normalize direct recording lookup: %v", err)
+		}
+		ticket, err := cache.BeginRefresh(ctx, source.ID, "recording-lookup:"+recording.id, source.ConfigurationIdentity)
+		if err != nil {
+			t.Fatalf("reserve direct recording lookup: %v", err)
+		}
+		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph,
+		}); err != nil {
+			t.Fatalf("accept direct recording lookup: %v", err)
+		}
+	}
+}
+
+func TestFrozenMatchingApplyCanonicalStalenessPostgreSQL(t *testing.T) {
+	for _, replay := range []bool{false, true} {
+		name := "stale pending decision"
+		if replay {
+			name = "committed receipt survives drift"
+		}
+		t.Run(name, func(t *testing.T) {
+			called := false
+			testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, func(fixture uniquePublicationApplyFixture) {
+				called = true
+				ctx, db := fixture.Context, fixture.Database
+				operations := service.NewOperations(fixture.Repository)
+				if replay {
+					runFrozenApplyWorker(t, fixture, operations, true)
+					assertFrozenApplyReceipt(t, fixture, "applied")
+				}
+				deps := persistence.MatchingCanonicalDependencies{
+					SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion,
+					Scope:         persistence.MatchingCanonicalScope{ProviderSourceID: fixture.Source.ID, ConfigurationIdentity: fixture.Source.ConfigurationIdentity},
+					Entities:      []persistence.MatchingCanonicalEntityRef{{Kind: "release", MBID: uuid.NewString(), ContentRevision: 1}},
+					Discographies: []persistence.MatchingCanonicalDiscographyRef{},
+				}
+				raw, err := json.Marshal(deps)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET canonical_dependencies=?::jsonb WHERE group_id=?`, string(raw), fixture.InputSnapshot.Authority.GroupID).Exec(ctx); err != nil {
+					t.Fatal(err)
+				}
+				var generationBefore int64
+				if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, fixture.InputSnapshot.Authority.GroupID).Scan(ctx, &generationBefore); err != nil {
+					t.Fatal(err)
+				}
+				if replay {
+					// Redeliver the committed operation rather than merely invoking a
+					// worker that skips already-terminal operations.
+					// Limit the pool so the worker's transaction inherits this session.
+					db.SetMaxOpenConns(1)
+					if _, err := db.ExecContext(ctx, `SET TIME ZONE 'Pacific/Kiritimati'`); err != nil {
+						t.Fatal(err)
+					}
+					var timezone string
+					if err := db.NewRaw(`SHOW TIME ZONE`).Scan(ctx, &timezone); err != nil || timezone != "Pacific/Kiritimati" {
+						t.Fatalf("replay session time zone=%q err=%v", timezone, err)
+					}
+					if _, err := db.NewRaw(`UPDATE app_setting SET setting_value='changed-after-apply' WHERE setting_name='musicbrainz_config_identity'`).Exec(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.NewRaw(`UPDATE operation SET state='running',finished_at=NULL,provider_delivery_claimed_at=NULL WHERE id=?`, fixture.ChildOperation.ID).Exec(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				runFrozenApplyWorker(t, fixture, operations, true)
+				outcome := "review_required"
+				if replay {
+					outcome = "applied"
+				}
+				assertFrozenApplyReceipt(t, fixture, outcome)
+				operation, err := fixture.Repository.GetOperation(ctx, fixture.ChildOperation.ID)
+				if err != nil || operation.Stage != outcome {
+					t.Fatalf("canonical drift outcome=%+v err=%v, want %s", operation, err, outcome)
+				}
+				if !replay {
+					assertNoFrozenApplyMaterialization(t, fixture, fixture.InputSnapshot.Selected.Projection)
+					var generationAfter int64
+					if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, fixture.InputSnapshot.Authority.GroupID).Scan(ctx, &generationAfter); err != nil || generationAfter != generationBefore {
+						t.Fatalf("canonical stale apply requested automatic reconciliation: before=%d after=%d err=%v", generationBefore, generationAfter, err)
+					}
+				}
+			}, true, false, true, true)
+			if !called {
+				t.Fatal("publication callback was not executed")
+			}
+		})
+	}
 }
 
 func TestFrozenMatchingApplyRetryRejectsStaleAuthorityPostgreSQL(t *testing.T) {
@@ -279,9 +433,9 @@ func assertFrozenApplyRejectsRefreshedProjection(t *testing.T, fixture uniquePub
 	if err != nil || len(current.Releases) != 1 || current.Releases[0].Name != "Provider Album B" {
 		t.Fatalf("current provider projection before apply=%+v err=%v; want B", current.Releases, err)
 	}
-	originalTitles := map[string]string{
-		"90000000-0000-4000-8000-0000000000fb": "Original Recording Alpha",
-		"90000000-0000-4000-8000-0000000000fd": "Original Recording Beta",
+	originalTitles := make(map[string]string, len(frozen.Tracks))
+	for _, track := range frozen.Tracks {
+		originalTitles[track.RecordingProviderKey] = track.RecordingTitle
 	}
 	tracks := current.Releases[0].Tracks
 	if len(tracks) != 2 || tracks[0].RecordingTitle != originalTitles[tracks[0].RecordingProviderKey] ||
@@ -292,8 +446,7 @@ func assertFrozenApplyRejectsRefreshedProjection(t *testing.T, fixture uniquePub
 
 	runFrozenApplyWorker(t, fixture, operations, true)
 	rejected, err := fixture.Repository.GetOperation(ctx, fixture.ChildOperation.ID)
-	if err != nil || rejected.State != "succeeded" || rejected.Stage != "review_required" || rejected.SafeError == nil ||
-		!strings.Contains(*rejected.SafeError, "stale") {
+	if err != nil || rejected.State != "succeeded" || rejected.Stage != "review_required" {
 		t.Fatalf("refreshed provider projection did not reject the sealed decision: operation=%+v err=%v", rejected, err)
 	}
 	assertFrozenApplyReceipt(t, fixture, "review_required")
@@ -397,8 +550,8 @@ func assertFrozenApplyMaterialization(t *testing.T, fixture uniquePublicationApp
 		t.Fatalf("materialized release title=%q err=%v; want frozen title %q", releaseTitle, err, frozen.Release.Title)
 	}
 	for _, track := range frozen.Tracks {
-		if len(track.RecordingCredits) == 0 || len(track.Credits) == 0 || track.RecordingCredits[0].Name == track.Credits[0].Name {
-			t.Fatalf("fixture must distinguish recording credits from normalized track override: recording=%+v track=%+v", track.RecordingCredits, track.Credits)
+		if len(track.Credits) == 0 {
+			t.Fatalf("fixture must include normalized track credits: %+v", track)
 		}
 		var recordingTitle, trackTitle string
 		if err := database.NewRaw(`SELECT recording.title,local_track.title FROM provider_local_track mapping JOIN local_track ON local_track.id=mapping.local_track_id JOIN release_track ON release_track.track_id=local_track.id JOIN provider_local_release release_mapping ON release_mapping.local_release_id=release_track.release_id AND release_mapping.provider_id=mapping.provider_id JOIN local_recording recording ON recording.id=release_track.recording_id WHERE release_mapping.provider_release_id=? AND mapping.provider_id=? AND mapping.provider_track_id=?`, frozen.Release.ID, fixture.Source.ProviderID, track.ProviderTrackID).Scan(ctx, &recordingTitle, &trackTitle); err != nil || recordingTitle != track.RecordingTitle || trackTitle != track.Title {

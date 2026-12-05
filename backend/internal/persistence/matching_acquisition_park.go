@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matchingfit"
 	"github.com/uptrace/bun"
 )
@@ -166,6 +167,11 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 		expectedPhase := "admitted"
 		if catalogEmpty {
 			expectedPhase = "catalog_ready"
+			if output.Reason == "catalog_no_results" && acquisition.Phase == MatchingAcquisitionArtistCatalogPage {
+				expectedPhase = MatchingAcquisitionArtistCatalogPage
+			}
+		} else if artistNotFit && acquisition.Phase == MatchingAcquisitionArtistCardLookup {
+			expectedPhase = MatchingAcquisitionArtistCardLookup
 		}
 		if !supportedMatchingAcquisitionIntentVersion(acquisition.Version) || acquisition.Phase != expectedPhase || acquisition.Revision != expectedRevision {
 			return nil
@@ -199,7 +205,22 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 			return fmt.Errorf("park matching acquisition: saved phase cursor is inconsistent")
 		}
 		var acceptedSearchPayload json.RawMessage
-		if catalogEmpty {
+		searchProvenance := provenance[0]
+		searchRequest := phase.Input
+		var canonicalDeps *MatchingCanonicalDependencies
+		var cardEvidence *matchingArtistCardReviewEvidence
+		canonicalEmptyCatalog := catalogEmpty && expectedPhase == MatchingAcquisitionArtistCatalogPage
+		if canonicalEmptyCatalog {
+			if acquisition.Version != matchingAutomaticAcquisitionIntentVersion || expectedRevision != 2 || !matchingJSONEqual(phase.Input, previous.Output) {
+				return fmt.Errorf("park matching acquisition: canonical catalog cursor is invalid")
+			}
+			var err error
+			searchProvenance, acceptedSearchPayload, canonicalDeps, cardEvidence, err = validateCanonicalEmptyArtistCatalog(ctx, tx, operationID, intent, *previous, provenance[0], sourceFence)
+			if err != nil {
+				return err
+			}
+			searchRequest = intent.InitialProviderInputs[0].Input
+		} else if catalogEmpty {
 			if !json.Valid(phase.Input) || !json.Valid(previous.Output) || string(phase.Input) != string(previous.Output) {
 				return fmt.Errorf("park matching acquisition: catalog wait does not match the saved manifest")
 			}
@@ -225,6 +246,35 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 				return fmt.Errorf("park matching acquisition: accepted catalog payload changed")
 			}
 			acceptedSearchPayload = payload
+		} else if expectedPhase == MatchingAcquisitionArtistCardLookup {
+			if acquisition.Version != matchingAutomaticAcquisitionIntentVersion || expectedRevision != 1 || !matchingJSONEqual(phase.Input, previous.Input) {
+				return fmt.Errorf("park matching acquisition: artist card phase is invalid")
+			}
+			var search []matchingAcquisitionResponseProvenance
+			if json.Unmarshal(previous.ResponseProvenance, &search) != nil || len(search) != 1 || len(intent.InitialProviderInputs) != 1 {
+				return fmt.Errorf("park matching acquisition: artist card search provenance is invalid")
+			}
+			var admitted MatchingAcquisitionPhase
+			if err := tx.NewRaw(`SELECT revision,phase,input,output,response_provenance FROM matching_acquisition_phase WHERE run_id=? AND revision=0`, operationID).Scan(ctx, &admitted); err != nil {
+				return fmt.Errorf("park matching acquisition: read admitted phase: %w", err)
+			}
+			var marker struct {
+				Mode string `json:"canonical_mode"`
+			}
+			if admitted.Phase != "admitted" || json.Unmarshal(admitted.Output, &marker) != nil || marker.Mode != "canonical_artist_v1" {
+				return fmt.Errorf("park matching acquisition: artist card lacks canonical admission")
+			}
+			searchProvenance = search[0]
+			searchRequest = intent.InitialProviderInputs[0].Input
+			searchReceipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, operationID, searchProvenance)
+			if err != nil || searchReceipt.Kind != "provider_artist_search" {
+				return fmt.Errorf("park matching acquisition: accepted initial search is unavailable")
+			}
+			acceptedSearchPayload = searchReceipt.Payload
+			canonicalDeps, cardEvidence, err = validateCanonicalArtistNotFit(ctx, tx, operationID, intent, *previous, provenance[0], acceptedSearchPayload, sourceFence)
+			if err != nil {
+				return err
+			}
 		} else {
 			if len(intent.InitialProviderInputs) != 1 {
 				return fmt.Errorf("park matching acquisition: saved initial search intent is invalid")
@@ -259,6 +309,12 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 				return fmt.Errorf("park matching acquisition: accepted search result is invalid")
 			}
 			if artistNotFit {
+				var marker struct {
+					Mode string `json:"canonical_mode"`
+				}
+				if json.Unmarshal(previous.Output, &marker) != nil || marker.Mode == "canonical_artist_v1" {
+					return fmt.Errorf("park matching acquisition: canonical artist requires a direct card for fit")
+				}
 				if *accepted.Count < 1 || len(*accepted.Artists) == 0 {
 					return fmt.Errorf("park matching acquisition: accepted search does not contain a result for artist-fit review")
 				}
@@ -295,9 +351,22 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 				return fmt.Errorf("park matching acquisition: accepted search payload changed")
 			}
 			acceptedSearchPayload = payload
+			if !artistNotFit {
+				var marker struct {
+					Mode string `json:"canonical_mode"`
+				}
+				if json.Unmarshal(previous.Output, &marker) != nil {
+					return fmt.Errorf("park matching acquisition: admitted mode is invalid")
+				}
+				if marker.Mode == "canonical_artist_v1" {
+					canonicalDeps = &MatchingCanonicalDependencies{SchemaVersion: MatchingCanonicalDependenciesSchemaVersion,
+						Scope:    MatchingCanonicalScope{ProviderSourceID: sourceFence.SourceID, ConfigurationIdentity: sourceFence.Identity},
+						Entities: []MatchingCanonicalEntityRef{}, Discographies: []MatchingCanonicalDiscographyRef{}}
+				}
+			}
 		}
-		if acquisition.Version == matchingAutomaticAcquisitionIntentVersion && !catalogEmpty {
-			if err := persistAutomaticArtistSearchReview(ctx, tx, operationID, intent, phase.Input, provenance[0], acceptedSearchPayload, sourceFence); err != nil {
+		if acquisition.Version == matchingAutomaticAcquisitionIntentVersion && (!catalogEmpty || canonicalEmptyCatalog) {
+			if err := persistAutomaticArtistSearchReview(ctx, tx, operationID, intent, searchRequest, searchProvenance, acceptedSearchPayload, sourceFence, canonicalDeps, cardEvidence); err != nil {
 				return fmt.Errorf("park matching acquisition: persist artist-search review: %w", err)
 			}
 		}
@@ -337,4 +406,153 @@ func (repository *SetupManagerRepository) ParkMatchingAcquisitionForDelivery(
 		return nil
 	})
 	return changed, err
+}
+
+type matchingArtistCardReviewEvidence struct {
+	Provenance matchingAcquisitionResponseProvenance
+	Payload    json.RawMessage
+}
+
+func validateCanonicalEmptyArtistCatalog(ctx context.Context, tx bun.Tx, runID uuid.UUID, intent MatchingAcquisitionIntent, page MatchingAcquisitionPhase, provenance matchingAcquisitionResponseProvenance, source matchingAcquisitionSourceFence) (matchingAcquisitionResponseProvenance, json.RawMessage, *MatchingCanonicalDependencies, *matchingArtistCardReviewEvidence, error) {
+	fail := func() (matchingAcquisitionResponseProvenance, json.RawMessage, *MatchingCanonicalDependencies, *matchingArtistCardReviewEvidence, error) {
+		return matchingAcquisitionResponseProvenance{}, nil, nil, nil, fmt.Errorf("park matching acquisition: canonical empty catalog proof is invalid")
+	}
+	if len(intent.InitialProviderInputs) != 1 || intent.InitialProviderInputs[0].Kind != "provider_artist_search" {
+		return fail()
+	}
+	var phases []MatchingAcquisitionPhase
+	if err := tx.NewRaw(`SELECT revision,phase,input,output,response_provenance FROM matching_acquisition_phase WHERE run_id=? AND revision IN (0,1) ORDER BY revision`, runID).Scan(ctx, &phases); err != nil {
+		return matchingAcquisitionResponseProvenance{}, nil, nil, nil, fmt.Errorf("park matching acquisition: read canonical artist history: %w", err)
+	}
+	if len(phases) != 2 || phases[0].Revision != 0 || phases[0].Phase != "admitted" ||
+		phases[1].Revision != 1 || phases[1].Phase != MatchingAcquisitionArtistCardLookup {
+		return fail()
+	}
+	var marker struct {
+		Mode string `json:"canonical_mode"`
+	}
+	var search, card []matchingAcquisitionResponseProvenance
+	if json.Unmarshal(phases[0].Output, &marker) != nil || marker.Mode != "canonical_artist_v1" ||
+		json.Unmarshal(phases[1].ResponseProvenance, &search) != nil || len(search) != 1 ||
+		json.Unmarshal(page.ResponseProvenance, &card) != nil || len(card) != 1 ||
+		search[0].RequestID != intent.InitialProviderInputs[0].OperationID || search[0].CacheKey != intent.InitialProviderInputs[0].CacheKey {
+		return fail()
+	}
+	searchReceipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, search[0])
+	if err != nil || searchReceipt.Kind != "provider_artist_search" {
+		return fail()
+	}
+	cardReceipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, card[0])
+	if err != nil || cardReceipt.Kind != "provider_artist_lookup" || cardReceipt.Canonical == nil {
+		return fail()
+	}
+	catalogReceipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance)
+	if err != nil || catalogReceipt.Kind != "provider_artist_release_browse" {
+		return fail()
+	}
+	deps, ok := canonicalEmptyArtistCatalogProof(phases[1], page, searchReceipt.Payload, *cardReceipt, card[0], catalogReceipt.Payload, provenance, source)
+	if !ok {
+		return fail()
+	}
+	if err := validateMatchingCanonicalDependenciesTx(ctx, tx, deps); err != nil {
+		return matchingAcquisitionResponseProvenance{}, nil, nil, nil, fmt.Errorf("park matching acquisition: canonical empty catalog changed: %w", err)
+	}
+	return search[0], searchReceipt.Payload, &deps, &matchingArtistCardReviewEvidence{Provenance: card[0], Payload: cardReceipt.Payload}, nil
+}
+
+func canonicalEmptyArtistCatalogProof(cardPhase, page MatchingAcquisitionPhase, search json.RawMessage, card MatchingArtistResponse, cardProvenance matchingAcquisitionResponseProvenance, catalog json.RawMessage, catalogProvenance matchingAcquisitionResponseProvenance, source matchingAcquisitionSourceFence) (MatchingCanonicalDependencies, bool) {
+	var lookup struct {
+		Mode      string    `json:"canonical_mode"`
+		Artist    string    `json:"artist_mbid"`
+		RequestID uuid.UUID `json:"next_request_id"`
+		CacheKey  string    `json:"next_cache_key"`
+	}
+	var browse struct {
+		Mode      string                     `json:"canonical_mode"`
+		Artist    string                     `json:"artist_mbid"`
+		ArtistRef MatchingCanonicalEntityRef `json:"artist_ref"`
+		Offset    int                        `json:"next_offset"`
+		Complete  bool                       `json:"complete"`
+		RequestID uuid.UUID                  `json:"next_request_id"`
+		CacheKey  string                     `json:"next_cache_key"`
+	}
+	var input struct {
+		Artist string `json:"artist_mbid"`
+		Offset int    `json:"offset"`
+		Limit  int    `json:"limit"`
+	}
+	var snapshot ArtistDiscographySnapshot
+	if json.Unmarshal(cardPhase.Output, &lookup) != nil || json.Unmarshal(page.Output, &browse) != nil ||
+		json.Unmarshal(page.Input, &input) != nil || json.Unmarshal(catalog, &snapshot) != nil ||
+		lookup.Mode != "canonical_artist_v1" || browse.Mode != lookup.Mode || !validCanonicalID(lookup.Artist) ||
+		browse.Artist != lookup.Artist || input.Artist != lookup.Artist || input.Offset != 0 || input.Limit != 100 ||
+		browse.Offset != 0 || browse.Complete || !responseIsTopArtist(search, cardPhase.Output) ||
+		lookup.RequestID == uuid.Nil || lookup.RequestID != cardProvenance.RequestID ||
+		lookup.CacheKey != cardProvenance.CacheKey || lookup.CacheKey != "artist-lookup:"+lookup.Artist ||
+		browse.RequestID == uuid.Nil || browse.RequestID != catalogProvenance.RequestID ||
+		browse.CacheKey != catalogProvenance.CacheKey || browse.CacheKey != "artist-discography:"+lookup.Artist ||
+		card.Canonical == nil || card.Canonical.Scope.ProviderSourceID != source.SourceID ||
+		card.Canonical.Scope.ConfigurationIdentity != source.Identity || len(card.Canonical.Entities) != 1 ||
+		len(card.Canonical.Discographies) != 0 || card.Canonical.Entities[0] != browse.ArtistRef ||
+		browse.ArtistRef.Kind != "artist" || browse.ArtistRef.MBID != lookup.Artist ||
+		browse.ArtistRef.Absent || browse.ArtistRef.ContentRevision <= 0 ||
+		musicbrainz.ValidateLookupPayload("artist", lookup.Artist, card.Payload) != nil ||
+		!validMatchingDiscographySnapshot(snapshot) || snapshot.ContentRevision <= 0 ||
+		snapshot.Key.ProviderSourceID != source.SourceID || snapshot.Key.ConfigurationIdentity != source.Identity ||
+		snapshot.Key.ArtistMBID != lookup.Artist || len(snapshot.ReleaseKeys) != 0 {
+		return MatchingCanonicalDependencies{}, false
+	}
+	deps := MatchingCanonicalDependencies{SchemaVersion: MatchingCanonicalDependenciesSchemaVersion,
+		Scope: card.Canonical.Scope, Entities: []MatchingCanonicalEntityRef{browse.ArtistRef},
+		Discographies: []MatchingCanonicalDiscographyRef{{ArtistMBID: lookup.Artist, ContentRevision: snapshot.ContentRevision}}}
+	if !canonicalDependenciesValid(*card.Canonical) || !canonicalDependenciesValid(deps) {
+		return MatchingCanonicalDependencies{}, false
+	}
+	return deps, true
+}
+
+func validateCanonicalArtistNotFit(ctx context.Context, tx bun.Tx, runID uuid.UUID, intent MatchingAcquisitionIntent, previous MatchingAcquisitionPhase, provenance matchingAcquisitionResponseProvenance, searchPayload json.RawMessage, source matchingAcquisitionSourceFence) (*MatchingCanonicalDependencies, *matchingArtistCardReviewEvidence, error) {
+	var cursor struct {
+		Mode      string    `json:"canonical_mode"`
+		Artist    string    `json:"artist_mbid"`
+		RequestID uuid.UUID `json:"next_request_id"`
+		CacheKey  string    `json:"next_cache_key"`
+	}
+	if json.Unmarshal(previous.Output, &cursor) != nil || cursor.Mode != "canonical_artist_v1" || !validCanonicalID(cursor.Artist) ||
+		cursor.RequestID == uuid.Nil || cursor.RequestID != provenance.RequestID || cursor.CacheKey != provenance.CacheKey ||
+		cursor.CacheKey != "artist-lookup:"+cursor.Artist || !responseIsTopArtist(searchPayload, previous.Output) {
+		return nil, nil, fmt.Errorf("park matching acquisition: artist card does not match the top search identity")
+	}
+	receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance)
+	if err != nil || receipt.Kind != "provider_artist_lookup" || receipt.Canonical == nil {
+		return nil, nil, fmt.Errorf("park matching acquisition: accepted artist card is unavailable")
+	}
+	deps := receipt.Canonical
+	if deps.Scope.ProviderSourceID != source.SourceID || deps.Scope.ConfigurationIdentity != source.Identity ||
+		len(deps.Entities) != 1 || len(deps.Discographies) != 0 || deps.Entities[0].Kind != "artist" ||
+		deps.Entities[0].MBID != cursor.Artist || deps.Entities[0].Absent || deps.Entities[0].ContentRevision <= 0 ||
+		musicbrainz.ValidateLookupPayload("artist", cursor.Artist, receipt.Payload) != nil {
+		return nil, nil, fmt.Errorf("park matching acquisition: artist card canonical proof is invalid")
+	}
+	if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *deps); err != nil {
+		return nil, nil, fmt.Errorf("park matching acquisition: artist card revision changed: %w", err)
+	}
+	var artist struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(receipt.Payload, &artist) != nil || strings.TrimSpace(artist.Name) == "" || len(intent.CapturedMembers) == 0 {
+		return nil, nil, fmt.Errorf("park matching acquisition: artist card or metadata capture is invalid")
+	}
+	tags := make([]json.RawMessage, 0, len(intent.CapturedMembers))
+	for _, member := range intent.CapturedMembers {
+		tags = append(tags, member.Tags)
+	}
+	fit, available, err := matchingfit.Fit(tags, artist.Name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("park matching acquisition: evaluate artist card fit: %w", err)
+	}
+	if available && fit >= 0.70 {
+		return nil, nil, fmt.Errorf("park matching acquisition: artist card satisfies fit policy")
+	}
+	return deps, &matchingArtistCardReviewEvidence{Provenance: provenance, Payload: receipt.Payload}, nil
 }

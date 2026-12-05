@@ -71,10 +71,6 @@ func (repository *SetupManagerRepository) GetMatchingAcquisitionCatalogPhases(ct
 	if !equalMatchingTargets(intent.Targets, targets) {
 		return nil, fmt.Errorf("read matching acquisition catalog phases: saved targets differ from immutable run targets")
 	}
-	if currentPhase != "catalog_ready" || currentRevision < 1 {
-		return nil, fmt.Errorf("read matching acquisition catalog phases: catalog completion phase changed")
-	}
-
 	var all []MatchingAcquisitionPhase
 	if err := tx.NewRaw(`SELECT revision, phase, input, output, response_provenance
 		FROM matching_acquisition_phase WHERE run_id=? ORDER BY revision`, runID).Scan(ctx, &all); err != nil {
@@ -92,25 +88,29 @@ func (repository *SetupManagerRepository) GetMatchingAcquisitionCatalogPhases(ct
 	if latest.Revision != currentRevision || latest.Phase != currentPhase {
 		return nil, fmt.Errorf("read matching acquisition catalog phases: current phase differs from phase ledger")
 	}
-	var manifest struct {
-		Complete   bool     `json:"complete"`
-		Count      *int     `json:"catalog_count"`
-		Covered    *int     `json:"covered_releases"`
-		ReleaseIDs []string `json:"release_ids"`
-	}
-	if json.Unmarshal(latest.Output, &manifest) != nil || !manifest.Complete || manifest.Count == nil || manifest.Covered == nil ||
-		*manifest.Count < 0 || *manifest.Count != *manifest.Covered || len(manifest.ReleaseIDs) != *manifest.Count {
-		return nil, fmt.Errorf("read matching acquisition catalog phases: completion manifest is invalid")
-	}
-
-	phases := make([]MatchingAcquisitionPhase, 0, len(all))
+	canonical := false
 	for _, phase := range all {
-		if phase.Phase == MatchingAcquisitionArtistCatalogPage || phase.Phase == "catalog_ready" {
-			phases = append(phases, phase)
+		if phase.Phase == "artist_release_headers" {
+			var marker struct {
+				Mode string `json:"canonical_mode"`
+			}
+			if json.Unmarshal(phase.Output, &marker) == nil && marker.Mode == "canonical_artist_v1" {
+				canonical = true
+			}
 		}
 	}
-	if len(phases) == 0 || phases[len(phases)-1].Revision != currentRevision || phases[len(phases)-1].Phase != "catalog_ready" {
-		return nil, fmt.Errorf("read matching acquisition catalog phases: completed catalog phase is missing")
+	if !canonical {
+		return nil, fmt.Errorf("read matching acquisition catalog phases: unsupported noncanonical catalog")
+	}
+	if currentPhase != MatchingAcquisitionReleaseHydration && currentPhase != "evaluation_sealed" {
+		return nil, fmt.Errorf("read matching acquisition catalog phases: canonical catalog completion phase changed")
+	}
+	if _, _, err := matchingCanonicalArtistCatalogManifest(ctx, tx, runID); err != nil {
+		return nil, fmt.Errorf("read matching acquisition catalog phases: %w", err)
+	}
+	phases := append([]MatchingAcquisitionPhase(nil), all[1:4]...)
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("read matching acquisition catalog phases: commit snapshot: %w", err)
 	}
 	return phases, nil
 }

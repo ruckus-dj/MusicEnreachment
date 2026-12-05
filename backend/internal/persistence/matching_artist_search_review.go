@@ -25,6 +25,8 @@ func persistAutomaticArtistSearchReview(
 	provenance matchingAcquisitionResponseProvenance,
 	payload json.RawMessage,
 	source matchingAcquisitionSourceFence,
+	canonicalDeps *MatchingCanonicalDependencies,
+	card *matchingArtistCardReviewEvidence,
 ) error {
 	if intent.SchemaVersion != matchingAutomaticAcquisitionIntentVersion || len(intent.CapturedMembers) == 0 ||
 		!intent.EvaluationRevisionCaptured || provenance.RequestID == uuid.Nil || provenance.CacheKey == "" || len(payload) == 0 {
@@ -160,11 +162,15 @@ func persistAutomaticArtistSearchReview(
 	if err != nil {
 		return fmt.Errorf("encode review proposal: %w", err)
 	}
-	evidence, err := json.Marshal(map[string]any{
+	evidenceObject := map[string]any{
 		"evaluation_decision":    map[string]any{"version": 1, "group_id": target.GroupID, "policy_version": intent.PolicyVersion, "outcome": "review", "selected_release": nil, "assignments": []any{}},
 		"review_proposal":        json.RawMessage(reviewProposal),
 		"accepted_artist_search": map[string]any{"request_id": provenance.RequestID, "cache_key": provenance.CacheKey, "request": requestObject, "payload_sha256": provenance.PayloadSHA, "payload_base64": base64.StdEncoding.EncodeToString(payload)},
-	})
+	}
+	if card != nil {
+		evidenceObject["accepted_artist_card"] = map[string]any{"request_id": card.Provenance.RequestID, "cache_key": card.Provenance.CacheKey, "payload_sha256": card.Provenance.PayloadSHA, "payload_base64": base64.StdEncoding.EncodeToString(card.Payload)}
+	}
+	evidence, err := json.Marshal(evidenceObject)
 	if err != nil {
 		return fmt.Errorf("encode artist-search review evidence: %w", err)
 	}
@@ -191,17 +197,29 @@ func persistAutomaticArtistSearchReview(
 		return fmt.Errorf("read grouping epoch: %w", err)
 	}
 	providerFences, _ := json.Marshal(map[string]any{"release_keys": []string{}, "accepted_artist_search": map[string]any{"request_id": provenance.RequestID, "cache_key": provenance.CacheKey, "payload_sha256": provenance.PayloadSHA}})
+	if canonicalDeps != nil {
+		if canonicalDeps.Scope.ProviderSourceID != source.SourceID || canonicalDeps.Scope.ConfigurationIdentity != source.Identity {
+			return fmt.Errorf("canonical review dependency scope differs from source")
+		}
+		if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *canonicalDeps); err != nil {
+			return fmt.Errorf("canonical review dependencies changed: %w", err)
+		}
+	}
 	if _, err := tx.NewRaw(`DELETE FROM incoming_match_evaluation WHERE group_id=?`, target.GroupID).Exec(ctx); err != nil {
 		return fmt.Errorf("remove prior evaluation: %w", err)
 	}
+	evaluationRevision := uuid.NewString()
 	if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation
 		(group_id,evaluation_revision,evaluation_evidence,group_revision,groups_revision,grouping_epoch,policy_version,
 		provider_source_id,provider_id,provider_configuration_identity,provider_namespace,provider_endpoint,cache_key,cache_revision,
-		provider_snapshot_revision,provider_fences,matching_authority_mode,matching_authority_revision,fence_version,target_run_id,target_capture,target_capture_digest)
-		VALUES (?,?,?::jsonb,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,'automatic',?,2,?,?,?)`, target.GroupID, uuid.NewString(), string(evidence), target.Revision,
+		provider_snapshot_revision,provider_fences,matching_authority_mode,matching_authority_revision,fence_version,target_run_id,target_capture,target_capture_digest,canonical_dependencies)
+		VALUES (?,?,?::jsonb,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,'automatic',?,2,?,?,?,?::jsonb)`, target.GroupID, evaluationRevision, string(evidence), target.Revision,
 		target.Revision, groupingEpoch, intent.PolicyVersion, source.SourceID, source.ProviderID, source.Identity, authority.Namespace, source.Endpoint,
-		provenance.CacheKey, receipt.Revision, provenance.PayloadSHA, string(providerFences), target.AuthorityRevision, runID, string(canonicalTarget), targetDigest).Exec(ctx); err != nil {
+		provenance.CacheKey, receipt.Revision, provenance.PayloadSHA, string(providerFences), target.AuthorityRevision, runID, string(canonicalTarget), targetDigest, canonicalDependenciesJSON(canonicalDeps)).Exec(ctx); err != nil {
 		return fmt.Errorf("insert evaluated review header: %w", err)
+	}
+	if err := insertMatchingCanonicalDependencyIndex(ctx, tx, target.GroupID, evaluationRevision, canonicalDeps); err != nil {
+		return fmt.Errorf("index canonical review dependencies: %w", err)
 	}
 	for _, member := range target.Members {
 		metadata := memberCapture[member.VariantID]

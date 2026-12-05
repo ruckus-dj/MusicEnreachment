@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
@@ -92,7 +93,7 @@ func (provider *retrievalAcquisitionProvider) PrepareOperation(_ context.Context
 	return &provider.prepared[len(provider.prepared)-1], nil
 }
 
-func TestMatchingAcquisitionCompoundCatalogRankingAndEmpty(t *testing.T) {
+func TestMatchingAcquisitionRejectsHistoricalCompoundCatalog(t *testing.T) {
 	const artistID = "11111111-1111-4111-8111-111111111111"
 	const searchKey = "artist-search:0:100:Artist"
 	catalogKey := "artist-discography:" + artistID
@@ -123,11 +124,8 @@ func TestMatchingAcquisitionCompoundCatalogRankingAndEmpty(t *testing.T) {
 			provider := &retrievalAcquisitionProvider{}
 			service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
 			changed, acquired, err := service.Advance(context.Background(), uuid.New(), 1, 1, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
-			if err != nil || !changed || !acquired {
-				t.Fatalf("advance: changed=%t acquired=%t err=%v", changed, acquired, err)
-			}
-			if count == 0 && len(repository.parked) != 1 || count > 0 && (repository.started == nil || len(repository.children) != 10) {
-				t.Fatalf("parked=%d started=%v children=%d", len(repository.parked), repository.started, len(repository.children))
+			if !errors.Is(err, ErrMatchingAcquisitionReceiptMissing) || changed || !acquired || repository.started != nil || len(repository.parked) != 0 {
+				t.Fatalf("historical catalog must be rejected: changed=%t acquired=%t err=%v", changed, acquired, err)
 			}
 		})
 	}
@@ -186,54 +184,7 @@ func TestMatchingAcquisitionUnsupportedPhaseIgnoresStaleDeliveryOnly(t *testing.
 	}
 }
 
-func TestMatchingAcquisitionArtistFitParksWithoutBrowsing(t *testing.T) {
-	const artistID = "11111111-1111-4111-8111-111111111111"
-	const searchKey = "artist-search:0:100:artist"
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
-		OperationID: uuid.New(), Kind: "provider_artist_search", CacheKey: searchKey,
-		Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`),
-	}}}
-	repository := &retrievalAcquisitionRepository{matchingAcquisitionRepositoryFixture: &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Revision: 4, Phase: "admitted"}}, capture: []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.New(), Tags: json.RawMessage(`{"ALBUMARTIST":["Different Artist"]}`)}}}
-	provider := &retrievalAcquisitionProvider{responses: map[string][]byte{searchKey: []byte(`{"artists":[{"id":"` + artistID + `","name":"Unrelated Artist"}]}`)}}
-	repository.acceptArtistResponse(intent.InitialProviderInputs[0].OperationID, "provider_artist_search", searchKey, provider.responses[searchKey])
-	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	changed, acquired, err := service.Advance(context.Background(), uuid.New(), 2, 55, persistence.MatchingDeliveryClaim{ExecutionEpoch: 6, RiverAttempt: 2})
-	if err != nil || !changed || !acquired {
-		t.Fatalf("Advance() = %t, %t, %v; want parked transition", changed, acquired, err)
-	}
-	if len(repository.parked) != 1 || len(provider.prepared) != 0 || len(repository.phases) != 0 {
-		t.Fatalf("parked=%d prepared=%d advanced=%d; want policy park without browsing", len(repository.parked), len(provider.prepared), len(repository.phases))
-	}
-	var output map[string]string
-	if err := json.Unmarshal(repository.parked[0].Output, &output); err != nil || output["reason"] != "artist_not_fit" {
-		t.Fatalf("park output=%s err=%v; want artist_not_fit", repository.parked[0].Output, err)
-	}
-}
-
-func TestMatchingAcquisitionArtistFitAllowsMatchingTopArtist(t *testing.T) {
-	const artistID = "11111111-1111-4111-8111-111111111111"
-	const searchKey = "artist-search:0:100:artist"
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
-		OperationID: uuid.New(), Kind: "provider_artist_search", CacheKey: searchKey,
-		Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`),
-	}}}
-	repository := &retrievalAcquisitionRepository{
-		matchingAcquisitionRepositoryFixture: &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Revision: 4, Phase: "admitted"}},
-		capture:                              []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.New(), Tags: json.RawMessage(`{"ALBUMARTIST":["The Artist"]}`)}},
-	}
-	provider := &retrievalAcquisitionProvider{responses: map[string][]byte{searchKey: []byte(`{"artists":[{"id":"` + artistID + `","name":"The Artist"}]}`)}}
-	repository.acceptArtistResponse(intent.InitialProviderInputs[0].OperationID, "provider_artist_search", searchKey, provider.responses[searchKey])
-	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	changed, acquired, err := service.Advance(context.Background(), uuid.New(), 2, 56, persistence.MatchingDeliveryClaim{ExecutionEpoch: 6, RiverAttempt: 2})
-	if err != nil || !changed || !acquired {
-		t.Fatalf("Advance() = %t, %t, %v; want browse transition", changed, acquired, err)
-	}
-	if len(repository.phases) != 1 || repository.phases[0].Phase != persistence.MatchingAcquisitionArtistCatalogPage || len(provider.prepared) != 1 || len(repository.parked) != 0 {
-		t.Fatalf("advanced=%d prepared=%d parked=%d", len(repository.phases), len(provider.prepared), len(repository.parked))
-	}
-}
-
-func TestMatchingAcquisitionCatalogReadyRanksAndAdmitsClaimedTopTen(t *testing.T) {
+func TestMatchingAcquisitionRejectsHistoricalCatalogPage(t *testing.T) {
 	const artistID = "11111111-1111-4111-8111-111111111111"
 	const searchKey = "artist-release-browse:11111111-1111-4111-8111-111111111111:0:100"
 	const initialSearchKey = "artist-search:0:100:Artist"
@@ -268,27 +219,12 @@ func TestMatchingAcquisitionCatalogReadyRanksAndAdmitsClaimedTopTen(t *testing.T
 	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
 	claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 9, RiverAttempt: 3}
 	changed, acquired, err := service.Advance(context.Background(), uuid.New(), 3, 71, claim)
-	if err != nil || !changed || !acquired {
-		t.Fatalf("Advance() = %t, %t, %v; want ranked hydration transition", changed, acquired, err)
-	}
-	if repository.started == nil || repository.started.Phase != persistence.MatchingAcquisitionReleaseHydration || repository.started.Revision != 9 {
-		t.Fatalf("hydration phase=%+v", repository.started)
-	}
-	if len(repository.children) != 10 || len(provider.prepared) != 10 || repository.attempt != 3 || repository.jobID != 71 || repository.claim != claim {
-		t.Fatalf("children=%d prepared=%d delivery=%d/%d/%+v", len(repository.children), len(provider.prepared), repository.attempt, repository.jobID, repository.claim)
-	}
-	if provider.readCount[searchKey] != 0 {
-		t.Fatalf("catalog cache reads for %q = %d, want none (immutable accepted response)", searchKey, provider.readCount[searchKey])
-	}
-	var hydration struct {
-		ReleaseIDs []string `json:"release_ids"`
-	}
-	if err := json.Unmarshal(repository.started.Input, &hydration); err != nil || len(hydration.ReleaseIDs) != 10 {
-		t.Fatalf("hydration input=%s err=%v", repository.started.Input, err)
+	if !errors.Is(err, ErrMatchingAcquisitionReceiptMissing) || changed || !acquired || repository.started != nil || len(provider.prepared) != 0 {
+		t.Fatalf("historical catalog must be rejected: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
 }
 
-func TestMatchingAcquisitionEmptyCatalogParksFromVerifiedPage(t *testing.T) {
+func TestMatchingAcquisitionRejectsHistoricalEmptyCatalogPage(t *testing.T) {
 	const artistID = "11111111-1111-4111-8111-111111111111"
 	const catalogKey = "artist-release-browse:11111111-1111-4111-8111-111111111111:0:100"
 	const initialSearchKey = "artist-search:0:100:Artist"
@@ -316,17 +252,7 @@ func TestMatchingAcquisitionEmptyCatalogParksFromVerifiedPage(t *testing.T) {
 	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
 	claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 9, RiverAttempt: 3}
 	changed, acquired, err := service.Advance(context.Background(), uuid.New(), 3, 72, claim)
-	if err != nil || !changed || !acquired {
-		t.Fatalf("Advance() = %t, %t, %v; want parked no-candidates transition", changed, acquired, err)
-	}
-	if len(repository.parked) != 1 || len(repository.children) != 0 || len(provider.prepared) != 0 || provider.readCount[catalogKey] != 0 {
-		t.Fatalf("parked=%d children=%d prepared=%d reads=%d; want one park and no provider cache read", len(repository.parked), len(repository.children), len(provider.prepared), provider.readCount[catalogKey])
-	}
-	var waiting struct {
-		State  string `json:"state"`
-		Reason string `json:"reason"`
-	}
-	if err := json.Unmarshal(repository.parked[0].Output, &waiting); err != nil || waiting.State != "waiting_policy" || waiting.Reason != "catalog_no_results" {
-		t.Fatalf("park output=%s err=%v; want catalog_no_results manual wait", repository.parked[0].Output, err)
+	if !errors.Is(err, ErrMatchingAcquisitionReceiptMissing) || changed || !acquired || len(repository.parked) != 0 || len(provider.prepared) != 0 {
+		t.Fatalf("historical catalog must be rejected: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
 }

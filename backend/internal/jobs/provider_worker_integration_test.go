@@ -262,6 +262,78 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	}
 }
 
+func TestProviderFetchWorkerArtistLookupPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	repo := persistence.NewSetupManagerRepository(db)
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	const artistID = "33333333-3333-4333-8333-333333333333"
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Path != "/ws/2/artist/"+artistID {
+			t.Errorf("unexpected request: %s", r.URL)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"` + artistID + `","name":"Fixture Artist","sort-name":"Fixture Artist"}`))
+	}))
+	defer server.Close()
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	factory := service.NewProviderFactory(registry, nil, nil, &http.Client{Timeout: 3 * time.Second}, nil)
+	fetch := service.NewProviderFetchService(registry, factory, cache).WithDurableOperations(repo, nil)
+	worker := NewProviderFetchWorker(fetch, service.NewOperations(repo))
+	client, pool, err := StartWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, worker)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	defer stopRiverClient(t, client)
+	fetch = service.NewProviderFetchService(registry, factory, cache).WithDurableOperations(repo, client)
+	worker.fetch = fetch
+	events, stop := client.Subscribe(river.EventKindJobCompleted)
+	defer stop()
+	for i := 0; i < 3; i++ {
+		op, err := fetch.StartProviderOperation(ctx, "artist_lookup", artistID, 0, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op.Kind != "provider_artist_lookup" || *op.ProviderCacheKey != "artist-lookup:"+artistID {
+			t.Fatalf("unexpected operation: %+v", op)
+		}
+		awaitRiverCompletion(t, ctx, events, *op.RiverJobID)
+		finished := readScanDispatchOperation(t, ctx, repo, op.ID)
+		if finished.State != "succeeded" {
+			if finished.SafeError != nil {
+				t.Fatalf("lookup did not succeed: %+v error=%s", finished, *finished.SafeError)
+			}
+			t.Fatalf("lookup did not succeed: %+v", finished)
+		}
+		if i == 0 {
+			// A legacy unversioned projection must not make its cached payload reusable.
+			if _, err := db.NewRaw(`UPDATE provider_source_entity SET content_revision=NULL, last_successful_check_at=NULL
+				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=?`,
+				*op.ProviderSourceID, artistID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.NewRaw(`DELETE FROM provider_source_entity_change
+				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=?`,
+				*op.ProviderSourceID, artistID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("artist lookup requests = %d, want 2", requests.Load())
+	}
+}
+
 // Exercise an actual registered fallback lookup, not just an unrelated explicit
 // lookup: the accepted receipt remains authoritative across a later failed
 // delivery and a legacy cache entry.
@@ -275,12 +347,12 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	const partialReleaseID = "90000000-0000-4000-8000-0000000000f4"
 	const pregapReleaseID = "90000000-0000-4000-8000-0000000000f5"
 	const recordingID = "90000000-0000-4000-8000-0000000000f3"
-	const valid = `{"id":"` + releaseID + `","title":"Captured Album","media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"90000000-0000-4000-8000-0000000000f2","position":1,"number":"1","title":"Receipt Track","recording":{"id":"` + recordingID + `","title":"Receipt Track"}}]}]}`
+	const valid = `{"id":"` + releaseID + `","title":"Captured Album","artist-credit":[],"media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"90000000-0000-4000-8000-0000000000f2","position":1,"number":"1","title":"Receipt Track","recording":{"id":"` + recordingID + `","title":"Receipt Track"}}]}]}`
 	const partial = `{"id":"` + partialReleaseID + `","title":"Partial","media":[{"track-count":2,"track-offset":0,"tracks":[]}]}`
-	const recoveredPayload = `{"id":"` + partialReleaseID + `","title":"Recovered","media":[]}`
+	const recoveredPayload = `{"id":"` + partialReleaseID + `","title":"Recovered","artist-credit":[],"media":[]}`
 	const pregapMain = `{"id":"90000000-0000-4000-8000-0000000000f6","position":1,"number":"1","title":"Main","recording":{"id":"90000000-0000-4000-8000-0000000000f7","title":"Main"}}`
 	const pregapTrack = `{"id":"90000000-0000-4000-8000-0000000000f8","position":0,"number":"0","title":"Hidden","recording":{"id":"90000000-0000-4000-8000-0000000000f9","title":"Hidden"}}`
-	const pregapPayload = `{"id":"` + pregapReleaseID + `","title":"Pregap Album","media":[{"track-count":1,"track-offset":0,"pregap":` + pregapTrack + `,"tracks":[` + pregapMain + `]}]}`
+	const pregapPayload = `{"id":"` + pregapReleaseID + `","title":"Pregap Album","artist-credit":[],"media":[{"track-count":1,"track-offset":0,"pregap":` + pregapTrack + `,"tracks":[` + pregapMain + `]}]}`
 	var lookupBody atomic.Value
 	lookupBody.Store(partial)
 	var partialFirst atomic.Bool

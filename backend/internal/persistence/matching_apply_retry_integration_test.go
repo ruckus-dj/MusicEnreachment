@@ -82,69 +82,15 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 	}
 	assertState("running", op.Attempt, true)
 	setState("failed", "failed", "discarded")
-	if _, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false); err != nil {
-		t.Fatal(err)
-	}
-	assertState("available", op.Attempt+1, false)
-	setState("running", "deferred:tool_installation", "discarded")
-	if err := setup.RecoverMatchingApplyForTerminalJob(ctx, client, jobID+100000); err != nil {
-		t.Fatal(err)
-	}
-	assertState("discarded", op.Attempt+1, true)
-	if err := setup.RecoverMatchingApplyForTerminalJob(ctx, client, jobID); err != nil {
-		t.Fatal(err)
-	}
-	assertState("available", op.Attempt+1, false)
-	setState("running", "working", "discarded")
-	if err := setup.RecoverMatchingApplyForTerminalJob(ctx, client, jobID+100000); err != nil {
-		t.Fatal(err)
-	}
-	assertState("discarded", op.Attempt+1, true)
-	if err := setup.RecoverMatchingApplyForTerminalJob(ctx, client, jobID); err != nil {
-		t.Fatal(err)
-	}
-	failed, err := setup.GetOperation(ctx, id)
-	if err != nil || failed.State != "failed" || failed.SafeError == nil || failed.ProviderDeliveryClaimedAt != nil {
-		t.Fatalf("terminal active apply not failed: %+v, %v", failed, err)
-	}
-	if _, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false); err != nil {
-		t.Fatalf("retry settled same delivery: %v", err)
-	}
-	assertState("available", op.Attempt+2, false)
-	setState("running", "working", "discarded")
-	if err := setup.RecoverUndeliveredMatchingApplies(ctx, client); err != nil {
-		t.Fatal(err)
-	}
-	failed, err = setup.GetOperation(ctx, id)
-	if err != nil || failed.State != "failed" {
-		t.Fatalf("catch-up did not settle terminal apply: %+v, %v", failed, err)
-	}
-	setState("failed", "failed", "discarded")
-	if _, err := db.NewRaw(`UPDATE river_job SET args='{"operation_id":"00000000-0000-0000-0000-000000000000"}'::jsonb WHERE id=?`, jobID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false); err == nil {
-		t.Fatal("explicit retry accepted an unrelated delivery")
+		t.Fatal("retry accepted an unmarked apply snapshot")
 	}
-	setState("running", "working", "discarded")
-	if _, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, true); err != nil {
-		t.Fatalf("startup recovery should ignore invalid delivery: %v", err)
-	}
-	var state string
-	if err := db.NewRaw(`SELECT state FROM river_job WHERE id=?`, jobID).Scan(ctx, &state); err != nil || state != "discarded" {
-		t.Fatalf("invalid delivery was modified: state=%s err=%v", state, err)
-	}
-	if _, err := db.NewRaw(`UPDATE river_job SET args=jsonb_build_object('operation_id', ?::text) WHERE id=?`, id.String(), jobID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
+	assertState("discarded", op.Attempt, true)
 	if _, err := db.NewRaw(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome) VALUES (?,?,'applied')`, id, fixture.group.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := setup.RecoverMatchingApplyForTerminalJob(ctx, client, jobID); err != nil {
-		t.Fatal(err)
+	if _, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false); err == nil {
+		t.Fatal("retry accepted an unmarked apply snapshot with a receipt")
 	}
-	received, err := setup.GetOperation(ctx, id)
-	if err != nil || received.State != "running" {
-		t.Fatalf("receipt-backed operation changed: %+v, %v", received, err)
-	}
+	assertState("discarded", op.Attempt, true)
 }

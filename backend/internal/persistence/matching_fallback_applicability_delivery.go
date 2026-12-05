@@ -156,9 +156,21 @@ func (repository *SetupManagerRepository) advanceFallbackApplicabilityForDeliver
 		return fmt.Errorf("advance fallback applicability: saved calculation context is invalid")
 	}
 	if !reviewHydrated {
+		if snapshot.CanonicalUniverse != nil || snapshot.CanonicalData != nil {
+			if err := validateCanonicalFallbackCalculationWitnessesTx(ctx, tx, snapshot); err != nil {
+				return fmt.Errorf("advance fallback applicability: validate saved canonical witnesses: %w", err)
+			}
+		}
 		persisted, exists, err := loadMatchingFallbackCalculationContext(ctx, tx, runID, expectedRevision)
 		if err != nil || !exists {
 			return err
+		}
+		if snapshot.CanonicalUniverse != nil || snapshot.CanonicalData != nil {
+			shortlist, err := canonicalFallbackCalculationShortlist(persisted, snapshot.AcceptedShortlist.RankedReleaseIDs)
+			if err != nil {
+				return fmt.Errorf("advance fallback applicability: validate canonical ranking: %w", err)
+			}
+			persisted.AcceptedShortlist = shortlist
 		}
 		digest, err := MatchingFallbackCalculationInputDigest(persisted)
 		if err != nil || digest != receipt.InputDigest {
@@ -216,7 +228,11 @@ func (repository *SetupManagerRepository) advanceFallbackApplicabilityForDeliver
 				"stage_index": stageIndex + 1, "previous_calculation_revision": expectedRevision,
 				"previous_input_digest": receipt.InputDigest, "previous_decision_digest": receipt.DecisionDigest,
 			})
-			output, _ = json.Marshal(map[string]any{"request_id": op.ID, "cache_key": *op.ProviderCacheKey})
+			searchOutput := map[string]any{"request_id": op.ID, "cache_key": *op.ProviderCacheKey}
+			if snapshot.CanonicalUniverse != nil {
+				searchOutput["canonical_mode"] = MatchingCanonicalFallbackMode
+			}
+			output, _ = json.Marshal(searchOutput)
 		} else {
 			if preparedNextSearch != nil {
 				return fmt.Errorf("advance fallback applicability: exhausted plan cannot admit another search")
@@ -226,7 +242,14 @@ func (repository *SetupManagerRepository) advanceFallbackApplicabilityForDeliver
 				return fmt.Errorf("advance fallback applicability: validate exhausted-stage history: %w", err)
 			}
 			reviewKeys := snapshot.AcceptedShortlist.ReviewOnlyReleaseIDs()
-			if !reviewHydrated && len(reviewKeys) != 0 {
+			if snapshot.CanonicalUniverse != nil {
+				if reviewHydrated || len(preparedReview) != 0 {
+					return fmt.Errorf("advance fallback applicability: canonical review cannot admit additional lookups")
+				}
+				if err := validateCanonicalFallbackReviewUniverse(snapshot); err != nil {
+					return fmt.Errorf("advance fallback applicability: validate canonical review: %w", err)
+				}
+			} else if !reviewHydrated && len(reviewKeys) != 0 {
 				if len(preparedReview) != len(reviewKeys) {
 					return fmt.Errorf("advance fallback applicability: missing review-only lookup work")
 				}
@@ -335,6 +358,55 @@ func (repository *SetupManagerRepository) advanceFallbackApplicabilityForDeliver
 		return fmt.Errorf("advance fallback applicability: update operation: %w", err)
 	}
 	*changed = true
+	return nil
+}
+
+// validateCanonicalFallbackCalculationWitnessesTx fences the saved headers and
+// the projections consulted by the decision before reading their live versions.
+// Malformed witnesses are corrupt proof, not evidence of a current revision drift.
+func validateCanonicalFallbackCalculationWitnessesTx(ctx context.Context, tx bun.Tx, snapshot MatchingFallbackCalculationContext) error {
+	if snapshot.CanonicalUniverse == nil || snapshot.CanonicalData == nil {
+		return fmt.Errorf("canonical calculation witness is incomplete")
+	}
+	scope := MatchingCanonicalScope{ProviderSourceID: snapshot.RunSourceID, ConfigurationIdentity: snapshot.RunConfiguration}
+	sets := []MatchingCanonicalDependencies{snapshot.CanonicalData.Dependencies}
+	ranked := make(map[string]bool, len(snapshot.AcceptedShortlist.RankedReleaseIDs))
+	for _, id := range snapshot.AcceptedShortlist.RankedReleaseIDs {
+		ranked[id] = true
+	}
+	lookups := make(map[uuid.UUID]string, len(snapshot.Lookups))
+	for _, lookup := range snapshot.Lookups {
+		lookups[lookup.RequestID] = lookup.ReleaseID
+	}
+	for _, receipt := range snapshot.LookupReceipts {
+		id := lookups[receipt.RequestID]
+		if !ranked[id] {
+			continue
+		}
+		var projection ProviderMatchingSnapshot
+		if json.Unmarshal(receipt.AcceptedProjection, &projection) != nil || projection.CanonicalDependencies == nil {
+			return fmt.Errorf("canonical calculation projection witness is invalid")
+		}
+		sets = append(sets, *projection.CanonicalDependencies)
+		delete(ranked, id)
+	}
+	if len(ranked) != 0 {
+		return fmt.Errorf("canonical calculation projection witness is missing")
+	}
+	return validateCanonicalFallbackWitnessSetsTx(ctx, tx, scope, sets)
+}
+
+func validateCanonicalFallbackWitnessSetsTx(ctx context.Context, tx bun.Tx, scope MatchingCanonicalScope, sets []MatchingCanonicalDependencies) error {
+	for _, deps := range sets {
+		if !canonicalDependenciesValid(deps) || deps.Scope != scope {
+			return fmt.Errorf("canonical calculation witness scope is invalid")
+		}
+	}
+	for _, deps := range sets {
+		if err := validateMatchingCanonicalDependenciesTx(ctx, tx, deps); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

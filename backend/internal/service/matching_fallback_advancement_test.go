@@ -59,7 +59,7 @@ func TestMatchingAcquisitionReplaysCalculationReceiptToAdvanceFallbackPlan(t *te
 			intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 3, FallbackQueryPlan: json.RawMessage(`{"schema_version":1,"stages":[{"kind":"album_track","query":"release AND recording","offset":0,"limit":10},{"kind":"track","query":"recording","offset":0,"limit":10}]}`)}
 			repository := &fallbackAdvancementRepository{
 				matchingAcquisitionRepositoryFixture: &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Revision: 12, Phase: persistence.MatchingAcquisitionFallbackApplicability}},
-				receipt:                              &persistence.MatchingFallbackCalculationReceipt{RunID: runID, AcquisitionRevision: 12, StageIndex: 0, LayoutDecision: persistence.MatchingLayoutDecision{Status: test.status}},
+				receipt:                              &persistence.MatchingFallbackCalculationReceipt{RunID: runID, AcquisitionRevision: 12, StageIndex: 0, Context: json.RawMessage(`{"CanonicalUniverse":{},"CanonicalData":{}}`), LayoutDecision: persistence.MatchingLayoutDecision{Status: test.status}},
 			}
 			provider := &fallbackAdvancementProvider{}
 			acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
@@ -74,5 +74,33 @@ func TestMatchingAcquisitionReplaysCalculationReceiptToAdvanceFallbackPlan(t *te
 				t.Fatalf("prepared fallback request=%+v arguments=%s/%d/%d", repository.next.Operation, provider.query, provider.offset, provider.limit)
 			}
 		})
+	}
+}
+
+func TestMatchingAcquisitionRejectsUnmarkedFallbackSearch(t *testing.T) {
+	repository := &matchingAcquisitionRepositoryFixture{}
+	provider := &fallbackAdvancementProvider{}
+	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
+	snapshot := persistence.MatchingAcquisitionSnapshot{Output: json.RawMessage(`{"stage_index":0}`)}
+	changed, _, err := acquisition.advanceFallbackSearch(context.Background(), snapshot, uuid.New(), 1, 1, persistence.MatchingDeliveryClaim{})
+	if err == nil || changed || provider.prepared != 0 || len(repository.phases) != 0 || len(repository.parked) != 0 {
+		t.Fatalf("unmarked fallback search advanced: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestMatchingAcquisitionRejectsUnmarkedFallbackCalculation(t *testing.T) {
+	runID := uuid.New()
+	repository := &fallbackAdvancementRepository{
+		matchingAcquisitionRepositoryFixture: &matchingAcquisitionRepositoryFixture{},
+		receipt: &persistence.MatchingFallbackCalculationReceipt{
+			RunID: runID, AcquisitionRevision: 12, Context: json.RawMessage(`{}`),
+			LayoutDecision: persistence.MatchingLayoutDecision{Status: persistence.MatchingLayoutDecisionNone},
+		},
+	}
+	provider := &fallbackAdvancementProvider{}
+	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
+	changed, _, err := acquisition.advanceFallbackApplicability(context.Background(), persistence.MatchingAcquisitionSnapshot{Revision: 12}, runID, 1, 1, persistence.MatchingDeliveryClaim{})
+	if err == nil || changed || provider.prepared != 0 || repository.next != nil {
+		t.Fatalf("unmarked fallback calculation advanced: changed=%v err=%v", changed, err)
 	}
 }

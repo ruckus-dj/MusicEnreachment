@@ -53,6 +53,7 @@ type MatchingFallbackSealAuthority struct {
 	FullEvaluationContext    json.RawMessage                              `json:"full_evaluation_context,omitempty"`
 	ReviewLookups            []MatchingFallbackCalculationLookupAuthority `json:"review_lookups,omitempty"`
 	ReviewLookupReceipts     []MatchingFallbackLookupReceipt              `json:"review_lookup_receipts,omitempty"`
+	CanonicalDependencies    *MatchingCanonicalDependencies               `json:"canonical_dependencies,omitempty"`
 	Digest                   string                                       `json:"digest"`
 }
 
@@ -271,6 +272,8 @@ func buildMatchingFallbackSealAuthority(
 		return result, false, fmt.Errorf("build fallback seal authority: list calculation history: %w", err)
 	}
 	result.ProofHistory = make([]MatchingFallbackSealCalculationReference, 0, len(revisions))
+	var canonicalSets []MatchingCanonicalDependencies
+	var canonicalStages, legacyStages int
 	if !found && len(revisions) != 0 {
 		return result, false, fmt.Errorf("build fallback seal authority: no-query wait has calculation history")
 	}
@@ -302,6 +305,39 @@ func buildMatchingFallbackSealAuthority(
 			return result, false, fmt.Errorf("build fallback seal authority: proof history contains an unexpected layout status")
 		}
 		result.ProofHistory = append(result.ProofHistory, matchingFallbackSealCalculationReference(receipt))
+		var stage MatchingFallbackCalculationContext
+		if err := json.Unmarshal(receipt.Context, &stage); err != nil {
+			return result, false, fmt.Errorf("build fallback seal authority: decode proof: %w", err)
+		}
+		if stage.CanonicalUniverse == nil && stage.CanonicalData == nil {
+			legacyStages++
+			continue
+		}
+		canonicalStages++
+		if stage.CanonicalUniverse == nil || stage.CanonicalData == nil {
+			return result, false, ErrMatchingCanonicalDependenciesStale
+		}
+		canonicalSets = append(canonicalSets, stage.CanonicalData.Dependencies)
+		scored := make(map[string]bool, len(stage.AcceptedShortlist.RankedReleaseIDs))
+		for _, id := range stage.AcceptedShortlist.RankedReleaseIDs {
+			scored[id] = true
+		}
+		lookupReleases := make(map[uuid.UUID]string, len(stage.Lookups))
+		for _, lookup := range stage.Lookups {
+			lookupReleases[lookup.RequestID] = lookup.ReleaseID
+		}
+		for _, lookup := range stage.LookupReceipts {
+			// The terminal inventory displays every accepted projection. Earlier
+			// stages only used the ranked layouts in their decisions.
+			if index != len(revisions)-1 && !scored[lookupReleases[lookup.RequestID]] {
+				continue
+			}
+			var projection ProviderMatchingSnapshot
+			if json.Unmarshal(lookup.AcceptedProjection, &projection) != nil || projection.CanonicalDependencies == nil {
+				return result, false, ErrMatchingCanonicalDependenciesStale
+			}
+			canonicalSets = append(canonicalSets, *projection.CanonicalDependencies)
+		}
 	}
 	// The selected reference must be exactly the final ordered receipt, so an
 	// earlier stage layout cannot be substituted for the terminal one.
@@ -315,7 +351,14 @@ func buildMatchingFallbackSealAuthority(
 		}
 	}
 
-	if result.Disposition == "review_exhausted" && len(sealed.AcceptedShortlist.ReviewOnlyReleaseIDs()) > 0 {
+	if found && sealed.CanonicalUniverse != nil {
+		if wait.ReviewHydration != 0 {
+			return result, false, fmt.Errorf("build fallback seal authority: canonical proof has unexpected review-only hydration")
+		}
+		if err := validateCanonicalSealTerminalReceipts(ctx, database, sealed); err != nil {
+			return result, false, fmt.Errorf("build fallback seal authority: validate canonical terminal universe: %w", err)
+		}
+	} else if result.Disposition == "review_exhausted" && len(sealed.AcceptedShortlist.ReviewOnlyReleaseIDs()) > 0 {
 		if wait.ReviewHydration != revision-1 || wait.ReviewHydration != wait.CalculationRevision+1 {
 			return result, false, fmt.Errorf("build fallback seal authority: exhausted review hydration is missing")
 		}
@@ -325,6 +368,23 @@ func buildMatchingFallbackSealAuthority(
 		}
 	} else if wait.ReviewHydration != 0 {
 		return result, false, fmt.Errorf("build fallback seal authority: unexpected review-only hydration")
+	}
+	if canonicalStages > 0 {
+		if legacyStages > 0 {
+			return result, false, ErrMatchingCanonicalDependenciesStale
+		}
+		for _, lookup := range result.ReviewLookupReceipts {
+			var projection ProviderMatchingSnapshot
+			if json.Unmarshal(lookup.AcceptedProjection, &projection) != nil || projection.CanonicalDependencies == nil {
+				return result, false, ErrMatchingCanonicalDependenciesStale
+			}
+			canonicalSets = append(canonicalSets, *projection.CanonicalDependencies)
+		}
+		dependencies, err := MergeMatchingCanonicalDependencies(canonicalSets...)
+		if err != nil || dependencies.Scope.ProviderSourceID != sealed.RunSourceID || dependencies.Scope.ConfigurationIdentity != sealed.RunConfiguration {
+			return result, false, ErrMatchingCanonicalDependenciesStale
+		}
+		result.CanonicalDependencies = &dependencies
 	}
 	result.SchemaVersion = MatchingFrozenAuthorityVersion
 	result.RunID, result.WaitRevision = runID, revision
@@ -360,6 +420,39 @@ func buildMatchingFallbackSealAuthority(
 	digest := sha256.Sum256(canonical)
 	result.Digest = hex.EncodeToString(digest[:])
 	return result, true, nil
+}
+
+// validateCanonicalSealTerminalReceipts binds the complete displayed inventory
+// to the original universe hydration, rather than a second review lookup wave.
+func validateCanonicalSealTerminalReceipts(ctx context.Context, database bun.IDB, stage MatchingFallbackCalculationContext) error {
+	if stage.CanonicalUniverse == nil || stage.CanonicalData == nil {
+		return ErrMatchingCanonicalDependenciesStale
+	}
+	shortlist, err := canonicalFallbackCalculationShortlist(stage, stage.AcceptedShortlist.RankedReleaseIDs)
+	if err != nil || !matchingShortlistsEqual(shortlist, stage.AcceptedShortlist) {
+		return fmt.Errorf("canonical shortlist is invalid")
+	}
+	scope := MatchingFallbackProviderSource{
+		ID: stage.RunSourceID, ProviderID: stage.RunProviderID,
+		Endpoint: stage.RunEndpoint, ConfigurationIdentity: stage.RunConfiguration,
+	}
+	universe := stage.CanonicalUniverse.ReleaseIDs
+	releases, err := fallbackLayoutAcceptedReleases(stage, scope, universe, universe, true)
+	if err != nil || len(releases) != len(universe) {
+		return fmt.Errorf("canonical universe lookup set is incomplete")
+	}
+	for _, receipt := range stage.LookupReceipts {
+		saved, err := getMatchingFallbackLookupReceipt(ctx, database, stage.RunID, receipt.RequestID)
+		if err != nil {
+			return err
+		}
+		expected, _ := json.Marshal(receipt)
+		actual, _ := json.Marshal(saved)
+		if saved == nil || !matchingJSONEqual(expected, actual) {
+			return fmt.Errorf("canonical universe lookup receipt differs from owned receipt")
+		}
+	}
+	return nil
 }
 
 func loadMatchingFallbackSealFrozenRun(

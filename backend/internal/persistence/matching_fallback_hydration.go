@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 
 	"github.com/google/uuid"
 )
@@ -32,7 +31,8 @@ func (repository *SetupManagerRepository) CompleteFallbackHydrationForDelivery(
 		SearchManifest          json.RawMessage           `json:"search_manifest"`
 	}
 	var output struct {
-		Lookups []struct {
+		CanonicalMode string `json:"canonical_mode"`
+		Lookups       []struct {
 			ReleaseID string    `json:"release_id"`
 			RequestID uuid.UUID `json:"request_id"`
 			CacheKey  string    `json:"cache_key"`
@@ -60,12 +60,9 @@ func (repository *SetupManagerRepository) CompleteFallbackHydrationForDelivery(
 		searchReceipt.PayloadSHA256 != searchProvenance[0].PayloadSHA {
 		return false, fmt.Errorf("complete fallback hydration: accepted search receipt is unavailable")
 	}
-	shortlistKeys := make([]string, 0, len(input.AcceptedShortlist.RankedReleaseIDs))
-	shortlistKeys = append(shortlistKeys, input.AcceptedShortlist.RankedReleaseIDs...)
-	sort.Strings(shortlistKeys)
-	if input.AcceptedShortlist.ValidateFallbackSearch(registration.Kind, *searchReceipt) != nil ||
-		!equalStringSlices(shortlistKeys, input.ReleaseIDs) {
-		return false, fmt.Errorf("complete fallback hydration: accepted shortlist differs from registered search")
+	_, err = validateCanonicalFallbackSearchProof(MatchingAcquisitionPhase{Input: snapshot.Input, Output: snapshot.Output}, registration.Kind, *searchReceipt, len(output.Lookups))
+	if err != nil {
+		return false, fmt.Errorf("complete fallback hydration: %w", err)
 	}
 	receipts := make([]map[string]any, 0, len(output.Lookups))
 	for index, lookup := range output.Lookups {
@@ -89,8 +86,10 @@ func (repository *SetupManagerRepository) CompleteFallbackHydrationForDelivery(
 		receipts = append(receipts, map[string]any{"release_id": lookup.ReleaseID, "request_id": lookup.RequestID,
 			"cache_key": lookup.CacheKey, "payload_sha256": receipt.PayloadSHA256, "projection_sha256": receipt.ProjectionSHA256})
 	}
-	phaseOutput, _ := json.Marshal(map[string]any{"stage_index": input.StageIndex, "search_request_id": input.SearchRequestID,
-		"origin_hydration_revision": input.OriginHydrationRevision, "search_receipt": searchProvenance[0], "search_manifest": input.SearchManifest, "lookup_receipts": receipts})
+	phaseFields := map[string]any{"stage_index": input.StageIndex, "search_request_id": input.SearchRequestID,
+		"origin_hydration_revision": input.OriginHydrationRevision, "search_receipt": searchProvenance[0], "search_manifest": input.SearchManifest, "lookup_receipts": receipts}
+	phaseFields["canonical_mode"] = MatchingCanonicalFallbackMode
+	phaseOutput, _ := json.Marshal(phaseFields)
 	phase := MatchingAcquisitionPhase{Revision: expectedRevision + 1, Phase: MatchingAcquisitionFallbackApplicability,
 		Input: snapshot.Input, Output: phaseOutput, ResponseProvenance: searchProvenanceBytes}
 	return repository.advanceMatchingAcquisitionForDelivery(ctx, client, runID, attempt, riverJobID, claim, expectedRevision, phase, nil, nil)

@@ -44,9 +44,32 @@ type ArtistMatchingReviewRefreshCandidate struct {
 // current automatic artist-catalog evaluations in ascending group order. The
 // keyset cursor is the last group ID from the previous page.
 func (repository *SetupManagerRepository) ListArtistMatchingReviewRefreshCandidates(ctx context.Context, after uuid.UUID, limit int) ([]ArtistMatchingReviewRefreshCandidate, error) {
+	return repository.listArtistMatchingReviewRefreshCandidates(ctx, after, limit, nil, "", 0)
+}
+
+// LoadCanonicalArtistMatchingReviewCandidate only returns the exact evaluation
+// observed by the canonical drift scan, and applies the same eligibility
+// predicates as the ordinary artist review scan.
+func (repository *SetupManagerRepository) LoadCanonicalArtistMatchingReviewCandidate(ctx context.Context, drift MatchingCanonicalReviewDrift) (ArtistMatchingReviewRefreshCandidate, bool, error) {
+	if drift.GroupID == uuid.Nil || drift.EvaluationRevision == "" || drift.AuthorityMode != "automatic" {
+		return ArtistMatchingReviewRefreshCandidate{}, false, nil
+	}
+	rows, err := repository.listArtistMatchingReviewRefreshCandidates(ctx, uuid.Nil, 1, &drift.GroupID, drift.EvaluationRevision, drift.AuthorityRevision)
+	if err != nil {
+		return ArtistMatchingReviewRefreshCandidate{}, false, err
+	}
+	if len(rows) == 0 {
+		return ArtistMatchingReviewRefreshCandidate{}, false, nil
+	}
+	return rows[0], true, nil
+}
+
+func (repository *SetupManagerRepository) listArtistMatchingReviewRefreshCandidates(ctx context.Context, after uuid.UUID, limit int, exactGroup *uuid.UUID, exactRevision string, exactAuthorityRevision int64) ([]ArtistMatchingReviewRefreshCandidate, error) {
 	if limit < 1 || limit > 256 {
 		return nil, fmt.Errorf("list artist matching review refresh candidates: limit must be between 1 and 256")
 	}
+	// Canonical reviews are refreshed only after an exact dependency drift scan;
+	// the unscoped legacy scan must not compare them with live raw projections.
 	var rows []struct {
 		GroupID            uuid.UUID `bun:"group_id"`
 		RunID              uuid.UUID `bun:"run_id"`
@@ -76,6 +99,8 @@ func (repository *SetupManagerRepository) ListArtistMatchingReviewRefreshCandida
 			AND config.setting_value=run.provider_configuration_identity
 		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=evaluation.group_id
 		WHERE evaluation.group_id > ?
+			AND (?::uuid IS NULL OR (evaluation.group_id=? AND evaluation.evaluation_revision=? AND COALESCE(authority.revision,0)=?))
+			AND (?::uuid IS NOT NULL OR evaluation.canonical_dependencies IS NULL)
 			AND evaluation.evaluation_revision IS NOT NULL
 			AND evaluation.fence_version=2
 			AND evaluation.target_run_id IS NOT NULL
@@ -108,7 +133,7 @@ func (repository *SetupManagerRepository) ListArtistMatchingReviewRefreshCandida
 				WHERE delivery.run_id=run.id AND delivery.consumed_at IS NULL AND job.finalized_at IS NULL
 			)
 		ORDER BY evaluation.group_id
-		LIMIT ?`, after, limit).Scan(ctx, &rows); err != nil {
+		LIMIT ?`, after, exactGroup, exactGroup, exactRevision, exactAuthorityRevision, exactGroup, limit).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("list artist matching review refresh candidates: %w", err)
 	}
 	candidates := make([]ArtistMatchingReviewRefreshCandidate, 0, len(rows))
@@ -183,6 +208,20 @@ func (repository *SetupManagerRepository) LoadArtistMatchingReviewRefreshScope(c
 		}
 		if binding.GroupID != candidate.GroupID {
 			return fmt.Errorf("load artist matching review refresh scope: immutable target differs from candidate")
+		}
+		var canonical bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_acquisition_phase
+			WHERE run_id=? AND phase='artist_release_headers' AND output->>'canonical_mode'='canonical_artist_v1')`,
+			candidate.RunID).Scan(ctx, &canonical); err != nil {
+			return err
+		}
+		if canonical {
+			current, err := readCanonicalArtistReviewSeal(ctx, tx, candidate.RunID, candidate.GroupID)
+			if err != nil {
+				return err
+			}
+			input, exists = current, true
+			return nil
 		}
 		scope, found, err := readArtistMatchingReviewRefreshSealedScope(ctx, tx, candidate.RunID)
 		if err != nil {
@@ -362,57 +401,45 @@ func readArtistMatchingReviewRefreshSealedScope(ctx context.Context, tx bun.Tx, 
 	return scope, true, nil
 }
 
-type artistMatchingReviewManifestPage struct {
-	Revision   int64     `json:"revision"`
-	RequestID  uuid.UUID `json:"request_id"`
-	CacheKey   string    `json:"cache_key"`
-	PayloadSHA string    `json:"payload_sha256"`
-}
-
 // artistMatchingReviewCatalogManifest recomputes the accepted catalog digest
 // from the append-only phase provenance alone. Response payloads are immutable
 // historical evidence for this path, so today's cache must not participate.
 func artistMatchingReviewCatalogManifest(ctx context.Context, tx bun.Tx, runID uuid.UUID) ([32]byte, []string, error) {
-	var phases []struct {
-		Revision   int64  `bun:"revision"`
-		Phase      string `bun:"phase"`
-		Provenance []byte `bun:"response_provenance"`
+	var canonical bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_acquisition_phase
+		WHERE run_id=? AND phase='artist_release_headers' AND output->>'canonical_mode'='canonical_artist_v1')`, runID).Scan(ctx, &canonical); err != nil {
+		return [32]byte{}, nil, fmt.Errorf("read artist matching review catalog mode: %w", err)
 	}
-	if err := tx.NewRaw(`SELECT revision, phase, response_provenance FROM matching_acquisition_phase
-		WHERE run_id=? AND phase IN ('artist_catalog_page','catalog_ready') ORDER BY revision`, runID).Scan(ctx, &phases); err != nil {
-		return [32]byte{}, nil, fmt.Errorf("read artist matching review catalog phases: %w", err)
-	}
-	if len(phases) < 2 || phases[0].Revision != 1 || phases[len(phases)-1].Phase != "catalog_ready" {
-		return [32]byte{}, nil, fmt.Errorf("read artist matching review catalog phases: durable catalog is incomplete")
-	}
-	manifest := make([]artistMatchingReviewManifestPage, 0, len(phases))
-	keys := make([]string, 0, len(phases))
-	seen := make(map[string]bool, len(phases))
-	for index, phase := range phases {
-		if phase.Revision != int64(index+1) {
-			return [32]byte{}, nil, fmt.Errorf("read artist matching review catalog phases: phase sequence has a gap")
+	if canonical {
+		digest, _, err := matchingCanonicalArtistCatalogManifest(ctx, tx, runID)
+		if err != nil {
+			return [32]byte{}, nil, err
 		}
-		var provenance []matchingAcquisitionResponseProvenance
-		if err := json.Unmarshal(phase.Provenance, &provenance); err != nil || len(provenance) != 1 {
-			return [32]byte{}, nil, fmt.Errorf("read artist matching review catalog phases: provenance is invalid")
+		var phases []struct {
+			Provenance []byte `bun:"response_provenance"`
 		}
-		entry := provenance[0]
-		if entry.RequestID == uuid.Nil || entry.CacheKey == "" || len(mustDecodeSHA256(entry.PayloadSHA)) != sha256.Size || seen[entry.CacheKey] {
-			return [32]byte{}, nil, fmt.Errorf("read artist matching review catalog phases: provenance entry is invalid")
+		if err := tx.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase
+			WHERE run_id=? AND revision BETWEEN 1 AND 3 ORDER BY revision`, runID).Scan(ctx, &phases); err != nil {
+			return [32]byte{}, nil, fmt.Errorf("read canonical artist review provenance: %w", err)
 		}
-		seen[entry.CacheKey] = true
-		manifest = append(manifest, artistMatchingReviewManifestPage{
-			Revision: phase.Revision, RequestID: entry.RequestID,
-			CacheKey: entry.CacheKey, PayloadSHA: entry.PayloadSHA,
-		})
-		keys = append(keys, entry.CacheKey)
+		if len(phases) != 3 {
+			return [32]byte{}, nil, fmt.Errorf("read canonical artist review provenance: incomplete phases")
+		}
+		keys := make([]string, 0, len(phases))
+		seen := make(map[string]bool, len(phases))
+		for _, phase := range phases {
+			var provenance []matchingAcquisitionResponseProvenance
+			if json.Unmarshal(phase.Provenance, &provenance) != nil || len(provenance) != 1 ||
+				provenance[0].CacheKey == "" || seen[provenance[0].CacheKey] {
+				return [32]byte{}, nil, fmt.Errorf("read canonical artist review provenance: invalid cache key")
+			}
+			seen[provenance[0].CacheKey] = true
+			keys = append(keys, provenance[0].CacheKey)
+		}
+		sort.Strings(keys)
+		return digest, keys, nil
 	}
-	encoded, err := json.Marshal(manifest)
-	if err != nil {
-		return [32]byte{}, nil, fmt.Errorf("read artist matching review catalog phases: encode manifest: %w", err)
-	}
-	sort.Strings(keys)
-	return sha256.Sum256(encoded), keys, nil
+	return [32]byte{}, nil, fmt.Errorf("read artist matching review catalog: unsupported noncanonical catalog")
 }
 
 func validateArtistMatchingReviewHydrationMembership(ctx context.Context, tx bun.Tx, runID uuid.UUID, sealedRevision int64, input MatchingAcquisitionEvaluationInput) ([]string, error) {
@@ -428,7 +455,10 @@ func validateArtistMatchingReviewHydrationMembership(ctx context.Context, tx bun
 		return nil, fmt.Errorf("read artist matching review hydration manifest: %w", err)
 	}
 	var manifest struct {
-		ReleaseIDs []string `json:"release_ids"`
+		Mode       string                         `json:"canonical_mode"`
+		ReleaseIDs []string                       `json:"release_ids"`
+		Ranked     []string                       `json:"ranked_release_ids"`
+		Deps       *MatchingCanonicalDependencies `json:"canonical_dependencies"`
 	}
 	var output struct {
 		Lookups []struct {
@@ -438,13 +468,21 @@ func validateArtistMatchingReviewHydrationMembership(ctx context.Context, tx bun
 		} `json:"lookups"`
 	}
 	if json.Unmarshal(phase.Input, &manifest) != nil || json.Unmarshal(phase.Output, &output) != nil ||
-		len(manifest.ReleaseIDs) != len(input.ReleaseIDs) || len(output.Lookups) != len(input.ReleaseIDs) {
+		len(output.Lookups) != len(input.ReleaseIDs) {
 		return nil, fmt.Errorf("read artist matching review hydration: manifest is incomplete")
+	}
+	if manifest.Mode != "canonical_artist_v1" || input.CanonicalDependencies == nil || len(manifest.ReleaseIDs) != 0 {
+		return nil, fmt.Errorf("read artist matching review hydration: invalid canonical mode")
+	}
+	manifestIDs := append([]string(nil), manifest.Ranked...)
+	sort.Strings(manifestIDs)
+	if !equalStringSlices(manifestIDs, input.ReleaseIDs) {
+		return nil, fmt.Errorf("read artist matching review hydration: selection differs from manifest")
 	}
 	lookupKeys := make([]string, 0, len(output.Lookups))
 	for index, releaseID := range input.ReleaseIDs {
 		lookup := output.Lookups[index]
-		if manifest.ReleaseIDs[index] != releaseID || lookup.ReleaseID != releaseID || lookup.RequestID == uuid.Nil ||
+		if lookup.ReleaseID != releaseID || lookup.RequestID == uuid.Nil ||
 			lookup.CacheKey != "release-lookup:"+releaseID {
 			return nil, fmt.Errorf("read artist matching review hydration: lookup differs from selected releases")
 		}
@@ -477,6 +515,30 @@ func validateArtistMatchingReviewHydrationMembership(ctx context.Context, tx bun
 		dependency, ok := byKey[lookup.RequestID.String()+"\x00"+lookup.CacheKey]
 		if !ok || dependency.outcome == nil || *dependency.outcome != "succeeded" || dependency.kind != "provider_release_lookup" {
 			return nil, fmt.Errorf("read artist matching review hydration: selected lookup dependency is not a successful release lookup")
+		}
+	}
+	if manifest.Mode == "canonical_artist_v1" {
+		if manifest.Deps == nil || !canonicalDependenciesValid(*manifest.Deps) {
+			return nil, fmt.Errorf("read artist matching review hydration: canonical proof is invalid")
+		}
+		sets := []MatchingCanonicalDependencies{*manifest.Deps}
+		for _, lookup := range output.Lookups {
+			receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, matchingAcquisitionResponseProvenance{
+				RequestID: lookup.RequestID, CacheKey: lookup.CacheKey, PayloadSHA: input.ReleaseLookupPayloadSHA256[lookup.CacheKey],
+			})
+			if err != nil || receipt == nil || receipt.Kind != "provider_release_lookup" || receipt.Projection == nil || receipt.Projection.CanonicalDependencies == nil {
+				return nil, fmt.Errorf("read artist matching review hydration: canonical lookup receipt is invalid")
+			}
+			sets = append(sets, *receipt.Projection.CanonicalDependencies)
+		}
+		merged, err := MergeMatchingCanonicalDependencies(sets...)
+		if err != nil {
+			return nil, fmt.Errorf("read artist matching review hydration: canonical receipt dependencies conflict: %w", err)
+		}
+		expected, _ := json.Marshal(merged)
+		actual, _ := json.Marshal(input.CanonicalDependencies)
+		if !matchingJSONEqual(expected, actual) {
+			return nil, fmt.Errorf("read artist matching review hydration: canonical receipt dependencies differ")
 		}
 	}
 	return lookupKeys, nil
@@ -540,6 +602,18 @@ func (repository *SetupManagerRepository) PublishArtistMatchingReviewRefresh(ctx
 		if err := validateArtistMatchingReviewRefreshCurrent(ctx, tx, candidate); err != nil {
 			return err
 		}
+		// The legacy refresh below authenticates only the historical sealed
+		// shortlist. It cannot safely replace a canonical review: membership or
+		// any unselected header may have changed since that seal. Leave that
+		// review to the canonical drift path instead.
+		var canonical bool
+		if err := tx.NewRaw(`SELECT canonical_dependencies IS NOT NULL FROM incoming_match_evaluation
+			WHERE group_id=? AND evaluation_revision=?`, candidate.GroupID, candidate.EvaluationRevision).Scan(ctx, &canonical); err != nil {
+			return fmt.Errorf("publish artist matching review refresh: read canonical scope: %w", err)
+		}
+		if canonical {
+			return fmt.Errorf("publish artist matching review refresh: canonical review requires current membership: %w", ErrIncomingMatchConflict)
+		}
 		if err := bindArtistMatchingReviewRefreshEvaluation(binding, scope, candidate, &evaluation); err != nil {
 			return err
 		}
@@ -601,6 +675,233 @@ func (repository *SetupManagerRepository) PublishArtistMatchingReviewRefresh(ctx
 			"previous_threshold", candidate.PairThreshold, "observed_threshold", observedThreshold)
 	}
 	return changed, nil
+}
+
+// PublishCanonicalArtistMatchingReviewRefresh replaces only review evidence.
+// The historical seal authenticates discovery, not the newly ranked selection.
+func (repository *SetupManagerRepository) PublishCanonicalArtistMatchingReviewRefresh(ctx context.Context, candidate ArtistMatchingReviewRefreshCandidate, evaluation IncomingMatchEvaluation) (bool, error) {
+	if err := validateArtistMatchingReviewCandidate(candidate); err != nil {
+		return false, err
+	}
+	if err := validateIncomingMatchEvaluationStructure(evaluation, false); err != nil {
+		return false, err
+	}
+	if evaluation.ScopeVersion != 4 || evaluation.TargetFenceVersion != 2 || len(evaluation.Groups) != 1 ||
+		evaluation.Groups[0].GroupID != candidate.GroupID ||
+		(evaluation.TargetRunID != uuid.Nil && evaluation.TargetRunID != candidate.RunID) ||
+		(evaluation.MatchingAuthorityMode != "" && evaluation.MatchingAuthorityMode != "automatic") {
+		return false, fmt.Errorf("publish canonical artist review: invalid target")
+	}
+	deps := evaluation.Groups[0].CanonicalDependencies
+	if deps == nil || !canonicalDependenciesValid(*deps) {
+		return false, fmt.Errorf("publish canonical artist review: canonical dependencies are required")
+	}
+	changed := false
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		binding, found, err := readArtistMatchingReviewRefreshRun(ctx, tx, candidate.RunID)
+		if err != nil {
+			return err
+		}
+		if !found || binding.GroupID != candidate.GroupID {
+			return ErrIncomingMatchConflict
+		}
+		seal, err := readCanonicalArtistReviewSeal(ctx, tx, candidate.RunID, candidate.GroupID)
+		if err != nil {
+			return err
+		}
+		if err := validateArtistMatchingReviewRefreshCurrent(ctx, tx, candidate); err != nil {
+			return err
+		}
+		var saved []byte
+		err = tx.NewRaw(`SELECT canonical_dependencies FROM incoming_match_evaluation
+			WHERE group_id=? AND evaluation_revision=? AND canonical_dependencies IS NOT NULL`,
+			candidate.GroupID, candidate.EvaluationRevision).Scan(ctx, &saved)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIncomingMatchConflict
+		}
+		if err != nil {
+			return fmt.Errorf("publish canonical artist review: read previous dependencies: %w", err)
+		}
+		var previous MatchingCanonicalDependencies
+		if json.Unmarshal(saved, &previous) != nil || !canonicalDependenciesValid(previous) ||
+			seal.CanonicalDependencies == nil || !canonicalDependenciesValid(*seal.CanonicalDependencies) ||
+			len(previous.Discographies) != 1 || len(seal.CanonicalDependencies.Discographies) != 1 ||
+			previous.Discographies[0].ArtistMBID != seal.CanonicalDependencies.Discographies[0].ArtistMBID ||
+			previous.Scope != seal.CanonicalDependencies.Scope {
+			return ErrIncomingMatchConflict
+		}
+		artist := previous.Discographies[0].ArtistMBID
+		if deps.Scope != previous.Scope || len(deps.Discographies) != 1 || deps.Discographies[0].ArtistMBID != artist {
+			return ErrIncomingMatchConflict
+		}
+		// Reuse the immutable target and member checks without treating the old
+		// top ten as authority for the newly selected current graph.
+		lookupKeys := make([]string, len(evaluation.Provider.ReleaseKeys))
+		for i, id := range evaluation.Provider.ReleaseKeys {
+			lookupKeys[i] = "release-lookup:" + id
+		}
+		scope := artistMatchingReviewRefreshSealedScope{
+			Input:      MatchingAcquisitionEvaluationInput{ReleaseIDs: evaluation.Provider.ReleaseKeys},
+			LookupKeys: lookupKeys,
+		}
+		if err := bindArtistMatchingReviewRefreshEvaluation(binding, scope, candidate, &evaluation); err != nil {
+			return err
+		}
+		evidence, err := markMatchingProviderRefreshReview(evaluation.Groups[0].Evidence)
+		if err != nil {
+			return err
+		}
+		evaluation.Groups[0].Evidence = evidence
+		expected := map[uuid.UUID]*string{candidate.GroupID: &candidate.EvaluationRevision}
+		validate := func(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
+			if err := lockAndValidateMatchProvider(ctx, tx, evaluation); err != nil {
+				return err
+			}
+			var catalog struct {
+				Membership []byte `bun:"release_mbids"`
+				Hints      []byte `bun:"release_hints"`
+			}
+			err := tx.NewRaw(`SELECT release_mbids,release_hints FROM provider_artist_discography
+				WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?
+				AND content_revision=? AND last_verified_at IS NOT NULL AND release_mbids IS NOT NULL AND release_hints IS NOT NULL FOR SHARE`,
+				deps.Scope.ProviderSourceID, deps.Scope.ConfigurationIdentity, artist, deps.Discographies[0].ContentRevision).Scan(ctx, &catalog)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrIncomingMatchConflict
+			}
+			if err != nil {
+				return fmt.Errorf("publish canonical artist review: read membership: %w", err)
+			}
+			var ids []string
+			var hints []ArtistDiscographyReleaseHint
+			if json.Unmarshal(catalog.Membership, &ids) != nil || ids == nil ||
+				json.Unmarshal(catalog.Hints, &hints) != nil || hints == nil || len(ids) != len(hints) {
+				return ErrIncomingMatchConflict
+			}
+			for i := range ids {
+				if ids[i] != hints[i].ReleaseID {
+					return ErrIncomingMatchConflict
+				}
+			}
+			if err := validateCanonicalArtistReviewMembership(artist, ids, *deps, evaluation.Provider.ReleaseKeys); err != nil {
+				return err
+			}
+			return validateCanonicalArtistReviewCards(ctx, tx, deps.Scope.ProviderSourceID, artist, ids)
+		}
+		if err := replaceIncomingMatchesTx(ctx, tx, evaluation, expected, "automatic", validate); err != nil {
+			return fmt.Errorf("publish canonical artist review: %w", err)
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
+func validateCanonicalArtistReviewCards(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, artist string, releases []string) error {
+	type card struct {
+		Key      string `bun:"provider_key"`
+		Kind     string `bun:"entity_kind"`
+		Name     string `bun:"name"`
+		Fields   []byte `bun:"fields"`
+		Evidence []byte `bun:"field_evidence"`
+		Complete bool   `bun:"complete"`
+	}
+	var cards []card
+	if err := tx.NewRaw(`SELECT provider_key,entity_kind,name,fields,field_evidence,complete FROM provider_source_entity
+		WHERE provider_source_id=? AND ((entity_kind='artist' AND provider_key=?) OR
+		(entity_kind='release' AND provider_key IN (?))) FOR SHARE`, sourceID, artist, bun.List(releases)).Scan(ctx, &cards); err != nil {
+		return fmt.Errorf("publish canonical artist review: read direct cards: %w", err)
+	}
+	if len(cards) != len(releases)+1 {
+		return ErrIncomingMatchConflict
+	}
+	for _, card := range cards {
+		_, usable, err := canonicalMatchingDirectFields(card.Kind, card.Name, card.Fields, card.Evidence, card.Complete)
+		if err != nil {
+			return err
+		}
+		if !usable {
+			return ErrIncomingMatchConflict
+		}
+	}
+	return nil
+}
+
+func readCanonicalArtistReviewSeal(ctx context.Context, tx bun.Tx, runID, groupID uuid.UUID) (MatchingAcquisitionEvaluationInput, error) {
+	var row struct {
+		Input          []byte `bun:"input"`
+		InputDigest    []byte `bun:"input_digest"`
+		CatalogDigest  []byte `bun:"catalog_digest"`
+		SealedRevision int64  `bun:"acquisition_revision"`
+		Revision       int64  `bun:"revision"`
+		CurrentPhase   string `bun:"current_phase"`
+		Phase          string `bun:"phase"`
+	}
+	err := tx.NewRaw(`SELECT seal.input,seal.input_digest,seal.catalog_digest,seal.acquisition_revision,
+		acquisition.revision,acquisition.current_phase,phase.phase
+		FROM matching_acquisition_seal seal
+		JOIN matching_acquisition acquisition ON acquisition.run_id=seal.run_id
+		JOIN matching_acquisition_phase phase ON phase.run_id=seal.run_id AND phase.revision=acquisition.revision
+		WHERE seal.run_id=?`, runID).Scan(ctx, &row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MatchingAcquisitionEvaluationInput{}, ErrIncomingMatchConflict
+	}
+	if err != nil {
+		return MatchingAcquisitionEvaluationInput{}, err
+	}
+	var decoded MatchingAcquisitionEvaluationInput
+	if row.CurrentPhase != "evaluation_sealed" || row.Phase != "evaluation_sealed" ||
+		row.Revision != row.SealedRevision || json.Unmarshal(row.Input, &decoded) != nil {
+		return decoded, ErrIncomingMatchConflict
+	}
+	input, _, digest, err := canonicalMatchingAcquisitionInput(decoded)
+	if err != nil || !equalDigest(row.InputDigest, digest[:]) || input.SchemaVersion != 2 ||
+		len(input.GroupIDs) != 1 || input.GroupIDs[0] != groupID || input.CanonicalDependencies == nil {
+		return decoded, ErrIncomingMatchConflict
+	}
+	catalogDigest, catalogKeys, err := artistMatchingReviewCatalogManifest(ctx, tx, runID)
+	if err != nil || !equalDigest(row.CatalogDigest, catalogDigest[:]) || !equalSortedStrings(catalogKeys, input.CatalogCacheKeys) {
+		return decoded, ErrIncomingMatchConflict
+	}
+	keys, err := validateArtistMatchingReviewHydrationMembership(ctx, tx, runID, row.SealedRevision, input)
+	if err != nil || !equalSortedStrings(keys, input.ReleaseLookupCacheKeys) {
+		return decoded, ErrIncomingMatchConflict
+	}
+	return input, nil
+}
+
+func validateCanonicalArtistReviewMembership(artist string, ids []string, deps MatchingCanonicalDependencies, selected []string) error {
+	if len(ids) == 0 || len(selected) == 0 || len(selected) > MatchingReleaseShortlistLimit {
+		return ErrIncomingMatchConflict
+	}
+	membership := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if !validCanonicalID(id) || membership[id] {
+			return ErrIncomingMatchConflict
+		}
+		membership[id] = true
+	}
+	artistFound := false
+	headers := make(map[string]bool, len(ids))
+	for _, ref := range deps.Entities {
+		if ref.Kind == "artist" && ref.MBID == artist && !ref.Absent {
+			artistFound = true
+		}
+		if ref.Kind == "release" && membership[ref.MBID] && !ref.Absent {
+			headers[ref.MBID] = true
+		}
+	}
+	if !artistFound || len(headers) != len(membership) {
+		return ErrIncomingMatchConflict
+	}
+	for _, id := range selected {
+		if !membership[id] {
+			return ErrIncomingMatchConflict
+		}
+	}
+	return nil
 }
 
 func validateArtistMatchingReviewRefreshCurrent(ctx context.Context, tx bun.Tx, candidate ArtistMatchingReviewRefreshCandidate) error {

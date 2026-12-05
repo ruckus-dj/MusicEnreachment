@@ -57,11 +57,12 @@ type IncomingMatchCandidate struct {
 }
 
 type IncomingMatchGroupEvaluation struct {
-	GroupID       uuid.UUID
-	GroupRevision string
-	Members       []IncomingMatchMemberFence
-	Candidates    []IncomingMatchCandidate
-	Evidence      json.RawMessage
+	GroupID               uuid.UUID
+	GroupRevision         string
+	Members               []IncomingMatchMemberFence
+	Candidates            []IncomingMatchCandidate
+	Evidence              json.RawMessage
+	CanonicalDependencies *MatchingCanonicalDependencies
 }
 
 // IncomingMatchProviderFence is an accepted configuration/cache identity. The
@@ -157,6 +158,8 @@ type IncomingMatchEvaluationHeader struct {
 	FrozenRunID                   *uuid.UUID
 	FrozenWaitRevision            *int64
 	FrozenSealDigest              []byte
+	CanonicalDependencies         *MatchingCanonicalDependencies
+	CanonicalReviewStale          bool
 }
 
 type IncomingMatchReviewSnapshot struct {
@@ -488,6 +491,13 @@ func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation Incomin
 				slog.Any("expected_revision", expected[group.GroupID]), slog.String("observed_revision", current.String))
 		}
 	}
+	for _, group := range orderedGroups {
+		if group.CanonicalDependencies != nil {
+			if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *group.CanonicalDependencies); err != nil {
+				return fmt.Errorf("replace incoming matches: validate canonical dependencies: %w", err)
+			}
+		}
+	}
 	// All group revisions are locked and compared before the first header is
 	// removed, so no group can be published from a partially acquired snapshot.
 	for _, group := range evaluation.Groups {
@@ -508,14 +518,17 @@ func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation Incomin
 				(group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch, policy_version,
 				provider_source_id, provider_id, provider_configuration_identity, provider_namespace, provider_endpoint,
 				cache_key, cache_revision, provider_snapshot_revision, provider_fences, matching_authority_mode, matching_authority_revision,
-				fence_version, target_run_id, target_capture, target_capture_digest)
-			VALUES (?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?::jsonb, ?)`, group.GroupID, evaluationRevision, string(groupEvidence), group.GroupRevision,
+				fence_version, target_run_id, target_capture, target_capture_digest, canonical_dependencies)
+			VALUES (?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb)`, group.GroupID, evaluationRevision, string(groupEvidence), group.GroupRevision,
 			evaluation.ExpectedGroupsRevision, evaluation.ExpectedGroupingEpoch, evaluation.PolicyVersion,
 			evaluation.Provider.ProviderSourceID, evaluation.Provider.ProviderID,
 			evaluation.Provider.ConfigurationIdentity, evaluation.Provider.Namespace, evaluation.Provider.Endpoint,
 			evaluation.Provider.CacheKey, evaluation.Provider.CacheRevision, evaluation.Provider.AcceptedProjectionRevision, string(providerFences), allowedAuthorityMode, authority.Revision,
-			persistedMatchingFenceVersion(evaluation.TargetFenceVersion), nullableMatchingRunID(evaluation.TargetFenceVersion, evaluation.TargetRunID), nullableJSON(evaluation.TargetCapture), nullableMatchingTargetDigest(evaluation.TargetFenceVersion, evaluation.TargetCaptureDigest)).Exec(ctx); err != nil {
+			persistedMatchingFenceVersion(evaluation.TargetFenceVersion), nullableMatchingRunID(evaluation.TargetFenceVersion, evaluation.TargetRunID), nullableJSON(evaluation.TargetCapture), nullableMatchingTargetDigest(evaluation.TargetFenceVersion, evaluation.TargetCaptureDigest), canonicalDependenciesJSON(group.CanonicalDependencies)).Exec(ctx); err != nil {
 			return fmt.Errorf("replace incoming match evaluation: insert header: %w", err)
+		}
+		if err := insertMatchingCanonicalDependencyIndex(ctx, tx, group.GroupID, evaluationRevision, group.CanonicalDependencies); err != nil {
+			return err
 		}
 		if err := copyIncomingMatchMembers(ctx, tx, group); err != nil {
 			return err
@@ -866,6 +879,10 @@ func lockAndValidateSealedMatchingProvider(ctx context.Context, tx bun.Tx, evalu
 
 func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation, acceptedArtist bool) error {
 	fence := evaluation.Provider
+	versioned, err := canonicalProviderFenceVersion(evaluation)
+	if err != nil {
+		return err
+	}
 	if acceptedArtist && (evaluation.TargetFenceVersion != 2 || evaluation.TargetRunID == uuid.Nil) {
 		return ErrIncomingMatchConflict
 	}
@@ -905,7 +922,9 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			// Legacy discovery has no owned proof; it must be replanned.
 			return ErrMatchingDiscoveryProvenanceMissing
 		}
-		liveKeys = append(liveKeys, key)
+		if !versioned {
+			liveKeys = append(liveKeys, key)
+		}
 	}
 	sort.Strings(keys)
 	sort.Strings(liveKeys)
@@ -1012,6 +1031,13 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 		}
 		releaseKeyByID[id] = key
 	}
+	if versioned {
+		for _, group := range evaluation.Groups {
+			if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *group.CanonicalDependencies); err != nil {
+				return fmt.Errorf("replace incoming matches: validate canonical provider fence: %w", err)
+			}
+		}
+	}
 	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, fence.Endpoint, fence.ConfigurationIdentity, releaseKeys, liveKeys, false)
 	if err != nil || snapshot.Source.ID != fence.ProviderSourceID || len(snapshot.Releases) != len(releaseKeys) {
 		return matchConflict("provider_projection_scope", slog.String("expected_provider_source_id", fence.ProviderSourceID.String()),
@@ -1023,10 +1049,14 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			ID: fence.ProviderSourceID, ProviderID: fence.ProviderID, Namespace: fence.Namespace,
 			Endpoint: fence.Endpoint, ConfigurationIdentity: fence.ConfigurationIdentity,
 		}
-		if _, err := validateAcceptedMatchingArtistResponsesTx(ctx, tx, evaluation.TargetRunID, acceptedSource, snapshot, keys); err != nil {
+		if versioned {
+			if err := validateCanonicalArtistReceiptOwnership(ctx, tx, evaluation.TargetRunID, acceptedSource, releaseKeys, keys); err != nil {
+				return fmt.Errorf("replace incoming matches: validate accepted artist responses: %w", err)
+			}
+		} else if _, err := validateAcceptedMatchingArtistResponsesTx(ctx, tx, evaluation.TargetRunID, acceptedSource, snapshot, keys); err != nil {
 			return fmt.Errorf("replace incoming matches: validate accepted artist responses: %w", err)
 		}
-	} else if snapshot.AcceptedProjectionRevision != fence.AcceptedProjectionRevision {
+	} else if !versioned && snapshot.AcceptedProjectionRevision != fence.AcceptedProjectionRevision {
 		attrs := []slog.Attr{slog.String("provider_source_id", fence.ProviderSourceID.String()),
 			slog.String("expected_revision", fence.AcceptedProjectionRevision), slog.String("observed_revision", snapshot.AcceptedProjectionRevision)}
 		return matchConflict("provider_projection_revision", append(attrs, matchingProjectionDiagnostics(fence.ObservedProjection, snapshot)...)...)
@@ -1057,6 +1087,58 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// A provider fence has one shared release scope. Do not combine different
+// groups' snapshots to prove it, or silently mix versioned and legacy fences.
+func canonicalProviderFenceVersion(evaluation IncomingMatchEvaluation) (bool, error) {
+	versioned := false
+	for _, group := range evaluation.Groups {
+		if group.CanonicalDependencies != nil {
+			versioned = true
+			break
+		}
+	}
+	if !versioned {
+		return false, nil
+	}
+	for _, group := range evaluation.Groups {
+		deps := group.CanonicalDependencies
+		if deps == nil || !canonicalDependenciesValid(*deps) ||
+			deps.Scope.ProviderSourceID != evaluation.Provider.ProviderSourceID ||
+			deps.Scope.ConfigurationIdentity != evaluation.Provider.ConfigurationIdentity {
+			return false, ErrIncomingMatchConflict
+		}
+		releases := make(map[string]bool)
+		for _, ref := range deps.Entities {
+			if ref.Kind == "release" && !ref.Absent {
+				releases[ref.MBID] = true
+			}
+		}
+		for _, key := range evaluation.Provider.ReleaseKeys {
+			if !releases[key] {
+				return false, ErrIncomingMatchConflict
+			}
+		}
+	}
+	return true, nil
+}
+
+// Keep the run-owned receipt and discovery provenance proof without comparing
+// the receipt to a mutable shared response or its legacy projection digest.
+func validateCanonicalArtistReceiptOwnership(ctx context.Context, tx bun.Tx, runID uuid.UUID, source ProviderSource, releaseKeys, keys []string) error {
+	// Reconstruct from the sealed discovery and hydration manifests, which name
+	// exact requests. A compact header and a full lookup may share a cache key.
+	snapshot, err := readCanonicalAcceptedArtistMatchingSnapshot(ctx, tx, runID, releaseKeys, keys)
+	if err != nil {
+		return err
+	}
+	if snapshot.Source.ID != source.ID || snapshot.Source.ProviderID != source.ProviderID ||
+		snapshot.Source.Namespace != source.Namespace || snapshot.Source.Endpoint != source.Endpoint ||
+		snapshot.Source.ConfigurationIdentity != source.ConfigurationIdentity {
+		return errors.New("accepted artist matching source differs from seal")
 	}
 	return nil
 }
@@ -1103,7 +1185,8 @@ func (repository *IncomingMatchCandidateRepository) Get(ctx context.Context, gro
 		err := tx.NewRaw(`SELECT group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch,
 		policy_version, provider_id, provider_source_id, provider_configuration_identity, provider_namespace, provider_endpoint,
 		cache_key, cache_revision, provider_snapshot_revision, provider_fences, evaluated_at,
-		matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest
+		matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest,
+		frozen_authority_version, frozen_run_id, frozen_wait_revision, frozen_seal_digest, canonical_dependencies, canonical_review_stale
 		FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &header)
 		if errors.Is(err, sql.ErrNoRows) {
 			return err
@@ -1143,7 +1226,7 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 			policy_version, provider_id, provider_source_id, provider_configuration_identity, provider_namespace, provider_endpoint,
 			cache_key, cache_revision, provider_snapshot_revision, provider_fences, evaluated_at,
 			matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest,
-			frozen_authority_version, frozen_run_id, frozen_wait_revision, frozen_seal_digest FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &header)
+			frozen_authority_version, frozen_run_id, frozen_wait_revision, frozen_seal_digest, canonical_dependencies, canonical_review_stale FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &header)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}

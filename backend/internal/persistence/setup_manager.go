@@ -2,7 +2,6 @@
 package persistence
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -10,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
 	"time"
@@ -907,7 +905,7 @@ func (repository *SetupManagerRepository) GetOperationForUpdate(ctx context.Cont
 func (repository *SetupManagerRepository) ClaimProviderOperationDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64) (int64, bool, error) {
 	var epoch int64
 	err := repository.db.NewRaw(`UPDATE operation SET provider_delivery_claimed_at = now(), provider_execution_epoch = provider_execution_epoch + 1, updated_at = now()
-		WHERE id = ? AND kind IN ('provider_release_lookup', 'provider_recording_lookup', 'provider_release_search', 'provider_recording_search', 'provider_artist_search', 'provider_artist_release_browse', 'provider_acoustid_lookup', 'matching_apply_v1')
+		WHERE id = ? AND kind IN ('provider_release_lookup', 'provider_recording_lookup', 'provider_release_search', 'provider_recording_search', 'provider_artist_search', 'provider_artist_lookup', 'provider_artist_release_browse', 'provider_acoustid_lookup', 'matching_apply_v1')
 		AND state IN ('queued', 'running') AND attempt = ? AND river_job_id = ?
 		AND (provider_delivery_claimed_at IS NULL OR provider_delivery_claimed_at < now() - interval '5 minutes')
 		RETURNING provider_execution_epoch`, id, attempt, riverJobID).Scan(ctx, &epoch)
@@ -1090,7 +1088,7 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 }
 func isProviderOperationKind(kind string) bool {
 	switch kind {
-	case "provider_release_lookup", "provider_recording_lookup", "provider_release_search", "provider_recording_search", "provider_artist_search", "provider_artist_release_browse", "provider_acoustid_lookup", MatchingApplyOperationKind:
+	case "provider_release_lookup", "provider_recording_lookup", "provider_release_search", "provider_recording_search", "provider_artist_search", "provider_artist_lookup", "provider_artist_release_browse", "provider_acoustid_lookup", MatchingApplyOperationKind:
 		return true
 	default:
 		return false
@@ -1602,11 +1600,12 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		var snapshotV2 MatchingApplyInputSnapshotV2
 		switch discriminator.SchemaVersion {
 		case 1:
-			decoder := json.NewDecoder(bytes.NewReader(current.InputSnapshot))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&intent); err != nil || decoder.Decode(new(any)) != io.EOF ||
-				intent.SchemaVersion != 1 || intent.GroupID == uuid.Nil || intent.ParentRunID == uuid.Nil || intent.EvaluationRevision == "" {
-				return fmt.Errorf("requeue matching apply: immutable schema-1 snapshot is invalid")
+			intent, err = decodeCanonicalArtistApplyIntent(current.InputSnapshot)
+			if err != nil {
+				return fmt.Errorf("requeue matching apply: %w", err)
+			}
+			if err := validateCanonicalArtistApplyAdmission(ctx, tx, id, intent); err != nil {
+				return fmt.Errorf("requeue matching apply: %w", err)
 			}
 		case 2:
 			var err error
@@ -1632,6 +1631,26 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		}
 		if !requested {
 			return fmt.Errorf("requeue matching apply: request does not match immutable snapshot")
+		}
+		if discriminator.SchemaVersion == 1 {
+			var authoritative bool
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM matching_run run
+				JOIN matching_run_target target ON target.run_id=run.id AND target.group_id=?
+				JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
+				JOIN incoming_match_evaluation evaluation ON evaluation.group_id=target.group_id
+				WHERE run.id=? AND run.execution_epoch=? AND run.state='succeeded'
+				AND generation.current_run_id=run.id AND generation.high_water=target.target_generation
+				AND evaluation.evaluation_revision=? AND evaluation.fence_version=2 AND evaluation.target_run_id=run.id
+				AND NOT evaluation.canonical_review_stale
+				AND COALESCE((SELECT mode FROM incoming_group_matching_authority WHERE group_id=target.group_id),'automatic')='automatic'
+				AND COALESCE((SELECT revision FROM incoming_group_matching_authority WHERE group_id=target.group_id),0)=target.authority_revision
+			)`, intent.GroupID, intent.ParentRunID, intent.ExecutionEpoch, intent.EvaluationRevision).Scan(ctx, &authoritative); err != nil {
+				return fmt.Errorf("requeue matching apply: validate canonical artist authority: %w", err)
+			}
+			if !authoritative {
+				return nil
+			}
 		}
 		if discriminator.SchemaVersion == 2 {
 			inputDigest, err := MatchingApplyInputSnapshotV2Digest(snapshotV2)
@@ -1702,8 +1721,8 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 			if err != nil {
 				return err
 			}
-			if !found || seal.Digest != snapshotV2.Authority.SealDigest {
-				return fmt.Errorf("requeue matching apply: historical seal differs from immutable snapshot")
+			if !found || !supportedFrozenApplyAuthority(seal, snapshotV2.Authority.SealDigest) {
+				return fmt.Errorf("requeue matching apply: unsupported or mismatched canonical frozen authority")
 			}
 			calculation, err := matchingApplyHistoricalCalculationContext(ctx, tx, seal, intent.ParentRunID, request.WaitRevision)
 			if err != nil {

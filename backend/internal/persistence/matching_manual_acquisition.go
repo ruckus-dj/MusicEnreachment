@@ -427,21 +427,22 @@ func sameManualMemberFences(left, right []IncomingMatchMemberFence) bool {
 // manual lookup consumer. AcceptedPayloadSHA256 is empty until the dependency
 // has settled successfully; the consumer must recheck current fences before use.
 type ManualMatchingRunSnapshot struct {
-	RequestID                  uuid.UUID       `json:"request_id"`
-	RunID                      uuid.UUID       `json:"run_id"`
-	GroupID                    uuid.UUID       `json:"group_id"`
-	GroupRevision              string          `json:"group_revision"`
-	ExpectedEvaluationRevision *string         `json:"expected_evaluation_revision"`
-	SelectedReleaseMBID        uuid.UUID       `json:"selected_release_mbid"`
-	LookupOperationID          uuid.UUID       `json:"lookup_operation_id"`
-	CacheKey                   string          `json:"cache_key"`
-	OriginalMembers            json.RawMessage `json:"original_members"`
-	AcceptedPayloadSHA256      string          `json:"accepted_payload_sha256,omitempty"`
-	AcceptedCacheRevision      *string         `json:"accepted_cache_revision,omitempty"`
-	AcceptedProjectionSHA256   string          `json:"accepted_projection_sha256,omitempty"`
-	AcceptedProviderSourceID   uuid.UUID       `json:"accepted_provider_source_id,omitempty"`
-	AcceptedConfigurationID    string          `json:"accepted_configuration_identity,omitempty"`
-	Pending                    bool            `json:"pending"`
+	RequestID                  uuid.UUID                      `json:"request_id"`
+	RunID                      uuid.UUID                      `json:"run_id"`
+	GroupID                    uuid.UUID                      `json:"group_id"`
+	GroupRevision              string                         `json:"group_revision"`
+	ExpectedEvaluationRevision *string                        `json:"expected_evaluation_revision"`
+	SelectedReleaseMBID        uuid.UUID                      `json:"selected_release_mbid"`
+	LookupOperationID          uuid.UUID                      `json:"lookup_operation_id"`
+	CacheKey                   string                         `json:"cache_key"`
+	OriginalMembers            json.RawMessage                `json:"original_members"`
+	AcceptedPayloadSHA256      string                         `json:"accepted_payload_sha256,omitempty"`
+	AcceptedCacheRevision      *string                        `json:"accepted_cache_revision,omitempty"`
+	AcceptedProjectionSHA256   string                         `json:"accepted_projection_sha256,omitempty"`
+	AcceptedProviderSourceID   uuid.UUID                      `json:"accepted_provider_source_id,omitempty"`
+	AcceptedConfigurationID    string                         `json:"accepted_configuration_identity,omitempty"`
+	CanonicalDependencies      *MatchingCanonicalDependencies `json:"canonical_dependencies,omitempty"`
+	Pending                    bool                           `json:"pending"`
 }
 
 func (repository *SetupManagerRepository) GetManualReleaseMatchingRun(ctx context.Context, requestID uuid.UUID) (ManualMatchingRunSnapshot, bool, error) {
@@ -450,10 +451,11 @@ func (repository *SetupManagerRepository) GetManualReleaseMatchingRun(ctx contex
 	var cacheRevision *string
 	var providerSourceID *uuid.UUID
 	var configurationIdentity *string
+	var canonicalJSON sql.NullString
 	var payloadDigest, projectionDigest []byte
-	err := repository.db.NewRaw(`SELECT admission.request_id,admission.run_id,admission.group_id,admission.group_revision,admission.evaluation_revision,admission.selected_release_mbid,admission.lookup_operation_id,admission.cache_key,admission.original_members,seal.payload_sha256,seal.cache_revision,seal.projection_sha256,seal.provider_source_id,seal.configuration_identity,dependency.terminal_outcome,(dependency.terminal_outcome IS NULL)
+	err := repository.db.NewRaw(`SELECT admission.request_id,admission.run_id,admission.group_id,admission.group_revision,admission.evaluation_revision,admission.selected_release_mbid,admission.lookup_operation_id,admission.cache_key,admission.original_members,seal.payload_sha256,seal.cache_revision,seal.projection_sha256,seal.provider_source_id,seal.configuration_identity,seal.canonical_dependencies::text,dependency.terminal_outcome,(dependency.terminal_outcome IS NULL)
 		FROM manual_matching_admission admission JOIN matching_provider_dependency dependency ON dependency.parent_run_id=admission.run_id AND dependency.request_id=admission.lookup_operation_id
-		LEFT JOIN manual_matching_lookup_seal seal ON seal.request_id=admission.request_id AND seal.sealed_at IS NOT NULL WHERE admission.request_id=?`, requestID).Scan(ctx, &snapshot.RequestID, &snapshot.RunID, &snapshot.GroupID, &snapshot.GroupRevision, &snapshot.ExpectedEvaluationRevision, &snapshot.SelectedReleaseMBID, &snapshot.LookupOperationID, &snapshot.CacheKey, &snapshot.OriginalMembers, &payloadDigest, &cacheRevision, &projectionDigest, &providerSourceID, &configurationIdentity, &outcome, &snapshot.Pending)
+		LEFT JOIN manual_matching_lookup_seal seal ON seal.request_id=admission.request_id AND seal.sealed_at IS NOT NULL WHERE admission.request_id=?`, requestID).Scan(ctx, &snapshot.RequestID, &snapshot.RunID, &snapshot.GroupID, &snapshot.GroupRevision, &snapshot.ExpectedEvaluationRevision, &snapshot.SelectedReleaseMBID, &snapshot.LookupOperationID, &snapshot.CacheKey, &snapshot.OriginalMembers, &payloadDigest, &cacheRevision, &projectionDigest, &providerSourceID, &configurationIdentity, &canonicalJSON, &outcome, &snapshot.Pending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ManualMatchingRunSnapshot{}, false, nil
 	}
@@ -461,6 +463,12 @@ func (repository *SetupManagerRepository) GetManualReleaseMatchingRun(ctx contex
 		return ManualMatchingRunSnapshot{}, false, fmt.Errorf("read manual matching run: %w", err)
 	}
 	if outcome != nil && *outcome == "succeeded" && len(payloadDigest) == sha256.Size && len(projectionDigest) == sha256.Size {
+		if canonicalJSON.Valid {
+			var deps MatchingCanonicalDependencies
+			if json.Unmarshal([]byte(canonicalJSON.String), &deps) == nil && canonicalDependenciesValid(deps) {
+				snapshot.CanonicalDependencies = &deps
+			}
+		}
 		snapshot.AcceptedPayloadSHA256 = fmt.Sprintf("%x", payloadDigest)
 		snapshot.AcceptedProjectionSHA256 = fmt.Sprintf("%x", projectionDigest)
 		snapshot.AcceptedCacheRevision = cacheRevision

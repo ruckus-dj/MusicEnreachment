@@ -44,6 +44,10 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 		if err := validateIncomingMatchEvaluationStructure(evaluation, false); err != nil {
 			return err
 		}
+		// Take the mutation gate before validation locks provider source rows.
+		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			return fmt.Errorf("publish matching evaluation: lock source fingerprint mutations: %w", err)
+		}
 		if err := validateMatchingPlanEvaluation(ctx, tx, operationID, &evaluation); err != nil {
 			return err
 		}
@@ -148,10 +152,44 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 
 type matchingApplyIntent struct {
 	SchemaVersion      int       `json:"schema_version"`
+	Authority          string    `json:"authority"`
 	ParentRunID        uuid.UUID `json:"parent_run_id"`
 	GroupID            uuid.UUID `json:"group_id"`
 	EvaluationRevision string    `json:"evaluation_revision"`
 	ExecutionEpoch     int64     `json:"execution_epoch"`
+}
+
+const canonicalArtistApplyAuthority = "canonical_artist_v1"
+
+func decodeCanonicalArtistApplyIntent(raw json.RawMessage) (matchingApplyIntent, error) {
+	var intent matchingApplyIntent
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&intent); err != nil || decoder.Decode(new(any)) != io.EOF ||
+		intent.SchemaVersion != 1 || intent.Authority != canonicalArtistApplyAuthority ||
+		intent.ParentRunID == uuid.Nil || intent.GroupID == uuid.Nil ||
+		intent.EvaluationRevision == "" || intent.ExecutionEpoch < 1 {
+		return matchingApplyIntent{}, fmt.Errorf("invalid canonical artist apply snapshot")
+	}
+	return intent, nil
+}
+
+func validateCanonicalArtistApplyAdmission(ctx context.Context, tx bun.Tx, operationID uuid.UUID, intent matchingApplyIntent) error {
+	var admitted bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM matching_apply_request request
+		JOIN matching_acquisition acquisition ON acquisition.run_id=request.parent_run_id AND acquisition.intent_version=2
+		JOIN matching_acquisition_phase phase ON phase.run_id=acquisition.run_id AND phase.revision=0
+		WHERE request.apply_operation_id=? AND request.group_id=? AND request.parent_run_id=?
+		AND request.evaluation_revision=? AND request.schema_version=1
+		AND phase.phase='admitted' AND phase.output->>'canonical_mode'='canonical_artist_v1'
+	)`, operationID, intent.GroupID, intent.ParentRunID, intent.EvaluationRevision).Scan(ctx, &admitted); err != nil {
+		return fmt.Errorf("validate canonical artist apply admission: %w", err)
+	}
+	if !admitted {
+		return fmt.Errorf("canonical artist apply admission does not match snapshot")
+	}
+	return nil
 }
 
 func (repository *SetupManagerRepository) enqueueEligibleMatchingApplies(ctx context.Context, tx bun.Tx, runID uuid.UUID, executionEpoch int64, evaluation IncomingMatchEvaluation) error {
@@ -200,9 +238,21 @@ func (repository *SetupManagerRepository) enqueueEligibleMatchingApplies(ctx con
 		if alreadyRequested {
 			continue
 		}
+		var canonicalArtist bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM matching_acquisition acquisition
+			JOIN matching_acquisition_phase phase ON phase.run_id=acquisition.run_id AND phase.revision=0
+			WHERE acquisition.run_id=? AND acquisition.intent_version=2
+			AND phase.phase='admitted' AND phase.output->>'canonical_mode'='canonical_artist_v1'
+		)`, runID).Scan(ctx, &canonicalArtist); err != nil {
+			return fmt.Errorf("check canonical artist apply authority: %w", err)
+		}
+		if !canonicalArtist {
+			return fmt.Errorf("canonical artist apply admission is required")
+		}
 		operationID := uuid.New()
 		snapshot, err := json.Marshal(matchingApplyIntent{
-			SchemaVersion: 1, ParentRunID: runID, GroupID: group.GroupID,
+			SchemaVersion: 1, Authority: canonicalArtistApplyAuthority, ParentRunID: runID, GroupID: group.GroupID,
 			EvaluationRevision: header.Revision, ExecutionEpoch: executionEpoch,
 		})
 		if err != nil {
@@ -302,6 +352,9 @@ func (repository *SetupManagerRepository) GetMatchingAcquisitionEvaluationSeal(c
 			if validateMatchingCatalogCacheKeys(ctx, tx, runID, input.CatalogCacheKeys) != nil || row.SealedRevision < 2 ||
 				validateMatchingReleaseHydration(ctx, tx, runID, row.SealedRevision-1, input.ReleaseIDs, input.ReleaseLookupCacheKeys, input.ReleaseLookupPayloadSHA256) != nil {
 				return fmt.Errorf("read matching acquisition evaluation seal: accepted hydration manifest changed")
+			}
+			if err := validateSealedCanonicalHydration(ctx, tx, runID, row.SealedRevision-1, input); err != nil {
+				return err
 			}
 		}
 		exists = true
@@ -560,17 +613,18 @@ func validateManualMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID 
 		return fmt.Errorf("publish matching evaluation: accepted manual lookup evidence differs from admission")
 	}
 	var lookupSeal struct {
-		RequestID             uuid.UUID `bun:"request_id"`
-		LookupID              uuid.UUID `bun:"lookup_operation_id"`
-		ProviderSourceID      uuid.UUID `bun:"provider_source_id"`
-		ConfigurationIdentity string    `bun:"configuration_identity"`
-		CacheKey              string    `bun:"cache_key"`
-		PayloadSHA256         []byte    `bun:"payload_sha256"`
-		CacheRevision         *string   `bun:"cache_revision"`
-		ProjectionSHA256      []byte    `bun:"projection_sha256"`
+		RequestID             uuid.UUID      `bun:"request_id"`
+		LookupID              uuid.UUID      `bun:"lookup_operation_id"`
+		ProviderSourceID      uuid.UUID      `bun:"provider_source_id"`
+		ConfigurationIdentity string         `bun:"configuration_identity"`
+		CacheKey              string         `bun:"cache_key"`
+		PayloadSHA256         []byte         `bun:"payload_sha256"`
+		CacheRevision         *string        `bun:"cache_revision"`
+		ProjectionSHA256      []byte         `bun:"projection_sha256"`
+		CanonicalJSON         sql.NullString `bun:"canonical_dependencies"`
 	}
 	if err := tx.NewRaw(`SELECT seal.request_id,seal.lookup_operation_id,seal.provider_source_id,seal.configuration_identity,
-		seal.cache_key,seal.payload_sha256,seal.cache_revision,seal.projection_sha256
+		seal.cache_key,seal.payload_sha256,seal.cache_revision,seal.projection_sha256,seal.canonical_dependencies::text AS canonical_dependencies
 		FROM manual_matching_lookup_seal seal
 		JOIN manual_matching_admission admission ON admission.request_id=seal.request_id
 		JOIN matching_provider_dependency dependency ON dependency.parent_run_id=admission.run_id AND dependency.request_id=seal.lookup_operation_id AND dependency.cache_key=seal.cache_key
@@ -581,29 +635,36 @@ func validateManualMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID 
 		return fmt.Errorf("publish matching evaluation: read sealed manual lookup: %w", err)
 	}
 	evidencePayloadDigest := mustDecodeSHA256(lookupEvidence.PayloadSHA256)
-	evaluationProjectionDigest := mustDecodeSHA256(evaluation.Provider.AcceptedProjectionRevision)
 	if lookupSeal.RequestID != plan.RequestID || lookupSeal.LookupID != plan.LookupID || lookupSeal.ProviderSourceID != capturedSource.ProviderSourceID ||
 		lookupSeal.ConfigurationIdentity != capturedSource.ConfigurationIdentity || lookupSeal.CacheKey != admission.CacheKey ||
 		len(lookupSeal.PayloadSHA256) != sha256.Size || len(lookupSeal.ProjectionSHA256) != sha256.Size ||
-		len(evidencePayloadDigest) != sha256.Size || len(evaluationProjectionDigest) != sha256.Size ||
-		!equalDigest(lookupSeal.PayloadSHA256, evidencePayloadDigest) || !equalDigest(lookupSeal.ProjectionSHA256, evaluationProjectionDigest) {
+		len(evidencePayloadDigest) != sha256.Size || !equalDigest(lookupSeal.PayloadSHA256, evidencePayloadDigest) {
 		return fmt.Errorf("publish matching evaluation: manual lookup does not match its immutable seal")
 	}
+	if !lookupSeal.CanonicalJSON.Valid || evaluation.Groups[0].CanonicalDependencies == nil {
+		return fmt.Errorf("publish matching evaluation: manual canonical receipt is stale; reacquire the release: %w", ErrMatchingCanonicalDependenciesStale)
+	}
+	var sealed MatchingCanonicalDependencies
+	decoder = json.NewDecoder(strings.NewReader(lookupSeal.CanonicalJSON.String))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&sealed); err != nil || decoder.Decode(new(any)) != io.EOF ||
+		!canonicalDependenciesValid(sealed) || !reflect.DeepEqual(&sealed, evaluation.Groups[0].CanonicalDependencies) ||
+		sealed.Scope.ProviderSourceID != capturedSource.ProviderSourceID || sealed.Scope.ConfigurationIdentity != capturedSource.ConfigurationIdentity {
+		return fmt.Errorf("publish matching evaluation: manual canonical receipt differs from evaluation: %w", ErrMatchingCanonicalDependenciesStale)
+	}
+	selected := false
+	for _, ref := range sealed.Entities {
+		if ref.Kind == "release" && ref.MBID == plan.ReleaseMBID.String() && !ref.Absent && ref.ContentRevision > 0 {
+			selected = true
+		}
+	}
+	if !selected {
+		return fmt.Errorf("publish matching evaluation: manual canonical receipt does not include selected release: %w", ErrMatchingCanonicalDependenciesStale)
+	}
 	cacheRevisions := effectiveMatchCacheRevisions(evaluation.Provider)
-	cacheRevision, hasCacheRevision := cacheRevisions[lookupSeal.CacheKey]
-	if len(cacheRevisions) != 1 || !hasCacheRevision || !equalOptionalString(cacheRevision, lookupSeal.CacheRevision) || len(evaluation.Provider.ReleaseKeys) != 1 || evaluation.Provider.ReleaseKeys[0] != plan.ReleaseMBID.String() {
+	_, hasCacheRevision := cacheRevisions[lookupSeal.CacheKey]
+	if len(cacheRevisions) != 1 || !hasCacheRevision || len(evaluation.Provider.ReleaseKeys) != 1 || evaluation.Provider.ReleaseKeys[0] != plan.ReleaseMBID.String() {
 		return fmt.Errorf("publish matching evaluation: manual provider scope differs from sealed lookup")
-	}
-	var accepted struct {
-		Payload []byte `bun:"payload"`
-		Outcome string `bun:"terminal_outcome"`
-	}
-	if err := tx.NewRaw(`SELECT cache.payload,dependency.terminal_outcome FROM matching_provider_dependency dependency JOIN matching_run run ON run.id=dependency.parent_run_id JOIN provider_response_cache cache ON cache.provider_source_id=run.provider_source_id AND cache.cache_key=dependency.cache_key WHERE dependency.parent_run_id=? AND dependency.request_id=? AND dependency.terminal_outcome='succeeded' FOR SHARE OF dependency,cache`, runID, plan.LookupID).Scan(ctx, &accepted); err != nil {
-		return fmt.Errorf("publish matching evaluation: accepted manual lookup is unavailable: %w", err)
-	}
-	sum := sha256.Sum256(accepted.Payload)
-	if hex.EncodeToString(sum[:]) != strings.ToLower(lookupEvidence.PayloadSHA256) {
-		return fmt.Errorf("publish matching evaluation: accepted manual lookup changed")
 	}
 	var captured []IncomingMatchMemberFence
 	if json.Unmarshal(admission.Members, &captured) != nil || !sameManualMembers(captured, evaluation.Groups[0].Members) {
@@ -660,6 +721,25 @@ func validateSealedMatchingEvaluation(ctx context.Context, tx bun.Tx, runID uuid
 	_, _, digest, err := canonicalMatchingAcquisitionInput(input)
 	if err != nil || !equalDigest(row.InputDigest, digest[:]) {
 		return fmt.Errorf("publish matching evaluation: sealed scope digest is invalid")
+	}
+	if input.CanonicalDependencies != nil {
+		if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *input.CanonicalDependencies); err != nil {
+			return fmt.Errorf("publish matching evaluation: sealed canonical dependencies changed: %w", err)
+		}
+		for _, group := range evaluation.Groups {
+			if group.CanonicalDependencies == nil || !canonicalDependenciesValid(*group.CanonicalDependencies) {
+				return fmt.Errorf("publish matching evaluation: evaluated canonical dependencies are missing")
+			}
+			merged, err := MergeMatchingCanonicalDependencies(*input.CanonicalDependencies, *group.CanonicalDependencies)
+			if err != nil {
+				return fmt.Errorf("publish matching evaluation: evaluated canonical dependencies changed: %w", err)
+			}
+			mergedJSON, _ := json.Marshal(merged)
+			evaluatedJSON, _ := json.Marshal(group.CanonicalDependencies)
+			if !matchingJSONEqual(mergedJSON, evaluatedJSON) {
+				return fmt.Errorf("publish matching evaluation: evaluated canonical dependencies omit sealed observations")
+			}
+		}
 	}
 	catalogDigest, acceptedIDs, err := matchingAcquisitionCatalogManifest(ctx, tx, runID)
 	if err != nil {
@@ -724,6 +804,9 @@ func validateSealedMatchingEvaluation(ctx context.Context, tx bun.Tx, runID uuid
 			validateMatchingReleaseHydration(ctx, tx, runID, row.Revision-1, input.ReleaseIDs, input.ReleaseLookupCacheKeys, input.ReleaseLookupPayloadSHA256) != nil {
 			return fmt.Errorf("publish matching evaluation: accepted hydration provenance is invalid")
 		}
+		if err := validateSealedCanonicalHydration(ctx, tx, runID, row.Revision-1, input); err != nil {
+			return err
+		}
 		for _, key := range input.ReleaseLookupCacheKeys {
 			acceptedCacheKeys[key] = true
 		}
@@ -733,6 +816,13 @@ func validateSealedMatchingEvaluation(ctx context.Context, tx bun.Tx, runID uuid
 	}
 	expectedCacheKeys := make(map[string]bool, len(acceptedCacheKeys))
 	if acceptedArtist {
+		// Canonical artist snapshots include the owned discovery receipts as well
+		// as selected lookup receipts. Legacy artist snapshots fence only lookups.
+		if input.CanonicalDependencies != nil {
+			for _, key := range input.CatalogCacheKeys {
+				expectedCacheKeys[key] = true
+			}
+		}
 		for _, key := range input.ReleaseLookupCacheKeys {
 			expectedCacheKeys[key] = true
 		}

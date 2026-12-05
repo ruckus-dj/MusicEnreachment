@@ -40,3 +40,32 @@ func TestArtistMatchingReviewProviderDriftKeepsTheTenReleaseScope(t *testing.T) 
 		t.Fatalf("changed shortlist must be treated as drift: drifted=%v err=%v", drifted, err)
 	}
 }
+
+func TestCanonicalArtistReviewMembership(t *testing.T) {
+	artist, first, second, outsider := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	deps := MatchingCanonicalDependencies{Entities: []MatchingCanonicalEntityRef{
+		{Kind: "artist", MBID: artist, ContentRevision: 1},
+		{Kind: "release", MBID: first, ContentRevision: 1},
+		{Kind: "release", MBID: second, ContentRevision: 1},
+	}}
+	for _, tc := range []struct {
+		name     string
+		ids      []string
+		selected []string
+		deps     MatchingCanonicalDependencies
+		valid    bool
+	}{
+		{"new current selection", []string{first, second}, []string{second}, deps, true},
+		{"outside membership", []string{first, second}, []string{outsider}, deps, false},
+		{"missing header", []string{first, second, outsider}, []string{second}, deps, false},
+		{"duplicate membership", []string{first, first}, []string{first}, deps, false},
+		{"missing artist", []string{first, second}, []string{first}, MatchingCanonicalDependencies{Entities: deps.Entities[1:]}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateCanonicalArtistReviewMembership(artist, tc.ids, tc.deps, tc.selected)
+			if (err == nil) != tc.valid {
+				t.Fatalf("got error %v, valid %v", err, tc.valid)
+			}
+		})
+	}
+}

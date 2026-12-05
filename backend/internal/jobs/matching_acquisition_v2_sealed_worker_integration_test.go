@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,15 +34,75 @@ import (
 // This drives a real version-2 automatic run through durable provider and
 // matching deliveries against a local MusicBrainz-compatible HTTP server.
 func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, false)
+	runMatchingAcquisitionV2SealedWorker(t, false, true, false, false)
 }
 
 func TestMatchingArtistReviewRefreshUsesOwnedDiscoveryPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, true)
+	runMatchingAcquisitionV2SealedWorker(t, true, true, false, false)
 }
 
-func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
+func TestMatchingCanonicalArtistWorkerPublishesPostgreSQL(t *testing.T) {
+	runMatchingAcquisitionV2SealedWorker(t, false, true, false, false)
+}
+
+func TestMatchingCanonicalArtistCardNotFitReviewPostgreSQL(t *testing.T) {
+	runMatchingAcquisitionV2SealedWorker(t, false, true, false, false, true)
+}
+
+func TestMatchingCanonicalArtistEmptyCatalogReviewPostgreSQL(t *testing.T) {
+	runMatchingAcquisitionV2SealedWorker(t, false, true, false, false, false, true)
+}
+
+func TestMatchingCanonicalArtistWireOnlyRefreshPreviewApplyPostgreSQL(t *testing.T) {
+	runMatchingAcquisitionV2SealedWorker(t, false, true, true, false)
+}
+
+func TestMatchingLegacyArtistPendingDeliveryRequiresReplanPostgreSQL(t *testing.T) {
+	runMatchingAcquisitionV2SealedWorker(t, false, false, false, true)
+}
+
+// Historical flow tests exercise legacy persistence independently of the worker cutover.
+type historicalArtistWorkerRepository struct {
+	*persistence.SetupManagerRepository
+}
+
+func (historicalArtistWorkerRepository) GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error) {
+	return "canonical_artist_v1", true, nil
+}
+
+type historicalObservingMatchingPublisher struct{ observingMatchingPublisher }
+
+func (historicalObservingMatchingPublisher) GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error) {
+	return "canonical_artist_v1", true, nil
+}
+
+// Preserve the historical unmarked route only in tests that explicitly exercise it.
+func markLegacyArtistAdmission(t *testing.T, ctx context.Context, db *bun.DB, runID uuid.UUID) {
+	t.Helper()
+	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase DISABLE TRIGGER matching_acquisition_phase_append_only`); err != nil {
+			return err
+		}
+		result, err := tx.NewRaw(`UPDATE matching_acquisition_phase SET output='{"state":"admitted"}'::jsonb
+			WHERE run_id=? AND revision=0 AND phase='admitted'`, runID).Exec(ctx)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("mark legacy test admission affected=%d: %v", n, err)
+		}
+		_, err = tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase ENABLE TRIGGER matching_acquisition_phase_append_only`)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("mark legacy test admission: %v", err)
+	}
+}
+
+func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly, canonical, wireOnly, refuseLegacy bool, cardNotFit ...bool) {
 	t.Parallel()
+	notFit := len(cardNotFit) > 0 && cardNotFit[0]
+	emptyCatalog := len(cardNotFit) > 1 && cardNotFit[1]
 	fixture := newAnalysisDispatchFixtureWithMetadata(t)
 	database := fixture.database
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -61,7 +120,11 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist/"+artistID:
-			_, _ = w.Write([]byte(`{"id":"` + artistID + `","name":"Fixture Artist","sort-name":"Fixture Artist","genres":[]}`))
+			name := "Fixture Artist"
+			if notFit {
+				name = "Completely Different Performer"
+			}
+			_, _ = fmt.Fprintf(w, `{"id":%q,"name":%q,"sort-name":%q,"genres":[]}`, artistID, name, name)
 		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist" && r.URL.Query().Get("query") == "artist:Fixture Artist":
 			requestMu.Lock()
 			artistSearches++
@@ -70,7 +133,11 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 				_, _ = w.Write([]byte(`{"count":0,"offset":0,"created":"2026-01-02T00:00:00Z","artists":[]}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"count":1,"offset":0,"created":"2026-01-01T00:00:00Z","artists":[{"id":"` + artistID + `","name":"Fixture Artist","disambiguation":"fixture","unknown_artist_field":"preserve-artist-search"}]}`))
+			name := "Fixture Artist"
+			if canonical && !notFit {
+				name = "Contradictory Search Name"
+			}
+			_, _ = fmt.Fprintf(w, `{"count":1,"offset":0,"created":"2026-01-01T00:00:00Z","artists":[{"id":%q,"name":%q,"disambiguation":"fixture","unknown_artist_field":"preserve-artist-search"}]}`, artistID, name)
 		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/release" && r.URL.Query().Get("artist") == artistID:
 			offset := 0
 			if _, err := fmt.Sscanf(r.URL.Query().Get("offset"), "%d", &offset); err != nil {
@@ -86,8 +153,15 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 			if limit != 100 || offset != 0 && offset != 100 {
 				t.Errorf("artist browse requested offset=%d limit=%d; want offset 0 or 100 with limit 100", offset, limit)
 			}
+			if emptyCatalog {
+				_, _ = fmt.Fprintf(w, `{"release-count":0,"release-offset":%d,"releases":[]}`, offset)
+				return
+			}
 			count := 101
 			start, end := offset+1, offset+100
+			if canonical {
+				count, end = 11, 11
+			}
 			if offset == 100 {
 				count, start, end = 101, 101, 101
 			}
@@ -214,20 +288,32 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	providerID, sourceID := *artistSearch.ProviderID, *artistSearch.ProviderSourceID
 	artistSearch.ProviderID = &providerID
 	artistSearch.ProviderSourceID = &sourceID
-	admitted, err := repository.AdmitAutomaticArtistMatchingRun(ctx, client, persistence.AutomaticArtistMatchingAdmission{
+	request := persistence.AutomaticArtistMatchingAdmission{
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: parentID},
 		Provider: persistence.MatchingProviderRequest{Operation: artistSearch, Args: service.ProviderFetchOperationArgs{OperationID: artistSearch.ID}},
 		GroupID:  group.ID, ExpectedGroupRevision: group.Revision, GroupingEpoch: groupingEpoch,
 		PolicyVersion: service.MatchingPolicyVersion, ArtistQueryPlanVersion: 1, QueryDescriptor: queryDescriptor,
 		EventID: event.ID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: eventEpoch,
-	})
+	}
+	admitted, err := repository.AdmitAutomaticArtistMatchingRun(ctx, client, request)
 	if err != nil {
 		t.Fatalf("admit automatic version-2 matching run: %v", err)
 	}
 	if admitted.AlreadyAdmitted || admitted.Operation == nil || admitted.Operation.RiverJobID == nil || artistSearch.RiverJobID == nil {
 		t.Fatalf("automatic matching admission did not persist initial deliveries: %+v", admitted)
 	}
+	replayed, err := repository.AdmitAutomaticArtistMatchingRun(ctx, client, request)
+	if err != nil || !replayed.AlreadyAdmitted || replayed.OriginalRunID != admitted.OriginalRunID {
+		t.Fatalf("same-version admission replay = %+v, err=%v", replayed, err)
+	}
 	parentID = admitted.OriginalRunID
+	var admittedMode string
+	if err := database.NewRaw(`SELECT COALESCE(output->>'canonical_mode','') FROM matching_acquisition_phase WHERE run_id=? AND revision=0`, parentID).Scan(ctx, &admittedMode); err != nil || admittedMode != "canonical_artist_v1" {
+		t.Fatalf("production admitted canonical mode = %q, err=%v", admittedMode, err)
+	}
+	if !canonical {
+		markLegacyArtistAdmission(t, ctx, database, parentID)
+	}
 	var persistedParentInput struct {
 		SchemaVersion int `json:"schema_version"`
 		Plan          struct {
@@ -252,6 +338,9 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 		persistence.NewIncomingMatchCandidateRepository(database), registry)
 	acquisition := service.NewMatchingAcquisitionService(repository, fetch, client)
 	matchingWorker := NewMatchingEvaluationWorker(repository, evaluator, operations).WithAcquisition(acquisition)
+	if !canonical && !refuseLegacy {
+		matchingWorker.repository = historicalArtistWorkerRepository{repository}
+	}
 
 	runMatchingDelivery := func(jobID int64) {
 		t.Helper()
@@ -267,8 +356,12 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 			t.Fatalf("run matching delivery %d: %v", jobID, err)
 		}
 	}
-	runProviderDelivery := func(operationID uuid.UUID) *persistence.Operation {
+	runProviderDelivery := func(operationID uuid.UUID, expectedStages ...string) *persistence.Operation {
 		t.Helper()
+		expectedStage := "provider_response_saved"
+		if len(expectedStages) == 1 {
+			expectedStage = expectedStages[0]
+		}
 		operation, err := repository.GetOperation(ctx, operationID)
 		if err != nil {
 			t.Fatal(err)
@@ -286,8 +379,12 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if completed.State != "succeeded" || completed.Stage != "provider_response_saved" {
-			t.Fatalf("provider operation %s state/stage=%s/%s; want succeeded/provider_response_saved", operationID, completed.State, completed.Stage)
+		if completed.State != "succeeded" || completed.Stage != expectedStage {
+			var diagnostic string
+			if completed.SafeError != nil {
+				diagnostic = *completed.SafeError
+			}
+			t.Fatalf("provider operation %s kind=%s state/stage=%s/%s safe_error=%q; want succeeded/%s", operationID, completed.Kind, completed.State, completed.Stage, diagnostic, expectedStage)
 		}
 		return completed
 	}
@@ -317,6 +414,13 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	// The first matching delivery consumes its already-pending provider wake and
 	// must not begin acquisition before the artist search has been accepted.
 	runMatchingDelivery(*admitted.Operation.RiverJobID)
+	if refuseLegacy {
+		operation, err := repository.GetOperation(ctx, parentID)
+		if err != nil || operation.State != "failed" || operation.SafeError == nil || *operation.SafeError != "The saved matching evidence is unavailable. Matching must be planned again." {
+			t.Fatalf("legacy pending operation = %+v, err=%v; want replan failure", operation, err)
+		}
+		return
+	}
 	assertParentWaiting("waiting_provider")
 	var initialConsumed bool
 	if err := database.NewRaw(`SELECT consumed_at IS NOT NULL FROM matching_delivery WHERE run_id=? AND river_job_id=?`, parentID, *admitted.Operation.RiverJobID).Scan(ctx, &initialConsumed); err != nil || !initialConsumed {
@@ -327,6 +431,99 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	assertParentWaiting("waiting_provider")
 
 	acquisitionSnapshot, exists, err := repository.GetMatchingAcquisition(ctx, parentID)
+	if canonical {
+		if err != nil || !exists || acquisitionSnapshot.Phase != persistence.MatchingAcquisitionArtistCardLookup {
+			t.Fatalf("after search phase=%q exists=%t err=%v; want artist card", acquisitionSnapshot.Phase, exists, err)
+		}
+		var artistLookupID uuid.UUID
+		if err := database.NewRaw(`SELECT operation.id FROM matching_provider_dependency dependency JOIN operation ON operation.id=dependency.request_id WHERE dependency.parent_run_id=? AND operation.kind='provider_artist_lookup'`, parentID).Scan(ctx, &artistLookupID); err != nil {
+			t.Fatalf("read direct artist card: %v", err)
+		}
+		runProviderDelivery(artistLookupID)
+		runMatchingDelivery(nextWake())
+		acquisitionSnapshot, exists, err = repository.GetMatchingAcquisition(ctx, parentID)
+		if notFit {
+			if err != nil || !exists || acquisitionSnapshot.Phase != "waiting_policy" {
+				t.Fatalf("not-fit phase=%q exists=%t err=%v", acquisitionSnapshot.Phase, exists, err)
+			}
+			var disposition struct {
+				Reason string `json:"reason"`
+			}
+			if err := json.Unmarshal(acquisitionSnapshot.Output, &disposition); err != nil || disposition.Reason != "artist_not_fit" {
+				t.Fatalf("not-fit disposition=%s err=%v", acquisitionSnapshot.Output, err)
+			}
+			receipt, err := repository.GetMatchingArtistResponse(ctx, parentID, artistLookupID)
+			if err != nil || receipt == nil || receipt.Kind != "provider_artist_lookup" ||
+				receipt.CacheKey != "artist-lookup:"+artistID || receipt.Canonical == nil ||
+				len(receipt.Canonical.Entities) != 1 || len(receipt.Canonical.Discographies) != 0 {
+				t.Fatalf("owned artist card receipt=%+v err=%v", receipt, err)
+			}
+			var card struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(receipt.Payload, &card); err != nil || card.ID != artistID || card.Name != "Completely Different Performer" {
+				t.Fatalf("owned artist card=%s err=%v", receipt.Payload, err)
+			}
+			searchReceipt, err := repository.GetMatchingArtistResponse(ctx, parentID, artistSearch.ID)
+			var search struct {
+				Artists []struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				} `json:"artists"`
+			}
+			if err != nil || searchReceipt == nil {
+				t.Fatalf("owned search receipt=%+v err=%v", searchReceipt, err)
+			}
+			if err := json.Unmarshal(searchReceipt.Payload, &search); err != nil || len(search.Artists) != 1 ||
+				search.Artists[0].ID != artistID || search.Artists[0].Name != "Fixture Artist" {
+				t.Fatalf("owned artist search=%s err=%v", searchReceipt.Payload, err)
+			}
+			ref := receipt.Canonical.Entities[0]
+			if ref.Kind != "artist" || ref.MBID != artistID || ref.Absent || ref.ContentRevision <= 0 {
+				t.Fatalf("invalid owned artist ref: %+v", ref)
+			}
+			current, err := cache.ReadCanonicalMatchingData(ctx, receipt.Canonical.Scope,
+				[]persistence.MatchingCanonicalKey{{Kind: "artist", MBID: artistID}}, nil)
+			if err != nil || len(current.Dependencies.Entities) != 1 || current.Dependencies.Entities[0] != ref {
+				t.Fatalf("current artist ref differs from owned receipt: current=%+v receipt=%+v err=%v", current.Dependencies, ref, err)
+			}
+			var saved struct {
+				Dependencies json.RawMessage `bun:"canonical_dependencies"`
+				Evidence     json.RawMessage `bun:"evaluation_evidence"`
+			}
+			if err := database.NewRaw(`SELECT canonical_dependencies,evaluation_evidence FROM incoming_match_evaluation
+				WHERE group_id=? AND target_run_id=?`, group.ID, parentID).Scan(ctx, &saved); err != nil {
+				t.Fatalf("read not-fit review: %v", err)
+			}
+			var deps persistence.MatchingCanonicalDependencies
+			var review struct {
+				Card struct {
+					RequestID uuid.UUID `json:"request_id"`
+					CacheKey  string    `json:"cache_key"`
+				} `json:"accepted_artist_card"`
+			}
+			if err := json.Unmarshal(saved.Dependencies, &deps); err != nil || !reflect.DeepEqual(deps, *receipt.Canonical) {
+				t.Fatalf("review dependencies=%s receipt=%+v err=%v", saved.Dependencies, receipt.Canonical, err)
+			}
+			if err := json.Unmarshal(saved.Evidence, &review); err != nil || review.Card.RequestID != artistLookupID || review.Card.CacheKey != receipt.CacheKey {
+				t.Fatalf("review artist card evidence=%s err=%v", saved.Evidence, err)
+			}
+			completed, err := repository.GetOperation(ctx, parentID)
+			if err != nil || completed.State != "succeeded" || completed.Stage != "manual_review" {
+				t.Fatalf("not-fit operation=%+v err=%v", completed, err)
+			}
+			var otherWork, applies, otherRuns int
+			if err := database.NewRaw(`SELECT
+				(SELECT count(*) FROM matching_provider_dependency d JOIN operation o ON o.id=d.request_id
+				 WHERE d.parent_run_id=? AND o.kind NOT IN ('provider_artist_search','provider_artist_lookup')),
+				(SELECT count(*) FROM matching_apply_request WHERE parent_run_id=?),
+				(SELECT count(*) FROM matching_run_target WHERE group_id=? AND run_id<>?)`, parentID, parentID, group.ID, parentID).Scan(ctx, &otherWork, &applies, &otherRuns); err != nil || otherWork != 0 || applies != 0 || otherRuns != 0 || providerRequests.Load() != 2 {
+				t.Fatalf("unexpected downstream work: dependencies=%d apply=%d other runs=%d HTTP=%d err=%v", otherWork, applies, otherRuns, providerRequests.Load(), err)
+			}
+			return
+		}
+	}
 	if err != nil || !exists || acquisitionSnapshot.Phase != persistence.MatchingAcquisitionArtistCatalogPage {
 		t.Fatalf("after artist settlement acquisition phase=%q exists=%t err=%v; want artist catalog page", acquisitionSnapshot.Phase, exists, err)
 	}
@@ -341,21 +538,124 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	// worker before consuming its persisted receipt.
 	matchingWorker = NewMatchingEvaluationWorker(repository, evaluator, operations).
 		WithAcquisition(service.NewMatchingAcquisitionService(repository, fetch, client))
+	if !canonical {
+		matchingWorker.repository = historicalArtistWorkerRepository{repository}
+	}
 	runMatchingDelivery(nextWake())
+	if emptyCatalog {
+		snapshot, exists, err := repository.GetMatchingAcquisition(ctx, parentID)
+		var disposition struct {
+			Reason string `json:"reason"`
+		}
+		if err != nil || !exists || snapshot.Phase != "waiting_policy" ||
+			json.Unmarshal(snapshot.Output, &disposition) != nil || disposition.Reason != "catalog_no_results" {
+			t.Fatalf("empty catalog disposition=%s phase=%q exists=%t err=%v", snapshot.Output, snapshot.Phase, exists, err)
+		}
+		completed, err := repository.GetOperation(ctx, parentID)
+		if err != nil || completed.State != "succeeded" || completed.Stage != "manual_review" {
+			t.Fatalf("empty catalog operation=%+v err=%v", completed, err)
+		}
+		var artistLookupID uuid.UUID
+		if err := database.NewRaw(`SELECT operation.id FROM matching_provider_dependency dependency
+			JOIN operation ON operation.id=dependency.request_id
+			WHERE dependency.parent_run_id=? AND operation.kind='provider_artist_lookup'`, parentID).Scan(ctx, &artistLookupID); err != nil {
+			t.Fatal(err)
+		}
+		card, err := repository.GetMatchingArtistResponse(ctx, parentID, artistLookupID)
+		if err != nil || card == nil || card.Canonical == nil || len(card.Canonical.Entities) != 1 {
+			t.Fatalf("empty catalog owned artist card=%+v err=%v", card, err)
+		}
+		var artistCard struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := json.Unmarshal(card.Payload, &artistCard); err != nil || artistCard.ID != artistID || artistCard.Name != "Fixture Artist" {
+			t.Fatalf("fitting artist card=%s err=%v", card.Payload, err)
+		}
+		artistRef := card.Canonical.Entities[0]
+		if artistRef.Kind != "artist" || artistRef.MBID != artistID || artistRef.Absent || artistRef.ContentRevision <= 0 {
+			t.Fatalf("empty catalog artist ref=%+v", artistRef)
+		}
+		catalog, err := repository.GetMatchingArtistResponse(ctx, parentID, firstBrowseID)
+		if err != nil || catalog == nil || catalog.Kind != "provider_artist_release_browse" || catalog.CacheKey != "artist-discography:"+artistID {
+			t.Fatalf("empty catalog owned receipt=%+v err=%v", catalog, err)
+		}
+		var membership persistence.ArtistDiscographySnapshot
+		if err := json.Unmarshal(catalog.Payload, &membership); err != nil || membership.Key.ArtistMBID != artistID ||
+			membership.Key.ProviderSourceID != sourceID || membership.Key.ConfigurationIdentity != card.Canonical.Scope.ConfigurationIdentity ||
+			membership.ContentRevision <= 0 || membership.LastVerifiedAt.IsZero() || membership.ReleaseKeys == nil ||
+			len(membership.ReleaseKeys) != 0 || membership.ReleaseHints == nil || len(membership.ReleaseHints) != 0 {
+			t.Fatalf("empty catalog membership=%+v payload=%s err=%v", membership, catalog.Payload, err)
+		}
+		current, err := cache.ReadCanonicalMatchingData(ctx, card.Canonical.Scope,
+			[]persistence.MatchingCanonicalKey{{Kind: "artist", MBID: artistID}}, []string{artistID})
+		expected := persistence.MatchingCanonicalDependencies{
+			SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion, Scope: card.Canonical.Scope,
+			Entities:      []persistence.MatchingCanonicalEntityRef{artistRef},
+			Discographies: []persistence.MatchingCanonicalDiscographyRef{{ArtistMBID: artistID, ContentRevision: membership.ContentRevision}},
+		}
+		if err != nil || !reflect.DeepEqual(current.Dependencies, expected) || len(current.Discographies) != 1 ||
+			len(current.Discographies[0].ReleaseKeys) != 0 || current.Discographies[0].LastVerifiedAt.IsZero() {
+			t.Fatalf("current empty catalog=%+v expected=%+v err=%v", current, expected, err)
+		}
+		var raw []byte
+		if err := database.NewRaw(`SELECT canonical_dependencies FROM incoming_match_evaluation
+			WHERE group_id=? AND target_run_id=?`, group.ID, parentID).Scan(ctx, &raw); err != nil {
+			t.Fatalf("read empty catalog review: %v", err)
+		}
+		var saved persistence.MatchingCanonicalDependencies
+		if err := json.Unmarshal(raw, &saved); err != nil || !reflect.DeepEqual(saved, expected) {
+			t.Fatalf("empty catalog review dependencies=%s expected=%+v err=%v", raw, expected, err)
+		}
+		var otherWork, applies, otherRuns int
+		if err := database.NewRaw(`SELECT
+			(SELECT count(*) FROM matching_provider_dependency d JOIN operation o ON o.id=d.request_id
+			 WHERE d.parent_run_id=? AND o.kind NOT IN ('provider_artist_search','provider_artist_lookup','provider_artist_release_browse')),
+			(SELECT count(*) FROM matching_apply_request WHERE parent_run_id=?),
+			(SELECT count(*) FROM matching_run_target WHERE group_id=? AND run_id<>?)`, parentID, parentID, group.ID, parentID).Scan(ctx, &otherWork, &applies, &otherRuns); err != nil || otherWork != 0 || applies != 0 || otherRuns != 0 || providerRequests.Load() != 3 {
+			t.Fatalf("unexpected empty catalog downstream work: dependencies=%d apply=%d other runs=%d HTTP=%d err=%v", otherWork, applies, otherRuns, providerRequests.Load(), err)
+		}
+		return
+	}
+	if canonical {
+		acquisitionSnapshot, exists, err = repository.GetMatchingAcquisition(ctx, parentID)
+		if err != nil || !exists || acquisitionSnapshot.Phase != "artist_release_headers" {
+			t.Fatalf("after browse phase=%q exists=%t err=%v; want artist_release_headers", acquisitionSnapshot.Phase, exists, err)
+		}
+		var wave struct {
+			Lookups []struct {
+				ReleaseID string    `json:"release_id"`
+				RequestID uuid.UUID `json:"request_id"`
+			} `json:"lookups"`
+		}
+		if err := json.Unmarshal(acquisitionSnapshot.Output, &wave); err != nil || len(wave.Lookups) != 11 {
+			t.Fatalf("header wave=%s err=%v; want 11 missing headers", acquisitionSnapshot.Output, err)
+		}
+		for _, lookup := range wave.Lookups {
+			runProviderDelivery(lookup.RequestID)
+			receipt, err := repository.GetMatchingArtistResponse(ctx, parentID, lookup.RequestID)
+			if err != nil || receipt == nil || receipt.Role != "canonical_header" || len(receipt.Payload) != 0 || receipt.Projection != nil || receipt.Canonical == nil || len(receipt.Canonical.Entities) != 1 || receipt.Canonical.Entities[0].MBID != lookup.ReleaseID {
+				t.Fatalf("header receipt for %s=%+v err=%v; want compact canonical receipt", lookup.ReleaseID, receipt, err)
+			}
+			runMatchingDelivery(nextWake())
+		}
+	}
 	var browseChildren int
 	if err := database.NewRaw(`SELECT count(*) FROM operation WHERE kind='provider_artist_release_browse' AND id IN (SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=?)`, parentID).Scan(ctx, &browseChildren); err != nil || browseChildren != 1 {
 		t.Fatalf("browse children=%d err=%v; want one compound child", browseChildren, err)
 	}
 
 	acquisitionSnapshot, exists, err = repository.GetMatchingAcquisition(ctx, parentID)
-	if err != nil || !exists || acquisitionSnapshot.Phase != "catalog_ready" {
+	if !canonical && (err != nil || !exists || acquisitionSnapshot.Phase != "catalog_ready") {
 		t.Fatalf("final acquisition phase=%q exists=%t err=%v; want catalog_ready", acquisitionSnapshot.Phase, exists, err)
 	}
-	assertParentWaiting("ranking_pending")
-	// The catalog completion wake is itself the durable ranking trigger. Drive it
-	// through the real worker so ranking and its selected lookup children are
-	// exercised before any caller-authored shortlist can be considered.
-	runMatchingDelivery(nextWake())
+	if !canonical {
+		assertParentWaiting("ranking_pending")
+		// The catalog completion wake is itself the durable ranking trigger. Drive it
+		// through the real worker so ranking and its selected lookup children are
+		// exercised before any caller-authored shortlist can be considered.
+		runMatchingDelivery(nextWake())
+	}
 	acquisitionSnapshot, exists, err = repository.GetMatchingAcquisition(ctx, parentID)
 	if err != nil || !exists || acquisitionSnapshot.Phase != persistence.MatchingAcquisitionReleaseHydration {
 		operation, operationErr := repository.GetOperation(ctx, parentID)
@@ -368,12 +668,23 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 		t.Fatalf("after ranking acquisition phase=%q exists=%t err=%v operation=%+v safeError=%q operationErr=%v latestWake=%d", acquisitionSnapshot.Phase, exists, err, operation, safeError, operationErr, latestWake)
 	}
 	var rankedHydration struct {
-		ReleaseIDs []string `json:"release_ids"`
+		ReleaseIDs       []string `json:"release_ids"`
+		RankedReleaseIDs []string `json:"ranked_release_ids"`
 	}
-	if err := json.Unmarshal(acquisitionSnapshot.Input, &rankedHydration); err != nil || len(rankedHydration.ReleaseIDs) != 10 {
+	if err := json.Unmarshal(acquisitionSnapshot.Input, &rankedHydration); err != nil {
+		t.Fatal(err)
+	}
+	if canonical {
+		rankedHydration.ReleaseIDs = rankedHydration.RankedReleaseIDs
+	}
+	if len(rankedHydration.ReleaseIDs) != 10 {
 		t.Fatalf("ranked hydration input=%s err=%v; want ten selected catalog releases", acquisitionSnapshot.Input, err)
 	}
-	releaseKeys := make([]string, 101)
+	count := 101
+	if canonical {
+		count = 11
+	}
+	releaseKeys := make([]string, count)
 	for index := range releaseKeys {
 		releaseKeys[index] = fmt.Sprintf("%08x-4444-4444-8444-%012x", index+1, index+1)
 	}
@@ -393,7 +704,7 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	gotArtistSearches := artistSearches
 	gotBrowseOffsets := append([]int(nil), browseOffsets...)
 	requestMu.Unlock()
-	if gotArtistSearches != 1 || len(gotBrowseOffsets) != 2 || gotBrowseOffsets[0] != 0 || gotBrowseOffsets[1] != 100 {
+	if gotArtistSearches != 1 || (!canonical && !slices.Equal(gotBrowseOffsets, []int{0, 100})) || (canonical && !slices.Equal(gotBrowseOffsets, []int{0})) {
 		t.Fatalf("HTTP requests artist searches=%d browse offsets=%v; want one search and pages [0 100]", gotArtistSearches, gotBrowseOffsets)
 	}
 	sharedArtistResponse, err := fetch.CachedResponse(ctx, *artistSearch.ProviderCacheKey)
@@ -437,7 +748,7 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 		t.Fatalf("shared browse response=%+v err=%v; want miss", sharedBrowseResponse, err)
 	}
 	graph, err := cache.GetMusicBrainzMatchingSnapshot(ctx, server.URL+"/ws/2", configuration.Identity, releaseKeys, nil)
-	if err != nil || len(graph.Releases) != 101 {
+	if err != nil || len(graph.Releases) != count {
 		t.Fatalf("accepted sparse provider graph releases=%d err=%v; want 101 persisted releases", len(graph.Releases), err)
 	}
 
@@ -447,12 +758,40 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	if err := database.NewRaw(`SELECT operation.id FROM matching_provider_dependency dependency JOIN operation ON operation.id=dependency.request_id WHERE dependency.parent_run_id=? AND operation.kind='provider_release_lookup' ORDER BY operation.id`, parentID).Scan(ctx, &lookupIDs); err != nil {
 		t.Fatalf("read ranked release lookup operations: %v", err)
 	}
+	if canonical {
+		var output struct {
+			Lookups []struct {
+				RequestID uuid.UUID `json:"request_id"`
+			} `json:"lookups"`
+		}
+		if err := json.Unmarshal(acquisitionSnapshot.Output, &output); err != nil {
+			t.Fatal(err)
+		}
+		lookupIDs = nil
+		for _, lookup := range output.Lookups {
+			lookupIDs = append(lookupIDs, lookup.RequestID)
+		}
+	}
 	if len(lookupIDs) != len(rankedHydration.ReleaseIDs) {
 		t.Fatalf("ranked release lookup count=%d; want %d", len(lookupIDs), len(rankedHydration.ReleaseIDs))
 	}
+	requestsBeforeHydration := providerRequests.Load()
 	for _, lookupID := range lookupIDs {
-		runProviderDelivery(lookupID)
+		if canonical {
+			runProviderDelivery(lookupID, "provider_cache_reused")
+		} else {
+			runProviderDelivery(lookupID)
+		}
+		if canonical {
+			receipt, err := repository.GetMatchingArtistResponse(ctx, parentID, lookupID)
+			if err != nil || receipt == nil || receipt.Role != "" || len(receipt.Payload) == 0 || receipt.Projection == nil || receipt.Projection.CanonicalDependencies == nil {
+				t.Fatalf("selected receipt=%+v err=%v; want full canonical projection", receipt, err)
+			}
+		}
 		runMatchingDelivery(nextWake())
+	}
+	if canonical && providerRequests.Load() != requestsBeforeHydration {
+		t.Fatalf("selected release hydration made %d HTTP requests; want none", providerRequests.Load()-requestsBeforeHydration)
 	}
 	parentAfterSeal, err := repository.GetOperation(ctx, parentID)
 	if err != nil || parentAfterSeal.State != "queued" || parentAfterSeal.Stage != "evaluation_queued" || parentAfterSeal.RiverJobID == nil {
@@ -465,24 +804,26 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	}
 	// Advance only the shared artist's observation order after preparation but
 	// before the durable publisher locks provider rows, as a sibling lookup can.
-	matchingWorker.repository = observingMatchingPublisher{
-		SetupManagerRepository: repository,
-		beforePublish: func(evaluation persistence.IncomingMatchEvaluation) {
-			t.Helper()
-			result, err := database.NewRaw(`UPDATE provider_source_entity SET fetch_order=fetch_order+1
+	if !canonical {
+		matchingWorker.repository = historicalObservingMatchingPublisher{observingMatchingPublisher{
+			SetupManagerRepository: repository,
+			beforePublish: func(evaluation persistence.IncomingMatchEvaluation) {
+				t.Helper()
+				result, err := database.NewRaw(`UPDATE provider_source_entity SET fetch_order=fetch_order+1
 				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=?`, sourceID, artistID).Exec(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if changed, err := result.RowsAffected(); err != nil || changed != 1 {
-				t.Fatalf("advance artist observation: affected=%d err=%v", changed, err)
-			}
-			keys := append(append([]string(nil), sealed.CatalogCacheKeys...), sealed.ReleaseLookupCacheKeys...)
-			current, err := cache.GetMusicBrainzMatchingSnapshot(ctx, server.URL+"/ws/2", configuration.Identity, sealed.ReleaseIDs, keys)
-			if err != nil || current.AcceptedProjectionRevision == evaluation.Provider.AcceptedProjectionRevision {
-				t.Fatalf("expected a different raw projection revision after observing the same artist: %v", err)
-			}
-		},
+				if err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+					t.Fatalf("advance artist observation: affected=%d err=%v", changed, err)
+				}
+				keys := append(append([]string(nil), sealed.CatalogCacheKeys...), sealed.ReleaseLookupCacheKeys...)
+				current, err := cache.GetMusicBrainzMatchingSnapshot(ctx, server.URL+"/ws/2", configuration.Identity, sealed.ReleaseIDs, keys)
+				if err != nil || current.AcceptedProjectionRevision == evaluation.Provider.AcceptedProjectionRevision {
+					t.Fatalf("expected a different raw projection revision after observing the same artist: %v", err)
+				}
+			},
+		}}
 	}
 	runMatchingDelivery(evaluationJobID)
 	completed, err := repository.GetOperation(ctx, parentID)
@@ -500,6 +841,40 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 		t.Fatalf("sealed matching publication header run=%s fence=%d digest=%x; want run=%s fence=2 digest=%x; candidates=%d err=%v", header.TargetRunID, header.FenceVersion, header.TargetCaptureDigest, parentID, admissionCaptureDigest, len(candidates), err)
 	}
 	assertLiveMatchingReview(t, ctx, database, group.ID, candidates)
+	if canonical {
+		var raw []byte
+		if err := database.NewRaw(`SELECT canonical_dependencies FROM incoming_match_evaluation WHERE group_id=?`, group.ID).Scan(ctx, &raw); err != nil {
+			t.Fatal(err)
+		}
+		var deps persistence.MatchingCanonicalDependencies
+		if err := json.Unmarshal(raw, &deps); err != nil {
+			t.Fatal(err)
+		}
+		var losing string
+		for _, id := range releaseKeys {
+			if !slices.Contains(rankedHydration.ReleaseIDs, id) {
+				losing = id
+				break
+			}
+		}
+		found := false
+		for _, ref := range deps.Entities {
+			if ref.Kind == "release" && ref.MBID == losing {
+				found = true
+			}
+		}
+		var indexed int
+		if err := database.NewRaw(`SELECT count(*) FROM incoming_match_canonical_dependency WHERE group_id=? AND entity_kind='release' AND provider_key=?`, group.ID, losing).Scan(ctx, &indexed); err != nil || !found || indexed != 1 {
+			t.Fatalf("losing contender=%s dependency=%v indexed=%d err=%v", losing, found, indexed, err)
+		}
+		if wireOnly {
+			verifyCanonicalWireOnlyPreviewApply(t, ctx, database, repository, client, evaluator, fetch, applyWorker, group.ID,
+				parentID, sourceID, editionMBID, header.EvaluationRevision, lookupIDs, &providerRequests, true)
+		} else {
+			verifyCanonicalArtistExactDrift(t, ctx, database, cache, repository, evaluator, fetch, group.ID, sourceID, configuration.Identity, losing, &providerRequests)
+		}
+		return
+	}
 	if refreshOnly {
 		detector := service.NewArtistMatchingReviewRefreshDetector(repository, evaluator, repository).WithArtistRetrieval(fetch)
 		settingsStore := persistence.NewSettingsRepository(database)
@@ -745,136 +1120,16 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 		t.Fatalf("run real matching apply worker: %v", err)
 	}
 	applied, err := repository.GetOperation(ctx, apply.OperationID)
-	if err != nil || applied.State != "succeeded" || applied.Stage != "applied" {
-		t.Fatalf("matching apply child state/stage=%s/%s err=%v; want succeeded/applied", applied.State, applied.Stage, err)
+	if err != nil || applied.State != "succeeded" || applied.Stage != "review_required" {
+		t.Fatalf("matching apply child state/stage=%s/%s err=%v; want succeeded/review_required", applied.State, applied.Stage, err)
 	}
 	var receiptOutcome string
-	if err := database.NewRaw(`SELECT outcome FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?`, apply.OperationID, group.ID).Scan(ctx, &receiptOutcome); err != nil || receiptOutcome != "applied" {
-		t.Fatalf("matching apply receipt outcome=%q err=%v; want applied", receiptOutcome, err)
+	if err := database.NewRaw(`SELECT outcome FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?`, apply.OperationID, group.ID).Scan(ctx, &receiptOutcome); err != nil || receiptOutcome != "review_required" {
+		t.Fatalf("matching apply receipt outcome=%q err=%v; want review_required", receiptOutcome, err)
 	}
-	var queuedPhotos int
-	if err := database.NewRaw(`SELECT count(*) FROM river_job job
-		JOIN provider_local_artist binding ON binding.local_artist_id::text=job.args->>'artist_id'
-		JOIN provider_artist artist ON artist.provider_id=binding.provider_id AND artist.id=binding.provider_artist_id
-		WHERE job.kind=? AND job.queue=? AND job.args->>'artist_mbid'=artist.provider_key AND artist.provider_key=?`,
-		(persistence.LibraryArtistPhotoArgs{}).Kind(), persistence.LibraryArtistPhotoQueue, artistID).
-		Scan(ctx, &queuedPhotos); err != nil || queuedPhotos != 1 {
-		t.Fatalf("matching apply queued %d exact artist photo jobs before any sweep, err=%v; want 1", queuedPhotos, err)
-	}
-	albumDelivery := scheduledAutomaticAlbumDelivery(t, ctx, database, apply.OperationID)
-	album, err := repository.ReadPublicationAutoAlbumDelivery(ctx, apply.OperationID, albumDelivery)
-	if err != nil || album == nil || len(album.Scope) != 1 || len(album.Scope[0].WorkIDs) != 1 {
-		t.Fatalf("complete edition did not yield the exact automatic album handoff: value=%+v err=%v", album, err)
-	}
-	if _, err := database.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=true WHERE singleton=true`).Exec(ctx); err != nil {
-		t.Fatalf("mark incoming grouping dirty: %v", err)
-	}
-	if dirty, err := repository.ReadPublicationAutoAlbumDelivery(ctx, apply.OperationID, albumDelivery); !errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || dirty != nil {
-		t.Fatalf("dirty grouping album read=%+v err=%v; want deferred request", dirty, err)
-	}
-	if _, err := database.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton=true`).Exec(ctx); err != nil {
-		t.Fatalf("restore incoming grouping: %v", err)
-	}
-	if err := fetch.EnsureArtistDiscography(ctx, artistID); err != nil {
-		t.Fatalf("persist the complete artist catalog: %v", err)
-	}
-	var discographyCount int
-	if err := database.NewRaw(`SELECT release_count FROM provider_artist_discography WHERE artist_mbid=?`, artistID).Scan(ctx, &discographyCount); err != nil || discographyCount != 101 {
-		t.Fatalf("local artist discography count=%d err=%v; want all 101 releases", discographyCount, err)
-	}
-	var materialized struct {
-		Count          int    `bun:"count"`
-		Selected       bool   `bun:"selected"`
-		Compatible     bool   `bun:"compatible"`
-		DecisionMethod string `bun:"decision_method"`
-	}
-	if err := database.NewRaw(`SELECT count(*) AS count, bool_and(selected) AS selected, bool_and(compatible) AS compatible,
-		min(decision_method) AS decision_method FROM track_source WHERE media_variant_id=?`, group.Members[0]).Scan(ctx, &materialized); err != nil {
-		t.Fatalf("read automatically materialized source association: %v", err)
-	}
-	if materialized.Count != 1 || materialized.Selected || !materialized.Compatible || materialized.DecisionMethod != "automatic" {
-		t.Fatalf("automatically materialized source association=%+v; want exactly one compatible, unselected automatic association", materialized)
-	}
-	var trackTitle, trackArtist, recordingTitle string
-	var recordingCredits int
-	if err := database.NewRaw(`SELECT lt.title,COALESCE(ta.name,''),lr.title,
-		(SELECT count(*) FROM recording_artist ra WHERE ra.recording_id=lr.id)
-		FROM track_source ts JOIN local_track lt ON lt.id=ts.track_id
-		JOIN release_track rt ON rt.track_id=lt.id JOIN local_recording lr ON lr.id=rt.recording_id
-		LEFT JOIN track_artist ta ON ta.track_id=lt.id WHERE ts.media_variant_id=?`, group.Members[0]).
-		Scan(ctx, &trackTitle, &trackArtist, &recordingTitle, &recordingCredits); err != nil ||
-		trackTitle != "Fixture Track" || trackArtist != "Fixture Artist" || recordingTitle != "" || recordingCredits != 0 {
-		t.Fatalf("materialized wrong metadata scope: track=%q/%q recording=%q/%d err=%v", trackTitle, trackArtist, recordingTitle, recordingCredits, err)
-	}
-	var afterApply struct {
-		EvaluationRevision string    `bun:"evaluation_revision"`
-		TargetRunID        uuid.UUID `bun:"target_run_id"`
-		FenceVersion       int       `bun:"fence_version"`
-		AuthorityMode      string    `bun:"matching_authority_mode"`
-		AuthorityRevision  int64     `bun:"matching_authority_revision"`
-		CaptureDigest      []byte    `bun:"target_capture_digest"`
-	}
-	if err := database.NewRaw(`SELECT evaluation_revision,target_run_id,fence_version,matching_authority_mode,
-		matching_authority_revision,target_capture_digest FROM incoming_match_evaluation WHERE group_id=?`, group.ID).Scan(ctx, &afterApply); err != nil {
-		t.Fatalf("read evaluation authority after apply: %v", err)
-	}
-	if afterApply.EvaluationRevision != header.EvaluationRevision || afterApply.TargetRunID != parentID || afterApply.FenceVersion != 2 ||
-		afterApply.AuthorityMode != header.MatchingAuthorityMode || afterApply.AuthorityRevision != header.MatchingAuthorityRevision ||
-		!bytes.Equal(afterApply.CaptureDigest, admissionCaptureDigest) {
-		t.Fatalf("evaluation header authority changed during apply: %+v; original=%+v", afterApply, header)
-	}
-	var runAuthority struct {
-		TargetGeneration    int64 `bun:"target_generation"`
-		AuthorityRevision   int64 `bun:"authority_revision"`
-		GenerationHighWater int64 `bun:"high_water"`
-	}
-	if err := database.NewRaw(`SELECT target.target_generation,target.authority_revision,generation.high_water
-		FROM matching_run_target target JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-		WHERE target.run_id=? AND target.group_id=? AND generation.current_run_id=target.run_id`, parentID, group.ID).Scan(ctx, &runAuthority); err != nil {
-		t.Fatalf("read current matching run generation after apply: %v", err)
-	}
-	if runAuthority.TargetGeneration != runAuthority.GenerationHighWater || runAuthority.AuthorityRevision != header.MatchingAuthorityRevision {
-		t.Fatalf("matching run authority/generation after apply=%+v; want unchanged current target", runAuthority)
-	}
-	var pendingMatchingDeliveries int
-	if err := database.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=? AND consumed_at IS NULL`, parentID).Scan(ctx, &pendingMatchingDeliveries); err != nil || pendingMatchingDeliveries != 0 {
-		t.Fatalf("pending matching deliveries for completed parent=%d err=%v; want none (provider wakes are settled and consumed)", pendingMatchingDeliveries, err)
-	}
-	verifyAutomaticMatchedAlbumWaitsForSavedCover(t, ctx, fixture, repository, client, *album, editionMBID)
-	artistSearchEmpty.Store(true)
-	if _, err := fetch.SearchArtists(ctx, "artist:Fixture Artist", 0, 1); err != nil {
-		t.Fatalf("accept changed artist search: %v", err)
-	}
-	detector := service.NewArtistMatchingReviewRefreshDetector(repository, evaluator, repository).WithArtistRetrieval(fetch)
-	if err := detector.Refresh(ctx); err != nil {
-		t.Fatalf("refresh open artist review after catalog evidence changed: %v", err)
-	}
-	requestMu.Lock()
-	searchCount := artistSearches
-	requestMu.Unlock()
-	if searchCount != 2 {
-		t.Fatalf("artist searches=%d; want only the acquisition and explicit provider refresh", searchCount)
-	}
-	var refreshed struct {
-		Revision   string `bun:"evaluation_revision"`
-		ReviewOnly bool   `bun:"review_only"`
-		ApplyCount int    `bun:"apply_count"`
-	}
-	if err := database.NewRaw(`SELECT evaluation_revision,
-		jsonb_exists(evaluation_evidence,'provider_refresh_review') AS review_only,
-		(SELECT count(*) FROM matching_apply_request WHERE group_id=?) AS apply_count
-		FROM incoming_match_evaluation WHERE group_id=?`, group.ID, group.ID).Scan(ctx, &refreshed); err != nil {
-		t.Fatalf("read refreshed artist review: %v", err)
-	}
-	review, err := persistence.NewIncomingMatchCandidateRepository(database).GetReviewSnapshot(ctx, group.ID)
-	if err != nil || review == nil || review.Header != nil || refreshed.Revision != header.EvaluationRevision || refreshed.ReviewOnly || refreshed.ApplyCount != 1 {
-		t.Fatalf("dormant artist review=%+v refreshed=%+v err=%v; want hidden review, preserved evaluation evidence and no new apply work", review, refreshed, err)
-	}
-	if _, err := database.NewRaw(`UPDATE matching_run SET immutable_plan=jsonb_set(immutable_plan,'{schema_version}','99'::jsonb) WHERE id=?`, parentID).Exec(ctx); err != nil {
-		t.Fatalf("corrupt completed run plan version for negative fence check: %v", err)
-	}
-	if _, exists, err := repository.GetMatchingRunFence(ctx, parentID); err == nil || exists {
-		t.Fatalf("unknown matching run fence exists=%t err=%v; want a validation error", exists, err)
+	var materialized int
+	if err := database.NewRaw(`SELECT count(*) FROM track_source WHERE media_variant_id=?`, group.Members[0]).Scan(ctx, &materialized); err != nil || materialized != 0 {
+		t.Fatalf("legacy apply materialized %d track sources, err=%v; want none", materialized, err)
 	}
 }
 

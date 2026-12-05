@@ -12,9 +12,10 @@ import (
 // for a frozen fallback evaluation. It is deliberately separate from the
 // mutable incoming-match candidate persistence contract.
 type FrozenMatchingPublication struct {
-	Authority  FrozenMatchingAuthorityIdentity `json:"authority"`
-	Evaluation FrozenMatchingEvaluation        `json:"evaluation"`
-	Inventory  FrozenMatchingReviewInventory   `json:"inventory"`
+	Authority             FrozenMatchingAuthorityIdentity `json:"authority"`
+	Evaluation            FrozenMatchingEvaluation        `json:"evaluation"`
+	Inventory             FrozenMatchingReviewInventory   `json:"inventory"`
+	CanonicalDependencies *MatchingCanonicalDependencies  `json:"canonical_dependencies,omitempty"`
 }
 
 type FrozenMatchingAuthorityIdentity struct {

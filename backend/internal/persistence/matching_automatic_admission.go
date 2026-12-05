@@ -229,6 +229,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		}
 		layoutDigest := sha256.Sum256(canonicalLayoutTarget)
 		layoutTargetSHA256 := hex.EncodeToString(layoutDigest[:])
+		// Version 3 separates canonical artist runs from retained unmarked
+		// admissions while preserving idempotency within the current version.
 		semantic := struct {
 			Version           int                           `json:"version"`
 			Capture           json.RawMessage               `json:"target_capture"`
@@ -244,7 +246,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			Endpoint          string                        `json:"provider_endpoint"`
 			Configuration     string                        `json:"provider_configuration_identity"`
 			RequestGeneration int64                         `json:"request_generation,omitempty"`
-		}{2, captureBytes, targetDigest, layoutEvidence.PolicyVersion, layoutEvidence.PairThreshold, layoutEvidence.Captures,
+		}{3, captureBytes, targetDigest, layoutEvidence.PolicyVersion, layoutEvidence.PairThreshold, layoutEvidence.Captures,
 			admission.PolicyVersion, admission.ArtistQueryPlanVersion, descriptor,
 			*admission.Provider.Operation.ProviderSourceID, *admission.Provider.Operation.ProviderID, admission.Provider.Operation.ProviderEndpoint,
 			*admission.Provider.Operation.ProviderConfigurationIdentity, admission.RequestGeneration}
@@ -359,7 +361,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase) VALUES (?,2,?::jsonb,?,'admitted')`, admission.Parent.ID, string(intentBytes), intentDigest[:]).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance) VALUES (?,0,'admitted','{}'::jsonb,'{"state":"admitted"}'::jsonb,'[]'::jsonb)`, admission.Parent.ID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance) VALUES (?,0,'admitted','{}'::jsonb,'{"state":"admitted","canonical_mode":"canonical_artist_v1"}'::jsonb,'[]'::jsonb)`, admission.Parent.ID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO incoming_matching_automatic_admission(fingerprint,original_run_id,original_operation_id) VALUES (?,?,?)`, fingerprint[:], admission.Parent.ID, admission.Parent.ID).Exec(ctx); err != nil {

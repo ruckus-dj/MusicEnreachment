@@ -20,6 +20,39 @@ import (
 // named by the seal against the current provider scope. The caller must not
 // already hold only a shared lock on the provider source row.
 func recheckFrozenFallbackProviderHistory(ctx context.Context, tx bun.Tx, seal MatchingFallbackSealAuthority) error {
+	if seal.CanonicalDependencies != nil {
+		deps := seal.CanonicalDependencies
+		if deps.Scope.ProviderSourceID != seal.SourceID || deps.Scope.ConfigurationIdentity != seal.SourceConfiguration ||
+			seal.SourceConfiguration != seal.RunProviderConfiguration {
+			return fmt.Errorf("%w: %w", ErrIncomingMatchConflict, ErrMatchingCanonicalDependenciesStale)
+		}
+		if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return fmt.Errorf("recheck canonical fallback: lock configuration: %w", err)
+		}
+		var sourceID uuid.UUID
+		err := tx.NewRaw(`SELECT source.id FROM provider_source source
+			JOIN provider ON provider.id=source.provider_id
+			JOIN app_setting setting ON setting.setting_name='musicbrainz_config_identity' AND setting.setting_value=source.configuration_identity
+			WHERE source.id=? AND source.provider_id=? AND provider.code='musicbrainz'
+			AND source.endpoint=? AND source.configuration_identity=? FOR UPDATE OF source`,
+			seal.SourceID, seal.ProviderID, seal.Endpoint, seal.SourceConfiguration).Scan(ctx, &sourceID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %w", ErrIncomingMatchConflict, ErrMatchingCanonicalDependenciesStale)
+		}
+		if err != nil {
+			return fmt.Errorf("recheck canonical fallback: lock provider source: %w", err)
+		}
+		if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *deps); err != nil {
+			if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
+				return fmt.Errorf("%w: %w", ErrIncomingMatchConflict, err)
+			}
+			return err
+		}
+		return nil
+	}
 	if seal.Disposition == "no_query" && len(seal.ProofHistory) == 0 {
 		return nil
 	}

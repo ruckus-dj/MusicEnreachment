@@ -328,7 +328,8 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackLookupReceipt
 		ReleaseIDs []string `json:"release_ids"`
 	}
 	var out struct {
-		Lookups []struct {
+		CanonicalMode json.RawMessage `json:"canonical_mode"`
+		Lookups       []struct {
 			ReleaseID string    `json:"release_id"`
 			RequestID uuid.UUID `json:"request_id"`
 			CacheKey  string    `json:"cache_key"`
@@ -339,6 +340,10 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackLookupReceipt
 	}
 	if !containsString(in.ReleaseIDs, request.MBID) || !fallbackLookupManifestOwns(out.Lookups, fence.OperationID, request.MBID, cacheKey) {
 		return fmt.Errorf("lookup is not owned by the registered fallback hydration manifest")
+	}
+	canonical, err := fallbackLookupCanonicalMode(out.CanonicalMode)
+	if err != nil {
+		return err
 	}
 	existing, err := getMatchingFallbackLookupReceipt(ctx, tx, runID, fence.OperationID)
 	if err != nil {
@@ -358,9 +363,17 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackLookupReceipt
 	if err := tx.NewRaw(`SELECT id,provider_id,endpoint,configuration_identity FROM provider_source WHERE id=?`, sourceID).Scan(ctx, &source); err != nil {
 		return err
 	}
-	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, identity, []string{request.MBID}, []string{cacheKey}, false)
+	var snapshot ProviderMatchingSnapshot
+	if canonical {
+		snapshot, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, identity, []string{request.MBID}, []string{cacheKey}, false)
+	} else {
+		snapshot, err = readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, identity, []string{request.MBID}, []string{cacheKey}, false)
+	}
 	if err != nil {
 		return err
+	}
+	if canonical && !validFallbackLookupCanonicalSnapshot(snapshot, sourceID, identity, request.MBID) {
+		return errors.New("accepted fallback lookup canonical snapshot is invalid")
 	}
 	encoded, err := json.Marshal(snapshot)
 	if err != nil {
@@ -382,6 +395,36 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackLookupReceipt
 		CacheRevision: nullablePointer(revision), CacheGeneration: ticket.Generation, FetchOrder: ticket.FetchOrder,
 		ExecutionEpoch: fence.ExecutionEpoch, ProviderAttempt: fence.Attempt, RiverJobID: fence.RiverJobID}
 	return insertOrVerifyFallbackLookupReceipt(ctx, tx, r, pd[:], sd[:])
+}
+
+func fallbackLookupCanonicalMode(raw json.RawMessage) (bool, error) {
+	if raw == nil {
+		return false, nil
+	}
+	var mode string
+	if json.Unmarshal(raw, &mode) != nil || mode != MatchingCanonicalFallbackMode {
+		return false, errors.New("unsupported fallback lookup canonical mode")
+	}
+	return true, nil
+}
+
+func validFallbackLookupCanonicalSnapshot(snapshot ProviderMatchingSnapshot, sourceID uuid.UUID, identity, releaseID string) bool {
+	deps := snapshot.CanonicalDependencies
+	if deps == nil || !canonicalDependenciesValid(*deps) ||
+		deps.Scope.ProviderSourceID != sourceID || deps.Scope.ConfigurationIdentity != identity ||
+		len(snapshot.Releases) != 1 || snapshot.Releases[0].ProviderKey != releaseID || len(deps.Discographies) != 0 {
+		return false
+	}
+	releases := 0
+	for _, ref := range deps.Entities {
+		if ref.Kind == "release" {
+			if ref.MBID != releaseID || ref.Absent || ref.ContentRevision <= 0 {
+				return false
+			}
+			releases++
+		}
+	}
+	return releases == 1
 }
 
 func insertOrVerifyFallbackLookupReceipt(ctx context.Context, tx bun.Tx, r MatchingFallbackLookupReceipt, payloadDigest, projectionDigest []byte) error {

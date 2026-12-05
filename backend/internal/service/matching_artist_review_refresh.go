@@ -2,11 +2,8 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 
@@ -29,7 +26,6 @@ const (
 // publisher replaces review data only, without ordinary reconciliation or
 // apply work.
 type artistMatchingReviewRefreshStore interface {
-	ListArtistMatchingReviewRefreshCandidates(context.Context, uuid.UUID, int) ([]persistence.ArtistMatchingReviewRefreshCandidate, error)
 	LoadArtistMatchingReviewRefreshScope(context.Context, persistence.ArtistMatchingReviewRefreshCandidate) (persistence.MatchingAcquisitionEvaluationInput, bool, error)
 	PublishArtistMatchingReviewRefresh(context.Context, persistence.ArtistMatchingReviewRefreshCandidate, persistence.IncomingMatchEvaluation) (bool, error)
 }
@@ -43,27 +39,37 @@ type frozenMatchingReviewRefreshStore interface {
 	RefreshFrozenMatchingReview(context.Context, persistence.FrozenMatchingReviewRefreshCandidate) (bool, error)
 }
 
-// ArtistMatchingReviewRefreshDetector re-evaluates saved artist matching
-// reviews after their accepted provider projection or cache dependencies
-// change. It reads only committed provider caches, never performs provider
-// requests, and never enqueues ordinary reconciliation or apply work: only
-// review rows are replaced.
+// canonicalMatchingReviewDriftStore only invalidates a review whose exact
+// canonical dependencies have changed. It never schedules reconciliation.
+type canonicalMatchingReviewDriftStore interface {
+	ListMatchingCanonicalReviewDrift(context.Context, uuid.UUID, int) ([]persistence.MatchingCanonicalReviewDrift, error)
+	MarkMatchingCanonicalReviewStale(context.Context, persistence.MatchingCanonicalReviewDrift) (bool, error)
+}
+
+// A mixed observation is not evidence that the underlying review is
+// unprovable. Leave it visible to the drift scanner for another pass.
+var errCanonicalReviewRetry = errors.New("canonical review refresh must retry")
+
+var _ canonicalMatchingReviewDriftStore = (*persistence.IncomingMatchCandidateRepository)(nil)
+
+// ArtistMatchingReviewRefreshDetector refreshes canonical reviews from exact
+// dependency drift and checks frozen review authority without provider requests.
 //
 // The keyset cursor is process-local. Each tick continues where the previous
 // one stopped, scans a bounded number of pages, and wraps to the beginning
 // after a completed pass. Failing rows advance the cursor too, so one broken
 // review cannot starve the rest of the library.
 type ArtistMatchingReviewRefreshDetector struct {
-	mu           sync.Mutex
-	candidates   artistMatchingReviewRefreshStore
-	frozen       frozenMatchingReviewRefreshStore
-	runs         matchingRunFenceReader
-	evaluator    *MatchingEvaluationService
-	cursor       uuid.UUID
-	frozenCursor uuid.UUID
-	pageSize     int
-	maxPages     int
-	admitWork    func(context.Context, func(context.Context) error) error
+	mu              sync.Mutex
+	candidates      artistMatchingReviewRefreshStore
+	frozen          frozenMatchingReviewRefreshStore
+	runs            matchingRunFenceReader
+	evaluator       *MatchingEvaluationService
+	frozenCursor    uuid.UUID
+	canonicalCursor uuid.UUID
+	pageSize        int
+	maxPages        int
+	admitWork       func(context.Context, func(context.Context) error) error
 }
 
 // WithWorkAdmission guards the actual review work, not the idle periodic tick.
@@ -99,7 +105,7 @@ func NewArtistMatchingReviewRefreshDetector(candidates artistMatchingReviewRefre
 	return detector
 }
 
-// Refresh advances the detector cursor through bounded candidate pages. Errors
+// Refresh advances detector cursors through bounded candidate pages. Errors
 // for individual rows are aggregated; the cursor still advances past them, so a
 // persistently failing row is retried on a later pass instead of blocking the
 // scan. Matching conflicts and deferred evaluations are benign: another
@@ -123,12 +129,26 @@ func (detector *ArtistMatchingReviewRefreshDetector) Refresh(ctx context.Context
 		maxPages = artistMatchingReviewRefreshPagesPerRun
 	}
 	var problems []error
-	cursor, reachedEnd := detector.cursor, false
+	if detector.frozen != nil {
+		problems = append(problems, detector.refreshFrozenCandidates(ctx, pageSize, maxPages)...)
+	}
+	if canonical, ok := detector.evaluator.results.(canonicalMatchingReviewDriftStore); ok {
+		problems = append(problems, detector.refreshCanonicalDrift(ctx, canonical, pageSize, maxPages)...)
+	}
+	return errors.Join(problems...)
+}
+
+// refreshCanonicalDrift has an independent cursor and page budget so neither
+// historical review scan can starve exact dependency invalidation. A
+// historical frozen proof must never be automatically replayed.
+func (detector *ArtistMatchingReviewRefreshDetector) refreshCanonicalDrift(ctx context.Context, store canonicalMatchingReviewDriftStore, pageSize, maxPages int) []error {
+	var problems []error
+	cursor, reachedEnd := detector.canonicalCursor, false
 scan:
 	for page := 0; page < maxPages; page++ {
-		candidates, err := detector.candidates.ListArtistMatchingReviewRefreshCandidates(ctx, cursor, pageSize)
+		candidates, err := store.ListMatchingCanonicalReviewDrift(ctx, cursor, pageSize)
 		if err != nil {
-			problems = append(problems, fmt.Errorf("list artist matching review refresh candidates after %s: %w", cursor, err))
+			problems = append(problems, fmt.Errorf("list canonical matching review drift after %s: %w", cursor, err))
 			break
 		}
 		if len(candidates) == 0 {
@@ -140,17 +160,24 @@ scan:
 				problems = append(problems, err)
 				break scan
 			}
-			err := detector.runCandidate(ctx, func(ctx context.Context) error {
-				return detector.refreshCandidate(ctx, candidate)
-			})
-			if err == persistence.ErrToolInstallationActive {
-				return errors.Join(problems...)
+			if candidate.GroupID == uuid.Nil {
+				problems = append(problems, fmt.Errorf("canonical matching review drift candidate identity is invalid"))
+				continue
 			}
-			if err != nil {
-				problems = append(problems, err)
+			err := detector.runCandidate(ctx, func(ctx context.Context) error {
+				return runCanonicalReviewCandidate(ctx, store, candidate,
+					detector.refreshCanonicalArtist, detector.refreshCanonicalManual, detector.refreshCanonicalFallback)
+			})
+			if errors.Is(err, persistence.ErrToolInstallationActive) {
+				return problems
+			}
+			if err != nil && !errors.Is(err, errCanonicalReviewRetry) &&
+				!errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) &&
+				!isBenignArtistMatchingReviewRefreshError(err) {
+				problems = append(problems, fmt.Errorf("refresh canonical matching review for group %s: %w", candidate.GroupID, err))
 			}
 			cursor = candidate.GroupID
-			detector.cursor = cursor
+			detector.canonicalCursor = cursor
 		}
 		if len(candidates) < pageSize {
 			reachedEnd = true
@@ -158,14 +185,20 @@ scan:
 		}
 	}
 	if reachedEnd {
-		// A completed pass restarts from the first group so rows behind the
-		// original cursor are examined on the next tick.
-		detector.cursor = uuid.Nil
+		detector.canonicalCursor = uuid.Nil
 	}
-	if detector.frozen != nil {
-		problems = append(problems, detector.refreshFrozenCandidates(ctx, pageSize, maxPages)...)
+	return problems
+}
+
+func runCanonicalReviewCandidate(ctx context.Context, store canonicalMatchingReviewDriftStore, candidate persistence.MatchingCanonicalReviewDrift, producers ...func(context.Context, persistence.MatchingCanonicalReviewDrift) (bool, error)) error {
+	for _, produce := range producers {
+		refreshed, err := produce(ctx, candidate)
+		if err != nil || refreshed {
+			return err
+		}
 	}
-	return errors.Join(problems...)
+	_, err := store.MarkMatchingCanonicalReviewStale(ctx, candidate)
+	return err
 }
 
 // refreshFrozenCandidates advances its own keyset cursor through bounded pages
@@ -220,95 +253,90 @@ scan:
 	return problems
 }
 
-func (detector *ArtistMatchingReviewRefreshDetector) refreshCandidate(ctx context.Context, candidate persistence.ArtistMatchingReviewRefreshCandidate) error {
-	if candidate.GroupID == uuid.Nil || candidate.RunID == uuid.Nil || candidate.EvaluationRevision == "" {
-		return fmt.Errorf("artist matching review refresh candidate identity is invalid")
+// canonicalArtistReviewSelection is derived only from one complete canonical
+// membership/header snapshot. The dependency fence must travel with the
+// selection and be checked again in the publication transaction.
+type canonicalArtistReviewSelection struct {
+	ReleaseIDs   []string
+	Dependencies persistence.MatchingCanonicalDependencies
+}
+
+func selectCanonicalArtistReview(
+	data persistence.MatchingCanonicalData,
+	scope persistence.MatchingCanonicalScope,
+	artistID string,
+	captured []persistence.MatchingAcquisitionCapturedMember,
+) (canonicalArtistReviewSelection, error) {
+	var empty canonicalArtistReviewSelection
+	deps := data.Dependencies
+	if deps.SchemaVersion != persistence.MatchingCanonicalDependenciesSchemaVersion || deps.Scope != scope ||
+		len(data.Missing) != 0 || len(data.MissingDiscographies) != 0 ||
+		len(data.Discographies) != 1 || len(deps.Discographies) != 1 {
+		return empty, fmt.Errorf("canonical artist review snapshot is incomplete")
 	}
-	if err := validateArtistReviewProviderFence(candidate.Provider); err != nil {
-		return fmt.Errorf("artist matching review refresh candidate for group %s is invalid: %w", candidate.GroupID, err)
+	catalog := data.Discographies[0]
+	if catalog.Key.ProviderSourceID != scope.ProviderSourceID ||
+		catalog.Key.ConfigurationIdentity != scope.ConfigurationIdentity ||
+		catalog.Key.ArtistMBID != artistID || catalog.ContentRevision <= 0 ||
+		catalog.LastVerifiedAt.IsZero() ||
+		deps.Discographies[0] != (persistence.MatchingCanonicalDiscographyRef{ArtistMBID: artistID, ContentRevision: catalog.ContentRevision}) {
+		return empty, fmt.Errorf("canonical artist review discography is invalid")
 	}
-	// Checking the scoped projection first avoids reloading grouping captures
-	// and scoring every unchanged album on every pass.
-	provider := candidate.Provider
-	cacheKeys := make([]string, 0, len(provider.CacheRevisions))
-	for key := range provider.CacheRevisions {
-		if strings.HasPrefix(key, "release-lookup:") {
-			cacheKeys = append(cacheKeys, key)
+	membership := make(map[string]bool, len(catalog.ReleaseKeys))
+	for _, id := range catalog.ReleaseKeys {
+		if membership[id] {
+			return empty, fmt.Errorf("canonical artist review discography repeats a release")
+		}
+		membership[id] = true
+	}
+	if len(membership) == 0 || len(data.Entities) != len(membership)+1 || len(deps.Entities) != len(data.Entities) {
+		return empty, fmt.Errorf("canonical artist review headers are incomplete")
+	}
+	refs := make(map[persistence.MatchingCanonicalEntityRef]bool, len(deps.Entities))
+	for _, ref := range deps.Entities {
+		if refs[ref] {
+			return empty, fmt.Errorf("canonical artist review dependencies repeat an entity")
+		}
+		refs[ref] = true
+	}
+	headers := make([]persistence.MatchingCanonicalEntity, 0, len(membership))
+	foundArtist := false
+	for _, entity := range data.Entities {
+		if !refs[entity.Ref] {
+			return empty, fmt.Errorf("canonical artist review entity is not fenced")
+		}
+		delete(refs, entity.Ref)
+		switch entity.Ref.Kind {
+		case "artist":
+			if foundArtist || entity.Ref.MBID != artistID {
+				return empty, fmt.Errorf("canonical artist review artist differs from discovery")
+			}
+			if _, err := matchingCanonicalArtistName(entity); err != nil {
+				return empty, err
+			}
+			foundArtist = true
+		case "release":
+			if !membership[entity.Ref.MBID] {
+				return empty, fmt.Errorf("canonical artist review header is outside membership")
+			}
+			delete(membership, entity.Ref.MBID)
+			headers = append(headers, entity)
+		default:
+			return empty, fmt.Errorf("canonical artist review has an unexpected entity")
 		}
 	}
-	snapshot, err := detector.evaluator.provider.GetMusicBrainzMatchingSnapshot(
-		ctx, provider.Endpoint, provider.ConfigurationIdentity, provider.ReleaseKeys, cacheKeys,
-	)
+	if !foundArtist || len(membership) != 0 || len(refs) != 0 {
+		return empty, fmt.Errorf("canonical artist review snapshot does not match membership")
+	}
+	projected, err := matchingCanonicalReleaseHeaders(headers)
 	if err != nil {
-		return fmt.Errorf("check artist matching review projection for group %s: %w", candidate.GroupID, err)
+		return empty, err
 	}
-	sameProvider, unchanged := artistReviewProviderDependencies(provider, snapshot)
-	if !sameProvider {
-		return nil
-	}
-	var threshold *float64
-	if candidate.PairThreshold != "" {
-		reader, ok := detector.evaluator.config.(interface {
-			GetMatchingPairThreshold(context.Context) (float64, error)
-		})
-		if !ok {
-			return fmt.Errorf("matching review threshold reader is unavailable")
-		}
-		current, err := reader.GetMatchingPairThreshold(ctx)
-		if err != nil {
-			return err
-		}
-		canonical, err := persistence.CanonicalMatchingLayoutThreshold(current)
-		if err != nil {
-			return err
-		}
-		unchanged = unchanged && canonical == candidate.PairThreshold
-		threshold = &current
-	}
-	input, exists, err := detector.candidates.LoadArtistMatchingReviewRefreshScope(ctx, candidate)
+	selected, err := RankMatchingReleaseShortlist(captured, projected)
 	if err != nil {
-		if isBenignArtistMatchingReviewRefreshError(err) {
-			return nil
-		}
-		return fmt.Errorf("load artist matching review refresh scope for group %s: %w", candidate.GroupID, err)
+		return empty, err
 	}
-	if !exists {
-		return nil
-	}
-	if input.SchemaVersion != 2 || len(input.GroupIDs) != 1 || input.GroupIDs[0] != candidate.GroupID {
-		return fmt.Errorf("artist matching review refresh scope for group %s is not the sealed version-2 target", candidate.GroupID)
-	}
-	if unchanged && slices.Equal(provider.ReleaseKeys, input.ReleaseIDs) {
-		return nil
-	}
-	// Evaluate from fresh reads. The publisher checks the exact sealed key set
-	// and revalidates the evaluated projection, not the probe snapshot above.
-	evaluator := *detector.evaluator
-	if _, ok := evaluator.groups.(currentMatchingGroupingReader); !ok {
-		return fmt.Errorf("artist matching review refresh requires read-only grouping")
-	}
-	prepared, err := evaluator.prepareSealedForRun(ctx, detector.runs, candidate.RunID, input, true, threshold)
-	if err != nil {
-		if isBenignArtistMatchingReviewRefreshError(err) {
-			return nil
-		}
-		return fmt.Errorf("evaluate artist matching review refresh for group %s: %w", candidate.GroupID, err)
-	}
-	revision, revisionExists := prepared.ExpectedRevisions[candidate.GroupID]
-	if len(prepared.ExpectedRevisions) != 1 || !revisionExists || !sameOptionalRevision(revision, &candidate.EvaluationRevision) {
-		// A newer evaluation superseded this candidate while it was prepared.
-		return nil
-	}
-	if len(prepared.evaluation.Groups) != 1 || prepared.evaluation.Groups[0].GroupID != candidate.GroupID {
-		return fmt.Errorf("artist matching review refresh evaluation for group %s escaped its sealed scope", candidate.GroupID)
-	}
-	if _, err := detector.candidates.PublishArtistMatchingReviewRefresh(ctx, candidate, prepared.evaluation); err != nil {
-		if isBenignArtistMatchingReviewRefreshError(err) {
-			return nil
-		}
-		return fmt.Errorf("publish artist matching review refresh for group %s: %w", candidate.GroupID, err)
-	}
-	return nil
+	return canonicalArtistReviewSelection{ReleaseIDs: selected, Dependencies: deps}, nil
 }
 
 // artistReviewProviderDependencies compares the saved provider fence with the
@@ -343,18 +371,6 @@ func artistReviewProviderDependencies(fence persistence.IncomingMatchProviderFen
 		}
 	}
 	return true, true
-}
-
-func validateArtistReviewProviderFence(fence persistence.IncomingMatchProviderFence) error {
-	if fence.ProviderID == uuid.Nil || fence.ProviderSourceID == uuid.Nil || fence.Namespace == "" ||
-		fence.Endpoint == "" || fence.ConfigurationIdentity == "" || fence.AcceptedProjectionRevision == "" {
-		return fmt.Errorf("provider identity is incomplete")
-	}
-	digest, err := hex.DecodeString(fence.AcceptedProjectionRevision)
-	if err != nil || len(digest) != sha256.Size {
-		return fmt.Errorf("provider projection digest is invalid")
-	}
-	return nil
 }
 
 // isBenignArtistMatchingReviewRefreshError treats a superseded authority or a

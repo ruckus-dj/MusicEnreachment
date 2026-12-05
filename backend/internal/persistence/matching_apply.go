@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -38,16 +39,17 @@ func (repository *IncomingMatchCandidateRepository) ApplyCurrentMatchingEvaluati
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return fmt.Errorf("apply matching evaluation: lock source mutation gate: %w", err)
 		}
-		return repository.applyCurrentMatchingEvaluationTx(ctx, tx, groupID, expectedEvaluationRevision)
+		return repository.applyCurrentMatchingEvaluationTx(ctx, tx, groupID, expectedEvaluationRevision, false)
 	})
 }
 
-func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluationTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, expectedEvaluationRevision string) error {
+func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluationTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, expectedEvaluationRevision string, durable bool) error {
 	var header IncomingMatchEvaluationHeader
 	if err := tx.NewRaw(`SELECT group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch,
 			policy_version, provider_id, provider_source_id, provider_configuration_identity, provider_namespace, provider_endpoint,
 			cache_key, cache_revision, provider_snapshot_revision, provider_fences, evaluated_at,
-			matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest
+			matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest,
+			canonical_dependencies, canonical_review_stale
 			FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &header); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrIncomingMatchConflict
@@ -59,6 +61,11 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 		return matchConflict("apply_evaluation_revision", slog.String("expected_revision", expectedEvaluationRevision),
 			slog.String("observed_revision", header.EvaluationRevision), slog.Time("observed_evaluated_at", header.EvaluatedAt),
 			slog.Bool("provider_refresh_review", reviewOnly))
+	}
+	if durable && header.CanonicalDependencies == nil {
+		if err := requireMusicBrainzCanonicalWitness(ctx, tx, header.ProviderID, header.CanonicalDependencies); err != nil {
+			return err
+		}
 	}
 	reviewOnly, err := matchingProviderRefreshReviewOnly(header.EvaluationEvidence)
 	if err != nil {
@@ -76,7 +83,7 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 	if fence.ProviderID != header.ProviderID || fence.ProviderSourceID != header.ProviderSourceID || fence.ConfigurationIdentity != header.ProviderConfigurationIdentity || fence.Namespace != header.ProviderNamespace || fence.Endpoint != header.ProviderEndpoint || fence.CacheKey != header.CacheKey || !equalOptionalString(fence.CacheRevision, header.CacheRevision) || fence.AcceptedProjectionRevision != header.ProviderSnapshotRevision {
 		return ErrIncomingMatchConflict
 	}
-	group := IncomingMatchGroupEvaluation{GroupID: groupID, GroupRevision: header.GroupRevision, Evidence: header.EvaluationEvidence}
+	group := IncomingMatchGroupEvaluation{GroupID: groupID, GroupRevision: header.GroupRevision, Evidence: header.EvaluationEvidence, CanonicalDependencies: header.CanonicalDependencies}
 	if err := tx.NewRaw(`SELECT file_member_id, work_id, source_sha256 FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &group.Members); err != nil {
 		return fmt.Errorf("apply matching evaluation: read evaluated members: %w", err)
 	}
@@ -149,21 +156,30 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 		return fmt.Errorf("apply matching evaluation: persisted decision is not uniquely applicable")
 	}
 	if err := lockAndValidateSealedMatchingProvider(ctx, tx, evaluation); err != nil {
+		if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
+			return fmt.Errorf("apply matching evaluation: canonical evidence changed: %w", ErrIncomingMatchConflict)
+		}
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "incoming-match-evaluation:"+groupID.String()); err != nil {
 		return fmt.Errorf("apply matching evaluation: lock evaluation: %w", err)
 	}
-	var currentRevision string
-	if err := tx.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &currentRevision); err != nil {
+	var lockedHeader IncomingMatchEvaluationHeader
+	if err := tx.NewRaw(`SELECT evaluation_revision,provider_source_id,provider_configuration_identity,canonical_dependencies,canonical_review_stale FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &lockedHeader); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrIncomingMatchConflict
 		}
 		return fmt.Errorf("apply matching evaluation: read locked revision: %w", err)
 	}
-	if currentRevision != expectedEvaluationRevision {
+	if lockedHeader.EvaluationRevision != expectedEvaluationRevision {
 		return matchConflict("apply_locked_evaluation_revision", slog.String("expected_revision", expectedEvaluationRevision),
-			slog.String("observed_revision", currentRevision))
+			slog.String("observed_revision", lockedHeader.EvaluationRevision))
+	}
+	if !reflect.DeepEqual(header.CanonicalDependencies, lockedHeader.CanonicalDependencies) {
+		return ErrIncomingMatchConflict
+	}
+	if err := validateMatchingApplyCanonicalTx(ctx, tx, lockedHeader); err != nil {
+		return err
 	}
 	var leftover MatchingApplyInputSnapshotV2
 	if decision.SplitLeftovers {
@@ -180,6 +196,50 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 		return err
 	}
 	return requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, evaluation.TargetRunID, positions)
+}
+
+// Legacy evaluations have no canonical witness. A non-nil witness is always
+// validated, and a persisted stale marker revokes materialization independently.
+func validateMatchingApplyCanonicalTx(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader) error {
+	if header.CanonicalReviewStale {
+		return ErrIncomingMatchConflict
+	}
+	if header.CanonicalDependencies == nil {
+		return nil
+	}
+	if header.CanonicalDependencies.Scope.ProviderSourceID != header.ProviderSourceID || header.CanonicalDependencies.Scope.ConfigurationIdentity != header.ProviderConfigurationIdentity {
+		return ErrIncomingMatchConflict
+	}
+	if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *header.CanonicalDependencies); err != nil {
+		if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
+			return fmt.Errorf("matching canonical dependencies changed: %w", ErrIncomingMatchConflict)
+		}
+		return err
+	}
+	return nil
+}
+
+// Durable provider-backed moves cannot create new MusicBrainz links from a
+// legacy evaluation. Receipt replay and read-only previews remain unaffected.
+func requireMusicBrainzCanonicalWitness(ctx context.Context, tx bun.Tx, providerID uuid.UUID, deps *MatchingCanonicalDependencies) error {
+	if deps != nil {
+		return nil
+	}
+	var code string
+	if err := tx.NewRaw(`SELECT code FROM provider WHERE id=?`, providerID).Scan(ctx, &code); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIncomingMatchConflict
+		}
+		return fmt.Errorf("read matching provider: %w", err)
+	}
+	if code == "musicbrainz" {
+		return fmt.Errorf("matching canonical witness is required: %w", ErrIncomingMatchConflict)
+	}
+	return nil
+}
+
+func frozenMatchingCanonicalWitnessMatches(header *MatchingCanonicalDependencies, seal MatchingFallbackSealAuthority) bool {
+	return reflect.DeepEqual(header, seal.CanonicalDependencies)
 }
 
 // rejectManualOnlyMatchingEvaluation protects the automatic apply entry point
@@ -236,7 +296,6 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return fmt.Errorf("apply matching operation: lock source mutations: %w", err)
 		}
-		currentProviderConfiguration := true
 		if version.SchemaVersion == 2 {
 			if err := lockToolsMoveGateShared(ctx, tx); err != nil {
 				return err
@@ -244,11 +303,6 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 				return fmt.Errorf("apply matching operation: lock MusicBrainz configuration: %w", err)
 			}
-			var currentIdentity string
-			if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &currentIdentity); err != nil {
-				return fmt.Errorf("apply matching operation: read current MusicBrainz configuration: %w", err)
-			}
-			currentProviderConfiguration = currentIdentity == version.Source.ConfigurationIdentity
 		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
 		if err != nil {
@@ -265,12 +319,15 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 		}
 		if version.SchemaVersion == 2 {
 			var err error
-			changed, err = repository.applyFrozenMatchingOperationTx(ctx, tx, operation, operationID, riverJobID, executionEpoch, currentProviderConfiguration)
+			changed, err = repository.applyFrozenMatchingOperationTx(ctx, tx, operation, operationID, riverJobID, executionEpoch)
 			return err
 		}
-		var intent matchingApplyIntent
-		if err := json.Unmarshal(operation.InputSnapshot, &intent); err != nil || intent.SchemaVersion != 1 || intent.ParentRunID == uuid.Nil || intent.GroupID == uuid.Nil || intent.EvaluationRevision == "" || intent.ExecutionEpoch < 1 {
-			return fmt.Errorf("apply matching operation: immutable snapshot is invalid")
+		intent, err := decodeCanonicalArtistApplyIntent(operation.InputSnapshot)
+		if err != nil {
+			return fmt.Errorf("apply matching operation: %w", err)
+		}
+		if err := validateCanonicalArtistApplyAdmission(ctx, tx, operationID, intent); err != nil {
+			return fmt.Errorf("apply matching operation: %w", err)
 		}
 		var receiptOutcome string
 		if err := tx.NewRaw(`SELECT outcome FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?`, operationID, intent.GroupID).Scan(ctx, &receiptOutcome); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -319,8 +376,7 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 					} else {
 						return fmt.Errorf("apply matching operation: read evaluation target fence: %w", err)
 					}
-				} else if headerFence.FenceVersion == 2 && (headerFence.TargetRunID == nil || *headerFence.TargetRunID != intent.ParentRunID) ||
-					(headerFence.FenceVersion == 1 && headerFence.TargetRunID != nil) || (headerFence.FenceVersion != 1 && headerFence.FenceVersion != 2) {
+				} else if headerFence.FenceVersion != 2 || headerFence.TargetRunID == nil || *headerFence.TargetRunID != intent.ParentRunID {
 					operation.State, operation.Stage = "succeeded", "review_required"
 					reason := "The matching decision is stale or conflicts with a manual mapping; review this group manually."
 					operation.SafeError = &reason
@@ -328,7 +384,7 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 					if _, err := tx.ExecContext(ctx, `SAVEPOINT matching_apply_materialization`); err != nil {
 						return fmt.Errorf("apply matching operation: create materialization savepoint: %w", err)
 					}
-					err := candidateRepo.applyCurrentMatchingEvaluationTx(ctx, tx, intent.GroupID, intent.EvaluationRevision)
+					err := candidateRepo.applyCurrentMatchingEvaluationTx(ctx, tx, intent.GroupID, intent.EvaluationRevision, true)
 					if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) {
 						LogMatchingRejection(ctx, "apply_evaluation", err, slog.String("run_id", intent.ParentRunID.String()),
 							slog.String("group_id", intent.GroupID.String()), slog.String("operation_id", operationID.String()), slog.Int64("job_id", riverJobID))
@@ -1491,7 +1547,7 @@ func sourceWorkMetadataResultID(ctx context.Context, tx bun.IDB, workID uuid.UUI
 // applyFrozenMatchingOperationTx applies schema-2 requests exclusively from the
 // persisted unique decision and the operation's frozen provider projection.
 func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
-	ctx context.Context, tx bun.Tx, operation *Operation, operationID uuid.UUID, riverJobID, executionEpoch int64, currentProviderConfiguration bool,
+	ctx context.Context, tx bun.Tx, operation *Operation, operationID uuid.UUID, riverJobID, executionEpoch int64,
 ) (bool, error) {
 	var liveDelivery bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM river_job WHERE id=? AND state='running' AND attempt=?)`, riverJobID, operation.Attempt).Scan(ctx, &liveDelivery); err != nil {
@@ -1532,6 +1588,15 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 		!equalDigest(request.TargetDigest, mustDecodeHexDigest(snapshot.Authority.TargetCaptureDigest)) {
 		return false, fmt.Errorf("apply matching operation: schema-2 request binding is corrupted")
 	}
+	// Receipt recovery authenticates the write-once seal itself; reconstructing
+	// proof here would make recovery depend on session-specific SQL formatting.
+	seal, found, err := readPersistedMatchingFallbackAuthoritySeal(ctx, tx, request.ParentRunID, request.WaitRevision)
+	if err != nil {
+		return false, fmt.Errorf("apply matching operation: validate historical seal: %w", err)
+	}
+	if !found || !supportedFrozenApplyAuthority(seal, snapshot.Authority.SealDigest) {
+		return false, fmt.Errorf("apply matching operation: unsupported or mismatched canonical frozen authority")
+	}
 	var prior struct {
 		Outcome  string `bun:"outcome"`
 		InputSHA []byte `bun:"input_sha256"`
@@ -1550,15 +1615,20 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 	if !errors.Is(err, sql.ErrNoRows) {
 		return false, fmt.Errorf("apply matching operation: read schema-2 receipt: %w", err)
 	}
-	if !currentProviderConfiguration {
+	var currentIdentity string
+	err = tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &currentIdentity)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("apply matching operation: read current MusicBrainz configuration: %w", err)
+	}
+	if errors.Is(err, sql.ErrNoRows) || currentIdentity != snapshot.Source.ConfigurationIdentity {
 		return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching provider configuration changed; review this group manually.")
 	}
-	seal, found, err := buildMatchingFallbackSealAuthority(ctx, tx, request.ParentRunID, request.WaitRevision, true)
+	seal, found, err = buildMatchingFallbackSealAuthority(ctx, tx, request.ParentRunID, request.WaitRevision, true)
 	if err != nil {
 		return false, fmt.Errorf("apply matching operation: validate historical seal: %w", err)
 	}
-	if !found {
-		return false, fmt.Errorf("apply matching operation: historical seal is missing")
+	if !found || !supportedFrozenApplyAuthority(seal, snapshot.Authority.SealDigest) {
+		return false, fmt.Errorf("apply matching operation: unsupported or mismatched canonical frozen authority")
 	}
 	calculation, err := matchingApplyHistoricalCalculationContext(ctx, tx, seal, request.ParentRunID, request.WaitRevision)
 	if err != nil {
@@ -1570,7 +1640,32 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 		}
 		return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", reason)
 	}
+	// Check canonical staleness before the generic refresh paths. Those paths
+	// would otherwise enqueue an automatic reconcile for a review-only result.
+	var canonicalHeader IncomingMatchEvaluationHeader
+	err = tx.NewRaw(`SELECT evaluation_revision,evaluation_evidence,provider_source_id,provider_configuration_identity,canonical_dependencies,canonical_review_stale FROM incoming_match_evaluation WHERE group_id=?`, request.GroupID).Scan(ctx, &canonicalHeader)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("apply matching operation: read canonical dependencies: %w", err)
+	}
+	if err == nil && canonicalHeader.EvaluationRevision == request.EvaluationRevision {
+		reviewOnly, err := matchingProviderRefreshReviewOnly(canonicalHeader.EvaluationEvidence)
+		if err != nil {
+			return false, fmt.Errorf("apply matching operation: %w", err)
+		}
+		if reviewOnly {
+			return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching decision requires explicit review.")
+		}
+		if !frozenMatchingCanonicalWitnessMatches(canonicalHeader.CanonicalDependencies, seal) {
+			return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching canonical evidence changed; review this group manually.")
+		}
+		if canonicalHeader.CanonicalReviewStale {
+			return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching canonical evidence changed; review this group manually.")
+		}
+	}
 	if err := recheckFrozenFallbackProviderHistory(ctx, tx, seal); err != nil {
+		if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
+			return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching canonical evidence changed; review this group manually.")
+		}
 		if errors.Is(err, ErrIncomingMatchConflict) {
 			return stale("The matching decision is stale because accepted provider evidence changed.")
 		}
@@ -1586,17 +1681,21 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 		return false, err
 	}
 	var header struct {
-		Evidence         json.RawMessage `bun:"evaluation_evidence"`
-		Revision         string          `bun:"evaluation_revision"`
-		FenceVersion     int             `bun:"fence_version"`
-		TargetRunID      *uuid.UUID      `bun:"target_run_id"`
-		AuthorityVersion *int            `bun:"frozen_authority_version"`
-		FrozenRunID      *uuid.UUID      `bun:"frozen_run_id"`
-		WaitRevision     *int64          `bun:"frozen_wait_revision"`
-		SealDigest       []byte          `bun:"frozen_seal_digest"`
+		Evidence                      json.RawMessage                `bun:"evaluation_evidence"`
+		Revision                      string                         `bun:"evaluation_revision"`
+		FenceVersion                  int                            `bun:"fence_version"`
+		TargetRunID                   *uuid.UUID                     `bun:"target_run_id"`
+		AuthorityVersion              *int                           `bun:"frozen_authority_version"`
+		FrozenRunID                   *uuid.UUID                     `bun:"frozen_run_id"`
+		WaitRevision                  *int64                         `bun:"frozen_wait_revision"`
+		SealDigest                    []byte                         `bun:"frozen_seal_digest"`
+		CanonicalDependencies         *MatchingCanonicalDependencies `bun:"canonical_dependencies"`
+		CanonicalReviewStale          bool                           `bun:"canonical_review_stale"`
+		ProviderSourceID              uuid.UUID                      `bun:"provider_source_id"`
+		ProviderConfigurationIdentity string                         `bun:"provider_configuration_identity"`
 	}
 	if err := tx.NewRaw(`SELECT evaluation_evidence,evaluation_revision,fence_version,target_run_id,
-		frozen_authority_version,frozen_run_id,frozen_wait_revision,frozen_seal_digest
+		frozen_authority_version,frozen_run_id,frozen_wait_revision,frozen_seal_digest,provider_source_id,provider_configuration_identity,canonical_dependencies,canonical_review_stale
 		FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, request.GroupID).Scan(ctx, &header); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching decision is stale or conflicts with a manual mapping; review this group manually.")
@@ -1610,6 +1709,22 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 		header.FrozenRunID == nil || *header.FrozenRunID != request.ParentRunID ||
 		header.WaitRevision == nil || *header.WaitRevision != request.WaitRevision || !equalDigest(header.SealDigest, request.SealDigest) {
 		return false, fmt.Errorf("apply matching operation: evaluation seal binding is corrupted")
+	}
+	reviewOnly, err := matchingProviderRefreshReviewOnly(header.Evidence)
+	if err != nil {
+		return false, fmt.Errorf("apply matching operation: %w", err)
+	}
+	if reviewOnly {
+		return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching decision requires explicit review.")
+	}
+	if !frozenMatchingCanonicalWitnessMatches(header.CanonicalDependencies, seal) {
+		return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching canonical evidence changed; review this group manually.")
+	}
+	if err := validateMatchingApplyCanonicalTx(ctx, tx, IncomingMatchEvaluationHeader{ProviderSourceID: header.ProviderSourceID, ProviderConfigurationIdentity: header.ProviderConfigurationIdentity, CanonicalDependencies: header.CanonicalDependencies, CanonicalReviewStale: header.CanonicalReviewStale}); err != nil {
+		if errors.Is(err, ErrIncomingMatchConflict) {
+			return repository.finishFrozenApplyReview(ctx, tx, operation, operationID, request.GroupID, request.InputSHA, "review_required", "The matching canonical evidence changed; review this group manually.")
+		}
+		return false, err
 	}
 	decision, err := decodePersistedMatchingDecision(header.Evidence)
 	if err != nil {
@@ -1691,6 +1806,10 @@ func (repository *SetupManagerRepository) applyFrozenMatchingOperationTx(
 		return true, nil
 	}
 	return true, repository.requestAutoAlbumPublication(ctx, tx, operationID, request.ParentRunID, request.GroupID)
+}
+
+func supportedFrozenApplyAuthority(seal MatchingFallbackSealAuthority, digest string) bool {
+	return seal.Disposition == "qualified" && seal.CanonicalDependencies != nil && digest != "" && seal.Digest == digest
 }
 
 // matchingApplyHistoricalCalculationContext binds the evaluation context to the

@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -38,11 +39,26 @@ func DecodeFallbackLayoutStageEvidence(snapshot MatchingFallbackCalculationConte
 	if err := shortlist.ValidateFallbackSearch(snapshot.SearchKind, search); err != nil {
 		return MatchingFallbackLayoutStageEvidence{}, err
 	}
+	universe := shortlist.RankedReleaseIDs
+	canonical := snapshot.CanonicalUniverse != nil || snapshot.CanonicalData != nil
+	var phaseOutput map[string]json.RawMessage
+	if json.Unmarshal(snapshot.PhaseOutput, &phaseOutput) == nil {
+		if _, marked := phaseOutput["canonical_mode"]; marked && !canonical {
+			return MatchingFallbackLayoutStageEvidence{}, errors.New("fallback layout stage canonical authority is missing")
+		}
+	}
+	if canonical {
+		proven, err := canonicalFallbackCalculationShortlist(snapshot, shortlist.RankedReleaseIDs)
+		if err != nil || !matchingShortlistsEqual(proven, shortlist) {
+			return MatchingFallbackLayoutStageEvidence{}, errors.New("fallback layout stage canonical shortlist is invalid")
+		}
+		universe = snapshot.CanonicalUniverse.ReleaseIDs
+	}
 	captures, threshold, err := DecodeMatchingLayoutTarget(intent.LayoutTarget, target.GroupID, MatchingLayoutPolicyVersion)
 	if err != nil {
 		return MatchingFallbackLayoutStageEvidence{}, err
 	}
-	releases, err := fallbackLayoutAcceptedReleases(snapshot, scope, shortlist.RankedReleaseIDs)
+	releases, err := fallbackLayoutAcceptedReleases(snapshot, scope, universe, shortlist.RankedReleaseIDs, canonical)
 	if err != nil {
 		return MatchingFallbackLayoutStageEvidence{}, err
 	}
@@ -68,13 +84,26 @@ func (evidence MatchingFallbackLayoutStageEvidence) ValidateDecision(decision Ma
 	return decision.Validate(MatchingLayoutPolicyVersion, evidence.PairThreshold, memberIDs, evidence.Releases)
 }
 
-func fallbackLayoutAcceptedReleases(snapshot MatchingFallbackCalculationContext, scope MatchingFallbackProviderSource, shortlist []string) ([]MatchingRelease, error) {
-	requests := make(map[uuid.UUID]MatchingFallbackCalculationLookupAuthority, len(shortlist))
-	expected := make(map[string]bool, len(shortlist))
-	for _, release := range shortlist {
+func matchingShortlistsEqual(a, b MatchingAcceptedShortlist) bool {
+	return a.SearchReceiptDigest == b.SearchReceiptDigest && equalStringSlices(a.ReleaseIDs, b.ReleaseIDs) && equalStringSlices(a.RankedReleaseIDs, b.RankedReleaseIDs)
+}
+
+func fallbackLayoutAcceptedReleases(snapshot MatchingFallbackCalculationContext, scope MatchingFallbackProviderSource, universe, shortlist []string, canonical bool) ([]MatchingRelease, error) {
+	requests := make(map[uuid.UUID]MatchingFallbackCalculationLookupAuthority, len(universe))
+	expected := make(map[string]bool, len(universe))
+	for _, release := range universe {
 		expected[release] = true
 	}
 	for _, lookup := range snapshot.Lookups {
+		if canonical {
+			var input struct {
+				SchemaVersion int    `json:"schema_version"`
+				MBID          string `json:"mbid"`
+			}
+			if json.Unmarshal(lookup.Input, &input) != nil || input.SchemaVersion != 1 || input.MBID != lookup.ReleaseID {
+				return nil, errors.New("fallback layout stage lookup input is invalid")
+			}
+		}
 		if !expected[lookup.ReleaseID] || lookup.RequestID == uuid.Nil || requests[lookup.RequestID].RequestID != uuid.Nil ||
 			lookup.Kind != "provider_release_lookup" || lookup.StageIndex != snapshot.StageIndex ||
 			lookup.CacheKey != "release-lookup:"+lookup.ReleaseID ||
@@ -101,6 +130,9 @@ func fallbackLayoutAcceptedReleases(snapshot MatchingFallbackCalculationContext,
 		}
 		byRelease[lookup.ReleaseID] = release
 		delete(requests, receipt.RequestID)
+	}
+	if canonical && len(requests) != 0 {
+		return nil, errors.New("fallback layout stage canonical receipts are incomplete")
 	}
 	releases := make([]MatchingRelease, 0, len(byRelease))
 	for _, key := range shortlist {

@@ -52,22 +52,72 @@ func TestArtistMatchingReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
 	}
 }
 
-func TestArtistMatchingNotFitReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
-	t.Parallel()
-	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":1,"offset":0,"artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Completely Different Performer"}]}`))
+func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing.T) {
+	run := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"artists":[]}`))
 	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
 	if err != nil || !changed || !acquired {
-		t.Fatalf("park not-fit artist: changed=%t acquired=%t err=%v", changed, acquired, err)
+		t.Fatalf("park empty search: changed=%t acquired=%t err=%v", changed, acquired, err)
+	}
+	var deps persistence.MatchingCanonicalDependencies
+	var encoded []byte
+	if err := run.db.NewRaw(`SELECT canonical_dependencies FROM incoming_match_evaluation WHERE group_id=?`, run.source.group.ID).Scan(run.ctx, &encoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &deps); err != nil {
+		t.Fatal(err)
+	}
+	if deps.SchemaVersion != persistence.MatchingCanonicalDependenciesSchemaVersion || deps.Scope.ProviderSourceID != run.source.source ||
+		deps.Scope.ConfigurationIdentity == "" || deps.Entities == nil || len(deps.Entities) != 0 || deps.Discographies == nil || len(deps.Discographies) != 0 {
+		t.Fatalf("empty search dependencies = %+v", deps)
+	}
+	var decision struct {
+		Outcome         string          `json:"outcome"`
+		SelectedRelease json.RawMessage `json:"selected_release"`
+	}
+	if err := run.db.NewRaw(`SELECT evaluation_evidence->'evaluation_decision' FROM incoming_match_evaluation WHERE group_id=?`, run.source.group.ID).Scan(run.ctx, &encoded); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &decision); err != nil || decision.Outcome != "review" || string(decision.SelectedRelease) != "null" {
+		t.Fatalf("empty search decision = %s, err=%v", encoded, err)
+	}
+}
+
+func TestArtistMatchingRejectsHistoricalUnmarkedAdmission(t *testing.T) {
+	t.Parallel()
+	accepted := json.RawMessage(`{"count":1,"offset":0,"artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Completely Different Performer"}]}`)
+	run := prepareAutomaticArtistReviewDelivery(t, accepted)
+	// Reproduce a retained admission from before the canonical artist marker:
+	// new admissions must instead fetch the selected artist card before fit.
+	if err := run.db.RunInTx(run.ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase DISABLE TRIGGER matching_acquisition_phase_append_only`); err != nil {
+			return err
+		}
+		result, err := tx.NewRaw(`UPDATE matching_acquisition_phase SET output=output - 'canonical_mode'
+			WHERE run_id=? AND revision=0 AND output->>'canonical_mode'='canonical_artist_v1'`, run.admission.OriginalRunID).Exec(ctx)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return fmt.Errorf("mark historical artist phase: rows=%d err=%v", n, err)
+		}
+		_, err = tx.ExecContext(ctx, `ALTER TABLE matching_acquisition_phase ENABLE TRIGGER matching_acquisition_phase_append_only`)
+		return err
+	}); err != nil {
+		t.Fatalf("prepare historical artist admission: %v", err)
 	}
 	snapshot, found, err := run.repository.GetMatchingAcquisition(run.ctx, run.admission.OriginalRunID)
-	if err != nil || !found || snapshot.Phase != "waiting_policy" || !json.Valid(snapshot.Output) {
-		t.Fatalf("read not-fit review: snapshot=%+v found=%t err=%v", snapshot, found, err)
+	if err != nil || !found || len(snapshot.Intent.InitialProviderInputs) != 1 {
+		t.Fatalf("read historical artist request: found=%t err=%v", found, err)
 	}
-	var output struct {
-		Reason string `json:"reason"`
+	request := snapshot.Intent.InitialProviderInputs[0]
+	var cached int
+	if err := run.db.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
+		run.source.source, request.CacheKey).Scan(run.ctx, &cached); err != nil || cached != 0 {
+		t.Fatalf("historical search has shared cache response: count=%d err=%v", cached, err)
 	}
-	if err := json.Unmarshal(snapshot.Output, &output); err != nil || output.Reason != "artist_not_fit" {
-		t.Fatalf("review reason=%q err=%v", output.Reason, err)
+	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
+	if err == nil || changed || !acquired {
+		t.Fatalf("historical artist admission accepted: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
 }
 

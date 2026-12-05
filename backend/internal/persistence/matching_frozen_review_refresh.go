@@ -167,6 +167,17 @@ func (repository *SetupManagerRepository) RefreshFrozenMatchingReview(ctx contex
 		if !current {
 			return nil
 		}
+		// A versioned canonical proof cannot be re-admitted through the old
+		// frozen re-evaluation path. Exact canonical drift is handled by the
+		// review-only detector; unversioned reviews retain threshold refresh.
+		var canonicalProof bool
+		if err := tx.NewRaw(`SELECT canonical_dependencies IS NOT NULL FROM incoming_match_evaluation
+			WHERE group_id=? AND evaluation_revision=?`, candidate.GroupID, candidate.EvaluationRevision).Scan(ctx, &canonicalProof); err != nil {
+			return fmt.Errorf("refresh frozen matching review: check canonical proof: %w", err)
+		}
+		if canonicalProof {
+			return nil
+		}
 		if err := RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{candidate.GroupID}); err != nil {
 			return fmt.Errorf("refresh frozen matching review: request reconciliation: %w", err)
 		}

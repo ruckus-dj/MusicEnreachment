@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matchingfit"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
@@ -23,6 +25,7 @@ const matchingAutomaticFallbackAcquisitionIntentVersion = 3
 
 const (
 	MatchingAcquisitionArtistCatalogPage     = "artist_catalog_page"
+	MatchingAcquisitionArtistCardLookup      = "artist_card_lookup"
 	MatchingAcquisitionReleaseHydration      = "release_hydration"
 	MatchingAcquisitionFallbackHydration     = "fallback_release_hydration"
 	MatchingAcquisitionFallbackSearch        = "fallback_search"
@@ -33,65 +36,6 @@ type MatchingFallbackSearchProof struct {
 	StageIndex    int
 	RequestID     uuid.UUID
 	PayloadSHA256 string
-}
-
-// AdvanceFallbackSearchForDelivery atomically consumes the accepted stage-zero
-// fallback search delivery and admits only its derived release lookups.
-func (repository *SetupManagerRepository) AdvanceFallbackSearchForDelivery(
-	ctx context.Context, client RiverInserter, runID uuid.UUID, attempt int, riverJobID int64,
-	claim MatchingDeliveryClaim, expectedRevision int64, proof MatchingFallbackSearchProof,
-	acceptedShortlist MatchingAcceptedShortlist, children []MatchingProviderRequest, manifest json.RawMessage,
-) (bool, error) {
-	if proof.StageIndex < 0 || proof.RequestID == uuid.Nil || len(proof.PayloadSHA256) != sha256.Size*2 ||
-		acceptedShortlist.SearchReceiptDigest != proof.PayloadSHA256 {
-		return false, fmt.Errorf("advance fallback search: invalid accepted-search proof")
-	}
-	snapshot, exists, err := repository.GetMatchingAcquisition(ctx, runID)
-	if err != nil || !exists {
-		return false, err
-	}
-	if snapshot.Intent.SchemaVersion != matchingAutomaticFallbackAcquisitionIntentVersion || snapshot.Phase != MatchingAcquisitionFallbackSearch || snapshot.Revision != expectedRevision {
-		return false, fmt.Errorf("advance fallback search: fallback phase or request is invalid")
-	}
-	var fallbackPlan policy.TypedFallbackQueryPlan
-	if json.Unmarshal(snapshot.Intent.FallbackQueryPlan, &fallbackPlan) != nil || proof.StageIndex >= len(fallbackPlan.Stages) {
-		return false, fmt.Errorf("advance fallback search: registered stage is invalid")
-	}
-	ids := make([]string, 0, len(children))
-	lookups := make([]map[string]any, 0, len(children))
-	for _, child := range children {
-		if child.Operation == nil || child.Operation.ProviderCacheKey == nil {
-			return false, fmt.Errorf("advance fallback search: prepared lookup is incomplete")
-		}
-		var input struct {
-			MBID string `json:"mbid"`
-		}
-		if json.Unmarshal(child.Operation.InputSnapshot, &input) != nil {
-			return false, fmt.Errorf("advance fallback search: lookup intent is invalid")
-		}
-		ids = append(ids, input.MBID)
-		lookups = append(lookups, map[string]any{"release_id": input.MBID, "request_id": child.Operation.ID, "cache_key": *child.Operation.ProviderCacheKey})
-	}
-	if len(manifest) == 0 || !json.Valid(manifest) {
-		return false, fmt.Errorf("advance fallback search: accepted search manifest is invalid")
-	}
-	registration, err := loadFallbackRequestRegistration(ctx, repository.db, runID, proof.StageIndex, "search", proof.RequestID)
-	if err != nil {
-		return false, fmt.Errorf("advance fallback search: registered stage request is unavailable")
-	}
-	originHydrationRevision := expectedRevision + 1
-	if len(ids) == 0 {
-		originHydrationRevision = 0
-	}
-	input, _ := json.Marshal(map[string]any{"stage_index": proof.StageIndex, "search_request_id": proof.RequestID, "origin_hydration_revision": originHydrationRevision, "release_ids": ids, "accepted_shortlist": acceptedShortlist, "search_manifest": manifest})
-	output, _ := json.Marshal(map[string]any{"stage_index": proof.StageIndex, "search_request_id": proof.RequestID, "origin_hydration_revision": originHydrationRevision, "lookups": lookups})
-	provenance, _ := json.Marshal([]matchingAcquisitionResponseProvenance{{RequestID: proof.RequestID, CacheKey: registration.CacheKey, PayloadSHA: proof.PayloadSHA256}})
-	nextPhase := MatchingAcquisitionFallbackHydration
-	if len(ids) == 0 {
-		nextPhase = MatchingAcquisitionFallbackApplicability
-	}
-	phase := MatchingAcquisitionPhase{Revision: expectedRevision + 1, Phase: nextPhase, Input: input, Output: output, ResponseProvenance: provenance}
-	return repository.advanceMatchingAcquisitionForDelivery(ctx, client, runID, attempt, riverJobID, claim, expectedRevision, phase, children, &proof)
 }
 
 // StartMatchingReleaseHydration atomically records an explicit catalog shortlist
@@ -157,8 +101,21 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 	}
 	var input struct {
 		ReleaseIDs []string `json:"release_ids"`
+		Mode       string   `json:"canonical_mode"`
+		RankedIDs  []string `json:"ranked_release_ids"`
 	}
-	if err := json.Unmarshal(phase.Input, &input); err != nil || len(input.ReleaseIDs) == 0 || len(input.ReleaseIDs) > 10 || len(children) != len(input.ReleaseIDs) {
+	if err := json.Unmarshal(phase.Input, &input); err != nil {
+		return false, fmt.Errorf("start matching release hydration: shortlist is invalid")
+	}
+	canonical := input.Mode == "canonical_artist_v1"
+	if canonical && delivery == nil {
+		return false, fmt.Errorf("start matching release hydration: invalid canonical mode or delivery")
+	}
+	if canonical {
+		input.ReleaseIDs = append([]string(nil), input.RankedIDs...)
+		sort.Strings(input.ReleaseIDs)
+	}
+	if len(input.ReleaseIDs) == 0 || len(input.ReleaseIDs) > 10 || len(children) != len(input.ReleaseIDs) {
 		return false, fmt.Errorf("start matching release hydration: shortlist is invalid")
 	}
 	var output struct {
@@ -222,7 +179,11 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 		if err := tx.NewRaw(`SELECT current_phase, revision FROM matching_acquisition WHERE run_id=? FOR UPDATE`, runID).Scan(ctx, &acquisition); err != nil {
 			return err
 		}
-		if acquisition.Phase != "catalog_ready" || acquisition.Revision != expectedRevision {
+		expectedPhase := "catalog_ready"
+		if canonical {
+			expectedPhase = "artist_release_headers"
+		}
+		if acquisition.Phase != expectedPhase || acquisition.Revision != expectedRevision {
 			return nil
 		}
 		var stale bool
@@ -255,9 +216,19 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 		if stale {
 			return fmt.Errorf("start matching release hydration: captured targets are stale")
 		}
-		_, catalogIDs, err := matchingAcquisitionCatalogManifest(ctx, tx, runID)
-		if err != nil {
-			return err
+		var catalogIDs map[string]struct{}
+		if canonical {
+			proof, err := validateCanonicalArtistHydrationProof(ctx, tx, runID, expectedRevision, phase.Input, source)
+			if err != nil {
+				return err
+			}
+			catalogIDs = proof.ReleaseIDs
+		} else {
+			var err error
+			_, catalogIDs, err = matchingAcquisitionCatalogManifest(ctx, tx, runID)
+			if err != nil {
+				return err
+			}
 		}
 		seen := make(map[string]bool, len(input.ReleaseIDs))
 		seenOperations := make(map[uuid.UUID]bool, len(children))
@@ -300,8 +271,7 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 				return fmt.Errorf("start matching release hydration: lookup child delivery identity is invalid")
 			}
 		}
-		var operation *Operation
-		operation, err = repository.GetOperationForUpdate(ctx, tx, runID)
+		operation, err := repository.GetOperationForUpdate(ctx, tx, runID)
 		if err != nil {
 			return err
 		}
@@ -359,7 +329,7 @@ func (repository *SetupManagerRepository) startMatchingReleaseHydration(
 				return err
 			}
 		}
-		result, err := tx.NewRaw(`UPDATE matching_acquisition SET current_phase=?, revision=? WHERE run_id=? AND revision=? AND current_phase='catalog_ready'`, phase.Phase, phase.Revision, runID, expectedRevision).Exec(ctx)
+		result, err := tx.NewRaw(`UPDATE matching_acquisition SET current_phase=?, revision=? WHERE run_id=? AND revision=? AND current_phase=?`, phase.Phase, phase.Revision, runID, expectedRevision, expectedPhase).Exec(ctx)
 		if err != nil {
 			return err
 		}
@@ -539,10 +509,28 @@ func (repository *SetupManagerRepository) GetMatchingAcquisitionPhase(ctx contex
 // GetMatchingAcquisitionCatalogCacheKeys returns the exact accepted response
 // keys recorded by the durable artist catalog phases.
 func (repository *SetupManagerRepository) GetMatchingAcquisitionCatalogCacheKeys(ctx context.Context, runID uuid.UUID) ([]string, error) {
+	tx, err := repository.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("read matching acquisition catalog response keys: begin snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var canonical bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_acquisition_phase WHERE run_id=? AND phase='artist_release_headers' AND output->>'canonical_mode'='canonical_artist_v1')`, runID).Scan(ctx, &canonical); err != nil {
+		return nil, fmt.Errorf("read matching acquisition catalog response keys: inspect catalog mode: %w", err)
+	}
+	phases := "'artist_catalog_page','catalog_ready'"
+	revisionFilter := ""
+	if canonical {
+		if _, _, err := matchingCanonicalArtistCatalogManifest(ctx, tx, runID); err != nil {
+			return nil, fmt.Errorf("read matching acquisition catalog response keys: %w", err)
+		}
+		phases = "'artist_card_lookup','artist_catalog_page','artist_release_headers'"
+		revisionFilter = " AND revision BETWEEN 1 AND 3"
+	}
 	var rows []struct {
 		Provenance []byte `bun:"response_provenance"`
 	}
-	if err := repository.db.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase WHERE run_id=? AND phase IN ('artist_catalog_page','catalog_ready') ORDER BY revision`, runID).Scan(ctx, &rows); err != nil {
+	if err := tx.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase WHERE run_id=? AND phase IN (`+phases+`)`+revisionFilter+` ORDER BY revision`, runID).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("read matching acquisition catalog response keys: %w", err)
 	}
 	keys := make([]string, 0, len(rows))
@@ -554,6 +542,9 @@ func (repository *SetupManagerRepository) GetMatchingAcquisitionCatalogCacheKeys
 		keys = append(keys, provenance[0].CacheKey)
 	}
 	sort.Strings(keys)
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("read matching acquisition catalog response keys: commit snapshot: %w", err)
+	}
 	return keys, nil
 }
 
@@ -1138,6 +1129,21 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 		if len(intent.InitialProviderInputs) != 1 {
 			return fmt.Errorf("advance matching acquisition: saved acquisition intent is invalid")
 		}
+		var admittedMode struct {
+			CanonicalMode string `json:"canonical_mode"`
+		}
+		if acquisition.Phase == "admitted" && json.Unmarshal(previous.Output, &admittedMode) != nil {
+			return fmt.Errorf("advance matching acquisition: admitted mode is invalid")
+		}
+		canonicalArtistSearch := acquisition.Phase == "admitted" && admittedMode.CanonicalMode == "canonical_artist_v1"
+		canonicalArtistCard := acquisition.Phase == MatchingAcquisitionArtistCardLookup
+		canonicalHeaders := acquisition.Phase == MatchingAcquisitionArtistCatalogPage && phase.Phase == "artist_release_headers"
+		if canonicalArtistSearch && (acquisition.Version != matchingAutomaticAcquisitionIntentVersion || phase.Phase != MatchingAcquisitionArtistCardLookup) {
+			return fmt.Errorf("advance matching acquisition: canonical artist admission requires an artist card")
+		}
+		if phase.Phase == MatchingAcquisitionArtistCardLookup && !canonicalArtistSearch {
+			return fmt.Errorf("advance matching acquisition: artist card requires canonical artist admission")
+		}
 		if fallbackProof != nil {
 			var currentInput, currentOutput struct {
 				StageIndex       int       `json:"stage_index"`
@@ -1182,31 +1188,8 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 			if err := validateFallbackHydrationChildren(children, sourceFence, intent, phase); err != nil {
 				return err
 			}
-			derived, deriveErr := fallbackReceiptReleaseIDs(registration.Kind, receipt.Payload)
-			var requested struct {
-				ReleaseIDs        []string                  `json:"release_ids"`
-				AcceptedShortlist MatchingAcceptedShortlist `json:"accepted_shortlist"`
-				Manifest          json.RawMessage           `json:"search_manifest"`
-			}
-			if deriveErr != nil || json.Unmarshal(phase.Input, &requested) != nil {
-				return fmt.Errorf("advance matching acquisition: lookup set differs from accepted fallback response")
-			}
-			shortlistKeys := make([]string, 0, len(requested.AcceptedShortlist.RankedReleaseIDs))
-			shortlistKeys = append(shortlistKeys, requested.AcceptedShortlist.RankedReleaseIDs...)
-			sort.Strings(shortlistKeys)
-			if !equalStringSlices(derived, requested.AcceptedShortlist.ReleaseIDs) ||
-				requested.AcceptedShortlist.ValidateFallbackSearch(registration.Kind, *receipt) != nil ||
-				!equalStringSlices(shortlistKeys, requested.ReleaseIDs) || len(children) != len(requested.ReleaseIDs) {
-				return fmt.Errorf("advance matching acquisition: lookup set differs from accepted fallback shortlist")
-			}
-			var manifest struct {
-				Kind         string          `json:"kind"`
-				AcceptedHits json.RawMessage `json:"accepted_hits"`
-				ReleaseIDs   []string        `json:"release_ids"`
-			}
-			if json.Unmarshal(requested.Manifest, &manifest) != nil || manifest.Kind != registration.Kind ||
-				!equalStringSlices(manifest.ReleaseIDs, derived) || !matchingJSONEqual(manifest.AcceptedHits, receipt.Payload) {
-				return fmt.Errorf("advance matching acquisition: fallback manifest differs from accepted receipt")
+			if _, err := validateCanonicalFallbackSearchProof(phase, registration.Kind, *receipt, len(children)); err != nil {
+				return err
 			}
 		} else if fallbackCompletion {
 			if acquisition.Version != matchingAutomaticFallbackAcquisitionIntentVersion {
@@ -1274,6 +1257,35 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 					return fmt.Errorf("complete fallback hydration: lookup receipt evidence is unavailable or changed")
 				}
 			}
+		} else if canonicalHeaders {
+			if acquisition.Version != matchingAutomaticAcquisitionIntentVersion {
+				return fmt.Errorf("advance matching acquisition: release headers intent version is invalid")
+			}
+			if err := validateCanonicalArtistHeadersAdvance(ctx, tx, operationID, previous, phase, provenance[0], sourceFence, children); err != nil {
+				return err
+			}
+		} else if canonicalArtistCard {
+			if acquisition.Version != matchingAutomaticAcquisitionIntentVersion {
+				return fmt.Errorf("advance matching acquisition: artist card intent version is invalid")
+			}
+			var childInput struct {
+				Discography bool `json:"discography"`
+			}
+			if phase.Revision != 2 || children[0].Operation == nil ||
+				json.Unmarshal(children[0].Operation.InputSnapshot, &childInput) != nil || !childInput.Discography {
+				return fmt.Errorf("advance matching acquisition: artist card requires a compound browse")
+			}
+			if err := validateCanonicalArtistCardAdvance(ctx, tx, operationID, intent, previous, phase, provenance[0], sourceFence); err != nil {
+				return err
+			}
+		} else if canonicalArtistSearch {
+			initial := intent.InitialProviderInputs[0]
+			if initial.Kind != "provider_artist_search" || initial.OperationID != provenance[0].RequestID || initial.CacheKey != provenance[0].CacheKey {
+				return fmt.Errorf("advance matching acquisition: canonical artist search differs from admitted request")
+			}
+			if err := validateCanonicalArtistLookupChild(children, sourceFence, phase); err != nil {
+				return err
+			}
 		} else if acquisition.Phase == "admitted" {
 			var input struct {
 				Offset int `json:"offset"`
@@ -1339,6 +1351,14 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 				if kind != "provider_release_search" && kind != "provider_recording_search" {
 					return fmt.Errorf("advance matching acquisition: initial fallback request kind is invalid")
 				}
+			} else if canonicalHeaders {
+				if kind != "provider_artist_release_browse" {
+					return fmt.Errorf("advance matching acquisition: accepted discography kind is invalid")
+				}
+			} else if canonicalArtistCard {
+				if kind != "provider_artist_lookup" {
+					return fmt.Errorf("advance matching acquisition: accepted artist card kind is invalid")
+				}
 			} else if acquisition.Phase == "admitted" {
 				if kind != "provider_artist_search" || !responseIsTopArtist(payload, phase.Output) {
 					return fmt.Errorf("advance matching acquisition: first browse target is not the top artist from accepted search")
@@ -1370,6 +1390,8 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 			if len(children) != 0 || phase.Phase != MatchingAcquisitionFallbackApplicability {
 				return fmt.Errorf("complete fallback hydration: applicability transition is invalid")
 			}
+		} else if canonicalArtistSearch || canonicalHeaders {
+			// The lookup child was checked against the selected artist above.
 		} else if phaseOutput.Complete {
 			if phase.Phase != "catalog_ready" || len(children) != 0 || acquisition.Phase != MatchingAcquisitionArtistCatalogPage {
 				return fmt.Errorf("advance matching acquisition: completed catalog page must enter catalog_ready without children")
@@ -1377,6 +1399,14 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 		} else {
 			if phase.Phase != MatchingAcquisitionArtistCatalogPage || len(children) != 1 {
 				return fmt.Errorf("advance matching acquisition: incomplete catalog page must admit exactly one next page")
+			}
+			if phase.Revision == 2 && !canonicalArtistCard {
+				var childInput struct {
+					Discography bool `json:"discography"`
+				}
+				if children[0].Operation != nil && json.Unmarshal(children[0].Operation.InputSnapshot, &childInput) == nil && childInput.Discography {
+					return fmt.Errorf("advance matching acquisition: compound browse requires the canonical artist card")
+				}
 			}
 			if err := validateMatchingAcquisitionChildren(children, sourceFence, phase); err != nil {
 				return err
@@ -1396,13 +1426,13 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 			}
 		}
 		result, err := tx.NewRaw(`UPDATE matching_acquisition SET current_phase=?, revision=?
-			WHERE run_id=? AND revision=?`, phase.Phase, phase.Revision, operationID, expectedRevision).Exec(ctx)
+			WHERE run_id=? AND revision=? AND current_phase=?`, phase.Phase, phase.Revision, operationID, expectedRevision, acquisition.Phase).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("advance matching acquisition: update phase cursor: %w", err)
 		}
 		affected, err := result.RowsAffected()
 		if err != nil || affected != 1 {
-			return nil
+			return fmt.Errorf("advance matching acquisition: phase changed during admission")
 		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id, revision, phase, input, output, response_provenance)
 			VALUES (?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)`, operationID, phase.Revision, phase.Phase, string(phase.Input), string(phase.Output), string(phase.ResponseProvenance)).Exec(ctx); err != nil {
@@ -1443,6 +1473,20 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 				return fmt.Errorf("advance matching acquisition: register fallback applicability wake: %w", err)
 			}
 			runState, operationStage = "queued", "applicability_pending"
+		case "artist_release_headers":
+			if len(children) == 0 {
+				inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: operationID}, nil)
+				if err != nil {
+					return fmt.Errorf("advance matching acquisition: enqueue release headers wake: %w", err)
+				}
+				if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
+					return fmt.Errorf("advance matching acquisition: release headers wake has no River job")
+				}
+				if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt) VALUES (?, ?, ?)`, operationID, inserted.Job.ID, attempt).Exec(ctx); err != nil {
+					return fmt.Errorf("advance matching acquisition: register release headers wake: %w", err)
+				}
+				runState, operationStage = "queued", "waiting_provider"
+			}
 		}
 		if _, err := tx.NewRaw(`UPDATE matching_run SET state=?, active_river_job_id=NULL,
 			active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=?
@@ -1484,6 +1528,15 @@ func validateMatchingAcquisitionResponse(ctx context.Context, tx bun.Tx, runID u
 }
 
 func validMatchingAcquisitionTransition(current, next string, children []MatchingProviderRequest) bool {
+	if current == MatchingAcquisitionArtistCatalogPage && next == "artist_release_headers" {
+		return true
+	}
+	if current == "admitted" && next == MatchingAcquisitionArtistCardLookup && len(children) == 1 {
+		return children[0].Operation != nil && children[0].Operation.Kind == "provider_artist_lookup"
+	}
+	if current == MatchingAcquisitionArtistCardLookup && next == MatchingAcquisitionArtistCatalogPage && len(children) == 1 {
+		return children[0].Operation != nil && children[0].Operation.Kind == "provider_artist_release_browse"
+	}
 	if current == MatchingAcquisitionFallbackSearch && next == MatchingAcquisitionFallbackHydration && len(children) > 0 {
 		return true
 	}
@@ -1508,6 +1561,111 @@ func validMatchingAcquisitionTransition(current, next string, children []Matchin
 		}
 	}
 	return true
+}
+
+func validateCanonicalArtistCardAdvance(ctx context.Context, tx bun.Tx, runID uuid.UUID, intent MatchingAcquisitionIntent, previous, phase MatchingAcquisitionPhase, provenance matchingAcquisitionResponseProvenance, source matchingAcquisitionSourceFence) error {
+	var cursor struct {
+		CanonicalMode string    `json:"canonical_mode"`
+		ArtistMBID    string    `json:"artist_mbid"`
+		RequestID     uuid.UUID `json:"next_request_id"`
+		CacheKey      string    `json:"next_cache_key"`
+	}
+	var output struct {
+		CanonicalMode string                     `json:"canonical_mode"`
+		ArtistMBID    string                     `json:"artist_mbid"`
+		ArtistRef     MatchingCanonicalEntityRef `json:"artist_ref"`
+	}
+	if json.Unmarshal(previous.Output, &cursor) != nil || json.Unmarshal(phase.Output, &output) != nil ||
+		cursor.CanonicalMode != "canonical_artist_v1" || !validCanonicalID(cursor.ArtistMBID) ||
+		cursor.RequestID != provenance.RequestID || cursor.CacheKey != provenance.CacheKey ||
+		cursor.CacheKey != "artist-lookup:"+cursor.ArtistMBID ||
+		output.CanonicalMode != cursor.CanonicalMode || output.ArtistMBID != cursor.ArtistMBID {
+		return fmt.Errorf("advance matching acquisition: artist card cursor is invalid")
+	}
+	receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance)
+	if err != nil || receipt.Kind != "provider_artist_lookup" || receipt.Canonical == nil {
+		return fmt.Errorf("advance matching acquisition: accepted artist card is unavailable")
+	}
+	deps := receipt.Canonical
+	if deps.Scope.ProviderSourceID != source.SourceID || deps.Scope.ConfigurationIdentity != source.Identity ||
+		len(deps.Entities) != 1 || len(deps.Discographies) != 0 ||
+		deps.Entities[0] != output.ArtistRef || output.ArtistRef.Kind != "artist" ||
+		output.ArtistRef.MBID != cursor.ArtistMBID || output.ArtistRef.Absent || output.ArtistRef.ContentRevision <= 0 ||
+		musicbrainz.ValidateLookupPayload("artist", cursor.ArtistMBID, receipt.Payload) != nil {
+		return fmt.Errorf("advance matching acquisition: accepted artist card proof is invalid")
+	}
+	if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *deps); err != nil {
+		return fmt.Errorf("advance matching acquisition: artist card revision changed: %w", err)
+	}
+	var artist struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(receipt.Payload, &artist) != nil || strings.TrimSpace(artist.Name) == "" || len(intent.CapturedMembers) == 0 {
+		return fmt.Errorf("advance matching acquisition: artist card or metadata capture is invalid")
+	}
+	tags := make([]json.RawMessage, 0, len(intent.CapturedMembers))
+	for _, member := range intent.CapturedMembers {
+		tags = append(tags, member.Tags)
+	}
+	fit, available, err := matchingfit.Fit(tags, artist.Name)
+	if err != nil {
+		return fmt.Errorf("advance matching acquisition: evaluate artist card fit: %w", err)
+	}
+	if !available || fit < 0.70 {
+		return fmt.Errorf("advance matching acquisition: artist card does not satisfy fit policy")
+	}
+	return nil
+}
+
+func validateCanonicalArtistLookupChild(children []MatchingProviderRequest, source matchingAcquisitionSourceFence, phase MatchingAcquisitionPhase) error {
+	var input struct {
+		ArtistMBID string `json:"artist_mbid"`
+	}
+	var output struct {
+		CanonicalMode string    `json:"canonical_mode"`
+		ArtistMBID    string    `json:"artist_mbid"`
+		RequestID     uuid.UUID `json:"next_request_id"`
+		CacheKey      string    `json:"next_cache_key"`
+	}
+	if len(children) != 1 || json.Unmarshal(phase.Input, &input) != nil || json.Unmarshal(phase.Output, &output) != nil ||
+		output.CanonicalMode != "canonical_artist_v1" || !validCanonicalID(output.ArtistMBID) || input.ArtistMBID != output.ArtistMBID {
+		return fmt.Errorf("advance matching acquisition: canonical artist lookup output is invalid")
+	}
+	child := children[0]
+	op := child.Operation
+	if op == nil || op.ID == uuid.Nil || op.Kind != "provider_artist_lookup" || op.State != "queued" ||
+		op.ProviderSourceID == nil || *op.ProviderSourceID != source.SourceID ||
+		op.ProviderConfigurationIdentity == nil || *op.ProviderConfigurationIdentity != source.Identity ||
+		op.ProviderID == nil || *op.ProviderID != source.ProviderID || op.ProviderEndpoint != source.Endpoint ||
+		op.ProviderCacheKey == nil || *op.ProviderCacheKey != "artist-lookup:"+output.ArtistMBID ||
+		op.ProviderExplicitRefresh || output.RequestID != op.ID || output.CacheKey != *op.ProviderCacheKey ||
+		child.Args == nil || child.Args.Kind() != "provider_fetch_v1" {
+		return fmt.Errorf("advance matching acquisition: canonical artist lookup child fence is invalid")
+	}
+	var request struct {
+		SchemaVersion int    `json:"schema_version"`
+		MBID          string `json:"mbid"`
+		Query         string `json:"query"`
+		Offset        int    `json:"offset"`
+		Limit         int    `json:"limit"`
+		Discography   bool   `json:"discography"`
+	}
+	if json.Unmarshal(op.InputSnapshot, &request) != nil || request.SchemaVersion != 1 || request.MBID != output.ArtistMBID ||
+		request.Query != "" || request.Offset != 0 || request.Limit != 0 || request.Discography {
+		return fmt.Errorf("advance matching acquisition: canonical artist lookup request is invalid")
+	}
+	argsJSON, err := json.Marshal(child.Args)
+	if err != nil {
+		return fmt.Errorf("advance matching acquisition: encode artist lookup arguments: %w", err)
+	}
+	var args struct {
+		OperationID uuid.UUID `json:"operation_id"`
+		Discography bool      `json:"discography"`
+	}
+	if json.Unmarshal(argsJSON, &args) != nil || args.OperationID != op.ID || args.Discography {
+		return fmt.Errorf("advance matching acquisition: canonical artist lookup arguments are invalid")
+	}
+	return nil
 }
 
 func validateFallbackHydrationChildren(children []MatchingProviderRequest, source matchingAcquisitionSourceFence, intent MatchingAcquisitionIntent, phase MatchingAcquisitionPhase) error {
@@ -1693,8 +1851,14 @@ func validateMatchingAcquisitionChildren(children []MatchingProviderRequest, sou
 		}
 		if request.Discography {
 			id, err := uuid.Parse(request.MBID)
+			var mode struct {
+				CanonicalMode string `json:"canonical_mode"`
+			}
+			if json.Unmarshal(phase.Output, &mode) != nil {
+				return fmt.Errorf("advance matching acquisition: invalid catalog mode")
+			}
 			if err != nil || id == uuid.Nil || id.String() != request.MBID || input.ArtistMBID != request.MBID ||
-				phase.Revision != 1 || input.Offset != 0 || input.Limit != 100 || output.NextOffset != 0 ||
+				(phase.Revision != 1 && (phase.Revision != 2 || mode.CanonicalMode != "canonical_artist_v1")) || input.Offset != 0 || input.Limit != 100 || output.NextOffset != 0 ||
 				request.Offset != 0 || request.Limit != 100 || !args.Discography || operation.ProviderExplicitRefresh ||
 				output.RequestID != operation.ID || output.CacheKey != *operation.ProviderCacheKey ||
 				*operation.ProviderCacheKey != "artist-discography:"+request.MBID {

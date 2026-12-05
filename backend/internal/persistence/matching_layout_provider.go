@@ -34,17 +34,19 @@ const MatchingProviderLayoutEvidenceVersion = 1
 // merely because the stage requested it. Freshness alone does not prove that
 // the resulting layouts are complete or authorize a selected decision.
 type MatchingProviderLayoutEvidence struct {
-	SchemaVersion              int       `json:"schema_version"`
-	ProviderSourceID           uuid.UUID `json:"provider_source_id"`
-	ProviderID                 uuid.UUID `json:"provider_id"`
-	Namespace                  string    `json:"namespace"`
-	Endpoint                   string    `json:"endpoint"`
-	ConfigurationIdentity      string    `json:"configuration_identity"`
-	ReleaseKeys                []string  `json:"release_keys"`
-	QueryKeys                  []string  `json:"query_keys"`
-	PageKeys                   []string  `json:"page_keys"`
-	HydrationKeys              []string  `json:"hydration_keys"`
-	AcceptedProjectionRevision string    `json:"accepted_projection_revision"`
+	CanonicalDependencies        *MatchingCanonicalDependencies `json:"canonical_dependencies,omitempty"`
+	CanonicalScoringDependencies *MatchingCanonicalDependencies `json:"canonical_scoring_dependencies,omitempty"`
+	SchemaVersion                int                            `json:"schema_version"`
+	ProviderSourceID             uuid.UUID                      `json:"provider_source_id"`
+	ProviderID                   uuid.UUID                      `json:"provider_id"`
+	Namespace                    string                         `json:"namespace"`
+	Endpoint                     string                         `json:"endpoint"`
+	ConfigurationIdentity        string                         `json:"configuration_identity"`
+	ReleaseKeys                  []string                       `json:"release_keys"`
+	QueryKeys                    []string                       `json:"query_keys"`
+	PageKeys                     []string                       `json:"page_keys"`
+	HydrationKeys                []string                       `json:"hydration_keys"`
+	AcceptedProjectionRevision   string                         `json:"accepted_projection_revision"`
 }
 
 // ValidateMatchingProviderLayoutEvidenceTx re-reads the exact accepted provider
@@ -126,7 +128,13 @@ func validateMatchingProviderLayoutEvidenceTx(ctx context.Context, tx bun.Tx, ev
 // validateMatchingProviderLayoutSnapshotTx compares evidence while the caller
 // holds the provider configuration and source row locks.
 func validateMatchingProviderLayoutSnapshotTx(ctx context.Context, tx bun.Tx, evidence MatchingProviderLayoutEvidence, cacheKeys []string, localRecheck bool) error {
-	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, evidence.Endpoint, evidence.ConfigurationIdentity, evidence.ReleaseKeys, cacheKeys, false)
+	var snapshot ProviderMatchingSnapshot
+	var err error
+	if localRecheck && evidence.CanonicalScoringDependencies != nil {
+		snapshot, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, evidence.Endpoint, evidence.ConfigurationIdentity, evidence.ReleaseKeys, cacheKeys, false)
+	} else {
+		snapshot, err = readMusicBrainzMatchingSnapshot(ctx, tx, evidence.Endpoint, evidence.ConfigurationIdentity, evidence.ReleaseKeys, cacheKeys, false)
+	}
 	if err != nil {
 		return fmt.Errorf("validate matching provider layout evidence: %w", err)
 	}

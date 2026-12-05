@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -25,9 +26,294 @@ type ProviderMatchingSnapshot struct {
 	SearchScores               map[string]map[string]MatchingSearchScore
 	AcceptedProjectionRevision string
 	ProjectionEntities         []MatchingProjectionEntity
+	CanonicalDependencies      *MatchingCanonicalDependencies `json:",omitempty"`
 	// ObservedProjection retains the live graph before evaluation substitutes
 	// immutable accepted releases. It is not part of a persisted snapshot.
 	ObservedProjection *ProviderMatchingSnapshot `json:"-"`
+}
+
+// ErrMatchingCanonicalGraphUnavailable identifies a missing scope or an
+// incomplete canonical graph, rather than a database or validation failure.
+var ErrMatchingCanonicalGraphUnavailable = errors.New("matching canonical graph unavailable")
+
+// Keep the original error text and cause for existing consumers while exposing
+// the bounded graph-unavailable category through errors.Is.
+type matchingCanonicalGraphUnavailableError struct{ error }
+
+func (err matchingCanonicalGraphUnavailableError) Unwrap() []error {
+	return []error{ErrMatchingCanonicalGraphUnavailable, err.error}
+}
+
+// GetCanonicalMusicBrainzMatchingSnapshot reads scoring values and their
+// canonical revisions in the same repeatable-read transaction.
+func (repository *ProviderCacheRepository) GetCanonicalMusicBrainzMatchingSnapshot(ctx context.Context, endpoint, expectedIdentity string, releaseKeys, cacheKeys []string) (ProviderMatchingSnapshot, error) {
+	if endpoint == "" || expectedIdentity == "" {
+		return ProviderMatchingSnapshot{}, fmt.Errorf("get canonical MusicBrainz matching snapshot: endpoint and configuration identity are required")
+	}
+	var snapshot ProviderMatchingSnapshot
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		snapshot, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, endpoint, expectedIdentity, releaseKeys, cacheKeys, true)
+		return err
+	})
+	if err != nil {
+		return ProviderMatchingSnapshot{}, err
+	}
+	return snapshot, nil
+}
+
+func readCanonicalMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, endpoint, expectedIdentity string, releaseKeys, cacheKeys []string, lockConfig bool) (ProviderMatchingSnapshot, error) {
+	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, endpoint, expectedIdentity, releaseKeys, cacheKeys, lockConfig)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ProviderMatchingSnapshot{}, matchingCanonicalGraphUnavailableError{err}
+		}
+		return ProviderMatchingSnapshot{}, err
+	}
+	deps := MatchingCanonicalDependencies{
+		SchemaVersion: MatchingCanonicalDependenciesSchemaVersion,
+		Scope:         MatchingCanonicalScope{ProviderSourceID: snapshot.Source.ID, ConfigurationIdentity: expectedIdentity},
+		Entities:      []MatchingCanonicalEntityRef{}, Discographies: []MatchingCanonicalDiscographyRef{},
+	}
+	refs := make(map[MatchingCanonicalKey]MatchingCanonicalEntityRef)
+	entities := make(map[MatchingCanonicalKey]MatchingProjectionEntity)
+	readEntity := func(key MatchingCanonicalKey) (MatchingProjectionEntity, bool, error) {
+		if !validCanonicalKey(key) {
+			return MatchingProjectionEntity{}, false, fmt.Errorf("invalid canonical %s key %q", key.Kind, key.MBID)
+		}
+		if ref, ok := refs[key]; ok {
+			return entities[key], !ref.Absent, nil
+		}
+		var row MatchingProjectionEntity
+		var revision sql.NullInt64
+		err := tx.NewRaw(`SELECT entity_kind AS kind, provider_key, name, fields, field_evidence, raw_source, authority, fetch_order, complete, content_revision
+			FROM provider_source_entity WHERE provider_source_id=? AND provider_id=? AND entity_kind=? AND provider_key=?`,
+			snapshot.Source.ID, snapshot.Source.ProviderID, key.Kind, key.MBID).Scan(ctx, &row.Kind, &row.ProviderKey, &row.Name, &row.Fields, &row.FieldEvidence, &row.RawSource, &row.Authority, &row.FetchOrder, &row.Complete, &revision)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return row, false, fmt.Errorf("read canonical matching entity: %w", err)
+		}
+		ref := MatchingCanonicalEntityRef{Kind: key.Kind, MBID: key.MBID}
+		if errors.Is(err, sql.ErrNoRows) || !revision.Valid {
+			ref.Absent = true
+		} else if revision.Int64 <= 0 {
+			return row, false, fmt.Errorf("invalid canonical revision for %s %s", key.Kind, key.MBID)
+		} else {
+			ref.ContentRevision = revision.Int64
+			entities[key] = row
+		}
+		refs[key] = ref
+		return row, !ref.Absent, nil
+	}
+	releases := make(map[string]*MatchingRelease, len(snapshot.Releases))
+	for i := range snapshot.Releases {
+		releases[snapshot.Releases[i].ProviderKey] = &snapshot.Releases[i]
+	}
+	for _, key := range releaseKeys {
+		release := releases[key]
+		entity, present, err := readEntity(MatchingCanonicalKey{Kind: "release", MBID: key})
+		if err != nil {
+			return ProviderMatchingSnapshot{}, err
+		}
+		if !present || release == nil || !entity.Complete || !canonicalMatchingReleaseComplete(*release) {
+			return ProviderMatchingSnapshot{}, matchingCanonicalGraphUnavailableError{fmt.Errorf("canonical matching release %q is missing or incomplete", key)}
+		}
+	}
+	// Rebuild the input entity list from versioned independent observations only.
+	// The legacy reader has already projected values, so clear its derived values
+	// before applying the canonical projections.
+	snapshot.ProjectionEntities = nil
+	for _, release := range snapshot.Releases {
+		snapshot.ProjectionEntities = append(snapshot.ProjectionEntities, entities[MatchingCanonicalKey{Kind: "release", MBID: release.ProviderKey}])
+		for _, track := range release.Tracks {
+			key := MatchingCanonicalKey{Kind: "recording", MBID: track.RecordingProviderKey}
+			entity, present, err := readEntity(key)
+			if err != nil {
+				return ProviderMatchingSnapshot{}, err
+			}
+			if present && !matchingDirectRecordingMarker(entity.FieldEvidence) {
+				return ProviderMatchingSnapshot{}, matchingCanonicalGraphUnavailableError{fmt.Errorf("canonical recording %q is not direct", key.MBID)}
+			}
+		}
+	}
+	// Artist names are consulted only when an independent recording credit lacks
+	// its own name. Embedded release credits never borrow a global registry name.
+	for key, entity := range entities {
+		if key.Kind != "recording" {
+			continue
+		}
+		for _, artist := range canonicalMatchingRecordingArtistKeys(entity.Fields) {
+			if _, _, err := readEntity(MatchingCanonicalKey{Kind: "artist", MBID: artist}); err != nil {
+				return ProviderMatchingSnapshot{}, err
+			}
+		}
+	}
+	for key, entity := range entities {
+		if key.Kind != "release" {
+			snapshot.ProjectionEntities = append(snapshot.ProjectionEntities, entity)
+		}
+	}
+	sort.Slice(snapshot.ProjectionEntities, func(i, j int) bool {
+		a, b := snapshot.ProjectionEntities[i], snapshot.ProjectionEntities[j]
+		return canonicalKeyLess(MatchingCanonicalKey{Kind: a.Kind, MBID: a.ProviderKey}, MatchingCanonicalKey{Kind: b.Kind, MBID: b.ProviderKey})
+	})
+	for i := range snapshot.Releases {
+		release := &snapshot.Releases[i]
+		canonicalMatchingReleaseCredits(release)
+		for j := range release.Tracks {
+			track := &release.Tracks[j]
+			track.TrackTitle, track.TrackArtists, track.TrackLengthMS = "", nil, nil
+		}
+	}
+	applyCanonicalMatchingTrackProjections(snapshot.Releases, snapshot.ProjectionEntities)
+	for _, ref := range refs {
+		deps.Entities = append(deps.Entities, ref)
+	}
+	sort.Slice(deps.Entities, func(i, j int) bool {
+		a, b := deps.Entities[i], deps.Entities[j]
+		return canonicalKeyLess(MatchingCanonicalKey{Kind: a.Kind, MBID: a.MBID}, MatchingCanonicalKey{Kind: b.Kind, MBID: b.MBID})
+	})
+	snapshot.CanonicalDependencies = &deps
+	snapshot.AcceptedProjectionRevision = acceptedProjectionRevision(snapshot.Releases, snapshot.ProjectionEntities, snapshot.Responses)
+	return snapshot, nil
+}
+
+func canonicalMatchingReleaseComplete(release MatchingRelease) bool {
+	fields, ok := matchingRawObject(release.Fields)
+	if !ok || release.Name == "" {
+		return false
+	}
+	for _, field := range []string{"artist-credit", "normalized_artist_credits", "media", "normalized_tracks"} {
+		if !providerJSONArray(fields[field]) {
+			return false
+		}
+	}
+	var credits, tracks []json.RawMessage
+	if json.Unmarshal(fields["normalized_artist_credits"], &credits) != nil ||
+		json.Unmarshal(fields["normalized_tracks"], &tracks) != nil ||
+		len(credits) != len(release.Credits) || len(tracks) != len(release.Tracks) {
+		return false
+	}
+	normalized := matchingNormalizedTracks(release.Fields)
+	if len(normalized) != len(release.Tracks) {
+		return false
+	}
+	for _, track := range release.Tracks {
+		item, ok := normalized[frozenMaterializationCoordinate(track.Medium, track.Position)]
+		if !ok || !strings.EqualFold(item.RecordingProviderKey, track.RecordingProviderKey) || !matchingHasEmbeddedRecording(item.Recording) {
+			return false
+		}
+		if _, ok := matchingRawObject(item.Recording); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalMatchingRecordingArtistKeys returns only names that the recording
+// actually resolves through independent artist entities.
+func canonicalMatchingRecordingArtistKeys(fields json.RawMessage) []string {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(fields, &object) != nil {
+		return nil
+	}
+	if raw, present := object["artist-credit"]; present {
+		var credits []map[string]json.RawMessage
+		if json.Unmarshal(raw, &credits) != nil {
+			return nil
+		}
+		var keys []string
+		for _, credit := range credits {
+			if matchingJSONString(credit["name"]) != "" {
+				continue
+			}
+			var artist map[string]json.RawMessage
+			if json.Unmarshal(credit["artist"], &artist) == nil {
+				if key := strings.ToLower(matchingJSONString(artist["id"])); key != "" {
+					keys = append(keys, key)
+				}
+			}
+		}
+		return keys
+	}
+	return matchingRecordingArtistKeys(fields)
+}
+
+func canonicalEmbeddedCreditNames(raw json.RawMessage) ([]string, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var credits []map[string]json.RawMessage
+	if json.Unmarshal(raw, &credits) != nil {
+		return []string{}, true
+	}
+	names := make([]string, 0, len(credits))
+	for _, credit := range credits {
+		name := matchingJSONString(credit["name"])
+		if name == "" {
+			var artist map[string]json.RawMessage
+			_ = json.Unmarshal(credit["artist"], &artist)
+			name = matchingJSONString(artist["name"])
+		}
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names, true
+}
+
+func canonicalMatchingReleaseCredits(release *MatchingRelease) {
+	fields, _ := matchingRawObject(release.Fields)
+	var credits []json.RawMessage
+	_ = json.Unmarshal(fields["artist-credit"], &credits)
+	for i := range release.Credits {
+		credit := &release.Credits[i]
+		credit.Name = ""
+		if credit.Position >= 0 && credit.Position < len(credits) {
+			var value map[string]json.RawMessage
+			_ = json.Unmarshal(credits[credit.Position], &value)
+			credit.Name = matchingJSONString(value["name"])
+			if credit.Name == "" {
+				var artist map[string]json.RawMessage
+				_ = json.Unmarshal(value["artist"], &artist)
+				credit.Name = matchingJSONString(artist["name"])
+			}
+		}
+	}
+}
+
+func applyCanonicalMatchingTrackProjections(releases []MatchingRelease, entities []MatchingProjectionEntity) {
+	applyMatchingTrackProjections(releases, entities)
+	recordings := make(map[string]MatchingProjectionEntity)
+	for _, entity := range entities {
+		if entity.Kind == "recording" {
+			recordings[entity.ProviderKey] = entity
+		}
+	}
+	for i := range releases {
+		normalized := matchingNormalizedTracks(releases[i].Fields)
+		for j := range releases[i].Tracks {
+			track := &releases[i].Tracks[j]
+			item := normalized[frozenMaterializationCoordinate(track.Medium, track.Position)]
+			if item.ArtistCredit != nil {
+				names, _ := canonicalEmbeddedCreditNames(*item.ArtistCredit)
+				track.TrackArtists = &names
+				continue
+			}
+			if recording, ok := recordings[track.RecordingProviderKey]; ok {
+				if _, present := matchingRecordingArtistNames(recording.Fields, nil); present {
+					continue
+				}
+			}
+			if embedded, ok := matchingRawObject(item.Recording); ok {
+				if raw, present := embedded["artist-credit"]; present {
+					names, _ := canonicalEmbeddedCreditNames(raw)
+					track.TrackArtists = &names
+				} else {
+					track.TrackArtists = nil
+				}
+			}
+		}
+	}
 }
 
 type MatchingProjectionEntity struct {

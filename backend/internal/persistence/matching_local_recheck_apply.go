@@ -176,7 +176,12 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err != nil {
 			return err
 		}
-		snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, last.Endpoint, last.ConfigurationIdentity, last.ReleaseKeys, keys, false)
+		var snapshot ProviderMatchingSnapshot
+		if last.CanonicalScoringDependencies != nil {
+			snapshot, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, last.Endpoint, last.ConfigurationIdentity, last.ReleaseKeys, keys, false)
+		} else {
+			snapshot, err = readMusicBrainzMatchingSnapshot(ctx, tx, last.Endpoint, last.ConfigurationIdentity, last.ReleaseKeys, keys, false)
+		}
 		if err != nil {
 			return err
 		}
@@ -336,6 +341,21 @@ func lockMatchingLocalRecheckEvidence(ctx context.Context, tx bun.Tx, evidence [
 	for _, stage := range evidence {
 		if stage.ProviderSourceID != evidence[0].ProviderSourceID {
 			return ErrIncomingMatchConflict
+		}
+		for _, deps := range []*MatchingCanonicalDependencies{stage.CanonicalDependencies, stage.CanonicalScoringDependencies} {
+			if deps == nil {
+				continue
+			}
+			if deps.Scope.ProviderSourceID != stage.ProviderSourceID ||
+				deps.Scope.ConfigurationIdentity != stage.ConfigurationIdentity {
+				return ErrIncomingMatchConflict
+			}
+			if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *deps); err != nil {
+				if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
+					return ErrIncomingMatchConflict
+				}
+				return err
+			}
 		}
 		if err := validateMatchingLocalRecheckProviderEvidenceTx(ctx, tx, stage); err != nil {
 			return err

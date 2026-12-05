@@ -5,13 +5,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
+
+type matchingCanonicalSnapshotReader interface {
+	GetCanonicalMusicBrainzMatchingSnapshot(context.Context, string, string, []string, []string) (persistence.ProviderMatchingSnapshot, error)
+}
+
+var errManualReviewUnprovable = errors.New("manual matching review is unprovable")
 
 // PrepareManualReleaseLookup evaluates a single explicitly selected release
 // from its accepted lookup response. It reuses the regular diagnostic kernel,
@@ -34,6 +42,9 @@ func (evaluator *MatchingEvaluationService) PrepareManualReleaseLookup(
 		snapshot.AcceptedProviderSourceID == uuid.Nil || snapshot.AcceptedConfigurationID == "" {
 		return prepared, fmt.Errorf("manual matching accepted projection seal is invalid")
 	}
+	if snapshot.CanonicalDependencies == nil {
+		return prepared, fmt.Errorf("manual matching canonical receipt is stale; reacquire the release")
+	}
 	config, err := evaluator.config.GetMusicBrainzConfig(ctx)
 	if err != nil {
 		return prepared, err
@@ -41,7 +52,11 @@ func (evaluator *MatchingEvaluationService) PrepareManualReleaseLookup(
 	if config.Identity == "" {
 		return prepared, fmt.Errorf("manual matching provider configuration is unavailable")
 	}
-	providerSnapshot, err := evaluator.provider.GetMusicBrainzMatchingSnapshot(ctx, musicBrainzEndpoint(config), config.Identity,
+	canonicalReader, ok := evaluator.provider.(matchingCanonicalSnapshotReader)
+	if !ok {
+		return prepared, fmt.Errorf("manual matching canonical snapshot reader is unavailable")
+	}
+	providerSnapshot, err := canonicalReader.GetCanonicalMusicBrainzMatchingSnapshot(ctx, musicBrainzEndpoint(config), config.Identity,
 		[]string{snapshot.SelectedReleaseMBID.String()}, []string{snapshot.CacheKey})
 	if err != nil {
 		return prepared, err
@@ -50,23 +65,29 @@ func (evaluator *MatchingEvaluationService) PrepareManualReleaseLookup(
 	if len(providerSnapshot.Releases) != 1 || providerSnapshot.Releases[0].ProviderKey != snapshot.SelectedReleaseMBID.String() || !providerSnapshot.Releases[0].Complete || response == nil || len(response.Payload) == 0 {
 		return prepared, fmt.Errorf("manual matching accepted release graph is incomplete")
 	}
-	if providerSnapshot.Source.ID != snapshot.AcceptedProviderSourceID || providerSnapshot.Source.ConfigurationIdentity != snapshot.AcceptedConfigurationID ||
-		providerSnapshot.AcceptedProjectionRevision != strings.ToLower(snapshot.AcceptedProjectionSHA256) ||
-		!sameOptionalRevision(response.Revision, snapshot.AcceptedCacheRevision) {
-		return prepared, fmt.Errorf("manual matching accepted provider projection changed")
+	if !manualCanonicalReceiptMatches(snapshot, providerSnapshot) {
+		return prepared, fmt.Errorf("manual matching canonical receipt is stale; reacquire the release")
 	}
-	payloadDigest := sha256.Sum256(response.Payload)
-	if hex.EncodeToString(payloadDigest[:]) != strings.ToLower(snapshot.AcceptedPayloadSHA256) {
-		return prepared, fmt.Errorf("manual matching accepted release payload changed")
-	}
+	return evaluator.prepareManualReleaseReview(ctx, snapshot, providerSnapshot, snapshot.ExpectedEvaluationRevision)
+}
+
+// prepareManualReleaseReview builds the same diagnostic evidence for both the
+// accepted delivery and a later canonical-only review refresh.
+func (evaluator *MatchingEvaluationService) prepareManualReleaseReview(
+	ctx context.Context,
+	snapshot persistence.ManualMatchingRunSnapshot,
+	providerSnapshot persistence.ProviderMatchingSnapshot,
+	expectedRevision *string,
+) (PreparedMatchingEvaluation, error) {
+	var prepared PreparedMatchingEvaluation
 	var members []persistence.IncomingMatchMemberFence
 	if err := json.Unmarshal(snapshot.OriginalMembers, &members); err != nil || len(members) == 0 {
-		return prepared, fmt.Errorf("manual matching captured member scope is invalid")
+		return prepared, fmt.Errorf("%w: manual matching captured member scope is invalid", errManualReviewUnprovable)
 	}
 	evidenceKeys := make(map[uuid.UUID][]string, len(members))
 	for _, member := range members {
 		if member.FileMemberID == uuid.Nil || member.WorkID == uuid.Nil || (len(member.SourceSHA256) != 0 && len(member.SourceSHA256) != sha256.Size) {
-			return prepared, fmt.Errorf("manual matching captured member fence is invalid")
+			return prepared, fmt.Errorf("%w: manual matching captured member fence is invalid", errManualReviewUnprovable)
 		}
 		evidenceKeys[member.FileMemberID] = []string{snapshot.CacheKey}
 	}
@@ -75,29 +96,32 @@ func (evaluator *MatchingEvaluationService) PrepareManualReleaseLookup(
 		ReleaseIDs:              []string{snapshot.SelectedReleaseMBID.String()},
 		EvidenceCacheKeysByFile: evidenceKeys,
 	}
-	prepared, err = evaluator.PrepareSealed(ctx, input)
+	prepared, err := evaluator.prepareSealed(ctx, input, nil, func(_ context.Context, _, _ []string) (persistence.ProviderMatchingSnapshot, error) {
+		return providerSnapshot, nil
+	}, nil)
 	if err != nil {
 		return prepared, err
 	}
 	if len(prepared.ExpectedRevisions) != 1 {
-		return PreparedMatchingEvaluation{}, fmt.Errorf("manual matching evaluation revision scope is invalid")
+		return PreparedMatchingEvaluation{}, fmt.Errorf("%w: manual matching evaluation revision scope is invalid", errManualReviewUnprovable)
 	}
-	if !sameOptionalRevision(prepared.ExpectedRevisions[snapshot.GroupID], snapshot.ExpectedEvaluationRevision) {
-		return PreparedMatchingEvaluation{}, fmt.Errorf("manual matching evaluation header changed after admission")
+	if !sameOptionalRevision(prepared.ExpectedRevisions[snapshot.GroupID], expectedRevision) {
+		return PreparedMatchingEvaluation{}, fmt.Errorf("manual matching evaluation header changed after admission: %w", persistence.ErrIncomingMatchConflict)
 	}
 	if !matchingpolicy.Supported(prepared.evaluation.PolicyVersion) {
-		return PreparedMatchingEvaluation{}, fmt.Errorf("manual matching policy is unsupported")
+		return PreparedMatchingEvaluation{}, fmt.Errorf("%w: manual matching policy is unsupported", errManualReviewUnprovable)
 	}
 	// The matching decision remains the actual output of the scoring kernel.
 	// The user-selected release is additional, independent authority.
 	for index := range prepared.evaluation.Groups {
 		group := &prepared.evaluation.Groups[index]
 		if group.GroupID != snapshot.GroupID {
-			return PreparedMatchingEvaluation{}, fmt.Errorf("manual matching evaluation escaped its captured group")
+			return PreparedMatchingEvaluation{}, fmt.Errorf("%w: manual matching evaluation escaped its captured group", errManualReviewUnprovable)
 		}
+		group.CanonicalDependencies = snapshot.CanonicalDependencies
 		var envelope map[string]json.RawMessage
 		if err := json.Unmarshal(group.Evidence, &envelope); err != nil || envelope == nil {
-			return PreparedMatchingEvaluation{}, fmt.Errorf("manual matching diagnostic evidence is invalid")
+			return PreparedMatchingEvaluation{}, fmt.Errorf("%w: manual matching diagnostic evidence is invalid", errManualReviewUnprovable)
 		}
 		authority, err := json.Marshal(struct {
 			Version             int       `json:"version"`
@@ -124,6 +148,22 @@ func (evaluator *MatchingEvaluationService) PrepareManualReleaseLookup(
 		}
 	}
 	return prepared, nil
+}
+
+func manualCanonicalReceiptMatches(run persistence.ManualMatchingRunSnapshot, current persistence.ProviderMatchingSnapshot) bool {
+	deps := run.CanonicalDependencies
+	if deps == nil || deps.SchemaVersion != persistence.MatchingCanonicalDependenciesSchemaVersion ||
+		current.Source.ID != run.AcceptedProviderSourceID || current.Source.ConfigurationIdentity != run.AcceptedConfigurationID ||
+		deps.Scope.ProviderSourceID != run.AcceptedProviderSourceID || deps.Scope.ConfigurationIdentity != run.AcceptedConfigurationID ||
+		!reflect.DeepEqual(current.CanonicalDependencies, deps) {
+		return false
+	}
+	for _, entity := range deps.Entities {
+		if entity.Kind == "release" && entity.MBID == run.SelectedReleaseMBID.String() && !entity.Absent && entity.ContentRevision > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func sameOptionalRevision(left, right *string) bool {

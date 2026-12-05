@@ -673,7 +673,7 @@ func (s *Operations) enqueueRetry(ctx context.Context, existing *persistence.Ope
 		return publication.RetryPublicationOperationAndEnqueue(ctx, existing.ID, s.river)
 	case acoustIDLookupOperationKind:
 		return s.enqueuer.RetryOperationAndEnqueue(ctx, existing.ID, s.river, ProviderFetchOperationArgs{OperationID: existing.ID}, acoustIDFetchInsertOpts())
-	case "provider_release_lookup", "provider_recording_lookup", "provider_release_search", "provider_recording_search", "provider_artist_search", "provider_artist_release_browse":
+	case "provider_release_lookup", "provider_recording_lookup", "provider_release_search", "provider_recording_search", "provider_artist_search", "provider_artist_lookup", "provider_artist_release_browse":
 		discography := existing.Kind == artistDiscographyOperationKind &&
 			existing.ProviderCacheKey != nil && strings.HasPrefix(*existing.ProviderCacheKey, artistDiscographyCachePrefix)
 		args := ProviderFetchOperationArgs{OperationID: existing.ID, Discography: discography}

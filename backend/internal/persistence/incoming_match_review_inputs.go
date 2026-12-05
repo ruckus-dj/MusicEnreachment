@@ -31,8 +31,10 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingReviewInputs(
 			ProviderSourceID              uuid.UUID `bun:"provider_source_id"`
 			ProviderConfigurationIdentity string    `bun:"provider_configuration_identity"`
 			ProviderEndpoint              string    `bun:"provider_endpoint"`
+			Canonical                     bool      `bun:"canonical"`
 		}
-		err := tx.NewRaw(`SELECT provider_source_id, provider_configuration_identity, provider_endpoint
+		err := tx.NewRaw(`SELECT provider_source_id, provider_configuration_identity, provider_endpoint,
+			canonical_dependencies IS NOT NULL AS canonical
 			FROM incoming_match_evaluation WHERE group_id=? AND evaluation_revision=?`, groupID, revision).Scan(ctx, &header)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrIncomingMatchConflict
@@ -82,7 +84,24 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingReviewInputs(
 		if identity != header.ProviderConfigurationIdentity || header.ProviderSourceID == uuid.Nil {
 			return nil
 		}
-		derived, err := readMusicBrainzMatchingSnapshot(ctx, tx, header.ProviderEndpoint, header.ProviderConfigurationIdentity, releases, cacheKeys, false)
+		// Check the source before reading its graph: a different source with the
+		// same endpoint/configuration must never supply this evaluation's facts.
+		var sourceMatches bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_source
+			WHERE id=? AND provider_id=(SELECT id FROM provider WHERE code='musicbrainz')
+			AND endpoint=? AND configuration_identity=?)`, header.ProviderSourceID,
+			header.ProviderEndpoint, header.ProviderConfigurationIdentity).Scan(ctx, &sourceMatches); err != nil {
+			return fmt.Errorf("read matching review inputs: check source: %w", err)
+		}
+		if !sourceMatches {
+			return nil
+		}
+		var derived ProviderMatchingSnapshot
+		if header.Canonical {
+			derived, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, header.ProviderEndpoint, header.ProviderConfigurationIdentity, releases, cacheKeys, false)
+		} else {
+			derived, err = readMusicBrainzMatchingSnapshot(ctx, tx, header.ProviderEndpoint, header.ProviderConfigurationIdentity, releases, cacheKeys, false)
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}

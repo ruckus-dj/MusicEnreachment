@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -40,6 +41,7 @@ type FrozenFallbackEvaluationAuthority struct {
 	RunEndpoint           string
 	RunConfiguration      string
 	CalculationStageIndex int
+	CanonicalDependencies *persistence.MatchingCanonicalDependencies
 }
 
 // MatchingFrozenGroupInventory is the complete frozen grouping inventory used by
@@ -135,6 +137,12 @@ func PrepareFrozenFallbackEvaluation(
 		return PreparedFrozenFallbackEvaluation{}, false, err
 	}
 	prepared.Calculation, prepared.LayoutDecision, prepared.Releases = ref, seal.LayoutDecision, evidence.Releases
+	if snapshot.CanonicalUniverse != nil {
+		prepared.Releases, err = frozenCanonicalFallbackInventory(snapshot)
+		if err != nil {
+			return PreparedFrozenFallbackEvaluation{}, false, err
+		}
+	}
 	if len(seal.ReviewLookupReceipts) != 0 {
 		scope := persistence.MatchingFallbackProviderSource{
 			ID: snapshot.RunSourceID, ProviderID: snapshot.RunProviderID, Endpoint: snapshot.RunEndpoint, ConfigurationIdentity: snapshot.RunConfiguration,
@@ -151,10 +159,80 @@ func PrepareFrozenFallbackEvaluation(
 			if err != nil {
 				return PreparedFrozenFallbackEvaluation{}, false, err
 			}
+			if snapshot.CanonicalUniverse != nil {
+				for _, existing := range prepared.Releases {
+					if existing.ProviderKey == release.ProviderKey || existing.ID == release.ID {
+						return PreparedFrozenFallbackEvaluation{}, false, fmt.Errorf("frozen fallback evaluation: duplicate canonical review release")
+					}
+				}
+			}
 			prepared.Releases = append(prepared.Releases, release)
 		}
 	}
 	return prepared, true, nil
+}
+
+// frozenCanonicalFallbackInventory uses the terminal stage's owned projections,
+// including releases outside the scored shortlist. It never consults live data.
+func frozenCanonicalFallbackInventory(snapshot persistence.MatchingFallbackCalculationContext) ([]persistence.MatchingRelease, error) {
+	if snapshot.CanonicalUniverse == nil || snapshot.CanonicalData == nil ||
+		len(snapshot.Lookups) != len(snapshot.CanonicalUniverse.ReleaseIDs) ||
+		len(snapshot.LookupReceipts) != len(snapshot.CanonicalUniverse.ReleaseIDs) {
+		return nil, fmt.Errorf("frozen fallback evaluation: canonical lookup inventory is incomplete")
+	}
+	scope := persistence.MatchingFallbackProviderSource{
+		ID: snapshot.RunSourceID, ProviderID: snapshot.RunProviderID,
+		Endpoint: snapshot.RunEndpoint, ConfigurationIdentity: snapshot.RunConfiguration,
+	}
+	requests := make(map[uuid.UUID]persistence.MatchingFallbackCalculationLookupAuthority, len(snapshot.Lookups))
+	releases := make(map[string]bool, len(snapshot.Lookups))
+	for _, id := range snapshot.CanonicalUniverse.ReleaseIDs {
+		if releases[id] {
+			return nil, fmt.Errorf("frozen fallback evaluation: canonical universe repeats a release")
+		}
+		releases[id] = true
+	}
+	for _, lookup := range snapshot.Lookups {
+		if !releases[lookup.ReleaseID] || lookup.RequestID == uuid.Nil || requests[lookup.RequestID].RequestID != uuid.Nil ||
+			lookup.StageIndex != snapshot.StageIndex || lookup.Kind != "provider_release_lookup" ||
+			lookup.ProviderSourceID != scope.ID || lookup.ProviderID != scope.ProviderID ||
+			lookup.Endpoint != scope.Endpoint || lookup.Configuration != scope.ConfigurationIdentity ||
+			lookup.CacheKey != "release-lookup:"+lookup.ReleaseID {
+			return nil, fmt.Errorf("frozen fallback evaluation: canonical lookup scope is invalid")
+		}
+		delete(releases, lookup.ReleaseID)
+		requests[lookup.RequestID] = lookup
+	}
+	if len(releases) != 0 {
+		return nil, fmt.Errorf("frozen fallback evaluation: canonical lookup universe is incomplete")
+	}
+	inventory := make([]persistence.MatchingRelease, 0, len(snapshot.LookupReceipts))
+	releaseIDs := make(map[uuid.UUID]bool, len(snapshot.LookupReceipts))
+	for _, receipt := range snapshot.LookupReceipts {
+		lookup, ok := requests[receipt.RequestID]
+		if !ok || receipt.RunID != snapshot.RunID || receipt.StageIndex != snapshot.StageIndex || receipt.CacheKey != lookup.CacheKey {
+			return nil, fmt.Errorf("frozen fallback evaluation: canonical lookup receipt is outside the stage")
+		}
+		request, requestErr := canonicalFallbackJSON(lookup.Input)
+		accepted, acceptedErr := canonicalFallbackJSON(receipt.RequestInput)
+		if requestErr != nil || acceptedErr != nil || !bytes.Equal(request, accepted) {
+			return nil, fmt.Errorf("frozen fallback evaluation: canonical lookup request differs from receipt")
+		}
+		release, _, err := persistence.DecodeFallbackLayoutLookup(receipt, scope, lookup.ReleaseID)
+		if err != nil {
+			return nil, fmt.Errorf("frozen fallback evaluation: decode canonical lookup: %w", err)
+		}
+		if releaseIDs[release.ID] {
+			return nil, fmt.Errorf("frozen fallback evaluation: canonical release identity is repeated")
+		}
+		releaseIDs[release.ID] = true
+		inventory = append(inventory, release)
+		delete(requests, receipt.RequestID)
+	}
+	if len(requests) != 0 {
+		return nil, fmt.Errorf("frozen fallback evaluation: canonical lookup receipt is missing")
+	}
+	return inventory, nil
 }
 
 func frozenFallbackAuthorityView(seal persistence.MatchingFallbackSealAuthority) FrozenFallbackEvaluationAuthority {
@@ -168,6 +246,7 @@ func frozenFallbackAuthorityView(seal persistence.MatchingFallbackSealAuthority)
 		RunConfiguration:      seal.RunProviderConfiguration,
 		GroupAuthority:        seal.GroupAuthority,
 		FullEvaluationContext: append(json.RawMessage(nil), seal.FullEvaluationContext...),
+		CanonicalDependencies: copyFallbackCanonicalDependencies(seal.CanonicalDependencies),
 	}
 	if len(seal.FullEvaluationContext) != 0 {
 		var context persistence.MatchingFallbackCalculationContext
@@ -180,6 +259,20 @@ func frozenFallbackAuthorityView(seal persistence.MatchingFallbackSealAuthority)
 		}
 	}
 	return authority
+}
+
+func copyFallbackCanonicalDependencies(dependencies *persistence.MatchingCanonicalDependencies) *persistence.MatchingCanonicalDependencies {
+	if dependencies == nil {
+		return nil
+	}
+	copy := *dependencies
+	if dependencies.Entities != nil {
+		copy.Entities = append([]persistence.MatchingCanonicalEntityRef{}, dependencies.Entities...)
+	}
+	if dependencies.Discographies != nil {
+		copy.Discographies = append([]persistence.MatchingCanonicalDiscographyRef{}, dependencies.Discographies...)
+	}
+	return &copy
 }
 
 func prepareSealedReviewOnly(ctx context.Context, seal persistence.MatchingFallbackSealAuthority) (PreparedFrozenFallbackEvaluation, error) {

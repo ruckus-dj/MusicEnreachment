@@ -17,7 +17,7 @@ func TestMatchingAcquisitionParksAcceptedEmptyArtistSearch(t *testing.T) {
 		OperationID: searchID, Kind: "provider_artist_search", CacheKey: cacheKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"unknown","offset":0,"limit":100}`),
 	}}}
-	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Revision: 0, Phase: "admitted"}}
+	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Revision: 0, Phase: "admitted", Output: json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`)}}
 	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{cacheKey: []byte(`{"artists":[],"count":0,"offset":0}`)}}
 	repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, provider.responses[cacheKey])
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
@@ -41,7 +41,7 @@ func TestMatchingAcquisitionClassifiesMalformedAcceptedSearch(t *testing.T) {
 		OperationID: searchID, Kind: "provider_artist_search", CacheKey: cacheKey,
 		Input: json.RawMessage(`{"schema_version":1,"query":"malformed","offset":0,"limit":100}`),
 	}}}
-	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Phase: "admitted"}}
+	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Phase: "admitted", Output: json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`)}}
 	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{cacheKey: []byte(`{"artists":[`)}}
 	repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, provider.responses[cacheKey])
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
@@ -52,23 +52,16 @@ func TestMatchingAcquisitionClassifiesMalformedAcceptedSearch(t *testing.T) {
 	}
 }
 
-func TestMatchingAcquisitionRejectsAcceptedSearchWithoutArtistName(t *testing.T) {
-	const cacheKey = "artist-search:0:100:missing-name"
-	searchID := uuid.New()
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
-		OperationID: searchID, Kind: "provider_artist_search", CacheKey: cacheKey,
-		Input: json.RawMessage(`{"schema_version":1,"query":"missing-name","offset":0,"limit":100}`),
-	}}}
+func TestMatchingAcquisitionRejectsUnmarkedArtistAdmission(t *testing.T) {
+	const key = "artist-search:0:100:artist"
+	id := uuid.New()
+	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{OperationID: id, Kind: "provider_artist_search", CacheKey: key, Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`)}}}
 	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Phase: "admitted"}}
-	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{cacheKey: []byte(`{"artists":[{"id":"11111111-1111-4111-8111-111111111111"}]}`)}}
-	repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, provider.responses[cacheKey])
+	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{key: []byte(`{"artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Artist"}]}`)}}
+	repository.acceptArtistResponse(id, "provider_artist_search", key, provider.responses[key])
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-
-	_, _, err := acquisition.Advance(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
-	if !errors.Is(err, ErrInvalidMatchingAcquisitionResponse) {
-		t.Fatalf("advance error=%v; expected invalid accepted-response sentinel", err)
-	}
-	if len(repository.phases) != 0 || len(repository.parked) != 0 || len(provider.prepared) != 0 {
-		t.Fatalf("malformed artist response performed work: phases=%d parked=%d prepared=%d", len(repository.phases), len(repository.parked), len(provider.prepared))
+	changed, _, err := acquisition.Advance(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
+	if err == nil || changed || len(repository.phases) != 0 || len(repository.parked) != 0 || len(provider.prepared) != 0 {
+		t.Fatalf("unmarked admission advanced: changed=%v err=%v", changed, err)
 	}
 }

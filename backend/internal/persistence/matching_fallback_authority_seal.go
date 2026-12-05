@@ -186,6 +186,32 @@ func (repository *SetupManagerRepository) GetMatchingFallbackAuthoritySeal(
 // wait provenance through the caller's transaction. Frozen consumers use this
 // to bind historical authority and current write checks to one database view.
 func readMatchingFallbackAuthoritySeal(ctx context.Context, database bun.IDB, runID uuid.UUID, waitRevision int64) (MatchingFallbackSealAuthority, bool, error) {
+	result, found, err := readPersistedMatchingFallbackAuthoritySeal(ctx, database, runID, waitRevision)
+	if err != nil || !found {
+		return result, found, err
+	}
+	canonical, err := canonicalMatchingFallbackSealAuthorityBytes(result)
+	if err != nil {
+		return MatchingFallbackSealAuthority{}, false, fmt.Errorf("read fallback authority seal: canonicalize payload: %w", err)
+	}
+	// Historical mode intentionally avoids the mutable current cursor.
+	expected, found, err := buildMatchingFallbackSealAuthority(ctx, database, runID, waitRevision, true)
+	if err != nil {
+		return MatchingFallbackSealAuthority{}, false, err
+	}
+	if !found {
+		return MatchingFallbackSealAuthority{}, false, fmt.Errorf("read fallback authority seal: original wait provenance is missing")
+	}
+	expectedBytes, err := canonicalMatchingFallbackSealAuthorityBytes(expected)
+	if err != nil || !bytes.Equal(canonical, expectedBytes) {
+		return MatchingFallbackSealAuthority{}, false, fmt.Errorf("read fallback authority seal: payload differs from original wait authority")
+	}
+	return result, true, nil
+}
+
+// readPersistedMatchingFallbackAuthoritySeal authenticates the write-once seal
+// itself without reconstructing its historical proof or consulting live data.
+func readPersistedMatchingFallbackAuthoritySeal(ctx context.Context, database bun.IDB, runID uuid.UUID, waitRevision int64) (MatchingFallbackSealAuthority, bool, error) {
 	var result MatchingFallbackSealAuthority
 	var schema int
 	var payload json.RawMessage
@@ -217,19 +243,6 @@ func readMatchingFallbackAuthoritySeal(ctx context.Context, database bun.IDB, ru
 	want := sha256.Sum256(canonical)
 	if !equalDigest(digest, want[:]) || result.Digest != hex.EncodeToString(want[:]) {
 		return MatchingFallbackSealAuthority{}, false, fmt.Errorf("read fallback authority seal: digest mismatch")
-	}
-	// Reconstruct the expected authority from the original immutable wait and
-	// receipts. Historical mode intentionally avoids the mutable current cursor.
-	expected, found, err := buildMatchingFallbackSealAuthority(ctx, database, runID, waitRevision, true)
-	if err != nil {
-		return MatchingFallbackSealAuthority{}, false, err
-	}
-	if !found {
-		return MatchingFallbackSealAuthority{}, false, fmt.Errorf("read fallback authority seal: original wait provenance is missing")
-	}
-	expectedBytes, err := canonicalMatchingFallbackSealAuthorityBytes(expected)
-	if err != nil || !bytes.Equal(canonical, expectedBytes) {
-		return MatchingFallbackSealAuthority{}, false, fmt.Errorf("read fallback authority seal: payload differs from original wait authority")
 	}
 	return result, true, nil
 }

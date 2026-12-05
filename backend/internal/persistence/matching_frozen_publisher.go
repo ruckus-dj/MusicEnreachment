@@ -65,7 +65,7 @@ func (repository *SetupManagerRepository) PublishFrozenMatchingEvaluationForDeli
 		becameStale := currentIdentity != seal.SourceConfiguration
 		if !becameStale {
 			err := recheckFrozenFallbackEvaluation(ctx, tx, seal)
-			if err != nil && !errors.Is(err, ErrIncomingMatchConflict) {
+			if err != nil && !errors.Is(err, ErrIncomingMatchConflict) && !errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
 				return err
 			}
 			becameStale = err != nil
@@ -169,8 +169,14 @@ func (repository *SetupManagerRepository) PublishFrozenMatchingEvaluationForDeli
 }
 
 func recheckFrozenFallbackEvaluation(ctx context.Context, tx bun.Tx, seal MatchingFallbackSealAuthority) error {
-	if err := recheckFrozenFallbackProviderHistory(ctx, tx, seal); err != nil {
-		return err
+	if seal.CanonicalDependencies == nil {
+		if err := recheckFrozenFallbackProviderHistory(ctx, tx, seal); err != nil {
+			return err
+		}
+	} else {
+		if err := recheckFrozenCanonicalFallbackHistory(ctx, tx, seal); err != nil {
+			return err
+		}
 	}
 	// No-query seals have no accepted history to lock their provider source.
 	if seal.Disposition == "no_query" {
@@ -188,6 +194,83 @@ func recheckFrozenFallbackEvaluation(ctx context.Context, tx bun.Tx, seal Matchi
 		return err
 	}
 	return validateMatchingRunFenceCurrentTarget(ctx, tx, seal.RunID)
+}
+
+func recheckFrozenCanonicalFallbackHistory(ctx context.Context, tx bun.Tx, seal MatchingFallbackSealAuthority) error {
+	if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *seal.CanonicalDependencies); err != nil {
+		return err
+	}
+	var id uuid.UUID
+	err := tx.NewRaw(`SELECT id FROM provider_source WHERE id=? AND provider_id=? AND endpoint=? AND configuration_identity=? FOR SHARE`,
+		seal.SourceID, seal.ProviderID, seal.Endpoint, seal.SourceConfiguration).Scan(ctx, &id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrIncomingMatchConflict
+	}
+	if err != nil {
+		return err
+	}
+	scope := MatchingFallbackProviderSource{ID: seal.SourceID, ProviderID: seal.ProviderID, Endpoint: seal.Endpoint, ConfigurationIdentity: seal.SourceConfiguration}
+	for i, proof := range seal.ProofHistory {
+		receipt, err := getMatchingFallbackCalculationReceipt(ctx, tx, seal.RunID, proof.AcquisitionRevision)
+		if err != nil {
+			return err
+		}
+		if receipt == nil || matchingFallbackSealCalculationReference(receipt) != proof {
+			return ErrIncomingMatchConflict
+		}
+		var stage MatchingFallbackCalculationContext
+		if json.Unmarshal(receipt.Context, &stage) != nil || stage.StageIndex != i || stage.CanonicalData == nil || stage.CanonicalUniverse == nil {
+			return ErrIncomingMatchConflict
+		}
+		if err := validateFallbackLayoutStageSearchTx(ctx, tx, scope, stage); err != nil {
+			return err
+		}
+		lookups, receipts := stage.Lookups, stage.LookupReceipts
+		if i == len(seal.ProofHistory)-1 {
+			lookups = append(append([]MatchingFallbackCalculationLookupAuthority(nil), lookups...), seal.ReviewLookups...)
+			receipts = append(append([]MatchingFallbackLookupReceipt(nil), receipts...), seal.ReviewLookupReceipts...)
+		}
+		requests := make(map[uuid.UUID]MatchingFallbackCalculationLookupAuthority, len(lookups))
+		for _, lookup := range lookups {
+			if lookup.RequestID == uuid.Nil || requests[lookup.RequestID].RequestID != uuid.Nil ||
+				lookup.StageIndex != i || lookup.Kind != "provider_release_lookup" || lookup.ProviderSourceID != scope.ID ||
+				lookup.ProviderID != scope.ProviderID || lookup.Endpoint != scope.Endpoint || lookup.Configuration != scope.ConfigurationIdentity {
+				return ErrIncomingMatchConflict
+			}
+			requests[lookup.RequestID] = lookup
+		}
+		for _, lookupReceipt := range receipts {
+			lookup, ok := requests[lookupReceipt.RequestID]
+			if !ok || lookupReceipt.RunID != seal.RunID || lookupReceipt.StageIndex != i || lookupReceipt.CacheKey != lookup.CacheKey {
+				return ErrIncomingMatchConflict
+			}
+			if _, _, err := decodeFallbackLayoutLookup(lookupReceipt, scope, lookup.ReleaseID); err != nil {
+				return err
+			}
+			registration, err := loadFallbackRequestRegistration(ctx, tx, seal.RunID, i, "lookup", lookupReceipt.RequestID)
+			if err != nil {
+				return err
+			}
+			if registration.Kind != lookup.Kind || !matchingJSONEqual(registration.CanonicalInput, lookup.Input) ||
+				!matchingJSONEqual(lookup.Input, lookupReceipt.RequestInput) {
+				return ErrIncomingMatchConflict
+			}
+			saved, err := getMatchingFallbackLookupReceipt(ctx, tx, seal.RunID, lookupReceipt.RequestID)
+			if err != nil {
+				return err
+			}
+			expected, _ := json.Marshal(lookupReceipt)
+			actual, _ := json.Marshal(saved)
+			if saved == nil || !matchingJSONEqual(expected, actual) {
+				return ErrIncomingMatchConflict
+			}
+			delete(requests, lookupReceipt.RequestID)
+		}
+		if len(requests) != 0 {
+			return ErrIncomingMatchConflict
+		}
+	}
+	return nil
 }
 
 func requestFrozenMatchingRefresh(ctx context.Context, tx bun.Tx, parentRunID, groupID uuid.UUID) error {
@@ -275,6 +358,13 @@ func validateFrozenMatchingPublicationAuthority(ctx context.Context, tx bun.IDB,
 	}
 	if !frozenAuthorityMatches(a, derived) {
 		return seal, MatchingFallbackCalculationContext{}, fmt.Errorf("publish frozen matching evaluation: caller authority differs from persisted seal")
+	}
+	if derived.CanonicalDependencies != nil {
+		expected, _ := json.Marshal(derived.CanonicalDependencies)
+		actual, _ := json.Marshal(publication.CanonicalDependencies)
+		if !matchingJSONEqual(expected, actual) {
+			return seal, MatchingFallbackCalculationContext{}, fmt.Errorf("publish frozen matching evaluation: canonical dependencies differ from persisted seal")
+		}
 	}
 	if derived.SelectedCalculation == nil || len(derived.FullEvaluationContext) == 0 {
 		if derived.SelectedCalculation != nil || len(derived.FullEvaluationContext) != 0 || len(publication.Inventory.Releases) != 0 ||
@@ -433,6 +523,11 @@ func persistFrozenReviewEvaluation(ctx context.Context, tx bun.Tx, publication F
 	if !frozenInventoryMatchesTarget(publication.Inventory, seal.Target.Capture, seal.CapturedMetadata) {
 		return "", fmt.Errorf("publish frozen matching evaluation: frozen target inventory differs from persisted capture")
 	}
+	if publication.CanonicalDependencies != nil {
+		if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *publication.CanonicalDependencies); err != nil {
+			return "", fmt.Errorf("publish frozen matching evaluation: validate canonical dependencies: %w", err)
+		}
+	}
 	if _, err := tx.NewRaw(`DELETE FROM incoming_match_evaluation WHERE group_id=?`, groupID).Exec(ctx); err != nil {
 		return "", fmt.Errorf("publish frozen matching evaluation: replace prior review: %w", err)
 	}
@@ -451,11 +546,14 @@ func persistFrozenReviewEvaluation(ctx context.Context, tx bun.Tx, publication F
 		(group_id,evaluation_revision,evaluation_evidence,group_revision,groups_revision,grouping_epoch,policy_version,
 		provider_source_id,provider_id,provider_configuration_identity,provider_namespace,provider_endpoint,cache_key,cache_revision,
 		provider_snapshot_revision,provider_fences,matching_authority_mode,matching_authority_revision,fence_version,target_run_id,target_capture,target_capture_digest,
-		frozen_authority_version,frozen_run_id,frozen_wait_revision,frozen_seal_digest)
-		VALUES(?,?,?::jsonb,?,?,0,?,?,?,?,?,?,NULL,NULL,NULL,?::jsonb,?,?,2,?,?,?,?,?,?,?)`, groupID, evaluationRevision, string(evidence), seal.Target.GroupRevision,
+		frozen_authority_version,frozen_run_id,frozen_wait_revision,frozen_seal_digest,canonical_dependencies)
+		VALUES(?,?,?::jsonb,?,?,0,?,?,?,?,?,?,NULL,NULL,NULL,?::jsonb,?,?,2,?,?,?,?,?,?,?,?::jsonb)`, groupID, evaluationRevision, string(evidence), seal.Target.GroupRevision,
 		"frozen:"+seal.Digest, seal.Intent.PolicyVersion, seal.SourceID, seal.ProviderID, seal.RunProviderConfiguration, "frozen", seal.Endpoint, string(providerFences), seal.GroupAuthority.Mode, seal.GroupAuthority.Revision,
-		seal.RunID, string(seal.Target.Capture), mustDecodeSHA256(seal.Target.CaptureDigest), MatchingFrozenAuthorityVersion, seal.RunID, seal.WaitRevision, sealDigest).Exec(ctx); err != nil {
+		seal.RunID, string(seal.Target.Capture), mustDecodeSHA256(seal.Target.CaptureDigest), MatchingFrozenAuthorityVersion, seal.RunID, seal.WaitRevision, sealDigest, canonicalDependenciesJSON(publication.CanonicalDependencies)).Exec(ctx); err != nil {
 		return "", fmt.Errorf("publish frozen matching evaluation: insert frozen header: %w", err)
+	}
+	if err := insertMatchingCanonicalDependencyIndex(ctx, tx, groupID, evaluationRevision, publication.CanonicalDependencies); err != nil {
+		return "", err
 	}
 	memberByID := make(map[uuid.UUID]FrozenMatchingReviewMember, len(publication.Inventory.Members))
 	for _, member := range publication.Inventory.Members {

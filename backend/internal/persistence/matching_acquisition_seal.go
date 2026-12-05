@@ -28,6 +28,7 @@ type MatchingAcquisitionEvaluationInput struct {
 	ReleaseLookupPayloadSHA256 map[string]string               `json:"release_lookup_payload_sha256,omitempty"`
 	EvidenceCacheKeysByFile    map[uuid.UUID][]string          `json:"evidence_cache_keys_by_file,omitempty"`
 	SearchKeysByFile           map[uuid.UUID]map[string]string `json:"search_keys_by_file,omitempty"`
+	CanonicalDependencies      *MatchingCanonicalDependencies  `json:"canonical_dependencies,omitempty"`
 }
 
 type MatchingAcquisitionSealRequest struct {
@@ -192,6 +193,9 @@ func (repository *SetupManagerRepository) SealMatchingAcquisitionEvaluation(
 			if err := validateMatchingReleaseHydration(ctx, tx, runID, acquisition.Revision, input.ReleaseIDs, input.ReleaseLookupCacheKeys, input.ReleaseLookupPayloadSHA256); err != nil {
 				return err
 			}
+			if err := validateSealedCanonicalHydration(ctx, tx, runID, acquisition.Revision, input); err != nil {
+				return err
+			}
 			consumed, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`, time.Now().UTC(), runID, request.RiverJobID, request.Attempt).Exec(ctx)
 			if err != nil {
 				return err
@@ -253,10 +257,80 @@ func (repository *SetupManagerRepository) SealMatchingAcquisitionEvaluation(
 	return jobID, created, err
 }
 
+// validateSealedCanonicalHydration binds the sealed dependency set to the
+// immutable header proof and to the exact full-lookup receipts selected there.
+func validateSealedCanonicalHydration(ctx context.Context, tx bun.Tx, runID uuid.UUID, revision int64, input MatchingAcquisitionEvaluationInput) error {
+	var phase struct {
+		Input  []byte `bun:"input"`
+		Output []byte `bun:"output"`
+	}
+	if err := tx.NewRaw(`SELECT input, output FROM matching_acquisition_phase WHERE run_id=? AND revision=? AND phase=? FOR SHARE`, runID, revision, MatchingAcquisitionReleaseHydration).Scan(ctx, &phase); err != nil {
+		return fmt.Errorf("seal matching acquisition: read canonical hydration: %w", err)
+	}
+	var proof struct {
+		Mode   string                         `json:"canonical_mode"`
+		Deps   *MatchingCanonicalDependencies `json:"canonical_dependencies"`
+		Ranked []string                       `json:"ranked_release_ids"`
+	}
+	var output struct {
+		Lookups []struct {
+			ReleaseID string    `json:"release_id"`
+			RequestID uuid.UUID `json:"request_id"`
+			CacheKey  string    `json:"cache_key"`
+		} `json:"lookups"`
+	}
+	if json.Unmarshal(phase.Input, &proof) != nil || json.Unmarshal(phase.Output, &output) != nil {
+		return fmt.Errorf("seal matching acquisition: canonical hydration proof is invalid")
+	}
+	if proof.Mode == "" && input.CanonicalDependencies == nil {
+		return nil
+	}
+	if proof.Mode != "canonical_artist_v1" || input.CanonicalDependencies == nil || proof.Deps == nil || !canonicalDependenciesValid(*proof.Deps) ||
+		len(proof.Ranked) != len(input.ReleaseIDs) || len(output.Lookups) != len(input.ReleaseIDs) {
+		return fmt.Errorf("seal matching acquisition: canonical hydration proof is invalid")
+	}
+	ranked := append([]string(nil), proof.Ranked...)
+	sort.Strings(ranked)
+	if !equalStringSlices(ranked, input.ReleaseIDs) {
+		return fmt.Errorf("seal matching acquisition: selected releases differ from canonical ranking")
+	}
+	sets := []MatchingCanonicalDependencies{*proof.Deps}
+	for i, lookup := range output.Lookups {
+		if lookup.ReleaseID != input.ReleaseIDs[i] || lookup.RequestID == uuid.Nil || lookup.CacheKey != "release-lookup:"+lookup.ReleaseID {
+			return fmt.Errorf("seal matching acquisition: canonical lookup differs from selected releases")
+		}
+		receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, matchingAcquisitionResponseProvenance{
+			RequestID: lookup.RequestID, CacheKey: lookup.CacheKey, PayloadSHA: input.ReleaseLookupPayloadSHA256[lookup.CacheKey],
+		})
+		if err != nil || receipt.Kind != "provider_release_lookup" || receipt.Projection == nil || receipt.Projection.CanonicalDependencies == nil {
+			return fmt.Errorf("seal matching acquisition: selected canonical lookup receipt is invalid")
+		}
+		sets = append(sets, *receipt.Projection.CanonicalDependencies)
+	}
+	merged, err := MergeMatchingCanonicalDependencies(sets...)
+	if err != nil {
+		return fmt.Errorf("seal matching acquisition: canonical observations conflict: %w", err)
+	}
+	expected, _ := json.Marshal(merged)
+	actual, _ := json.Marshal(input.CanonicalDependencies)
+	if !matchingJSONEqual(expected, actual) {
+		return fmt.Errorf("seal matching acquisition: canonical dependencies differ from accepted observations")
+	}
+	if err := validateMatchingCanonicalDependenciesTx(ctx, tx, merged); err != nil {
+		return fmt.Errorf("seal matching acquisition: canonical dependencies changed: %w", err)
+	}
+	return nil
+}
+
 func canonicalMatchingAcquisitionInput(input MatchingAcquisitionEvaluationInput) (MatchingAcquisitionEvaluationInput, []byte, [32]byte, error) {
 	if (input.SchemaVersion != 1 && input.SchemaVersion != 2) || len(input.GroupIDs) == 0 || len(input.ReleaseIDs) == 0 || len(input.ReleaseIDs) > 10 ||
 		input.SchemaVersion == 1 && len(input.ReleaseLookupCacheKeys) != 0 || input.SchemaVersion == 2 && len(input.ReleaseLookupCacheKeys) == 0 {
 		return input, nil, [32]byte{}, fmt.Errorf("seal matching acquisition: evaluation input scope is invalid")
+	}
+	if input.CanonicalDependencies != nil {
+		if input.SchemaVersion != 2 || !canonicalDependenciesValid(*input.CanonicalDependencies) {
+			return input, nil, [32]byte{}, fmt.Errorf("seal matching acquisition: canonical dependencies are invalid")
+		}
 	}
 	input.GroupIDs = append([]uuid.UUID(nil), input.GroupIDs...)
 	sort.Slice(input.GroupIDs, func(i, j int) bool { return input.GroupIDs[i].String() < input.GroupIDs[j].String() })
@@ -323,10 +397,20 @@ func canonicalMatchingAcquisitionInput(input MatchingAcquisitionEvaluationInput)
 }
 
 func validateMatchingCatalogCacheKeys(ctx context.Context, tx bun.Tx, runID uuid.UUID, supplied []string) error {
+	var canonical bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_acquisition_phase WHERE run_id=? AND phase='artist_release_headers' AND output->>'canonical_mode'='canonical_artist_v1')`, runID).Scan(ctx, &canonical); err != nil {
+		return fmt.Errorf("seal matching acquisition: inspect catalog mode: %w", err)
+	}
+	phases := "'artist_catalog_page','catalog_ready'"
+	revisionFilter := ""
+	if canonical {
+		phases = "'artist_card_lookup','artist_catalog_page','artist_release_headers'"
+		revisionFilter = " AND revision BETWEEN 1 AND 3"
+	}
 	var rows []struct {
 		ResponseProvenance []byte `bun:"response_provenance"`
 	}
-	if err := tx.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase WHERE run_id=? AND phase IN ('artist_catalog_page','catalog_ready') ORDER BY revision`, runID).Scan(ctx, &rows); err != nil {
+	if err := tx.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase WHERE run_id=? AND phase IN (`+phases+`)`+revisionFilter+` ORDER BY revision`, runID).Scan(ctx, &rows); err != nil {
 		return fmt.Errorf("seal matching acquisition: read accepted catalog keys: %w", err)
 	}
 	accepted := make([]string, 0, len(rows))
@@ -361,6 +445,8 @@ func validateMatchingReleaseHydration(ctx context.Context, tx bun.Tx, runID uuid
 	}
 	var manifest struct {
 		ReleaseIDs []string `json:"release_ids"`
+		Mode       string   `json:"canonical_mode"`
+		Ranked     []string `json:"ranked_release_ids"`
 	}
 	var output struct {
 		Lookups []struct {
@@ -369,7 +455,14 @@ func validateMatchingReleaseHydration(ctx context.Context, tx bun.Tx, runID uuid
 			CacheKey  string    `json:"cache_key"`
 		} `json:"lookups"`
 	}
-	if json.Unmarshal(phase.Input, &manifest) != nil || json.Unmarshal(phase.Output, &output) != nil || len(manifest.ReleaseIDs) != len(releaseIDs) || len(output.Lookups) != len(releaseIDs) || len(suppliedKeys) != len(releaseIDs) || len(suppliedDigests) != len(releaseIDs) {
+	if json.Unmarshal(phase.Input, &manifest) != nil || json.Unmarshal(phase.Output, &output) != nil {
+		return fmt.Errorf("seal matching acquisition: hydration manifest is invalid")
+	}
+	if manifest.Mode == "canonical_artist_v1" {
+		manifest.ReleaseIDs = append([]string(nil), manifest.Ranked...)
+		sort.Strings(manifest.ReleaseIDs)
+	}
+	if len(manifest.ReleaseIDs) != len(releaseIDs) || len(output.Lookups) != len(releaseIDs) || len(suppliedKeys) != len(releaseIDs) || len(suppliedDigests) != len(releaseIDs) {
 		return fmt.Errorf("seal matching acquisition: hydration manifest is incomplete")
 	}
 	for i, id := range releaseIDs {
@@ -419,7 +512,128 @@ func containsString(values []string, target string) bool {
 	return false
 }
 
+func matchingCanonicalArtistCatalogManifest(ctx context.Context, tx bun.Tx, runID uuid.UUID) ([32]byte, map[string]struct{}, error) {
+	var phases []MatchingAcquisitionPhase
+	if err := tx.NewRaw(`SELECT revision, phase, input, output, response_provenance FROM matching_acquisition_phase WHERE run_id=? AND revision BETWEEN 1 AND 4 ORDER BY revision`, runID).Scan(ctx, &phases); err != nil {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: read canonical catalog: %w", err)
+	}
+	if len(phases) != 4 || phases[0].Phase != "artist_card_lookup" || phases[1].Phase != "artist_catalog_page" ||
+		phases[2].Phase != "artist_release_headers" || phases[3].Phase != MatchingAcquisitionReleaseHydration {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog sequence is invalid")
+	}
+	receipts := make([]*MatchingArtistResponse, 3)
+	provenances := make([]matchingAcquisitionResponseProvenance, 3)
+	for i := range phases {
+		if phases[i].Revision != int64(i+1) {
+			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog revision is invalid")
+		}
+		if i == 3 {
+			break
+		}
+		var provenance []matchingAcquisitionResponseProvenance
+		if json.Unmarshal(phases[i].ResponseProvenance, &provenance) != nil || len(provenance) != 1 {
+			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog provenance is invalid")
+		}
+		receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance[0])
+		if err != nil {
+			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog receipt changed: %w", err)
+		}
+		receipts[i], provenances[i] = receipt, provenance[0]
+	}
+	if receipts[0].Kind != "provider_artist_search" || receipts[1].Kind != "provider_artist_lookup" ||
+		receipts[2].Kind != "provider_artist_release_browse" || receipts[1].Canonical == nil ||
+		!responseIsTopArtist(receipts[0].Payload, phases[0].Output) ||
+		!matchingJSONEqual(phases[2].Input, phases[1].Output) {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog receipt chain is invalid")
+	}
+	var intentBytes []byte
+	var intent MatchingAcquisitionIntent
+	if err := tx.NewRaw(`SELECT intent FROM matching_acquisition WHERE run_id=?`, runID).Scan(ctx, &intentBytes); err != nil ||
+		json.Unmarshal(intentBytes, &intent) != nil || len(intent.InitialProviderInputs) != 1 ||
+		intent.InitialProviderInputs[0].Kind != "provider_artist_search" ||
+		intent.InitialProviderInputs[0].OperationID != provenances[0].RequestID ||
+		intent.InitialProviderInputs[0].CacheKey != provenances[0].CacheKey {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical search is not owned by intent")
+	}
+	type cursor struct {
+		Mode       string                          `json:"canonical_mode"`
+		Artist     string                          `json:"artist_mbid"`
+		ArtistRef  MatchingCanonicalEntityRef      `json:"artist_ref"`
+		DiscRef    MatchingCanonicalDiscographyRef `json:"discography_ref"`
+		NextID     uuid.UUID                       `json:"next_request_id"`
+		NextKey    string                          `json:"next_cache_key"`
+		CatalogID  uuid.UUID                       `json:"catalog_request_id"`
+		CatalogKey string                          `json:"catalog_cache_key"`
+	}
+	var first, second, header cursor
+	var snapshot ArtistDiscographySnapshot
+	var proof struct {
+		Mode string                         `json:"canonical_mode"`
+		Deps *MatchingCanonicalDependencies `json:"canonical_dependencies"`
+	}
+	if json.Unmarshal(phases[0].Output, &first) != nil || json.Unmarshal(phases[1].Output, &second) != nil ||
+		json.Unmarshal(phases[2].Output, &header) != nil || json.Unmarshal(receipts[2].Payload, &snapshot) != nil ||
+		json.Unmarshal(phases[3].Input, &proof) != nil ||
+		first.Mode != "canonical_artist_v1" || second.Mode != first.Mode || header.Mode != first.Mode || proof.Mode != first.Mode ||
+		!validCanonicalID(first.Artist) || second.Artist != first.Artist || header.Artist != first.Artist ||
+		musicbrainz.ValidateLookupPayload("artist", first.Artist, receipts[1].Payload) != nil ||
+		first.NextID != provenances[1].RequestID || first.NextKey != provenances[1].CacheKey || first.NextKey != "artist-lookup:"+first.Artist ||
+		second.NextID != provenances[2].RequestID || second.NextKey != provenances[2].CacheKey || second.NextKey != "artist-discography:"+first.Artist ||
+		header.CatalogID != provenances[2].RequestID || header.CatalogKey != provenances[2].CacheKey ||
+		second.ArtistRef != header.ArtistRef || len(receipts[1].Canonical.Entities) != 1 || receipts[1].Canonical.Entities[0] != header.ArtistRef ||
+		!validMatchingDiscographySnapshot(snapshot) || snapshot.Key.ProviderSourceID != receipts[1].Canonical.Scope.ProviderSourceID ||
+		snapshot.Key.ConfigurationIdentity != receipts[1].Canonical.Scope.ConfigurationIdentity || snapshot.Key.ArtistMBID != first.Artist ||
+		header.DiscRef.ArtistMBID != first.Artist || header.DiscRef.ContentRevision != snapshot.ContentRevision ||
+		proof.Deps == nil || !canonicalDependenciesValid(*proof.Deps) || proof.Deps.Scope != receipts[1].Canonical.Scope {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog proof is invalid")
+	}
+	ids := make(map[string]struct{}, len(snapshot.ReleaseKeys))
+	for _, id := range snapshot.ReleaseKeys {
+		if !validCanonicalID(id) {
+			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog membership is invalid")
+		}
+		if _, exists := ids[id]; exists {
+			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog membership is duplicated")
+		}
+		ids[id] = struct{}{}
+	}
+	if header.ArtistRef.Kind != "artist" || header.ArtistRef.MBID != first.Artist || header.ArtistRef.Absent ||
+		header.ArtistRef.ContentRevision <= 0 || header.DiscRef.ContentRevision <= 0 ||
+		len(proof.Deps.Discographies) != 1 || proof.Deps.Discographies[0] != header.DiscRef ||
+		len(proof.Deps.Entities) != len(ids)+1 {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog dependencies are incomplete")
+	}
+	foundArtist := false
+	for _, ref := range proof.Deps.Entities {
+		if ref == header.ArtistRef {
+			foundArtist = true
+			continue
+		}
+		if ref.Kind != "release" || ref.Absent {
+			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical header dependency is invalid")
+		}
+		if _, ok := ids[ref.MBID]; !ok {
+			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical header is outside catalog")
+		}
+	}
+	if !foundArtist {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical artist dependency is missing")
+	}
+	encoded, err := json.Marshal(phases)
+	if err != nil {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: encode canonical catalog: %w", err)
+	}
+	return sha256.Sum256(encoded), ids, nil
+}
+
 func matchingAcquisitionCatalogManifest(ctx context.Context, tx bun.Tx, runID uuid.UUID) ([32]byte, map[string]struct{}, error) {
+	var canonical bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_acquisition_phase WHERE run_id=? AND phase='artist_release_headers' AND output->>'canonical_mode'='canonical_artist_v1')`, runID).Scan(ctx, &canonical); err != nil {
+		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: inspect catalog mode: %w", err)
+	}
+	if canonical {
+		return matchingCanonicalArtistCatalogManifest(ctx, tx, runID)
+	}
 	var phases []MatchingAcquisitionPhase
 	if err := tx.NewRaw(`SELECT revision, phase, input, output, response_provenance FROM matching_acquisition_phase WHERE run_id=? AND phase IN ('artist_catalog_page', 'catalog_ready') ORDER BY revision`, runID).Scan(ctx, &phases); err != nil {
 		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: read catalog phases: %w", err)

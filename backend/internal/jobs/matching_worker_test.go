@@ -127,6 +127,12 @@ func TestMatchingWorkerNotClaimedDoesNotConsume(t *testing.T) {
 
 type pendingAcquisitionTestRepository struct{}
 
+type matchingV2WorkerTestRepository struct{ *matchingWorkerTestRepository }
+
+func (*matchingV2WorkerTestRepository) GetMatchingRunFence(context.Context, uuid.UUID) (persistence.MatchingRunFenceSnapshot, bool, error) {
+	return persistence.MatchingRunFenceSnapshot{Version: 2}, true, nil
+}
+
 func (pendingAcquisitionTestRepository) GetMatchingAcquisition(context.Context, uuid.UUID) (persistence.MatchingAcquisitionSnapshot, bool, error) {
 	return persistence.MatchingAcquisitionSnapshot{}, false, nil
 }
@@ -141,7 +147,7 @@ func (pendingAcquisitionTestRepository) ParkMatchingAcquisitionForDelivery(conte
 
 func TestMatchingWorkerConsumesPendingDeliveryBeforeAcquisition(t *testing.T) {
 	op := matchingWorkerTestOperation()
-	repo := &matchingWorkerTestRepository{operation: op, outcome: persistence.MatchingDeliveryClaimed, consume: true}
+	repo := &matchingV2WorkerTestRepository{&matchingWorkerTestRepository{operation: op, outcome: persistence.MatchingDeliveryClaimed, consume: true}}
 	worker := NewMatchingEvaluationWorker(repo, &service.MatchingEvaluationService{}, service.NewOperations(&matchingOperationTestRepository{op: op})).
 		WithAcquisition(service.NewMatchingAcquisitionService(pendingAcquisitionTestRepository{}, nil, nil))
 	job := &river.Job[service.MatchingEvaluationOperationArgs]{JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1}, Args: service.MatchingEvaluationOperationArgs{OperationID: op.ID}}
@@ -168,9 +174,8 @@ func TestMatchingWorkerBusySnoozesWithoutConsuming(t *testing.T) {
 	}
 }
 
-func TestMatchingWorkerFailsUnsupportedPolicyBeforeEvaluation(t *testing.T) {
+func TestMatchingWorkerRejectsLegacyPlanBeforeEvaluation(t *testing.T) {
 	op := matchingWorkerTestOperation()
-	op.InputSnapshot = []byte(`{"schema_version":1,"plan":{"schema_version":2,"targets":[{"group_id":"00000000-0000-4000-8000-000000000001","revision":"r1"}],"policy_version":"matching-go-v1","evaluation_query_scope":{"group_ids":["00000000-0000-4000-8000-000000000001"]}}}`)
 	repo := &matchingWorkerTestRepository{operation: op, outcome: persistence.MatchingDeliveryClaimed}
 	worker := NewMatchingEvaluationWorker(repo, &service.MatchingEvaluationService{}, service.NewOperations(&matchingOperationTestRepository{op: op}))
 	job := &river.Job[service.MatchingEvaluationOperationArgs]{JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1}, Args: service.MatchingEvaluationOperationArgs{OperationID: op.ID}}
@@ -178,6 +183,6 @@ func TestMatchingWorkerFailsUnsupportedPolicyBeforeEvaluation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if repo.failCalls != 1 || repo.consumeCalls != 0 {
-		t.Fatalf("fail=%d consume=%d; unsupported policy must fail before consuming/evaluating", repo.failCalls, repo.consumeCalls)
+		t.Fatalf("fail=%d consume=%d; legacy plan must fail before consuming/evaluating", repo.failCalls, repo.consumeCalls)
 	}
 }

@@ -32,6 +32,17 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 		fixture.candidate(fixture.memberA, .95), fixture.candidate(fixture.memberB, .95),
 	})
 	evaluation.Groups[0].Evidence = matchingApplyEvidence(t, fixture, fixture.trackID)
+	keys := make([]persistence.MatchingCanonicalKey, 0, len(fixture.releaseKeys))
+	for _, key := range fixture.releaseKeys {
+		keys = append(keys, persistence.MatchingCanonicalKey{Kind: "release", MBID: key})
+	}
+	canonical, err := persistence.NewProviderCacheRepository(db).ReadCanonicalMatchingData(ctx, persistence.MatchingCanonicalScope{
+		ProviderSourceID: fixture.source, ConfigurationIdentity: evaluation.Provider.ConfigurationIdentity,
+	}, keys, nil)
+	if err != nil || len(canonical.Missing) != 0 {
+		t.Fatalf("read fixture canonical dependencies: missing=%v err=%v", canonical.Missing, err)
+	}
+	evaluation.Groups[0].CanonicalDependencies = &canonical.Dependencies
 	if err := candidates.Replace(ctx, evaluation); err != nil {
 		t.Fatalf("persist unique matching evaluation: %v", err)
 	}
@@ -129,6 +140,30 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 		t.Fatalf("preview manual confirmation: %v", err)
 	}
 	requestID := uuid.New()
+	var linksBeforeStale int
+	if err := db.NewRaw(`SELECT count(*) FROM track_source`).Scan(ctx, &linksBeforeStale); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET canonical_review_stale=true WHERE group_id=?`, fixture.group.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := candidates.PreviewMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("preview of canonical-stale evaluation: %v", err)
+	}
+	if _, err := candidates.ConfirmMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments, preview.PreviewDigest, requestID); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("confirmation of canonical-stale evaluation: %v", err)
+	}
+	var staleReceipts int
+	if err := db.NewRaw(`SELECT count(*) FROM manual_matching_receipt WHERE request_id=?`, requestID).Scan(ctx, &staleReceipts); err != nil || staleReceipts != 0 {
+		t.Fatalf("canonical-stale confirmation wrote %d receipts: %v", staleReceipts, err)
+	}
+	var linksAfterStale int
+	if err := db.NewRaw(`SELECT count(*) FROM track_source`).Scan(ctx, &linksAfterStale); err != nil || linksAfterStale != linksBeforeStale {
+		t.Fatalf("canonical-stale confirmation changed links: before=%d after=%d err=%v", linksBeforeStale, linksAfterStale, err)
+	}
+	if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET canonical_review_stale=false WHERE group_id=?`, fixture.group.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
 	receipt, err := candidates.ConfirmMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments, preview.PreviewDigest, requestID)
 	if err != nil {
 		t.Fatalf("confirm manual assignment: %v", err)
@@ -240,6 +275,9 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if _, err := db.NewRaw(`DELETE FROM track_source WHERE id=?`, replacementSource.TrackSourceID).Exec(ctx); err != nil {
 		t.Fatalf("remove replacement association before stale job delivery: %v", err)
 	}
+	if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET canonical_review_stale=true WHERE group_id=?`, fixture.group.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
 	replayed, err := candidates.ConfirmMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments, preview.PreviewDigest, requestID)
 	if err != nil || !slices.Equal(replayed.ConfirmedSources, receipt.ConfirmedSources) {
 		t.Fatalf("replay after unlink = %+v, err=%v; want the original receipt", replayed, err)
@@ -252,16 +290,16 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	}
 	worker := jobs.NewMatchingApplyWorker(setup, service.NewOperations(setup))
 	job := &river.Job[persistence.MatchingApplyOperationArgs]{JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1}, Args: persistence.MatchingApplyOperationArgs{OperationID: operationID}}
-	if err := worker.Work(ctx, job); err != nil {
-		t.Fatalf("deliver old matching apply job: %v", err)
+	if err := worker.Work(ctx, job); err == nil {
+		t.Fatal("unmarked old matching apply job was accepted")
 	}
 	completed, err := setup.GetOperation(ctx, operationID)
-	if err != nil || completed.State != "succeeded" || completed.Stage != "review_required" {
-		t.Fatalf("old apply operation = %+v, err=%v; want succeeded/review_required", completed, err)
+	if err != nil || completed.State != "queued" || completed.Stage != "queued" {
+		t.Fatalf("old apply operation = %+v, err=%v; want unchanged queued operation", completed, err)
 	}
-	var receiptOutcome string
-	if err := db.NewRaw(`SELECT outcome FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?`, operationID, fixture.group.ID).Scan(ctx, &receiptOutcome); err != nil || receiptOutcome != "review_required" {
-		t.Fatalf("apply receipt outcome=%q err=%v, want review_required", receiptOutcome, err)
+	var applyReceipts int
+	if err := db.NewRaw(`SELECT count(*) FROM matching_apply_receipt WHERE apply_operation_id=?`, operationID).Scan(ctx, &applyReceipts); err != nil || applyReceipts != 0 {
+		t.Fatalf("apply receipts=%d err=%v, want none", applyReceipts, err)
 	}
 	var linksAfter int
 	if err := db.NewRaw(`SELECT count(*) FROM track_source WHERE media_variant_id=?`, sourceID).Scan(ctx, &linksAfter); err != nil || linksAfter != 0 {
@@ -272,12 +310,8 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	}
 
 	job.Attempt = 2
-	if err := worker.Work(ctx, job); err != nil {
-		t.Fatalf("redeliver completed old apply job: %v", err)
-	}
-	var replayOutcome string
-	if err := db.NewRaw(`SELECT outcome FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?`, operationID, fixture.group.ID).Scan(ctx, &replayOutcome); err != nil || replayOutcome != receiptOutcome {
-		t.Fatalf("replayed receipt outcome=%q err=%v, want stable %q", replayOutcome, err, receiptOutcome)
+	if err := worker.Work(ctx, job); err == nil {
+		t.Fatal("redelivered unmarked apply job was accepted")
 	}
 	if replayCounts := matchingApplyPersistedCounts(t, ctx, db, fixture.provider); replayCounts != beforeCounts {
 		t.Fatalf("redelivered apply changed materialized counts: before=%+v after=%+v", beforeCounts, replayCounts)

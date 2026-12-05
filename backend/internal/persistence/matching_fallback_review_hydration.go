@@ -12,6 +12,48 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// validateCanonicalFallbackReviewUniverse verifies that the terminal calculation
+// already owns one usable receipt for every accepted release.
+func validateCanonicalFallbackReviewUniverse(terminal MatchingFallbackCalculationContext) error {
+	shortlist, err := canonicalFallbackCalculationShortlist(terminal, terminal.AcceptedShortlist.RankedReleaseIDs)
+	if err != nil {
+		return err
+	}
+	if !equalStringSlices(shortlist.ReleaseIDs, terminal.AcceptedShortlist.ReleaseIDs) ||
+		shortlist.SearchReceiptDigest != terminal.AcceptedShortlist.SearchReceiptDigest ||
+		len(terminal.Lookups) != len(terminal.LookupReceipts) {
+		return fmt.Errorf("canonical review shortlist or receipt set differs from universe")
+	}
+	scope := MatchingFallbackProviderSource{
+		ID: terminal.RunSourceID, ProviderID: terminal.RunProviderID,
+		Endpoint: terminal.RunEndpoint, ConfigurationIdentity: terminal.RunConfiguration,
+	}
+	receipts := make(map[uuid.UUID]MatchingFallbackLookupReceipt, len(terminal.LookupReceipts))
+	for _, receipt := range terminal.LookupReceipts {
+		if receipt.RequestID == uuid.Nil {
+			return fmt.Errorf("canonical review receipt has no request identity")
+		}
+		if _, exists := receipts[receipt.RequestID]; exists {
+			return fmt.Errorf("canonical review receipt is repeated")
+		}
+		receipts[receipt.RequestID] = receipt
+	}
+	for _, lookup := range terminal.Lookups {
+		receipt, ok := receipts[lookup.RequestID]
+		if !ok || receipt.RunID != terminal.RunID || receipt.StageIndex != terminal.StageIndex ||
+			receipt.CacheKey != lookup.CacheKey || receipt.ProviderSourceID != scope.ID ||
+			receipt.ConfigurationIdentity != scope.ConfigurationIdentity ||
+			!matchingJSONEqual(lookup.Input, receipt.RequestInput) {
+			return fmt.Errorf("canonical review receipt differs from registered lookup")
+		}
+		if _, _, err := DecodeFallbackLayoutLookup(receipt, scope, lookup.ReleaseID); err != nil {
+			return fmt.Errorf("decode canonical review lookup: %w", err)
+		}
+		delete(receipts, lookup.RequestID)
+	}
+	return nil
+}
+
 // loadFallbackReviewHydration reads the registered review-only hydration pass
 // for one terminal fallback calculation. It binds the exact phase revision and
 // terminal calculation identity, then proves that every registered lookup is

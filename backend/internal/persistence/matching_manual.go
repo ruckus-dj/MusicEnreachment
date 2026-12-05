@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -195,6 +196,9 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 		if result.PreviewDigest != previewDigest {
 			return ErrIncomingMatchConflict
 		}
+		if err := requireMusicBrainzCanonicalWitness(ctx, tx, state.fence.ProviderID, state.header.CanonicalDependencies); err != nil {
+			return err
+		}
 		var touchedTrackIDs []uuid.UUID
 		state.touchedTrackIDs = &touchedTrackIDs
 		var confirmedLinks []manualConfirmedLink
@@ -264,7 +268,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 		return result, state, err
 	}
 	var err error
-	err = tx.NewRaw(`SELECT group_id,evaluation_revision,evaluation_evidence,group_revision,groups_revision,grouping_epoch,policy_version,provider_id,provider_source_id,provider_configuration_identity,provider_namespace,provider_endpoint,cache_key,cache_revision,provider_snapshot_revision,provider_fences,evaluated_at,matching_authority_mode,matching_authority_revision,fence_version,target_run_id,target_capture,target_capture_digest,frozen_authority_version,frozen_run_id,frozen_wait_revision,frozen_seal_digest FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &state.header)
+	err = tx.NewRaw(`SELECT group_id,evaluation_revision,evaluation_evidence,group_revision,groups_revision,grouping_epoch,policy_version,provider_id,provider_source_id,provider_configuration_identity,provider_namespace,provider_endpoint,cache_key,cache_revision,provider_snapshot_revision,provider_fences,evaluated_at,matching_authority_mode,matching_authority_revision,fence_version,target_run_id,target_capture,target_capture_digest,frozen_authority_version,frozen_run_id,frozen_wait_revision,frozen_seal_digest,canonical_dependencies,canonical_review_stale FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &state.header)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, state, ErrIncomingMatchConflict
 	}
@@ -286,7 +290,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	if state.fence.ProviderID != state.header.ProviderID || state.fence.ProviderSourceID != state.header.ProviderSourceID || state.fence.ConfigurationIdentity != state.header.ProviderConfigurationIdentity || state.fence.Namespace != state.header.ProviderNamespace || state.fence.Endpoint != state.header.ProviderEndpoint || state.fence.CacheKey != state.header.CacheKey || !equalOptionalString(state.fence.CacheRevision, state.header.CacheRevision) || state.fence.AcceptedProjectionRevision != state.header.ProviderSnapshotRevision {
 		return result, state, ErrIncomingMatchConflict
 	}
-	group := IncomingMatchGroupEvaluation{GroupID: groupID, GroupRevision: state.header.GroupRevision, Evidence: state.header.EvaluationEvidence}
+	group := IncomingMatchGroupEvaluation{GroupID: groupID, GroupRevision: state.header.GroupRevision, Evidence: state.header.EvaluationEvidence, CanonicalDependencies: state.header.CanonicalDependencies}
 	if err := tx.NewRaw(`SELECT file_member_id,work_id,source_sha256 FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &group.Members); err != nil {
 		return result, state, err
 	}
@@ -322,16 +326,13 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 		return result, state, ErrIncomingMatchConflict
 	}
 	if err := lockAndValidateMatchProvider(ctx, tx, evaluation); err != nil {
+		if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
+			return result, state, fmt.Errorf("manual matching: canonical evidence changed: %w", ErrIncomingMatchConflict)
+		}
 		return result, state, err
 	}
-	if locking {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "incoming-match-evaluation:"+groupID.String()); err != nil {
-			return result, state, err
-		}
-		var revision string
-		if err := tx.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &revision); err != nil || revision != expectedRevision {
-			return result, state, ErrIncomingMatchConflict
-		}
+	if err := lockManualCanonicalHeader(ctx, tx, groupID, expectedRevision, &state.header); err != nil {
+		return result, state, err
 	}
 	selectedKey := manualProviderReleaseKey(ctx, tx, state.fence.ProviderID, releaseID)
 	keyIndex := sort.SearchStrings(state.fence.ReleaseKeys, selectedKey)
@@ -586,14 +587,11 @@ func (repository *IncomingMatchCandidateRepository) previewFrozenMatchingManualT
 		(seal.GroupAuthority.Mode == "automatic" && (authority.Mode == "automatic" && authority.Revision != seal.GroupAuthority.Revision || authority.Mode == "manual" && authority.Revision <= seal.GroupAuthority.Revision)) {
 		return result, state, ErrIncomingMatchConflict
 	}
-	if locking {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "incoming-match-evaluation:"+groupID.String()); err != nil {
-			return result, state, err
-		}
-		var revision string
-		if err := tx.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &revision); err != nil || revision != expectedRevision {
-			return result, state, ErrIncomingMatchConflict
-		}
+	if err := lockManualCanonicalHeader(ctx, tx, groupID, expectedRevision, &state.header); err != nil {
+		return result, state, err
+	}
+	if !frozenMatchingCanonicalWitnessMatches(state.header.CanonicalDependencies, seal) {
+		return result, state, ErrIncomingMatchConflict
 	}
 	state.fence = IncomingMatchProviderFence{ProviderID: seal.ProviderID, ProviderSourceID: seal.SourceID, ConfigurationIdentity: seal.SourceConfiguration}
 	state.seal, state.context = &seal, &contextSnapshot
@@ -679,6 +677,27 @@ func (repository *IncomingMatchCandidateRepository) previewFrozenMatchingManualT
 	result.PreviewDigest = hex.EncodeToString(sum[:])
 	result.LocalReleaseID = state.localReleaseIDOrNil()
 	return result, state, nil
+}
+
+// Previews also lock the evaluation, so the returned digest and confirmation
+// are both based on a current canonical witness.
+func lockManualCanonicalHeader(ctx context.Context, tx bun.Tx, groupID uuid.UUID, expectedRevision string, header *IncomingMatchEvaluationHeader) error {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "incoming-match-evaluation:"+groupID.String()); err != nil {
+		return err
+	}
+	var locked IncomingMatchEvaluationHeader
+	err := tx.NewRaw(`SELECT evaluation_revision,provider_source_id,provider_configuration_identity,canonical_dependencies,canonical_review_stale FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &locked)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && locked.EvaluationRevision != expectedRevision {
+		return ErrIncomingMatchConflict
+	}
+	if err != nil {
+		return fmt.Errorf("manual matching: read locked evaluation: %w", err)
+	}
+	if !reflect.DeepEqual(header.CanonicalDependencies, locked.CanonicalDependencies) {
+		return ErrIncomingMatchConflict
+	}
+	header.CanonicalDependencies, header.CanonicalReviewStale = locked.CanonicalDependencies, locked.CanonicalReviewStale
+	return validateMatchingApplyCanonicalTx(ctx, tx, locked)
 }
 
 // currentManualMemberLocationIDs resolves the current inventory locations for

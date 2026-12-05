@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -23,6 +24,12 @@ type matchingRunFenceReader interface {
 
 type matchingArtistSnapshotReader interface {
 	GetAcceptedArtistMatchingSnapshot(context.Context, uuid.UUID, []string, []string) (persistence.ProviderMatchingSnapshot, error)
+}
+
+// The canonical variant authenticates the same run-owned receipts, but returns
+// the selected graph and its canonical dependencies from one snapshot.
+type matchingCanonicalArtistSnapshotReader interface {
+	GetCanonicalAcceptedArtistMatchingSnapshot(context.Context, uuid.UUID, []string, []string) (persistence.ProviderMatchingSnapshot, error)
 }
 
 type matchingSealedProviderSnapshot func(context.Context, []string, []string) (persistence.ProviderMatchingSnapshot, error)
@@ -71,8 +78,19 @@ func (evaluator *MatchingEvaluationService) prepareSealedForRun(ctx context.Cont
 				current.ObservedProjection = &observed
 				return current, nil
 			}
+			if input.CanonicalDependencies != nil {
+				canonical, ok := reader.(matchingCanonicalArtistSnapshotReader)
+				if !ok {
+					return persistence.ProviderMatchingSnapshot{}, fmt.Errorf("canonical accepted artist matching snapshot reader is unavailable")
+				}
+				return canonical.GetCanonicalAcceptedArtistMatchingSnapshot(ctx, runID, releases, responseKeys)
+			}
 			return accepted.GetAcceptedArtistMatchingSnapshot(ctx, runID, releases, responseKeys)
 		}
+	}
+	if refreshReview {
+		// Review refresh owns its independently recomputed canonical fence.
+		input.CanonicalDependencies = nil
 	}
 	prepared, err := evaluator.prepareSealed(ctx, input, &fence, provider, reviewThreshold)
 	if err != nil {
@@ -207,6 +225,14 @@ func (evaluator *MatchingEvaluationService) prepareSealed(ctx context.Context, i
 	if err != nil {
 		return prepared, err
 	}
+	if input.CanonicalDependencies != nil {
+		if fence == nil || len(fence.LayoutTarget) == 0 {
+			return prepared, persistence.ErrMatchingCanonicalDependenciesStale
+		}
+		if err := validateSealedCanonicalGraph(*input.CanonicalDependencies, providerSnapshot); err != nil {
+			return prepared, err
+		}
+	}
 	// Discovery responses are validated against the run's immutable receipts,
 	// not against mutable provider-cache revisions. Only lookup dependencies
 	// remain in the publication fence for accepted artist snapshots.
@@ -250,6 +276,11 @@ func (evaluator *MatchingEvaluationService) prepareSealed(ctx context.Context, i
 			return prepared, ErrMatchingEvaluationDeferred
 		}
 	}
+	if input.CanonicalDependencies != nil {
+		if err := attachSealedCanonicalDependencies(results, *input.CanonicalDependencies); err != nil {
+			return prepared, err
+		}
+	}
 	combined, err := combineMatchingGroupResults(results, providerSnapshot, releaseKeys, evidenceKeys)
 	if err != nil {
 		return prepared, err
@@ -262,6 +293,52 @@ func (evaluator *MatchingEvaluationService) prepareSealed(ctx context.Context, i
 	}
 	prepared.Results, prepared.evaluation = results, combined
 	return prepared, nil
+}
+
+func attachSealedCanonicalDependencies(results []MatchingGroupEvaluationResult, sealed persistence.MatchingCanonicalDependencies) error {
+	if len(results) != 1 || len(results[0].Result.Groups) != 1 {
+		return persistence.ErrMatchingCanonicalDependenciesStale
+	}
+	deps := sealed
+	deps.Entities = slices.Clone(sealed.Entities)
+	deps.Discographies = slices.Clone(sealed.Discographies)
+	results[0].Result.Groups[0].CanonicalDependencies = &deps
+	return nil
+}
+
+func validateSealedCanonicalGraph(sealed persistence.MatchingCanonicalDependencies, snapshot persistence.ProviderMatchingSnapshot) error {
+	if snapshot.CanonicalDependencies == nil ||
+		snapshot.Source.ID != sealed.Scope.ProviderSourceID ||
+		snapshot.Source.ConfigurationIdentity != sealed.Scope.ConfigurationIdentity {
+		return persistence.ErrMatchingCanonicalDependenciesStale
+	}
+	refs := make(map[persistence.MatchingCanonicalKey]persistence.MatchingCanonicalEntityRef)
+	for _, ref := range snapshot.CanonicalDependencies.Entities {
+		refs[persistence.MatchingCanonicalKey{Kind: ref.Kind, MBID: ref.MBID}] = ref
+	}
+	for _, release := range snapshot.Releases {
+		ref, ok := refs[persistence.MatchingCanonicalKey{Kind: "release", MBID: release.ProviderKey}]
+		if !ok || ref.Absent {
+			return persistence.ErrMatchingCanonicalDependenciesStale
+		}
+		for _, track := range release.Tracks {
+			if _, ok := refs[persistence.MatchingCanonicalKey{Kind: "recording", MBID: track.RecordingProviderKey}]; !ok {
+				return persistence.ErrMatchingCanonicalDependenciesStale
+			}
+		}
+	}
+	normalized, err := persistence.MergeMatchingCanonicalDependencies(sealed)
+	if err != nil {
+		return err
+	}
+	merged, err := persistence.MergeMatchingCanonicalDependencies(sealed, *snapshot.CanonicalDependencies)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(normalized, merged) {
+		return persistence.ErrMatchingCanonicalDependenciesStale
+	}
+	return nil
 }
 
 func targetFenceVersion(fence *persistence.MatchingRunFenceSnapshot) int {

@@ -43,6 +43,8 @@ type MatchingFallbackCalculationContext struct {
 	// AcceptedShortlist retains the full accepted search universe and the
 	// ranked hydration subset bound to SearchReceipt.
 	AcceptedShortlist MatchingAcceptedShortlist
+	CanonicalUniverse *MatchingFallbackUniverse `json:",omitempty"`
+	CanonicalData     *MatchingCanonicalData    `json:",omitempty"`
 	LookupReceipts    []MatchingFallbackLookupReceipt
 	RunSourceID       uuid.UUID
 	RunProviderID     uuid.UUID
@@ -301,6 +303,8 @@ func loadMatchingFallbackCalculationContext(
 	}
 
 	var phaseOut struct {
+		CanonicalMode           string                                `json:"canonical_mode"`
+		SearchManifest          json.RawMessage                       `json:"search_manifest"`
 		StageIndex              int                                   `json:"stage_index"`
 		SearchRequestID         uuid.UUID                             `json:"search_request_id"`
 		OriginHydrationRevision int64                                 `json:"origin_hydration_revision"`
@@ -363,22 +367,80 @@ func loadMatchingFallbackCalculationContext(
 		len(hydrationInput.ReleaseIDs) != len(hydrationOutput.Lookups) {
 		return result, false, fmt.Errorf("load fallback calculation context: registered hydration manifest is invalid")
 	}
-	shortlistKeys := make([]string, 0, len(hydrationInput.AcceptedShortlist.RankedReleaseIDs))
-	shortlistKeys = append(shortlistKeys, hydrationInput.AcceptedShortlist.RankedReleaseIDs...)
-	sort.Strings(shortlistKeys)
-	if hydrationInput.AcceptedShortlist.ValidateFallbackSearch(searchOperation.Kind, *searchReceipt) != nil ||
-		!equalStringSlices(shortlistKeys, hydrationInput.ReleaseIDs) {
-		return result, false, fmt.Errorf("load fallback calculation context: accepted shortlist differs from registered search")
+	_, err = validateCanonicalFallbackSearchProof(hydration, searchOperation.Kind, *searchReceipt, len(hydrationOutput.Lookups))
+	if err != nil {
+		return result, false, fmt.Errorf("load fallback calculation context: %w", err)
+	}
+	var universe *MatchingFallbackUniverse
+	var canonicalData *MatchingCanonicalData
+	{
+		var manifest MatchingFallbackUniverse
+		if json.Unmarshal(hydrationInput.SearchManifest, &manifest) != nil ||
+			phaseOut.CanonicalMode != MatchingCanonicalFallbackMode ||
+			!matchingJSONEqual(phase.Input, hydration.Input) ||
+			(len(phaseOut.SearchManifest) != 0 && !matchingJSONEqual(phaseOut.SearchManifest, hydrationInput.SearchManifest)) {
+			return result, false, fmt.Errorf("load fallback calculation context: canonical applicability manifest differs")
+		}
+		universe = &manifest
+		data := MatchingCanonicalData{
+			Dependencies: MatchingCanonicalDependencies{SchemaVersion: MatchingCanonicalDependenciesSchemaVersion, Scope: MatchingCanonicalScope{ProviderSourceID: run.SourceID, ConfigurationIdentity: run.Configuration}, Entities: []MatchingCanonicalEntityRef{}, Discographies: []MatchingCanonicalDiscographyRef{}},
+			Entities:     []MatchingCanonicalEntity{}, Discographies: []ArtistDiscographySnapshot{}, Missing: []MatchingCanonicalKey{}, MissingDiscographies: []string{},
+		}
+		if len(manifest.ReleaseIDs) > 0 {
+			var rows []struct {
+				ProviderKey     string `bun:"provider_key"`
+				Name            string `bun:"name"`
+				Fields          []byte `bun:"fields"`
+				Evidence        []byte `bun:"field_evidence"`
+				Complete        bool   `bun:"complete"`
+				ContentRevision int64  `bun:"content_revision"`
+			}
+			if err := database.NewRaw(`SELECT provider_key,name,fields,field_evidence,complete,content_revision FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key IN (?) AND content_revision>0`, run.SourceID, bun.List(manifest.ReleaseIDs)).Scan(ctx, &rows); err != nil {
+				return result, false, fmt.Errorf("load fallback calculation context: read canonical releases: %w", err)
+			}
+			byID := make(map[string]MatchingCanonicalEntity, len(rows))
+			for _, row := range rows {
+				fields, usable, err := canonicalMatchingDirectFields("release", row.Name, row.Fields, row.Evidence, row.Complete)
+				if err != nil {
+					return result, false, fmt.Errorf("load fallback calculation context: canonical release: %w", err)
+				}
+				if usable {
+					byID[row.ProviderKey] = MatchingCanonicalEntity{Ref: MatchingCanonicalEntityRef{Kind: "release", MBID: row.ProviderKey, ContentRevision: row.ContentRevision}, Name: row.Name, Fields: fields}
+				}
+			}
+			for _, id := range manifest.ReleaseIDs {
+				entity, ok := byID[id]
+				if !ok {
+					return result, false, fmt.Errorf("load fallback calculation context: canonical release %s is unavailable", id)
+				}
+				data.Entities = append(data.Entities, entity)
+				data.Dependencies.Entities = append(data.Dependencies.Entities, entity.Ref)
+			}
+		}
+		canonicalData = &data
 	}
 	if hydration.Phase == MatchingAcquisitionFallbackHydration && hydration.Revision >= revision {
 		return result, false, fmt.Errorf("load fallback calculation context: applicability phase is detached from its registered hydration")
 	}
 	lookups := make([]MatchingFallbackCalculationLookupAuthority, 0, len(hydrationOutput.Lookups))
 	receipts := make([]MatchingFallbackLookupReceipt, 0, len(hydrationOutput.Lookups))
+	{
+		var count int
+		if err := database.NewRaw(`SELECT count(*) FROM matching_fallback_request_registration
+			WHERE run_id=? AND stage_index=? AND role='lookup'`, runID, phaseIn.StageIndex).Scan(ctx, &count); err != nil {
+			return result, false, fmt.Errorf("load fallback calculation context: count registered lookups: %w", err)
+		}
+		if count != len(hydrationOutput.Lookups) {
+			return result, false, fmt.Errorf("load fallback calculation context: registered lookup set differs")
+		}
+	}
+	seenRequests := make(map[uuid.UUID]bool, len(hydrationOutput.Lookups))
 	for index, descriptor := range hydrationOutput.Lookups {
-		if descriptor.ReleaseID != hydrationInput.ReleaseIDs[index] || descriptor.RequestID == uuid.Nil || descriptor.CacheKey != "release-lookup:"+descriptor.ReleaseID {
+		if descriptor.ReleaseID != hydrationInput.ReleaseIDs[index] || descriptor.RequestID == uuid.Nil || descriptor.CacheKey != "release-lookup:"+descriptor.ReleaseID ||
+			seenRequests[descriptor.RequestID] {
 			return result, false, fmt.Errorf("load fallback calculation context: registered lookup descriptor is invalid")
 		}
+		seenRequests[descriptor.RequestID] = true
 		var child struct {
 			Kind          string          `bun:"kind"`
 			SourceID      uuid.UUID       `bun:"provider_source_id"`
@@ -419,7 +481,7 @@ func loadMatchingFallbackCalculationContext(
 	result = MatchingFallbackCalculationContext{RunID: runID, AcquisitionRevision: revision, StageIndex: phaseIn.StageIndex, Intent: intent, Target: targetFence,
 		PhaseInput: append(json.RawMessage(nil), hydration.Input...), PhaseOutput: append(json.RawMessage(nil), hydration.Output...),
 		PhaseProvenance: append(json.RawMessage(nil), phase.ResponseProvenance...), SearchReceipt: *searchReceipt,
-		AcceptedShortlist: hydrationInput.AcceptedShortlist, LookupReceipts: receipts,
+		AcceptedShortlist: hydrationInput.AcceptedShortlist, CanonicalUniverse: universe, CanonicalData: canonicalData, LookupReceipts: receipts,
 		RunSourceID: run.SourceID, RunProviderID: run.ProviderID, RunEndpoint: run.Endpoint, RunConfiguration: run.Configuration,
 		SearchKind: searchOperation.Kind, SearchCacheKey: searchOperation.CacheKey, SearchInput: append(json.RawMessage(nil), searchOperation.Input...), Lookups: lookups}
 	return result, true, nil

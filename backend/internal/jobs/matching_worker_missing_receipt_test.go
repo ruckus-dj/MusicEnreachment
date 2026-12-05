@@ -28,6 +28,13 @@ func (r *missingReceiptRepository) GetMatchingAcquisition(context.Context, uuid.
 	return r.snapshot, true, nil
 }
 
+func (r *missingReceiptRepository) GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error) {
+	if r.snapshot.Intent.SchemaVersion == 3 {
+		return persistence.MatchingCanonicalFallbackMode, true, nil
+	}
+	return "canonical_artist_v1", true, nil
+}
+
 func (r *missingReceiptRepository) GetMatchingRunFence(context.Context, uuid.UUID) (persistence.MatchingRunFenceSnapshot, bool, error) {
 	return persistence.MatchingRunFenceSnapshot{Version: 2, GroupID: uuid.New(), LayoutTarget: json.RawMessage(`{}`)}, true, nil
 }
@@ -96,9 +103,13 @@ func TestMatchingWorkerMissingReceiptReplansWithoutRetryingTransientErrors(t *te
 				phase = "fallback_search"
 				request.Kind = "provider_release_search"
 			}
+			output := json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`)
+			if tc.version == 3 {
+				output = json.RawMessage(`{"canonical_mode":"canonical_fallback_v1"}`)
+			}
 			repo := &missingReceiptRepository{
 				matchingWorkerTestRepository: &matchingWorkerTestRepository{operation: op, outcome: persistence.MatchingDeliveryClaimed},
-				snapshot: persistence.MatchingAcquisitionSnapshot{Phase: phase, Input: json.RawMessage(`{}`), Output: json.RawMessage(`{}`),
+				snapshot: persistence.MatchingAcquisitionSnapshot{Phase: phase, Input: json.RawMessage(`{}`), Output: output,
 					Intent: persistence.MatchingAcquisitionIntent{SchemaVersion: tc.version, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{request}}},
 				artist: tc.artist, fallback: tc.fallback, readErr: tc.readErr,
 			}

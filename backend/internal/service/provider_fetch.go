@@ -128,6 +128,12 @@ func (service *ProviderFetchService) PrepareOperation(ctx context.Context, kind,
 	intent := providerFetchIntent{SchemaVersion: 1}
 	var key string
 	switch kind {
+	case "artist_lookup":
+		intent.MBID = strings.ToLower(strings.TrimSpace(queryOrMBID))
+		if !validProviderMBID(intent.MBID) || offset != 0 || limit != 0 {
+			return nil, fmt.Errorf("invalid MusicBrainz artist id")
+		}
+		key = "artist-lookup:" + intent.MBID
 	case "release_lookup":
 		intent.MBID = strings.ToLower(strings.TrimSpace(queryOrMBID))
 		if !validProviderMBID(intent.MBID) {
@@ -493,7 +499,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 		}
 		return operations.SucceedForProviderDelivery(ctx, operation, epoch, stage)
 	}
-	artistResponseKind := operation.Kind == "provider_artist_search" ||
+	artistResponseKind := operation.Kind == "provider_artist_lookup" || operation.Kind == "provider_artist_search" ||
 		operation.Kind == "provider_artist_release_browse" || operation.Kind == "provider_release_lookup"
 	artistDelivery := persistence.ProviderDeliveryFence{
 		OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch,
@@ -574,6 +580,12 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 				cacheUsable = musicbrainz.ValidateLookupPayload("recording", intent.MBID, response.Payload) == nil
 			case "provider_artist_lookup":
 				cacheUsable = musicbrainz.ValidateLookupPayload("artist", intent.MBID, response.Payload) == nil
+				if cacheUsable {
+					cacheUsable, err = service.cache.HasAcceptedArtistCard(ctx, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, intent.MBID, response.Payload)
+					if err != nil {
+						return service.failProviderOperation(ctx, operations, operation, epoch, err)
+					}
+				}
 			}
 		}
 		if cacheUsable {
@@ -632,6 +644,15 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	var revision string
 	var graph persistence.ProviderGraph
 	switch operation.Kind {
+	case "provider_artist_lookup":
+		result, fetchErr := provider.LookupArtist(ctx, intent.MBID)
+		err = fetchErr
+		if err == nil {
+			payload = result.Raw
+			if err = musicbrainz.ValidateLookupPayload("artist", intent.MBID, payload); err == nil {
+				graph, err = NormalizeMusicBrainzArtistLookup(result)
+			}
+		}
 	case "provider_release_lookup":
 		result, fetchErr := provider.LookupRelease(ctx, intent.MBID)
 		err = fetchErr

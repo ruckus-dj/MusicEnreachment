@@ -27,6 +27,11 @@ func SerializeFrozenFallbackEvaluation(prepared PreparedFrozenFallbackEvaluation
 	if hex.EncodeToString(targetDigest[:]) != a.TargetCaptureDigest {
 		return persistence.FrozenMatchingPublication{}, fmt.Errorf("frozen matching publication: target capture digest does not match authority")
 	}
+	if a.CanonicalDependencies != nil {
+		if _, err := persistence.MergeMatchingCanonicalDependencies(*a.CanonicalDependencies); err != nil {
+			return persistence.FrozenMatchingPublication{}, fmt.Errorf("frozen matching publication: invalid canonical dependencies: %w", err)
+		}
+	}
 	releases := persistence.FrozenMatchingReviewReleases(prepared.Releases)
 	evaluation, err := persistence.BuildFrozenMatchingLayoutEvaluation(prepared.LayoutDecision, releases)
 	if err != nil {
@@ -63,7 +68,8 @@ func SerializeFrozenFallbackEvaluation(prepared PreparedFrozenFallbackEvaluation
 			RunEndpoint: a.RunEndpoint, RunConfiguration: a.RunConfiguration, CalculationStageIndex: a.CalculationStageIndex,
 			FullEvaluationContext: a.FullEvaluationContext, GroupID: inventory.Group.ID, GroupRevision: inventory.Group.Revision, GroupAuthority: a.GroupAuthority,
 		},
-		Evaluation: evaluation,
+		Evaluation:            evaluation,
+		CanonicalDependencies: copyFallbackCanonicalDependencies(a.CanonicalDependencies),
 		Inventory: persistence.FrozenMatchingReviewInventory{
 			GroupID: inventory.Group.ID, GroupRevision: inventory.Group.Revision, Members: members, Releases: releases,
 			CapturedMetadata: inventory.CapturedMetadata, Captures: inventory.Captures,

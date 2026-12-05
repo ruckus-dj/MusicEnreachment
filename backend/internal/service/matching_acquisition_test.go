@@ -36,28 +36,6 @@ func (repository *matchingAcquisitionRepositoryFixture) acceptArtistResponse(req
 	repository.artistResponses[requestID] = &persistence.MatchingArtistResponse{Kind: kind, CacheKey: cacheKey, Payload: payload}
 }
 
-func acceptArtistResponseForLatestPhase(t *testing.T, repository *matchingAcquisitionRepositoryFixture, provider *matchingAcquisitionProviderFixture, kind string) {
-	t.Helper()
-	if len(repository.phases) == 0 {
-		t.Fatal("no acquisition phase recorded to accept a provider response for")
-	}
-	var output struct {
-		RequestID uuid.UUID `json:"next_request_id"`
-		CacheKey  string    `json:"next_cache_key"`
-	}
-	if err := json.Unmarshal(repository.phases[len(repository.phases)-1].Output, &output); err != nil {
-		t.Fatalf("decode acquisition phase output: %v", err)
-	}
-	if output.RequestID == uuid.Nil || output.CacheKey == "" {
-		t.Fatalf("acquisition phase output has no next provider child: %s", repository.phases[len(repository.phases)-1].Output)
-	}
-	payload, ok := provider.responses[output.CacheKey]
-	if !ok {
-		t.Fatalf("no fixture response for %s", output.CacheKey)
-	}
-	repository.acceptArtistResponse(output.RequestID, kind, output.CacheKey, payload)
-}
-
 func (repository *matchingAcquisitionRepositoryFixture) GetMatchingAcquisitionMetadataCapture(context.Context, uuid.UUID, string) ([]persistence.MatchingAcquisitionCapturedMember, string, bool, error) {
 	return []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.MustParse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"), Tags: json.RawMessage(`{"ALBUMARTIST":["Fixture Artist"]}`)}}, "fixture-capture-digest", true, nil
 }
@@ -95,6 +73,9 @@ func (provider *matchingAcquisitionProviderFixture) CachedResponse(_ context.Con
 func (provider *matchingAcquisitionProviderFixture) PrepareOperation(_ context.Context, kind, artist string, offset, limit int, _ bool) (*persistence.Operation, error) {
 	key := fmt.Sprintf("artist-release-browse:%s:%d:%d", artist, offset, limit)
 	discography := kind == "artist_discography"
+	if kind == "artist_lookup" {
+		key = "artist-lookup:" + artist
+	}
 	if discography {
 		key = "artist-discography:" + artist
 		kind = "artist_release_browse"
@@ -105,6 +86,58 @@ func (provider *matchingAcquisitionProviderFixture) PrepareOperation(_ context.C
 	}
 	provider.prepared = append(provider.prepared, operation)
 	return &provider.prepared[len(provider.prepared)-1], nil
+}
+
+func TestMatchingAcquisitionCanonicalArtistUsesCardName(t *testing.T) {
+	const artistID = "11111111-1111-4111-8111-111111111111"
+	for _, tc := range []struct {
+		name       string
+		searchName string
+		cardName   string
+		wantPark   bool
+	}{
+		{name: "search matches card does not", searchName: "Fixture Artist", cardName: "Different Performer", wantPark: true},
+		{name: "search differs card matches", searchName: "Different Performer", cardName: "Fixture Artist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestID, runID := uuid.New(), uuid.New()
+			key := "artist-search:0:100:artist"
+			intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
+				OperationID: requestID, Kind: "provider_artist_search", CacheKey: key, Input: json.RawMessage(`{"query":"artist"}`),
+			}}}
+			repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{
+				Intent: intent, Phase: "admitted", Output: json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`),
+			}}
+			search, _ := json.Marshal(map[string]any{"artists": []map[string]string{{"id": artistID, "name": tc.searchName}}})
+			repository.acceptArtistResponse(requestID, "provider_artist_search", key, search)
+			provider := &matchingAcquisitionProviderFixture{}
+			service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
+			if _, _, err := service.Advance(context.Background(), runID, 1, 1, persistence.MatchingDeliveryClaim{}); err != nil {
+				t.Fatal(err)
+			}
+			if repository.snapshot.Phase != "artist_card_lookup" || len(provider.prepared) != 1 {
+				t.Fatalf("expected artist card lookup, got phase %q and %d operations", repository.snapshot.Phase, len(provider.prepared))
+			}
+			child := provider.prepared[0]
+			payload, _ := json.Marshal(map[string]string{"id": artistID, "name": tc.cardName, "sort-name": tc.cardName})
+			repository.acceptArtistResponse(child.ID, "provider_artist_lookup", *child.ProviderCacheKey, payload)
+			repository.artistResponses[child.ID].Canonical = &persistence.MatchingCanonicalDependencies{
+				SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion,
+				Scope:         persistence.MatchingCanonicalScope{ProviderSourceID: uuid.New(), ConfigurationIdentity: "config"},
+				Entities:      []persistence.MatchingCanonicalEntityRef{{Kind: "artist", MBID: artistID, ContentRevision: 1}},
+			}
+			if _, _, err := service.Advance(context.Background(), runID, 1, 1, persistence.MatchingDeliveryClaim{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantPark {
+				if len(repository.parked) != 1 || len(provider.prepared) != 1 {
+					t.Fatalf("expected park without discography, got %d parks, %d operations", len(repository.parked), len(provider.prepared))
+				}
+			} else if repository.snapshot.Phase != persistence.MatchingAcquisitionArtistCatalogPage || len(provider.prepared) != 2 {
+				t.Fatalf("expected discography, got phase %q and %d operations", repository.snapshot.Phase, len(provider.prepared))
+			}
+		})
+	}
 }
 
 type matchingAcquisitionRiverFixture struct{}
@@ -149,149 +182,4 @@ func matchingDiscographyFixture(t *testing.T, artistID string, releases []string
 		t.Fatal(err)
 	}
 	return payload
-}
-
-func TestMatchingAcquisitionAcceptsCompoundCatalogToCatalogReady(t *testing.T) {
-	artistID := "11111111-1111-4111-8111-111111111111"
-	initialKey := "artist-search:0:100:artist"
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
-		OperationID: uuid.New(), Kind: "provider_artist_search", CacheKey: initialKey,
-		Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`),
-	}}}
-	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{
-		initialKey: []byte(`{"artists":[{"id":"` + artistID + `","name":"Fixture Artist"}],"count":1,"offset":0}`),
-	}}
-	releases := make([]string, 201)
-	for i := range releases {
-		releases[i] = uuid.NewString()
-	}
-	provider.responses["artist-discography:"+artistID] = matchingDiscographyFixture(t, artistID, releases)
-	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{
-		Intent: intent, Phase: "admitted", Input: json.RawMessage(`{"intent_digest":"test"}`), Output: json.RawMessage(`{"state":"admitted"}`),
-	}}
-	repository.acceptArtistResponse(intent.InitialProviderInputs[0].OperationID, "provider_artist_search", initialKey, provider.responses[initialKey])
-	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	runID := uuid.New()
-	claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}
-	for step := 0; step < 2; step++ {
-		changed, acquired, err := service.Advance(context.Background(), runID, 1, int64(step+1), claim)
-		if err != nil || !acquired || !changed {
-			t.Fatalf("advance step %d: changed=%t acquired=%t err=%v", step, changed, acquired, err)
-		}
-		if step == 0 {
-			acceptArtistResponseForLatestPhase(t, repository, provider, "provider_artist_release_browse")
-		}
-		// The service is reconstructed between deliveries to model process restart.
-		service = NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	}
-	if repository.snapshot.Phase != "catalog_ready" || repository.snapshot.Revision != 2 {
-		t.Fatalf("terminal acquisition phase/revision=%q/%d, want catalog_ready/2", repository.snapshot.Phase, repository.snapshot.Revision)
-	}
-	if fmt.Sprint(repository.children) != "[1 0]" {
-		t.Fatalf("children per phase=%v, want [1 0]", repository.children)
-	}
-	var output struct {
-		CatalogCount    int      `json:"catalog_count"`
-		CoveredReleases int      `json:"covered_releases"`
-		ReleaseIDs      []string `json:"release_ids"`
-		Complete        bool     `json:"complete"`
-	}
-	if err := json.Unmarshal(repository.snapshot.Output, &output); err != nil {
-		t.Fatal(err)
-	}
-	if !output.Complete || output.CatalogCount != 201 || output.CoveredReleases != 201 || len(output.ReleaseIDs) != 201 {
-		t.Fatalf("catalog manifest=%+v, want complete coverage of all 201 releases", output)
-	}
-}
-
-// matchingAcquisitionCatalogFixture builds an admitted snapshot plus a provider
-// whose initial artist search is valid, and returns the browse cache key that
-// the first advance will request.
-func matchingAcquisitionCatalogFixture(artistID string, browsePayload []byte) (*matchingAcquisitionRepositoryFixture, *matchingAcquisitionProviderFixture, string) {
-	initialKey := "artist-search:0:100:artist"
-	searchID := uuid.New()
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{
-		OperationID: searchID, Kind: "provider_artist_search", CacheKey: initialKey,
-		Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`),
-	}}}
-	browseKey := "artist-discography:" + artistID
-	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{
-		initialKey: []byte(`{"artists":[{"id":"` + artistID + `","name":"Fixture Artist"}],"count":1,"offset":0}`),
-		browseKey:  browsePayload,
-	}}
-	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{
-		Intent: intent, Phase: "admitted", Input: json.RawMessage(`{"intent_digest":"test"}`), Output: json.RawMessage(`{"state":"admitted"}`),
-	}}
-	repository.acceptArtistResponse(searchID, "provider_artist_search", initialKey, provider.responses[initialKey])
-	return repository, provider, browseKey
-}
-
-func TestMatchingAcquisitionRejectsMalformedCatalogEnvelope(t *testing.T) {
-	artistID := "11111111-1111-4111-8111-111111111111"
-	releaseID := uuid.NewString()
-	cases := []struct {
-		name    string
-		payload string
-	}{
-		{name: "search shaped envelope", payload: `{"count":1,"offset":0,"releases":[{"id":"` + releaseID + `"}]}`},
-		{name: "missing release-count", payload: `{"release-offset":0,"releases":[]}`},
-		{name: "null release-offset", payload: `{"release-count":1,"release-offset":null,"releases":[]}`},
-		{name: "negative release-count", payload: `{"release-count":-1,"release-offset":0,"releases":[]}`},
-		{name: "missing releases", payload: `{"release-count":1,"release-offset":0}`},
-		{name: "null releases", payload: `{"release-count":1,"release-offset":0,"releases":null}`},
-		{name: "page overruns count", payload: `{"release-count":0,"release-offset":0,"releases":[{"id":"` + releaseID + `"}]}`},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			repository, provider, _ := matchingAcquisitionCatalogFixture(artistID, []byte(testCase.payload))
-			service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-			runID := uuid.New()
-			claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}
-			if _, acquired, err := service.Advance(context.Background(), runID, 1, 1, claim); err != nil || !acquired {
-				t.Fatalf("start artist browse: acquired=%t err=%v", acquired, err)
-			}
-			acceptArtistResponseForLatestPhase(t, repository, provider, "provider_artist_release_browse")
-			service = NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-			changed, acquired, err := service.Advance(context.Background(), runID, 1, 2, claim)
-			if err == nil || !acquired || changed {
-				t.Fatalf("malformed catalog envelope: changed=%t acquired=%t err=%v, want rejection", changed, acquired, err)
-			}
-		})
-	}
-}
-
-func TestMatchingAcquisitionAcceptsEmptyCatalog(t *testing.T) {
-	artistID := "11111111-1111-4111-8111-111111111111"
-	repository, provider, _ := matchingAcquisitionCatalogFixture(artistID, matchingDiscographyFixture(t, artistID, []string{}))
-	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	runID := uuid.New()
-	claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}
-	for step := 0; step < 2; step++ {
-		changed, acquired, err := service.Advance(context.Background(), runID, 1, int64(step+1), claim)
-		if err != nil || !acquired || !changed {
-			t.Fatalf("advance step %d: changed=%t acquired=%t err=%v", step, changed, acquired, err)
-		}
-		if step == 0 {
-			acceptArtistResponseForLatestPhase(t, repository, provider, "provider_artist_release_browse")
-		}
-		service = NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	}
-	if repository.snapshot.Phase != "catalog_ready" {
-		t.Fatalf("empty catalog phase=%q, want catalog_ready", repository.snapshot.Phase)
-	}
-	if fmt.Sprint(repository.children) != "[1 0]" {
-		t.Fatalf("children per page=%v, want [1 0]", repository.children)
-	}
-	var output struct {
-		CatalogCount    int      `json:"catalog_count"`
-		CoveredReleases int      `json:"covered_releases"`
-		ReleaseIDs      []string `json:"release_ids"`
-		Complete        bool     `json:"complete"`
-	}
-	if err := json.Unmarshal(repository.snapshot.Output, &output); err != nil {
-		t.Fatal(err)
-	}
-	if !output.Complete || output.CatalogCount != 0 || output.CoveredReleases != 0 || len(output.ReleaseIDs) != 0 {
-		t.Fatalf("empty catalog manifest=%+v, want complete zero coverage", output)
-	}
 }

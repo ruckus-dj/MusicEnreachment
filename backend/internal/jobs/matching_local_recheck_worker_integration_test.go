@@ -135,12 +135,18 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 				return
 			case localRecheckProviderIncomplete:
 				w.Header().Set("Content-Type", "application/json")
-				if strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist" {
+				switch strings.TrimSuffix(r.URL.Path, "/") {
+				case "/ws/2/artist":
 					_, _ = fmt.Fprintf(w, `{"count":1,"offset":0,"created":"2026-01-01T00:00:00Z","artists":[{"id":%q,"name":"Fixture Artist"}]}`, artistMBID)
-				} else {
+				case "/ws/2/artist/" + artistMBID:
+					_, _ = fmt.Fprintf(w, `{"id":%q,"name":"Fixture Artist","sort-name":"Fixture Artist","genres":[],"relations":[]}`, artistMBID)
+				case "/ws/2/release":
 					// Duplicate released identities are accepted by the transport
 					// projection but cannot support a layout recheck.
 					_, _ = fmt.Fprintf(w, `{"release-count":2,"release-offset":0,"releases":[{"id":%q,"title":"Fixture Album"},{"id":%q,"title":"Fixture Album"}]}`, releaseMBID, releaseMBID)
+				default:
+					t.Errorf("unexpected MusicBrainz request: %s", r.URL)
+					http.NotFound(w, r)
 				}
 				return
 			case localRecheckProviderBlocked, localRecheckProviderRetarget:
@@ -152,6 +158,8 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		switch strings.TrimSuffix(r.URL.Path, "/") {
 		case "/ws/2/artist":
 			_, _ = fmt.Fprintf(w, `{"count":1,"offset":0,"created":"2026-01-01T00:00:00Z","artists":[{"id":%q,"name":"Fixture Artist"}]}`, artistMBID)
+		case "/ws/2/artist/" + artistMBID:
+			_, _ = fmt.Fprintf(w, `{"id":%q,"name":"Fixture Artist","sort-name":"Fixture Artist","genres":[],"relations":[]}`, artistMBID)
 		case "/ws/2/release":
 			_, _ = fmt.Fprintf(w, `{"release-count":1,"release-offset":0,"releases":[{"id":%q,"title":"Fixture Album"}]}`, releaseMBID)
 		case "/ws/2/release/" + releaseMBID:

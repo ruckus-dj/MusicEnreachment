@@ -437,8 +437,11 @@ func (repository *ProviderCacheRepository) GetCurrentCachedResponse(ctx context.
 			return fmt.Errorf("get current cached provider response: source configuration changed")
 		}
 		result := new(ProviderCachedResponse)
+		// The artwork companion is a projection of accepted source relations,
+		// not a separately accepted wire response.
 		err := tx.NewRaw(`SELECT provider_source_id, provider_id, cache_key, payload, fetched_at, revision, generation, fetch_order
-			FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`, sourceID, cacheKey).Scan(ctx, result)
+			FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?
+			AND (accepted_generation IS NOT NULL OR cache_key LIKE 'release-url-lookup-v1:%')`, sourceID, cacheKey).Scan(ctx, result)
 		if err == sql.ErrNoRows {
 			return nil
 		}
@@ -589,7 +592,14 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 		if exists {
 			return nil
 		}
-		snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, identity, []string{selectedMBID.String()}, []string{expected.CacheKey}, false)
+		var acceptedGeneration bool
+		if err := tx.NewRaw(`SELECT accepted_generation IS NOT NULL FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`, source.ID, expected.CacheKey).Scan(ctx, &acceptedGeneration); err != nil {
+			return fmt.Errorf("capture manual lookup cache reuse: read accepted generation: %w", err)
+		}
+		if !acceptedGeneration {
+			return fmt.Errorf("capture manual lookup cache reuse: accepted response changed")
+		}
+		snapshot, err := readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, identity, []string{selectedMBID.String()}, []string{expected.CacheKey}, false)
 		if err != nil {
 			return fmt.Errorf("capture manual lookup cache reuse: read accepted projection: %w", err)
 		}
@@ -603,14 +613,22 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 		if err := validatePregapReuseProjection(ctx, tx, source, expected.CacheKey, current.Payload); err != nil {
 			return fmt.Errorf("capture manual lookup cache reuse: %w", err)
 		}
-		projectionDigest, err := hex.DecodeString(snapshot.AcceptedProjectionRevision)
+		historical, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, identity, []string{selectedMBID.String()}, []string{expected.CacheKey}, false)
+		if err != nil {
+			return fmt.Errorf("capture manual lookup cache reuse: read historical projection: %w", err)
+		}
+		projectionDigest, err := hex.DecodeString(historical.AcceptedProjectionRevision)
 		if err != nil || len(projectionDigest) != sha256.Size {
 			return fmt.Errorf("capture manual lookup cache reuse: accepted projection revision is invalid")
 		}
+		canonical, err := json.Marshal(snapshot.CanonicalDependencies)
+		if err != nil || string(canonical) == "null" {
+			return fmt.Errorf("capture manual lookup cache reuse: canonical dependencies are unavailable")
+		}
 		result, err := tx.NewRaw(`INSERT INTO manual_matching_lookup_seal
-			(request_id,lookup_operation_id,provider_source_id,configuration_identity,cache_key,payload_sha256,cache_revision,projection_sha256)
-			VALUES(?,?,?,?,?,?,NULLIF(?,''),?) ON CONFLICT(request_id) DO NOTHING`, requestID, fence.OperationID, source.ID, identity,
-			expected.CacheKey, payloadDigest[:], optionalStringValue(expected.Revision), projectionDigest).Exec(ctx)
+			(request_id,lookup_operation_id,provider_source_id,configuration_identity,cache_key,payload_sha256,cache_revision,projection_sha256,canonical_dependencies)
+			VALUES(?,?,?,?,?,?,NULLIF(?,''),?,?::jsonb) ON CONFLICT(request_id) DO NOTHING`, requestID, fence.OperationID, source.ID, identity,
+			expected.CacheKey, payloadDigest[:], optionalStringValue(expected.Revision), projectionDigest, string(canonical)).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("capture manual lookup cache reuse: save accepted receipt: %w", err)
 		}
@@ -925,7 +943,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 					return fmt.Errorf("apply successful provider response: verify manual capture: %w", err)
 				}
 				if !exists {
-					projectionSnapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, ticket.ConfigurationIdentity,
+					projectionSnapshot, err := readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, ticket.ConfigurationIdentity,
 						[]string{selectedMBID.String()}, []string{ticket.CacheKey}, false)
 					if err != nil {
 						return fmt.Errorf("apply successful provider response: read accepted manual projection: %w", err)
@@ -940,18 +958,27 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 					if err := validatePregapReuseProjection(ctx, tx, source, ticket.CacheKey, acceptedResponse.Payload); err != nil {
 						return fmt.Errorf("apply successful provider response: validate manual projection: %w", err)
 					}
-					projectionDigest, err := hex.DecodeString(projectionSnapshot.AcceptedProjectionRevision)
+					historical, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, ticket.ConfigurationIdentity,
+						[]string{selectedMBID.String()}, []string{ticket.CacheKey}, false)
+					if err != nil {
+						return fmt.Errorf("apply successful provider response: read historical manual projection: %w", err)
+					}
+					projectionDigest, err := hex.DecodeString(historical.AcceptedProjectionRevision)
 					if err != nil || len(projectionDigest) != sha256.Size {
 						return fmt.Errorf("apply successful provider response: accepted manual projection revision is invalid")
 					}
+					canonical, err := json.Marshal(projectionSnapshot.CanonicalDependencies)
+					if err != nil || string(canonical) == "null" {
+						return fmt.Errorf("apply successful provider response: manual canonical dependencies are unavailable")
+					}
 					if _, err := tx.NewRaw(`INSERT INTO manual_matching_lookup_seal
-					(request_id,lookup_operation_id,provider_source_id,configuration_identity,cache_key,payload_sha256,cache_revision,projection_sha256)
-					SELECT admission.request_id,admission.lookup_operation_id,?,?,?, ?,NULLIF(?,''),?
+					(request_id,lookup_operation_id,provider_source_id,configuration_identity,cache_key,payload_sha256,cache_revision,projection_sha256,canonical_dependencies)
+					SELECT admission.request_id,admission.lookup_operation_id,?,?,?, ?,NULLIF(?,''),?,?::jsonb
 					FROM manual_matching_admission admission
 					WHERE admission.lookup_operation_id=? AND admission.cache_key=? AND EXISTS (
 						SELECT 1 FROM operation WHERE id=admission.lookup_operation_id AND kind='provider_release_lookup')
 					ON CONFLICT (request_id) DO NOTHING`, ticket.ProviderSourceID, ticket.ConfigurationIdentity, ticket.CacheKey,
-						payloadDigest[:], response.Revision, projectionDigest, response.Delivery.OperationID, ticket.CacheKey).Exec(ctx); err != nil {
+						payloadDigest[:], response.Revision, projectionDigest, string(canonical), response.Delivery.OperationID, ticket.CacheKey).Exec(ctx); err != nil {
 						return fmt.Errorf("apply successful provider response: capture manual lookup response: %w", err)
 					}
 					if _, err := verifyManualLookupCapture(ctx, tx, requestID, response.Delivery.OperationID, ticket.ProviderSourceID,

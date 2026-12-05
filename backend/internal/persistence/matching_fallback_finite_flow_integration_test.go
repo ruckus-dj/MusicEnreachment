@@ -19,6 +19,7 @@ import (
 	"github.com/uptrace/bun"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -36,7 +37,7 @@ type uniquePublicationApplyFixture struct {
 }
 
 func TestExhaustedFallbackHydratesAcceptedEditionsOutsideScoringShortlist(t *testing.T) {
-	testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, true, nil)
+	testAutomaticFallbackFiniteFlowWithDatabase(t, false, false, false, false, nil, nil, nil, nil, false, false, false, true, true, false, true)
 }
 
 func TestFallbackM021SearchReceiptsWithoutReusableRows(t *testing.T) {
@@ -44,6 +45,80 @@ func TestFallbackM021SearchReceiptsWithoutReusableRows(t *testing.T) {
 		func(_ *testing.T, _ context.Context, _ *bun.DB, _ *persistence.SetupManagerRepository, _ *service.MatchingAcquisitionService, _, _ uuid.UUID, _ int64, _ persistence.MatchingDeliveryClaim) {
 		},
 		false)
+}
+
+func TestCanonicalFallbackRealRiverUniverse(t *testing.T) {
+	testAutomaticFallbackFiniteFlowWithDatabase(t, false, false, false, false, nil, nil, nil, nil, false, false, false, true, true)
+}
+
+func TestCanonicalFallbackTerminalNestedEditions(t *testing.T) {
+	testAutomaticFallbackFiniteFlowWithDatabase(t, false, false, false, false, nil, nil, nil, nil, false, false, false, true, true, false, true)
+}
+
+func TestCanonicalFallbackSelectedApplyRejectsDependencyDrift(t *testing.T) {
+	testAutomaticFallbackFiniteFlowWithDatabase(t, false, false, false, false, func(f uniquePublicationApplyFixture) {
+		ctx := f.Context
+		seal, found, err := f.Repository.GetMatchingFallbackAuthoritySeal(ctx, f.ParentOperationID, f.InputSnapshot.Authority.WaitRevision)
+		if err != nil || !found || seal.CanonicalDependencies == nil {
+			t.Fatalf("read canonical seal: found=%v err=%v", found, err)
+		}
+		var before int64
+		for _, ref := range seal.CanonicalDependencies.Entities {
+			if ref.Kind == "release" && ref.MBID == f.InputSnapshot.Selected.ProviderKey {
+				before = ref.ContentRevision
+			}
+		}
+		if before <= 0 {
+			t.Fatal("selected release revision missing from seal")
+		}
+		var indexed int
+		if err := f.Database.NewRaw(`SELECT count(*) FROM incoming_match_canonical_dependency d JOIN incoming_match_evaluation e
+			ON e.group_id=d.group_id AND e.evaluation_revision=d.evaluation_revision
+			WHERE d.group_id=? AND d.provider_source_id=? AND d.configuration_identity=? AND d.entity_kind='release' AND d.provider_key=? AND d.observed_revision=?`,
+			f.InputSnapshot.Authority.GroupID, f.Source.ID, f.Source.ConfigurationIdentity, f.InputSnapshot.Selected.ProviderKey, before).Scan(ctx, &indexed); err != nil || indexed != 1 {
+			t.Fatalf("selected revision not indexed against published evaluation: count=%d revision=%d err=%v", indexed, before, err)
+		}
+		var receiptsBefore []string
+		if err := f.Database.NewRaw(`SELECT encode(payload_sha256,'hex') FROM matching_fallback_search_receipt WHERE run_id=? ORDER BY stage_index`, f.ParentOperationID).Scan(ctx, &receiptsBefore); err != nil {
+			t.Fatal(err)
+		}
+		cache := persistence.NewProviderCacheRepository(f.Database)
+		tracks := f.InputSnapshot.Selected.Projection.Tracks
+		if len(tracks) != 2 {
+			t.Fatalf("selected tracks=%d", len(tracks))
+		}
+		payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Changed Album","artist-credit":[],"media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[{"id":%q,"position":1,"number":"1","title":"Track Override Alpha","recording":{"id":%q,"title":"Original Recording Alpha"}},{"id":%q,"position":2,"number":"2","title":"Track Override Beta","recording":{"id":%q,"title":"Original Recording Beta"}}]}]}`, f.InputSnapshot.Selected.ProviderKey, tracks[0].ProviderTrackID, tracks[0].RecordingProviderKey, tracks[1].ProviderTrackID, tracks[1].RecordingProviderKey))
+		graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ticket, err := cache.BeginRefresh(ctx, f.Source.ID, f.InputSnapshot.Selected.Lookup.CacheKey, f.Source.ConfigurationIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := cache.ReadCanonicalMatchingData(ctx, seal.CanonicalDependencies.Scope, []persistence.MatchingCanonicalKey{{Kind: "release", MBID: f.InputSnapshot.Selected.ProviderKey}}, nil)
+		if err != nil || len(data.Dependencies.Entities) != 1 || data.Dependencies.Entities[0].ContentRevision <= before {
+			t.Fatalf("selected canonical revision did not change: before=%d data=%+v err=%v", before, data, err)
+		}
+		runFrozenApplyWorker(t, f, service.NewOperations(f.Repository), true)
+		assertFrozenApplyReceipt(t, f, "review_required")
+		assertNoFrozenApplyMaterialization(t, f, f.InputSnapshot.Selected.Projection)
+		operation, err := f.Repository.GetOperation(ctx, f.ChildOperation.ID)
+		if err != nil || operation == nil || operation.Stage != "review_required" {
+			t.Fatalf("stale apply operation=%+v err=%v", operation, err)
+		}
+		var rawCacheRows int
+		if err := f.Database.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND (cache_key LIKE 'recording-search:%' OR cache_key LIKE 'release-search:%')`, f.Source.ID).Scan(ctx, &rawCacheRows); err != nil || rawCacheRows != 0 {
+			t.Fatalf("raw search cache after apply: count=%d err=%v", rawCacheRows, err)
+		}
+		var receiptsAfter []string
+		if err := f.Database.NewRaw(`SELECT encode(payload_sha256,'hex') FROM matching_fallback_search_receipt WHERE run_id=? ORDER BY stage_index`, f.ParentOperationID).Scan(ctx, &receiptsAfter); err != nil || len(receiptsBefore) != 2 || !slices.Equal(receiptsBefore, receiptsAfter) {
+			t.Fatalf("search receipts changed: before=%v after=%v err=%v", receiptsBefore, receiptsAfter, err)
+		}
+	}, nil, nil, nil, false, true, false, true, true)
 }
 
 func testAutomaticFallbackFiniteFlowWithPublicationCallback(t *testing.T, historicalStageLookup, emptyPlan, exhaustPlan, publishReview bool, afterPublication func(uniquePublicationApplyFixture), publishUnique ...bool) {
@@ -59,6 +134,8 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		t.Parallel()
 	}
 	uniquePublication := len(publishUnique) > 0 && publishUnique[0]
+	canonicalFixture := true
+	nestedTerminalFixture := len(publishUnique) > 5 && publishUnique[5]
 	selectedLayoutFixture := !uniquePublication && !publishReview && hydrationCheck == nil
 	fixture := newAutomaticMatchingTargetFenceFixtureWithDatabase(t, database)
 	ctx, cancel := context.WithTimeout(fixture.ctx, 60*time.Second)
@@ -156,6 +233,8 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	stageZeroPayload := json.RawMessage(`{"created":"2026-10-12T00:00:00Z","count":0,"offset":0,"recordings":[]}`)
 	var searchPayload atomic.Value
 	searchPayload.Store(stageZeroPayload)
+	var canonicalLookupPayload atomic.Value
+	canonicalLookupPayload.Store(json.RawMessage(`{}`))
 	var searchRequests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/recording" || strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/release" {
@@ -167,6 +246,11 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		if uniquePublication && r.URL.Path == "/ws/2/release/"+releaseID {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(uniqueLookupHTTPPayload)
+			return
+		}
+		if canonicalFixture && strings.HasPrefix(r.URL.Path, "/ws/2/release/") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(canonicalLookupPayload.Load().(json.RawMessage))
 			return
 		}
 		t.Logf("unexpected provider request: %s", r.URL)
@@ -284,6 +368,10 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		t.Fatalf("admit automatic fallback run: %v", err)
 	}
 	parentID = admitted.OriginalRunID
+	var admissionMode string
+	if err := fixture.db.NewRaw(`SELECT output->>'canonical_mode' FROM matching_acquisition_phase WHERE run_id=? AND revision=0`, parentID).Scan(ctx, &admissionMode); err != nil || admissionMode != persistence.MatchingCanonicalFallbackMode {
+		t.Fatalf("initial fallback canonical mode=%q err=%v", admissionMode, err)
+	}
 	if stageZeroOperation == nil {
 		t.Fatal("nonempty fallback plan did not register stage zero")
 	}
@@ -311,7 +399,6 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	if searchRequests.Load() != 1 || sharedRows != 0 || libraryRows != 0 {
 		t.Fatalf("stage-zero ownership: HTTP requests=%d shared rows=%d library rows=%d", searchRequests.Load(), sharedRows, libraryRows)
 	}
-
 	claimWake := func() (int64, persistence.MatchingDeliveryClaim) {
 		t.Helper()
 		var wakeID int64
@@ -336,6 +423,26 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	}
 	wakeID, claim := claimWake()
 	advance(wakeID, claim)
+	if canonicalFixture {
+		snapshot, exists, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)
+		if err != nil || !exists {
+			t.Fatalf("read canonical stage-zero proof: exists=%v err=%v", exists, err)
+		}
+		var proof struct {
+			ReleaseIDs []string                             `json:"release_ids"`
+			Manifest   persistence.MatchingFallbackUniverse `json:"search_manifest"`
+		}
+		if err := json.Unmarshal(snapshot.Input, &proof); err != nil {
+			t.Fatalf("decode canonical stage-zero input: %v", err)
+		}
+		if err := persistence.ValidateMatchingFallbackUniverse(proof.Manifest, *stageZeroReceipt); err != nil || len(proof.ReleaseIDs) != 0 {
+			t.Fatalf("canonical empty stage-zero universe is not receipt-bound: phase=%s input=%s err=%v", snapshot.Phase, snapshot.Input, err)
+		}
+		again, err := fixture.repository.GetMatchingFallbackSearchReceipt(ctx, parentID, stageZeroID)
+		if err != nil || again == nil || !jsonEqual(again.Payload, stageZeroReceipt.Payload) || again.PayloadSHA256 != stageZeroReceipt.PayloadSHA256 {
+			t.Fatalf("stage-zero search receipt changed across handoff: receipt=%+v err=%v", again, err)
+		}
+	}
 	wakeID, claim = claimWake()
 	advance(wakeID, claim)
 
@@ -373,7 +480,26 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		t.Fatalf("decode stage-one operation input: %v", err)
 	}
 	stageOnePayload := json.RawMessage(fmt.Sprintf(`{"created":"2026-10-12T00:00:00Z","count":1,"offset":0,"releases":[{"id":%q,"title":"Captured Album"}]}`, releaseID))
-	if publishReview {
+	if canonicalFixture {
+		// Release searches are limited to ten top-level hits. A larger edition
+		// universe must instead come from nested recording-search releases.
+		hits := make([]map[string]any, 0, 10)
+		hitCount := 10
+		if uniquePublication {
+			hitCount = 1
+		}
+		for n := 1; n <= hitCount; n++ {
+			hits = append(hits, map[string]any{
+				"id":    fmt.Sprintf("c0000000-0000-4000-8000-%012d", n),
+				"title": "Misleading Search Title", "score": 100 - n,
+			})
+		}
+		stageOnePayload, err = json.Marshal(map[string]any{"created": "2026-10-12T00:00:00Z", "count": hitCount, "offset": 0, "releases": hits})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if publishReview && !canonicalFixture {
 		stageOnePayload = json.RawMessage(`{"created":"2026-10-12T00:00:00Z","count":0,"offset":0,"releases":[]}`)
 	}
 	searchPayload.Store(stageOnePayload)
@@ -392,6 +518,310 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	}
 	wakeID, claim = claimWake()
 	advance(wakeID, claim)
+	if canonicalFixture {
+		snapshot, exists, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)
+		if err != nil || !exists || snapshot.Phase != persistence.MatchingAcquisitionFallbackHydration {
+			t.Fatalf("canonical search did not hand off to hydration: snapshot=%+v exists=%v err=%v", snapshot, exists, err)
+		}
+		var input struct {
+			ReleaseIDs []string                             `json:"release_ids"`
+			Manifest   persistence.MatchingFallbackUniverse `json:"search_manifest"`
+		}
+		var output persistence.MatchingFallbackCanonicalStageOutput
+		if err := json.Unmarshal(snapshot.Input, &input); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(snapshot.Output, &output); err != nil {
+			t.Fatal(err)
+		}
+		expectedHits := 10
+		if uniquePublication {
+			expectedHits = 1
+		}
+		if err := persistence.ValidateMatchingFallbackUniverse(input.Manifest, *stageOneReceipt); err != nil ||
+			output.CanonicalMode != persistence.MatchingCanonicalFallbackMode || len(input.ReleaseIDs) != expectedHits || len(output.Lookups) != expectedHits {
+			t.Fatalf("canonical search lost eligible candidates: input=%s output=%s err=%v", snapshot.Input, snapshot.Output, err)
+		}
+		if len(publishUnique) > 6 && publishUnique[6] {
+			seedFrozenApplyDirectRecordingCredits(t, ctx, cache, source)
+		}
+		for i, lookup := range output.Lookups {
+			want := fmt.Sprintf("c0000000-0000-4000-8000-%012d", i+1)
+			if input.ReleaseIDs[i] != want || lookup.ReleaseID != want || lookup.RequestID == uuid.Nil || lookup.CacheKey != "release-lookup:"+want {
+				t.Fatalf("canonical lookup %d is not bound to complete sorted universe: %+v", i, lookup)
+			}
+			title := "Unrelated Canonical Album"
+			payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":%q,"artist-credit":[],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":%q,"position":1,"title":"Captured Song","number":"1","recording":{"id":%q,"title":"Captured Song"}}]}]}`, want, title, uuid.New(), recordingID))
+			if uniquePublication {
+				payload = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Captured Album","artist-credit":[{"name":"Release Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Release Artist"}}],"media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[{"id":"90000000-0000-4000-8000-0000000000fa","position":1,"number":"1","title":"Track Override Alpha","artist-credit":[{"name":"Track Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Track Artist"}}],"length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000fb","title":"Original Recording Alpha","artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}},{"id":"90000000-0000-4000-8000-0000000000fc","position":2,"number":"2","title":"Track Override Beta","artist-credit":[{"name":"Track Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Track Artist"}}],"length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000fd","title":"Original Recording Beta","artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}}]}]}`, want))
+			}
+			canonicalLookupPayload.Store(payload)
+			graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ticket, err := cache.BeginRefresh(ctx, source.ID, lookup.CacheKey, config.Identity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph}); err != nil {
+				t.Fatal(err)
+			}
+			operation, err := fixture.repository.GetOperation(ctx, lookup.RequestID)
+			if err != nil || operation == nil || operation.RiverJobID == nil {
+				t.Fatalf("read canonical lookup operation: %+v err=%v", operation, err)
+			}
+			if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *operation.RiverJobID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := providerWorker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{JobRow: &rivertype.JobRow{ID: *operation.RiverJobID, Attempt: 1}, Args: service.ProviderFetchOperationArgs{OperationID: lookup.RequestID}}); err != nil {
+				t.Fatalf("hydrate canonical candidate %s: %v", want, err)
+			}
+			operation, err = fixture.repository.GetOperation(ctx, lookup.RequestID)
+			if err != nil || operation == nil || operation.State != "succeeded" {
+				var safeError string
+				if operation != nil && operation.SafeError != nil {
+					safeError = *operation.SafeError
+				}
+				t.Fatalf("canonical candidate %s operation after hydration: %+v safe_error=%q err=%v", want, operation, safeError, err)
+			}
+		}
+		wakeID, claim = claimWake()
+		advance(wakeID, claim)
+		if uniquePublication {
+			var rawCacheRows int
+			if err := fixture.db.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key IN (?,?)`, source.ID, stageZeroKey, *stageOneOperation.ProviderCacheKey).Scan(ctx, &rawCacheRows); err != nil || rawCacheRows != 0 {
+				t.Fatalf("raw search cache rows=%d err=%v", rawCacheRows, err)
+			}
+			current, exists, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)
+			if err != nil || !exists {
+				t.Fatalf("read canonical applicability: exists=%v err=%v", exists, err)
+			}
+			wakeID, claim = claimWake()
+			advance(wakeID, claim)
+			after, _, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)
+			if err != nil || after.Phase != persistence.MatchingAcquisitionFallbackEvaluationSealed {
+				t.Fatalf("canonical selected applicability did not seal: phase=%+v err=%v", after, err)
+			}
+			if current.Phase != persistence.MatchingAcquisitionFallbackApplicability {
+				t.Fatalf("canonical phase before calculation=%s", current.Phase)
+			}
+			assertFallbackUniquePublication(t, ctx, fixture, inserter, parentID, after.Revision-1, afterPublication, true)
+			return
+		}
+		again, err := fixture.repository.GetMatchingFallbackSearchReceipt(ctx, parentID, handoff.RequestID)
+		if err != nil || again == nil || !jsonEqual(again.Payload, stageOneReceipt.Payload) || again.PayloadSHA256 != stageOneReceipt.PayloadSHA256 {
+			t.Fatalf("stage-one search receipt changed across hydration: receipt=%+v err=%v", again, err)
+		}
+		wakeID, claim = claimWake()
+		advance(wakeID, claim)
+		next, exists, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)
+		if err != nil || !exists {
+			t.Fatalf("read post-calculation phase: exists=%v err=%v", exists, err)
+		}
+		if next.Phase != persistence.MatchingAcquisitionFallbackSearch {
+			t.Fatalf("stage one did not continue to final search: %+v", next)
+		}
+		stageOneCalculation, err := fixture.repository.GetMatchingFallbackCalculationReceipt(ctx, parentID, next.Revision-1)
+		if err != nil || stageOneCalculation == nil || stageOneCalculation.LayoutDecision.Status != persistence.MatchingLayoutDecisionNone {
+			t.Fatalf("stage-one candidates did not lose applicability: calculation=%+v err=%v", stageOneCalculation, err)
+		}
+		var finalSearch struct {
+			RequestID uuid.UUID `json:"request_id"`
+		}
+		if err := json.Unmarshal(next.Output, &finalSearch); err != nil || finalSearch.RequestID == uuid.Nil {
+			t.Fatalf("decode final search: output=%s err=%v", next.Output, err)
+		}
+		finalOperation, err := fixture.repository.GetOperation(ctx, finalSearch.RequestID)
+		if err != nil || finalOperation == nil || finalOperation.RiverJobID == nil {
+			t.Fatalf("read final search operation: %+v err=%v", finalOperation, err)
+		}
+		const finalRelease = "c0000000-0000-4000-8000-000000000011"
+		finalIDs := []string{finalRelease}
+		if nestedTerminalFixture {
+			finalIDs = nil
+			for i := 1; i <= 11; i++ {
+				finalIDs = append(finalIDs, fmt.Sprintf("d0000000-0000-4000-8000-%012d", i))
+			}
+		}
+		nestedHits := make([]map[string]string, 0, len(finalIDs))
+		for _, id := range finalIDs {
+			nestedHits = append(nestedHits, map[string]string{"id": id, "title": "Misleading"})
+		}
+		nestedPayload, err := json.Marshal(map[string]any{"created": "2026-10-12T00:00:00Z", "count": 1, "offset": 0,
+			"recordings": []any{map[string]any{"id": recordingID, "title": "Unrelated Song", "releases": nestedHits}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		searchPayload.Store(json.RawMessage(nestedPayload))
+		if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *finalOperation.RiverJobID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := providerWorker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{JobRow: &rivertype.JobRow{ID: *finalOperation.RiverJobID, Attempt: 1}, Args: service.ProviderFetchOperationArgs{OperationID: finalSearch.RequestID}}); err != nil {
+			t.Fatalf("run final search: %v", err)
+		}
+		wakeID, claim = claimWake()
+		advance(wakeID, claim)
+		finalHydration, exists, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)
+		if err != nil || !exists || finalHydration.Phase != persistence.MatchingAcquisitionFallbackHydration {
+			t.Fatalf("final search did not register hydration: %+v err=%v", finalHydration, err)
+		}
+		var finalOutput persistence.MatchingFallbackCanonicalStageOutput
+		if err := json.Unmarshal(finalHydration.Output, &finalOutput); err != nil || len(finalOutput.Lookups) != len(finalIDs) {
+			t.Fatalf("final lookup manifest: %s err=%v", finalHydration.Output, err)
+		}
+		for i, finalLookup := range finalOutput.Lookups {
+			if finalLookup.ReleaseID != finalIDs[i] || finalLookup.CacheKey != "release-lookup:"+finalIDs[i] || finalLookup.RequestID == uuid.Nil {
+				t.Fatalf("final lookup %d is not bound to unique universe: %+v", i, finalLookup)
+			}
+			canonicalLookupPayload.Store(json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Another Unrelated Album","artist-credit":[],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":%q,"position":1,"title":"Unrelated Song","number":"1","recording":{"id":%q,"title":"Unrelated Song"}}]}]}`, finalLookup.ReleaseID, uuid.New(), recordingID)))
+			finalLookupOperation, err := fixture.repository.GetOperation(ctx, finalLookup.RequestID)
+			if err != nil || finalLookupOperation == nil || finalLookupOperation.RiverJobID == nil {
+				t.Fatalf("read final lookup: %+v err=%v", finalLookupOperation, err)
+			}
+			if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *finalLookupOperation.RiverJobID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := providerWorker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{JobRow: &rivertype.JobRow{ID: *finalLookupOperation.RiverJobID, Attempt: 1}, Args: service.ProviderFetchOperationArgs{OperationID: finalLookup.RequestID}}); err != nil {
+				t.Fatalf("run final lookup: %v", err)
+			}
+			finalLookupOperation, err = fixture.repository.GetOperation(ctx, finalLookup.RequestID)
+			if err != nil || finalLookupOperation == nil || finalLookupOperation.State != "succeeded" {
+				t.Fatalf("final lookup failed: %+v err=%v", finalLookupOperation, err)
+			}
+		}
+		wakeID, claim = claimWake()
+		advance(wakeID, claim)
+		applicability, exists, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)
+		if err != nil || !exists || applicability.Phase != persistence.MatchingAcquisitionFallbackApplicability {
+			t.Fatalf("final applicability missing: %+v err=%v", applicability, err)
+		}
+		wakeID, claim = claimWake()
+		advance(wakeID, claim)
+		if nestedTerminalFixture {
+			calculation, err := fixture.repository.GetMatchingFallbackCalculationReceipt(ctx, parentID, applicability.Revision)
+			if err != nil || calculation == nil {
+				t.Fatalf("read final calculation: %+v err=%v", calculation, err)
+			}
+			var proof persistence.MatchingFallbackCalculationContext
+			if err := json.Unmarshal(calculation.Context, &proof); err != nil || proof.CanonicalUniverse == nil ||
+				len(proof.CanonicalUniverse.ReleaseIDs) != 11 || len(proof.AcceptedShortlist.RankedReleaseIDs) != 10 ||
+				len(proof.LookupReceipts) != 11 || len(proof.Lookups) != 11 ||
+				proof.RunSourceID != source.ID || proof.RunProviderID != source.ProviderID || proof.RunConfiguration != config.Identity ||
+				!slices.Equal(proof.CanonicalUniverse.ReleaseIDs, finalIDs) {
+				t.Fatalf("final calculation must rank 10 from 11 hydrated editions: %+v err=%v", proof, err)
+			}
+			seen := map[string]bool{}
+			for _, id := range proof.AcceptedShortlist.RankedReleaseIDs {
+				if seen[id] || !slices.Contains(finalIDs, id) {
+					t.Fatalf("invalid scoring subset: %v", proof.AcceptedShortlist.RankedReleaseIDs)
+				}
+				seen[id] = true
+			}
+			var registered, distinct int
+			if err := fixture.db.NewRaw(`SELECT count(*), count(DISTINCT cache_key) FROM matching_fallback_request_registration WHERE run_id=? AND stage_index=2 AND role='lookup'`, parentID).Scan(ctx, &registered, &distinct); err != nil || registered != 11 || distinct != 11 {
+				t.Fatalf("terminal lookup registrations=%d distinct=%d err=%v", registered, distinct, err)
+			}
+		}
+		final, exists, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)
+		if err != nil || !exists {
+			t.Fatalf("read final phase: exists=%v err=%v", exists, err)
+		}
+		if final.Phase != persistence.MatchingAcquisitionFallbackEvaluationSealed {
+			t.Fatalf("final phase=%s, want sealed", final.Phase)
+		}
+		prepared, exists, err := service.PrepareFrozenFallbackEvaluation(ctx, fixture.repository, parentID, final.Revision-1)
+		if err != nil || !exists {
+			t.Fatalf("prepare frozen canonical review: exists=%v err=%v", exists, err)
+		}
+		deps := prepared.Authority.CanonicalDependencies
+		if prepared.Authority.Disposition != "review_exhausted" || prepared.LayoutDecision == nil ||
+			prepared.LayoutDecision.Status != persistence.MatchingLayoutDecisionNone || len(prepared.Releases) != len(finalIDs) ||
+			deps == nil || deps.Scope.ProviderSourceID != source.ID || deps.Scope.ConfigurationIdentity != config.Identity ||
+			len(deps.Entities) != 11+len(finalIDs) || len(deps.Discographies) != 0 {
+			t.Fatalf("invalid frozen exhausted review: prepared=%+v dependencies=%+v", prepared, deps)
+		}
+		for i, ref := range deps.Entities {
+			if i == 0 {
+				if ref.Kind != "recording" || ref.MBID != recordingID || !ref.Absent || ref.ContentRevision != 0 {
+					t.Fatalf("unexpected optional recording dependency: %+v", ref)
+				}
+				continue
+			}
+			want := fmt.Sprintf("c0000000-0000-4000-8000-%012d", i)
+			if nestedTerminalFixture && i > 10 {
+				want = finalIDs[i-11]
+			}
+			if ref.Kind != "release" || ref.MBID != want || ref.Absent || ref.ContentRevision <= 0 {
+				t.Fatalf("missing prior-stage loser or final-stage release dependency: index=%d ref=%+v", i, ref)
+			}
+		}
+		var wake int64
+		if err := fixture.db.NewRaw(`SELECT current_river_job_id FROM matching_run WHERE id=?`, parentID).Scan(ctx, &wake); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, wake).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := matchingWorker.Work(ctx, &river.Job[service.MatchingEvaluationOperationArgs]{
+			JobRow: &rivertype.JobRow{ID: wake, Attempt: 1},
+			Args:   service.MatchingEvaluationOperationArgs{OperationID: parentID},
+		}); err != nil {
+			t.Fatalf("publish canonical exhausted review: %v", err)
+		}
+		var published, applies int
+		if err := fixture.db.NewRaw(`SELECT
+			(SELECT count(*) FROM incoming_match_evaluation WHERE group_id=?),
+			(SELECT count(*) FROM matching_apply_request WHERE parent_run_id=?)`, groups[0].ID, parentID).Scan(ctx, &published, &applies); err != nil || published != 1 || applies != 0 {
+			operation, _ := fixture.repository.GetOperation(ctx, parentID)
+			t.Fatalf("canonical review publication: evaluations=%d apply requests=%d operation=%+v err=%v", published, applies, operation, err)
+		}
+		if nestedTerminalFixture {
+			var raw []byte
+			if err := fixture.db.NewRaw(`SELECT evaluation_evidence->'review_proposal'->'releases' FROM incoming_match_evaluation WHERE group_id=?`, groups[0].ID).Scan(ctx, &raw); err != nil {
+				t.Fatal(err)
+			}
+			var releases []struct {
+				ProviderKey string `json:"release_id"`
+			}
+			if err := json.Unmarshal(raw, &releases); err != nil || len(releases) != 11 {
+				t.Fatalf("published terminal review releases=%s err=%v", raw, err)
+			}
+			seen := map[string]bool{}
+			for _, release := range releases {
+				if seen[release.ProviderKey] || !slices.Contains(finalIDs, release.ProviderKey) {
+					t.Fatalf("published unexpected or duplicate terminal edition: %+v raw=%s", release, raw)
+				}
+				seen[release.ProviderKey] = true
+			}
+		}
+		var indexCount int
+		if err := fixture.db.NewRaw(`SELECT count(*) FROM incoming_match_canonical_dependency WHERE group_id=?`, groups[0].ID).Scan(ctx, &indexCount); err != nil || indexCount != len(deps.Entities) {
+			t.Fatalf("published dependency index count=%d want=%d err=%v", indexCount, len(deps.Entities), err)
+		}
+		for _, ref := range deps.Entities {
+			var count int
+			var observed any = ref.ContentRevision
+			if ref.Absent {
+				observed = nil
+			}
+			if err := fixture.db.NewRaw(`SELECT count(*) FROM incoming_match_canonical_dependency
+				WHERE group_id=? AND evaluation_revision=(SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=?)
+				AND provider_source_id=? AND configuration_identity=? AND entity_kind=? AND provider_key=? AND observed_revision IS NOT DISTINCT FROM ?`,
+				groups[0].ID, groups[0].ID, source.ID, config.Identity, ref.Kind, ref.MBID, observed).Scan(ctx, &count); err != nil || count != 1 {
+				t.Fatalf("published dependency index missing or changed %+v: count=%d err=%v", ref, count, err)
+			}
+		}
+		var searchCacheRows int
+		if err := fixture.db.NewRaw(`SELECT count(*) FROM provider_response_cache
+			WHERE provider_source_id=? AND cache_key IN (?,?,?)`, source.ID, stageZeroKey, *stageOneOperation.ProviderCacheKey, *finalOperation.ProviderCacheKey).Scan(ctx, &searchCacheRows); err != nil || searchCacheRows != 0 || searchRequests.Load() != 3 {
+			t.Fatalf("raw search cache rows=%d HTTP searches=%d err=%v", searchCacheRows, searchRequests.Load(), err)
+		}
+		if len(publishUnique) > 4 && publishUnique[4] {
+			assertCanonicalFallbackReviewRefresh(t, ctx, fixture.db, fixture.repository, grouping, cache, registry, source, groups[0].ID, parentID, final.Revision-1, &searchRequests)
+		}
+		return
+	}
 
 	if publishReview {
 		next := func() {
@@ -495,32 +925,20 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 			JobRow: &rivertype.JobRow{ID: wake, Attempt: 1},
 			Args:   service.MatchingEvaluationOperationArgs{OperationID: parentID},
 		}); err != nil {
-			t.Fatalf("publish exhausted review: %v", err)
+			t.Fatalf("run historical sealed review delivery: %v", err)
 		}
-		var published, applies int
+		var evaluations, applies, applyOperations int
 		if err := fixture.db.NewRaw(`SELECT
-			(SELECT jsonb_array_length(evaluation_evidence->'review_proposal'->'releases') FROM incoming_match_evaluation WHERE group_id=?),
-			(SELECT count(*) FROM matching_apply_request WHERE parent_run_id=?)`, groups[0].ID, parentID).Scan(ctx, &published, &applies); err != nil ||
-			published != 11 || applies != 0 {
-			operation, _ := fixture.repository.GetOperation(ctx, parentID)
-			t.Fatalf("full review publication: releases=%d apply requests=%d stage=%s err=%v", published, applies, operation.Stage, err)
+			(SELECT count(*) FROM incoming_match_evaluation WHERE group_id=?),
+			(SELECT count(*) FROM matching_apply_request WHERE parent_run_id=?),
+			(SELECT count(*) FROM operation WHERE kind=?)`, groups[0].ID, parentID, persistence.MatchingApplyOperationKind).Scan(ctx, &evaluations, &applies, &applyOperations); err != nil || evaluations != 0 || applies != 0 || applyOperations != 0 {
+			t.Fatalf("historical sealed review created work: evaluations=%d apply requests=%d apply operations=%d err=%v", evaluations, applies, applyOperations, err)
 		}
-		// The test invokes workers directly. Finalize their deliveries as River
-		// would; a queued older wake must not masquerade as an idle review.
-		if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='completed',finalized_at=now()
-			WHERE finalized_at IS NULL AND id IN (SELECT river_job_id FROM matching_delivery WHERE run_id=?)`, parentID).Exec(ctx); err != nil {
-			t.Fatal(err)
+		operation, err := fixture.repository.GetOperation(ctx, parentID)
+		if err != nil || operation == nil || operation.State != "failed" || operation.Stage != "failed" ||
+			operation.SafeError == nil || *operation.SafeError != "The saved matching evidence is unavailable. Matching must be planned again." {
+			t.Fatalf("historical sealed review did not require replanning: operation=%+v err=%v", operation, err)
 		}
-		var requested int64
-		if err := fixture.db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, groups[0].ID).Scan(ctx, &requested); err != nil {
-			t.Fatal(err)
-		}
-		if requested > 0 {
-			if err := persistence.NewSourceInventoryRepository(fixture.db).AcknowledgeCurrentRequest(ctx, groups[0].ID, requested); err != nil {
-				t.Fatal(err)
-			}
-		}
-		assertPublishedFallbackReviewRefresh(t, ctx, fixture.db, fixture.repository, groups[0].ID, parentID)
 		return
 	}
 
@@ -847,11 +1265,25 @@ func assertPublishedFallbackReviewRefresh(t *testing.T, ctx context.Context, db 
 	}
 }
 
-func assertFallbackUniquePublication(t *testing.T, ctx context.Context, fixture automaticTargetFenceFixture, inserter *fallbackHandoffRiverInserter, runID uuid.UUID, waitRevision int64, afterPublication func(uniquePublicationApplyFixture)) {
+func assertFallbackUniquePublication(t *testing.T, ctx context.Context, fixture automaticTargetFenceFixture, inserter *fallbackHandoffRiverInserter, runID uuid.UUID, waitRevision int64, afterPublication func(uniquePublicationApplyFixture), alreadySealed ...bool) {
 	t.Helper()
-	handoff, found, err := fixture.repository.ContinueMatchingFallbackSeal(ctx, inserter, runID, 1, waitRevision)
-	if err != nil || !found {
-		t.Fatalf("continue unique fallback evaluation: handoff=%+v found=%v err=%v", handoff, found, err)
+	var handoff persistence.MatchingFallbackEvaluationHandoff
+	var err error
+	if len(alreadySealed) > 0 && alreadySealed[0] {
+		seal, found, readErr := fixture.repository.GetMatchingFallbackAuthoritySeal(ctx, runID, waitRevision)
+		if readErr != nil || !found {
+			t.Fatalf("read already sealed authority: found=%v err=%v", found, readErr)
+		}
+		handoff = persistence.MatchingFallbackEvaluationHandoff{RunID: runID, WaitRevision: waitRevision, SealDigest: seal.Digest}
+		if err := fixture.db.NewRaw(`SELECT current_river_job_id FROM matching_run WHERE id=?`, runID).Scan(ctx, &handoff.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		var found bool
+		handoff, found, err = fixture.repository.ContinueMatchingFallbackSeal(ctx, inserter, runID, 1, waitRevision)
+		if err != nil || !found {
+			t.Fatalf("continue unique fallback evaluation: handoff=%+v found=%v err=%v", handoff, found, err)
+		}
 	}
 	if _, err := fixture.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, handoff.RiverJobID).Exec(ctx); err != nil {
 		t.Fatalf("make unique continuation wake claimable: %v", err)

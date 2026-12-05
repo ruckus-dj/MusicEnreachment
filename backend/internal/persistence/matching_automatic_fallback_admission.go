@@ -226,6 +226,10 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		}
 		layoutDigest := sha256.Sum256(canonicalLayoutTarget)
 		layoutTargetSHA256 := hex.EncodeToString(layoutDigest[:])
+		canonicalMode := ""
+		if len(plan.Stages) > 0 {
+			canonicalMode = MatchingCanonicalFallbackMode
+		}
 		semantic, err := json.Marshal(struct {
 			Version           int             `json:"version"`
 			Target            string          `json:"target_capture_digest"`
@@ -238,7 +242,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			Endpoint          string          `json:"provider_endpoint"`
 			Configuration     string          `json:"provider_configuration_identity"`
 			RequestGeneration int64           `json:"request_generation,omitempty"`
-		}{3, targetDigest, metadataDigest, layoutTargetSHA256, planBytes, admission.PolicyVersion, admission.Source.ID, admission.Source.ProviderID, admission.Source.Endpoint, admission.Source.ConfigurationIdentity, admission.RequestGeneration})
+			CanonicalMode     string          `json:"canonical_mode,omitempty"`
+		}{3, targetDigest, metadataDigest, layoutTargetSHA256, planBytes, admission.PolicyVersion, admission.Source.ID, admission.Source.ProviderID, admission.Source.Endpoint, admission.Source.ConfigurationIdentity, admission.RequestGeneration, canonicalMode})
 		if err != nil {
 			return err
 		}
@@ -363,10 +368,11 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			stage := plan.Stages[0]
 			stageIndex := 0
 			phaseOutput, err = json.Marshal(struct {
-				State      string                         `json:"state"`
-				StageIndex int                            `json:"stage_index"`
-				Descriptor policy.TypedFallbackQueryStage `json:"descriptor"`
-			}{State: phase, StageIndex: stageIndex, Descriptor: stage})
+				State         string                         `json:"state"`
+				StageIndex    int                            `json:"stage_index"`
+				Descriptor    policy.TypedFallbackQueryStage `json:"descriptor"`
+				CanonicalMode string                         `json:"canonical_mode"`
+			}{State: phase, StageIndex: stageIndex, Descriptor: stage, CanonicalMode: canonicalMode})
 		}
 		if err != nil {
 			return err

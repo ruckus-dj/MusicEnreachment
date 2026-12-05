@@ -70,14 +70,16 @@ func (args MatchingLocalRecheckFetchArgs) providerSource() persistence.Automatic
 // graph is never serialized: canonical lookup keys reconstruct it without HTTP,
 // while run-owned search scores preserve discovery inputs for scoring.
 type MatchingLocalRecheckRetrievalResult struct {
-	Owner        *MatchingLocalRecheckContinuationOwner                `json:"owner,omitempty"`
-	Evidence     []persistence.MatchingProviderLayoutEvidence          `json:"evidence,omitempty"`
-	Shortlist    []string                                              `json:"shortlist,omitempty"`
-	CacheKeys    []string                                              `json:"cache_keys,omitempty"`
-	SearchKeys   map[uuid.UUID]MatchingSearchKeys                      `json:"search_keys,omitempty"`
-	SearchScores map[string]map[string]persistence.MatchingSearchScore `json:"search_scores"`
-	NoResult     bool                                                  `json:"no_result,omitempty"`
-	Reason       string                                                `json:"reason,omitempty"`
+	Owner                        *MatchingLocalRecheckContinuationOwner                `json:"owner,omitempty"`
+	CanonicalDependencies        *persistence.MatchingCanonicalDependencies            `json:"canonical_dependencies,omitempty"`
+	CanonicalScoringDependencies *persistence.MatchingCanonicalDependencies            `json:"canonical_scoring_dependencies,omitempty"`
+	Evidence                     []persistence.MatchingProviderLayoutEvidence          `json:"evidence,omitempty"`
+	Shortlist                    []string                                              `json:"shortlist,omitempty"`
+	CacheKeys                    []string                                              `json:"cache_keys,omitempty"`
+	SearchKeys                   map[uuid.UUID]MatchingSearchKeys                      `json:"search_keys,omitempty"`
+	SearchScores                 map[string]map[string]persistence.MatchingSearchScore `json:"search_scores"`
+	NoResult                     bool                                                  `json:"no_result,omitempty"`
+	Reason                       string                                                `json:"reason,omitempty"`
 }
 
 // MatchingLocalRecheckContinuationOwner binds discovery to the exact target
@@ -391,6 +393,11 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 		// settlement must be able to revalidate that exact evidence later.
 		return service.postpone(ctx, *target, matchingLocalRecheckRetryDelay)
 	}
+	if retrieval.CanonicalDependencies != nil {
+		retrieval.Evidence = append([]persistence.MatchingProviderLayoutEvidence(nil), retrieval.Evidence...)
+		retrieval.Evidence[len(retrieval.Evidence)-1].CanonicalDependencies = retrieval.CanonicalDependencies
+		retrieval.Evidence[len(retrieval.Evidence)-1].CanonicalScoringDependencies = retrieval.CanonicalScoringDependencies
+	}
 	if retrieval.NoResult {
 		return service.retain(ctx, *target, retrieval.Evidence)
 	}
@@ -559,13 +566,15 @@ func (witness MatchingLocalRecheckTargetWitness) matches(target *persistence.Mat
 
 func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrainzRetrieval) MatchingLocalRecheckRetrievalResult {
 	return MatchingLocalRecheckRetrievalResult{
-		Evidence:     retrieval.Evidence,
-		Shortlist:    retrieval.Shortlist,
-		CacheKeys:    retrieval.CacheKeys,
-		SearchKeys:   retrieval.SearchKeys,
-		SearchScores: retrieval.Snapshot.SearchScores,
-		NoResult:     retrieval.NoResult,
-		Reason:       retrieval.Reason,
+		CanonicalDependencies:        retrieval.CanonicalDependencies,
+		CanonicalScoringDependencies: retrieval.CanonicalScoringDependencies,
+		Evidence:                     retrieval.Evidence,
+		Shortlist:                    retrieval.Shortlist,
+		CacheKeys:                    retrieval.CacheKeys,
+		SearchKeys:                   retrieval.SearchKeys,
+		SearchScores:                 retrieval.Snapshot.SearchScores,
+		NoResult:                     retrieval.NoResult,
+		Reason:                       retrieval.Reason,
 	}
 }
 

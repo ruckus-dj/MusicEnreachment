@@ -112,14 +112,18 @@ func getMatchingFallbackCalculationReceipt(
 	return &receipt, nil
 }
 
-// RecordMatchingFallbackCalculationForDelivery persists a calculation only
-// while the exact running River delivery owns the current applicability phase.
-// The context is reconstructed from the database under the writer's locks; the
-// caller supplies only the input identity it read and the resulting decision.
-// It deliberately does not consume or otherwise advance that delivery.
-func (repository *SetupManagerRepository) RecordMatchingFallbackCalculationForDelivery(
+// RecordCanonicalMatchingFallbackCalculationForDelivery binds a ranking to the
+// unranked canonical snapshot reloaded under the delivery's writer fences.
+func (repository *SetupManagerRepository) RecordCanonicalMatchingFallbackCalculationForDelivery(
 	ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim MatchingDeliveryClaim,
-	expectedRevision int64, expectedInputDigest string, decision MatchingLayoutDecision,
+	expectedRevision int64, expectedBaseInputDigest string, rankedReleaseIDs []string, decision MatchingLayoutDecision,
+) (bool, error) {
+	return repository.recordMatchingFallbackCalculationForDelivery(ctx, runID, attempt, riverJobID, claim, expectedRevision, expectedBaseInputDigest, rankedReleaseIDs, decision)
+}
+
+func (repository *SetupManagerRepository) recordMatchingFallbackCalculationForDelivery(
+	ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim MatchingDeliveryClaim,
+	expectedRevision int64, expectedInputDigest string, rankedReleaseIDs []string, decision MatchingLayoutDecision,
 ) (bool, error) {
 	if runID == uuid.Nil || attempt < 1 || riverJobID < 1 || claim.ExecutionEpoch < 1 || claim.RiverAttempt < 1 ||
 		expectedRevision < 1 {
@@ -258,6 +262,22 @@ func (repository *SetupManagerRepository) RecordMatchingFallbackCalculationForDe
 		if persistedDigest != expectedInputDigest {
 			return errors.New("record fallback calculation receipt: supplied input digest differs from persisted authority")
 		}
+		shortlist, err := canonicalFallbackCalculationShortlist(persisted, rankedReleaseIDs)
+		if err != nil {
+			return fmt.Errorf("record fallback calculation receipt: %w", err)
+		}
+		if err := validateMatchingCanonicalDependenciesTx(ctx, tx, persisted.CanonicalData.Dependencies); err != nil {
+			return fmt.Errorf("record fallback calculation receipt: validate canonical dependencies: %w", err)
+		}
+		persisted.AcceptedShortlist = shortlist
+		persistedDigest, err = MatchingFallbackCalculationInputDigest(persisted)
+		if err != nil {
+			return fmt.Errorf("record fallback calculation receipt: digest ranked context: %w", err)
+		}
+		digest, err = hex.DecodeString(persistedDigest)
+		if err != nil {
+			return fmt.Errorf("record fallback calculation receipt: decode ranked digest: %w", err)
+		}
 		evidence, err := DecodeFallbackLayoutStageEvidence(persisted, persisted.AcceptedShortlist)
 		if err != nil {
 			return fmt.Errorf("record fallback calculation receipt: %w", err)
@@ -302,7 +322,7 @@ func (repository *SetupManagerRepository) RecordMatchingFallbackCalculationForDe
 			} else {
 				oldDecisionCanonical, decisionErr = oldLayoutDecision.CanonicalJSON()
 			}
-			if oldStage != persisted.StageIndex || oldDigest != expectedInputDigest || contextErr != nil ||
+			if oldStage != persisted.StageIndex || oldDigest != persistedDigest || contextErr != nil ||
 				!equalDigest(oldContextCanonical, persistedCanonical) || oldDecisionDigest != decisionDigest ||
 				decisionErr != nil || !equalDigest(oldDecisionCanonical, decisionJSON) {
 				return errors.New("conflicting fallback calculation receipt replay")

@@ -150,8 +150,13 @@ func testManualLookupReplayPreservesProjection(t *testing.T, captureByApply bool
 	}
 
 	var originalProjection []byte
-	if err := db.NewRaw(`SELECT projection_sha256 FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NULL`, requestID).Scan(ctx, &originalProjection); err != nil {
+	var originalCanonical string
+	if err := db.NewRaw(`SELECT projection_sha256,canonical_dependencies::text FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NULL`, requestID).Scan(ctx, &originalProjection, &originalCanonical); err != nil {
 		t.Fatal(err)
+	}
+	var dependencies persistence.MatchingCanonicalDependencies
+	if err := json.Unmarshal([]byte(originalCanonical), &dependencies); err != nil || len(dependencies.Entities) == 0 {
+		t.Fatalf("manual receipt must retain canonical dependencies: %s (%v)", originalCanonical, err)
 	}
 	artistPayload := json.RawMessage(`{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Changed Artist","sort-name":"Changed Artist"}`)
 	artistGraph, err := service.NormalizeMusicBrainzArtistLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: artistPayload}})
@@ -181,11 +186,15 @@ func testManualLookupReplayPreservesProjection(t *testing.T, captureByApply bool
 		t.Fatalf("replay same manual ticket after artist change: %v", err)
 	}
 	var replayProjection []byte
-	if err := db.NewRaw(`SELECT projection_sha256 FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NULL`, requestID).Scan(ctx, &replayProjection); err != nil {
+	var replayCanonical string
+	if err := db.NewRaw(`SELECT projection_sha256,canonical_dependencies::text FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NULL`, requestID).Scan(ctx, &replayProjection, &replayCanonical); err != nil {
 		t.Fatal(err)
 	}
 	if string(replayProjection) != string(originalProjection) {
 		t.Fatalf("manual replay changed projection digest: got %x want %x", replayProjection, originalProjection)
+	}
+	if replayCanonical != originalCanonical {
+		t.Fatalf("manual replay changed canonical dependencies: got %s want %s", replayCanonical, originalCanonical)
 	}
 
 	// Dependency wake insertion and the manual lookup seal share the provider
@@ -278,6 +287,40 @@ func testManualLookupReplayPreservesProjection(t *testing.T, captureByApply bool
 	snapshot, exists, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
 	if err != nil || !exists || snapshot.Pending || snapshot.RunID != parent.ID || snapshot.AcceptedPayloadSHA256 == "" {
 		t.Fatalf("manual lookup snapshot=%+v exists=%t err=%v", snapshot, exists, err)
+	}
+	if snapshot.CanonicalDependencies == nil {
+		t.Fatal("settled manual lookup lost its canonical receipt")
+	}
+	releaseRevision := func(deps *persistence.MatchingCanonicalDependencies) int64 {
+		t.Helper()
+		if deps != nil {
+			for _, ref := range deps.Entities {
+				if ref.Kind == "release" && ref.MBID == selected.String() {
+					return ref.ContentRevision
+				}
+			}
+		}
+		t.Fatal("selected release missing from canonical dependencies")
+		return 0
+	}
+	originalRevision := releaseRevision(snapshot.CanonicalDependencies)
+	current, err := cache.GetCanonicalMusicBrainzMatchingSnapshot(ctx, source.Endpoint, identity, []string{selected.String()}, []string{cacheKey})
+	if err != nil || releaseRevision(current.CanonicalDependencies) != originalRevision {
+		t.Fatalf("equivalent release refresh changed canonical revision: %+v %v", current.CanonicalDependencies, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET name='Changed',content_revision=content_revision+1 WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, selected.String()); err != nil {
+		t.Fatal(err)
+	}
+	current, err = cache.GetCanonicalMusicBrainzMatchingSnapshot(ctx, source.Endpoint, identity, []string{selected.String()}, []string{cacheKey})
+	if err != nil || releaseRevision(current.CanonicalDependencies) == originalRevision {
+		t.Fatalf("changed selected release did not change canonical revision: %+v %v", current.CanonicalDependencies, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_matching_lookup_seal SET canonical_dependencies=NULL WHERE request_id=?`, requestID); err != nil {
+		t.Fatal(err)
+	}
+	legacy, _, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
+	if err != nil || legacy.CanonicalDependencies != nil {
+		t.Fatalf("legacy receipt should remain unversioned: %+v %v", legacy.CanonicalDependencies, err)
 	}
 }
 
