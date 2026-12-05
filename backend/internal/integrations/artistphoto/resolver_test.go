@@ -1304,6 +1304,7 @@ func musicBrainzArtist(relations ...any) map[string]any {
 	return map[string]any{
 		"id":        testArtistMBID,
 		"name":      "Test Artist",
+		"sort-name": "Artist, Test",
 		"relations": relations,
 	}
 }

@@ -155,7 +155,7 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		case "/ws/2/release":
 			_, _ = fmt.Fprintf(w, `{"release-count":1,"release-offset":0,"releases":[{"id":%q,"title":"Fixture Album"}]}`, releaseMBID)
 		case "/ws/2/release/" + releaseMBID:
-			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"media":[{"position":1,"tracks":[{"id":"55555555-5555-4555-8555-555555555555","number":"1","title":"Fixture Track","recording":{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}]}}]}]}`, releaseMBID, artistMBID, artistMBID)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"55555555-5555-4555-8555-555555555555","number":"1","position":1,"title":"Fixture Track","recording":{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}]}}]}]}`, releaseMBID, artistMBID, artistMBID)
 		default:
 			t.Errorf("unexpected MusicBrainz request: %s", r.URL)
 			http.NotFound(w, r)

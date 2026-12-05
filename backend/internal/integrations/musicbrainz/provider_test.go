@@ -311,7 +311,7 @@ func TestStandardLookupContracts(t *testing.T) {
 		},
 		{
 			name:     "release",
-			body:     `{"id":"` + id + `","title":"Album","artist-credit":[{"name":"Artist"}],"media":[{"position":1,"tracks":[{"position":1,"title":"Track","recording":{"id":"` + id + `","title":"Track"}}]}],"label-info":[],"release-group":{"id":"` + id + `"},"genres":[],"relations":[]}`,
+			body:     `{"id":"` + id + `","title":"Album","artist-credit":[{"name":"Artist","artist":{"id":"` + id + `"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"` + id + `","number":"1","position":1,"title":"Track","recording":{"id":"` + id + `","title":"Track"}}]}],"label-info":[],"release-group":{"id":"` + id + `"},"genres":[],"relations":[]}`,
 			includes: []string{"artists", "artist-credits", "recordings", "labels", "release-groups", "genres", "isrcs", "recording-level-rels", "work-level-rels", "work-rels", "artist-rels", "url-rels"},
 			lookup: func(p *musicbrainz.Provider) (musicbrainz.LookupResult, error) {
 				return p.LookupRelease(t.Context(), id)
@@ -319,7 +319,7 @@ func TestStandardLookupContracts(t *testing.T) {
 		},
 		{
 			name:     "recording",
-			body:     `{"id":"` + id + `","title":"Track","length":120000,"artist-credit":[{"name":"Artist"}],"releases":[],"genres":[],"isrcs":[],"relations":[]}`,
+			body:     `{"id":"` + id + `","title":"Track","length":120000,"artist-credit":[{"name":"Artist","artist":{"id":"` + id + `"}}],"releases":[],"genres":[],"isrcs":[],"relations":[]}`,
 			includes: []string{"artists", "artist-credits", "releases", "genres", "isrcs", "work-level-rels", "work-rels", "artist-rels"},
 			lookup: func(p *musicbrainz.Provider) (musicbrainz.LookupResult, error) {
 				return p.LookupRecording(t.Context(), id)
@@ -408,8 +408,43 @@ func TestStandardLookupRejectsMissingIdentityFields(t *testing.T) {
 	}
 }
 
-// This contract distinguishes a complete empty tracklist from an incomplete
-// response. Enforcement before replacing stored data belongs to M01.3.
+func TestStandardLookupRejectsWrongKindShape(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	tests := []struct {
+		name, body string
+		lookup     func(*musicbrainz.Provider) error
+	}{
+		{"artist", `{"id":"` + id + `","name":"Artist"}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupArtist(context.Background(), id)
+			return err
+		}},
+		{"release", `{"id":"` + id + `","title":"Recording","releases":[]}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupRelease(context.Background(), id)
+			return err
+		}},
+		{"recording", `{"id":"` + id + `","title":"Release","media":[]}`, func(p *musicbrainz.Provider) error {
+			_, err := p.LookupRecording(context.Background(), id)
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+			provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.lookup(provider); err == nil {
+				t.Fatal("lookup accepted wrong kind shape")
+			}
+		})
+	}
+}
+
 func TestReleaseLookupMediaCompletenessContract(t *testing.T) {
 	const id = "11111111-1111-4111-8111-111111111111"
 	tests := []struct {
@@ -420,7 +455,8 @@ func TestReleaseLookupMediaCompletenessContract(t *testing.T) {
 		{name: "missing", body: `{"id":"` + id + `","title":"Album"}`},
 		{name: "null", body: `{"id":"` + id + `","title":"Album","media":null}`},
 		{name: "empty", body: `{"id":"` + id + `","title":"Album","media":[]}`, complete: true},
-		{name: "medium without tracks", body: `{"id":"` + id + `","title":"Album","media":[{"position":1}]}`, complete: true},
+		{name: "medium without tracks", body: `{"id":"` + id + `","title":"Album","media":[{"position":1,"track-count":0}]}`, complete: true},
+		{name: "medium missing count", body: `{"id":"` + id + `","title":"Album","media":[{"position":1}]}`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -434,6 +470,12 @@ func TestReleaseLookupMediaCompletenessContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			result, err := provider.LookupRelease(t.Context(), id)
+			if !tt.complete {
+				if err == nil {
+					t.Fatal("accepted incomplete release")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -453,7 +495,7 @@ func TestLookupReleaseRequestsGenresAndRetainsRawGenres(t *testing.T) {
 		}
 		inc = r.URL.Query().Get("inc")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"` + releaseID + `","title":"Album","genres":[{"id":"33333333-3333-4333-8333-333333333333","name":"rock","count":2}],"artist-credit":[{"name":"Artist","artist":{"id":"44444444-4444-4444-8444-444444444444","name":"Artist","genres":[{"id":"55555555-5555-4555-8555-555555555555","name":"electronic"}]}}],"recordings":[{"id":"66666666-6666-4666-8666-666666666666","title":"Track","genres":[{"id":"77777777-7777-4777-8777-777777777777","name":"ambient"}]}]}`))
+		_, _ = w.Write([]byte(`{"id":"` + releaseID + `","title":"Album","media":[],"genres":[{"id":"33333333-3333-4333-8333-333333333333","name":"rock","count":2}],"artist-credit":[{"name":"Artist","artist":{"id":"44444444-4444-4444-8444-444444444444","name":"Artist","genres":[{"id":"55555555-5555-4555-8555-555555555555","name":"electronic"}]}}],"recordings":[{"id":"66666666-6666-4666-8666-666666666666","title":"Track","genres":[{"id":"77777777-7777-4777-8777-777777777777","name":"ambient"}]}]}`))
 	}))
 	defer server.Close()
 	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})
@@ -485,7 +527,7 @@ func TestLookupRecordingRequestsGenresAndRetainsRawGenres(t *testing.T) {
 		}
 		inc = r.URL.Query().Get("inc")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"` + recordingID + `","title":"Track","genres":[{"id":"33333333-3333-4333-8333-333333333333","name":"ambient","count":1}],"artist-credit":[{"name":"Artist","artist":{"id":"44444444-4444-4444-8444-444444444444","name":"Artist","genres":[{"id":"55555555-5555-4555-8555-555555555555","name":"electronic"}]}}]}`))
+		_, _ = w.Write([]byte(`{"id":"` + recordingID + `","title":"Track","releases":[],"genres":[{"id":"33333333-3333-4333-8333-333333333333","name":"ambient","count":1}],"artist-credit":[{"name":"Artist","artist":{"id":"44444444-4444-4444-8444-444444444444","name":"Artist","genres":[{"id":"55555555-5555-4555-8555-555555555555","name":"electronic"}]}}]}`))
 	}))
 	defer server.Close()
 	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})

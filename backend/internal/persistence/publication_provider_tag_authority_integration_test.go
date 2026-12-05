@@ -19,10 +19,10 @@ func publicationProviderTagAuthorityGraph() ProviderGraph {
 	artistID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+artistKey))
 	recordingID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+recordingKey))
 	trackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+trackKey))
-	raw := json.RawMessage(`{"id":"` + releaseKey + `","title":"Release","artist-credit":[{"name":"Artist","artist":{"id":"` + artistKey + `","name":"Artist"}}],"media":[{"position":1,"tracks":[{"id":"` + trackKey + `","number":"1","recording":{"id":"` + recordingKey + `","title":"Track"}}]}]}`)
+	raw := json.RawMessage(`{"id":"` + releaseKey + `","title":"Release","artist-credit":[{"name":"Artist","artist":{"id":"` + artistKey + `","name":"Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"` + trackKey + `","position":1,"title":"Track","number":"1","recording":{"id":"` + recordingKey + `","title":"Track"}}]}]}`)
 	artistRaw := json.RawMessage(`{"id":"` + artistKey + `","name":"Artist"}`)
 	recordingRaw := json.RawMessage(`{"id":"` + recordingKey + `","title":"Track"}`)
-	fields := json.RawMessage(`{"title":"Release","artist-credit":[{"name":"Artist","artist":{"id":"` + artistKey + `","name":"Artist"}}],"normalized_tracks":[{"id":"` + trackID.String() + `","recording_id":"` + recordingID.String() + `","recording_provider_key":"` + recordingKey + `","medium":0,"position":0,"displayed_number":"1","title":"Track","recording":` + string(recordingRaw) + `}]}`)
+	fields := json.RawMessage(`{"title":"Release","artist-credit":[{"name":"Artist","artist":{"id":"` + artistKey + `","name":"Artist"}}],"media":[{"tracks":[{}]}],"normalized_artist_credits":[{"position":0,"artist_id":"` + artistID.String() + `"}],"normalized_tracks":[{"id":"` + trackID.String() + `","recording_id":"` + recordingID.String() + `","recording_provider_key":"` + recordingKey + `","medium":0,"position":0,"displayed_number":"1","title":"Track","recording":` + string(recordingRaw) + `}]}`)
 	evidence := map[string]ProviderFieldEvidence{
 		"title": {Authority: 3}, "artist-credit": {Authority: 3}, "normalized_tracks": {Authority: 3},
 	}

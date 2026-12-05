@@ -234,21 +234,34 @@ func providerMediaTrackMBID(raw json.RawMessage, medium, position int, recording
 	if len(raw) == 0 || string(raw) == "null" {
 		return "", false
 	}
+	type mediaTrack struct {
+		ID        string `json:"id"`
+		Recording struct {
+			ID string `json:"id"`
+		} `json:"recording"`
+	}
 	var media []struct {
-		Tracks []struct {
-			ID        string `json:"id"`
-			Recording struct {
-				ID string `json:"id"`
-			} `json:"recording"`
-		} `json:"tracks"`
+		Pregap *mediaTrack  `json:"pregap"`
+		Tracks []mediaTrack `json:"tracks"`
 	}
 	if json.Unmarshal(raw, &media) != nil {
 		return "", false
 	}
-	if medium < 0 || medium >= len(media) || position < 0 || position >= len(media[medium].Tracks) {
+	if medium < 0 || medium >= len(media) || position < 0 {
 		return "", false
 	}
-	track := media[medium].Tracks[position]
+	var track mediaTrack
+	if media[medium].Pregap != nil && position == 0 {
+		track = *media[medium].Pregap
+	} else {
+		if media[medium].Pregap != nil {
+			position--
+		}
+		if position >= len(media[medium].Tracks) {
+			return "", false
+		}
+		track = media[medium].Tracks[position]
+	}
 	if !providerValidMBID(track.ID) || !strings.EqualFold(track.Recording.ID, recordingProviderKey) {
 		return "", false
 	}

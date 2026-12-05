@@ -40,7 +40,7 @@ func TestManualLookupCacheReuseCapturesExactResponseBeforeSettlementPostgres(t *
 	selected := uuid.MustParse("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 	cacheKey := "release-lookup:" + selected.String()
 	cache := persistence.NewProviderCacheRepository(db)
-	payloadA := json.RawMessage(`{"release":"accepted-a"}`)
+	payloadA := fixture.graph.Releases[0].RawSource
 	ticket, err := cache.BeginRefresh(ctx, fixture.source, cacheKey, "incoming-match-integration")
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestManualLookupCacheReuseCapturesExactResponseBeforeSettlementPostgres(t *
 	}
 
 	// A later accepted cache replacement must not rewrite the immutable A receipt.
-	payloadB := json.RawMessage(`{"release":"replacement-b"}`)
+	payloadB := json.RawMessage(string(payloadA[:len(payloadA)-1]) + `,"fixture":"replacement-b"}`)
 	replacement, err := cache.BeginRefresh(ctx, source.ID, cacheKey, identity)
 	if err != nil {
 		t.Fatal(err)

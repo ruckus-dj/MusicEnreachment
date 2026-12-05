@@ -213,7 +213,7 @@ func assertFrozenApplyRejectsRefreshedProjection(t *testing.T, fixture uniquePub
 		t.Fatalf("published snapshot tracks=%d, want 2", len(frozen.Tracks))
 	}
 	artistID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Provider Album B","artist-credit":[{"name":"Artist B","artist":{"id":%q,"name":"Artist B"}}],"media":[{"position":1,"tracks":[{"id":%q,"number":"1","length":180000,"title":"Track Override B","recording":{"id":%q,"title":"Recording Title B","artist-credit":[{"name":"Artist B","artist":{"id":%q,"name":"Artist B"}}]}},{"id":%q,"number":"2","length":180000,"title":"Second Track B","recording":{"id":%q,"title":"Second Recording B","artist-credit":[{"name":"Artist B","artist":{"id":%q,"name":"Artist B"}}]}}]}]}`,
+	payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Provider Album B","artist-credit":[{"name":"Artist B","artist":{"id":%q,"name":"Artist B"}}],"media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[{"id":%q,"position":1,"number":"1","length":180000,"title":"Track Override B","recording":{"id":%q,"title":"Recording Title B","artist-credit":[{"name":"Artist B","artist":{"id":%q,"name":"Artist B"}}]}},{"id":%q,"position":2,"number":"2","length":180000,"title":"Second Track B","recording":{"id":%q,"title":"Second Recording B","artist-credit":[{"name":"Artist B","artist":{"id":%q,"name":"Artist B"}}]}}]}]}`,
 		fixture.InputSnapshot.Selected.ProviderKey, artistID,
 		frozen.Tracks[0].ProviderTrackID, frozen.Tracks[0].RecordingProviderKey, artistID,
 		frozen.Tracks[1].ProviderTrackID, frozen.Tracks[1].RecordingProviderKey, artistID))

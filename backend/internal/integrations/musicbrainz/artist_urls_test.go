@@ -21,7 +21,7 @@ func TestLookupReleaseURLRelationsUsesOnlyExactEdition(t *testing.T) {
 				}
 				requireLookupIncludes(t, r.URL.Query().Get("inc"), "url-rels", "recordings", "genres")
 				w.Header().Set("Content-Type", "application/json")
-				_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Exact Edition","relations":[
+				_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Exact Edition","media":[],"relations":[
 					{"type":"streaming","url":{"resource":"https://music.apple.com/gb/album/42"}},
 					{"type":"streaming","ended":true,"url":{"resource":"https://music.apple.com/gb/album/43"}}],
 					"release-group":{"relations":[{"type":"streaming","url":{"resource":"https://music.apple.com/us/album/44"}}]}}`, responseID)

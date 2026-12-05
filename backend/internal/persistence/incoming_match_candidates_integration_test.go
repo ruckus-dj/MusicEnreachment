@@ -242,7 +242,7 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 	}
 	const releaseKey = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const trackKey = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	rawRelease := json.RawMessage(`{"id":"` + releaseKey + `","title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Fixture Artist"}}],"media":[{"position":1,"tracks":[{"id":"` + trackKey + `","number":"1","recording":{"id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","title":"Fixture Track","length":201000,"artist-credit":[{"name":"Recording Credit","joinphrase":" feat. ","artist":{"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}]}}]}]}`)
+	rawRelease := json.RawMessage(`{"id":"` + releaseKey + `","title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Fixture Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"` + trackKey + `","position":1,"title":"Fixture Track","number":"1","recording":{"id":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","title":"Fixture Track","length":201000,"artist-credit":[{"name":"Recording Credit","joinphrase":" feat. ","artist":{"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}]}}]}]}`)
 	for _, configure := range configureRelease {
 		rawRelease = configure(rawRelease)
 	}
@@ -262,7 +262,7 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 		t.Fatalf("persist accepted provider response and projection: %v", err)
 	}
 	const secondReleaseKey = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
-	secondRaw := json.RawMessage(`{"id":"` + secondReleaseKey + `","title":"Other Fixture Album"}`)
+	secondRaw := json.RawMessage(`{"id":"` + secondReleaseKey + `","title":"Other Fixture Album","media":[]}`)
 	secondGraph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: secondRaw}})
 	if err != nil {
 		t.Fatalf("normalize second inspected release fixture: %v", err)
@@ -272,7 +272,7 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 		t.Fatal(err)
 	}
 	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: secondTicket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[]}`), Graph: secondGraph,
+		Ticket: secondTicket, FetchedAt: time.Now().UTC(), Payload: secondRaw, Graph: secondGraph,
 	}); err != nil {
 		t.Fatalf("persist second inspected release projection: %v", err)
 	}
@@ -403,7 +403,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	const recordingKey = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	payload := json.RawMessage(`{"id":"` + recordingKey + `","title":"Fixture Track","length":201000,
 		"artist-credit":[{"name":"Recording Credit","joinphrase":" feat. ","artist":{
-		"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}]}`)
+		"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}],"releases":[]}`)
 	graph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
 	if err != nil {
 		t.Fatal(err)
@@ -444,8 +444,8 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	if fieldOrder {
 		const oldKey = "11111111-1111-4111-8111-111111111111"
 		const newKey = "22222222-2222-4222-8222-222222222222"
-		old := json.RawMessage(`{"id":"` + oldKey + `","title":"Old edition","artist-credit":[{"name":"Old credit","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Old Artist"}}]}`)
-		newer := json.RawMessage(`{"id":"` + newKey + `","title":"New edition","artist-credit":[{"name":"New credit","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"New Artist"}}]}`)
+		old := json.RawMessage(`{"id":"` + oldKey + `","title":"Old edition","artist-credit":[{"name":"Old credit","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Old Artist"}}],"media":[]}`)
+		newer := json.RawMessage(`{"id":"` + newKey + `","title":"New edition","artist-credit":[{"name":"New credit","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"New Artist"}}],"media":[]}`)
 		for _, lookup := range []struct {
 			key  string
 			body json.RawMessage

@@ -118,7 +118,7 @@ func TestProviderCacheGenerationAndGraphPersistenceWithPostgreSQL(t *testing.T) 
 		}, Tracks: []persistence.ProviderReleaseTrack{track, track2},
 		Entities: []persistence.ProviderSourceEntity{
 			{Kind: "artist", ProviderKey: artist.ProviderKey, Name: artist.Name, Fields: json.RawMessage(`{"name":"Same Artist"}`), RawSource: artist.RawSource, Authority: 3, Complete: true},
-			{Kind: "release", ProviderKey: release.ProviderKey, Name: release.Title, Fields: json.RawMessage(`{"title":"Release"}`), RawSource: release.RawSource, Authority: 3, Complete: true},
+			{Kind: "release", ProviderKey: release.ProviderKey, Name: release.Title, Fields: json.RawMessage(`{"title":"Release","media":[{}],"artist-credit":[{}],"normalized_tracks":[{},{}],"normalized_artist_credits":[{},{}]}`), RawSource: release.RawSource, Authority: 3, Complete: true},
 			{Kind: "recording", ProviderKey: recording.ProviderKey, Name: recording.Title, Fields: json.RawMessage(`{"title":"Track"}`), RawSource: recording.RawSource, Authority: 3, Complete: true},
 			{Kind: "recording", ProviderKey: recording2.ProviderKey, Name: recording2.Title, Fields: json.RawMessage(`{"title":"Track 2"}`), RawSource: recording2.RawSource, Authority: 3, Complete: true},
 		},
@@ -223,7 +223,7 @@ func TestProviderCacheGenerationAndGraphPersistenceWithPostgreSQL(t *testing.T) 
 			},
 			Tracks: tracks,
 			Entities: []persistence.ProviderSourceEntity{
-				{Kind: "release", ProviderKey: release.ProviderKey, Name: release.Title, Fields: json.RawMessage(`{"title":"Release"}`), RawSource: release.RawSource, Authority: 3, Complete: true},
+				{Kind: "release", ProviderKey: release.ProviderKey, Name: release.Title, Fields: json.RawMessage(`{"title":"Release","media":[{}],"artist-credit":[{}],"normalized_tracks":[],"normalized_artist_credits":[{},{}]}`), RawSource: release.RawSource, Authority: 3, Complete: true},
 			},
 		}
 		if applyErr := repository.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{}`), Graph: trackGraph}); applyErr != nil {
@@ -276,6 +276,58 @@ func TestProviderCacheGenerationAndGraphPersistenceWithPostgreSQL(t *testing.T) 
 	if presentTracks != 2 || presentCredits != 2 {
 		t.Fatalf("partial refresh erased complete graph: tracks=%d credits=%d", presentTracks, presentCredits)
 	}
+	other := persistence.ProviderRelease{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:other")), ProviderKey: "other", Title: "Other"}
+	otherTrack := persistence.ProviderReleaseTrack{ID: uuid.New(), ReleaseID: other.ID, RecordingID: recording.ID, DisplayedNumber: "1"}
+	applyCollection := func(key string, entity persistence.ProviderSourceEntity, rel persistence.ProviderRelease, tracks []persistence.ProviderReleaseTrack, credits []persistence.ProviderReleaseArtistCredit) {
+		t.Helper()
+		ticket, err := repository.BeginRefresh(ctx, source.ID, key, "cfg-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{}`),
+			Graph: persistence.ProviderGraph{Complete: true, Releases: []persistence.ProviderRelease{rel}, Entities: []persistence.ProviderSourceEntity{entity}, Tracks: tracks, Credits: credits},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	otherEntity := persistence.ProviderSourceEntity{Kind: "release", ProviderKey: other.ProviderKey, Name: other.Title, Authority: 3, Complete: true,
+		Fields: json.RawMessage(`{"media":[{}],"artist-credit":[{}],"normalized_tracks":[{}],"normalized_artist_credits":[{}]}`)}
+	applyCollection("other", otherEntity, other, []persistence.ProviderReleaseTrack{otherTrack},
+		[]persistence.ProviderReleaseArtistCredit{{ReleaseID: other.ID, ArtistID: artist.ID}})
+	missing := persistence.ProviderSourceEntity{Kind: "release", ProviderKey: release.ProviderKey, Name: release.Title, Authority: 3, Complete: true, Fields: json.RawMessage(`{"title":"Release"}`)}
+	applyCollection("missing", missing, release, nil, nil)
+	low := missing
+	low.Authority = 1
+	low.Fields = json.RawMessage(`{"media":[],"artist-credit":[],"normalized_tracks":[],"normalized_artist_credits":[]}`)
+	applyCollection("low", low, release, nil, nil)
+	var preserved bool
+	if err := db.NewRaw(`SELECT
+		(SELECT count(*) FROM provider_source_release_track WHERE provider_source_id=? AND release_id=?)=2 AND
+		(SELECT count(*) FROM provider_source_release_artist_credit WHERE provider_source_id=? AND release_id=?)=2 AND
+		(SELECT (field_evidence->'__tracks'->>'authority')::int=3 AND (field_evidence->'__credits'->>'authority')::int=3
+		 FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?)`,
+		source.ID, release.ID, source.ID, release.ID, source.ID, release.ProviderKey).Scan(ctx, &preserved); err != nil || !preserved {
+		t.Fatalf("missing or low-authority collections changed edges/evidence: preserved=%v err=%v", preserved, err)
+	}
+	empty := low
+	empty.Authority = 3
+	applyCollection("empty", empty, release, nil, nil)
+	var cleared bool
+	if err := db.NewRaw(`SELECT
+		(SELECT count(*) FROM provider_source_release_track WHERE provider_source_id=? AND release_id=?)=0 AND
+		(SELECT count(*) FROM provider_source_release_artist_credit WHERE provider_source_id=? AND release_id=?)=0 AND
+		(SELECT fields->'normalized_tracks'='[]'::jsonb AND fields->'normalized_artist_credits'='[]'::jsonb
+		 AND field_evidence->'normalized_tracks'=field_evidence->'__tracks'
+		 AND field_evidence->'normalized_artist_credits'=field_evidence->'__credits'
+		 FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?) AND
+		(SELECT count(*) FROM provider_source_release_track WHERE provider_source_id=? AND release_id=?)=1 AND
+		(SELECT count(*) FROM provider_source_release_artist_credit WHERE provider_source_id=? AND release_id=?)=1 AND
+		(SELECT title='Other' FROM provider_release WHERE id=?)`,
+		source.ID, release.ID, source.ID, release.ID, source.ID, release.ProviderKey,
+		source.ID, other.ID, source.ID, other.ID, other.ID).Scan(ctx, &cleared); err != nil || !cleared {
+		t.Fatalf("empty collections or unrelated release state incorrect: cleared=%v err=%v", cleared, err)
+	}
 
 	// Invalid responses and unsuccessful calls do not replace the prior payload or
 	// fetched timestamp. A successful malformed graph also rolls back its cache write.
@@ -317,6 +369,47 @@ func TestProviderCacheGenerationAndGraphPersistenceWithPostgreSQL(t *testing.T) 
 	}
 	if err := repository.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: fenced, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{}`)}); err == nil {
 		t.Fatal("response from obsolete source configuration was accepted")
+	}
+}
+
+func TestProviderCacheRejectsPartialDirectLookupWithSyntheticGraph(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := context.Background()
+	if _, err := db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_config_identity','cfg-direct') ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	repository := persistence.NewProviderCacheRepository(db)
+	provider := persistence.Provider{ID: uuid.New(), Code: "musicbrainz"}
+	if err := repository.CreateProvider(ctx, &provider); err != nil {
+		t.Fatal(err)
+	}
+	source := persistence.ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "direct", Endpoint: "https://example.invalid", ConfigurationIdentity: "cfg-direct"}
+	if err := repository.CreateProviderSource(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	id := "00000000-0000-4000-8000-000000000001"
+	ticket, err := repository.BeginRefresh(ctx, source.ID, "release-lookup:"+id, "cfg-direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+id))
+	err = repository.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"id":"` + id + `","title":"Partial"}`),
+		Graph: persistence.ProviderGraph{Complete: true, Releases: []persistence.ProviderRelease{{ID: releaseID, ProviderKey: id, Title: "Partial"}},
+			Entities: []persistence.ProviderSourceEntity{{Kind: "release", ProviderKey: id, Authority: 3, Complete: true,
+				Fields: json.RawMessage(`{"media":[],"normalized_tracks":[]}`)}}},
+	})
+	if err == nil {
+		t.Fatal("partial lookup with synthetic complete graph was accepted")
+	}
+	var unchanged bool
+	if err := db.NewRaw(`SELECT
+		NOT EXISTS (SELECT 1 FROM provider_source_entity WHERE provider_source_id=?) AND
+		NOT EXISTS (SELECT 1 FROM provider_release WHERE provider_id=?) AND
+		EXISTS (SELECT 1 FROM provider_response_cache WHERE provider_source_id=? AND cache_key=? AND payload IS NULL AND fetched_at IS NULL)`,
+		source.ID, provider.ID, source.ID, ticket.CacheKey).Scan(ctx, &unchanged); err != nil || !unchanged {
+		t.Fatalf("rejected lookup changed persisted state: unchanged=%v err=%v", unchanged, err)
 	}
 }
 
@@ -528,7 +621,7 @@ func TestMusicBrainzStableSourceIdentityAndConfigurationSwitchback(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := cache.BeginRefresh(ctx, publicA.ID, "release-lookup:one", publicConfig.Identity)
+	ticket, err := cache.BeginRefresh(ctx, publicA.ID, "release-search:one", publicConfig.Identity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +668,7 @@ func TestMusicBrainzStableSourceIdentityAndConfigurationSwitchback(t *testing.T)
 	if publicAgain.ID != publicA.ID || publicAgain.ConfigurationIdentity == publicA.ConfigurationIdentity {
 		t.Fatalf("public source was not deterministically reused with the current config fence: first=%+v second=%+v", publicA, publicAgain)
 	}
-	cached, err := cache.GetCachedResponse(ctx, publicAgain.ID, "release-lookup:one")
+	cached, err := cache.GetCachedResponse(ctx, publicAgain.ID, "release-search:one")
 	var cachedPayload struct {
 		ID string `json:"id"`
 	}

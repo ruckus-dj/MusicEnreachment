@@ -49,7 +49,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist/"+artistID:
-			_, _ = w.Write([]byte(`{"id":"` + artistID + `","name":"Fixture Artist","genres":[]}`))
+			_, _ = w.Write([]byte(`{"id":"` + artistID + `","name":"Fixture Artist","sort-name":"Fixture Artist","genres":[]}`))
 		case strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/artist" && r.URL.Query().Get("query") == "artist:Fixture Artist":
 			requestMu.Lock()
 			artistSearches++
@@ -95,7 +95,7 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Unrelated Release","artist-credit":[{"name":"Unrelated Artist","artist":{"id":%q,"name":"Unrelated Artist"}}],"media":[]}`, releaseID, unrelatedArtistID)
 				return
 			}
-			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"media":[{"position":1,"tracks":[{"id":"55555555-5555-4555-8555-555555555555","number":"1","title":"Fixture Track","recording":{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist","genres":[]}}]}}]}]}`, releaseID, artistID, artistID)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"55555555-5555-4555-8555-555555555555","number":"1","position":1,"title":"Fixture Track","recording":{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist","genres":[]}}]}}]}]}`, releaseID, artistID, artistID)
 		default:
 			t.Errorf("unexpected MusicBrainz request: %s", r.URL.String())
 			http.Error(w, "unexpected request", http.StatusNotFound)
@@ -509,8 +509,8 @@ func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
 	// A later lookup sees the same recording in another position and context.
 	// It must not invalidate the already queued apply for this edition.
 	const siblingID = "55555555-4444-4555-8555-555555555555"
-	siblingResponse := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Sibling Album","media":[{"tracks":[
-		{"title":"Sibling Track","number":"2","recording":{"id":"66666666-6666-4666-8666-666666666666",
+	siblingResponse := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Sibling Album","media":[{"track-count":1,"track-offset":0,"tracks":[
+		{"id":"77777777-7777-4777-8777-777777777777","title":"Sibling Track","number":"2","position":1,"recording":{"id":"66666666-6666-4666-8666-666666666666",
 		"title":"Different embedded title","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}]}}
 	]}]}`, siblingID, artistID))
 	siblingGraph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: siblingResponse}})

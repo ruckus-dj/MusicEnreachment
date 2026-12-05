@@ -62,6 +62,20 @@ func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 	if err := cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[{"id":"` + pendingGraphTestReleaseKey + `"}]}`), Graph: graph}); err != nil {
 		t.Fatal(err)
 	}
+	artist := graph.Artists[0]
+	artist.RawSource = json.RawMessage(`{"id":"` + artist.ProviderKey + `","name":"Artist","sort-name":"Artist"}`)
+	artistEntity := graph.Entities[1]
+	artistEntity.RawSource = artist.RawSource
+	artistRefresh, err := cache.BeginRefresh(ctx, source.ID, "artist-lookup:"+artist.ProviderKey, pendingGraphTestIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{
+		Ticket: artistRefresh, FetchedAt: time.Now().UTC(), Payload: artist.RawSource,
+		Graph: ProviderGraph{Artists: []ProviderArtist{artist}, Entities: []ProviderSourceEntity{artistEntity}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	var providerReleaseID uuid.UUID
 	if err := f.db.NewRaw(`SELECT id FROM provider_release WHERE provider_id=? AND provider_key=?`, provider.ID, pendingGraphTestReleaseKey).Scan(ctx, &providerReleaseID); err != nil {
 		t.Fatal(err)
@@ -97,12 +111,14 @@ func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 
 func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, fixture pendingGraphFixture) {
 	t.Helper()
-	refresh, err := fixture.cache.BeginRefresh(ctx, fixture.source.ID, "release-lookup:"+fixture.releaseKey+":accepted-graph", pendingGraphTestIdentity)
+	refresh, err := fixture.cache.BeginRefresh(ctx, fixture.source.ID, "release-lookup:"+fixture.releaseKey, pendingGraphTestIdentity)
 	if err != nil {
 		t.Fatal(err)
 	}
 	graph := publicationProviderTagAuthorityGraph()
 	const refreshedTitle = "Refreshed provider release"
+	graph.Entities = graph.Entities[:1]
+	graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}
 	graph.Releases[0].Title = refreshedTitle
 	var raw map[string]any
 	if err := json.Unmarshal(graph.Releases[0].RawSource, &raw); err != nil {

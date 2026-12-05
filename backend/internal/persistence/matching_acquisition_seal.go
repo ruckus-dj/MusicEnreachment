@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
 
@@ -402,19 +403,8 @@ func validateMatchingReleaseHydration(ctx context.Context, tx bun.Tx, runID uuid
 		if err != nil || acceptedKind != "provider_release_lookup" {
 			return fmt.Errorf("seal matching acquisition: accepted release lookup changed")
 		}
-		var release struct {
-			ID    string `json:"id"`
-			Media *[]struct {
-				Tracks *[]json.RawMessage `json:"tracks"`
-			} `json:"media"`
-		}
-		if json.Unmarshal(payload, &release) != nil || release.ID != lookup.ReleaseID || release.Media == nil {
+		if musicbrainz.ValidateLookupPayload("release", lookup.ReleaseID, payload) != nil {
 			return fmt.Errorf("seal matching acquisition: accepted release lookup is incomplete")
-		}
-		for _, medium := range *release.Media {
-			if medium.Tracks == nil {
-				return fmt.Errorf("seal matching acquisition: accepted release track list is incomplete")
-			}
 		}
 	}
 	return nil

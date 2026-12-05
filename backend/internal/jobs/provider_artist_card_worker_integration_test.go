@@ -43,7 +43,7 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":"` + artist + `","name":"Artist","genres":[]}`))
+			_, _ = w.Write([]byte(`{"id":"` + artist + `","name":"Artist","sort-name":"Artist","genres":[]}`))
 			return
 		}
 		browseCalls.Add(1)

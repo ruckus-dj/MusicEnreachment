@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
 
@@ -504,6 +506,9 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 		if expected.CacheKey != "release-lookup:"+strings.ToLower(selectedMBID.String()) || len(expected.Payload) == 0 {
 			return fmt.Errorf("capture manual lookup cache reuse: selected release response is invalid")
 		}
+		if musicbrainz.ValidateLookupPayload("release", selectedMBID.String(), current.Payload) != nil {
+			return nil
+		}
 		snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, identity, []string{selectedMBID.String()}, []string{expected.CacheKey}, false)
 		if err != nil {
 			return fmt.Errorf("capture manual lookup cache reuse: read accepted projection: %w", err)
@@ -514,6 +519,15 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulManualLookupReuse(ct
 		accepted := snapshot.Responses[expected.CacheKey]
 		if accepted == nil || !equalPayload(accepted.Payload, expected.Payload) || !equalOptionalString(accepted.Revision, expected.Revision) {
 			return fmt.Errorf("capture manual lookup cache reuse: accepted response changed")
+		}
+		var sealed bool
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_lookup_seal WHERE request_id=? AND sealed_at IS NOT NULL)`, requestID).Scan(ctx, &sealed); err != nil {
+			return fmt.Errorf("capture manual lookup cache reuse: check existing receipt: %w", err)
+		}
+		if !sealed {
+			if err := validatePregapReuseProjection(ctx, tx, source, expected.CacheKey, current.Payload); err != nil {
+				return fmt.Errorf("capture manual lookup cache reuse: %w", err)
+			}
 		}
 		projectionDigest, err := hex.DecodeString(snapshot.AcceptedProjectionRevision)
 		if err != nil || len(projectionDigest) != sha256.Size {
@@ -620,6 +634,39 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 		if source.ProviderID != ticket.ProviderID || source.ConfigurationIdentity != ticket.ConfigurationIdentity {
 			return fmt.Errorf("apply successful provider response: source configuration changed")
 		}
+		if providerCode == "musicbrainz" {
+			for _, kind := range []string{"artist", "release", "recording"} {
+				if key, ok := strings.CutPrefix(ticket.CacheKey, kind+"-lookup:"); ok {
+					id, err := uuid.Parse(key)
+					if err != nil || id == uuid.Nil || key != id.String() {
+						return fmt.Errorf("apply successful provider response: invalid %s lookup key", kind)
+					}
+					if err := musicbrainz.ValidateLookupPayload(kind, key, response.Payload); err != nil {
+						return fmt.Errorf("apply successful provider response: invalid %s lookup: %w", kind, err)
+					}
+					for _, entity := range response.Graph.Entities {
+						if entity.Kind != kind || entity.ProviderKey != key || !providerLookupObjectIdentity(entity.Fields, key) || !providerLookupObjectIdentity(entity.RawSource, key) {
+							return fmt.Errorf("apply successful provider response: %s lookup graph identity differs from payload", kind)
+						}
+					}
+					for _, artist := range response.Graph.Artists {
+						if (artist.Name != "" || len(artist.Metadata) != 0 || len(artist.RawSource) != 0) && (kind != "artist" || artist.ProviderKey != key || !providerLookupObjectIdentity(artist.RawSource, key)) {
+							return fmt.Errorf("apply successful provider response: artist lookup graph identity differs from payload")
+						}
+					}
+					for _, release := range response.Graph.Releases {
+						if (release.Title != "" || len(release.Metadata) != 0 || len(release.RawSource) != 0) && (kind != "release" || release.ProviderKey != key || !providerLookupObjectIdentity(release.RawSource, key)) {
+							return fmt.Errorf("apply successful provider response: release lookup graph identity differs from payload")
+						}
+					}
+					for _, recording := range response.Graph.Recordings {
+						if (recording.Title != "" || len(recording.Metadata) != 0 || len(recording.RawSource) != 0) && (kind != "recording" || recording.ProviderKey != key || !providerLookupObjectIdentity(recording.RawSource, key)) {
+							return fmt.Errorf("apply successful provider response: recording lookup graph identity differs from payload")
+						}
+					}
+				}
+			}
+		}
 		if err := validateDirectRecordingObservation(response, providerCode, deliveryKind); err != nil {
 			return err
 		}
@@ -654,7 +701,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 		if err != nil {
 			return fmt.Errorf("apply successful provider response: save source projection: %w", err)
 		}
-		if err := applyProviderGraph(ctx, tx, ticket, response.Graph); err != nil {
+		if err := applyProviderGraph(ctx, tx, ticket, response.Graph, accepted); err != nil {
 			return fmt.Errorf("apply successful provider response: save graph: %w", err)
 		}
 		if response.Delivery != nil {
@@ -693,6 +740,17 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponse(ctx context.C
 				acceptedResponse := projectionSnapshot.Responses[ticket.CacheKey]
 				if acceptedResponse == nil || len(acceptedResponse.Payload) == 0 {
 					return fmt.Errorf("apply successful provider response: accepted manual response is missing")
+				}
+				var sealed bool
+				if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_lookup_seal seal
+					JOIN manual_matching_admission admission ON admission.request_id=seal.request_id
+					WHERE admission.lookup_operation_id=? AND seal.sealed_at IS NOT NULL)`, response.Delivery.OperationID).Scan(ctx, &sealed); err != nil {
+					return fmt.Errorf("apply successful provider response: check existing manual receipt: %w", err)
+				}
+				if !sealed {
+					if err := validatePregapReuseProjection(ctx, tx, source, ticket.CacheKey, acceptedResponse.Payload); err != nil {
+						return fmt.Errorf("apply successful provider response: validate manual projection: %w", err)
+					}
 				}
 				projectionDigest, err := hex.DecodeString(projectionSnapshot.AcceptedProjectionRevision)
 				if err != nil || len(projectionDigest) != sha256.Size {
@@ -758,6 +816,30 @@ func validateDirectRecordingObservation(response ProviderSuccessfulResponse, pro
 	return nil
 }
 
+// Sparse graph fields may omit an ID, but must never assert another identity.
+func providerLookupObjectIdentity(raw json.RawMessage, key string) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return false
+	}
+	value, present := fields["id"]
+	if !present {
+		return true
+	}
+	var id string
+	return json.Unmarshal(value, &id) == nil && strings.EqualFold(id, key)
+}
+
+func validReleaseLookupReuse(cacheKey string, payload json.RawMessage) bool {
+	key, ok := strings.CutPrefix(cacheKey, "release-lookup:")
+	id, err := uuid.Parse(key)
+	return ok && err == nil && id != uuid.Nil && key == id.String() &&
+		musicbrainz.ValidateLookupPayload("release", key, payload) == nil
+}
+
 // CaptureSuccessfulAutomaticFallbackLookupReuse freezes the response and its
 // currently materialized source projection actually observed by a fallback child.
 func (repository *ProviderCacheRepository) CaptureSuccessfulAutomaticFallbackLookupReuse(ctx context.Context, fence ProviderDeliveryFence, expected *ProviderCachedResponse) (bool, error) {
@@ -812,6 +894,12 @@ func (repository *ProviderCacheRepository) CaptureSuccessfulAutomaticFallbackLoo
 		}
 		if kind != "provider_release_lookup" || state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch || sourceID != source.ID || opIdentity != identity || cacheKey != expected.CacheKey {
 			return fmt.Errorf("capture fallback lookup cache reuse: delivery is stale")
+		}
+		if !validReleaseLookupReuse(cacheKey, current.Payload) {
+			return nil
+		}
+		if err := validatePregapReuseProjection(ctx, tx, source, cacheKey, current.Payload); err != nil {
+			return err
 		}
 		ticket := ProviderRefreshTicket{ProviderSourceID: current.ProviderSourceID, ProviderID: current.ProviderID, CacheKey: current.CacheKey,
 			Generation: current.Generation, ConfigurationIdentity: identity, FetchOrder: current.FetchOrder}
@@ -930,16 +1018,17 @@ func nullableString(value *string) string {
 }
 
 type acceptedProviderSourceChanges struct {
-	ReleaseKeys       map[string]struct{}
-	RecordingKeys     map[string]struct{}
-	ArtistKeys        map[string]struct{}
-	TracksReleaseKeys map[string]struct{}
+	ReleaseKeys        map[string]struct{}
+	RecordingKeys      map[string]struct{}
+	ArtistKeys         map[string]struct{}
+	TracksReleaseKeys  map[string]struct{}
+	CreditsReleaseKeys map[string]struct{}
 }
 
 func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, graph ProviderGraph) (acceptedProviderSourceChanges, error) {
 	accepted := acceptedProviderSourceChanges{
 		ReleaseKeys: make(map[string]struct{}), RecordingKeys: make(map[string]struct{}),
-		ArtistKeys: make(map[string]struct{}), TracksReleaseKeys: make(map[string]struct{}),
+		ArtistKeys: make(map[string]struct{}), TracksReleaseKeys: make(map[string]struct{}), CreditsReleaseKeys: make(map[string]struct{}),
 	}
 	for _, entity := range graph.Entities {
 		if entity.ProviderKey == "" || (entity.Kind != "artist" && entity.Kind != "release" && entity.Kind != "recording") || entity.Authority < 0 {
@@ -953,17 +1042,22 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 		if err != nil {
 			return acceptedProviderSourceChanges{}, fmt.Errorf("source entity source: %w", err)
 		}
+		initialRaw := raw
+		if entity.Kind == "release" {
+			// Collection fields are installed only after their shared winner is chosen.
+			initialRaw = "{}"
+		}
 		_, err = tx.NewRaw(`INSERT INTO provider_source_entity
 			(provider_source_id, provider_id, entity_kind, provider_key, name, fields, field_evidence, raw_source, authority, complete, fetch_order)
 			VALUES (?, ?, ?, ?, '', '{}'::jsonb, '{}'::jsonb, ?::jsonb, ?, false, ?)
 			ON CONFLICT (provider_source_id, entity_kind, provider_key) DO NOTHING`,
-			ticket.ProviderSourceID, ticket.ProviderID, entity.Kind, entity.ProviderKey, raw, entity.Authority, ticket.FetchOrder).Exec(ctx)
+			ticket.ProviderSourceID, ticket.ProviderID, entity.Kind, entity.ProviderKey, initialRaw, entity.Authority, ticket.FetchOrder).Exec(ctx)
 		if err != nil {
 			return acceptedProviderSourceChanges{}, err
 		}
-		var currentFields, currentEvidence string
-		if err := tx.NewRaw(`SELECT fields, field_evidence FROM provider_source_entity
-			WHERE provider_source_id=? AND entity_kind=? AND provider_key=? FOR UPDATE`, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Scan(ctx, &currentFields, &currentEvidence); err != nil {
+		var currentFields, currentEvidence, currentRaw string
+		if err := tx.NewRaw(`SELECT fields, field_evidence, raw_source FROM provider_source_entity
+			WHERE provider_source_id=? AND entity_kind=? AND provider_key=? FOR UPDATE`, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Scan(ctx, &currentFields, &currentEvidence, &currentRaw); err != nil {
 			return acceptedProviderSourceChanges{}, err
 		}
 		storedFields := map[string]json.RawMessage{}
@@ -988,7 +1082,41 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 		}
 		changed := false
 		acceptedFieldChanged := false
-		acceptedTracks := false
+		collectionFields := map[string]string{
+			"normalized_tracks":         "__tracks",
+			"normalized_artist_credits": "__credits",
+		}
+		collectionInput := map[string]string{
+			"normalized_tracks":         "media",
+			"normalized_artist_credits": "artist-credit",
+		}
+		acceptedCollections := make(map[string]bool)
+		if entity.Kind == "release" {
+			for field, marker := range collectionFields {
+				if !providerJSONArray(incomingFields[field]) || !providerJSONArray(incomingFields[collectionInput[field]]) {
+					continue
+				}
+				authority := entity.Authority
+				if evidence, ok := entity.FieldEvidence[field]; ok {
+					authority = evidence.Authority
+				}
+				wins := true
+				for _, key := range []string{field, marker, collectionInput[field]} {
+					previous, exists := storedEvidence[key]
+					if exists && (authority < previous.Authority || authority == previous.Authority && ticket.FetchOrder <= previous.FetchOrder) {
+						wins = false
+					}
+				}
+				if wins {
+					storedFields[field] = incomingFields[field]
+					storedFields[collectionInput[field]] = incomingFields[collectionInput[field]]
+					evidence := ProviderFieldEvidence{Authority: authority, FetchOrder: ticket.FetchOrder}
+					storedEvidence[field], storedEvidence[marker], storedEvidence[collectionInput[field]] = evidence, evidence, evidence
+					acceptedCollections[marker] = true
+					changed, acceptedFieldChanged = true, true
+				}
+			}
+		}
 		applyField := func(key string, value json.RawMessage, supplied bool) {
 			if !supplied {
 				return
@@ -1007,24 +1135,33 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			}
 		}
 		for key, value := range incomingFields {
+			if _, collection := collectionFields[key]; entity.Kind == "release" && (collection || key == "media" || key == "artist-credit" || key == "__tracks" || key == "__credits") {
+				continue
+			}
 			applyField(key, value, true)
 		}
-		if entity.Name != "" {
-			applyField("name", json.RawMessage(strconv.Quote(entity.Name)), true)
-		}
-		if entity.Complete {
-			for _, key := range []string{"__tracks", "__credits"} {
-				previous, exists := storedEvidence[key]
-				if !exists || entity.Authority > previous.Authority ||
-					(entity.Authority == previous.Authority && ticket.FetchOrder > previous.FetchOrder) {
-					storedEvidence[key] = ProviderFieldEvidence{Authority: entity.Authority, FetchOrder: ticket.FetchOrder}
-					changed = true
-					acceptedFieldChanged = true
-					if key == "__tracks" {
-						acceptedTracks = true
+		if entity.Kind == "release" {
+			var oldRaw, newRaw map[string]json.RawMessage
+			if json.Unmarshal([]byte(currentRaw), &oldRaw) != nil || json.Unmarshal([]byte(raw), &newRaw) != nil || newRaw == nil {
+				return acceptedProviderSourceChanges{}, fmt.Errorf("invalid release raw source")
+			}
+			for field, marker := range map[string]string{"media": "__tracks", "artist-credit": "__credits"} {
+				if !acceptedCollections[marker] {
+					if value, ok := oldRaw[field]; ok {
+						newRaw[field] = value
+					} else {
+						delete(newRaw, field)
 					}
 				}
 			}
+			encoded, err := json.Marshal(newRaw)
+			if err != nil {
+				return acceptedProviderSourceChanges{}, err
+			}
+			raw = string(encoded)
+		}
+		if entity.Name != "" {
+			applyField("name", json.RawMessage(strconv.Quote(entity.Name)), true)
 		}
 		encodedFields, err := json.Marshal(storedFields)
 		if err != nil {
@@ -1057,11 +1194,19 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 				accepted.ArtistKeys[entity.ProviderKey] = struct{}{}
 			}
 		}
-		if entity.Kind == "release" && acceptedTracks {
+		if acceptedCollections["__tracks"] {
 			accepted.TracksReleaseKeys[entity.ProviderKey] = struct{}{}
+		}
+		if acceptedCollections["__credits"] {
+			accepted.CreditsReleaseKeys[entity.ProviderKey] = struct{}{}
 		}
 	}
 	return accepted, nil
+}
+
+func providerJSONArray(value json.RawMessage) bool {
+	var values []json.RawMessage
+	return len(value) > 0 && string(bytes.TrimSpace(value)) != "null" && json.Unmarshal(value, &values) == nil
 }
 
 func validProviderJSON(value json.RawMessage, allowArray bool) error {
@@ -1093,7 +1238,7 @@ func providerJSON(value json.RawMessage, objectOnly bool) (string, error) {
 	return string(value), nil
 }
 
-func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, graph ProviderGraph) error {
+func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, graph ProviderGraph, changes acceptedProviderSourceChanges) error {
 	if len(graph.Entities) == 0 {
 		for _, recording := range graph.Recordings {
 			if recording.Title != "" || len(recording.Metadata) > 0 || len(recording.RawSource) > 0 {
@@ -1254,15 +1399,24 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		}
 	}
 	type acceptedCollection struct {
-		releaseID uuid.UUID
-		authority int
-		credits   bool
-		tracks    bool
+		releaseID       uuid.UUID
+		creditAuthority int
+		trackAuthority  int
+		credits         bool
+		tracks          bool
 	}
 	acceptedCollections := make(map[uuid.UUID]acceptedCollection)
 	for _, entity := range graph.Entities {
 		if entity.Kind == "release" {
-			releaseID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+strings.ToLower(entity.ProviderKey)))
+			_, creditsAccepted := changes.CreditsReleaseKeys[entity.ProviderKey]
+			_, tracksAccepted := changes.TracksReleaseKeys[entity.ProviderKey]
+			if !creditsAccepted && !tracksAccepted {
+				continue
+			}
+			var releaseID uuid.UUID
+			if err := tx.NewRaw(`SELECT id FROM provider_release WHERE provider_id=? AND provider_key=?`, providerID, entity.ProviderKey).Scan(ctx, &releaseID); err != nil {
+				return err
+			}
 			var raw string
 			if err := tx.NewRaw(`SELECT field_evidence FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, ticket.ProviderSourceID, entity.ProviderKey).Scan(ctx, &raw); err != nil {
 				return err
@@ -1274,10 +1428,11 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			credits := evidence["__credits"]
 			tracks := evidence["__tracks"]
 			acceptedCollections[releaseID] = acceptedCollection{
-				releaseID: releaseID,
-				authority: entity.Authority,
-				credits:   credits.Authority == entity.Authority && credits.FetchOrder == ticket.FetchOrder,
-				tracks:    tracks.Authority == entity.Authority && tracks.FetchOrder == ticket.FetchOrder,
+				releaseID:       releaseID,
+				creditAuthority: credits.Authority,
+				trackAuthority:  tracks.Authority,
+				credits:         creditsAccepted,
+				tracks:          tracksAccepted,
 			}
 		}
 	}
@@ -1338,7 +1493,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			continue
 		}
 		if _, err := tx.NewRaw(`INSERT INTO provider_source_release_artist_credit(provider_source_id, provider_id, release_id, position, artist_id, name, name_join_phrase, authority, fetch_order)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket.ProviderSourceID, providerID, credit.ReleaseID, credit.Position, credit.ArtistID, credit.Name, credit.NameJoinPhrase, accepted.authority, ticket.FetchOrder).Exec(ctx); err != nil {
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket.ProviderSourceID, providerID, credit.ReleaseID, credit.Position, credit.ArtistID, credit.Name, credit.NameJoinPhrase, accepted.creditAuthority, ticket.FetchOrder).Exec(ctx); err != nil {
 			return err
 		}
 	}
@@ -1354,7 +1509,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			continue
 		}
 		if _, err := tx.NewRaw(`INSERT INTO provider_source_release_track(provider_source_id, provider_id, track_id, release_id, recording_id, medium, position, displayed_number, authority, fetch_order)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket.ProviderSourceID, providerID, track.ID, track.ReleaseID, track.RecordingID, track.Medium, track.Position, track.DisplayedNumber, accepted.authority, ticket.FetchOrder).Exec(ctx); err != nil {
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, ticket.ProviderSourceID, providerID, track.ID, track.ReleaseID, track.RecordingID, track.Medium, track.Position, track.DisplayedNumber, accepted.trackAuthority, ticket.FetchOrder).Exec(ctx); err != nil {
 			return err
 		}
 	}

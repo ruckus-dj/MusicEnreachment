@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -571,19 +572,8 @@ func (acquisition *MatchingAcquisitionService) sealReleaseHydration(ctx context.
 		if err != nil {
 			return false, true, err
 		}
-		var release struct {
-			ID    string `json:"id"`
-			Media *[]struct {
-				Tracks *[]json.RawMessage `json:"tracks"`
-			} `json:"media"`
-		}
-		if json.Unmarshal(response.Payload, &release) != nil || release.ID != id || release.Media == nil {
+		if err := musicbrainz.ValidateLookupPayload("release", id, response.Payload); err != nil {
 			return false, true, fmt.Errorf("accepted selected release response is malformed: %w", ErrInvalidMatchingAcquisitionResponse)
-		}
-		for _, medium := range *release.Media {
-			if medium.Tracks == nil {
-				return false, true, fmt.Errorf("accepted selected release track list is unavailable: %w", ErrInvalidMatchingAcquisitionResponse)
-			}
 		}
 		lookupKeys = append(lookupKeys, lookup.CacheKey)
 		payloadDigest := sha256.Sum256(response.Payload)

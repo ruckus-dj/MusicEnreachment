@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
 
@@ -182,7 +183,7 @@ func (repository *SetupManagerRepository) GetMatchingArtistResponse(ctx context.
 }
 
 func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID uuid.UUID, cacheKey string, fence *ProviderDeliveryFence) (*MatchingArtistResponse, error) {
-	query := `SELECT dependency.accepted_artist_response::text ` + artistResponseScope + `
+	query := `SELECT dependency.accepted_artist_response::text, child.kind, dependency.cache_key ` + artistResponseScope + `
 		AND dependency.request_id=? AND dependency.accepted_artist_response IS NOT NULL`
 	args := []any{requestID}
 	if runID != uuid.Nil {
@@ -197,8 +198,8 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 		query += ` AND dependency.cache_key=?`
 		args = append(args, cacheKey)
 	}
-	var encoded string
-	if err := db.NewRaw(query, args...).Scan(ctx, &encoded); errors.Is(err, sql.ErrNoRows) {
+	var encoded, kind, savedKey string
+	if err := db.NewRaw(query, args...).Scan(ctx, &encoded, &kind, &savedKey); errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	} else if err != nil {
 		return nil, fmt.Errorf("read accepted artist matching response: %w", err)
@@ -207,11 +208,19 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 	if err := json.Unmarshal([]byte(encoded), &receipt); err != nil {
 		return nil, fmt.Errorf("decode accepted artist matching response: %w", err)
 	}
+	if receipt.Kind != kind || receipt.CacheKey != savedKey {
+		return nil, errors.New("accepted artist matching response identity differs from dependency")
+	}
 	return &receipt, nil
 }
 
 func (repository *ProviderCacheRepository) ReplayMatchingArtistResponse(ctx context.Context, fence ProviderDeliveryFence) (bool, error) {
 	receipt, err := getMatchingArtistResponse(ctx, repository.db, uuid.Nil, fence.OperationID, "", &fence)
+	if receipt != nil && receipt.Kind == "provider_release_lookup" {
+		if !validReleaseLookupReuse(receipt.CacheKey, receipt.Payload) {
+			return false, errors.New("accepted artist matching lookup receipt payload is invalid")
+		}
+	}
 	return receipt != nil, err
 }
 
@@ -236,6 +245,9 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 		releaseKey := strings.TrimPrefix(key, "release-lookup:")
 		if id, err := uuid.Parse(releaseKey); err != nil || key != "release-lookup:"+id.String() {
 			return errors.New("accepted artist lookup has an invalid release key")
+		}
+		if err := musicbrainz.ValidateLookupPayload("release", releaseKey, payload); err != nil {
+			return fmt.Errorf("accepted artist lookup payload is invalid: %w", err)
 		}
 		projection, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, source.ConfigurationIdentity,
 			[]string{releaseKey}, []string{key}, false)
@@ -277,6 +289,7 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ct
 		AND dependency.request_id=?)`, fence.OperationID).Scan(ctx, &needed); err != nil || !needed {
 		return false, err
 	}
+	var captured bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return err
@@ -301,6 +314,14 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ct
 		if !matchingJSONEqual(expected.Payload, cached.Payload) || !equalOptionalString(expected.Revision, cached.Revision) {
 			return errors.New("artist matching response changed before cache reuse")
 		}
+		if strings.HasPrefix(expected.CacheKey, "release-lookup:") && !validReleaseLookupReuse(expected.CacheKey, cached.Payload) {
+			return nil
+		}
+		if strings.HasPrefix(expected.CacheKey, "release-lookup:") {
+			if err := validatePregapReuseProjection(ctx, tx, source, expected.CacheKey, cached.Payload); err != nil {
+				return err
+			}
+		}
 		if err := captureMatchingArtistResponse(ctx, tx, fence, source, expected.CacheKey, cached.Payload, cached.Revision); err != nil {
 			return err
 		}
@@ -308,7 +329,8 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistResponseReuse(ct
 		if err == nil && receipt == nil {
 			return errors.New("artist matching response lost its delivery")
 		}
+		captured = receipt != nil
 		return err
 	})
-	return err == nil, err
+	return captured, err
 }

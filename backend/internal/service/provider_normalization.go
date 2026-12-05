@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -52,6 +53,9 @@ func NormalizeMusicBrainzArtistSearch(result musicbrainz.SearchResult) (persiste
 // NormalizeMusicBrainzArtistLookup retains the direct artist card independently
 // of the partial artist evidence embedded in other responses.
 func NormalizeMusicBrainzArtistLookup(result musicbrainz.LookupResult) (persistence.ProviderGraph, error) {
+	if err := musicbrainz.ValidateLookupPayload("artist", result.Entity.ID, result.Entity.Raw); err != nil {
+		return persistence.ProviderGraph{}, err
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(result.Entity.Raw, &raw); err != nil {
 		return persistence.ProviderGraph{}, fmt.Errorf("decode MusicBrainz artist: %w", err)
@@ -115,6 +119,9 @@ func NormalizeMusicBrainzRecordingSearch(result musicbrainz.SearchResult) (persi
 // NormalizeMusicBrainzReleaseLookup marks only the requested top-level release
 // complete. Nested release summaries never become complete by implication.
 func NormalizeMusicBrainzReleaseLookup(result musicbrainz.LookupResult) (persistence.ProviderGraph, error) {
+	if err := musicbrainz.ValidateLookupPayload("release", result.Entity.ID, result.Entity.Raw); err != nil {
+		return persistence.ProviderGraph{}, err
+	}
 	var graph persistence.ProviderGraph
 	if err := normalizeRelease(result.Entity.Raw, &graph, true, true, 3); err != nil {
 		return persistence.ProviderGraph{}, err
@@ -126,6 +133,9 @@ func NormalizeMusicBrainzReleaseLookup(result musicbrainz.LookupResult) (persist
 // NormalizeMusicBrainzRecordingLookup stores the directly observed recording.
 // Embedded releases contribute identities, not release cards.
 func NormalizeMusicBrainzRecordingLookup(result musicbrainz.LookupResult) (persistence.ProviderGraph, error) {
+	if err := musicbrainz.ValidateLookupPayload("recording", result.Entity.ID, result.Entity.Raw); err != nil {
+		return persistence.ProviderGraph{}, err
+	}
 	var graph persistence.ProviderGraph
 	if err := normalizeRecording(result.Entity.Raw, &graph, 3, true); err != nil {
 		return persistence.ProviderGraph{}, err
@@ -166,22 +176,66 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 	if !validMBIDString(id) || title == "" {
 		return fmt.Errorf("MusicBrainz release is missing a valid id or title")
 	}
+	// Credits are one ordered observation. At equal authority keep the first
+	// present list; a sparse summary must not replace its raw source or edges.
+	credit, present := raw["artist-credit"]
+	acceptCredits := present && string(credit) != "null"
+	var previousRaw json.RawMessage
+	existingRelease := false
+	for _, entity := range graph.Entities {
+		if entity.Kind == "release" && entity.ProviderKey == strings.ToLower(id) {
+			existingRelease = true
+			if evidence, exists := entity.FieldEvidence["artist-credit"]; exists {
+				previousRaw = cloneJSON(entity.RawSource)
+				acceptCredits = acceptCredits && authority > evidence.Authority
+			}
+			break
+		}
+	}
+	mergeRaw := raw
+	if !acceptCredits && present {
+		mergeRaw = make(map[string]json.RawMessage, len(raw))
+		for key, value := range raw {
+			if key != "artist-credit" {
+				mergeRaw[key] = value
+			}
+		}
+	}
 	graph.Releases = appendUniqueRelease(graph.Releases, persistence.ProviderRelease{
 		ID:          uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+strings.ToLower(id))),
 		ProviderKey: strings.ToLower(id), Title: title, RawSource: cloneJSON(data),
 	})
-	if err := appendSourceEntity(graph, "release", id, title, raw, authority, complete); err != nil {
+	if err := appendSourceEntity(graph, "release", id, title, mergeRaw, authority, complete); err != nil {
 		return err
 	}
-	if err := normalizeCredits(id, raw["artist-credit"], graph); err != nil {
-		return err
+	for index := range graph.Entities {
+		entity := &graph.Entities[index]
+		if entity.Kind == "release" && entity.ProviderKey == strings.ToLower(id) {
+			if acceptCredits || !existingRelease {
+				entity.RawSource = cloneJSON(data)
+			} else if previousRaw != nil {
+				entity.RawSource = previousRaw
+			}
+			break
+		}
+	}
+	if acceptCredits {
+		for index := range graph.Releases {
+			if graph.Releases[index].ProviderKey == strings.ToLower(id) {
+				graph.Releases[index].RawSource = cloneJSON(data)
+				break
+			}
+		}
+		if err := normalizeCredits(id, credit, graph); err != nil {
+			return err
+		}
 	}
 	if !withTracks {
-		return setReleaseRelations(graph, id, raw, authority)
+		return setReleaseRelations(graph, id, mergeRaw, authority)
 	}
 	var media []json.RawMessage
 	if len(raw["media"]) == 0 || string(raw["media"]) == "null" {
-		return nil
+		return setReleaseRelations(graph, id, mergeRaw, authority)
 	}
 	if err := json.Unmarshal(raw["media"], &media); err != nil {
 		return fmt.Errorf("decode MusicBrainz release media: %w", err)
@@ -195,11 +249,16 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 		}
 		var tracks []json.RawMessage
 		if len(mediumRaw["tracks"]) == 0 || string(mediumRaw["tracks"]) == "null" {
-			trackCollectionComplete = false
-			continue
-		}
-		if err := json.Unmarshal(mediumRaw["tracks"], &tracks); err != nil {
+			var count *int
+			if !complete || json.Unmarshal(mediumRaw["track-count"], &count) != nil || count == nil || *count != 0 {
+				trackCollectionComplete = false
+			}
+		} else if err := json.Unmarshal(mediumRaw["tracks"], &tracks); err != nil {
 			return fmt.Errorf("decode MusicBrainz tracks: %w", err)
+		}
+		hasPregap := len(mediumRaw["pregap"]) > 0 && string(mediumRaw["pregap"]) != "null"
+		if hasPregap {
+			tracks = append([]json.RawMessage{mediumRaw["pregap"]}, tracks...)
 		}
 		for trackIndex, track := range tracks {
 			var trackRaw map[string]json.RawMessage
@@ -220,7 +279,11 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 			recordingID := stringField(recording, "id")
 			displayed := stringField(trackRaw, "number")
 			if displayed == "" {
-				displayed = strconv.Itoa(trackIndex + 1)
+				number := trackIndex + 1
+				if hasPregap {
+					number = trackIndex
+				}
+				displayed = strconv.Itoa(number)
 			}
 			trackMBID := stringField(trackRaw, "id")
 			trackKey := fmt.Sprintf("musicbrainz:track:%s:%d:%d:%s", strings.ToLower(id), mediumIndex, trackIndex, strings.ToLower(recordingID))
@@ -261,7 +324,7 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 			}
 		}
 	}
-	if err := setReleaseRelations(graph, id, raw, authority); err != nil {
+	if err := setReleaseRelations(graph, id, mergeRaw, authority); err != nil {
 		return err
 	}
 	if trackCollectionComplete {
@@ -288,6 +351,10 @@ func setNormalizedReleaseTracks(graph *persistence.ProviderGraph, releaseID stri
 		encoded, err := json.Marshal(tracks)
 		if err != nil {
 			return fmt.Errorf("encode MusicBrainz normalized tracks: %w", err)
+		}
+		encoded, err = canonicalMusicBrainzField(encoded)
+		if err != nil {
+			return fmt.Errorf("canonicalize MusicBrainz normalized tracks: %w", err)
 		}
 		fields["normalized_tracks"] = encoded
 		entity.Fields, err = json.Marshal(fields)
@@ -344,7 +411,19 @@ func appendSourceEntity(graph *persistence.ProviderGraph, kind, id, name string,
 		if key == "id" {
 			continue
 		}
-		fields[key] = cloneJSON(value)
+		canonical, err := canonicalMusicBrainzField(value)
+		if err != nil {
+			return fmt.Errorf("canonicalize MusicBrainz %s field %s: %w", kind, key, err)
+		}
+		// Genres and ISRCs are sets of independent identifiers/observations,
+		// unlike credits, tracklists, and label/catalog pairs.
+		if key == "genres" || key == "isrcs" {
+			canonical, err = canonicalMusicBrainzUnorderedArray(canonical)
+			if err != nil {
+				return fmt.Errorf("canonicalize MusicBrainz %s field %s: %w", kind, key, err)
+			}
+		}
+		fields[key] = canonical
 	}
 	encoded, err := json.Marshal(fields)
 	if err != nil {
@@ -411,6 +490,14 @@ func normalizeCredits(releaseID string, rawCredits json.RawMessage, graph *persi
 	if err := json.Unmarshal(rawCredits, &credits); err != nil {
 		return fmt.Errorf("decode MusicBrainz artist credits: %w", err)
 	}
+	releaseUUID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+strings.ToLower(releaseID)))
+	retained := graph.Credits[:0]
+	for _, credit := range graph.Credits {
+		if credit.ReleaseID != releaseUUID {
+			retained = append(retained, credit)
+		}
+	}
+	graph.Credits = retained
 	for position, item := range credits {
 		var credit map[string]json.RawMessage
 		if err := json.Unmarshal(item, &credit); err != nil {
@@ -433,20 +520,10 @@ func normalizeCredits(releaseID string, rawCredits json.RawMessage, graph *persi
 			creditName = name
 		}
 		normalizedCredit := persistence.ProviderReleaseArtistCredit{
-			ReleaseID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+strings.ToLower(releaseID))),
+			ReleaseID: releaseUUID,
 			Position:  position, ArtistID: artistID, Name: creditName, NameJoinPhrase: stringField(credit, "joinphrase"),
 		}
-		foundCredit := false
-		for index := range graph.Credits {
-			if graph.Credits[index].ReleaseID == normalizedCredit.ReleaseID && graph.Credits[index].Position == position {
-				graph.Credits[index] = normalizedCredit
-				foundCredit = true
-				break
-			}
-		}
-		if !foundCredit {
-			graph.Credits = append(graph.Credits, normalizedCredit)
-		}
+		graph.Credits = append(graph.Credits, normalizedCredit)
 	}
 	return nil
 }
@@ -548,6 +625,30 @@ func validMBIDString(value string) bool {
 
 func cloneJSON(value json.RawMessage) json.RawMessage {
 	return append(json.RawMessage(nil), value...)
+}
+
+// canonicalMusicBrainzField orders object keys recursively while leaving array
+// order and JSON number tokens intact. The response payload is not rewritten.
+func canonicalMusicBrainzField(value json.RawMessage) (json.RawMessage, error) {
+	decoder := json.NewDecoder(strings.NewReader(string(value)))
+	decoder.UseNumber()
+	var decoded any
+	if err := decoder.Decode(&decoded); err != nil {
+		return nil, err
+	}
+	return json.Marshal(decoded)
+}
+
+func canonicalMusicBrainzUnorderedArray(value json.RawMessage) (json.RawMessage, error) {
+	if len(value) == 0 || value[0] != '[' {
+		return value, nil
+	}
+	var elements []json.RawMessage
+	if err := json.Unmarshal(value, &elements); err != nil {
+		return nil, err
+	}
+	sort.Slice(elements, func(i, j int) bool { return string(elements[i]) < string(elements[j]) })
+	return json.Marshal(elements)
 }
 
 func appendUniqueArtist(values []persistence.ProviderArtist, value persistence.ProviderArtist) []persistence.ProviderArtist {

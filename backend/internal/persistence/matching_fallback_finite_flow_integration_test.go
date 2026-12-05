@@ -46,7 +46,7 @@ func testAutomaticFallbackFiniteFlowWithRecoveryCallback(t *testing.T, historica
 	testAutomaticFallbackFiniteFlowWithDatabase(t, historicalStageLookup, emptyPlan, exhaustPlan, publishReview, afterPublication, beforePublication, nil, nil, false, publishUnique...)
 }
 
-func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool, publishReview bool, afterPublication func(uniquePublicationApplyFixture), beforePublication func(*testing.T, context.Context, *bun.DB, *persistence.SetupManagerRepository, *fallbackHandoffRiverInserter, uuid.UUID, int64, *jobs.MatchingEvaluationWorker), database *bun.DB, _ func(*testing.T, context.Context, *bun.DB, uuid.UUID, int64, int64) bool, requestBoundAdmission bool, publishUnique ...bool) {
+func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool, publishReview bool, afterPublication func(uniquePublicationApplyFixture), beforePublication func(*testing.T, context.Context, *bun.DB, *persistence.SetupManagerRepository, *fallbackHandoffRiverInserter, uuid.UUID, int64, *jobs.MatchingEvaluationWorker), database *bun.DB, hydrationCheck func(*testing.T, context.Context, *bun.DB, *persistence.SetupManagerRepository, *service.MatchingAcquisitionService, uuid.UUID, uuid.UUID, int64, persistence.MatchingDeliveryClaim), requestBoundAdmission bool, publishUnique ...bool) {
 	if len(publishUnique) < 3 || publishUnique[2] {
 		t.Parallel()
 	}
@@ -423,7 +423,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 				t.Fatalf("hydration coverage=%d, want %d: %v", len(manifest.Lookups), expected, err)
 			}
 			for _, lookup := range manifest.Lookups {
-				payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Unrelated Album","media":[{"position":1,"tracks":[{"id":%q,"number":"1","recording":{"id":%q,"title":"Unrelated Song"}}]}]}`, lookup.ReleaseID, uuid.New(), recordingID))
+				payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Unrelated Album","media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":%q,"position":1,"title":"Unrelated Song","number":"1","recording":{"id":%q,"title":"Unrelated Song"}}]}]}`, lookup.ReleaseID, uuid.New(), recordingID))
 				graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
 				if err != nil {
 					t.Fatal(err)
@@ -516,9 +516,9 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	if err != nil || lookupOperation.RiverJobID == nil {
 		t.Fatalf("read registered release lookup: operation=%+v err=%v", lookupOperation, err)
 	}
-	lookupPayload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Captured Album","artist-credit":[{"name":"Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Artist"}}],"media":[{"position":1,"tracks":[{"id":%q,"number":"1","length":180000,"recording":{"id":%q,"title":"Receipt Track","artist-credit":[{"name":"Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Artist"}}]}}]}]}`, releaseID, trackID, recordingID))
+	lookupPayload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Captured Album","artist-credit":[{"name":"Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":%q,"position":1,"title":"Receipt Track","number":"1","length":180000,"recording":{"id":%q,"title":"Receipt Track","artist-credit":[{"name":"Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Artist"}}]}}]}]}`, releaseID, trackID, recordingID))
 	if uniquePublication {
-		lookupPayload = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Captured Album","artist-credit":[{"name":"Release Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Release Artist"}}],"media":[{"position":1,"tracks":[{"id":"90000000-0000-4000-8000-0000000000fa","number":"1","title":"Track Override Alpha","artist-credit":[{"name":"Track Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Track Artist"}}],"length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000fb","title":"Original Recording Alpha","artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}},{"id":"90000000-0000-4000-8000-0000000000fc","number":"2","title":"Track Override Beta","artist-credit":[{"name":"Track Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Track Artist"}}],"length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000fd","title":"Original Recording Beta","artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}}]}]}`, releaseID))
+		lookupPayload = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Captured Album","artist-credit":[{"name":"Release Artist","artist":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name":"Release Artist"}}],"media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[{"id":"90000000-0000-4000-8000-0000000000fa","position":1,"number":"1","title":"Track Override Alpha","artist-credit":[{"name":"Track Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Track Artist"}}],"length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000fb","title":"Original Recording Alpha","artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}},{"id":"90000000-0000-4000-8000-0000000000fc","position":2,"number":"2","title":"Track Override Beta","artist-credit":[{"name":"Track Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Track Artist"}}],"length":180000,"recording":{"id":"90000000-0000-4000-8000-0000000000fd","title":"Original Recording Beta","artist-credit":[{"name":"Recording Artist","artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}}]}]}`, releaseID))
 		uniqueLookupHTTPPayload = lookupPayload
 		// This fixture asserts distinct shared recording and position credits.
 		// Only dedicated recording lookups provide the shared metadata.
@@ -527,7 +527,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 			{"90000000-0000-4000-8000-0000000000fd", "Original Recording Beta"},
 		} {
 			payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":%q,"artist-credit":[{"name":"Recording Artist",
-				"artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}]}`, recording.id, recording.title))
+				"artist":{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Recording Artist"}}],"releases":[]}`, recording.id, recording.title))
 			graph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
 			if err != nil {
 				t.Fatalf("normalize direct recording evidence: %v", err)
@@ -585,6 +585,10 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	}
 
 	wakeID, claim = claimWake()
+	if hydrationCheck != nil {
+		hydrationCheck(t, ctx, fixture.db, fixture.repository, acquisition, parentID, lookup.RequestID, wakeID, claim)
+		return
+	}
 	advance(wakeID, claim)
 
 	applicability, exists, err := fixture.repository.GetMatchingAcquisition(ctx, parentID)

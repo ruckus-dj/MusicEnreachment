@@ -61,10 +61,10 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 	}
 	acceptRelease := func(id, position, embedded string) {
 		t.Helper()
-		body := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Edition","media":[{"tracks":[
-			{"title":%q,"artist-credit":[{"name":%q,"artist":{"id":%q,"name":"Artist"}}],
+		body := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Edition","media":[{"track-count":1,"track-offset":0,"tracks":[
+			{"id":%q,"position":1,"number":"1","title":%q,"artist-credit":[{"name":%q,"artist":{"id":%q,"name":"Artist"}}],
 			"recording":{"id":%q,"title":%q}}
-		]}]}`, id, position, position, artist, recording, embedded))
+		]}]}`, id, uuid.NewString(), position, position, artist, recording, embedded))
 		graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: body}})
 		accept("release-lookup:"+id, body, graph, err)
 	}
@@ -112,14 +112,14 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 
 	for _, title := range []string{"Original direct title", "Direct recording"} {
 		body := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":%q,"artist-credit":[
-			{"name":"Direct credit","artist":{"id":%q,"name":"Artist"}}]}`, recording, title, artist))
+			{"name":"Direct credit","artist":{"id":%q,"name":"Artist"}}],"releases":[]}`, recording, title, artist))
 		graph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: body}})
 		accept("recording-lookup:"+recording, body, graph, err)
 		if storedTitle, _ := readShared(); storedTitle != title {
 			t.Fatalf("direct lookup did not write new title %q: got %q", title, storedTitle)
 		}
 	}
-	markedPayload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Do not accept"}`, recording))
+	markedPayload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Do not accept","releases":[]}`, recording))
 	markedGraph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: markedPayload}})
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +151,8 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: unmarkedTicket, FetchedAt: time.Now().UTC(), Payload: markedPayload, Graph: markedGraph,
+		Ticket: unmarkedTicket, FetchedAt: time.Now().UTC(),
+		Payload: json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Edition","media":[]}`, editionA)), Graph: markedGraph,
 	}); err == nil {
 		t.Fatal("provider accepted unmarked recording details from a release lookup")
 	}
@@ -232,13 +233,13 @@ func TestMusicBrainzNestedLookupsDoNotOverwriteCards(t *testing.T) {
 	body := json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"Canonical Artist","sort-name":"Artist, Canonical"}`, artist))
 	graph, err := service.NormalizeMusicBrainzArtistLookup(lookup(body))
 	accept("artist-lookup:"+artist, body, graph, err)
-	body = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Canonical Recording"}`, recording))
+	body = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Canonical Recording","releases":[]}`, recording))
 	graph, err = service.NormalizeMusicBrainzRecordingLookup(lookup(body))
 	accept("recording-lookup:"+recording, body, graph, err)
 	body = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Canonical Release","artist-credit":[
 		{"name":"Release credit","joinphrase":" feat. ","artist":{"id":%q,"name":"Wrong Artist"}},
 		{"name":"Guest credit","artist":{"id":%q,"name":"Guest nested"}}],
-		"media":[{"tracks":[{"title":"Position title","number":"A1","recording":{"id":%q,"title":"Wrong Recording"}}]}]}`,
+		"media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"00000000-0000-4000-8000-000000000106","position":1,"title":"Position title","number":"A1","recording":{"id":%q,"title":"Wrong Recording"}}]}]}`,
 		release, artist, otherArtist, recording))
 	graph, err = service.NormalizeMusicBrainzReleaseLookup(lookup(body))
 	accept("release-lookup:"+release, body, graph, err)
@@ -413,7 +414,7 @@ func TestMusicBrainzNestedLookupsDoNotOverwriteCards(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	body = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Other recording"}`, recording))
+	body = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Other recording","releases":[]}`, recording))
 	graph, err = service.NormalizeMusicBrainzRecordingLookup(lookup(body))
 	if err != nil {
 		t.Fatal(err)

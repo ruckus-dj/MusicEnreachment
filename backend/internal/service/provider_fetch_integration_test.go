@@ -93,8 +93,13 @@ func TestArtworkLookupUsesOnlyVersionedAcceptedResponsePostgreSQL(t *testing.T) 
 		t.Fatal(err)
 	}
 	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: ticket, FetchedAt: time.Now(), Payload: []byte(`{"id":"` + id + `","title":"Old","relations":[]}`),
+		Ticket: ticket, FetchedAt: time.Now(), Payload: []byte(`{"id":"` + id + `","title":"Old","media":[],"relations":[]}`),
 	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a cache entry written by an older version before lookup admission.
+	if _, err := db.ExecContext(ctx, `UPDATE provider_response_cache SET payload=?::jsonb WHERE provider_source_id=? AND cache_key=?`,
+		`{"id":"`+id+`","title":"Old","relations":[]}`, source.ID, "release-lookup:"+id); err != nil {
 		t.Fatal(err)
 	}
 	service := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
@@ -151,5 +156,75 @@ func TestArtworkLookupUsesOnlyVersionedAcceptedResponsePostgreSQL(t *testing.T) 
 	relations, err := service.LookupReleaseURLRelations(ctx, id)
 	if err != nil || len(relations) != 1 || relations[0].URL != "https://example.org/album" || calls.Load() != 3 {
 		t.Fatalf("reused artwork relations = %+v, calls=%d, err=%v", relations, calls.Load(), err)
+	}
+}
+
+func TestReleaseRefreshRejectsIncompleteWithoutChangingAcceptedProjectionPostgreSQL(t *testing.T) {
+	const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	const other = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const recording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	const track = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	body := `{"id":"` + id + `","title":"Album","artist-credit":[{"name":"Artist","joinphrase":"","artist":{"id":"` + artist + `","name":"Artist"}}],"media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"` + track + `","title":"Song","number":"1","position":1,"recording":{"id":"` + recording + `","title":"Song"}}]}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	if _, err := fetch.LookupRelease(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	type snapshot struct {
+		payload, fields, evidence string
+		fetched                   time.Time
+		tracks, credits           int
+	}
+	read := func() snapshot {
+		t.Helper()
+		var s snapshot
+		err := db.NewRaw(`SELECT c.payload::text,c.fetched_at,e.fields::text,e.field_evidence::text,
+			(SELECT count(*) FROM provider_source_release_track),
+			(SELECT count(*) FROM provider_source_release_artist_credit)
+			FROM provider_response_cache c JOIN provider_source_entity e
+			  ON e.provider_source_id=c.provider_source_id AND e.entity_kind='release' AND e.provider_key=?
+			WHERE c.cache_key=?`, id, "release-lookup:"+id).
+			Scan(ctx, &s.payload, &s.fetched, &s.fields, &s.evidence, &s.tracks, &s.credits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	before := read()
+	if before.tracks != 1 || before.credits != 1 {
+		t.Fatalf("seed edges = %+v", before)
+	}
+	for _, invalid := range []string{
+		`{"id":"` + id + `","title":"Album","media":[{"track-count":1}]}`,
+		`{"id":"` + other + `","title":"Album","media":[]}`,
+	} {
+		body = invalid
+		if _, err := fetch.LookupRelease(ctx, id); err == nil {
+			t.Fatalf("invalid refresh accepted: %s", invalid)
+		}
+		if after := read(); after != before {
+			t.Fatalf("invalid refresh changed accepted state: before=%+v after=%+v", before, after)
+		}
+	}
+	body = `{"id":"` + id + `","title":"Album","artist-credit":[],"media":[]}`
+	if _, err := fetch.LookupRelease(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	after := read()
+	if after.tracks != 0 || after.credits != 0 || !strings.Contains(after.fields, `"normalized_tracks": []`) ||
+		!strings.Contains(after.fields, `"normalized_artist_credits": []`) {
+		t.Fatalf("valid clear did not update fields and edges: %+v", after)
 	}
 }

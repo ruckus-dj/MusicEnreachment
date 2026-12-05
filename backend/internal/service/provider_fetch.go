@@ -508,7 +508,18 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if err != nil {
 		return service.failProviderOperation(ctx, operations, operation, epoch, err)
 	}
-	if response != nil && len(response.Payload) != 0 && !operation.ProviderExplicitRefresh {
+	cacheUsable := response != nil && len(response.Payload) != 0 && !operation.ProviderExplicitRefresh
+	if cacheUsable {
+		switch operation.Kind {
+		case "provider_release_lookup":
+			cacheUsable = musicbrainz.ValidateLookupPayload("release", intent.MBID, response.Payload) == nil
+		case "provider_recording_lookup":
+			cacheUsable = musicbrainz.ValidateLookupPayload("recording", intent.MBID, response.Payload) == nil
+		case "provider_artist_lookup":
+			cacheUsable = musicbrainz.ValidateLookupPayload("artist", intent.MBID, response.Payload) == nil
+		}
+	}
+	if cacheUsable {
 		if artistResponseKind {
 			captured, err := service.cache.CaptureMatchingArtistResponseReuse(ctx, artistDelivery, response)
 			if err != nil {
@@ -572,14 +583,18 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 		err = fetchErr
 		if err == nil {
 			payload = result.Raw
-			graph, err = NormalizeMusicBrainzReleaseLookup(result)
+			if err = musicbrainz.ValidateLookupPayload("release", intent.MBID, payload); err == nil {
+				graph, err = NormalizeMusicBrainzReleaseLookup(result)
+			}
 		}
 	case "provider_recording_lookup":
 		result, fetchErr := provider.LookupRecording(ctx, intent.MBID)
 		err = fetchErr
 		if err == nil {
 			payload = result.Raw
-			graph, err = NormalizeMusicBrainzRecordingLookup(result)
+			if err = musicbrainz.ValidateLookupPayload("recording", intent.MBID, payload); err == nil {
+				graph, err = NormalizeMusicBrainzRecordingLookup(result)
+			}
 		}
 	case "provider_release_search":
 		result, fetchErr := provider.SearchReleases(ctx, intent.Query, intent.Offset, intent.Limit)

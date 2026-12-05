@@ -26,7 +26,7 @@ func TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL(t *t
 		response := strings.NewReplacer(
 			`"title":"Fixture Album",`, `"title":"Fixture Album","date":"2014-09-10","country":"XW","status":"Official","barcode":"1234567890123",`+
 				`"release-group":{"id":"aa000000-bbbb-4ccc-8ddd-eeeeeeeeeeee","primary-type":"Album","secondary-types":["Live"],"first-release-date":"2014-05"},`,
-			`"position":1,"tracks"`, `"position":1,"title":"Disc A","format":"CD","track-count":1,"tracks"`,
+			`"position":1,"track-count"`, `"position":1,"title":"Disc A","format":"CD","track-count"`,
 			`"number":"1","recording"`, `"number":"07","length":123000,"recording"`,
 			`"length":201000,`, `"length":201000,"isrcs":["USABC2400001"],`,
 			`"name":"Fixture Artist"}}`, `"name":"Fixture Artist","sort-name":"Artist, Fixture"}}`,

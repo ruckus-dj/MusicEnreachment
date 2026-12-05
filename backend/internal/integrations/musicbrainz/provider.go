@@ -177,6 +177,9 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, e
 		return LookupResult{}, err
 	}
 	rawBody := collector.last()
+	if err := ValidateLookupPayload("artist", id, rawBody); err != nil {
+		return LookupResult{}, err
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &raw); err != nil {
 		return LookupResult{}, errors.New("invalid musicbrainz artist response")
@@ -212,6 +215,9 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 		return LookupResult{}, err
 	}
 	rawBody := collector.last()
+	if err := ValidateLookupPayload("release", id, rawBody); err != nil {
+		return LookupResult{}, err
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &raw); err != nil {
 		return LookupResult{}, errors.New("invalid musicbrainz release response")
@@ -244,6 +250,9 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult
 		return LookupResult{}, err
 	}
 	rawBody := collector.last()
+	if err := ValidateLookupPayload("recording", id, rawBody); err != nil {
+		return LookupResult{}, err
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &raw); err != nil {
 		return LookupResult{}, errors.New("invalid musicbrainz recording response")

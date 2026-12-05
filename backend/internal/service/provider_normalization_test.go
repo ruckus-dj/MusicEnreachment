@@ -25,8 +25,8 @@ func TestNormalizeMusicBrainzReleaseLookupPreservesOrderedCreditsTracksAndUnknow
 			{"artist":{"id":"` + artistMBID + `","name":"Artist","unknown_artist":1},"joinphrase":" feat. "},
 			{"artist":{"id":"` + artistMBID + `","name":"Artist"},"joinphrase":""}
 		],
-		"media":[{"tracks":[{"id":"` + trackMBID + `","number":"A-1","position":"1","length":9000,"recording":{"id":"` + recordingMBID + `","title":"Song","length":10000,"unknown_recording":true}},
-		{"number":"pregap","recording":{"id":"00000000-0000-4000-8000-000000000005","title":"Pregap"}}]}]
+		"media":[{"track-count":2,"track-offset":0,"tracks":[{"id":"` + trackMBID + `","number":"A-1","position":1,"title":"Song","length":9000,"recording":{"id":"` + recordingMBID + `","title":"Song","length":10000,"unknown_recording":true}},
+		{"id":"00000000-0000-4000-8000-000000000006","number":"pregap","position":2,"title":"Pregap","recording":{"id":"00000000-0000-4000-8000-000000000005","title":"Pregap"}}]}]
 	}`)}}
 	graph, err := NormalizeMusicBrainzReleaseLookup(result)
 	if err != nil {
@@ -74,7 +74,7 @@ func TestNormalizeMusicBrainzReleaseLookupPreservesOrderedCreditsTracksAndUnknow
 	if len(graph.Recordings) != 2 || graph.Recordings[0].Title != "" || graph.Recordings[0].RawSource != nil || graph.Recordings[1].Title != "" || graph.Recordings[1].RawSource != nil {
 		t.Fatalf("embedded recordings published provider-wide details: %+v", graph.Recordings)
 	}
-	if string(normalizedTrackValues[0].TrackRecording) != `{"id":"`+recordingMBID+`","title":"Song","length":10000,"unknown_recording":true}` {
+	if string(normalizedTrackValues[0].TrackRecording) != `{"id":"`+recordingMBID+`","length":10000,"title":"Song","unknown_recording":true}` {
 		t.Fatalf("position-scoped embedded recording = %s", normalizedTrackValues[0].TrackRecording)
 	}
 	if normalizedTrackValues[0].ArtistCredit != nil {
@@ -82,12 +82,141 @@ func TestNormalizeMusicBrainzReleaseLookupPreservesOrderedCreditsTracksAndUnknow
 	}
 }
 
+func TestNormalizeMusicBrainzReleaseLookupPregap(t *testing.T) {
+	pregap := `{"id":"00000000-0000-4000-8000-000000000006","position":0,"number":"0","title":"Hidden","artist-credit":[{"artist":{"id":"` + artistMBID + `","name":"First"},"joinphrase":" & "},{"artist":{"id":"00000000-0000-4000-8000-000000000007","name":"Second"},"joinphrase":""}],"recording":{"id":"00000000-0000-4000-8000-000000000005","title":"Hidden"}}`
+	main := `{"id":"` + trackMBID + `","position":1,"number":"1","title":"Song","recording":{"id":"` + recordingMBID + `","title":"Song"}}`
+	data := `{"id":"00000000-0000-4000-8000-000000000008","position":2,"number":"2","title":"Data","recording":{"id":"00000000-0000-4000-8000-000000000009","title":"Data"}}`
+	for _, tc := range []struct {
+		name, medium string
+		count        int
+	}{
+		{"with main and data", `{"track-count":1,"track-offset":0,"pregap":` + pregap + `,"tracks":[` + main + `],"data-tracks":[` + data + `]}`, 2},
+		{"pregap only", `{"track-count":0,"pregap":` + pregap + `}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := json.RawMessage(`{"id":"` + releaseMBID + `","title":"Album","media":[` + tc.medium + `]}`)
+			graph, err := NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{ID: releaseMBID, Raw: raw}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(graph.Tracks) != tc.count || graph.Tracks[0].Position != 0 || graph.Tracks[0].DisplayedNumber != "0" ||
+				graph.Tracks[0].ID != uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:00000000-0000-4000-8000-000000000006")) {
+				t.Fatalf("tracks = %+v", graph.Tracks)
+			}
+			if tc.count == 2 && (graph.Tracks[1].Position != 1 || graph.Tracks[1].DisplayedNumber != "1") {
+				t.Fatalf("main position = %+v", graph.Tracks[1])
+			}
+			var fields struct {
+				Tracks []persistence.ProviderNormalizedTrack `json:"normalized_tracks"`
+			}
+			if err := json.Unmarshal(graph.Entities[0].Fields, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if len(fields.Tracks) != tc.count || fields.Tracks[0].ArtistCredit == nil ||
+				!strings.Contains(string(fields.Tracks[0].TrackRecording), `"title":"Hidden"`) || !strings.Contains(string(graph.Releases[0].RawSource), `"data-tracks"`) && tc.count == 2 {
+				t.Fatalf("projection = %+v raw = %s", fields.Tracks, graph.Releases[0].RawSource)
+			}
+			var credits []struct {
+				JoinPhrase string                `json:"joinphrase"`
+				Artist     struct{ Name string } `json:"artist"`
+			}
+			if err := json.Unmarshal(*fields.Tracks[0].ArtistCredit, &credits); err != nil || len(credits) != 2 || credits[0].Artist.Name != "First" || credits[0].JoinPhrase != " & " || credits[1].Artist.Name != "Second" {
+				t.Fatalf("ordered pregap credits = %+v, err=%v", credits, err)
+			}
+		})
+	}
+}
+
+func TestCanonicalMusicBrainzField(t *testing.T) {
+	first := json.RawMessage(`{"b":[{"y":9007199254740993,"x":1},{"x":2}],"a":null}`)
+	reorderedKeys := json.RawMessage(`{"a":null,"b":[{"x":1,"y":9007199254740993},{"x":2}]}`)
+	reorderedArray := json.RawMessage(`{"a":null,"b":[{"x":2},{"x":1,"y":9007199254740993}]}`)
+	canonical := func(raw json.RawMessage) string {
+		t.Helper()
+		result, err := canonicalMusicBrainzField(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(result)
+	}
+	if canonical(first) != canonical(reorderedKeys) {
+		t.Fatal("object key order changed the canonical value")
+	}
+	if canonical(first) == canonical(reorderedArray) {
+		t.Fatal("array order was lost")
+	}
+	if got := canonical(first); got != `{"a":null,"b":[{"x":1,"y":9007199254740993},{"x":2}]}` {
+		t.Fatalf("canonical value = %s", got)
+	}
+}
+
+func TestCanonicalMusicBrainzUnorderedArray(t *testing.T) {
+	first, err := canonicalMusicBrainzField(json.RawMessage(`[{"name":"Rock","count":1},{"name":"Pop","count":2}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := canonicalMusicBrainzField(json.RawMessage(`[{"count":2,"name":"Pop"},{"count":1,"name":"Rock"}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err = canonicalMusicBrainzUnorderedArray(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err = canonicalMusicBrainzUnorderedArray(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(first) != string(second) {
+		t.Fatalf("unordered fields differ: %s vs %s", first, second)
+	}
+}
+
+func TestNormalizeMusicBrainzReleaseLookupAdmission(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		wantErr bool
+	}{
+		{name: "empty media", payload: `"media":[]`},
+		{name: "empty medium", payload: `"media":[{"track-count":0}]`},
+		{name: "missing media", payload: `"other":true`, wantErr: true},
+		{name: "null media", payload: `"media":null`, wantErr: true},
+		{name: "partial medium", payload: `"media":[{"track-count":1}]`, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			raw := json.RawMessage(`{"id":"` + releaseMBID + `","title":"Album",` + test.payload + `}`)
+			graph, err := NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: raw}})
+			if (err != nil) != test.wantErr {
+				t.Fatalf("normalization error = %v, wantErr %v", err, test.wantErr)
+			}
+			if !test.wantErr {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(graph.Entities[0].Fields, &fields); err != nil {
+					t.Fatal(err)
+				}
+				if string(fields["normalized_tracks"]) != "[]" {
+					t.Fatalf("empty medium not observed as empty: %s", graph.Entities[0].Fields)
+				}
+			}
+		})
+	}
+	raw := json.RawMessage(`{"id":"` + releaseMBID + `","title":"Album","media":[]}`)
+	_, err := NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{
+		ID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Raw: raw,
+	}})
+	if err == nil {
+		t.Fatal("lookup identity mismatch was accepted")
+	}
+}
+
 func TestNormalizeMusicBrainzRecordingEvidenceIsDirectOnly(t *testing.T) {
 	const trackArtistMBID = "00000000-0000-4000-8000-000000000010"
 	recordingArtistCredit := json.RawMessage(`[{"name":"Recording Artist","joinphrase":"","artist":{"id":"` + artistMBID + `","name":"Recording Artist","sort-name":"Artist, Recording"}}]`)
-	recordingRaw := json.RawMessage(`{"id":"` + recordingMBID + `","title":"Recording","length":10000,"artist-credit":` + string(recordingArtistCredit) + `,"unknown_recording":{"kept":true}}`)
+	recordingRaw := json.RawMessage(`{"id":"` + recordingMBID + `","title":"Recording","length":10000,"releases":[],"artist-credit":` + string(recordingArtistCredit) + `,"unknown_recording":{"kept":true}}`)
 	positionCredit := json.RawMessage(`[{"name":"Track Artist","joinphrase":" feat. ","artist":{"id":"` + trackArtistMBID + `","name":"Track Artist"}}]`)
-	releaseRaw := json.RawMessage(`{"id":"` + releaseMBID + `","title":"Album","media":[{"tracks":[{"id":"` + trackMBID + `","number":"A-1","title":"Track Title","length":9000,"artist-credit":` + string(positionCredit) + `,"recording":` + string(recordingRaw) + `}]}]}`)
+	releaseRaw := json.RawMessage(`{"id":"` + releaseMBID + `","title":"Album","media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"` + trackMBID + `","number":"A-1","position":1,"title":"Track Title","length":9000,"artist-credit":` + string(positionCredit) + `,"recording":` + string(recordingRaw) + `}]}]}`)
 	recording := musicbrainz.Entity{Raw: recordingRaw}
 	release := musicbrainz.Entity{Raw: releaseRaw}
 
@@ -173,11 +302,17 @@ func TestNormalizeMusicBrainzRecordingEvidenceIsDirectOnly(t *testing.T) {
 				"length":            `10000`,
 				"artist-credit":     string(recordingArtistCredit),
 				"unknown_recording": `{"kept":true}`,
+				"releases":          `[]`,
 			}
 			if len(fields) != len(wantFields) {
 				t.Fatalf("recording source fields = %s", entity.Fields)
 			}
 			for field, want := range wantFields {
+				canonical, err := canonicalMusicBrainzField(json.RawMessage(want))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = string(canonical)
 				if string(fields[field]) != want {
 					t.Fatalf("recording source field %q = %s, want %s", field, fields[field], want)
 				}
@@ -219,10 +354,12 @@ func TestNormalizeMusicBrainzRecordingEvidenceIsDirectOnly(t *testing.T) {
 				track.LengthMS == nil || *track.LengthMS != 9000 || track.Title != "Track Title" {
 				t.Fatalf("normalized track = %+v", track)
 			}
-			if track.ArtistCredit == nil || string(*track.ArtistCredit) != string(positionCredit) {
+			canonicalCredit, _ := canonicalMusicBrainzField(positionCredit)
+			if track.ArtistCredit == nil || string(*track.ArtistCredit) != string(canonicalCredit) {
 				t.Fatalf("track artist credit = %v, want %s", track.ArtistCredit, positionCredit)
 			}
-			if string(track.TrackRecording) != string(recordingRaw) {
+			canonicalRecording, _ := canonicalMusicBrainzField(recordingRaw)
+			if string(track.TrackRecording) != string(canonicalRecording) {
 				t.Fatalf("position-scoped recording = %s, want %s", track.TrackRecording, recordingRaw)
 			}
 		})
@@ -379,9 +516,109 @@ func TestAppendSourceEntityMergesFieldAuthorityIndependently(t *testing.T) {
 	}
 }
 
+func TestNormalizeRecordingSearchRepeatedReleaseCredits(t *testing.T) {
+	firstCredits := `[{"name":"First","joinphrase":" & ","artist":{"id":"` + artistMBID + `","name":"First"}},{"name":"Second","artist":{"id":"` + trackMBID + `","name":"Second"}}]`
+	shortCredits := `[{"name":"Other","artist":{"id":"` + trackMBID + `","name":"Other"}}]`
+	release := func(suffix string) string {
+		return `{"id":"` + releaseMBID + `","title":"Album"` + suffix + `}`
+	}
+	first := release(`,"artist-credit":` + firstCredits)
+	for _, tc := range []struct {
+		name        string
+		first       string
+		second      string
+		wantRaw     string
+		wantCredits string
+		wantCount   int
+	}{
+		{"shorter", first, release(`,"artist-credit":` + shortCredits), first, firstCredits, 2},
+		{"empty", first, release(`,"artist-credit":[]`), first, firstCredits, 2},
+		{"missing", first, release(``), first, firstCredits, 2},
+		{"null", first, release(`,"artist-credit":null`), first, firstCredits, 2},
+		{"initially missing", release(``), first, first, firstCredits, 2},
+		{"initially empty", release(`,"artist-credit":[]`), first, release(`,"artist-credit":[]`), `[]`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hit := func(id, summary string) musicbrainz.Entity {
+				return musicbrainz.Entity{Raw: json.RawMessage(`{"id":"` + id + `","title":"Song","releases":[` + summary + `]}`)}
+			}
+			graph, err := NormalizeMusicBrainzRecordingSearch(musicbrainz.SearchResult{Items: []musicbrainz.Entity{
+				hit(recordingMBID, tc.first), hit(trackMBID, tc.second),
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(graph.Releases) != 1 || string(graph.Releases[0].RawSource) != tc.wantRaw {
+				t.Fatalf("release raw source = %+v, want %s", graph.Releases, tc.wantRaw)
+			}
+			if len(graph.Entities) != 1 || string(graph.Entities[0].RawSource) != tc.wantRaw {
+				t.Fatalf("entity raw source = %+v, want %s", graph.Entities, tc.wantRaw)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(graph.Entities[0].Fields, &fields); err != nil {
+				t.Fatal(err)
+			}
+			wantCredits, err := canonicalMusicBrainzField(json.RawMessage(tc.wantCredits))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(fields["artist-credit"]) != string(wantCredits) || len(graph.Credits) != tc.wantCount {
+				t.Fatalf("credit fields = %s, edges = %+v", fields["artist-credit"], graph.Credits)
+			}
+			if tc.wantCount == 2 {
+				wantIDs := []string{artistMBID, trackMBID}
+				wantNames := []string{"First", "Second"}
+				wantJoins := []string{" & ", ""}
+				for i, edge := range graph.Credits {
+					wantID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+wantIDs[i]))
+					if edge.Position != i || edge.ArtistID != wantID || edge.Name != wantNames[i] || edge.NameJoinPhrase != wantJoins[i] {
+						t.Fatalf("credit edge %d = %+v", i, edge)
+					}
+				}
+			}
+			var normalized []struct {
+				Position   int       `json:"position"`
+				ArtistID   uuid.UUID `json:"artist_id"`
+				JoinPhrase string    `json:"join_phrase"`
+			}
+			if err := json.Unmarshal(fields["normalized_artist_credits"], &normalized); err != nil {
+				t.Fatal(err)
+			}
+			if len(normalized) != len(graph.Credits) {
+				t.Fatalf("normalized = %+v, edges = %+v", normalized, graph.Credits)
+			}
+			for i, edge := range graph.Credits {
+				if normalized[i].Position != edge.Position || normalized[i].ArtistID != edge.ArtistID || normalized[i].JoinPhrase != edge.NameJoinPhrase {
+					t.Fatalf("normalized = %+v, edges = %+v", normalized, graph.Credits)
+				}
+			}
+		})
+	}
+}
+
+func TestNormalizeReleaseHigherAuthorityReplacesWholeCredits(t *testing.T) {
+	var graph persistence.ProviderGraph
+	first := json.RawMessage(`{"id":"` + releaseMBID + `","title":"Album","artist-credit":[{"artist":{"id":"` + artistMBID + `","name":"First"}},{"artist":{"id":"` + trackMBID + `","name":"Second"}}]}`)
+	second := json.RawMessage(`{"id":"` + releaseMBID + `","title":"Album","artist-credit":[]}`)
+	for i, raw := range []json.RawMessage{first, second} {
+		if err := normalizeRelease(raw, &graph, false, false, i+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(graph.Entities[0].Fields, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(graph.Credits) != 0 || string(fields["artist-credit"]) != "[]" ||
+		string(fields["normalized_artist_credits"]) != "[]" || string(graph.Entities[0].RawSource) != string(second) ||
+		string(graph.Releases[0].RawSource) != string(second) {
+		t.Fatalf("higher authority empty list not applied: %+v fields=%s", graph, graph.Entities[0].Fields)
+	}
+}
+
 func TestNormalizeReleaseTracksPreserveOmittedCollectionsAndHonorExplicitEmpty(t *testing.T) {
 	lookup := musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: json.RawMessage(`{
-		"id":"` + releaseMBID + `","title":"Album","media":[{"tracks":[{"id":"` + trackMBID + `","number":"1","recording":{"id":"` + recordingMBID + `","title":"Song"}}]}]
+		"id":"` + releaseMBID + `","title":"Album","media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"` + trackMBID + `","number":"1","position":1,"title":"Song","recording":{"id":"` + recordingMBID + `","title":"Song"}}]}]
 	}`)}}
 	graph, err := NormalizeMusicBrainzReleaseLookup(lookup)
 	if err != nil {
@@ -433,11 +670,11 @@ func TestNormalizeReleaseTracksPreserveOmittedCollectionsAndHonorExplicitEmpty(t
 
 func TestNormalizeMusicBrainzTrackLengthRejectsNullAndPreservesExplicitZero(t *testing.T) {
 	lookup := musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: json.RawMessage(`{
-		"id":"` + releaseMBID + `","title":"Album","media":[{"tracks":[
-			{"id":"00000000-0000-4000-8000-000000000010","number":"1","recording":{"id":"00000000-0000-4000-8000-000000000011","title":"Omitted"}},
-			{"id":"00000000-0000-4000-8000-000000000012","number":"2","length":null,"recording":{"id":"00000000-0000-4000-8000-000000000013","title":"Null"}},
-			{"id":"00000000-0000-4000-8000-000000000014","number":"3","length":0,"recording":{"id":"00000000-0000-4000-8000-000000000015","title":"Zero"}},
-			{"id":"00000000-0000-4000-8000-000000000016","number":"4","length":9000,"recording":{"id":"00000000-0000-4000-8000-000000000017","title":"Positive"}}
+		"id":"` + releaseMBID + `","title":"Album","media":[{"track-count":4,"track-offset":0,"tracks":[
+			{"id":"00000000-0000-4000-8000-000000000010","number":"1","position":1,"title":"Omitted","recording":{"id":"00000000-0000-4000-8000-000000000011","title":"Omitted"}},
+			{"id":"00000000-0000-4000-8000-000000000012","number":"2","position":2,"title":"Null","length":null,"recording":{"id":"00000000-0000-4000-8000-000000000013","title":"Null"}},
+			{"id":"00000000-0000-4000-8000-000000000014","number":"3","position":3,"title":"Zero","length":0,"recording":{"id":"00000000-0000-4000-8000-000000000015","title":"Zero"}},
+			{"id":"00000000-0000-4000-8000-000000000016","number":"4","position":4,"title":"Positive","length":9000,"recording":{"id":"00000000-0000-4000-8000-000000000017","title":"Positive"}}
 		]}]}`)}}
 	graph, err := NormalizeMusicBrainzReleaseLookup(lookup)
 	if err != nil {

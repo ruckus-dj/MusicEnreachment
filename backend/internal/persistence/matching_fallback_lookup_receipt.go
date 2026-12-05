@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
 
@@ -108,6 +109,9 @@ func getMatchingFallbackLookupReceipt(ctx context.Context, database bun.IDB, run
 		operationKind != "provider_release_lookup" || operationSource != r.ProviderSourceID || operationIdentity != r.ConfigurationIdentity || operationCacheKey != r.CacheKey ||
 		!matchingJSONEqual(operationInput, r.RequestInput) {
 		return nil, fmt.Errorf("read matching fallback lookup receipt: immutable source scope is invalid")
+	}
+	if err := musicbrainz.ValidateLookupPayload("release", request.MBID, r.Payload); err != nil {
+		return nil, fmt.Errorf("read matching fallback lookup receipt: accepted payload is invalid: %w", err)
 	}
 	registration, registrationErr := loadFallbackRequestRegistration(ctx, database, runID, r.StageIndex, "lookup", requestID)
 	if registrationErr != nil || registration.ProviderSourceID != r.ProviderSourceID || registration.ConfigurationIdentity != r.ConfigurationIdentity ||
@@ -238,6 +242,9 @@ func (repository *ProviderCacheRepository) ReplayAutomaticFallbackLookupReceipt(
 	if r.ProviderSourceID != sourceID || r.ConfigurationIdentity != identity || r.CacheKey != cacheKey {
 		return nil, fmt.Errorf("replay automatic fallback lookup receipt: provider scope changed")
 	}
+	if !validReleaseLookupReuse(cacheKey, r.Payload) {
+		return nil, errors.New("accepted fallback lookup receipt payload is invalid")
+	}
 	return r, nil
 }
 
@@ -287,6 +294,9 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackLookupReceipt
 		cacheKey != "release-lookup:"+request.MBID || sourceID != ticket.ProviderSourceID || identity != ticket.ConfigurationIdentity || cacheKey != ticket.CacheKey ||
 		operationKind != "provider_release_lookup" || operationSource != sourceID || operationIdentity != identity || operationCacheKey != cacheKey {
 		return fmt.Errorf("accepted fallback lookup differs from its registered request")
+	}
+	if err := musicbrainz.ValidateLookupPayload("release", request.MBID, payload); err != nil {
+		return fmt.Errorf("accepted fallback lookup payload is invalid: %w", err)
 	}
 	canonicalInput, err := canonicalMatchingJSON(inputBytes)
 	if err != nil || !matchingJSONEqual(canonicalInput, json.RawMessage(inputBytes)) {

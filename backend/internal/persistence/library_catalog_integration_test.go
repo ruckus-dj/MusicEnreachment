@@ -164,6 +164,7 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	const representativeEditionKey = "00000000-0000-4000-8000-000000000101"
 	const nonRepresentativeEditionKey = "00000000-0000-4000-8000-000000000102"
 	providerArtistKey := uuid.New().String()
+	providerArtistID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+providerArtistKey))
 	artistFields, err := json.Marshal([]map[string]any{{"name": "Shared Artist", "artist": map[string]string{"id": providerArtistKey, "name": "Shared Artist"}}})
 	if err != nil {
 		t.Fatal(err)
@@ -171,8 +172,9 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	keys := []string{uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString(), representativeEditionKey, nonRepresentativeEditionKey}
 	providerReleases := make([]ProviderRelease, 0, len(keys))
 	entities := make([]ProviderSourceEntity, 0, len(keys))
+	var credits []ProviderReleaseArtistCredit
 	for i, key := range keys {
-		providerReleases = append(providerReleases, ProviderRelease{ID: uuid.New(), ProviderKey: key, Title: key})
+		releaseID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+key))
 		group := groupKey
 		if i >= 2 {
 			group = missingGroupKey
@@ -180,17 +182,27 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 		if i >= 4 {
 			group = partiallyBoundGroupKey
 		}
-		fields, err := json.Marshal(map[string]any{"release-group": map[string]string{"id": group, "title": "Shared Group"}})
+		raw := map[string]any{"id": key, "title": key, "release-group": map[string]string{"id": group, "title": "Shared Group"}}
+		fields := map[string]any{"title": key, "release-group": raw["release-group"]}
+		evidence := map[string]ProviderFieldEvidence{"title": {Authority: 1}, "release-group": {Authority: 1}}
+		if i >= 2 {
+			raw["artist-credit"] = json.RawMessage(artistFields)
+			fields["artist-credit"] = json.RawMessage(artistFields)
+			fields["normalized_artist_credits"] = []map[string]any{{"position": 0, "artist_id": providerArtistID, "name": "Shared Artist"}}
+			evidence["artist-credit"] = ProviderFieldEvidence{Authority: 1}
+			evidence["normalized_artist_credits"] = ProviderFieldEvidence{Authority: 1}
+			credits = append(credits, ProviderReleaseArtistCredit{ReleaseID: releaseID, Position: 0, ArtistID: providerArtistID, Name: "Shared Artist"})
+		}
+		rawJSON, err := json.Marshal(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if i >= 2 {
-			fields, err = json.Marshal(map[string]any{"release-group": map[string]string{"id": group, "title": "Shared Group"}, "artist-credit": json.RawMessage(artistFields)})
-			if err != nil {
-				t.Fatal(err)
-			}
+		fieldsJSON, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
 		}
-		entities = append(entities, ProviderSourceEntity{Kind: "release", ProviderKey: key, Fields: fields, RawSource: json.RawMessage(`{}`), Authority: 1, FieldEvidence: map[string]ProviderFieldEvidence{"release-group": {Authority: 1}}, Complete: false})
+		providerReleases = append(providerReleases, ProviderRelease{ID: releaseID, ProviderKey: key, Title: key, RawSource: rawJSON})
+		entities = append(entities, ProviderSourceEntity{Kind: "release", ProviderKey: key, Name: key, Fields: fieldsJSON, RawSource: rawJSON, Authority: 1, FieldEvidence: evidence, Complete: false})
 	}
 	ticket, err := providerRepo.BeginRefresh(ctx, source.ID, "release-group-catalog", configIdentity)
 	if err != nil {
@@ -198,7 +210,7 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	}
 	if err := providerRepo.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{
 		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{}`),
-		Graph: ProviderGraph{Artists: []ProviderArtist{{ID: uuid.New(), ProviderKey: providerArtistKey, Name: "Shared Artist"}}, Releases: providerReleases, Entities: entities},
+		Graph: ProviderGraph{Artists: []ProviderArtist{{ID: providerArtistID, ProviderKey: providerArtistKey, Name: "Shared Artist"}}, Releases: providerReleases, Credits: credits, Entities: entities},
 	}); err != nil {
 		t.Fatalf("accept MusicBrainz release-group projections: %v", err)
 	}
@@ -208,9 +220,15 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	if err := providerRepo.CreateProviderSource(ctx, &otherSource); err != nil {
 		t.Fatal(err)
 	}
-	otherRelease := ProviderRelease{ID: uuid.New(), ProviderKey: "foreign-source-edition", Title: "Foreign Source Edition"}
+	otherKey := uuid.NewString()
+	otherRelease := ProviderRelease{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+otherKey)), ProviderKey: otherKey, Title: "Foreign Source Edition"}
 	otherGroupID := uuid.New()
-	otherFields, err := json.Marshal(map[string]any{"release-group": map[string]string{"id": otherGroupID.String(), "title": "Foreign Group"}, "artist-credit": json.RawMessage(artistFields)})
+	otherRaw, err := json.Marshal(map[string]any{"id": otherKey, "title": otherRelease.Title, "release-group": map[string]string{"id": otherGroupID.String(), "title": "Foreign Group"}, "artist-credit": json.RawMessage(artistFields)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRelease.RawSource = otherRaw
+	otherFields, err := json.Marshal(map[string]any{"title": otherRelease.Title, "release-group": map[string]string{"id": otherGroupID.String(), "title": "Foreign Group"}, "artist-credit": json.RawMessage(artistFields), "normalized_artist_credits": []map[string]any{{"position": 0, "artist_id": providerArtistID, "name": "Shared Artist"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +238,9 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	}
 	if err := providerRepo.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{
 		Ticket: otherTicket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{}`),
-		Graph: ProviderGraph{Releases: []ProviderRelease{otherRelease}, Entities: []ProviderSourceEntity{{Kind: "release", ProviderKey: otherRelease.ProviderKey, Fields: otherFields, RawSource: json.RawMessage(`{}`), Authority: 1, FieldEvidence: map[string]ProviderFieldEvidence{"release-group": {Authority: 1}}, Complete: false}}},
+		Graph: ProviderGraph{Artists: []ProviderArtist{{ID: providerArtistID, ProviderKey: providerArtistKey, Name: "Shared Artist"}}, Releases: []ProviderRelease{otherRelease},
+			Credits:  []ProviderReleaseArtistCredit{{ReleaseID: otherRelease.ID, Position: 0, ArtistID: providerArtistID, Name: "Shared Artist"}},
+			Entities: []ProviderSourceEntity{{Kind: "release", ProviderKey: otherRelease.ProviderKey, Name: otherRelease.Title, Fields: otherFields, RawSource: otherRaw, Authority: 1, FieldEvidence: map[string]ProviderFieldEvidence{"title": {Authority: 1}, "release-group": {Authority: 1}, "artist-credit": {Authority: 1}, "normalized_artist_credits": {Authority: 1}}, Complete: false}}},
 	}); err != nil {
 		t.Fatalf("accept other-source projection: %v", err)
 	}
@@ -234,9 +254,12 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	if _, err := db.NewRaw(`INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method) VALUES (?,?,?,'manual')`, provider.ID, providerReleases[5].ID, fixtures[2].id).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var providerArtistID uuid.UUID
-	if err := db.NewRaw(`SELECT id FROM provider_artist WHERE provider_id=? AND provider_key=?`, provider.ID, providerArtistKey).Scan(ctx, &providerArtistID); err != nil {
+	var persistedArtistID uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM provider_artist WHERE provider_id=? AND provider_key=?`, provider.ID, providerArtistKey).Scan(ctx, &persistedArtistID); err != nil {
 		t.Fatal(err)
+	}
+	if persistedArtistID != providerArtistID {
+		t.Fatalf("provider artist ID = %s, want %s", persistedArtistID, providerArtistID)
 	}
 	if _, err := db.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method) VALUES (?,?,?,'manual')`, provider.ID, providerArtistID, artistID).Exec(ctx); err != nil {
 		t.Fatal(err)
