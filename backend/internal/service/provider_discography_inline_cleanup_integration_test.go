@@ -104,42 +104,41 @@ func TestDiscographyInlineCheckpointCleanupPostgreSQL(t *testing.T) {
 	if err := cache.ReleaseArtistDiscographyClaim(ctx, currentClaim); err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"operation", "album"} {
-		t.Run(kind+" checkpoint survives takeover and release", func(t *testing.T) {
-			ownerID, token := uuid.New(), uuid.New()
-			if _, err := db.ExecContext(ctx, `INSERT INTO artist_discography_checkpoint
+	t.Run("operation checkpoint survives takeover and release", func(t *testing.T) {
+		const kind = "operation"
+		ownerID, token := uuid.New(), uuid.New()
+		if _, err := db.ExecContext(ctx, `INSERT INTO artist_discography_checkpoint
 				(owner_kind,owner_id,provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys,release_hints)
 				VALUES (?,?,?,?,?,1,0,'[]'::jsonb,'[]'::jsonb)`, kind, ownerID, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography_lease
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography_lease
 				(provider_source_id,configuration_identity,artist_mbid,token,owner_kind,owner_id,expires_at)
 				VALUES (?,?,?,?,?,?,clock_timestamp()+interval '1 minute')`,
-				key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, token, kind, ownerID); err != nil {
-				t.Fatal(err)
-			}
-			if err := cache.ReleaseArtistDiscographyClaim(ctx, &persistence.ArtistDiscographyClaim{Key: key, Token: token}); err != nil || !exists(kind, ownerID) {
-				t.Fatalf("durable release changed checkpoint: %v", err)
-			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography_lease
+			key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, token, kind, ownerID); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ReleaseArtistDiscographyClaim(ctx, &persistence.ArtistDiscographyClaim{Key: key, Token: token}); err != nil || !exists(kind, ownerID) {
+			t.Fatalf("durable release changed checkpoint: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography_lease
 				(provider_source_id,configuration_identity,artist_mbid,token,owner_kind,owner_id,expires_at)
 				VALUES (?,?,?,?,?,?,clock_timestamp()-interval '1 second')`,
-				key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, token, kind, ownerID); err != nil {
-				t.Fatal(err)
-			}
-			next := persistence.ArtistDiscographyOwner{Inline: uuid.New()}
-			nextClaim := claim(next)
-			if !exists(kind, ownerID) {
-				t.Fatal("takeover deleted durable checkpoint")
-			}
-			if err := cache.ReleaseArtistDiscographyClaim(ctx, &persistence.ArtistDiscographyClaim{Key: key, Token: token}); err != nil || !exists(kind, ownerID) {
-				t.Fatalf("stale durable release changed checkpoint: %v", err)
-			}
-			if err := cache.ReleaseArtistDiscographyClaim(ctx, nextClaim); err != nil || !exists(kind, ownerID) {
-				t.Fatalf("release changed durable checkpoint: %v", err)
-			}
-		})
-	}
+			key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, token, kind, ownerID); err != nil {
+			t.Fatal(err)
+		}
+		next := persistence.ArtistDiscographyOwner{Inline: uuid.New()}
+		nextClaim := claim(next)
+		if !exists(kind, ownerID) {
+			t.Fatal("takeover deleted durable checkpoint")
+		}
+		if err := cache.ReleaseArtistDiscographyClaim(ctx, &persistence.ArtistDiscographyClaim{Key: key, Token: token}); err != nil || !exists(kind, ownerID) {
+			t.Fatalf("stale durable release changed checkpoint: %v", err)
+		}
+		if err := cache.ReleaseArtistDiscographyClaim(ctx, nextClaim); err != nil || !exists(kind, ownerID) {
+			t.Fatalf("release changed durable checkpoint: %v", err)
+		}
+	})
 	rotated := persistence.ArtistDiscographyOwner{Inline: uuid.New()}
 	rotatedClaim := claim(rotated)
 	partial(rotated, rotatedClaim)

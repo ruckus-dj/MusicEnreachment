@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -37,22 +36,17 @@ type incomingGroupsRefresher interface {
 	RefreshIfNeeded(context.Context) error
 }
 
-type publicationAlbumDiscographyDeferrer interface {
-	DeferArtistDiscography(context.Context, uuid.UUID, uuid.UUID, string) error
-}
-
 type publicationAlbumArtworkDeferrer interface {
 	DeferAutomaticAlbumArtwork(context.Context, uuid.UUID, uuid.UUID, string, persistence.RiverInserter) error
 }
 
 type PublicationAutoAlbumWorker struct {
 	river.WorkerDefaults[persistence.PublicationAutoAlbumArgs]
-	repository  publicationAutoAlbumRepository
-	service     publicationAutoAlbumAdmitter
-	groups      incomingGroupsRefresher
-	discography publicationAlbumDiscographyDeferrer
-	artwork     publicationAlbumArtworkDeferrer
-	river       persistence.RiverInserter
+	repository publicationAutoAlbumRepository
+	service    publicationAutoAlbumAdmitter
+	groups     incomingGroupsRefresher
+	artwork    publicationAlbumArtworkDeferrer
+	river      persistence.RiverInserter
 }
 
 func NewPublicationAutoAlbumWorker(repository publicationAutoAlbumRepository, publications publicationAutoAlbumAdmitter) *PublicationAutoAlbumWorker {
@@ -61,10 +55,6 @@ func NewPublicationAutoAlbumWorker(repository publicationAutoAlbumRepository, pu
 
 func (worker *PublicationAutoAlbumWorker) SetIncomingGroupsRefresher(groups incomingGroupsRefresher) {
 	worker.groups = groups
-}
-
-func (worker *PublicationAutoAlbumWorker) SetDiscographyDeferrer(discography publicationAlbumDiscographyDeferrer) {
-	worker.discography = discography
 }
 
 func (worker *PublicationAutoAlbumWorker) SetArtworkDeferrer(artwork publicationAlbumArtworkDeferrer, client persistence.RiverInserter) {
@@ -101,12 +91,7 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 		return river.JobCancel(errors.New("automatic album delivery identity is incomplete"))
 	}
 	id := job.Args.ApplyOperationID
-	var err error
-	if job.Args.DiscographyFailure != "" {
-		err = fmt.Errorf("%w: %s", service.ErrPublicationArtistDiscography, job.Args.DiscographyFailure)
-	} else {
-		err = worker.deliver(ctx, id, job.Args.Delivery)
-	}
+	err := worker.deliver(ctx, id, job.Args.Delivery)
 	if err == nil {
 		// A nil exact delivery read is either already settled or no longer
 		// eligible. Settling is idempotent and closes the scan attribution.
@@ -124,21 +109,6 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 			if err == nil {
 				return nil
 			}
-		}
-	}
-	// The dedicated provider worker owns the next durable wake. Keep the album
-	// request and its scan pipeline attribution pending until then.
-	var required *service.PublicationAlbumDiscographyRequiredError
-	if errors.As(err, &required) {
-		if worker.discography == nil {
-			return err
-		}
-		if deferErr := worker.discography.DeferArtistDiscography(ctx, required.ApplyOperationID, job.Args.Delivery, required.ArtistMBID); deferErr == nil {
-			return nil
-		} else {
-			// A failed handoff is ordinary album work: retry it on the normal
-			// cadence and let the final attempt settle it explicitly.
-			err = deferErr
 		}
 	}
 	// A stale job belongs to a replaced album delivery. It must not admit,
@@ -231,8 +201,8 @@ func transientPublicationAutoAlbum(err error) bool {
 	}
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, service.ErrProviderArtworkPending) ||
 		errors.Is(err, service.ErrPublicationAlbumCoverChanged) ||
-		errors.Is(err, persistence.ErrPublicationAlbumDiscographyChanged) || errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
+		errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
 		return true
 	}
-	return errors.Is(err, service.ErrPublicationArtistDiscography) && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable)
+	return false
 }

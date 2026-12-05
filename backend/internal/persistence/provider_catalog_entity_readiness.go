@@ -1,0 +1,48 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+// catalogEntityReady reads only the directly accepted, versioned projection.
+func catalogEntityReady(ctx context.Context, db bun.IDB, sourceID uuid.UUID, kind, mbid string) (bool, error) {
+	var ready bool
+	err := db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM provider_source_entity
+		WHERE provider_source_id=? AND entity_kind=? AND provider_key=? AND content_revision>0
+		AND ((entity_kind='release' AND complete AND jsonb_exists(field_evidence, '__tracks'))
+		  OR (entity_kind='recording' AND jsonb_exists(field_evidence, '__direct_recording_lookup')))
+	)`, sourceID, kind, mbid).Scan(ctx, &ready)
+	return ready, err
+}
+
+// MusicBrainzCatalogEntityReady reads readiness under the saved configuration fence.
+func (repository *ProviderCacheRepository) MusicBrainzCatalogEntityReady(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string) (bool, error) {
+	var ready bool
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return err
+		}
+		var current bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_source s JOIN app_setting a
+			ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
+			WHERE s.id=? AND s.configuration_identity=?)`, sourceID, identity).Scan(ctx, &current); err != nil {
+			return err
+		}
+		if !current {
+			return fmt.Errorf("MusicBrainz source or configuration changed")
+		}
+		var err error
+		ready, err = catalogEntityReady(ctx, tx, sourceID, kind, mbid)
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("read MusicBrainz catalog entity readiness: %w", err)
+	}
+	return ready, nil
+}

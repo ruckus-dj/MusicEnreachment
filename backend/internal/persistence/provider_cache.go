@@ -900,6 +900,23 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 			if err := recordProviderContent(ctx, tx, ticket, *directEntity, decision, checkedAt); err != nil {
 				return fmt.Errorf("apply successful provider response: record content: %w", err)
 			}
+			if directEntity.Kind == "release" && directEntity.Complete && decision.Changed {
+				if _, ok := accepted.TracksReleaseKeys[directEntity.ProviderKey]; ok {
+					var directTracks bool
+					if err := tx.NewRaw(`SELECT complete AND field_evidence->'__tracks'->>'authority'='3'
+						AND field_evidence->'normalized_tracks'=field_evidence->'__tracks'
+						AND (field_evidence->'__tracks'->>'fetch_order')::bigint=?
+						FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+						ticket.FetchOrder, ticket.ProviderSourceID, directEntity.ProviderKey).Scan(ctx, &directTracks); err != nil {
+						return fmt.Errorf("apply successful provider response: inspect accepted tracklist: %w", err)
+					}
+					if directTracks {
+						if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, ticket.ProviderSourceID, ticket.ConfigurationIdentity, musicBrainzEnrichmentRelease, uuid.MustParse(directEntity.ProviderKey), decision.PreviousRevision+1); err != nil {
+							return fmt.Errorf("apply successful provider response: %w", err)
+						}
+					}
+				}
+			}
 			if directEntity.Kind == "release" && response.ReleaseURLRelationsIncluded {
 				if err := syncProviderReleaseArtwork(ctx, tx, ticket, response.FetchedAt); err != nil {
 					return fmt.Errorf("apply successful provider response: sync artwork lookup: %w", err)

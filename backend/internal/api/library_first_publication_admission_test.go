@@ -157,7 +157,6 @@ func TestPublicationPreparationReturnsOperationNotPublication(t *testing.T) {
 		kind string
 		err  error
 	}{
-		{kind: "discography", err: &service.PublicationDiscographyPendingError{OperationID: id}},
 		{kind: "lyrics", err: &service.PublicationLyricsPendingError{OperationID: id}},
 	} {
 		t.Run(test.kind, func(t *testing.T) {

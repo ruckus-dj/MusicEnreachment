@@ -53,7 +53,7 @@ func (repository *SetupManagerRepository) RecoverTerminalAutomaticAlbumPlanners(
 		}
 		if err := repository.db.NewRaw(`SELECT a.apply_operation_id,a.album_delivery
 			FROM publication_automatic_album a
-			WHERE a.apply_operation_id>? AND a.artwork_job_id IS NULL AND a.discography_owner IS NULL
+			WHERE a.apply_operation_id>? AND a.artwork_job_id IS NULL
 			AND NOT (a.scope @> '[{"prerequisites":{"cover_ready":true}}]'::jsonb)
 			AND NOT EXISTS (SELECT 1 FROM river_job j WHERE j.kind=? AND j.queue=?
 				AND j.args->>'apply_operation_id'=a.apply_operation_id::text AND j.args->>'delivery'=a.album_delivery::text

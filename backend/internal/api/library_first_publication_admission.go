@@ -64,7 +64,7 @@ type LibraryFirstPublicationAdmissionResponse struct {
 }
 
 type PublicationPreparationStatus struct {
-	Kind      string             `json:"kind" enum:"artwork,discography,lyrics"`
+	Kind      string             `json:"kind" enum:"artwork,lyrics"`
 	State     string             `json:"state"`
 	Operation *OperationResponse `json:"operation,omitempty"`
 }
@@ -181,10 +181,6 @@ func publicationAdmissionOutput(
 		output.Body.Preparation = &PublicationPreparationStatus{Kind: "artwork", State: "ready"}
 		return output, nil
 	}
-	var discography *service.PublicationDiscographyPendingError
-	if errors.As(err, &discography) {
-		return publicationPreparationOutput(ctx, operations, "discography", discography.OperationID)
-	}
 	var lyrics *service.PublicationLyricsPendingError
 	if errors.As(err, &lyrics) {
 		return publicationPreparationOutput(ctx, operations, "lyrics", lyrics.OperationID)
@@ -226,8 +222,6 @@ func firstPublicationAdmissionError(err error) error {
 		return huma.Error409Conflict("library publication changed; refresh and retry")
 	case errors.Is(err, service.ErrLibraryPublicationUnavailable):
 		return huma.Error409Conflict("first publication is temporarily unavailable")
-	case errors.Is(err, service.ErrPublicationArtistDiscography):
-		return huma.Error503ServiceUnavailable("first publication requires the primary artist's complete discography; verify the primary artist and MusicBrainz, then retry")
 	case errors.Is(err, service.ErrPublicationArtwork):
 		return huma.Error503ServiceUnavailable("first publication artwork is still being prepared; retry shortly")
 	default:

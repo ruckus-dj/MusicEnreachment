@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -20,7 +21,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
@@ -55,6 +55,10 @@ func TestMatchingCanonicalArtistEmptyCatalogReviewPostgreSQL(t *testing.T) {
 
 func TestMatchingCanonicalArtistWireOnlyRefreshPreviewApplyPostgreSQL(t *testing.T) {
 	runMatchingAcquisitionV2SealedWorker(t, false, true, true, false)
+}
+
+func TestMatchingIndependentPendingAnalysisPublicationPostgreSQL(t *testing.T) {
+	runMatchingAcquisitionV2SealedWorker(t, false, true, true, false, false, false, true)
 }
 
 func TestMatchingLegacyArtistPendingDeliveryRequiresReplanPostgreSQL(t *testing.T) {
@@ -103,7 +107,17 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly, canonical, 
 	t.Parallel()
 	notFit := len(cardNotFit) > 0 && cardNotFit[0]
 	emptyCatalog := len(cardNotFit) > 1 && cardNotFit[1]
-	fixture := newAnalysisDispatchFixtureWithMetadata(t)
+	independentAnalysis := len(cardNotFit) > 2 && cardNotFit[2]
+	var fixture analysisDispatchFixture
+	if independentAnalysis {
+		audio, err := os.ReadFile("../integrations/metadata/testdata/eg.flac")
+		if err != nil {
+			t.Fatal(err)
+		}
+		fixture = newAnalysisDispatchFixtureWithMetadataBytes(t, audio)
+	} else {
+		fixture = newAnalysisDispatchFixtureWithMetadata(t)
+	}
 	database := fixture.database
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -251,6 +265,14 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly, canonical, 
 		t.Fatalf("staged groups = %+v; want one ready group with one member", groupSnapshot.Groups)
 	}
 	group := groupSnapshot.Groups[0]
+	var assertPendingAnalysis func()
+	if independentAnalysis {
+		assertPendingAnalysis = prepareIndependentPendingAnalysis(t, ctx, fixture)
+		assertPendingAnalysis()
+		if err := fixture.settings.Set(ctx, settings.PublicationAutoCompleteAlbumsKey, "true"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var groupingEpoch int64
 	if err := database.NewRaw(`SELECT revision FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &groupingEpoch); err != nil {
 		t.Fatal(err)
@@ -869,7 +891,36 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly, canonical, 
 		}
 		if wireOnly {
 			verifyCanonicalWireOnlyPreviewApply(t, ctx, database, repository, client, evaluator, fetch, applyWorker, group.ID,
-				parentID, sourceID, editionMBID, header.EvaluationRevision, lookupIDs, &providerRequests, true)
+				parentID, sourceID, editionMBID, header.EvaluationRevision, lookupIDs, &providerRequests, !independentAnalysis)
+			if independentAnalysis {
+				assertPendingAnalysis()
+				assertOptionalReleaseEnrichmentPending(t, ctx, database, sourceID, editionMBID)
+				var applyID uuid.UUID
+				if err := database.NewRaw(`SELECT apply_operation_id FROM matching_apply_request WHERE group_id=? AND parent_run_id=?`, group.ID, parentID).Scan(ctx, &applyID); err != nil {
+					t.Fatal(err)
+				}
+				delivery := scheduledAutomaticAlbumDelivery(t, ctx, database, applyID)
+				album, err := repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery)
+				if err != nil || album == nil {
+					t.Fatalf("read automatic album after applied match: %+v, %v", album, err)
+				}
+				if len(album.Scope) != 1 || !slices.Equal(album.Scope[0].WorkIDs, []uuid.UUID{fixture.work.ID}) {
+					t.Fatalf("automatic album scope does not name only the analyzed source: %+v", album.Scope)
+				}
+				verifyAutomaticMatchedAlbumWaitsForSavedCover(t, ctx, fixture, repository, client, *album, editionMBID)
+				var admitted int
+				err = database.NewRaw(`SELECT count(*) FROM track_publication_attempt attempt
+					JOIN river_job job ON (job.args->>'operation_id')::uuid=attempt.operation_id
+					WHERE attempt.position_id=? AND attempt.expected_generation IS NULL
+					AND attempt.prepared_lyrics IS NOT NULL AND job.kind=? AND job.queue=?`,
+					album.Scope[0].PositionID, (publication.TrackArgs{}).Kind(), publication.PreparationQueue).Scan(ctx, &admitted)
+				if err != nil || admitted != 1 {
+					t.Fatalf("first publication preparation for matched position: count=%d err=%v", admitted, err)
+				}
+				installIndependentFirstPublication(t, ctx, fixture, client, album.Scope[0].PositionID)
+				assertPendingAnalysis()
+				assertOptionalReleaseEnrichmentPending(t, ctx, database, sourceID, editionMBID)
+			}
 		} else {
 			verifyCanonicalArtistExactDrift(t, ctx, database, cache, repository, evaluator, fetch, group.ID, sourceID, configuration.Identity, losing, &providerRequests)
 		}
@@ -1177,24 +1228,13 @@ func verifyAutomaticMatchedAlbumWaitsForSavedCover(
 		map[string]json.RawMessage{"release_mbid": json.RawMessage(`{"state":"explicit_empty"}`)}); err != nil {
 		t.Fatalf("clear the output MBID without changing the provider binding: %v", err)
 	}
-	archiveUnavailable := true
-	requests := 0
-	archive := coverart.NewClient(&http.Client{Transport: testArchiveTransport(func(request *http.Request) (*http.Response, error) {
-		requests++
-		path := "/release/" + editionMBID
-		if request.URL.Path != path && request.URL.Path != path+"/front" {
-			t.Errorf("unexpected Cover Art Archive request: %s", request.URL)
-		}
-		status := http.StatusNotFound
-		if archiveUnavailable {
-			status = http.StatusServiceUnavailable
-		}
-		return &http.Response{StatusCode: status, Request: request, Body: http.NoBody}, nil
-	})})
-	artwork := service.NewProviderArtwork(library, archive, service.NewReleaseArtworkScheduler(library, client))
+	archive, front, archiveUnavailable, requests := independentFrontArchive(t, editionMBID)
+	derivatives := service.NewPublicationCoverDerivatives(library)
+	artwork := service.NewProviderArtwork(library, archive, service.NewReleaseArtworkScheduler(library, client)).
+		WithPublicationCoverDerivatives(derivatives)
 	platform := tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}
 	publications := service.NewLibraryPublications(repository, fixture.registry, client, platform).
-		WithPublicationArtwork(artwork).WithPublicationCommands(matchingRecheckHashCommands{})
+		WithPublicationArtwork(artwork).WithPublicationCoverDerivatives(derivatives).WithPublicationCommands(matchingRecheckHashCommands{})
 	albumWorker := NewPublicationAutoAlbumWorker(repository, publications)
 	albumWorker.SetArtworkDeferrer(repository, client)
 	coverWorker := NewLibraryEditionArtworkWorker(artwork)
@@ -1222,8 +1262,8 @@ func verifyAutomaticMatchedAlbumWaitsForSavedCover(
 
 	deliverAlbum(album.Delivery)
 	assertPublicationJobs(0, 0)
-	if requests != 0 {
-		t.Fatalf("album admission contacted Cover Art Archive %d times", requests)
+	if *requests != 0 {
+		t.Fatalf("album admission contacted Cover Art Archive %d times", *requests)
 	}
 	var coverJobID int64
 	if err := db.NewRaw(`SELECT job.id FROM scan_pipeline_album AS attribution JOIN river_job AS job ON job.id=attribution.job_id
@@ -1268,7 +1308,7 @@ func verifyAutomaticMatchedAlbumWaitsForSavedCover(
 		t.Fatalf("prepare automatic album lyrics: %v", err)
 	}
 	assertPublicationJobs(0, 0)
-	archiveUnavailable = false
+	*archiveUnavailable = false
 	coverExecution = startArtworkExecution(t, ctx, db, coverJobID)
 	coverJob.Attempt = coverExecution.Attempt
 	coverJob.AttemptedAt = coverExecution.AttemptedAt
@@ -1277,6 +1317,7 @@ func verifyAutomaticMatchedAlbumWaitsForSavedCover(
 			t.Fatalf("persist definitive absence and wake position: %v", err)
 		}
 	}
+	assertIndependentFront(t, ctx, library, album.ReleaseID, editionMBID, front)
 	positionArgs := persistence.AutomaticAlbumPositionArgs(lyricsArgs)
 	var positionJobID int64
 	if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?
@@ -1295,6 +1336,12 @@ func verifyAutomaticMatchedAlbumWaitsForSavedCover(
 		t.Fatalf("admit ready automatic album position: %v", err)
 	}
 	assertPublicationJobs(0, 1)
+	var coverReceipts int
+	if err := db.NewRaw(`SELECT count(*) FROM publication_attempt_cover_input
+		WHERE position_id=? AND release_id=? AND state='value' AND image_bytes=?`,
+		album.Scope[0].PositionID, album.ReleaseID, front).Scan(ctx, &coverReceipts); err != nil || coverReceipts != 1 {
+		t.Fatalf("publication did not freeze exact edition cover: count=%d err=%v", coverReceipts, err)
+	}
 }
 
 // matchingReconciliationRegistrationWorker lets the integration fixture insert

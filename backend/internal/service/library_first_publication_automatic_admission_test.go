@@ -193,6 +193,8 @@ func TestAutomaticAlbumAdmissionEnrollsLyricsBeforeCover(t *testing.T) {
 	}
 	edition := uuid.New()
 	repository.snapshot.ArtworkEditionMBID = edition
+	artistMBID := uuid.NewString()
+	repository.snapshot.ReleasePrimaryCredits[0].MBID = &artistMBID
 	prerequisites := &automaticAlbumPrerequisiteFixture{}
 	acquisition := &artworkPreparationFixture{onReady: func() {
 		if prerequisites.begins != 1 || prerequisites.marks != 0 {
@@ -309,8 +311,7 @@ func TestManualFirstAdmissionRemainsOnPublicConfirmationPath(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
 	artistMBID := uuid.NewString()
 	repository.snapshot.ReleasePrimaryCredits[0].MBID = &artistMBID
-	discography := &manualDiscographyFixture{completeErr: errors.New("discography unavailable")}
-	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithArtistDiscography(discography)
+	service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
 	choice, err := automaticFirstSourceChoice(repository.snapshot, publication.AudioFormatMKA)
 	if err != nil {
 		t.Fatal(err)
@@ -332,9 +333,6 @@ func TestManualFirstAdmissionRemainsOnPublicConfirmationPath(t *testing.T) {
 	}
 	if repository.manualCalls != 1 {
 		t.Fatalf("manual calls = %d", repository.manualCalls)
-	}
-	if discography.startCalls != 0 || discography.ensureCalls != 0 {
-		t.Fatalf("publication requested discography: start=%d, ensure=%d", discography.startCalls, discography.ensureCalls)
 	}
 	if repository.lastFirst == nil || repository.lastFirst.SourceSelection == nil || repository.lastFirst.SourceSelection.AssociationID != preview.SelectedSource.AssociationID {
 		t.Fatalf("explicit manual source intent = %#v", repository.lastFirst)

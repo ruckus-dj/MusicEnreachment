@@ -10,16 +10,17 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 type publicationAutoAlbumWorkerRepository struct {
-	reads       int
-	read        func(call int) (*persistence.PublicationAutoAlbumRequest, error)
-	completions []bool
-	completeErr error
+	reads             int
+	read              func(call int) (*persistence.PublicationAutoAlbumRequest, error)
+	completions       []bool
+	completeErr       error
+	completedID       uuid.UUID
+	completedDelivery uuid.UUID
 }
 
 func (repository *publicationAutoAlbumWorkerRepository) ReadPublicationAutoAlbumDelivery(context.Context, uuid.UUID, uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error) {
@@ -30,18 +31,22 @@ func (repository *publicationAutoAlbumWorkerRepository) ReadPublicationAutoAlbum
 	return repository.read(repository.reads)
 }
 
-func (repository *publicationAutoAlbumWorkerRepository) CompletePublicationAutoAlbumDelivery(_ context.Context, _ uuid.UUID, _ uuid.UUID, failed bool) error {
+func (repository *publicationAutoAlbumWorkerRepository) CompletePublicationAutoAlbumDelivery(_ context.Context, id uuid.UUID, delivery uuid.UUID, failed bool) error {
 	repository.completions = append(repository.completions, failed)
+	repository.completedID = id
+	repository.completedDelivery = delivery
 	return repository.completeErr
 }
 
 type publicationAutoAlbumWorkerAdmitter struct {
-	calls int
-	admit func(call int) error
+	calls   int
+	admit   func(call int) error
+	request persistence.PublicationAutoAlbumRequest
 }
 
-func (admitter *publicationAutoAlbumWorkerAdmitter) AdmitAutomaticAlbum(context.Context, persistence.PublicationAutoAlbumRequest) error {
+func (admitter *publicationAutoAlbumWorkerAdmitter) AdmitAutomaticAlbum(_ context.Context, request persistence.PublicationAutoAlbumRequest) error {
 	admitter.calls++
+	admitter.request = request
 	if admitter.admit == nil {
 		return nil
 	}
@@ -56,19 +61,6 @@ type publicationAutoAlbumWorkerGroups struct {
 func (groups *publicationAutoAlbumWorkerGroups) RefreshIfNeeded(context.Context) error {
 	groups.calls++
 	return groups.err
-}
-
-type publicationAutoAlbumWorkerDiscography struct {
-	calls   int
-	applyID uuid.UUID
-	artist  string
-	err     error
-}
-
-func (discography *publicationAutoAlbumWorkerDiscography) DeferArtistDiscography(_ context.Context, applyID, delivery uuid.UUID, artist string) error {
-	discography.calls++
-	discography.applyID, discography.artist = applyID, artist
-	return discography.err
 }
 
 func publicationAutoAlbumTestJob(attempt, maxAttempts int) *river.Job[persistence.PublicationAutoAlbumArgs] {
@@ -208,44 +200,24 @@ func TestPublicationAutoAlbumWorkerKeepsDurableRequestOnSoftCancellation(t *test
 	}
 }
 
-func TestPublicationAutoAlbumWorkerKeepsDurableRequestWhileDiscographyFetchRuns(t *testing.T) {
-	id := uuid.New()
-	request := &persistence.PublicationAutoAlbumRequest{ApplyOperationID: id}
-	repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
-		return request, nil
-	}}
-	admitter := &publicationAutoAlbumWorkerAdmitter{admit: func(int) error {
-		return &service.PublicationAlbumDiscographyRequiredError{ApplyOperationID: id, ArtistMBID: "artist-mbid"}
-	}}
-	discography := &publicationAutoAlbumWorkerDiscography{}
-	worker := NewPublicationAutoAlbumWorker(repository, admitter)
-	worker.SetDiscographyDeferrer(discography)
-	if err := worker.Work(context.Background(), publicationAutoAlbumTestJob(1, 3)); err != nil {
-		t.Fatalf("provider handoff was treated as a failure: %v", err)
-	}
-	if len(repository.completions) != 0 {
-		t.Fatalf("provider handoff settled the durable album request: %v", repository.completions)
-	}
-	if admitter.calls != 1 || discography.calls != 1 {
-		t.Fatalf("admission calls = %d, handoff calls = %d", admitter.calls, discography.calls)
-	}
-	if discography.applyID != id || discography.artist != "artist-mbid" {
-		t.Fatalf("handoff target = %s/%s", discography.applyID, discography.artist)
-	}
-}
-
-func TestPublicationAutoAlbumWorkerAppliesTerminalDiscographyFailure(t *testing.T) {
-	repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
-		return nil, errors.New("must not read")
-	}}
-	worker := NewPublicationAutoAlbumWorker(repository, &publicationAutoAlbumWorkerAdmitter{})
+func TestPublicationAutoAlbumWorkerAdmitsCurrentDelivery(t *testing.T) {
 	job := publicationAutoAlbumTestJob(3, 3)
-	job.Args.DiscographyFailure = "provider rejected the artist"
-	if err := worker.Work(context.Background(), job); !errors.Is(err, service.ErrPublicationArtistDiscography) {
-		t.Fatalf("Work() error = %v, want artist discography failure", err)
+	repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
+		return &persistence.PublicationAutoAlbumRequest{
+			ApplyOperationID: job.Args.ApplyOperationID, Delivery: job.Args.Delivery,
+		}, nil
+	}}
+	admitter := &publicationAutoAlbumWorkerAdmitter{}
+	worker := NewPublicationAutoAlbumWorker(repository, admitter)
+	if err := worker.Work(context.Background(), job); err != nil {
+		t.Fatalf("Work() error = %v", err)
 	}
-	if len(repository.completions) != 1 || !repository.completions[0] {
-		t.Fatalf("completions = %v, want one failed settlement", repository.completions)
+	if admitter.calls != 1 || len(repository.completions) != 1 || repository.completions[0] {
+		t.Fatalf("admissions = %d, completions = %v, want successful admission", admitter.calls, repository.completions)
+	}
+	if admitter.request.ApplyOperationID != job.Args.ApplyOperationID || admitter.request.Delivery != job.Args.Delivery ||
+		repository.completedID != job.Args.ApplyOperationID || repository.completedDelivery != job.Args.Delivery {
+		t.Fatal("admission and settlement must use the current album delivery")
 	}
 }
 
@@ -259,27 +231,6 @@ func TestPublicationAutoAlbumWorkerSettlesExactNilRead(t *testing.T) {
 	}
 	if len(repository.completions) != 1 || repository.completions[0] {
 		t.Fatalf("exact nil read completions = %v, want one successful settlement", repository.completions)
-	}
-}
-
-func TestPublicationAutoAlbumWorkerRetriesDiscographyDeferFailure(t *testing.T) {
-	id := uuid.New()
-	deferFailure := errors.New("handoff insert failed")
-	repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
-		return &persistence.PublicationAutoAlbumRequest{ApplyOperationID: id}, nil
-	}}
-	admitter := &publicationAutoAlbumWorkerAdmitter{admit: func(int) error {
-		return &service.PublicationAlbumDiscographyRequiredError{ApplyOperationID: id, ArtistMBID: "artist-mbid"}
-	}}
-	discography := &publicationAutoAlbumWorkerDiscography{err: deferFailure}
-	worker := NewPublicationAutoAlbumWorker(repository, admitter)
-	worker.SetDiscographyDeferrer(discography)
-	err := worker.Work(context.Background(), publicationAutoAlbumTestJob(1, 3))
-	if !errors.Is(err, deferFailure) {
-		t.Fatalf("Work() error = %v, want handoff failure", err)
-	}
-	if len(repository.completions) != 0 {
-		t.Fatalf("handoff failure settled the album early: %v", repository.completions)
 	}
 }
 
@@ -356,7 +307,6 @@ func TestTransientPublicationAutoAlbumClassification(t *testing.T) {
 		{name: "dirty grouping", err: persistence.ErrMatchingTargetNeedsRefresh, want: true},
 		{name: "provider pending", err: fmt.Errorf("%w: %w", service.ErrPublicationArtwork, service.ErrProviderArtworkPending), want: true},
 		{name: "selected cover changed", err: service.ErrPublicationAlbumCoverChanged, want: true},
-		{name: "temporary discography", err: fmt.Errorf("%w: %w", service.ErrPublicationArtistDiscography, musicbrainz.ErrTemporarilyUnavailable), want: true},
 		{name: "real artwork failure", err: fmt.Errorf("%w: invalid original", service.ErrPublicationArtwork), want: false},
 		{name: "ordinary admission failure", err: errors.New("admission failed"), want: false},
 	}

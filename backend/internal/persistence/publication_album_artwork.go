@@ -96,7 +96,7 @@ func (repository *SetupManagerRepository) DeferAutomaticAlbumArtwork(ctx context
 		}
 		var releaseID uuid.UUID
 		err := tx.NewRaw(`SELECT release_id FROM publication_automatic_album
-			WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL AND artwork_job_id IS NULL
+			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id IS NULL
 			FOR UPDATE`, applyID, delivery).Scan(ctx, &releaseID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -141,7 +141,7 @@ func (repository *SetupManagerRepository) DeferAutomaticAlbumArtwork(ctx context
 			return err
 		}
 		updated, err := tx.NewRaw(`UPDATE publication_automatic_album SET artwork_job_id=?
-			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id IS NULL AND discography_owner IS NULL`,
+			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id IS NULL`,
 			result.Job.ID, applyID, delivery).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("hand off automatic album artwork: attach job: %w", err)
@@ -186,7 +186,7 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumArtwork(ctx cont
 		var owned []candidate
 		if err := tx.NewRaw(`SELECT apply_operation_id,album_delivery,release_id
 			FROM publication_automatic_album
-			WHERE artwork_job_id=? AND discography_owner IS NULL
+			WHERE artwork_job_id=?
 			ORDER BY apply_operation_id FOR UPDATE`, jobID).Scan(ctx, &owned); err != nil {
 			return fmt.Errorf("complete automatic album artwork: lock waiting grants: %w", err)
 		}
@@ -295,7 +295,7 @@ func (repository *SetupManagerRepository) MarkAutomaticAlbumCoverReady(ctx conte
 		}
 		var releaseID uuid.UUID
 		err := tx.NewRaw(`SELECT release_id FROM publication_automatic_album
-			WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL AND artwork_job_id IS NULL
+			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id IS NULL
 			FOR UPDATE`, applyID, delivery).Scan(ctx, &releaseID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrPublicationAlbumEditionChanged
@@ -344,7 +344,7 @@ func staleInitializedUnattachedArtworkGrant(ctx context.Context, tx bun.Tx, appl
 			continue
 		}
 		result, err := tx.NewRaw(`DELETE FROM publication_automatic_album
-			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id IS NULL AND discography_owner IS NULL`,
+			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id IS NULL`,
 			applyID, delivery).Exec(ctx)
 		if err != nil {
 			return true, fmt.Errorf("settle stale automatic album artwork: %w", err)
@@ -383,7 +383,7 @@ func (repository *SetupManagerRepository) FailAutomaticAlbumArtwork(ctx context.
 			ReleaseID uuid.UUID `bun:"release_id"`
 		}
 		if err := tx.NewRaw(`SELECT apply_operation_id,album_delivery,release_id FROM publication_automatic_album
-			WHERE artwork_job_id=? AND discography_owner IS NULL ORDER BY apply_operation_id FOR UPDATE`, jobID).Scan(ctx, &rows); err != nil {
+			WHERE artwork_job_id=? ORDER BY apply_operation_id FOR UPDATE`, jobID).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("fail automatic album artwork: lock grants: %w", err)
 		}
 		current, err := lockAutomaticAlbumArtworkExecution(ctx, tx, execution, mbid)
@@ -456,7 +456,7 @@ func (repository *SetupManagerRepository) RecoverAutomaticAlbumArtwork(ctx conte
 				ON release.id=binding.provider_release_id AND release.provider_id=binding.provider_id
 			LEFT JOIN cover_art_archive_release cache
 				ON cache.release_mbid=CASE WHEN pg_input_is_valid(release.provider_key, 'uuid') THEN release.provider_key::uuid END
-			WHERE album.artwork_job_id IS NOT NULL AND album.discography_owner IS NULL
+			WHERE album.artwork_job_id IS NOT NULL
 				AND album.apply_operation_id > ?
 				AND (
 					job.id IS NULL
@@ -520,7 +520,7 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumArtworkCandidate(
 			ReleaseID uuid.UUID `bun:"release_id"`
 		}
 		err := tx.NewRaw(`SELECT album_delivery,release_id FROM publication_automatic_album
-			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id=? AND discography_owner IS NULL
+			WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id=?
 			FOR UPDATE`, applyID, delivery, artworkJobID).Scan(ctx, &current.Delivery, &current.ReleaseID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -634,7 +634,7 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumArtworkCandidate(
 // a genuine terminal failure uses failed=true.
 func settleAutomaticAlbumArtworkGrant(ctx context.Context, tx bun.Tx, applyID, delivery uuid.UUID, artworkJobID int64, failed bool) error {
 	result, err := tx.NewRaw(`DELETE FROM publication_automatic_album
-		WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id=? AND discography_owner IS NULL`,
+		WHERE apply_operation_id=? AND album_delivery=? AND artwork_job_id=?`,
 		applyID, delivery, artworkJobID).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("settle automatic album artwork: remove grant: %w", err)
@@ -662,7 +662,7 @@ func wakeAutomaticAlbumFromArtwork(ctx context.Context, tx bun.Tx, client RiverI
 	nextDelivery := uuid.New()
 	query := `UPDATE publication_automatic_album
 		SET album_delivery=?,artwork_job_id=NULL
-		WHERE apply_operation_id=? AND album_delivery=? AND discography_owner IS NULL`
+		WHERE apply_operation_id=? AND album_delivery=?`
 	args := []any{nextDelivery, applyID, oldDelivery}
 	if artworkJobID != nil {
 		query += ` AND artwork_job_id=?`

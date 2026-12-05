@@ -79,6 +79,10 @@ func runIncomingMatchingDispatch(
 }
 
 func listenIncomingMatching(ctx context.Context, config *pgx.ConnConfig, wake func(), logger *slog.Logger) error {
+	return listenHandoffChannel(ctx, config, persistence.IncomingMatchingWakeChannel, "incoming matching", wake, logger)
+}
+
+func listenHandoffChannel(ctx context.Context, config *pgx.ConnConfig, channel, name string, wake func(), logger *slog.Logger) error {
 	conn, err := pgx.ConnectConfig(ctx, config)
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
@@ -87,11 +91,11 @@ func listenIncomingMatching(ctx context.Context, config *pgx.ConnConfig, wake fu
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if err := conn.Close(closeCtx); err != nil {
-			logger.WarnContext(closeCtx, "close incoming matching listener", "error", err)
+			logger.WarnContext(closeCtx, "close handoff listener", "handoff", name, "error", err)
 		}
 	}()
 
-	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.IncomingMatchingWakeChannel}.Sanitize()); err != nil {
+	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
 		return fmt.Errorf("subscribe: %w", err)
 	}
 	wake()

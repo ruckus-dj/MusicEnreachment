@@ -866,7 +866,6 @@ export type PublicationPreparationStatusKind = typeof PublicationPreparationStat
 
 export const PublicationPreparationStatusKind = {
   artwork: 'artwork',
-  discography: 'discography',
   lyrics: 'lyrics',
 } as const;
 

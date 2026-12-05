@@ -30,19 +30,10 @@ type ArtistDiscographyCompletion struct {
 }
 
 // ArtistDiscographyOwner fences one durable compound traversal.
-// Exactly one of Operation or Album is populated.
+// Exactly one of Operation or Inline is populated.
 type ArtistDiscographyOwner struct {
 	Operation *ProviderDeliveryFence
-	Album     *ArtistDiscographyAlbumOwner
 	Inline    uuid.UUID
-}
-
-type ArtistDiscographyAlbumOwner struct {
-	ApplyOperationID uuid.UUID
-	AlbumDelivery    uuid.UUID
-	Owner            uuid.UUID
-	JobID            int64
-	Attempt          int
 }
 
 var ErrArtistDiscographyOwnerStale = errors.New("artist discography: owner delivery is stale")
@@ -58,9 +49,6 @@ var ErrArtistDiscographyProgressUnusable = errors.New("artist discography: check
 func artistDiscographyOwnerKey(owner ArtistDiscographyOwner) (string, uuid.UUID) {
 	if owner.Operation != nil {
 		return "operation", owner.Operation.OperationID
-	}
-	if owner.Album != nil {
-		return "album", owner.Album.Owner
 	}
 	if owner.Inline != uuid.Nil {
 		return "inline", owner.Inline
@@ -260,9 +248,6 @@ func lockArtistDiscographyOwner(ctx context.Context, tx bun.Tx, owner ArtistDisc
 	if owner.Operation != nil {
 		count++
 	}
-	if owner.Album != nil {
-		count++
-	}
 	if owner.Inline != uuid.Nil {
 		count++
 	}
@@ -291,37 +276,7 @@ func lockArtistDiscographyOwner(ctx context.Context, tx bun.Tx, owner ArtistDisc
 		}
 		return nil
 	}
-	album := owner.Album
-	if album.ApplyOperationID == uuid.Nil || album.AlbumDelivery == uuid.Nil || album.Owner == uuid.Nil || album.JobID < 1 || album.Attempt < 1 {
-		return errors.New("artist discography: invalid album delivery")
-	}
-	var locked uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM operation WHERE id=? FOR UPDATE`, album.ApplyOperationID).Scan(ctx, &locked); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrArtistDiscographyOwnerStale
-		}
-		return fmt.Errorf("artist discography: lock album operation: %w", err)
-	}
-	var current bool
-	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_automatic_album
-		WHERE apply_operation_id=? AND album_delivery=? AND discography_owner=? AND artwork_job_id IS NULL FOR UPDATE)`,
-		album.ApplyOperationID, album.AlbumDelivery, album.Owner).Scan(ctx, &current); err != nil {
-		return fmt.Errorf("artist discography: lock album owner: %w", err)
-	}
-	if !current {
-		return ErrArtistDiscographyOwnerStale
-	}
-	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM river_job WHERE id=? AND attempt=? AND state='running'
-		AND kind='publication_album_discography_v1' AND args->>'apply_operation_id'=? AND args->>'album_delivery'=?
-		AND args->>'owner'=? AND args->>'artist_mbid'=? AND args->>'provider_source_id'=? AND args->>'configuration_identity'=?
-		FOR UPDATE)`, album.JobID, album.Attempt, album.ApplyOperationID.String(), album.AlbumDelivery.String(),
-		album.Owner.String(), artist, sourceID.String(), identity).Scan(ctx, &current); err != nil {
-		return fmt.Errorf("artist discography: lock album job: %w", err)
-	}
-	if !current {
-		return ErrArtistDiscographyOwnerStale
-	}
-	return nil
+	return errors.New("artist discography: invalid owner")
 }
 
 // IsArtistDiscographyComplete reads the completion marker fenced by the current
@@ -457,7 +412,11 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 			return err
 		}
 		var source ProviderSource
-		if err := tx.NewRaw(`SELECT id, provider_id, configuration_identity FROM provider_source WHERE id=? FOR SHARE`, completion.ProviderSourceID).Scan(ctx, &source); err != nil {
+		var providerCode string
+		if err := tx.NewRaw(`SELECT source.id, source.provider_id, source.configuration_identity, provider.code
+			FROM provider_source source JOIN provider ON provider.id=source.provider_id
+			WHERE source.id=? FOR SHARE OF source`, completion.ProviderSourceID).
+			Scan(ctx, &source.ID, &source.ProviderID, &source.ConfigurationIdentity, &providerCode); err != nil {
 			return fmt.Errorf("complete artist discography: read source: %w", err)
 		}
 		if source.ProviderID != completion.ProviderID || source.ConfigurationIdentity != completion.ConfigurationIdentity {
@@ -504,17 +463,31 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		if err != nil {
 			return err
 		}
-		_, err = tx.NewRaw(`INSERT INTO provider_artist_discography
+		var previousRevision sql.NullInt64
+		err = tx.NewRaw(`SELECT content_revision FROM provider_artist_discography
+			WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? FOR UPDATE`,
+			completion.ProviderSourceID, completion.ConfigurationIdentity, artist).Scan(ctx, &previousRevision)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("complete artist discography: read previous revision: %w", err)
+		}
+		var revision int64
+		err = tx.NewRaw(`INSERT INTO provider_artist_discography
 			(provider_source_id, provider_id, configuration_identity, artist_mbid, release_count, completed_at, release_mbids, release_hints, content_revision, last_verified_at)
 			VALUES (?, ?, ?, ?, ?, now(), ?::jsonb, ?::jsonb, 1, now())
 			ON CONFLICT (provider_source_id, configuration_identity, artist_mbid) DO UPDATE
 			SET provider_id=EXCLUDED.provider_id, release_count=EXCLUDED.release_count,
 			completed_at=CASE WHEN provider_artist_discography.release_mbids IS DISTINCT FROM EXCLUDED.release_mbids THEN EXCLUDED.completed_at ELSE provider_artist_discography.completed_at END,
 			content_revision=CASE WHEN provider_artist_discography.release_mbids IS NULL THEN 1 WHEN provider_artist_discography.release_mbids IS DISTINCT FROM EXCLUDED.release_mbids THEN provider_artist_discography.content_revision+1 ELSE provider_artist_discography.content_revision END,
-			release_mbids=EXCLUDED.release_mbids, release_hints=EXCLUDED.release_hints, last_verified_at=EXCLUDED.last_verified_at`,
-			completion.ProviderSourceID, completion.ProviderID, completion.ConfigurationIdentity, artist, completion.ReleaseCount, string(rawKeys), string(rawHints)).Exec(ctx)
+			release_mbids=EXCLUDED.release_mbids, release_hints=EXCLUDED.release_hints, last_verified_at=EXCLUDED.last_verified_at
+			RETURNING content_revision`,
+			completion.ProviderSourceID, completion.ProviderID, completion.ConfigurationIdentity, artist, completion.ReleaseCount, string(rawKeys), string(rawHints)).Scan(ctx, &revision)
 		if err != nil {
 			return fmt.Errorf("complete artist discography: save completion: %w", err)
+		}
+		if providerCode == "musicbrainz" && (!previousRevision.Valid || revision > previousRevision.Int64) {
+			if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, completion.ProviderSourceID, completion.ConfigurationIdentity, musicBrainzEnrichmentDiscography, artist, revision); err != nil {
+				return fmt.Errorf("complete artist discography: %w", err)
+			}
 		}
 		if completion.Owner != nil {
 			kind, id := artistDiscographyOwnerKey(*completion.Owner)

@@ -395,7 +395,7 @@ func readPublicationLocalAutoAlbum(ctx context.Context, db bun.IDB, applyID, del
 	var request PublicationAutoAlbumRequest
 	query := `SELECT apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout
 		FROM publication_automatic_album WHERE apply_operation_id=? AND local_layout IS NOT NULL
-		AND album_delivery=? AND discography_owner IS NULL AND artwork_job_id IS NULL`
+		AND album_delivery=? AND artwork_job_id IS NULL`
 	if _, locking := db.(bun.Tx); locking {
 		query += ` FOR SHARE`
 	}

@@ -46,6 +46,7 @@ const artistDiscographyCheckpointMigration = "20261204141000"
 const artistDiscographyMembershipMigration = "20261204143000"
 const artistLookupOperationMigration = "20261204144000"
 const matchingCanonicalDependenciesMigration = "20261204145000"
+const musicBrainzEnrichmentMigration = "20261205120000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
@@ -56,7 +57,7 @@ var currentMigrationNames = []string{
 	artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
 	providerSourceEntityChangeMigration, libraryRecordingSearchResultMigration, artistDiscographyCheckpointMigration,
 	artistDiscographyMembershipMigration,
-	artistLookupOperationMigration, matchingCanonicalDependenciesMigration,
+	artistLookupOperationMigration, matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -101,7 +102,7 @@ func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
 	db := testpostgres.Open(t)
 	testpostgres.Reset(t, db)
 	ctx := context.Background()
-	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL)`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL, kind text NOT NULL DEFAULT 'fixture')`); err != nil {
 		t.Fatalf("create River-owned table fixture: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO river_job(id,state) VALUES(1,'available')`); err != nil {
@@ -171,7 +172,16 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := migrations.Apply(ctx, db); err != nil {
+	// Exercise the historical rollback against the schema immediately before
+	// M02.4 retires the discography owner.
+	historical := migrate.NewMigrations()
+	for _, migration := range loadMigrations(t).Sorted() {
+		if migration.Name == musicBrainzEnrichmentMigration {
+			break
+		}
+		historical.Add(migration)
+	}
+	if _, err := migrate.NewMigrator(db, historical, migrate.WithMarkAppliedOnSuccess(true)).Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -247,7 +257,7 @@ func TestUnsafeBaselineRollbackIsAtomic(t *testing.T) {
 	if _, err := migrator.Migrate(ctx); err != nil {
 		t.Fatalf("apply baseline migrations: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL)`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL, kind text NOT NULL DEFAULT 'fixture')`); err != nil {
 		t.Fatalf("create River-owned table fixture: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO river_job(id,state) VALUES(1,'available')`); err != nil {

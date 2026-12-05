@@ -29,38 +29,6 @@ type FirstPublicationConfirmation struct {
 	Receipt            *persistence.MatchingReceiptPublicationSource
 }
 
-var ErrPublicationArtistDiscography = errors.New("complete release artist discography is unavailable")
-
-// PublicationDiscographyPendingError reports that first publication is waiting
-// for a durable provider operation that completes the primary artist's
-// discography. The caller may retry the same admission after that operation
-// settles; admission revalidates the preview digest and never resumes or admits
-// automatically.
-type PublicationDiscographyPendingError struct {
-	OperationID uuid.UUID
-	ArtistMBID  string
-}
-
-func (err *PublicationDiscographyPendingError) Error() string {
-	return "first publication is waiting for the artist discography"
-}
-
-func (err *PublicationDiscographyPendingError) Unwrap() error {
-	return ErrPublicationArtistDiscography
-}
-
-// PublicationAlbumDiscographyRequiredError tells the automatic album worker to
-// hand the durable request to the dedicated discography provider worker. It is
-// not an admission failure and must not settle the album request.
-type PublicationAlbumDiscographyRequiredError struct {
-	ApplyOperationID uuid.UUID
-	ArtistMBID       string
-}
-
-func (err *PublicationAlbumDiscographyRequiredError) Error() string {
-	return "automatic album publication is waiting for artist discography"
-}
-
 type firstPublicationAdmissionRepository interface {
 	firstPublicationContextReader
 	GetInstallation(context.Context, uuid.UUID) (*persistence.ToolInstallation, error)
@@ -451,32 +419,6 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 		return automaticRepository.AdmitDefaultFirstPublicationFromPreview(ctx, first, service.river)
 	}
 	return repository.AdmitFirstPublicationFromPreview(ctx, first, service.river)
-}
-
-// startManualDiscography keeps the manual and receipt admission request free of
-// provider I/O. A complete cache proceeds immediately; otherwise the exact
-// artist is handed to the durable provider queue and the caller receives the
-// pending operation identity.
-func (service *LibraryPublications) startManualDiscography(ctx context.Context, artistMBID string) error {
-	complete, err := service.artistDiscography.ArtistDiscographyComplete(ctx, artistMBID)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrPublicationArtistDiscography, err)
-	}
-	if complete {
-		return nil
-	}
-	starter, ok := service.artistDiscography.(publicationArtistDiscographyStarter)
-	if !ok {
-		return fmt.Errorf("%w: background discography preparation is unavailable", ErrPublicationArtistDiscography)
-	}
-	operation, err := starter.StartArtistDiscographyOperation(ctx, artistMBID)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrPublicationArtistDiscography, err)
-	}
-	if operation == nil || operation.ID == uuid.Nil {
-		return fmt.Errorf("%w: background discography preparation did not start", ErrPublicationArtistDiscography)
-	}
-	return &PublicationDiscographyPendingError{OperationID: operation.ID, ArtistMBID: artistMBID}
 }
 
 func initialLyricsAuthorityInput(snapshot *persistence.LibraryFirstPublicationContext) *persistence.PublicationInitialLyricsInput {

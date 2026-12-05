@@ -220,7 +220,7 @@ func TestMatchingCanonicalDependenciesMigrationPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rollback empty canonical authority: %v", err)
 	}
-	assertMigrationGroup(t, rolledBack, []string{matchingCanonicalDependenciesMigration}, "rolled back canonical dependencies")
+	assertMigrationGroup(t, rolledBack, []string{matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration}, "rolled back canonical dependencies")
 	if _, err := db.ExecContext(ctx, `DROP TABLE receipt_shape_test`); err != nil {
 		t.Fatal(err)
 	}

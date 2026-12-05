@@ -287,61 +287,6 @@ it("keeps the preview open when confirmation starts cover preparation, not publi
   );
 });
 
-it("rereads the local preview when discography preparation succeeds without publishing", async () => {
-  vi.stubGlobal(
-    "EventSource",
-    class extends EventTarget {
-      close = vi.fn();
-    },
-  );
-  const onAdmitted = vi.fn();
-  const operation = {
-    id: "discography",
-    state: "queued",
-    updated_at: "2026-12-02T10:00:00Z",
-  };
-  api.getLibraryFirstPublicationPreview
-    .mockResolvedValueOnce({ status: 200, data: preview })
-    .mockResolvedValueOnce({
-      status: 200,
-      data: { ...preview, context_digest: "new-discography-digest" },
-    });
-  api.startLibraryFirstPublication.mockResolvedValueOnce({
-    status: 202,
-    data: { preparation: { kind: "discography", state: "queued", operation } },
-  });
-  api.getOperation.mockResolvedValue({
-    status: 200,
-    data: {
-      ...operation,
-      state: "succeeded",
-      updated_at: "2026-12-02T10:00:01Z",
-    },
-  });
-  render(component(0, onAdmitted));
-  fireEvent.click(
-    screen.getByRole("button", { name: "Предпросмотр публикации" }),
-  );
-  const dialog = await screen.findByRole("dialog", {
-    name: "Предпросмотр публикации",
-  });
-  fireEvent.click(
-    await within(dialog).findByRole("button", { name: "Опубликовать" }),
-  );
-  await waitFor(() =>
-    expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(2),
-  );
-  expect(api.getOperation).toHaveBeenCalledWith(
-    "discography",
-    expect.anything(),
-  );
-  expect(
-    await within(dialog).findByRole("button", { name: "Опубликовать" }),
-  ).toBeEnabled();
-  expect(api.startLibraryFirstPublication).toHaveBeenCalledTimes(1);
-  expect(onAdmitted).not.toHaveBeenCalled();
-});
-
 it("keeps a pending admission fenced across a metadata refresh and delivers its admitted operation", async () => {
   api.getLibraryFirstPublicationPreview.mockResolvedValue({
     status: 200,

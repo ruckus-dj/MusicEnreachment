@@ -923,11 +923,7 @@ export function FirstPublicationPreview({
         if (operation)
           setPreparationOperation({ snapshot: operation, request });
         setPreparationStatus(
-          kind === "artwork"
-            ? copy.artworkPreparing
-            : kind === "lyrics"
-              ? copy.lyricsPreparing
-              : copy.metadataPreparing,
+          kind === "artwork" ? copy.artworkPreparing : copy.lyricsPreparing,
         );
         return;
       }

@@ -191,7 +191,7 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			FROM work JOIN scan_pipeline_album album ON album.apply_operation_id=work.id
 			LEFT JOIN publication_automatic_album request USING(apply_operation_id)
 			LEFT JOIN river_job job ON job.id=album.job_id
-			CROSS JOIN LATERAL (SELECT request.discography_owner IS NOT NULL OR request.artwork_job_id IS NOT NULL
+			CROSS JOIN LATERAL (SELECT request.artwork_job_id IS NOT NULL
 				OR COALESCE(jsonb_path_exists(request.scope, '$[*].prerequisites'), false) AS owned) dependency
 		),
 		manual_groups AS (

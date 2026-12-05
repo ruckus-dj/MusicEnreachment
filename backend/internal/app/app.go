@@ -325,7 +325,6 @@ func Run(ctx context.Context, config Config) error {
 		return fmt.Errorf("create publication command runner: %w", err)
 	}
 	libraryPublications.WithPublicationCommands(publicationCommands)
-	libraryPublications.WithArtistDiscography(providerFetch)
 	setupManagerRepository.SetPublicationMatchingScorer(service.ScorePublicationMatchingCapture)
 	localRecheckRepository := persistence.NewIncomingMatchCandidateRepository(db).
 		WithRiverInserter(riverSlot).
@@ -407,6 +406,7 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, artifactCleanupWorker)
 		registerPublicationSourceCleanupWorkers(workers, publicationSourceCleanupWorkers)
 		river.AddWorker(workers, providerFetchWorker)
+		river.AddWorker(workers, jobs.NewProviderCatalogEntityWorker(providerFetch))
 		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(providerFetch))
 		river.AddWorker(workers, publicationAutoAlbumWorker)
 		river.AddWorker(workers, jobs.NewAutomaticAlbumPositionWorker(libraryPublications, setupManagerRepository, incomingGroups))
@@ -549,7 +549,9 @@ func Run(ctx context.Context, config Config) error {
 			}
 		}
 	}
+	enrichmentHandoff := jobs.NewMusicBrainzEnrichmentHandoff()
 	catchUpTerminalHandoffs := func(ctx context.Context) error {
+		enrichmentHandoff.Wake()
 		_, reconcileErr := setupManagerRepository.DispatchPendingPublicationReconciliations(ctx, riverSlot)
 		return parkDuringToolInstallation(errors.Join(setupManagerRepository.RecoverTerminalSourceScanHandoffs(ctx),
 			sourceInventory.RecoverTerminalSourceAnalysisDeliveries(ctx),
@@ -563,6 +565,16 @@ func Run(ctx context.Context, config Config) error {
 			catchUpLocalRechecks(ctx), reconcileErr))
 	}
 	handoffContext, stopHandoff := context.WithCancel(ctx)
+	enrichmentDispatcher := service.NewProviderEnrichmentDispatcher(registry, persistence.NewProviderCacheRepository(db), riverSlot)
+	enrichmentDone := make(chan struct{})
+	defer func() {
+		stopHandoff()
+		<-enrichmentDone
+	}()
+	go func() {
+		defer close(enrichmentDone)
+		enrichmentHandoff.Run(handoffContext, riverListenerPool.Config().ConnConfig, enrichmentDispatcher.Dispatch, logger)
+	}()
 	handoffDone := make(chan struct{})
 	defer func() {
 		stopHandoff()
@@ -602,6 +614,9 @@ func Run(ctx context.Context, config Config) error {
 					return catchUpTerminalHandoffs(ctx)
 				}
 				switch kind {
+				case (persistence.MusicBrainzCatalogEntityArgs{}).Kind():
+					enrichmentHandoff.Wake()
+					return nil
 				case service.SourceScanJobKind:
 					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalSourceScanJob(ctx, jobID))
 				case persistence.SourceAnalysisJobKind:

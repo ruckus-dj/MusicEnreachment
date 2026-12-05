@@ -29,10 +29,6 @@ type FirstPublicationAdmissionSnapshot struct {
 // preview/frozen inputs rather than silently replanning them.
 type PrepareFirstPublicationAdmission func(context.Context, FirstPublicationAdmissionSnapshot, PublicationAdmission) ([]PublicationNamespaceNode, error)
 
-// ErrPublicationAlbumDiscographyChanged tells the automatic album worker to
-// replan when the current provider configuration no longer has the receipt it read.
-var ErrPublicationAlbumDiscographyChanged = errors.New("automatic album artist discography is no longer ready")
-
 // PublicationSourceAssociation is the transactionally observed decision row
 // needed to authorize a manual first-publication source change.
 type PublicationSourceAssociation struct {
@@ -60,7 +56,6 @@ type FirstPublicationAdmission struct {
 	PreviewDigest          string
 	PrepareFirst           PrepareFirstPublicationAdmission
 	SourceSelection        *FirstPublicationSourceSelection
-	DiscographyArtistMBID  string
 	AutomaticAlbum         *PublicationAutoAlbumRequest
 	AutomaticAlbumPosition *AutomaticAlbumPositionAdmission
 	// AutomaticAlbumEditionMBID is the exact MusicBrainz edition the service
@@ -86,7 +81,6 @@ type firstPublicationAdmissionHook struct {
 	prepare                PrepareFirstPublicationAdmission
 	sourceSelection        *FirstPublicationSourceSelection
 	coverInput             *PublicationAttemptCoverInput
-	discographyArtistMBID  string
 	automaticAlbum         *PublicationAutoAlbumRequest
 	automaticAlbumEdition  uuid.UUID
 	automaticAlbumPosition *AutomaticAlbumPositionAdmission
@@ -161,7 +155,7 @@ func (repository *SetupManagerRepository) admitFirstPublicationFromPreview(ctx c
 		copyReceipt := *first.Receipt
 		receipt = &copyReceipt
 	}
-	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, discographyArtistMBID: first.DiscographyArtistMBID, automaticAlbum: first.AutomaticAlbum, automaticAlbumEdition: first.AutomaticAlbumEditionMBID, automaticAlbumPosition: albumPosition, receipt: receipt}
+	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, automaticAlbum: first.AutomaticAlbum, automaticAlbumEdition: first.AutomaticAlbumEditionMBID, automaticAlbumPosition: albumPosition, receipt: receipt}
 	return repository.AdmitPublication(ctx, request, client)
 }
 
@@ -357,29 +351,6 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 	}
 	for _, setting := range settings {
 		snapshot.Settings[setting.Name] = setting.Value
-	}
-	if hook.discographyArtistMBID != "" {
-		artist, err := canonicalArtistMBID(hook.discographyArtistMBID)
-		if err != nil {
-			return nil, ErrPublicationAdmissionConflict
-		}
-		var complete bool
-		if err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM provider_artist_discography completion
-			JOIN provider_source source ON source.id=completion.provider_source_id AND source.provider_id=completion.provider_id
-			JOIN provider ON provider.id=source.provider_id AND provider.code='musicbrainz'
-			WHERE completion.artist_mbid=? AND completion.configuration_identity=?
-			AND source.configuration_identity=completion.configuration_identity
-			AND completion.release_mbids IS NOT NULL AND completion.content_revision IS NOT NULL
-		)`, artist, snapshot.Settings["musicbrainz_config_identity"]).Scan(ctx, &complete); err != nil {
-			return nil, fmt.Errorf("read first publication artist discography: %w", err)
-		}
-		if !complete {
-			if hook.automaticAlbum != nil {
-				return nil, ErrPublicationAlbumDiscographyChanged
-			}
-			return nil, ErrPublicationAdmissionConflict
-		}
 	}
 	snapshot.Installations = make([]ToolInstallation, 0)
 	if err := tx.NewSelect().Model(&snapshot.Installations).Where("package_kind = ? AND state = ?", "ffmpeg", "ready").Scan(ctx); err != nil && err != sql.ErrNoRows {

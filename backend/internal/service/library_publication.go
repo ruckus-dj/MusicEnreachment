@@ -110,16 +110,6 @@ type LibraryPublicationApplyManualLyricsRequest struct {
 	ExpectedMetadataRevision int64
 }
 
-type publicationArtistDiscography interface {
-	ArtistDiscographyComplete(context.Context, string) (bool, error)
-}
-
-// publicationArtistDiscographyStarter admits an explicit background fetch for
-// one artist. Callers must first prove the cache is incomplete.
-type publicationArtistDiscographyStarter interface {
-	StartArtistDiscographyOperation(context.Context, string) (*persistence.Operation, error)
-}
-
 type LibraryPublications struct {
 	repository  libraryPublicationRepository
 	settings    libraryPublicationSettings
@@ -130,10 +120,9 @@ type LibraryPublications struct {
 	lyrics      *PublicationLyricsResolver
 	// artwork is the narrow primary-service boundary for first-publication
 	// artwork preparation.
-	artwork           publicationArtworkPreparer
-	coverDerivatives  *PublicationCoverDerivatives
-	artistDiscography publicationArtistDiscography
-	resolveNamespace  func(context.Context, *persistence.LibraryFirstPublicationContext, string, string, *FirstPublicationPreview) ([]persistence.PublicationNamespaceNode, error)
+	artwork          publicationArtworkPreparer
+	coverDerivatives *PublicationCoverDerivatives
+	resolveNamespace func(context.Context, *persistence.LibraryFirstPublicationContext, string, string, *FirstPublicationPreview) ([]persistence.PublicationNamespaceNode, error)
 }
 
 func (service *LibraryPublications) WithPublicationCoverDerivatives(derivatives *PublicationCoverDerivatives) *LibraryPublications {
@@ -153,11 +142,6 @@ func (service *LibraryPublications) WithPublicationCommands(commands Publication
 
 func (service *LibraryPublications) WithLyricsResolver(resolver *PublicationLyricsResolver) *LibraryPublications {
 	service.lyrics = resolver
-	return service
-}
-
-func (service *LibraryPublications) WithArtistDiscography(discography publicationArtistDiscography) *LibraryPublications {
-	service.artistDiscography = discography
 	return service
 }
 

@@ -240,7 +240,6 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		river.AddWorker(workers, NewAutomaticAlbumLyricsWorker(publicationAssets, fixture.setup))
 		river.AddWorker(workers, &LibraryArtistPhotoWorker{})
 		river.AddWorker(workers, &LibraryEditionArtworkWorker{})
-		river.AddWorker(workers, NewPublicationAlbumDiscographyWorker(fetch))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -407,7 +406,7 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 			Scan(ctx, &associations); err != nil || associations != 1 {
 			t.Fatalf("exact outage replay changed source associations: count=%d, err=%v", associations, err)
 		}
-		verifyLocalAlbumCanAdmitDuringOutage(t, ctx, fixture, fetch, client, automaticAlbumWakeID, *album, artistMBID)
+		verifyLocalAlbumCanAdmitDuringOutage(t, ctx, fixture, client, automaticAlbumWakeID, *album, artistMBID)
 	} else {
 		// The same Local apply with the setting off must leave no grant.
 		var albumRows, attributedRows int
@@ -850,7 +849,7 @@ func scheduledAutomaticAlbumDelivery(t *testing.T, ctx context.Context, db *bun.
 }
 
 func verifyLocalAlbumCanAdmitDuringOutage(
-	t *testing.T, ctx context.Context, fixture analysisDispatchFixture, fetch *service.ProviderFetchService,
+	t *testing.T, ctx context.Context, fixture analysisDispatchFixture,
 	client persistence.RiverInserter, jobID int64, album persistence.PublicationAutoAlbumRequest, artistMBID string,
 ) {
 	t.Helper()
@@ -858,10 +857,8 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	inserter := &abortLocalAlbumAdmission{RiverInserter: client, abort: injected}
 	publications := service.NewLibraryPublications(fixture.setup, fixture.registry, inserter,
 		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}).
-		WithPublicationCommands(matchingRecheckHashCommands{}).
-		WithArtistDiscography(fetch)
+		WithPublicationCommands(matchingRecheckHashCommands{})
 	worker := NewPublicationAutoAlbumWorker(fixture.setup, publications)
-	worker.SetDiscographyDeferrer(fetch)
 	setMatchingRiverJobRunning(t, ctx, fixture.database, jobID)
 	job := &river.Job[persistence.PublicationAutoAlbumArgs]{
 		JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1},
@@ -907,7 +904,7 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	}
 	var providerJobs int
 	if err := fixture.database.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?`,
-		(persistence.PublicationAlbumDiscographyArgs{}).Kind(), album.ApplyOperationID.String()).Scan(ctx, &providerJobs); err != nil || providerJobs != 0 {
+		"publication_album_discography_v1", album.ApplyOperationID.String()).Scan(ctx, &providerJobs); err != nil || providerJobs != 0 {
 		t.Fatalf("publication must not wait for discography: jobs=%d err=%v", providerJobs, err)
 	}
 	if _, err := fixture.database.NewRaw(`DELETE FROM provider_local_artist WHERE provider_artist_id=?`, providerArtistID).Exec(ctx); err != nil {

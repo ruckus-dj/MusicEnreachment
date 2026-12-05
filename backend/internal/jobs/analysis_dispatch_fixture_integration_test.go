@@ -76,7 +76,7 @@ func newAnalysisDispatchFixtureWithoutPendingWork(t *testing.T, processingMode s
 	return newAnalysisDispatchFixtureConfigured(t, nil, processingMode, false)
 }
 
-func newAnalysisDispatchFixtureConfigured(t *testing.T, preparer service.SourceAnalysisPreparing, processingMode string, sha256Enabled bool) analysisDispatchFixture {
+func newAnalysisDispatchFixtureConfigured(t *testing.T, preparer service.SourceAnalysisPreparing, processingMode string, sha256Enabled bool, sourceBytes ...[]byte) analysisDispatchFixture {
 	t.Helper()
 	ctx := context.Background()
 	phaseStarted := time.Now()
@@ -115,7 +115,11 @@ func newAnalysisDispatchFixtureConfigured(t *testing.T, preparer service.SourceA
 	inventory := persistence.NewSourceInventoryRepository(database)
 	roots := service.NewSourceRoots(inventory, registry)
 	source := t.TempDir()
-	writeScanDispatchFile(t, filepath.Join(source, "album", "track.flac"), "audio bytes")
+	contents := []byte("audio bytes")
+	if len(sourceBytes) != 0 {
+		contents = sourceBytes[0]
+	}
+	writeScanDispatchFile(t, filepath.Join(source, "album", "track.flac"), string(contents))
 	root, err := roots.Create(ctx, "Music", source, processingMode)
 	if err != nil {
 		t.Fatalf("create the source root: %v", err)
@@ -168,7 +172,16 @@ func newAnalysisDispatchFixtureConfigured(t *testing.T, preparer service.SourceA
 }
 
 func newAnalysisDispatchFixtureWithMetadata(t *testing.T) analysisDispatchFixture {
-	fixture := newAnalysisDispatchFixture(t)
+	return newAnalysisDispatchFixtureWithMetadataBytes(t, nil)
+}
+
+func newAnalysisDispatchFixtureWithMetadataBytes(t *testing.T, sourceBytes []byte) analysisDispatchFixture {
+	var fixture analysisDispatchFixture
+	if sourceBytes == nil {
+		fixture = newAnalysisDispatchFixture(t)
+	} else {
+		fixture = newAnalysisDispatchFixtureConfigured(t, nil, "in_place", true, sourceBytes)
+	}
 	fixture.metadataStep = true
 	fixture.worker.WithPreparer(service.NewSourceAnalysisPreparer(service.SourceAnalysisPreparerConfig{
 		ProbeExecutable: fixture.helperPath,

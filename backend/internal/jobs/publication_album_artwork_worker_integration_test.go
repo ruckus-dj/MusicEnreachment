@@ -84,7 +84,7 @@ func readArtworkJob(t *testing.T, ctx context.Context, db *bun.DB, jobID int64) 
 // identity path uses the same local release/provider rows as production.
 func seedAutomaticAlbumArtworkRequest(t *testing.T, ctx context.Context, db *bun.DB, applyID uuid.UUID, mbid string) (uuid.UUID, uuid.UUID) {
 	t.Helper()
-	delivery := insertAutomaticAlbumDiscographyRequest(t, ctx, db, applyID)
+	delivery := insertAutomaticAlbumRequest(t, ctx, db, applyID)
 	releaseID := uuid.New()
 	artistID := uuid.New()
 	providerID := uuid.New()
@@ -520,4 +520,25 @@ func TestAutomaticAlbumArtworkRecoveryRetiresMissingReleasePostgreSQL(t *testing
 	if after := readArtworkHandoff(t, ctx, db, exactApply); after.JobID.Valid || after.Delivery == exactDelivery {
 		t.Fatalf("exact owner after stale recovery was not advanced: %+v", after)
 	}
+}
+
+func insertAutomaticAlbumRequest(t *testing.T, ctx context.Context, db *bun.DB, applyID uuid.UUID) uuid.UUID {
+	t.Helper()
+	delivery := uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// The test owns no matching receipt chain; disable FK enforcement only
+		// for this synthetic durable album request row.
+		if _, err := tx.ExecContext(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+			return err
+		}
+		if _, err := tx.NewRaw(`INSERT INTO publication_automatic_album(apply_operation_id,album_delivery,output_epoch,release_id,scope)
+			VALUES(?,?,?,?,'[{}]'::jsonb)`, applyID, delivery, uuid.New(), uuid.New()).Exec(ctx); err != nil {
+			return err
+		}
+		_, err := tx.NewRaw(`INSERT INTO scan_pipeline_album(apply_operation_id,job_id) VALUES(?,1)`, applyID).Exec(ctx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return delivery
 }
