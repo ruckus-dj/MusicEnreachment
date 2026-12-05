@@ -77,7 +77,7 @@ type LibraryArtistPhotoResponse struct {
 // ArtistPhotoResolver resolves one MusicBrainz artist into a photo. A nil photo
 // with a nil error means the provider has no usable photo.
 type ArtistPhotoResolver interface {
-	Resolve(context.Context, *musicbrainz.Provider, string) (*LibraryArtistPhoto, error)
+	Resolve(context.Context, []musicbrainz.ArtistURLRelation, string) (*LibraryArtistPhoto, error)
 }
 
 // ArtistPhotoImageDownloader fetches the bounded provider thumbnail for an
@@ -113,7 +113,7 @@ type libraryArtistPhotoSettings interface {
 }
 
 type libraryArtistPhotoProviderFactory interface {
-	MusicBrainzForConfig(context.Context, settings.MusicBrainzConfig) (*musicbrainz.Provider, error)
+	LookupArtistURLRelationsForConfig(context.Context, settings.MusicBrainzConfig, string) ([]musicbrainz.ArtistURLRelation, error)
 }
 
 type libraryArtistPhotoResult struct {
@@ -462,13 +462,10 @@ func (service *LibraryArtistPhotos) load(ctx context.Context, config settings.Mu
 	if result, ok := service.cache.get(key, service.now()); ok {
 		return result
 	}
-	provider, err := service.providers.MusicBrainzForConfig(ctx, config)
-	if err == nil && provider == nil {
-		err = errors.New("MusicBrainz provider is unavailable")
-	}
+	relations, err := service.providers.LookupArtistURLRelationsForConfig(ctx, config, mbid)
 	var photo *LibraryArtistPhoto
 	if err == nil {
-		photo, err = service.resolver.Resolve(ctx, provider, mbid)
+		photo, err = service.resolver.Resolve(ctx, relations, mbid)
 	}
 	now := service.now()
 	if err != nil {

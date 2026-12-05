@@ -3,6 +3,8 @@ package jobs
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -177,9 +179,64 @@ func (e *queueCapacityExecutor) JobGetAvailable(
 	}
 	bounded := *params
 	bounded.MaxToLock = min(params.MaxToLock, free)
+	if params.Queue == persistence.MusicBrainzFetchQueue && limit > 1 {
+		result, err := e.claimMusicBrainz(ctx, bounded)
+		if err == nil {
+			// A background delivery may still be waiting even when the last
+			// protected slot was left free.
+			e.limits.backlogged[params.Queue].Store(len(result.Jobs) >= bounded.MaxToLock-1)
+		}
+		return result, err
+	}
 	result, err := e.Executor.JobGetAvailable(ctx, &bounded)
 	if err == nil && result != nil {
 		e.limits.backlogged[params.Queue].Store(len(result.Jobs)+len(result.DecodeErrors) == bounded.MaxToLock)
 	}
 	return result, err
+}
+
+// Required retrieval and explicit checks may use every slot. The catalog
+// backlog shares the same queue but can only fill capacity below that ceiling.
+// Claim both batches atomically so a failed second claim cannot strand jobs.
+func (e *queueCapacityExecutor) claimMusicBrainz(
+	ctx context.Context,
+	params riverdriver.JobGetAvailableParams,
+) (*riverdriver.JobGetAvailableResult, error) {
+	required := params
+	required.Kind = persistence.MusicBrainzForegroundJobKinds()
+	if params.Kind != nil {
+		required.Kind = slices.DeleteFunc(required.Kind, func(kind string) bool {
+			return !slices.Contains(params.Kind, kind)
+		})
+	}
+	if params.MaxToLock == 1 {
+		return e.Executor.JobGetAvailable(ctx, &required)
+	}
+
+	tx, err := e.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	result, err := tx.JobGetAvailable(ctx, &required)
+	if err != nil {
+		return nil, err
+	}
+	params.MaxToLock -= len(result.Jobs) + 1
+	if params.MaxToLock > 0 {
+		background, err := tx.JobGetAvailable(ctx, &params)
+		if err != nil {
+			return nil, err
+		}
+		result.Jobs = append(result.Jobs, background.Jobs...)
+		if result.DecodeErrors == nil {
+			result.DecodeErrors = background.DecodeErrors
+		} else {
+			maps.Copy(result.DecodeErrors, background.DecodeErrors)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
 }

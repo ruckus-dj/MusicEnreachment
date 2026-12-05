@@ -74,7 +74,7 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 			return fmt.Errorf("encode MusicBrainz TTL intent: %w", err)
 		}
 		args := ProviderFetchOperationArgs{OperationID: operation.ID, Discography: intent.Discography}
-		if _, err := sweep.repository.AdmitMusicBrainzTTL(ctx, operation, sweep.river, args, ttl, now, 4); err != nil {
+		if _, err := sweep.repository.AdmitMusicBrainzTTL(ctx, operation, sweep.river, MusicBrainzTTLBackgroundArgs(args), ttl, now, 4); err != nil {
 			return fmt.Errorf("admit MusicBrainz TTL operation: %w", err)
 		}
 	}

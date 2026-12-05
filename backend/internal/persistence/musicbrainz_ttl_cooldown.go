@@ -106,7 +106,7 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx cont
 				}
 			} else if err != nil {
 				return fmt.Errorf("recover MusicBrainz TTL: lock terminal job: %w", err)
-			} else if (job.Kind != "provider_fetch_v1" && job.Kind != "operation_v1") ||
+			} else if (job.Kind != "provider_fetch_v1" && job.Kind != "operation_v1" && job.Kind != MusicBrainzTTLBackgroundJobKind) ||
 				(job.State != "completed" && job.State != "cancelled" && job.State != "discarded") ||
 				!job.OperationID.Valid || job.OperationID.String != expected.ID.String() {
 				return nil

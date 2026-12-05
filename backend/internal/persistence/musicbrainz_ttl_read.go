@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/uptrace/bun"
 )
 
 // MusicBrainzCardCheckedAt returns only accepted versioned direct-card evidence
@@ -26,4 +27,18 @@ func (repository *ProviderCacheRepository) MusicBrainzCardCheckedAt(ctx context.
 		return nil, fmt.Errorf("read MusicBrainz card freshness: %w", err)
 	}
 	return &checked, nil
+}
+
+// RequiredMusicBrainzWorkReady lets an optional traversal give the shared
+// queue back at a durable page boundary rather than occupying its only slot.
+func (repository *ProviderCacheRepository) RequiredMusicBrainzWorkReady(ctx context.Context) (bool, error) {
+	var ready bool
+	err := repository.db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM river_job WHERE queue=? AND kind IN (?)
+		AND state='available' AND scheduled_at<=now()
+	)`, MusicBrainzFetchQueue, bun.List(MusicBrainzForegroundJobKinds())).Scan(ctx, &ready)
+	if err != nil {
+		return false, fmt.Errorf("read ready MusicBrainz work: %w", err)
+	}
+	return ready, nil
 }

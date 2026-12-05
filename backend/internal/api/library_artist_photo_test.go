@@ -53,13 +53,10 @@ func (fixture *libraryArtistPhotoSettingsFixture) GetMusicBrainzConfig(context.C
 	return fixture.config, fixture.err
 }
 
-type libraryArtistPhotoProviderForConfigFixture struct {
-	provider *musicbrainz.Provider
-	err      error
-}
+type libraryArtistPhotoProviderForConfigFixture struct{}
 
-func (fixture *libraryArtistPhotoProviderForConfigFixture) MusicBrainzForConfig(context.Context, settings.MusicBrainzConfig) (*musicbrainz.Provider, error) {
-	return fixture.provider, fixture.err
+func (*libraryArtistPhotoProviderForConfigFixture) LookupArtistURLRelationsForConfig(context.Context, settings.MusicBrainzConfig, string) ([]musicbrainz.ArtistURLRelation, error) {
+	return nil, nil
 }
 
 type libraryArtistPhotoResolverFixture struct {
@@ -68,7 +65,7 @@ type libraryArtistPhotoResolverFixture struct {
 	calls int
 }
 
-func (fixture *libraryArtistPhotoResolverFixture) Resolve(context.Context, *musicbrainz.Provider, string) (*service.LibraryArtistPhoto, error) {
+func (fixture *libraryArtistPhotoResolverFixture) Resolve(context.Context, []musicbrainz.ArtistURLRelation, string) (*service.LibraryArtistPhoto, error) {
 	fixture.calls++
 	return fixture.photo, fixture.err
 }
@@ -88,14 +85,10 @@ func libraryArtistPhotoService(t *testing.T, binding persistence.LibraryArtistPh
 
 func libraryArtistPhotoServiceWithRepository(t *testing.T, repository *libraryArtistPhotoRepositoryFixture, resolver *libraryArtistPhotoResolverFixture) *service.LibraryArtistPhotos {
 	t.Helper()
-	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: musicbrainz.OfficialWebsite})
-	if err != nil {
-		t.Fatalf("create MusicBrainz provider: %v", err)
-	}
 	return service.NewLibraryArtistPhotos(
 		repository,
 		&libraryArtistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}},
-		&libraryArtistPhotoProviderForConfigFixture{provider: provider},
+		&libraryArtistPhotoProviderForConfigFixture{},
 		resolver,
 	)
 }

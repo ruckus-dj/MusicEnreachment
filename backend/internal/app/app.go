@@ -275,7 +275,7 @@ func Run(ctx context.Context, config Config) error {
 	localProviderCatalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
 	libraryCatalog := service.NewLibraryCatalog(libraryRepository)
 	appleMusic := applemusic.NewClient(nil)
-	libraryArtistPhotos := service.NewLibraryArtistPhotos(libraryRepository, registry, providerFactory, newLibraryArtistPhotoResolver(appleMusic))
+	libraryArtistPhotos := service.NewLibraryArtistPhotos(libraryRepository, registry, providerFetch, newLibraryArtistPhotoResolver(appleMusic))
 	libraryRecordingSearch := service.NewLibraryRecordingSearch(providerFetch, setupManagerRepository, libraryRepository)
 	libraryReleaseDetails := service.NewLibraryReleaseDetails(libraryRepository)
 	libraryProviderRefresh := service.NewLibraryProviderRefresh(libraryRepository, providerFetch)

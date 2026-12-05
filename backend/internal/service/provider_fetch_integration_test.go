@@ -15,12 +15,141 @@ import (
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 type failingArtistCardInserter struct{}
+
+func TestArtistCardWaiterReusesConcurrentLookupPostgreSQL(t *testing.T) {
+	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	db := testpostgres.OpenMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started, unblock := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-unblock
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"` + artist + `","name":"Artist","sort-name":"Artist","genres":[]}`))
+	}))
+	defer server.Close()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lookupDone, cardDone := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := fetchProviderResponsePinned(fetch, ctx, config, source, "artist-lookup:"+artist,
+			func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
+				result, err := provider.LookupArtist(ctx, artist)
+				if err != nil {
+					return result, persistence.ProviderGraph{}, nil, "", err
+				}
+				graph, err := NormalizeMusicBrainzArtistLookup(result)
+				return result, graph, result.Raw, "", err
+			})
+		lookupDone <- err
+	}()
+	select {
+	case <-started:
+	case err := <-lookupDone:
+		t.Fatalf("lookup did not start: %v", err)
+	case <-ctx.Done():
+		t.Fatal("lookup did not start")
+	}
+	go func() { cardDone <- fetch.ensureArtistCardForConfig(ctx, config, source, artist) }()
+	key := providerFetchKey{source.ID, config.Identity, "artist-lookup:" + artist}
+	for {
+		fetch.fetchGate.mu.Lock()
+		entry := fetch.fetchGate.entries[key]
+		waiting := entry != nil && entry.users == 2
+		fetch.fetchGate.mu.Unlock()
+		if waiting {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			close(unblock)
+			t.Fatal("artist card did not join the lookup gate")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	close(unblock)
+	if err := <-lookupDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-cardDone; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetch.LookupArtistURLRelationsForConfig(ctx, config, artist); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/changed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fetch.LookupArtistURLRelationsForConfig(ctx, config, artist); err == nil {
+		t.Fatal("artist relations read accepted an obsolete provider configuration")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("artist requests = %d, want 1", got)
+	}
+}
+
+func expireReleaseCard(t *testing.T, db *bun.DB, id string) {
+	t.Helper()
+	if _, err := db.ExecContext(t.Context(), `UPDATE provider_source_entity
+		SET last_successful_check_at=clock_timestamp()-interval '100 days'
+		WHERE entity_kind='release' AND provider_key=?`, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestColdMusicBrainzLookupPausesAfterOutagePostgreSQL(t *testing.T) {
+	const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "temporary", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), persistence.NewProviderCacheRepository(db))
+	if _, err := fetch.LookupRelease(ctx, id); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
+		t.Fatalf("first cold lookup: %v", err)
+	}
+	first := calls.Load()
+	if first == 0 {
+		t.Fatal("first lookup did not reach provider")
+	}
+	if _, err := fetch.LookupRelease(ctx, id); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
+		t.Fatalf("lookup during outage pause: %v", err)
+	}
+	if second := calls.Load(); second != first {
+		t.Fatalf("lookup during outage pause reached provider: %d → %d", first, second)
+	}
+}
 
 func (failingArtistCardInserter) InsertTx(context.Context, *sql.Tx, river.JobArgs, *river.InsertOpts) (*rivertype.JobInsertResult, error) {
 	return nil, errors.New("queue unavailable")
@@ -103,30 +232,12 @@ func TestArtworkLookupUsesOnlyVersionedAcceptedResponsePostgreSQL(t *testing.T) 
 		t.Fatal(err)
 	}
 	service := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-	before, err := service.CachedResponse(ctx, "release-lookup:"+id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var beforeEntities, beforeEvents int
-	if err := db.NewRaw(`SELECT (SELECT count(*) FROM provider_source_entity),
-		(SELECT count(*) FROM publication_reconciliation_event)`).Scan(ctx, &beforeEntities, &beforeEvents); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := service.LookupReleaseURLRelations(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	var afterEntities, afterEvents int
-	if err := db.NewRaw(`SELECT (SELECT count(*) FROM provider_source_entity),
-		(SELECT count(*) FROM publication_reconciliation_event)`).Scan(ctx, &afterEntities, &afterEvents); err != nil {
-		t.Fatal(err)
-	}
-	if afterEntities != beforeEntities || afterEvents != beforeEvents {
-		t.Fatalf("artwork lookup wrote provider graph or reconciliation: entities %d→%d events %d→%d",
-			beforeEntities, afterEntities, beforeEvents, afterEvents)
-	}
 	after, err := service.CachedResponse(ctx, "release-lookup:"+id)
-	if err != nil || after == nil || string(before.Payload) != string(after.Payload) {
-		t.Fatalf("artwork lookup changed cached provider response: before=%+v after=%+v err=%v", before, after, err)
+	if err != nil || after == nil || musicbrainz.ValidateLookupPayload("release", id, after.Payload) != nil {
+		t.Fatalf("artwork fallback did not accept a standard release response: after=%+v err=%v", after, err)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("legacy response unexpectedly reused: %d calls", calls.Load())
@@ -141,10 +252,14 @@ func TestArtworkLookupUsesOnlyVersionedAcceptedResponsePostgreSQL(t *testing.T) 
 	if _, err := service.LookupReleaseURLRelations(ctx, id); err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 2 {
+	if calls.Load() != 1 {
 		t.Fatalf("standard response was not reused: %d calls", calls.Load())
 	}
 	populated.Store(true)
+	if _, err := service.LookupRelease(ctx, id); err != nil || calls.Load() != 1 {
+		t.Fatalf("fresh direct lookup should be reusable: calls=%d err=%v", calls.Load(), err)
+	}
+	expireReleaseCard(t, db, id)
 	if _, err := service.LookupRelease(ctx, id); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +269,7 @@ func TestArtworkLookupUsesOnlyVersionedAcceptedResponsePostgreSQL(t *testing.T) 
 		t.Fatalf("populated artwork projection = %+v, %v", artwork, err)
 	}
 	relations, err := service.LookupReleaseURLRelations(ctx, id)
-	if err != nil || len(relations) != 1 || relations[0].URL != "https://example.org/album" || calls.Load() != 3 {
+	if err != nil || len(relations) != 1 || relations[0].URL != "https://example.org/album" || calls.Load() != 2 {
 		t.Fatalf("reused artwork relations = %+v, calls=%d, err=%v", relations, calls.Load(), err)
 	}
 }
@@ -184,24 +299,25 @@ func TestReleaseRefreshRejectsIncompleteWithoutChangingAcceptedProjectionPostgre
 	}
 	type snapshot struct {
 		payload, fields, evidence string
-		fetched                   time.Time
+		fetched, checked          time.Time
 		tracks, credits           int
 	}
 	read := func() snapshot {
 		t.Helper()
 		var s snapshot
-		err := db.NewRaw(`SELECT c.payload::text,c.fetched_at,e.fields::text,e.field_evidence::text,
+		err := db.NewRaw(`SELECT c.payload::text,c.fetched_at,e.last_successful_check_at,e.fields::text,e.field_evidence::text,
 			(SELECT count(*) FROM provider_source_release_track),
 			(SELECT count(*) FROM provider_source_release_artist_credit)
 			FROM provider_response_cache c JOIN provider_source_entity e
 			  ON e.provider_source_id=c.provider_source_id AND e.entity_kind='release' AND e.provider_key=?
 			WHERE c.cache_key=?`, id, "release-lookup:"+id).
-			Scan(ctx, &s.payload, &s.fetched, &s.fields, &s.evidence, &s.tracks, &s.credits)
+			Scan(ctx, &s.payload, &s.fetched, &s.checked, &s.fields, &s.evidence, &s.tracks, &s.credits)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
+	expireReleaseCard(t, db, id)
 	before := read()
 	if before.tracks != 1 || before.credits != 1 {
 		t.Fatalf("seed edges = %+v", before)

@@ -183,9 +183,15 @@ type artistPhotoProviderFactoryFixture struct {
 	calls    atomic.Int64
 }
 
-func (fixture *artistPhotoProviderFactoryFixture) MusicBrainzForConfig(context.Context, settings.MusicBrainzConfig) (*musicbrainz.Provider, error) {
+func (fixture *artistPhotoProviderFactoryFixture) LookupArtistURLRelationsForConfig(context.Context, settings.MusicBrainzConfig, string) ([]musicbrainz.ArtistURLRelation, error) {
 	fixture.calls.Add(1)
-	return fixture.provider, fixture.err
+	if fixture.err != nil {
+		return nil, fixture.err
+	}
+	if fixture.provider == nil {
+		return nil, errors.New("MusicBrainz provider is unavailable")
+	}
+	return nil, nil
 }
 
 type artistPhotoResolverFixture struct {
@@ -199,7 +205,7 @@ type artistPhotoResolverFixture struct {
 	block     chan struct{}
 }
 
-func (fixture *artistPhotoResolverFixture) Resolve(ctx context.Context, _ *musicbrainz.Provider, mbid string) (*LibraryArtistPhoto, error) {
+func (fixture *artistPhotoResolverFixture) Resolve(ctx context.Context, _ []musicbrainz.ArtistURLRelation, mbid string) (*LibraryArtistPhoto, error) {
 	fixture.mu.Lock()
 	fixture.calls = append(fixture.calls, mbid)
 	fixture.active++

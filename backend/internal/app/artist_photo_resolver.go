@@ -29,8 +29,8 @@ func newLibraryArtistPhotoResolver(appleMusic *applemusic.Client) service.Artist
 	return libraryArtistPhotoResolver{resolver: resolver}
 }
 
-func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, provider *musicbrainz.Provider, mbid string) (*service.LibraryArtistPhoto, error) {
-	photo, err := adapter.resolver.Resolve(ctx, provider, mbid)
+func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, relations []musicbrainz.ArtistURLRelation, _ string) (*service.LibraryArtistPhoto, error) {
+	photo, err := adapter.resolver.ResolveRelations(ctx, relations)
 	if err != nil || photo == nil {
 		return nil, err
 	}

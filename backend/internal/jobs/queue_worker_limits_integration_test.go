@@ -240,3 +240,60 @@ func TestRiverWorkerLimitsRefillBeforePolling(t *testing.T) {
 		}
 	}
 }
+
+func TestMusicBrainzQueueReservesSlotForRequiredLookup(t *testing.T) {
+	t.Parallel()
+
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	requiredStarted := make(chan pipelineDelivery, 1)
+	catalogStarted := make(chan pipelineDelivery, 4)
+	release := make(chan struct{})
+	client, listener, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, &pipelineQueueProbe[service.ProviderFetchOperationArgs]{started: requiredStarted, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[persistence.MusicBrainzCatalogEntityArgs]{started: catalogStarted, release: release})
+	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 3, MusicBrainzUsesSelfHosted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	sourceID := uuid.New()
+	for range 4 {
+		if _, err := client.Insert(ctx, persistence.MusicBrainzCatalogEntityArgs{
+			SourceID: sourceID, ConfigurationIdentity: "test", EntityKind: "recording", MBID: uuid.NewString(),
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := client.Insert(ctx, service.MusicBrainzTTLBackgroundArgs{OperationID: uuid.New()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer stopRiverClient(t, client)
+	defer close(release)
+
+	for range 2 {
+		select {
+		case <-catalogStarted:
+		case <-ctx.Done():
+			t.Fatal("catalog did not fill its available slots")
+		}
+	}
+	required, err := client.Insert(ctx, service.ProviderFetchOperationArgs{OperationID: uuid.New()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case delivery := <-requiredStarted:
+		if delivery.id != required.Job.ID {
+			t.Fatalf("background TTL delivery %d occupied the protected slot", delivery.id)
+		}
+	case <-catalogStarted:
+		t.Fatal("catalog occupied the protected slot")
+	case <-ctx.Done():
+		t.Fatal("required lookup could not start while the catalog was blocked")
+	}
+}

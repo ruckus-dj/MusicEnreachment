@@ -20,9 +20,9 @@ func (repository *SetupManagerRepository) RecoverTerminalMusicBrainzTTL(ctx cont
 	if jobID != nil {
 		query = query.Where("j.id = ?", *jobID)
 	}
-	query = query.Where(`j.id IS NULL OR (j.kind IN ('provider_fetch_v1', 'operation_v1')
+	query = query.Where(`j.id IS NULL OR (j.kind IN ('provider_fetch_v1', 'operation_v1', ?)
 		AND j.state IN ('completed', 'cancelled', 'discarded')
-		AND j.args->>'operation_id' = operation.id::text)`)
+		AND j.args->>'operation_id' = operation.id::text)`, MusicBrainzTTLBackgroundJobKind)
 	if err := query.Scan(ctx); err != nil {
 		return nil, fmt.Errorf("list terminal MusicBrainz TTL deliveries: %w", err)
 	}

@@ -25,6 +25,7 @@ var ErrMusicBrainzMetadataCooling = errors.New("MusicBrainz metadata refresh is 
 // ErrInvalidArtistDiscographyEvidence identifies a structurally incomplete
 // browse, as distinct from transport and configuration failures.
 var ErrInvalidArtistDiscographyEvidence = errors.New("invalid artist discography evidence")
+var errArtistDiscographyYield = errors.New("artist discography yielded to pending provider work")
 
 // ProviderFetchService performs only caller-requested MusicBrainz network
 // operations. Cache reads are separate and never trigger a refresh.
@@ -82,8 +83,22 @@ type ProviderFetchOperationArgs struct {
 
 func (ProviderFetchOperationArgs) Kind() string { return "provider_fetch_v1" }
 
+func (ProviderFetchOperationArgs) KindAliases() []string {
+	return []string{persistence.MusicBrainzTTLBackgroundJobKind}
+}
+
 func (ProviderFetchOperationArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: persistence.MusicBrainzFetchQueue}
+}
+
+// MusicBrainzTTLBackgroundArgs uses the same worker but cannot claim the
+// slot reserved for foreground lookups in the shared queue.
+type MusicBrainzTTLBackgroundArgs ProviderFetchOperationArgs
+
+func (MusicBrainzTTLBackgroundArgs) Kind() string { return persistence.MusicBrainzTTLBackgroundJobKind }
+
+func (MusicBrainzTTLBackgroundArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: persistence.MusicBrainzFetchQueue, Priority: 4}
 }
 
 type providerFetchIntent struct {
@@ -397,12 +412,19 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	provideractivity.MarkWaitingLimit(operation.ID)
 	defer provideractivity.Clear(operation.ID)
 	ctx = provideractivity.WithOperation(ctx, operation.ID)
-	if operation.Kind != acoustIDLookupOperationKind && operation.ProviderSourceID != nil && operation.ProviderCacheKey != nil && !isDiscoveryKey(*operation.ProviderCacheKey) && !isCompoundDiscographyOperation(operation) {
-		release, err := service.fetchGate.acquire(ctx, providerFetchKey{*operation.ProviderSourceID, *operation.ProviderCacheKey})
+	if operation.Kind != acoustIDLookupOperationKind && operation.ProviderSourceID != nil && operation.ProviderConfigurationIdentity != nil &&
+		operation.ProviderCacheKey != nil && !isDiscoveryKey(*operation.ProviderCacheKey) && !isCompoundDiscographyOperation(operation) {
+		key := providerFetchKey{*operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, *operation.ProviderCacheKey}
+		release, err := service.fetchGate.acquire(ctx, key)
 		if err != nil {
 			return err
 		}
 		defer release()
+		if delay := service.fetchGate.cooldownRemaining(key); delay > 0 {
+			// This delivery has not contacted the provider. Keep it retryable
+			// without claiming it or starting a durable TTL failure cooldown.
+			return river.JobSnooze(delay)
+		}
 	}
 	epoch, claimed, err := service.operations.ClaimProviderOperationDelivery(ctx, id, operation.Attempt, jobID)
 	if err != nil {
@@ -594,6 +616,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if source.ID != *operation.ProviderSourceID {
 		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("provider source changed"))
 	}
+	fetchKey := providerFetchKey{source.ID, config.Identity, *operation.ProviderCacheKey}
 	ticket := persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, CacheKey: *operation.ProviderCacheKey, ConfigurationIdentity: config.Identity}
 	provider, err := service.factory.MusicBrainzForConfig(ctx, config)
 	if err != nil {
@@ -694,6 +717,9 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if errors.Is(err, ErrMusicBrainzMetadataFresh) {
 		return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_cache_fresh")
 	}
+	if !intent.TTLRefresh && ctx.Err() == nil && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) && !isDiscoveryKey(fetchKey.cacheKey) {
+		service.fetchGate.pause(fetchKey)
+	}
 	if err == nil && len(payload) == 0 {
 		err = fmt.Errorf("MusicBrainz response body is missing")
 	}
@@ -774,7 +800,7 @@ func (service *ProviderFetchService) executeArtistDiscographyOperation(ctx conte
 		return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_cache_fresh")
 	}
 	if err != nil {
-		if errors.Is(err, persistence.ErrArtistDiscographyBusy) {
+		if errors.Is(err, persistence.ErrArtistDiscographyBusy) || errors.Is(err, errArtistDiscographyYield) {
 			if _, releaseErr := service.cache.ReleaseBusyArtistDiscographyDelivery(ctx, *owner.Operation, artistDiscographyCacheKey(artistID)); releaseErr != nil {
 				return releaseErr
 			}
@@ -1122,6 +1148,15 @@ traversal:
 		}
 		offset += len(result.Items)
 		if offset < total {
+			if ttlRefresh && owner.Operation != nil {
+				ready, err := service.cache.RequiredMusicBrainzWorkReady(ctx)
+				if err != nil {
+					return err
+				}
+				if ready {
+					return errArtistDiscographyYield
+				}
+			}
 			continue
 		}
 		break
@@ -1209,21 +1244,14 @@ func (service *ProviderFetchService) ExecuteArtistCard(ctx context.Context, args
 
 func (service *ProviderFetchService) ensureArtistCardForConfig(ctx context.Context, config settings.MusicBrainzConfig, source persistence.ProviderSource, artistID string) error {
 	key := "artist-lookup:" + strings.ToLower(artistID)
-	// Serialize the cache check and initial fetch; the fetch itself uses its
-	// ordinary lookup gate. Repeated credits therefore do not trigger requests.
-	release, err := service.fetchGate.acquire(ctx, providerFetchKey{source.ID, "initial:" + key})
+	current, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
 	if err != nil {
 		return err
 	}
-	defer release()
-	cached, err := service.cache.GetCurrentCachedResponse(ctx, source.ID, key, config.Identity)
-	if err != nil {
-		return err
+	if current.ID != source.ID {
+		return fmt.Errorf("MusicBrainz provider source changed")
 	}
-	if cached != nil && cached.FetchedAt != nil && len(cached.Payload) > 0 {
-		return nil
-	}
-	_, err = fetchProviderResponseForConfig(service, ctx, config, source, key,
+	_, err = fetchProviderResponsePinnedAcceptedMissingOnly(service, ctx, config, source, key,
 		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
 			result, err := provider.LookupArtist(ctx, artistID)
 			if err != nil {
@@ -1231,7 +1259,7 @@ func (service *ProviderFetchService) ensureArtistCardForConfig(ctx context.Conte
 			}
 			graph, err := NormalizeMusicBrainzArtistLookup(result)
 			return result, graph, result.Raw, "", err
-		})
+		}, nil, true)
 	return err
 }
 
@@ -1249,13 +1277,11 @@ func (service *ProviderFetchService) LookupRelease(ctx context.Context, mbid str
 // LookupReleaseURLRelations reuses an accepted exact-edition lookup before
 // fetching one. An empty relation list is still a successful lookup.
 func (service *ProviderFetchService) LookupReleaseURLRelations(ctx context.Context, mbid string) ([]musicbrainz.URLRelation, error) {
-	return releaseURLRelations(ctx, mbid, service.CachedResponse, func(ctx context.Context, id string) (musicbrainz.LookupResult, error) {
-		provider, err := service.factory.MusicBrainz(ctx)
-		if err != nil {
-			return musicbrainz.LookupResult{}, err
-		}
-		return provider.LookupRelease(ctx, id)
-	})
+	id := strings.ToLower(strings.TrimSpace(mbid))
+	if !validProviderMBID(id) {
+		return nil, errors.New("invalid MusicBrainz release id")
+	}
+	return releaseURLRelations(ctx, id, service.CachedResponse, service.LookupRelease)
 }
 
 func releaseURLRelations(
@@ -1392,23 +1418,72 @@ func fetchProviderResponsePinnedAcceptedMissingOnly[T any](service *ProviderFetc
 		}
 		return result, nil
 	}
-	release, err := service.fetchGate.acquire(ctx, providerFetchKey{source.ID, cacheKey})
+	key := providerFetchKey{source.ID, config.Identity, cacheKey}
+	release, err := service.fetchGate.acquire(ctx, key)
 	if err != nil {
 		return zero, err
 	}
 	defer release()
 	if missingOnly {
 		kind, mbid, ok := strings.Cut(cacheKey, "-lookup:")
-		if !ok || (kind != "release" && kind != "recording") {
+		if !ok || (kind != "artist" && kind != "release" && kind != "recording") {
 			return zero, fmt.Errorf("invalid MusicBrainz catalog entity cache key")
 		}
-		ready, err := service.cache.MusicBrainzCatalogEntityReady(ctx, source.ID, config.Identity, kind, mbid)
+		if kind == "artist" {
+			cached, err := service.cache.GetCurrentCachedResponse(ctx, source.ID, cacheKey, config.Identity)
+			if err != nil {
+				return zero, err
+			}
+			if cached != nil && cached.FetchedAt != nil && musicbrainz.ValidateLookupPayload(kind, mbid, cached.Payload) == nil {
+				ready, err := service.cache.HasAcceptedArtistCard(ctx, source.ID, config.Identity, mbid, cached.Payload)
+				if err != nil || ready {
+					return zero, err
+				}
+			}
+		} else {
+			ready, err := service.cache.MusicBrainzCatalogEntityReady(ctx, source.ID, config.Identity, kind, mbid)
+			if err != nil {
+				return zero, err
+			}
+			if ready {
+				return zero, nil
+			}
+		}
+	} else if kind, mbid, ok := strings.Cut(cacheKey, "-lookup:"); ok && validProviderMBID(mbid) {
+		checked, err := service.cache.MusicBrainzCardCheckedAt(ctx, source.ID, config.Identity, kind, mbid)
 		if err != nil {
 			return zero, err
 		}
-		if ready {
-			return zero, nil
+		if checked != nil {
+			hours, err := service.registry.GetMusicBrainzMetadataTTLHours(ctx)
+			if err != nil {
+				return zero, err
+			}
+			if checked.After(service.now().Add(-time.Duration(hours) * time.Hour)) {
+				result, found, err := reuseMusicBrainzLookup[T](service, ctx, config, source, cacheKey, acceptedPayload)
+				if err != nil {
+					return zero, err
+				}
+				if found {
+					return result, nil
+				}
+			}
 		}
+	}
+	readLastGood := func() (T, error) {
+		if !missingOnly && ctx.Err() == nil {
+			previous, found, reuseErr := reuseMusicBrainzLookup[T](service, ctx, config, source, cacheKey, acceptedPayload)
+			if reuseErr != nil {
+				return zero, errors.Join(musicbrainz.ErrTemporarilyUnavailable, reuseErr)
+			}
+			if found {
+				return previous, nil
+			}
+		}
+		return zero, musicbrainz.ErrTemporarilyUnavailable
+	}
+	if !missingOnly && service.fetchGate.cooldownRemaining(key) > 0 {
+		return readLastGood()
 	}
 	ticket, err := service.cache.BeginRefresh(ctx, source.ID, cacheKey, config.Identity)
 	if err != nil {
@@ -1420,6 +1495,12 @@ func fetchProviderResponsePinnedAcceptedMissingOnly[T any](service *ProviderFetc
 	}
 	result, graph, payload, revision, err := request(provider)
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
+			// A consumer with last-good data can continue while the durable TTL
+			// sweep retries. A cold consumer still receives the outage.
+			service.fetchGate.pause(key)
+			return readLastGood()
+		}
 		return zero, err
 	}
 	if len(payload) == 0 {
@@ -1436,6 +1517,32 @@ func fetchProviderResponsePinnedAcceptedMissingOnly[T any](service *ProviderFetc
 		*acceptedPayload = accepted
 	}
 	return result, nil
+}
+
+func reuseMusicBrainzLookup[T any](service *ProviderFetchService, ctx context.Context, config settings.MusicBrainzConfig,
+	source persistence.ProviderSource, key string, acceptedPayload *[]byte,
+) (T, bool, error) {
+	var zero T
+	kind, mbid, ok := strings.Cut(key, "-lookup:")
+	if !ok {
+		return zero, false, nil
+	}
+	cached, err := service.cache.GetCurrentCachedResponse(ctx, source.ID, key, config.Identity)
+	if err != nil || cached == nil {
+		return zero, false, err
+	}
+	result, err := musicbrainz.ProjectAcceptedLookup(kind, mbid, cached.Payload)
+	if err != nil {
+		return zero, false, nil
+	}
+	shared, ok := any(result).(T)
+	if !ok {
+		return zero, false, errors.New("unexpected MusicBrainz lookup result type")
+	}
+	if acceptedPayload != nil {
+		*acceptedPayload = result.Raw
+	}
+	return shared, true, nil
 }
 
 func isDiscoveryKey(key string) bool {

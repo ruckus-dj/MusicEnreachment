@@ -189,8 +189,9 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 			Where("state IN ('queued', 'running')").Order("created_at DESC").Limit(1).Scan(ctx)
 		if err == nil {
 			if priority < 4 && existing.RiverJobID != nil {
-				if _, err := tx.ExecContext(ctx, `UPDATE river_job SET priority=LEAST(priority, ?)
-					WHERE id=? AND state IN ('available', 'scheduled', 'retryable')`, priority, *existing.RiverJobID); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE river_job SET priority=LEAST(priority, ?),
+					kind=CASE WHEN kind=? THEN ? ELSE kind END
+					WHERE id=? AND state IN ('available', 'scheduled', 'retryable')`, priority, MusicBrainzTTLBackgroundJobKind, args.Kind(), *existing.RiverJobID); err != nil {
 					return fmt.Errorf("admit MusicBrainz TTL: promote delivery: %w", err)
 				}
 			}
@@ -228,8 +229,10 @@ type MusicBrainzTTLCandidate struct {
 
 // ListMusicBrainzTTLDue filters active and recently failed keys before applying
 // the budget, so a busy or failing oldest key cannot starve the next one.
-// Ordering uses the later of expiry and the last failure's cooldown deadline,
-// so a repeatedly failing old key goes behind work that became eligible first.
+// Each eligible component is ordered by the later of expiry and its last
+// failure's cooldown deadline. Due artist card and discography components share
+// the earliest of their eligibility times as one logical cycle, while retaining
+// independent budget slots, freshness and cooldown.
 // The same budget caps outstanding TTL work for this source and configuration;
 // manual admissions do not depend on this sweep limit.
 func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
@@ -252,8 +255,9 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 			'provider_artist_release_browse', 'artist-discography:' || artist_mbid::text
 		FROM provider_artist_discography
 		WHERE provider_source_id=? AND configuration_identity=? AND content_revision IS NOT NULL AND last_verified_at IS NOT NULL
-	)
-	SELECT c.kind, c.mbid, c.checked_at FROM candidates c
+	), eligible AS (
+	SELECT c.kind, c.mbid, c.checked_at, cd.cooldown_until
+	FROM candidates c
 	LEFT JOIN provider_musicbrainz_ttl_cooldown cd ON cd.provider_source_id=?
 		AND cd.configuration_identity=? AND cd.operation_kind=c.operation_kind AND cd.provider_cache_key=c.cache_key
 	WHERE checked_at <= ? AND NOT EXISTS (
@@ -262,9 +266,15 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 		AND o.state IN ('queued','running') AND `+musicBrainzTTLIntentSQL("o")+`
 	)
 	AND (cd.cooldown_until IS NULL OR cd.cooldown_until <= ?)
-	ORDER BY GREATEST(c.checked_at, COALESCE(
-		cd.cooldown_until - (? * interval '1 microsecond'), c.checked_at)),
-	c.kind, c.mbid LIMIT GREATEST(0, ? - (
+	), ordered AS (
+	SELECT kind, mbid, checked_at,
+		CASE WHEN kind IN ('artist', 'artist_discography') THEN 'artist' ELSE kind END AS cycle_kind,
+		GREATEST(checked_at, COALESCE(cooldown_until - (? * interval '1 microsecond'), checked_at)) AS eligible_at
+	FROM eligible
+	)
+	SELECT kind, mbid, checked_at FROM ordered
+	ORDER BY min(eligible_at) OVER (PARTITION BY cycle_kind, mbid), cycle_kind, mbid, kind
+	LIMIT GREATEST(0, ? - (
 		SELECT count(*) FROM operation active
 		WHERE active.provider_source_id=? AND active.provider_configuration_identity=?
 		AND active.state IN ('queued','running')

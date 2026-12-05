@@ -102,3 +102,67 @@ func TestMusicBrainzTTLSweepCandidatesPostgreSQL(t *testing.T) {
 		t.Fatalf("readmission after cooldown = %+v, %v", again, err)
 	}
 }
+
+func TestMusicBrainzTTLArtistComponentsShareCycleBudgetPostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := context.Background()
+	cache := persistence.NewProviderCacheRepository(db)
+	provider := persistence.Provider{ID: uuid.New(), Code: "musicbrainz"}
+	if err := cache.CreateProvider(ctx, &provider); err != nil {
+		t.Fatal(err)
+	}
+	source := persistence.ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "cycle", Endpoint: "https://example.invalid", ConfigurationIdentity: "cycle"}
+	if err := cache.CreateProviderSource(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	artist, release := uuid.NewString(), uuid.NewString()
+	for _, row := range []struct {
+		kind, id string
+		checked  time.Time
+	}{{"artist", artist, now.Add(-48 * time.Hour)}, {"release", release, now.Add(-40 * time.Hour)}} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_source_entity
+			(provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order,content_revision,last_successful_check_at)
+			VALUES (?,?,?,?,0,0,1,?)`, source.ID, provider.ID, row.kind, row.id, row.checked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography
+		(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
+		VALUES (?,?,?,?,0,?,'[]','[]',1,?)`, source.ID, provider.ID, source.ConfigurationIdentity, artist, now, now.Add(-30*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	repo := persistence.NewSetupManagerRepository(db)
+	list := func(limit int) []persistence.MusicBrainzTTLCandidate {
+		t.Helper()
+		result, err := repo.ListMusicBrainzTTLDue(ctx, source.ID, source.ConfigurationIdentity, 24*time.Hour, now, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	items := list(2)
+	if len(items) != 2 || items[0].MBID != artist || items[0].Kind != "artist" || items[1].MBID != artist || items[1].Kind != "artist_discography" {
+		t.Fatalf("cycle should share the two component slots: %+v", items)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO provider_musicbrainz_ttl_cooldown
+		(provider_source_id,configuration_identity,operation_kind,provider_cache_key,cooldown_until)
+		VALUES (?,?,'provider_artist_release_browse',?,?)`,
+		source.ID, source.ConfigurationIdentity, "artist-discography:"+artist, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	items = list(2)
+	if len(items) != 2 || items[0].Kind != "artist" || items[0].MBID != artist || items[1].MBID != release {
+		t.Fatalf("cooling browse must not suppress or consume a slot for its card: %+v", items)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM provider_musicbrainz_ttl_cooldown WHERE provider_source_id=?`, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET last_successful_check_at=? WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=?`, now, source.ID, artist); err != nil {
+		t.Fatal(err)
+	}
+	items = list(2)
+	if len(items) != 2 || items[0].MBID != release || items[1].Kind != "artist_discography" || items[1].MBID != artist {
+		t.Fatalf("fresh card must not pull browse ahead of older work: %+v", items)
+	}
+}
