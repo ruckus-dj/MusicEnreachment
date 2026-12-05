@@ -287,10 +287,10 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 			}
 			trackMBID := stringField(trackRaw, "id")
 			trackKey := fmt.Sprintf("musicbrainz:track:%s:%d:%d:%s", strings.ToLower(id), mediumIndex, trackIndex, strings.ToLower(recordingID))
-			if validMBIDString(trackMBID) {
-				trackKey = "musicbrainz:track:" + strings.ToLower(trackMBID)
-			}
 			trackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte(trackKey))
+			if validMBIDString(trackMBID) {
+				trackID = musicbrainz.ReleaseTrackID(id, trackMBID)
+			}
 			normalizedTrack := persistence.ProviderReleaseTrack{
 				ID: trackID, ReleaseID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+strings.ToLower(id))),
 				RecordingID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+strings.ToLower(recordingID))),

@@ -73,6 +73,7 @@ type LibraryReleaseTrackDetail struct {
 	Sources                   []LibraryTrackSourceDetail
 	Publication               *LibraryPositionPublication
 	RecordingProviderLinks    []LibraryCatalogProviderLink
+	RecordingMusicBrainzIssue *persistence.MusicBrainzLookupIssue
 	// SourceAudio describes the stored audio facts of the selected source. It
 	// is absent when the selected source has no unambiguous stored observation.
 	SourceAudio *LibrarySourceAudio
@@ -189,6 +190,7 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 			Artists:                   make([]LibraryArtistCredit, 0, len(track.Artists)),
 			Sources:                   make([]LibraryTrackSourceDetail, 0, len(track.Sources)),
 			RecordingProviderLinks:    mapLibraryProviderLinks(track.RecordingProviderLinks),
+			RecordingMusicBrainzIssue: track.RecordingMusicBrainzIssue,
 		}
 		for _, artist := range track.Artists {
 			item.Artists = append(item.Artists, libraryArtistCredit(artist))

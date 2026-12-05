@@ -677,12 +677,20 @@ export interface LibraryArtistCreditResponse {
   role?: string;
 }
 
-export interface LibraryArtistDetails {
+export interface MusicBrainzLookupIssueResponse {
+  conflict_reason?: string;
+  observed_at: string;
+  replacement_mbid?: string;
+  status: string;
+}
+
+export interface LibraryArtistDetailsResponse {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
   /** @nullable */
   disambiguation: string | null;
   id: string;
+  musicbrainz_issue?: MusicBrainzLookupIssueResponse;
   name: string;
   publication_applied: boolean;
   revision: number;
@@ -1228,6 +1236,7 @@ export interface LibraryRecordingMetadataGetResponse {
   effective_artist_credit?: EffectiveArtistCredit;
   effective_key?: ResolvedField;
   envelope: Envelope;
+  musicbrainz_issue?: MusicBrainzLookupIssueResponse;
   provider_genre_baseline?: ProviderGenreBaseline;
   provider_links: LibraryProviderLinkResponse[];
   provider_release_identifier_baseline?: ProviderReleaseIdentifierBaseline;
@@ -1338,12 +1347,6 @@ export interface LibraryReleaseMediumResponse {
   title: string;
 }
 
-export interface MusicBrainzLookupIssueResponse {
-  observed_at: string;
-  replacement_mbid?: string;
-  status: string;
-}
-
 export interface LibraryReleaseTrackPublicationResponse {
   codec: string;
   container: string;
@@ -1395,6 +1398,7 @@ export interface LibraryReleaseTrackResponse {
   /** @nullable */
   recording_id: string | null;
   recording_metadata_revision?: number;
+  recording_musicbrainz_issue?: MusicBrainzLookupIssueResponse;
   recording_provider_links?: LibraryProviderLinkResponse[];
   recording_title?: string;
   source_audio?: LibrarySourceAudioResponse;

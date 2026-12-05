@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
 
 // This exercises only the provider-authority prefix validator. It does not
@@ -18,7 +19,7 @@ func publicationProviderTagAuthorityGraph() ProviderGraph {
 	releaseID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+releaseKey))
 	artistID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+artistKey))
 	recordingID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+recordingKey))
-	trackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+trackKey))
+	trackID := musicbrainz.ReleaseTrackID(releaseKey, trackKey)
 	raw := json.RawMessage(`{"id":"` + releaseKey + `","title":"Release","artist-credit":[{"name":"Artist","artist":{"id":"` + artistKey + `","name":"Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"` + trackKey + `","position":1,"title":"Track","number":"1","recording":{"id":"` + recordingKey + `","title":"Track"}}]}]}`)
 	artistRaw := json.RawMessage(`{"id":"` + artistKey + `","name":"Artist"}`)
 	recordingRaw := json.RawMessage(`{"id":"` + recordingKey + `","title":"Track"}`)

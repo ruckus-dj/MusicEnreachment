@@ -7,6 +7,26 @@ import {
 } from "../publication/ContextPublicationPreview";
 import { TrackScreenView, type TrackScreenViewProps } from "./TrackScreenView";
 
+it("shows a recording notice separately from the release refresh notice", () => {
+  const { rerender } = render(
+    <TrackScreenView
+      locale="en"
+      providerRefresh={{ issue: "Release issue" }}
+      recordingIssue="Recording issue"
+    />,
+  );
+  expect(screen.getByText("Release issue")).toBeVisible();
+  expect(screen.getByText("Recording issue")).toBeVisible();
+  rerender(
+    <TrackScreenView
+      locale="en"
+      active={false}
+      recordingIssue="Recording issue"
+    />,
+  );
+  expect(screen.queryByText("Recording issue")).toBeNull();
+});
+
 const publicationPreviewModel: ContextPublicationPreviewModel = {
   locale: "en",
   sourceGroupName: "test-publication-source",

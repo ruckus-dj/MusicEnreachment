@@ -457,6 +457,7 @@ export type TrackScreenViewProps<
   notFound?: TrackScreenNotFoundView;
   heading?: TrackScreenHeadingView;
   providerRefresh?: TrackProviderRefreshModel;
+  recordingIssue?: string;
   /**
    * Selected position section. `tab` is controlled; `initialTab` seeds the
    * internal selection for an uncontrolled deep link. Both use route values
@@ -1050,6 +1051,7 @@ export function TrackScreenView<
   notFound,
   heading,
   providerRefresh,
+  recordingIssue,
   tab,
   initialTab,
   onTabChange,
@@ -1149,6 +1151,9 @@ export function TrackScreenView<
       )}
       {active && providerRefresh && (
         <TrackProviderRefreshView {...providerRefresh} />
+      )}
+      {active && recordingIssue && (
+        <TrackProviderRefreshView issue={recordingIssue} />
       )}
       <article
         aria-labelledby={active ? libraryPositionTitleId : undefined}

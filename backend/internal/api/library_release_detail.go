@@ -61,6 +61,7 @@ type MusicBrainzLookupIssueResponse struct {
 	Status          string    `json:"status"`
 	ReplacementMBID *string   `json:"replacement_mbid,omitempty"`
 	ObservedAt      time.Time `json:"observed_at"`
+	ConflictReason  string    `json:"conflict_reason,omitempty"`
 }
 
 type LibraryReleaseMediumResponse struct {
@@ -101,6 +102,7 @@ type LibraryReleaseTrackResponse struct {
 	AvailableSourceVariantCount *int                                    `json:"available_source_variant_count,omitempty"`
 	Publication                 *LibraryReleaseTrackPublicationResponse `json:"publication,omitempty"`
 	RecordingProviderLinks      []LibraryProviderLinkResponse           `json:"recording_provider_links,omitempty" nullable:"false"`
+	RecordingMusicBrainzIssue   *MusicBrainzLookupIssueResponse         `json:"recording_musicbrainz_issue,omitempty"`
 }
 
 // LibrarySourceAudioResponse carries the selected source's stored audio stream
@@ -227,19 +229,11 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 		ID: detail.ID, Title: detail.Title, Metadata: detail.Metadata, MetadataVersion: detail.MetadataVersion,
 		MetadataRevision: detail.MetadataRevision, PrimaryArtist: detail.PrimaryArtist,
 		CanRefreshMusicBrainz: detail.CanRefreshMusicBrainz,
+		MusicBrainzIssue:      libraryMusicBrainzIssue(detail.MusicBrainzIssue),
 		Artists:               make([]LibraryArtistCreditResponse, 0, len(detail.Artists)),
 		Media:                 make([]LibraryReleaseMediumResponse, 0, len(detail.Media)),
 		Tracks:                make([]LibraryReleaseTrackResponse, 0, len(detail.Tracks)),
 		ProviderLinks:         libraryProviderLinks(detail.ProviderLinks),
-	}
-	if detail.MusicBrainzIssue != nil {
-		issue := detail.MusicBrainzIssue
-		response.MusicBrainzIssue = &MusicBrainzLookupIssueResponse{
-			Status: issue.Status, ObservedAt: issue.ObservedAt,
-		}
-		if issue.ReplacementMBID != "" {
-			response.MusicBrainzIssue.ReplacementMBID = &issue.ReplacementMBID
-		}
 	}
 	for _, medium := range detail.Media {
 		response.Media = append(response.Media, LibraryReleaseMediumResponse{ID: medium.ID, Medium: medium.Medium, Title: medium.Title, Format: medium.Format})
@@ -255,10 +249,11 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 			Title: track.Title, Metadata: track.Metadata, MetadataVersion: track.MetadataVersion,
 			MetadataRevision: track.MetadataRevision, TrackMetadataRevision: track.TrackMetadataRevision,
 			RecordingMetadataRevision: track.RecordingMetadataRevision, PrimaryArtist: track.PrimaryArtist,
-			Artists:                make([]LibraryArtistCreditResponse, 0, len(track.Artists)),
-			Sources:                make([]LibraryTrackSourceResponse, 0, len(track.Sources)),
-			SourceAudio:            librarySourceAudioResponse(track.SourceAudio),
-			RecordingProviderLinks: libraryProviderLinks(track.RecordingProviderLinks),
+			Artists:                   make([]LibraryArtistCreditResponse, 0, len(track.Artists)),
+			Sources:                   make([]LibraryTrackSourceResponse, 0, len(track.Sources)),
+			SourceAudio:               librarySourceAudioResponse(track.SourceAudio),
+			RecordingProviderLinks:    libraryProviderLinks(track.RecordingProviderLinks),
+			RecordingMusicBrainzIssue: libraryMusicBrainzIssue(track.RecordingMusicBrainzIssue),
 		}
 		if track.AvailableSourceVariantCount != nil {
 			count := *track.AvailableSourceVariantCount

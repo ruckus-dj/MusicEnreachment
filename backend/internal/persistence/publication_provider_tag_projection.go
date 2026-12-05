@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -100,7 +101,7 @@ func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 			}
 		}
 	}
-	if native, ok := acceptedPublicationNativeReleaseTrackMBID(releaseFields, context.Release.FieldEvidence, context.Position); ok {
+	if native, ok := acceptedPublicationNativeReleaseTrackMBID(releaseFields, context.Release.FieldEvidence, context.Position, context.Release.ProviderKey); ok {
 		values.ReleaseTrackMBID = native
 	}
 	genreReferences, explicitEmptyGenre, err := resolvePublicationTagGenres(context, releaseFields)
@@ -903,8 +904,8 @@ func acceptedPublicationTotals(fields map[string]json.RawMessage, evidence map[s
 	return trackTotal, discTotal, trackTotal > 0 && discTotal > 0
 }
 
-func acceptedPublicationNativeReleaseTrackMBID(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack) (string, bool) {
-	if position.ID == uuid.Nil {
+func acceptedPublicationNativeReleaseTrackMBID(fields map[string]json.RawMessage, evidence map[string]ProviderFieldEvidence, position MatchingReleaseTrack, releaseKey string) (string, bool) {
+	if _, ok := canonicalProviderMBID(releaseKey); !ok || position.ID == uuid.Nil {
 		return "", false
 	}
 	for _, name := range []string{"media", "normalized_tracks", "__tracks"} {
@@ -933,7 +934,7 @@ func acceptedPublicationNativeReleaseTrackMBID(fields map[string]json.RawMessage
 	if !ok {
 		return "", false
 	}
-	if uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+strings.ToLower(native))) != position.ID {
+	if musicbrainz.ReleaseTrackID(releaseKey, native) != position.ID {
 		return "", false
 	}
 	return strings.ToLower(native), true

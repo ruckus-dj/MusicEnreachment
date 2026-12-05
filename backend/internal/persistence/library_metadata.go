@@ -58,6 +58,7 @@ type LibraryMetadataDisplay struct {
 	ProviderReleaseIdentifierBaseline *ProviderReleaseIdentifierBaseline
 	ProviderReleaseLinks              []LibraryCatalogProviderLink
 	ProviderRecordingLinks            []LibraryCatalogProviderLink
+	MusicBrainzIssue                  *MusicBrainzLookupIssue
 	ProviderPositionLinks             []LibraryCatalogProviderLink
 	ArtistCreditBaseline              []librarymetadata.ArtistCredit
 	EffectiveArtistCredit             *librarymetadata.ResolvedArtistCredits
@@ -177,6 +178,10 @@ func (repository *LibraryRepository) ReadMetadataDisplay(ctx context.Context, sc
 			}
 		case librarymetadata.ScopeRecording:
 			result.ProviderRecordingLinks, err = readProviderRecordingLinks(ctx, tx, ownerID)
+			if err != nil {
+				return err
+			}
+			result.MusicBrainzIssue, err = readLibraryMusicBrainzIssue(ctx, tx, "recording", musicBrainzRecordingLinkMBID(result.ProviderRecordingLinks))
 			if err != nil {
 				return err
 			}

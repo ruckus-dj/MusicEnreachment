@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
 
@@ -119,8 +120,21 @@ func readProviderPositionLinks(ctx context.Context, tx bun.Tx, releaseID, positi
 	if err != nil {
 		return nil, fmt.Errorf("read accepted position provider track: %w", err)
 	}
-	if track.ReleaseID != binding.ProviderReleaseID || track.RecordingID != binding.RecordingID {
+	if track.ReleaseID != binding.ProviderReleaseID {
 		return nil, nil
+	}
+	if track.RecordingID != binding.RecordingID {
+		equal, err := acceptedRecordingAliasIDsEqual(ctx, tx, source.ProviderID, binding.RecordingID, track.RecordingID)
+		if err != nil {
+			return nil, err
+		}
+		if !equal {
+			return nil, nil
+		}
+		if err := tx.NewRaw(`SELECT provider_key FROM provider_recording WHERE provider_id=? AND id=?`,
+			source.ProviderID, track.RecordingID).Scan(ctx, &binding.RecordingProviderKey); err != nil {
+			return nil, fmt.Errorf("read accepted position recording key: %w", err)
+		}
 	}
 	var entity struct {
 		Fields   json.RawMessage `bun:"fields"`
@@ -135,7 +149,7 @@ func readProviderPositionLinks(ctx context.Context, tx bun.Tx, releaseID, positi
 	if err != nil {
 		return nil, fmt.Errorf("read accepted position provider release: %w", err)
 	}
-	nativeKey, ok := providerPositionNativeTrackKey(entity.Fields, entity.Evidence, track, binding.RecordingProviderKey)
+	nativeKey, ok := providerPositionNativeTrackKey(entity.Fields, entity.Evidence, track, binding.ReleaseProviderKey, binding.RecordingProviderKey)
 	if !ok {
 		return nil, nil
 	}
@@ -146,7 +160,10 @@ func readProviderPositionLinks(ctx context.Context, tx bun.Tx, releaseID, positi
 // media, normalized_tracks and __tracks evidence all belong to the exact
 // provider_source_release_track authority/fetch order before returning the
 // native track MBID. Any malformed, missing or ambiguous member yields no key.
-func providerPositionNativeTrackKey(fields, evidence json.RawMessage, track providerPositionTrackSource, recordingProviderKey string) (string, bool) {
+func providerPositionNativeTrackKey(fields, evidence json.RawMessage, track providerPositionTrackSource, releaseProviderKey, recordingProviderKey string) (string, bool) {
+	if _, ok := canonicalProviderMBID(releaseProviderKey); !ok {
+		return "", false
+	}
 	fieldValues, err := decodeFrozenObject(fields)
 	if err != nil {
 		return "", false
@@ -172,7 +189,7 @@ func providerPositionNativeTrackKey(fields, evidence json.RawMessage, track prov
 	if !ok {
 		return "", false
 	}
-	if uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+strings.ToLower(native))) != track.TrackID {
+	if musicbrainz.ReleaseTrackID(releaseProviderKey, native) != track.TrackID {
 		return "", false
 	}
 	return strings.ToLower(native), true

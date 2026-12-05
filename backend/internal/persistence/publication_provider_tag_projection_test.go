@@ -3,10 +3,10 @@ package persistence
 import (
 	"encoding/json"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -823,8 +823,8 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsExactMediaTotalsAndNat
 	const recordingKey = "33333333-3333-4333-8333-333333333333"
 	const secondTrackMBID = "88888888-8888-4888-8888-888888888888"
 	const secondRecordingKey = "99999999-9999-4999-8999-999999999999"
-	trackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+strings.ToLower(trackMBID)))
-	secondTrackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+strings.ToLower(secondTrackMBID)))
+	trackID := musicbrainz.ReleaseTrackID(releaseKey, trackMBID)
+	secondTrackID := musicbrainz.ReleaseTrackID(releaseKey, secondTrackMBID)
 	context := publicationTagProjectionFixture()
 	context.Release.ProviderKey = releaseKey
 	context.Release.Fields = json.RawMessage(`{"media":[{"format":"CD","title":"Disc One","tracks":[{"id":"` + trackMBID + `","recording":{"id":"` + recordingKey + `"}}]},{"format":"DVD","title":"Disc Two","tracks":[{"id":"` + secondTrackMBID + `","recording":{"id":"` + secondRecordingKey + `"}}]}],"normalized_tracks":[{"id":"` + trackID.String() + `","medium":0,"position":0,"recording_provider_key":"` + recordingKey + `"},{"id":"` + secondTrackID.String() + `","medium":1,"position":0,"recording_provider_key":"` + secondRecordingKey + `"}]}`)

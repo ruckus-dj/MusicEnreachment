@@ -32,12 +32,16 @@ func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, provid
 			}
 			return fmt.Errorf("manual matching: resolve frozen artist identity: %w", err)
 		}
+		providerArtistID, err := resolveMatchingAlias(ctx, tx, providerID, providerArtistID, "artist")
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "frozen-apply-artist:"+providerID.String()+":"+providerArtistID.String()); err != nil {
 			return fmt.Errorf("manual matching: lock frozen artist identity: %w", err)
 		}
 
 		var localArtistID uuid.UUID
-		err := tx.NewRaw(`SELECT local_artist_id FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=? FOR UPDATE`, providerID, providerArtistID).Scan(ctx, &localArtistID)
+		err = tx.NewRaw(`SELECT local_artist_id FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=? FOR UPDATE`, providerID, providerArtistID).Scan(ctx, &localArtistID)
 		if errors.Is(err, sql.ErrNoRows) {
 			canonicalName := credit.ArtistName
 			nameSource := credit.ArtistNameSource

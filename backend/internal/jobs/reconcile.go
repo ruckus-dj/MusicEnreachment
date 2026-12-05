@@ -116,6 +116,12 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 			if live {
 				return nil
 			}
+			if operation.RiverJobID != nil && persistence.IsRecoverableMusicBrainzTerminalOperation(operation) &&
+				!persistence.IsMusicBrainzTTLOperation(operation) {
+				// Terminal catch-up checks the job's ownership and settles matching
+				// dependents atomically. Liveness alone cannot authorize failure.
+				return nil
+			}
 			if operation.Kind == "publish_track_v1" {
 				if recovery, ok := repository.(interruptedPublicationRecovery); ok {
 					if err := recoverInterruptedPublication(ctx, recovery, operations, operation); err != nil {

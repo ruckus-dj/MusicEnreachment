@@ -7,6 +7,15 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+func TestValidProviderMBIDRejectsNil(t *testing.T) {
+	if validProviderMBID(uuid.Nil.String()) {
+		t.Fatal("nil MusicBrainz ID accepted")
+	}
+	if !validProviderMBID(uuid.NewString()) {
+		t.Fatal("valid MusicBrainz ID rejected")
+	}
+}
+
 func TestIsCompoundDiscographyOperation(t *testing.T) {
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	source, identity := uuid.New(), "configuration"

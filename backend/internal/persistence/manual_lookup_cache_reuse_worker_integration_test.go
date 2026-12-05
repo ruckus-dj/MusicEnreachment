@@ -132,7 +132,8 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 	payloadA = acceptedResponse.Payload
 	missingCanonical := len(refreshReview) > 2 && refreshReview[2]
 	if missingCanonical {
-		if _, err := db.NewRaw(`UPDATE provider_response_cache SET accepted_generation=NULL, accepted_payload_sha256=NULL WHERE provider_source_id=? AND cache_key=?`, source.ID, cacheKey).Exec(ctx); err != nil {
+		if _, err := db.NewRaw(`UPDATE provider_response_cache SET accepted_generation=NULL, accepted_payload_sha256=NULL,
+			accepted_configuration_identity=NULL WHERE provider_source_id=? AND cache_key=?`, source.ID, cacheKey).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
 		response, err := cache.GetCurrentCachedResponse(ctx, source.ID, cacheKey, config.Identity)

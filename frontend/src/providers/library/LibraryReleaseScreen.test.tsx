@@ -972,6 +972,45 @@ it("hides stale measurements on a failed position read and recovers with the new
   );
 });
 
+it("shows the selected recording issue on its position", async () => {
+  const data = release(false, "generation-1", true);
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () =>
+      HttpResponse.json({
+        ...data,
+        tracks: data.tracks?.map((track) => ({
+          ...track,
+          recording_musicbrainz_issue: {
+            status: "not_found",
+            observed_at: "2026-01-01T00:00:00Z",
+          },
+        })),
+      }),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/metadata",
+      () => HttpResponse.json(metadata),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/publication",
+      () => HttpResponse.json(publication(false)),
+    ),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <I18nProvider>
+      <QueryClientProvider client={client}>
+        <LibraryReleaseScreen releaseId={releaseID} positionId={positionID} />
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+  expect(
+    await screen.findByText(/MusicBrainz could not find this recording/),
+  ).toBeVisible();
+});
+
 it.each([
   ["not_found", "provider_entity_not_found", false],
   ["replacement_pending", "provider_entity_replacement_pending", true],

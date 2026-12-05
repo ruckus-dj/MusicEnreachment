@@ -15,6 +15,50 @@ type redirectRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f redirectRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestSearchPreservesMixedNilMBIDResults(t *testing.T) {
+	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{
+		BaseURL: "https://example.test",
+		HTTPClient: &http.Client{Transport: redirectRoundTripper(func(req *http.Request) (*http.Response, error) {
+			body := `{"count":2,"offset":0,"created":"2020-01-01T00:00:00Z","releases":[{"id":"00000000-0000-0000-0000-000000000000","title":"Zero"},{"id":"11111111-1111-4111-8111-111111111111","title":"Valid"}]}`
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := provider.SearchReleases(t.Context(), "test", 0, 25)
+	if err != nil || len(result.Items) != 2 || result.Items[0].ID != "00000000-0000-0000-0000-000000000000" {
+		t.Fatalf("mixed search results = %+v, %v", result, err)
+	}
+}
+
+func TestDirectLookupRejectsNilMBIDBeforeDispatch(t *testing.T) {
+	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{
+		BaseURL: "https://example.test",
+		HTTPClient: &http.Client{Transport: redirectRoundTripper(func(*http.Request) (*http.Response, error) {
+			t.Error("zero MBID was sent to MusicBrainz")
+			return nil, errors.New("unexpected request")
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []struct {
+		kind   string
+		lookup func(context.Context, string) (musicbrainz.LookupResult, error)
+	}{
+		{"artist", provider.LookupArtist},
+		{"release", provider.LookupRelease},
+		{"recording", provider.LookupRecording},
+	} {
+		t.Run(entry.kind, func(t *testing.T) {
+			if _, err := entry.lookup(t.Context(), "00000000-0000-0000-0000-000000000000"); err == nil {
+				t.Fatal("lookup accepted a zero MBID")
+			}
+		})
+	}
+}
+
 func TestDirectLookupStatusAndReplacement(t *testing.T) {
 	const from = "11111111-1111-4111-8111-111111111111"
 	const to = "22222222-2222-4222-8222-222222222222"

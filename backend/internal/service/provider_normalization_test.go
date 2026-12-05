@@ -18,6 +18,33 @@ const (
 	trackMBID     = "00000000-0000-4000-8000-000000000004"
 )
 
+func TestNormalizeMusicBrainzTrackIdentityIsEditionScoped(t *testing.T) {
+	const otherRelease = "00000000-0000-4000-8000-000000000010"
+	card := func(release, track string) musicbrainz.LookupResult {
+		raw := json.RawMessage(`{"id":"` + release + `","title":"Album","media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"` + track + `","position":1,"title":"Song","number":"1","recording":{"id":"` + recordingMBID + `","title":"Song"}}]}]}`)
+		return musicbrainz.LookupResult{Entity: musicbrainz.Entity{ID: release, Raw: raw}}
+	}
+	first, err := NormalizeMusicBrainzReleaseLookup(card(releaseMBID, trackMBID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NormalizeMusicBrainzReleaseLookup(card(otherRelease, trackMBID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Tracks) != 1 || len(second.Tracks) != 1 || first.Tracks[0].ID == second.Tracks[0].ID {
+		t.Fatalf("shared native track identities: %+v %+v", first.Tracks, second.Tracks)
+	}
+	fallback := persistence.ProviderGraph{}
+	if err := normalizeRelease(card(releaseMBID, "").Entity.Raw, &fallback, true, true, 3); err != nil {
+		t.Fatal(err)
+	}
+	want := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+releaseMBID+":0:0:"+recordingMBID))
+	if len(fallback.Tracks) != 1 || fallback.Tracks[0].ID != want {
+		t.Fatalf("fallback identity = %+v, want %s", fallback.Tracks, want)
+	}
+}
+
 func TestNormalizeMusicBrainzReleaseLookupPreservesOrderedCreditsTracksAndUnknownFields(t *testing.T) {
 	result := musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: json.RawMessage(`{
 		"id":"` + releaseMBID + `","title":"Album","unknown_release":{"kept":true},
@@ -38,7 +65,7 @@ func TestNormalizeMusicBrainzReleaseLookupPreservesOrderedCreditsTracksAndUnknow
 	if graph.Credits[0].Position != 0 || graph.Credits[1].Position != 1 || graph.Credits[0].ArtistID != graph.Credits[1].ArtistID || graph.Credits[0].NameJoinPhrase != " feat. " {
 		t.Fatalf("ordered repeated artist credits were lost: %+v", graph.Credits)
 	}
-	wantTrackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+trackMBID))
+	wantTrackID := musicbrainz.ReleaseTrackID(releaseMBID, trackMBID)
 	if graph.Tracks[0].ID != wantTrackID || graph.Tracks[0].Position != 0 || graph.Tracks[0].Medium != 0 || graph.Tracks[0].DisplayedNumber != "A-1" || graph.Tracks[1].DisplayedNumber != "pregap" {
 		t.Fatalf("track numeric/display positions = %+v", graph.Tracks)
 	}
@@ -100,7 +127,7 @@ func TestNormalizeMusicBrainzReleaseLookupPregap(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(graph.Tracks) != tc.count || graph.Tracks[0].Position != 0 || graph.Tracks[0].DisplayedNumber != "0" ||
-				graph.Tracks[0].ID != uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:00000000-0000-4000-8000-000000000006")) {
+				graph.Tracks[0].ID != musicbrainz.ReleaseTrackID(releaseMBID, "00000000-0000-4000-8000-000000000006") {
 				t.Fatalf("tracks = %+v", graph.Tracks)
 			}
 			if tc.count == 2 && (graph.Tracks[1].Position != 1 || graph.Tracks[1].DisplayedNumber != "1") {
@@ -348,7 +375,7 @@ func TestNormalizeMusicBrainzRecordingEvidenceIsDirectOnly(t *testing.T) {
 				t.Fatalf("normalized tracks = %+v", tracks)
 			}
 			track := tracks[0]
-			if track.ID != uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+trackMBID)) ||
+			if track.ID != musicbrainz.ReleaseTrackID(releaseMBID, trackMBID) ||
 				track.RecordingID != recordingID || track.Medium != 0 || track.Position != 0 ||
 				track.DisplayedNumber != "A-1" || track.RecordingProviderKey != recordingMBID ||
 				track.LengthMS == nil || *track.LengthMS != 9000 || track.Title != "Track Title" {

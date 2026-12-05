@@ -1,0 +1,272 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+// musicBrainzMerge is a captured observation and exact accepted target witness.
+// This transaction is deliberately private and has no production caller: every
+// binding writer and canonical reader must participate in the rebind fence first.
+type musicBrainzMerge struct {
+	Source                   ProviderSource
+	Kind                     string
+	OldMBID                  string
+	TargetMBID               string
+	IssueFetchOrder          int64
+	TargetContentRevision    int64
+	TargetAcceptedGeneration int64
+	TargetPayloadSHA256      []byte
+}
+
+type musicBrainzMergeContext struct {
+	ProviderSourceID       uuid.UUID
+	ProviderID             uuid.UUID
+	ConfigurationIdentity  string
+	Kind                   string
+	OldMBID                string
+	TargetMBID             string
+	OldProviderEntityID    uuid.UUID
+	TargetProviderEntityID uuid.UUID
+	OldOwnerID             uuid.UUID
+	TargetOwnerID          uuid.UUID
+}
+
+type musicBrainzMergeMove func(context.Context, bun.Tx, musicBrainzMergeContext) (string, error)
+
+// acceptMusicBrainzMerge returns a persisted conflict reason or an empty string
+// on acceptance/replay. A nil move fails closed, even when no binding exists.
+func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Context, input musicBrainzMerge, move musicBrainzMergeMove) (string, error) {
+	oldKind, _, oldOK := musicBrainzDirectLookupKey(input.Kind + "-lookup:" + input.OldMBID)
+	targetKind, _, targetOK := musicBrainzDirectLookupKey(input.Kind + "-lookup:" + input.TargetMBID)
+	source := input.Source
+	if !oldOK || !targetOK || oldKind != input.Kind || targetKind != input.Kind ||
+		input.OldMBID == input.TargetMBID || source.ID == uuid.Nil || source.ProviderID == uuid.Nil ||
+		source.ConfigurationIdentity == "" || source.Endpoint == "" || source.Namespace == "" ||
+		input.IssueFetchOrder < 1 || input.TargetContentRevision < 1 ||
+		input.TargetAcceptedGeneration < 1 || len(input.TargetPayloadSHA256) != 32 || move == nil {
+		return "", errors.New("accept MusicBrainz merge: invalid capture or missing binding handler")
+	}
+	var conflict string
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return err
+		}
+		// Different configured sources can report aliases for the same provider.
+		// Serialize only merge transactions in that provider's alias graph.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`,
+			"musicbrainz-merge", source.ProviderID.String()); err != nil {
+			return err
+		}
+		var valid bool
+		err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM provider_source s JOIN provider p ON p.id=s.provider_id
+			JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
+			WHERE s.id=? AND s.provider_id=? AND s.namespace=? AND s.endpoint=?
+			  AND s.configuration_identity=? AND p.code='musicbrainz'
+		)`, source.ID, source.ProviderID, source.Namespace, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &valid)
+		if err != nil {
+			return fmt.Errorf("validate source configuration: %w", err)
+		}
+		if !valid {
+			return fmt.Errorf("source configuration changed: %w", errMusicBrainzMergeStale)
+		}
+		var locked uuid.UUID
+		if err := tx.NewRaw(`SELECT id FROM provider_source WHERE id=? FOR UPDATE`, source.ID).Scan(ctx, &locked); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("source removed: %w", errMusicBrainzMergeStale)
+			}
+			return err
+		}
+		// Recheck after the source lock, which serializes direct issue/cache writes.
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_source WHERE id=? AND provider_id=? AND namespace=? AND endpoint=? AND configuration_identity=?)`,
+			source.ID, source.ProviderID, source.Namespace, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &valid); err != nil {
+			return err
+		}
+		if !valid {
+			return fmt.Errorf("source configuration changed: %w", errMusicBrainzMergeStale)
+		}
+		var existing, existingIdentity string
+		var existingSource uuid.UUID
+		var existingOrder int64
+		err = tx.NewRaw(`SELECT issue_target_mbid::text,provider_source_id,configuration_identity,issue_fetch_order FROM musicbrainz_accepted_alias
+			WHERE provider_id=? AND entity_kind=? AND old_mbid=?`, source.ProviderID, input.Kind, input.OldMBID).
+			Scan(ctx, &existing, &existingSource, &existingIdentity, &existingOrder)
+		if err == nil {
+			var newer bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM musicbrainz_lookup_issue
+				WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=?)`,
+				source.ID, source.ConfigurationIdentity, input.Kind, input.OldMBID).Scan(ctx, &newer); err != nil {
+				return err
+			}
+			if existing != input.TargetMBID || newer || existingSource != source.ID ||
+				existingIdentity != source.ConfigurationIdentity || existingOrder != input.IssueFetchOrder {
+				return fmt.Errorf("alias differs or has a newer observation: %w", errMusicBrainzMergeStale)
+			}
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var witness bool
+		err = tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM provider_source_entity e
+			JOIN provider_response_cache c ON c.provider_source_id=e.provider_source_id AND c.provider_id=e.provider_id
+			  AND c.cache_key=? || '-lookup:' || e.provider_key
+			WHERE e.provider_source_id=? AND e.provider_id=? AND e.entity_kind=? AND e.provider_key=?
+			  AND (e.entity_kind<>'release' OR e.complete) AND e.authority=3
+			  AND e.content_revision=? AND c.accepted_generation=?
+			  AND c.accepted_payload_sha256=? AND c.payload->>'id'=?
+			  AND c.accepted_configuration_identity=?
+			  AND e.raw_source=c.payload
+			  AND EXISTS (SELECT 1 FROM musicbrainz_lookup_issue redirect
+			    WHERE redirect.provider_source_id=e.provider_source_id AND redirect.configuration_identity=?
+			      AND redirect.entity_kind=e.entity_kind AND redirect.mbid=?::uuid
+			      AND redirect.status='replacement_pending' AND redirect.replacement_mbid=?::uuid
+			      AND redirect.fetch_order=? AND e.last_successful_check_at>=redirect.observed_at)
+			  AND NOT EXISTS (SELECT 1 FROM musicbrainz_lookup_issue i
+			    WHERE i.provider_source_id=e.provider_source_id AND i.configuration_identity=?
+			      AND i.entity_kind=e.entity_kind AND i.mbid=?::uuid)
+		)`, input.Kind, source.ID, source.ProviderID, input.Kind, input.TargetMBID,
+			input.TargetContentRevision, input.TargetAcceptedGeneration, input.TargetPayloadSHA256,
+			input.TargetMBID, source.ConfigurationIdentity, source.ConfigurationIdentity, input.OldMBID,
+			input.TargetMBID, input.IssueFetchOrder, source.ConfigurationIdentity, input.TargetMBID).Scan(ctx, &witness)
+		if err != nil {
+			return fmt.Errorf("read target witness: %w", err)
+		}
+		if !witness {
+			return fmt.Errorf("target witness is not current: %w", errMusicBrainzMergeStale)
+		}
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM musicbrainz_accepted_alias
+			WHERE provider_id=? AND entity_kind=? AND old_mbid=?)`, source.ProviderID, input.Kind, input.TargetMBID).Scan(ctx, &valid); err != nil {
+			return err
+		}
+		if valid {
+			conflict = "target_is_alias_or_cycle"
+		} else {
+			merge, err := readMusicBrainzMergeBindings(ctx, tx, input)
+			if err != nil {
+				return err
+			}
+			if merge.OldOwnerID != uuid.Nil && merge.TargetOwnerID != uuid.Nil && merge.OldOwnerID != merge.TargetOwnerID {
+				conflict = "distinct_local_" + input.Kind + "_owners"
+			} else {
+				if _, err := tx.ExecContext(ctx, `SAVEPOINT musicbrainz_merge_move`); err != nil {
+					return err
+				}
+				conflict, err = move(ctx, tx, merge)
+				if err != nil {
+					return err
+				}
+				if conflict != "" {
+					if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT musicbrainz_merge_move`); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT musicbrainz_merge_move`); err != nil {
+					return err
+				}
+			}
+		}
+		if conflict != "" {
+			_, err := tx.ExecContext(ctx, `UPDATE musicbrainz_lookup_issue SET merge_conflict_reason=?, merge_conflict_fetch_order=?
+				WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=? AND fetch_order=?`,
+				conflict, input.IssueFetchOrder, source.ID, source.ConfigurationIdentity, input.Kind, input.OldMBID, input.IssueFetchOrder)
+			if err != nil {
+				return err
+			}
+			return notifyMusicBrainzLookupIssueChange(ctx, tx, source.ProviderID, input.Kind, input.OldMBID)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE musicbrainz_accepted_alias SET target_mbid=?
+			WHERE provider_id=? AND entity_kind=? AND target_mbid=?`, input.TargetMBID, source.ProviderID, input.Kind, input.OldMBID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
+			(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
+			VALUES (?,?,?,?,?,?,?,?)`, source.ProviderID, input.Kind, input.OldMBID, input.TargetMBID,
+			input.TargetMBID, source.ID, source.ConfigurationIdentity, input.IssueFetchOrder); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM musicbrainz_lookup_issue
+			WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=? AND fetch_order=?`,
+			source.ID, source.ConfigurationIdentity, input.Kind, input.OldMBID, input.IssueFetchOrder)
+		if err != nil {
+			return err
+		}
+		return notifyMusicBrainzLookupIssueChange(ctx, tx, source.ProviderID, input.Kind, input.TargetMBID)
+	})
+	if err != nil {
+		return "", fmt.Errorf("accept MusicBrainz merge: %w", err)
+	}
+	return conflict, nil
+}
+
+// moveMusicBrainzArtistBinding is not safe to wire until all binding writers
+// and canonical readers use the same identity fence as the merge transaction.
+func moveMusicBrainzArtistBinding(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (string, error) {
+	if merge.OldOwnerID == uuid.Nil {
+		return "", nil
+	}
+	if merge.TargetOwnerID == merge.OldOwnerID {
+		_, err := tx.ExecContext(ctx, `DELETE FROM provider_local_artist
+			WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`,
+			merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
+		return "", err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE provider_local_artist SET provider_artist_id=?
+		WHERE provider_id=? AND provider_artist_id=? AND local_artist_id=?`,
+		merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
+	return "", err
+}
+
+func readMusicBrainzMergeBindings(ctx context.Context, tx bun.Tx, input musicBrainzMerge) (musicBrainzMergeContext, error) {
+	result := musicBrainzMergeContext{
+		ProviderSourceID: input.Source.ID, ProviderID: input.Source.ProviderID,
+		ConfigurationIdentity: input.Source.ConfigurationIdentity, Kind: input.Kind,
+		OldMBID: input.OldMBID, TargetMBID: input.TargetMBID,
+	}
+	// All identifiers here are selected from fixed SQL, never caller input.
+	var query string
+	switch input.Kind {
+	case "artist":
+		query = `SELECT p.id,b.local_artist_id FROM provider_artist p LEFT JOIN provider_local_artist b ON b.provider_id=p.provider_id AND b.provider_artist_id=p.id WHERE p.provider_id=? AND p.provider_key=?`
+	case "release":
+		query = `SELECT p.id,b.local_release_id FROM provider_release p LEFT JOIN provider_local_release b ON b.provider_id=p.provider_id AND b.provider_release_id=p.id WHERE p.provider_id=? AND p.provider_key=?`
+	case "recording":
+		query = `SELECT p.id,b.local_recording_id FROM provider_recording p LEFT JOIN provider_local_recording b ON b.provider_id=p.provider_id AND b.provider_recording_id=p.id WHERE p.provider_id=? AND p.provider_key=?`
+	default:
+		return result, errors.New("unsupported merge kind")
+	}
+	for _, item := range []struct {
+		key   string
+		id    *uuid.UUID
+		owner *uuid.UUID
+	}{{input.OldMBID, &result.OldProviderEntityID, &result.OldOwnerID}, {input.TargetMBID, &result.TargetProviderEntityID, &result.TargetOwnerID}} {
+		var id, owner uuid.NullUUID
+		err := tx.NewRaw(query, input.Source.ProviderID, item.key).Scan(ctx, &id, &owner)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return result, err
+		}
+		if id.Valid {
+			*item.id = id.UUID
+		}
+		if owner.Valid {
+			*item.owner = owner.UUID
+		}
+	}
+	if result.TargetProviderEntityID == uuid.Nil {
+		return result, fmt.Errorf("target provider entity missing: %w", errMusicBrainzMergeStale)
+	}
+	return result, nil
+}

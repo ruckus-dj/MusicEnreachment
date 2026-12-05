@@ -378,7 +378,7 @@ func artistDiscographyCacheKey(artistID string) string {
 
 func validProviderMBID(value string) bool {
 	parsed, err := uuid.Parse(value)
-	return err == nil && strings.EqualFold(value, parsed.String())
+	return err == nil && parsed != uuid.Nil && strings.EqualFold(value, parsed.String())
 }
 
 // Only a fully validated compound intent bypasses the local cache-key gate;

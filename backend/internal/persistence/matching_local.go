@@ -561,9 +561,14 @@ func attachLayoutLocalSource(ctx context.Context, tx bun.Tx, release, localTrack
 }
 
 func ensureMatchingLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title string, durationMS *int64, authority materializationAuthority) (uuid.UUID, bool, error) {
+	var err error
+	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
+	if err != nil {
+		return uuid.Nil, false, err
+	}
 	var localID uuid.UUID
 	var method string
-	err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID, &method)
+	err = tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
 			_, err = tx.NewRaw(`UPDATE provider_local_recording SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_recording_id=?`, providerID, providerRecordingID).Exec(ctx)
@@ -593,10 +598,15 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 		return errors.New("invalid local provider credit relation")
 	}
 	for _, credit := range credits {
+		canonicalID, err := resolveMatchingAlias(ctx, tx, credit.ProviderID, credit.ProviderArtistID, "artist")
+		if err != nil {
+			return err
+		}
+		credit.ProviderArtistID = canonicalID
 		position := credit.Position
 		var artistID uuid.UUID
 		var method string
-		err := tx.NewRaw(`SELECT local_artist_id,method FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=? FOR UPDATE`, credit.ProviderID, credit.ProviderArtistID).Scan(ctx, &artistID, &method)
+		err = tx.NewRaw(`SELECT local_artist_id,method FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=? FOR UPDATE`, credit.ProviderID, credit.ProviderArtistID).Scan(ctx, &artistID, &method)
 		if errors.Is(err, sql.ErrNoRows) {
 			name := credit.ArtistName
 			if strings.TrimSpace(name) == "" {

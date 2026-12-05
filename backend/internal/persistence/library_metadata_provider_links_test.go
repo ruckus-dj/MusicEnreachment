@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
 
 func TestProviderNativeTrackMBIDAudioPositions(t *testing.T) {
+	const releaseKey = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 	const recording = "11111111-1111-4111-8111-111111111111"
 	const otherRecording = "22222222-2222-4222-8222-222222222222"
 	const pregap = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -44,7 +46,7 @@ func TestProviderNativeTrackMBIDAudioPositions(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			trackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+tt.native))
+			trackID := musicbrainz.ReleaseTrackID(releaseKey, tt.native)
 			normalized, err := json.Marshal([]ProviderNormalizedTrack{{
 				ID: trackID, RecordingID: tt.recordingID, Medium: 0, Position: tt.position,
 				RecordingProviderKey: tt.recording,
@@ -58,12 +60,19 @@ func TestProviderNativeTrackMBIDAudioPositions(t *testing.T) {
 				t.Fatal(err)
 			}
 			source := providerPositionTrackSource{TrackID: trackID, RecordingID: tt.recordingID, Medium: 0, Position: tt.position, Authority: 3, FetchOrder: 7}
-			if got, ok := providerPositionNativeTrackKey(fieldsJSON, evidenceJSON, source, tt.recording); !ok || got != tt.native {
+			if got, ok := providerPositionNativeTrackKey(fieldsJSON, evidenceJSON, source, releaseKey, tt.recording); !ok || got != tt.native {
 				t.Errorf("library link = %q, %v; want %q, true", got, ok, tt.native)
 			}
 			position := MatchingReleaseTrack{ID: trackID, Medium: 0, Position: tt.position, RecordingProviderKey: tt.recording, Authority: 3, FetchOrder: 7}
-			if got, ok := acceptedPublicationNativeReleaseTrackMBID(fields, evidence, position); !ok || got != tt.native {
+			if got, ok := acceptedPublicationNativeReleaseTrackMBID(fields, evidence, position, releaseKey); !ok || got != tt.native {
 				t.Errorf("publication track MBID = %q, %v; want %q, true", got, ok, tt.native)
+			}
+			const wrongRelease = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+			if _, ok := providerPositionNativeTrackKey(fieldsJSON, evidenceJSON, source, wrongRelease, tt.recording); ok {
+				t.Error("library accepted evidence from another release")
+			}
+			if _, ok := acceptedPublicationNativeReleaseTrackMBID(fields, evidence, position, wrongRelease); ok {
+				t.Error("publication accepted evidence from another release")
 			}
 		})
 	}

@@ -94,6 +94,15 @@ func TestMatchingCanonicalReviewDrift(t *testing.T) {
 	if err := validate(); err != nil {
 		t.Fatalf("absent recording is fresh: %v", err)
 	}
+	target := uuid.New()
+	exec(`INSERT INTO musicbrainz_accepted_alias(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order) VALUES (?,'artist',?,?,?,?, 'config',1)`, provider.ID, keys[0], target, target, source.ID)
+	if got := list(); len(got) != 1 || got[0].GroupID != groups[0] {
+		t.Fatalf("accepted alias must affect only its dependent group: %+v", got)
+	}
+	if err := validate(); !errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
+		t.Fatalf("accepted alias must invalidate unchanged dependency: %v", err)
+	}
+	exec(`DELETE FROM musicbrainz_accepted_alias WHERE provider_id=? AND old_mbid=?`, provider.ID, keys[0])
 	exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,fields,authority,fetch_order,content_revision,last_successful_check_at) VALUES (?,?,'recording',?,'Recording','{}',1,1,1,now())`, source.ID, provider.ID, missingRecording)
 	if got := list(); len(got) != 1 || got[0].GroupID != groups[0] {
 		t.Fatalf("new recording must affect only its dependent group: %+v", got)

@@ -19,7 +19,8 @@ type musicBrainzTTLSweepRepository interface {
 	AdmitMusicBrainzTTL(context.Context, *persistence.Operation, persistence.RiverInserter, river.JobArgs, time.Duration, time.Time, int) (persistence.MusicBrainzTTLAdmission, error)
 }
 
-// MusicBrainzTTLSweep only reads database state and admits durable jobs.
+// MusicBrainzTTLSweep verifies persisted replacement evidence and admits
+// durable refresh jobs. It performs no provider or filesystem I/O.
 type MusicBrainzTTLSweep struct {
 	fetch      *ProviderFetchService
 	repository musicBrainzTTLSweepRepository
@@ -78,5 +79,5 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 			return fmt.Errorf("admit MusicBrainz TTL operation: %w", err)
 		}
 	}
-	return nil
+	return sweep.fetch.cache.ReconcileMusicBrainzReplacements(ctx, source, now.Add(-ttl))
 }

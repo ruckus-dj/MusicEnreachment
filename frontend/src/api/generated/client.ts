@@ -52,7 +52,7 @@ import type {
   InstallPreflightInputBody,
   InstallationActionInputBody,
   InstallationsBody,
-  LibraryArtistDetails,
+  LibraryArtistDetailsResponse,
   LibraryArtistMetadataBody,
   LibraryArtistPage,
   LibraryArtistPhotoResponse,
@@ -2878,7 +2878,7 @@ export function usePreviewLibraryArtistDeletion<TData = Awaited<ReturnType<typeo
 
 
 export type getLibraryArtistDetailsResponse200 = {
-  data: LibraryArtistDetails
+  data: LibraryArtistDetailsResponse
   status: 200
 }
 

@@ -4,6 +4,7 @@ import { apiResponseError } from "../../api/client/errors";
 import {
   getGetLibraryReleaseCoverImageUrl,
   useGetLibraryArtist,
+  useGetLibraryArtistDetails,
   useListLibraryPositions,
   useListLibraryReleases,
 } from "../../api/generated/client";
@@ -48,6 +49,7 @@ import {
   parseLibraryArtistRoute,
 } from "./libraryRoute";
 import { useMissingReleaseGroupEditions } from "./MissingReleaseGroupRow";
+import { musicBrainzIssueText } from "./musicBrainzIssue";
 import {
   musicBrainzProviderHref,
   useMusicBrainzBaseURL,
@@ -157,6 +159,7 @@ function useLibraryArtistModel(
     offset: 0,
   };
   const artistQuery = useGetLibraryArtist(artistId);
+  const artistDetailsQuery = useGetLibraryArtistDetails(artistId);
   const releasesQuery = useListLibraryReleases({
     artist_id: artistId,
     limit: PAGE_SIZE,
@@ -537,6 +540,13 @@ function useLibraryArtistModel(
     heading,
     deletion,
     metadataCard,
+    providerIssue: musicBrainzIssueText(
+      locale,
+      "artist",
+      artistDetailsQuery.data?.status === 200
+        ? artistDetailsQuery.data.data.musicbrainz_issue
+        : undefined,
+    ),
     query: searchInput,
     filter: stateFilterFor(route),
     onQueryChange: changeQuery,

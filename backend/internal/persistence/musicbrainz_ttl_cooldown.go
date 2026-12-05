@@ -43,6 +43,23 @@ func IsMusicBrainzTTLOperation(operation *Operation) bool {
 	return intent.TTLRefresh
 }
 
+// IsRecoverableMusicBrainzTerminalOperation identifies operations owned by
+// the fenced terminal-delivery recovery workflow.
+func IsRecoverableMusicBrainzTerminalOperation(operation *Operation) bool {
+	if IsMusicBrainzTTLOperation(operation) {
+		return true
+	}
+	if operation == nil || operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil || operation.ProviderCacheKey == nil {
+		return false
+	}
+	switch operation.Kind {
+	case "provider_artist_lookup", "provider_release_lookup", "provider_recording_lookup":
+		return true
+	default:
+		return false
+	}
+}
+
 // musicBrainzTTLIntentSQL mirrors IsMusicBrainzTTLOperation for operation
 // queries. alias is a fixed caller-supplied SQL identifier, never user input.
 func musicBrainzTTLIntentSQL(alias string) string {
@@ -81,7 +98,8 @@ func (repository *SetupManagerRepository) FailInterruptedMusicBrainzTTL(ctx cont
 }
 
 func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx context.Context, expected *Operation, safe string, requireTerminal, allowMissing bool) (bool, error) {
-	if !IsMusicBrainzTTLOperation(expected) || safe == "" {
+	if safe == "" || (!requireTerminal && !IsMusicBrainzTTLOperation(expected)) ||
+		(requireTerminal && !IsRecoverableMusicBrainzTerminalOperation(expected)) {
 		return false, errors.New("invalid interrupted MusicBrainz TTL operation")
 	}
 	changed := false
@@ -116,7 +134,8 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx cont
 		if err != nil {
 			return err
 		}
-		if !IsMusicBrainzTTLOperation(operation) || operation.Kind != expected.Kind ||
+		if !IsRecoverableMusicBrainzTerminalOperation(operation) ||
+			IsMusicBrainzTTLOperation(operation) != IsMusicBrainzTTLOperation(expected) || operation.Kind != expected.Kind ||
 			*operation.ProviderSourceID != *expected.ProviderSourceID ||
 			*operation.ProviderConfigurationIdentity != *expected.ProviderConfigurationIdentity ||
 			*operation.ProviderCacheKey != *expected.ProviderCacheKey || operation.Attempt != expected.Attempt ||
@@ -132,6 +151,9 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(ctx cont
 			return fmt.Errorf("recover MusicBrainz TTL: fail operation: %w", err)
 		}
 		if err := recordMusicBrainzTTLFailure(ctx, tx, operation); err != nil {
+			return err
+		}
+		if err := settleMatchingProviderDependencies(ctx, tx, repository.riverInserter, operation); err != nil {
 			return err
 		}
 		changed = true

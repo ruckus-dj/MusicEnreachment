@@ -4,6 +4,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
@@ -23,8 +25,151 @@ type ttlDiscardWorker struct {
 	river.WorkerDefaults[service.ProviderFetchOperationArgs]
 }
 
+type terminalMatchingWakeWorker struct {
+	river.WorkerDefaults[persistence.MatchingEvaluationWakeArgs]
+}
+
+type terminalRecoverySettings struct{}
+
+type terminalDeferredInserter struct{}
+
+func (terminalDeferredInserter) InsertTx(context.Context, *sql.Tx, river.JobArgs, *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	return nil, persistence.ErrToolInstallationActive
+}
+
+func (terminalRecoverySettings) GetToolsDirectory(context.Context) (string, bool, error) {
+	return "", false, nil
+}
+
+func (terminalRecoverySettings) SetupCompleted(context.Context) (bool, error) {
+	return false, nil
+}
+
+func (*terminalMatchingWakeWorker) Work(context.Context, *river.Job[persistence.MatchingEvaluationWakeArgs]) error {
+	return nil
+}
+
 func (*ttlDiscardWorker) Work(context.Context, *river.Job[service.ProviderFetchOperationArgs]) error {
 	return errors.New("injected terminal failure")
+}
+
+func TestMusicBrainzDirectTerminalRecoveryOwnershipPostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	repo := persistence.NewSetupManagerRepository(db)
+	cache := persistence.NewProviderCacheRepository(db)
+	provider := persistence.Provider{ID: uuid.New(), Code: "musicbrainz"}
+	if err := cache.CreateProvider(ctx, &provider); err != nil {
+		t.Fatal(err)
+	}
+	source := persistence.ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "direct", Endpoint: "https://example.invalid", ConfigurationIdentity: "direct"}
+	if err := cache.CreateProviderSource(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity',?)`, source.ConfigurationIdentity); err != nil {
+		t.Fatal(err)
+	}
+	client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, &ttlDiscardWorker{})
+		river.AddWorker(workers, &terminalMatchingWakeWorker{})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	repo.SetRiverInserter(client)
+	operations := service.NewOperations(repo)
+	admit := func(kind string, owned bool) *persistence.Operation {
+		t.Helper()
+		id := uuid.NewString()
+		key := kind + ":" + id
+		intent, err := json.Marshal(map[string]any{"schema_version": 1, "mbid": id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := &persistence.Operation{ID: uuid.New(), Kind: kind, State: "queued", Stage: "queued",
+			InputSnapshot: intent, ProviderSourceID: &source.ID, ProviderConfigurationIdentity: &source.ConfigurationIdentity, ProviderCacheKey: &key}
+		jobID := op.ID
+		if !owned {
+			jobID = uuid.New()
+		}
+		result, err := repo.StartOrReuseActiveProviderOperation(ctx, op, client, service.ProviderFetchOperationArgs{OperationID: jobID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded', finalized_at=now() WHERE id=?`, *result.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	owned := admit("provider_release_lookup", true)
+	nonowned := admit("provider_release_lookup", false)
+	parent := uuid.New()
+	parentJob, err := client.Insert(ctx, persistence.MatchingEvaluationWakeArgs{OperationID: parent}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,river_job_id) VALUES (?, 'matching_evaluation_v1', 'queued', 'queued', '{}'::jsonb, ?)`, parent, parentJob.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
+		VALUES (?,?,?,?,'{}'::jsonb,0,0,?,?,'test','waiting_provider')`,
+		parent, parent, parent.String(), make([]byte, 32), source.ID, source.ConfigurationIdentity); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`, parent, owned.ID, *owned.ProviderCacheKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReconcileInterruptedOperations(ctx, repo, operations, repo.RiverJobLiveness, terminalRecoverySettings{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []*persistence.Operation{owned, nonowned} {
+		current, err := repo.GetOperation(ctx, op.ID)
+		if err != nil || current.State != "queued" {
+			t.Fatalf("startup reconciliation changed direct lookup: %+v, %v", current, err)
+		}
+	}
+	search := admit("provider_release_search", true)
+	repo.SetRiverInserter(terminalDeferredInserter{})
+	if err := RecoverTerminalMusicBrainzTTL(ctx, repo, operations, owned.RiverJobID); !errors.Is(err, persistence.ErrToolInstallationActive) {
+		t.Fatalf("deferred recovery: %v", err)
+	}
+	current, err := repo.GetOperation(ctx, owned.ID)
+	if err != nil || current.State != "queued" {
+		t.Fatalf("deferred recovery did not roll back: %+v, %v", current, err)
+	}
+	repo.SetRiverInserter(client)
+	for _, op := range []*persistence.Operation{nonowned, search} {
+		if err := RecoverTerminalMusicBrainzTTL(ctx, repo, operations, op.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Installation-terminal catch-up replays the deferred recovery.
+	if err := RecoverTerminalMusicBrainzTTL(ctx, repo, operations, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		op    *persistence.Operation
+		state string
+	}{{owned, "failed"}, {nonowned, "queued"}, {search, "queued"}} {
+		current, err := repo.GetOperation(ctx, tc.op.ID)
+		if err != nil || current.State != tc.state {
+			t.Fatalf("operation %s: got %+v, %v; want %s", tc.op.ID, current, err, tc.state)
+		}
+	}
+	var cooldowns int
+	if err := db.NewRaw(`SELECT count(*) FROM provider_musicbrainz_ttl_cooldown WHERE provider_source_id=?`, source.ID).Scan(ctx, &cooldowns); err != nil || cooldowns != 0 {
+		t.Fatalf("non-TTL cooldowns=%d err=%v", cooldowns, err)
+	}
+	var outcome string
+	var wakes int
+	if err := db.NewRaw(`SELECT terminal_outcome FROM matching_provider_dependency WHERE parent_run_id=? AND request_id=?`, parent, owned.ID).Scan(ctx, &outcome); err != nil || outcome != "failed" {
+		t.Fatalf("dependency outcome=%q err=%v", outcome, err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=?`, parent).Scan(ctx, &wakes); err != nil || wakes != 1 {
+		t.Fatalf("matching wakes=%d err=%v", wakes, err)
+	}
 }
 
 func TestMusicBrainzTTLTerminalRecoveryFreesBudgetPostgreSQL(t *testing.T) {

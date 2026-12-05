@@ -10,11 +10,12 @@ import (
 )
 
 type LibraryArtistDetails struct {
-	ID                 uuid.UUID `json:"id"`
-	Name               string    `json:"name"`
-	Disambiguation     *string   `json:"disambiguation"`
-	Revision           int64     `json:"revision"`
-	PublicationApplied bool      `json:"publication_applied"`
+	ID                 uuid.UUID                           `json:"id"`
+	Name               string                              `json:"name"`
+	Disambiguation     *string                             `json:"disambiguation"`
+	Revision           int64                               `json:"revision"`
+	PublicationApplied bool                                `json:"publication_applied"`
+	MusicBrainzIssue   *persistence.MusicBrainzLookupIssue `json:"-"`
 }
 
 type libraryArtistDetailsRepository interface {
@@ -46,5 +47,6 @@ func libraryArtistDetailsResult(details persistence.LibraryArtistDetails) Librar
 		Disambiguation:     details.Disambiguation,
 		Revision:           details.Revision,
 		PublicationApplied: false,
+		MusicBrainzIssue:   details.MusicBrainzIssue,
 	}
 }

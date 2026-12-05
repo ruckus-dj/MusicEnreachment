@@ -74,6 +74,7 @@ type LibraryReleaseTrackDetail struct {
 	Sources                   []LibraryTrackSourceDetail
 	Publication               *LibraryPositionPublication
 	RecordingProviderLinks    []LibraryCatalogProviderLink
+	RecordingMusicBrainzIssue *MusicBrainzLookupIssue
 }
 
 type LibraryPositionPublication struct {
@@ -188,22 +189,9 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 			return fmt.Errorf("read library MusicBrainz release binding: %w", bindingErr)
 		}
 		result.CanRefreshMusicBrainz = mbid != ""
-		if mbid != "" {
-			issue := new(MusicBrainzLookupIssue)
-			err := tx.NewRaw(`SELECT issue.status, COALESCE(issue.replacement_mbid::text, ''), issue.observed_at
-				FROM musicbrainz_lookup_issue issue
-				JOIN provider_source source ON source.id=issue.provider_source_id AND source.configuration_identity=issue.configuration_identity
-				JOIN provider ON provider.id=source.provider_id AND provider.code='musicbrainz'
-				JOIN app_setting setting ON setting.setting_name='musicbrainz_config_identity' AND setting.setting_value=issue.configuration_identity
-				WHERE issue.entity_kind='release' AND issue.mbid=?
-				ORDER BY issue.observed_at DESC, issue.provider_source_id LIMIT 1`, mbid).
-				Scan(ctx, &issue.Status, &issue.ReplacementMBID, &issue.ObservedAt)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("read library MusicBrainz lookup issue: %w", err)
-			}
-			if err == nil {
-				result.MusicBrainzIssue = issue
-			}
+		result.MusicBrainzIssue, err = readLibraryMusicBrainzIssue(ctx, tx, "release", mbid)
+		if err != nil {
+			return err
 		}
 		result.ProviderLinks, err = readProviderReleaseLinks(ctx, tx, id)
 		if err != nil {
@@ -259,9 +247,14 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 		if err != nil {
 			return err
 		}
+		recordingIssues, err := readLibraryRecordingIssues(ctx, tx, recordingLinks)
+		if err != nil {
+			return err
+		}
 		for i := range result.Tracks {
 			if recordingID := result.Tracks[i].RecordingID; recordingID != nil {
 				result.Tracks[i].RecordingProviderLinks = append(result.Tracks[i].RecordingProviderLinks, recordingLinks[*recordingID]...)
+				result.Tracks[i].RecordingMusicBrainzIssue = recordingIssues[*recordingID]
 			}
 		}
 		positionIndex := make(map[uuid.UUID]int, len(result.Tracks))

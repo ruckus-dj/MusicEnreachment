@@ -23,6 +23,7 @@ type MusicBrainzLookupIssue struct {
 	Status          string
 	ReplacementMBID string
 	ObservedAt      time.Time
+	ConflictReason  string `bun:"conflict_reason"`
 }
 
 // ReleaseMusicBrainzLookupIssueDelivery makes only the unsettled lookup
@@ -101,6 +102,14 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 			return fmt.Errorf("record MusicBrainz lookup issue: delivery is stale")
 		}
 	}
+	if issue.Status == MusicBrainzLookupReplacementPending {
+		// Alias acceptance is provider-wide, including across configured sources.
+		// Match the merge transaction's order: provider alias gate, then source.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`,
+			"musicbrainz-merge", ticket.ProviderID.String()); err != nil {
+			return fmt.Errorf("record MusicBrainz lookup issue: lock aliases: %w", err)
+		}
+	}
 	var providerID uuid.UUID
 	var identity, providerCode string
 	if err := tx.NewRaw(`SELECT s.provider_id,s.configuration_identity,p.code FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id=? FOR UPDATE OF s`, ticket.ProviderSourceID).Scan(ctx, &providerID, &identity, &providerCode); err != nil {
@@ -117,10 +126,29 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	if generation != ticket.Generation || order != ticket.FetchOrder || (accepted.Valid && accepted.Int64 >= ticket.Generation) {
 		return fmt.Errorf("record MusicBrainz lookup issue: reservation is stale or already accepted")
 	}
-	result, err := tx.NewRaw(`INSERT INTO musicbrainz_lookup_issue (provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order)
-   VALUES (?,?,?,?,?,NULLIF(?, '')::uuid,?,?,?)
-   ON CONFLICT (provider_source_id,configuration_identity,entity_kind,mbid) DO UPDATE SET status=EXCLUDED.status,replacement_mbid=EXCLUDED.replacement_mbid,observed_at=EXCLUDED.observed_at,generation=EXCLUDED.generation,fetch_order=EXCLUDED.fetch_order
-   WHERE musicbrainz_lookup_issue.fetch_order < EXCLUDED.fetch_order OR (musicbrainz_lookup_issue.fetch_order = EXCLUDED.fetch_order AND musicbrainz_lookup_issue.status = EXCLUDED.status AND musicbrainz_lookup_issue.replacement_mbid IS NOT DISTINCT FROM EXCLUDED.replacement_mbid)`, ticket.ProviderSourceID, ticket.ConfigurationIdentity, kind, mbid, issue.Status, issue.ReplacementMBID, issue.ObservedAt, ticket.Generation, ticket.FetchOrder).Exec(ctx)
+	var conflictReason, classifiedOrder any
+	if issue.Status == MusicBrainzLookupReplacementPending {
+		var terminal, original string
+		err := tx.NewRaw(`SELECT target_mbid::text,issue_target_mbid::text
+			FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid=?`,
+			ticket.ProviderID, kind, mbid).Scan(ctx, &terminal, &original)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("record MusicBrainz lookup issue: read accepted alias: %w", err)
+		}
+		if err == nil {
+			// Keep the observation as the first outcome for this reservation, but
+			// keep it out of the replacement work queue. A nil reason indicates
+			// an already accepted repeat rather than a conflict.
+			classifiedOrder = ticket.FetchOrder
+			if issue.ReplacementMBID != terminal && issue.ReplacementMBID != original {
+				conflictReason = "accepted_alias_disagrees"
+			}
+		}
+	}
+	result, err := tx.NewRaw(`INSERT INTO musicbrainz_lookup_issue (provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,observed_at,generation,fetch_order,merge_conflict_reason,merge_conflict_fetch_order)
+   VALUES (?,?,?,?,?,NULLIF(?, '')::uuid,?,?,?,?,?)
+   ON CONFLICT (provider_source_id,configuration_identity,entity_kind,mbid) DO UPDATE SET status=EXCLUDED.status,replacement_mbid=EXCLUDED.replacement_mbid,observed_at=EXCLUDED.observed_at,generation=EXCLUDED.generation,fetch_order=EXCLUDED.fetch_order,merge_conflict_reason=EXCLUDED.merge_conflict_reason,merge_conflict_fetch_order=EXCLUDED.merge_conflict_fetch_order
+   WHERE musicbrainz_lookup_issue.fetch_order < EXCLUDED.fetch_order OR (musicbrainz_lookup_issue.fetch_order = EXCLUDED.fetch_order AND musicbrainz_lookup_issue.status = EXCLUDED.status AND musicbrainz_lookup_issue.replacement_mbid IS NOT DISTINCT FROM EXCLUDED.replacement_mbid)`, ticket.ProviderSourceID, ticket.ConfigurationIdentity, kind, mbid, issue.Status, issue.ReplacementMBID, issue.ObservedAt, ticket.Generation, ticket.FetchOrder, conflictReason, classifiedOrder).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("record MusicBrainz lookup issue: save observation: %w", err)
 	}
@@ -135,13 +163,30 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 }
 
 func notifyMusicBrainzLookupIssueChange(ctx context.Context, tx bun.Tx, providerID uuid.UUID, kind, mbid string) error {
-	if kind != "release" {
+	var query string
+	switch kind {
+	case "release":
+		query = `SELECT public.notify_data_change('library-release', b.local_release_id)
+			FROM provider_release r JOIN provider_local_release b
+			ON (b.provider_id,b.provider_release_id)=(r.provider_id,r.id)
+			WHERE r.provider_id=? AND r.provider_key=?`
+	case "artist":
+		query = `SELECT public.notify_data_change('library-artist', b.local_artist_id)
+			FROM provider_artist a JOIN provider_local_artist b
+			ON (b.provider_id,b.provider_artist_id)=(a.provider_id,a.id)
+			WHERE a.provider_id=? AND a.provider_key=?`
+	case "recording":
+		query = `SELECT public.notify_data_change('library-release', affected.release_id) FROM (
+			SELECT DISTINCT p.release_id
+			FROM provider_recording r JOIN provider_local_recording b
+			ON (b.provider_id,b.provider_recording_id)=(r.provider_id,r.id)
+			JOIN release_track p ON p.recording_id=b.local_recording_id
+			WHERE r.provider_id=? AND r.provider_key=?
+		) affected`
+	default:
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `SELECT public.notify_data_change('library-release', binding.local_release_id)
-		FROM provider_release r JOIN provider_local_release binding
-		ON binding.provider_id=r.provider_id AND binding.provider_release_id=r.id
-		WHERE r.provider_id=? AND r.provider_key=?`, providerID, mbid)
+	_, err := tx.ExecContext(ctx, query, providerID, mbid)
 	if err != nil {
 		return fmt.Errorf("notify library of MusicBrainz status change: %w", err)
 	}
@@ -156,7 +201,10 @@ func (repository *ProviderCacheRepository) GetMusicBrainzLookupIssue(ctx context
 		return nil, fmt.Errorf("get MusicBrainz lookup issue: invalid identity")
 	}
 	var issue MusicBrainzLookupIssue
-	err := repository.db.NewRaw(`SELECT status, COALESCE(replacement_mbid::text, ''), observed_at FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=?`, sourceID, configurationIdentity, kind, mbid).Scan(ctx, &issue.Status, &issue.ReplacementMBID, &issue.ObservedAt)
+	err := repository.db.NewRaw(`SELECT status, COALESCE(replacement_mbid::text, ''), observed_at,
+		CASE WHEN merge_conflict_fetch_order=fetch_order THEN COALESCE(merge_conflict_reason,'') ELSE '' END
+		FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=?`,
+		sourceID, configurationIdentity, kind, mbid).Scan(ctx, &issue.Status, &issue.ReplacementMBID, &issue.ObservedAt, &issue.ConflictReason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

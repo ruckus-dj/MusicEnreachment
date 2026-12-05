@@ -347,7 +347,8 @@ func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, dep
 		return ErrMatchingCanonicalDependenciesStale
 	}
 	var sourceIdentity, code string
-	err = tx.NewRaw(`SELECT s.configuration_identity,p.code FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id=? FOR SHARE OF s`, deps.Scope.ProviderSourceID).Scan(ctx, &sourceIdentity, &code)
+	var providerID uuid.UUID
+	err = tx.NewRaw(`SELECT s.configuration_identity,p.code,p.id FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id=? FOR SHARE OF s`, deps.Scope.ProviderSourceID).Scan(ctx, &sourceIdentity, &code, &providerID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMatchingCanonicalDependenciesStale
 	}
@@ -378,6 +379,13 @@ func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, dep
 			revisions[row.Key] = row.Revision
 		}
 		for _, ref := range deps.Entities[start:end] {
+			var aliased bool
+			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid::text=?)`, providerID, ref.Kind, ref.MBID).Scan(ctx, &aliased); err != nil {
+				return fmt.Errorf("check matching canonical alias: %w", err)
+			}
+			if aliased {
+				return ErrMatchingCanonicalDependenciesStale
+			}
 			revision, found := revisions[ref.MBID]
 			if ref.Absent {
 				if found && revision.Valid {
@@ -409,6 +417,13 @@ func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, dep
 			}
 		}
 		for _, ref := range deps.Discographies {
+			var aliased bool
+			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind='artist' AND old_mbid::text=?)`, providerID, ref.ArtistMBID).Scan(ctx, &aliased); err != nil {
+				return fmt.Errorf("check matching canonical discography alias: %w", err)
+			}
+			if aliased {
+				return ErrMatchingCanonicalDependenciesStale
+			}
 			revision, found := revisions[ref.ArtistMBID]
 			if !found || !revision.Valid || revision.Int64 != ref.ContentRevision {
 				return ErrMatchingCanonicalDependenciesStale

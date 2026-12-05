@@ -5562,7 +5562,9 @@ CREATE TABLE public.provider_response_cache (
     fetch_order bigint DEFAULT 0 NOT NULL,
     accepted_generation bigint,
     accepted_payload_sha256 bytea,
+    accepted_configuration_identity text,
     CONSTRAINT provider_response_cache_accepted_payload_check CHECK ((((accepted_generation IS NULL) AND (accepted_payload_sha256 IS NULL)) OR ((accepted_generation IS NOT NULL) AND (accepted_generation > 0) AND (accepted_payload_sha256 IS NOT NULL) AND (octet_length(accepted_payload_sha256) = 32)))),
+    CONSTRAINT provider_response_cache_accepted_configuration_check CHECK ((accepted_configuration_identity IS NULL OR (accepted_configuration_identity <> '' AND accepted_generation IS NOT NULL))),
     CONSTRAINT provider_response_cache_check CHECK (((payload IS NULL) = (fetched_at IS NULL))),
     CONSTRAINT provider_response_cache_fetch_order_check CHECK ((fetch_order >= 0)),
     CONSTRAINT provider_response_cache_generation_check CHECK ((generation >= 0)),
@@ -11596,6 +11598,8 @@ CREATE TABLE public.musicbrainz_lookup_issue (
     mbid uuid NOT NULL,
     status text NOT NULL CHECK (status IN ('not_found', 'replacement_pending')),
     replacement_mbid uuid,
+    merge_conflict_reason text CHECK (merge_conflict_reason IS NULL OR merge_conflict_reason <> ''),
+    merge_conflict_fetch_order bigint,
     observed_at timestamp with time zone NOT NULL,
     generation bigint NOT NULL CHECK (generation > 0),
     fetch_order bigint NOT NULL CHECK (fetch_order > 0),
@@ -11603,3 +11607,18 @@ CREATE TABLE public.musicbrainz_lookup_issue (
     CHECK ((status = 'not_found' AND replacement_mbid IS NULL) OR
            (status = 'replacement_pending' AND replacement_mbid IS NOT NULL AND replacement_mbid <> mbid))
 );
+
+-- Provider-wide accepted identities retain the observation that authorized them.
+CREATE TABLE public.musicbrainz_accepted_alias (
+    provider_id uuid NOT NULL REFERENCES public.provider(id) ON DELETE CASCADE,
+    entity_kind text NOT NULL CHECK (entity_kind IN ('artist', 'release', 'recording')),
+    old_mbid uuid NOT NULL,
+    target_mbid uuid NOT NULL,
+    issue_target_mbid uuid NOT NULL,
+    provider_source_id uuid NOT NULL,
+    configuration_identity text NOT NULL CHECK (configuration_identity <> ''),
+    issue_fetch_order bigint NOT NULL CHECK (issue_fetch_order > 0),
+    PRIMARY KEY (provider_id, entity_kind, old_mbid),
+    CHECK (old_mbid <> target_mbid)
+);
+CREATE INDEX musicbrainz_accepted_alias_target_idx ON public.musicbrainz_accepted_alias (provider_id, entity_kind, target_mbid);

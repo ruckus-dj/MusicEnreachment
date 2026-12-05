@@ -117,6 +117,18 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`, "active-provider-operation", lockKey); err != nil {
 			return fmt.Errorf("admit MusicBrainz TTL: lock key: %w", err)
 		}
+		lookupKind := kind
+		if kind == "artist_discography" {
+			lookupKind = "artist"
+		}
+		pending, aliased, err := musicBrainzPendingTargetState(ctx, tx, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, lookupKind, mbid)
+		if err != nil {
+			return err
+		}
+		if aliased {
+			result.Status = MusicBrainzTTLFresh
+			return nil
+		}
 		var checked time.Time
 		if kind == "artist_discography" {
 			err = tx.NewRaw(`SELECT last_verified_at FROM provider_artist_discography
@@ -161,13 +173,28 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 				result.Status = MusicBrainzTTLCooling
 				return nil
 			}
+			pending, aliased, err = musicBrainzPendingTargetState(ctx, tx, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, lookupKind, mbid)
+			if err != nil {
+				return err
+			}
+			if aliased {
+				result.Status = MusicBrainzTTLFresh
+				return nil
+			}
+			if pending && kind != "artist_discography" {
+				if err := repository.createOperationAndEnqueueTx(ctx, tx, operation, client, args, &river.InsertOpts{Priority: priority}); err != nil {
+					return err
+				}
+				result = MusicBrainzTTLAdmission{Status: MusicBrainzTTLAdmitted, Operation: operation}
+				return nil
+			}
 			result.Status = MusicBrainzTTLMissing
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("admit MusicBrainz TTL: read freshness: %w", err)
 		}
-		if checked.After(now.Add(-ttl)) {
+		if checked.After(now.Add(-ttl)) && (!pending || kind == "artist_discography") {
 			result.Status = MusicBrainzTTLFresh
 			return nil
 		}
@@ -211,6 +238,14 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 			result.Status = MusicBrainzTTLCooling
 			return nil
 		}
+		pending, aliased, err = musicBrainzPendingTargetState(ctx, tx, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, lookupKind, mbid)
+		if err != nil {
+			return err
+		}
+		if aliased || (checked.After(now.Add(-ttl)) && (!pending || kind == "artist_discography")) {
+			result.Status = MusicBrainzTTLFresh
+			return nil
+		}
 		if err := repository.createOperationAndEnqueueTx(ctx, tx, operation, client, args, &river.InsertOpts{Priority: priority}); err != nil {
 			return err
 		}
@@ -220,7 +255,31 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 	return result, err
 }
 
-// MusicBrainzTTLCandidate identifies a saved, verified provider object.
+// Pending targets require an accepted direct response from this configuration,
+// even when a prior configuration left a fresh shared source projection.
+func musicBrainzPendingTargetState(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, identity, kind, mbid string) (bool, bool, error) {
+	var pending, aliased bool
+	err := tx.NewRaw(`SELECT
+		EXISTS (SELECT 1 FROM musicbrainz_lookup_issue i
+			WHERE i.provider_source_id=s.id AND i.configuration_identity=? AND i.entity_kind=?
+				AND i.status='replacement_pending' AND i.replacement_mbid=?::uuid
+				AND NOT EXISTS (SELECT 1 FROM provider_response_cache c
+					JOIN provider_source_entity e ON e.provider_source_id=c.provider_source_id AND e.provider_id=c.provider_id
+						AND e.entity_kind=i.entity_kind AND e.provider_key=i.replacement_mbid::text
+					WHERE c.provider_source_id=s.id AND c.provider_id=s.provider_id
+						AND c.cache_key=? AND c.accepted_generation IS NOT NULL
+						AND c.accepted_configuration_identity=? AND e.last_successful_check_at >= i.observed_at)),
+		EXISTS (SELECT 1 FROM musicbrainz_accepted_alias a
+			WHERE a.provider_id=s.provider_id AND a.entity_kind=? AND a.old_mbid=?::uuid)
+		FROM provider_source s WHERE s.id=?`,
+		identity, kind, mbid, kind+"-lookup:"+mbid, identity, kind, mbid, sourceID).Scan(ctx, &pending, &aliased)
+	if err != nil {
+		return false, false, fmt.Errorf("check MusicBrainz pending target: %w", err)
+	}
+	return pending, aliased, nil
+}
+
+// MusicBrainzTTLCandidate identifies a due provider object or pending replacement.
 type MusicBrainzTTLCandidate struct {
 	Kind      string    `bun:"kind"`
 	MBID      string    `bun:"mbid"`
@@ -243,18 +302,45 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 	}
 	var candidates []MusicBrainzTTLCandidate
 	err := repository.db.NewRaw(`WITH candidates AS (
-		SELECT entity_kind AS kind, provider_key AS mbid, last_successful_check_at AS checked_at,
-			'provider_' || entity_kind || '_lookup' AS operation_kind,
-			entity_kind || '-lookup:' || provider_key AS cache_key
-		FROM provider_source_entity
-		WHERE provider_source_id=? AND content_revision IS NOT NULL AND last_successful_check_at IS NOT NULL
-			AND entity_kind IN ('artist', 'release', 'recording')
-			AND provider_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+		SELECT e.entity_kind AS kind, e.provider_key AS mbid, GREATEST(e.last_successful_check_at, i.observed_at) AS checked_at,
+			'provider_' || e.entity_kind || '_lookup' AS operation_kind,
+			e.entity_kind || '-lookup:' || e.provider_key AS cache_key
+		FROM provider_source_entity e
+		LEFT JOIN musicbrainz_lookup_issue i ON i.provider_source_id=e.provider_source_id AND i.configuration_identity=?
+			AND i.entity_kind=e.entity_kind AND i.mbid::text=e.provider_key AND i.status='replacement_pending'
+		WHERE e.provider_source_id=? AND e.content_revision IS NOT NULL AND e.last_successful_check_at IS NOT NULL
+			AND e.entity_kind IN ('artist', 'release', 'recording')
+			AND e.provider_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 		UNION ALL
 		SELECT 'artist_discography', artist_mbid::text, last_verified_at,
 			'provider_artist_release_browse', 'artist-discography:' || artist_mbid::text
 		FROM provider_artist_discography
 		WHERE provider_source_id=? AND configuration_identity=? AND content_revision IS NOT NULL AND last_verified_at IS NOT NULL
+		UNION ALL
+		SELECT i.entity_kind, i.replacement_mbid::text,
+			LEAST(min(i.observed_at), ?) - (? * interval '1 microsecond'),
+			'provider_' || i.entity_kind || '_lookup',
+			i.entity_kind || '-lookup:' || i.replacement_mbid::text
+		FROM musicbrainz_lookup_issue i
+		WHERE i.provider_source_id=? AND i.configuration_identity=? AND i.status='replacement_pending'
+			AND NOT EXISTS (
+				SELECT 1 FROM provider_response_cache response
+				JOIN provider_source_entity checked ON checked.provider_source_id=response.provider_source_id
+					AND checked.provider_id=response.provider_id AND checked.entity_kind=i.entity_kind
+					AND checked.provider_key=i.replacement_mbid::text
+				WHERE response.provider_source_id=i.provider_source_id
+					AND response.cache_key=i.entity_kind || '-lookup:' || i.replacement_mbid::text
+					AND response.accepted_generation IS NOT NULL AND response.accepted_configuration_identity=i.configuration_identity
+					AND checked.last_successful_check_at >= i.observed_at
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM provider_source_entity e
+				WHERE e.provider_source_id=i.provider_source_id AND e.entity_kind=i.entity_kind
+					AND e.provider_key=i.replacement_mbid::text
+					AND e.content_revision IS NOT NULL AND e.last_successful_check_at IS NOT NULL
+					AND e.last_successful_check_at <= ?
+			)
+		GROUP BY i.entity_kind, i.replacement_mbid
 	), eligible AS (
 	SELECT c.kind, c.mbid, c.checked_at, cd.cooldown_until
 	FROM candidates c
@@ -265,7 +351,12 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 		AND o.provider_configuration_identity=? AND o.provider_cache_key=c.cache_key
 		AND o.state IN ('queued','running') AND `+musicBrainzTTLIntentSQL("o")+`
 	)
-	AND (cd.cooldown_until IS NULL OR cd.cooldown_until <= ?)
+		AND (cd.cooldown_until IS NULL OR cd.cooldown_until <= ?)
+		AND NOT EXISTS (
+			SELECT 1 FROM provider_source s JOIN musicbrainz_accepted_alias a ON a.provider_id=s.provider_id
+			WHERE s.id=? AND a.entity_kind=CASE WHEN c.kind='artist_discography' THEN 'artist' ELSE c.kind END
+				AND a.old_mbid::text=c.mbid
+		)
 	), ordered AS (
 	SELECT kind, mbid, checked_at,
 		CASE WHEN kind IN ('artist', 'artist_discography') THEN 'artist' ELSE kind END AS cycle_kind,
@@ -282,8 +373,9 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 		AND active.kind IN ('provider_artist_lookup','provider_release_lookup',
 			'provider_recording_lookup','provider_artist_release_browse')
 	))`,
-		sourceID, sourceID, configurationIdentity, sourceID, configurationIdentity, now.Add(-ttl), sourceID, configurationIdentity,
-		now, ttl.Microseconds(), limit, sourceID, configurationIdentity).Scan(ctx, &candidates)
+		configurationIdentity, sourceID, sourceID, configurationIdentity, now, ttl.Microseconds(), sourceID, configurationIdentity, now.Add(-ttl),
+		sourceID, configurationIdentity, now.Add(-ttl), sourceID, configurationIdentity,
+		now, sourceID, ttl.Microseconds(), limit, sourceID, configurationIdentity).Scan(ctx, &candidates)
 	if err != nil {
 		return nil, fmt.Errorf("list due MusicBrainz TTL candidates: %w", err)
 	}

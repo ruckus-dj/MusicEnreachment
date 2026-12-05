@@ -101,6 +101,36 @@ afterEach(() => {
   window.location.hash = "";
 });
 
+it("shows the artist's persistent MusicBrainz issue above details", async () => {
+  server.use(...artistScreenMocks(() => {}));
+  server.use(
+    http.get(`*/api/library/artists/${artistId}/details`, () =>
+      HttpResponse.json({
+        id: artistId,
+        name: "Artist",
+        disambiguation: null,
+        revision: 1,
+        publication_applied: false,
+        musicbrainz_issue: {
+          status: "not_found",
+          observed_at: "2026-01-01T00:00:00Z",
+        },
+      }),
+    ),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <LibraryArtistRoute artistId={artistId} />
+    </QueryClientProvider>,
+  );
+  expect(
+    await screen.findByText(/MusicBrainz could not find this artist/),
+  ).toBeVisible();
+});
+
 it("saves combined artist metadata in one patch while keeping the artist release filter", async () => {
   window.location.hash = `#/library/artists/${artistId}?view=artists&availability=missing&publication=published`;
   let detailsRevision = 1;

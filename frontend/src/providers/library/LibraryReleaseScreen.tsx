@@ -88,6 +88,10 @@ import {
 } from "./LibraryReleaseFacts";
 import { libraryArtistRouteHref } from "./libraryRoute";
 import {
+  musicBrainzIssueText,
+  withMusicBrainzConflict,
+} from "./musicBrainzIssue";
+import {
   musicBrainzProviderHref,
   useMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
@@ -1760,11 +1764,15 @@ export function LibraryReleaseScreen({
       issue?.status === "not_found"
         ? text("musicBrainzNotFound")
         : issue?.status === "replacement_pending"
-          ? issue.replacement_mbid
-            ? text("musicBrainzReplacementPending", {
-                mbid: issue.replacement_mbid,
-              })
-            : text("musicBrainzReplacementPendingUnknown")
+          ? withMusicBrainzConflict(
+              locale,
+              issue.replacement_mbid
+                ? text("musicBrainzReplacementPending", {
+                    mbid: issue.replacement_mbid,
+                  })
+                : text("musicBrainzReplacementPendingUnknown"),
+              issue.conflict_reason,
+            )
           : undefined,
     action: release.can_refresh_musicbrainz
       ? {
@@ -2328,6 +2336,11 @@ export function LibraryReleaseScreen({
             id: track.id,
             screen: {
               providerRefresh,
+              recordingIssue: musicBrainzIssueText(
+                locale,
+                "recording",
+                track.recording_musicbrainz_issue,
+              ),
               queueBackHref,
               tab: showWorkspace ? tab : undefined,
               onTabChange: showWorkspace

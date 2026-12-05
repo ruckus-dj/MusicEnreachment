@@ -1,0 +1,84 @@
+//go:build integration
+
+package persistence
+
+import (
+	"context"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/uptrace/bun"
+)
+
+func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	provider := Provider{ID: uuid.New(), Code: "musicbrainz"}
+	source := ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "merge", Endpoint: "https://example.test/ws/2", ConfigurationIdentity: "merge"}
+	repo := NewProviderCacheRepository(db)
+	if err := repo.CreateProvider(ctx, &provider); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CreateProviderSource(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	first, old, target := uuid.New(), uuid.New(), uuid.New()
+	firstKey, oldKey, targetKey := uuid.New(), uuid.New(), uuid.New()
+	owner, other := uuid.New(), uuid.New()
+	artist, release, track, releaseID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	ownerTrackID := uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		for _, fixture := range []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'first'),(?,?,?,'old'),(?,?,?,'target')`,
+				[]any{first, provider.ID, firstKey, old, provider.ID, oldKey, target, provider.ID, targetKey}},
+			{`INSERT INTO musicbrainz_accepted_alias
+				(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
+				VALUES (?,'recording',?,?,?,?,?,1)`, []any{provider.ID, firstKey, oldKey, oldKey, source.ID, source.ConfigurationIdentity}},
+			{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'edition')`, []any{release, provider.ID, uuid.New()}},
+			{`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,displayed_number,present)
+				VALUES (?,?,?,?,'1',false)`, []any{track, provider.ID, release, first}},
+			{`INSERT INTO local_artist(id,name) VALUES (?,'artist')`, []any{artist}},
+			{`INSERT INTO local_release(id,title) VALUES (?,'release')`, []any{releaseID}},
+			{`INSERT INTO release_artist(release_id,position,artist_id,name,name_join_phrase)
+				VALUES (?,0,?,'artist','')`, []any{releaseID, artist}},
+			{`INSERT INTO local_recording(id,title) VALUES (?,'old owner'),(?,'manual owner')`, []any{owner, other}},
+			{`INSERT INTO local_track(id,title) VALUES (?,'track'),(?,'unbound track')`, []any{trackID, ownerTrackID}},
+			{`INSERT INTO release_track(release_id,track_id,recording_id,medium,position) VALUES (?,?,?,0,0),(?,?,?,0,1)`,
+				[]any{releaseID, trackID, other, releaseID, ownerTrackID, owner}},
+			{`INSERT INTO provider_local_track(provider_id,provider_track_id,local_track_id,method)
+				VALUES (?,?,?,'manual')`, []any{provider.ID, track, trackID}},
+			{`INSERT INTO provider_local_recording(provider_id,provider_recording_id,local_recording_id,method)
+				VALUES (?,?,?,'manual')`, []any{provider.ID, old, owner}},
+		} {
+			if _, err := tx.ExecContext(ctx, fixture.query, fixture.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		reason, err := moveMusicBrainzRecordingBinding(ctx, tx, musicBrainzMergeContext{
+			ProviderSourceID: source.ID, ProviderID: provider.ID,
+			Kind: "recording", OldMBID: oldKey.String(), TargetMBID: targetKey.String(),
+			OldProviderEntityID: old, TargetProviderEntityID: target, OldOwnerID: owner,
+		})
+		if err == nil && reason != "local_recording_conflict" {
+			t.Errorf("merge with an incompatible alias-backed position: %q", reason)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var retained uuid.UUID
+	if err := db.NewRaw(`SELECT provider_recording_id FROM provider_local_recording WHERE provider_id=? AND local_recording_id=?`,
+		provider.ID, owner).Scan(ctx, &retained); err != nil || retained != old {
+		t.Fatalf("conflicting merge moved recording binding: %s (%v)", retained, err)
+	}
+}

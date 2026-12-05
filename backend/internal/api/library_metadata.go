@@ -55,7 +55,8 @@ type libraryReleaseMetadataGetOutput struct {
 }
 type libraryRecordingMetadataGetResponse struct {
 	LibraryMetadataGetResponse
-	ProviderLinks []LibraryProviderLinkResponse `json:"provider_links" nullable:"false"`
+	ProviderLinks    []LibraryProviderLinkResponse   `json:"provider_links" nullable:"false"`
+	MusicBrainzIssue *MusicBrainzLookupIssueResponse `json:"musicbrainz_issue,omitempty"`
 }
 type libraryRecordingMetadataGetOutput struct {
 	Body libraryRecordingMetadataGetResponse `json:"body"`
@@ -256,6 +257,7 @@ func registerLibraryMetadata(api huma.API, metadata *service.LibraryMetadataServ
 				return &libraryRecordingMetadataGetOutput{Body: libraryRecordingMetadataGetResponse{
 					LibraryMetadataGetResponse: libraryMetadataGetBody(result),
 					ProviderLinks:              libraryProviderLinks(result.ProviderRecordingLinks),
+					MusicBrainzIssue:           libraryMusicBrainzIssue(result.MusicBrainzIssue),
 				}}, nil
 			})
 			huma.Register(api, huma.Operation{OperationID: "patch-" + s.operation, Method: http.MethodPatch, Path: s.path, Summary: "Update desired local metadata", Tags: []string{"Library"}}, func(ctx context.Context, in *libraryMetadataRecordingInput) (*libraryMetadataOutput, error) {

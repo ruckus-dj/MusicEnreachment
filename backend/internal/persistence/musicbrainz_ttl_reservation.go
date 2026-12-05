@@ -93,6 +93,15 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 		switch mode {
 		case MusicBrainzReserveTTL:
 			fresh = !due
+			pending, aliased, err := musicBrainzPendingTargetState(ctx, tx, sourceID, identity, kind, mbid)
+			if err != nil {
+				return err
+			}
+			if aliased {
+				fresh = true
+			} else if pending {
+				fresh = false
+			}
 		case MusicBrainzReserveInitialRelease:
 			fresh = canonical
 		}

@@ -27,6 +27,7 @@ import type {
   LibraryPublicationFilter,
 } from "./libraryDetailRoute";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
+import { TrackProviderRefreshView } from "./TrackScreenView";
 
 export type ArtistHeadingModel = {
   name: string;
@@ -170,6 +171,7 @@ export type ArtistStatusModel =
 
 export type ArtistScreenViewContent = {
   deletion: ArtistDeletionAction;
+  providerIssue?: string;
   /** Independent artist metadata editor actor, keyed by the host. */
   metadataCard: ReactElement;
   query: string;
@@ -317,6 +319,7 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
   const {
     heading,
     deletion,
+    providerIssue,
     metadataCard,
     query,
     filter,
@@ -356,6 +359,7 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
         discographyComplete={heading.discographyComplete}
         selection={heading.selection}
       />
+      {providerIssue && <TrackProviderRefreshView issue={providerIssue} />}
       <Disclosure
         className={detailsDisclosureClass}
         isExpanded={detailsExpanded}

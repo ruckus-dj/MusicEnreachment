@@ -31,7 +31,7 @@ DECLARE
         'matching_local_recheck', 'matching_local_recheck_publication', 'matching_local_recheck_source', 'matching_provider_dependency',
         'matching_run', 'matching_run_retirement_authorization', 'matching_run_target', 'media_fingerprint_result',
         'media_metadata_result', 'media_probe_cache', 'media_variant',
-        'musicbrainz_lookup_issue', 'obsolete_publication_output_cleanup',
+        'musicbrainz_accepted_alias', 'musicbrainz_lookup_issue', 'obsolete_publication_output_cleanup',
         'operation', 'operation_completion_receipt', 'operation_source_work_hold', 'operation_tool_read_hold',
         'output_reset_journal', 'position_source_authority', 'provider', 'provider_artist',
         'provider_artist_discography', 'provider_artist_discography_lease', 'provider_local_artist', 'provider_local_recording',

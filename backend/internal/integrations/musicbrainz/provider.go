@@ -246,7 +246,7 @@ func (p *Provider) callContext(ctx context.Context) (context.Context, context.Ca
 }
 
 func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, error) {
-	if !validMBID(id) {
+	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz artist id")
 	}
 	ctx, cancel, collector := p.callContext(ctx)
@@ -287,7 +287,7 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, e
 }
 
 func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, error) {
-	if !validMBID(id) {
+	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz release id")
 	}
 	ctx, cancel, collector := p.callContext(ctx)
@@ -327,7 +327,7 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 }
 
 func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult, error) {
-	if !validMBID(id) {
+	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz recording id")
 	}
 	ctx, cancel, collector := p.callContext(ctx)
@@ -440,7 +440,7 @@ var ErrInvalidArtistBrowseResponse = errors.New("invalid musicbrainz artist brow
 func (p *Provider) BrowseReleasesByArtist(ctx context.Context, artistID string, offset, limit int) (SearchResult, error) {
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
-	if !validMBID(artistID) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
+	if !validRequestedMBID(artistID) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
 		return SearchResult{}, errors.New("invalid musicbrainz artist browse parameters")
 	}
 	result, err := p.client.BrowseReleases(ctx, mb.ReleaseFilter{
@@ -541,6 +541,10 @@ func validateCapturedResponse(collector *responseCollector) error {
 func validMBID(value string) bool {
 	parsed, err := uuid.Parse(value)
 	return err == nil && strings.EqualFold(value, parsed.String())
+}
+
+func validRequestedMBID(value string) bool {
+	return validMBID(value) && value != uuid.Nil.String()
 }
 
 func parseScore(raw json.RawMessage) (int, bool, error) {

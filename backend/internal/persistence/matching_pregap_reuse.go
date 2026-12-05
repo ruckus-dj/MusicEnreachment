@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
 
@@ -82,10 +83,10 @@ func pregapProjectionMatches(raw pregapRelease, release MatchingRelease, release
 		for position, t := range tracks {
 			recording := strings.ToLower(t.Recording.ID)
 			key := fmt.Sprintf("musicbrainz:track:%s:%d:%d:%s", releaseKey, mediumIndex, position, recording)
-			if id, err := uuid.Parse(t.ID); err == nil && id != uuid.Nil {
-				key = "musicbrainz:track:" + strings.ToLower(t.ID)
-			}
 			id := uuid.NewSHA1(uuid.NameSpaceURL, []byte(key))
+			if nativeID, err := uuid.Parse(t.ID); err == nil && nativeID != uuid.Nil {
+				id = musicbrainz.ReleaseTrackID(releaseKey, t.ID)
+			}
 			number := t.Number
 			if number == "" {
 				number = strconv.Itoa(position)

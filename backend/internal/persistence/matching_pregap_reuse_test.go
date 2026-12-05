@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
 
 func TestPregapProjectionMatches(t *testing.T) {
@@ -18,7 +19,7 @@ func TestPregapProjectionMatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := func(key string) uuid.UUID {
-		return uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+key))
+		return musicbrainz.ReleaseTrackID(releaseKey, key)
 	}
 	normalized := []ProviderNormalizedTrack{
 		{ID: id(hiddenTrack), RecordingID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+hidden)), Medium: 0, Position: 0, DisplayedNumber: "0", RecordingProviderKey: hidden},
@@ -48,6 +49,9 @@ func TestPregapProjectionMatches(t *testing.T) {
 			}
 			if got := pregapProjectionMatches(raw, MatchingRelease{Fields: fields, Tracks: tc.edges}, releaseKey); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			if pregapProjectionMatches(raw, MatchingRelease{Fields: fields, Tracks: tc.edges}, "00000000-0000-4000-8000-000000000099") {
+				t.Fatal("accepted pregap projection from another release")
 			}
 		})
 	}

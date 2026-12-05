@@ -831,8 +831,9 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 			if len(cachedPayload) == 0 {
 				return fmt.Errorf("apply successful provider response: equal content has no accepted payload")
 			}
-			if _, err := tx.NewRaw(`UPDATE provider_response_cache SET accepted_generation=?, accepted_payload_sha256=?
-				WHERE provider_source_id=? AND cache_key=?`, ticket.Generation, wireHash[:], ticket.ProviderSourceID, ticket.CacheKey).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`UPDATE provider_response_cache SET accepted_generation=?, accepted_payload_sha256=?,
+				accepted_configuration_identity=?
+				WHERE provider_source_id=? AND cache_key=?`, ticket.Generation, wireHash[:], ticket.ConfigurationIdentity, ticket.ProviderSourceID, ticket.CacheKey).Exec(ctx); err != nil {
 				return fmt.Errorf("apply successful provider response: save accepted ticket: %w", err)
 			}
 		}
@@ -842,9 +843,13 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		}
 		acceptedPayload = append([]byte(nil), response.Payload...)
 		if !replayed && !equal {
+			var acceptedConfiguration any
+			if directEntity != nil {
+				acceptedConfiguration = ticket.ConfigurationIdentity
+			}
 			if _, err := tx.NewRaw(`UPDATE provider_response_cache SET payload = ?::jsonb, fetched_at = ?, revision = NULLIF(?, ''),
-				accepted_generation = ?, accepted_payload_sha256 = ?
-				WHERE provider_source_id = ? AND cache_key = ? AND generation = ? AND fetch_order = ?`, string(response.Payload), response.FetchedAt, response.Revision, ticket.Generation, wireHash[:], ticket.ProviderSourceID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
+				accepted_generation = ?, accepted_payload_sha256 = ?, accepted_configuration_identity = ?
+				WHERE provider_source_id = ? AND cache_key = ? AND generation = ? AND fetch_order = ?`, string(response.Payload), response.FetchedAt, response.Revision, ticket.Generation, wireHash[:], acceptedConfiguration, ticket.ProviderSourceID, ticket.CacheKey, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
 				return fmt.Errorf("apply successful provider response: save response: %w", err)
 			}
 			if directEntity == nil && strings.HasPrefix(ticket.CacheKey, "release-lookup:") {
@@ -1646,6 +1651,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		trackAuthority  int
 		credits         bool
 		tracks          bool
+		exactRelease    bool
 	}
 	acceptedCollections := make(map[uuid.UUID]acceptedCollection)
 	for _, entity := range graph.Entities {
@@ -1682,6 +1688,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 				trackAuthority:  tracks.Authority,
 				credits:         creditsAccepted,
 				tracks:          canonicalTracks,
+				exactRelease:    ticket.CacheKey == "release-lookup:"+entity.ProviderKey && tracks.Authority >= 3,
 			}
 		}
 	}
@@ -1713,8 +1720,20 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if err := tx.NewRaw(`SELECT release_id, recording_id FROM provider_release_track WHERE provider_id=? AND id=?`, providerID, track.ID).Scan(ctx, &identity); err != nil {
 			return err
 		}
-		if identity.ReleaseID != track.ReleaseID || identity.RecordingID != track.RecordingID {
+		if identity.ReleaseID != track.ReleaseID {
 			return fmt.Errorf("provider track identity conflicts with its existing provider key")
+		}
+		if identity.RecordingID != track.RecordingID {
+			if !accepted.exactRelease {
+				return fmt.Errorf("provider track identity conflicts with its existing provider key")
+			}
+			equal, err := acceptedRecordingAliasIDsEqual(ctx, tx, providerID, identity.RecordingID, track.RecordingID)
+			if err != nil {
+				return err
+			}
+			if !equal {
+				return fmt.Errorf("provider track identity conflicts with its existing provider key")
+			}
 		}
 	}
 	for _, credit := range graph.Credits {

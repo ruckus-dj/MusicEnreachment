@@ -7,7 +7,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// RecoverTerminalMusicBrainzTTL recovers only active TTL operations whose
+// RecoverTerminalMusicBrainzTTL recovers active TTL and direct lookup operations whose
 // captured delivery is terminal. A nil jobID also catches up deliveries whose
 // River row was pruned while the listener was disconnected.
 func (repository *SetupManagerRepository) RecoverTerminalMusicBrainzTTL(ctx context.Context, jobID *int64) ([]uuid.UUID, error) {
@@ -27,7 +27,7 @@ func (repository *SetupManagerRepository) RecoverTerminalMusicBrainzTTL(ctx cont
 		return nil, fmt.Errorf("list terminal MusicBrainz TTL deliveries: %w", err)
 	}
 	for i := range candidates {
-		if !IsMusicBrainzTTLOperation(&candidates[i]) {
+		if !IsRecoverableMusicBrainzTerminalOperation(&candidates[i]) {
 			continue
 		}
 		changed, err := repository.failInterruptedMusicBrainzTTL(ctx, &candidates[i],

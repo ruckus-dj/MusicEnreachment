@@ -274,7 +274,7 @@ func readFirstPublicationMusicBrainzProviderFacts(
 		facts.TrackTotal = &trackTotal
 		facts.DiscTotal = &discTotal
 	}
-	if native, ok := acceptedPublicationNativeReleaseTrackMBID(accepted.fields, typedEvidence, providerPosition); ok {
+	if native, ok := acceptedPublicationNativeReleaseTrackMBID(accepted.fields, typedEvidence, providerPosition, accepted.key); ok {
 		facts.ReleaseTrackID = firstPublicationProviderUUID(native)
 	}
 

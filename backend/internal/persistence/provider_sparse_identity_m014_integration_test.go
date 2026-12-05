@@ -125,6 +125,27 @@ func TestM014SparseIdentitiesAndProvisionalTracks(t *testing.T) {
 	if err := apply("release-lookup:"+m014Release, conflictPayload, conflictGraph); err == nil {
 		t.Fatal("conflicting direct track identity accepted")
 	}
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
+		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
+		VALUES (?,'recording',?,?,?,?,?,1)`, f.source.ProviderID, recordingB, recordingA, recordingA, f.source.ID, "m014"); err != nil {
+		t.Fatal(err)
+	}
+	if err := apply("release-lookup:"+m014Release, conflictPayload, conflictGraph); err != nil {
+		t.Fatalf("accepted recording alias refresh: %v", err)
+	}
+	if err := f.db.NewRaw(`SELECT count(*) FROM provider_release_track t
+		JOIN provider_recording original ON original.provider_id=t.provider_id AND original.id=t.recording_id
+		JOIN provider_source_release_track s ON s.provider_id=t.provider_id AND s.track_id=t.id AND s.release_id=t.release_id
+		JOIN provider_recording actual ON actual.provider_id=s.provider_id AND actual.id=s.recording_id
+		WHERE t.provider_id=? AND s.provider_source_id=? AND original.provider_key=? AND actual.provider_key=?`,
+		f.source.ProviderID, f.source.ID, recordingB, recordingA).Scan(ctx, &count); err != nil || count != 2 {
+		t.Fatalf("registry and accepted source recording identities: %d %v", count, err)
+	}
+	if err := f.db.NewRaw(`SELECT fields->'media'->0->'tracks'->0->'recording'->>'id'
+		FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		f.source.ID, m014Release).Scan(ctx, &label); err != nil || label != recordingA {
+		t.Fatalf("raw release projection recording: %q %v", label, err)
+	}
 }
 
 func TestM014FirstDirectReleaseClearsOnlyItsProvisionalEdges(t *testing.T) {

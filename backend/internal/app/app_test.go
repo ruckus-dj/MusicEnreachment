@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -17,6 +19,17 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
+
+func TestParkDuringToolInstallationPreservesOtherErrors(t *testing.T) {
+	deferred := fmt.Errorf("matching wake: %w", persistence.ErrToolInstallationActive)
+	if err := parkDuringToolInstallation(deferred); err != nil {
+		t.Fatalf("installation deferral was not parked: %v", err)
+	}
+	other := errors.New("database failure")
+	if err := parkDuringToolInstallation(errors.Join(deferred, other)); !errors.Is(err, other) {
+		t.Fatalf("joined database failure was hidden: %v", err)
+	}
+}
 
 type appSourceAnalysisRetryer struct {
 	called int

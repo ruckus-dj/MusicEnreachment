@@ -865,12 +865,78 @@ type materializationAuthority struct {
 	reuseManualLocalCatalog bool
 }
 
+// resolveMatchingAlias redirects shared identities without changing frozen evidence.
+// An old binding must agree with the terminal binding; otherwise matching cannot
+// safely decide which local entity owns the merged identity.
+func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UUID, kind string) (uuid.UUID, error) {
+	var entityTable, bindingTable, bindingColumn, localColumn string
+	switch kind {
+	case "artist":
+		entityTable, bindingTable, bindingColumn, localColumn = "provider_artist", "provider_local_artist", "provider_artist_id", "local_artist_id"
+	case "recording":
+		entityTable, bindingTable, bindingColumn, localColumn = "provider_recording", "provider_local_recording", "provider_recording_id", "local_recording_id"
+	default:
+		return uuid.Nil, ErrIncomingMatchConflict
+	}
+	var target uuid.NullUUID
+	err := tx.NewRaw(`SELECT target.id FROM `+entityTable+` old
+		JOIN musicbrainz_accepted_alias a ON a.provider_id=old.provider_id AND a.entity_kind=? AND a.old_mbid::text=lower(old.provider_key)
+		LEFT JOIN `+entityTable+` target ON target.provider_id=old.provider_id AND target.provider_key=a.target_mbid::text
+		WHERE old.provider_id=? AND old.id=?`, kind, providerID, id).Scan(ctx, &target)
+	if errors.Is(err, sql.ErrNoRows) {
+		return id, nil
+	}
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("resolve matching %s alias: %w", kind, err)
+	}
+	if !target.Valid {
+		return uuid.Nil, ErrIncomingMatchConflict
+	}
+	var oldOwner, targetOwner uuid.NullUUID
+	err = tx.NewRaw(`SELECT
+		(SELECT `+localColumn+` FROM `+bindingTable+` WHERE provider_id=? AND `+bindingColumn+`=?),
+		(SELECT `+localColumn+` FROM `+bindingTable+` WHERE provider_id=? AND `+bindingColumn+`=?)`,
+		providerID, id, providerID, target.UUID).Scan(ctx, &oldOwner, &targetOwner)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("check matching %s alias ownership: %w", kind, err)
+	}
+	if oldOwner.Valid && (!targetOwner.Valid || oldOwner.UUID != targetOwner.UUID) {
+		return uuid.Nil, ErrIncomingMatchConflict
+	}
+	return target.UUID, nil
+}
+
+func requireCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, releaseID uuid.UUID) error {
+	var old bool
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_release r
+		JOIN musicbrainz_accepted_alias a ON a.provider_id=r.provider_id AND a.entity_kind='release' AND a.old_mbid::text=lower(r.provider_key)
+		WHERE r.provider_id=? AND r.id=?)`, providerID, releaseID).Scan(ctx, &old); err != nil {
+		return fmt.Errorf("check matching release alias: %w", err)
+	}
+	if old {
+		return ErrIncomingMatchConflict
+	}
+	return nil
+}
+
+func requireCurrentMatchingTrack(ctx context.Context, tx bun.Tx, providerID, trackID uuid.UUID) error {
+	var releaseID uuid.UUID
+	err := tx.NewRaw(`SELECT release_id FROM provider_release_track WHERE provider_id=? AND id=?`, providerID, trackID).Scan(ctx, &releaseID)
+	if err != nil {
+		return fmt.Errorf("resolve matching track release: %w", err)
+	}
+	return requireCurrentMatchingRelease(ctx, tx, providerID, releaseID)
+}
+
 func (authority materializationAuthority) canReuseLocalCatalogBinding(providerID uuid.UUID, existingMethod string) bool {
 	return authority.reuseManualLocalCatalog && authority.method == "automatic" &&
 		providerID == localProviderID && existingMethod == "manual"
 }
 
 func ensureLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerReleaseID uuid.UUID, title string, authority materializationAuthority) (uuid.UUID, bool, error) {
+	if err := requireCurrentMatchingRelease(ctx, tx, providerID, providerReleaseID); err != nil {
+		return uuid.Nil, false, err
+	}
 	var localID uuid.UUID
 	var method string
 	err := tx.NewRaw(`SELECT local_release_id, method FROM provider_local_release WHERE provider_id=? AND provider_release_id=? FOR UPDATE`, providerID, providerReleaseID).Scan(ctx, &localID, &method)
@@ -1022,9 +1088,17 @@ func ensureAutomaticLocalTrack(ctx context.Context, tx bun.Tx, providerID, provi
 }
 
 func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackID, providerRecordingID, releaseID uuid.UUID, medium, position int, trackTitle, recordingTitle string, values matchingPositionValues, authority materializationAuthority) (uuid.UUID, uuid.UUID, bool, bool, error) {
+	if err := requireCurrentMatchingTrack(ctx, tx, providerID, providerTrackID); err != nil {
+		return uuid.Nil, uuid.Nil, false, false, err
+	}
+	var err error
+	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
+	if err != nil {
+		return uuid.Nil, uuid.Nil, false, false, err
+	}
 	var localID uuid.UUID
 	var method string
-	err := tx.NewRaw(`SELECT local_track_id, method FROM provider_local_track WHERE provider_id=? AND provider_track_id=? FOR UPDATE`, providerID, providerTrackID).Scan(ctx, &localID, &method)
+	err = tx.NewRaw(`SELECT local_track_id, method FROM provider_local_track WHERE provider_id=? AND provider_track_id=? FOR UPDATE`, providerID, providerTrackID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
 			if _, err := tx.NewRaw(`UPDATE provider_local_track SET method='manual', policy_version=NULL WHERE provider_id=? AND provider_track_id=?`, providerID, providerTrackID).Exec(ctx); err != nil {
@@ -1084,6 +1158,9 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 // may belong to a different provider namespace. The recording mapping is
 // resolved by the caller using that recording's actual provider ownership.
 func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, providerTrackID, localRecordingID, releaseID uuid.UUID, medium, position int, title string, values matchingPositionValues, authority materializationAuthority) (uuid.UUID, bool, error) {
+	if err := requireCurrentMatchingTrack(ctx, tx, providerID, providerTrackID); err != nil {
+		return uuid.Nil, false, err
+	}
 	var localID uuid.UUID
 	var method string
 	err := tx.NewRaw(`SELECT local_track_id,method FROM provider_local_track WHERE provider_id=? AND provider_track_id=? FOR UPDATE`, providerID, providerTrackID).Scan(ctx, &localID, &method)
@@ -1395,9 +1472,13 @@ func materializeArtistCredits(ctx context.Context, tx bun.Tx, providerID, source
 			}
 			return fmt.Errorf("apply matching evaluation: resolve provider artist: %w", err)
 		}
+		providerArtistID, err := resolveMatchingAlias(ctx, tx, providerID, providerArtistID, "artist")
+		if err != nil {
+			return err
+		}
 		var acceptedName string
 		var artistFields, artistEvidence string
-		err := tx.NewRaw(`SELECT name, fields, field_evidence FROM provider_source_entity
+		err = tx.NewRaw(`SELECT name, fields, field_evidence FROM provider_source_entity
 			WHERE provider_source_id=? AND provider_id=? AND entity_kind='artist' AND provider_key=? AND complete=true`, sourceID, providerID, credit.ProviderKey).Scan(ctx, &acceptedName, &artistFields, &artistEvidence)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("apply matching evaluation: read accepted artist projection: %w", err)
@@ -2112,8 +2193,13 @@ func frozenMatchingApplyPublicationPositions(ctx context.Context, tx bun.Tx, sna
 }
 
 func ensureManualLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title string) (uuid.UUID, bool, error) {
+	var err error
+	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
+	if err != nil {
+		return uuid.Nil, false, err
+	}
 	var localID uuid.UUID
-	err := tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID)
+	err = tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID)
 	if err == nil {
 		if err := ensureManualRecordingAuthority(ctx, tx, providerID, providerRecordingID, materializationAuthority{method: "manual"}); err != nil {
 			return uuid.Nil, false, err
@@ -2137,9 +2223,14 @@ func ensureManualLocalRecording(ctx context.Context, tx bun.Tx, providerID, prov
 // from any release-track title override. The caller holds the stable provider
 // recording row lock before entering this helper.
 func ensureAutomaticLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title, policy string) (uuid.UUID, bool, error) {
+	var err error
+	providerRecordingID, err = resolveMatchingAlias(ctx, tx, providerID, providerRecordingID, "recording")
+	if err != nil {
+		return uuid.Nil, false, err
+	}
 	var localID uuid.UUID
 	var method string
-	err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording
+	err = tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording
 		WHERE provider_id=? AND provider_recording_id=? FOR UPDATE`, providerID, providerRecordingID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method != "automatic" {
@@ -2188,6 +2279,10 @@ func materializeFrozenArtistCredits(ctx context.Context, tx bun.Tx, source Match
 				return ErrIncomingMatchConflict
 			}
 			return fmt.Errorf("apply matching operation: resolve frozen artist identity: %w", err)
+		}
+		providerArtistID, err := resolveMatchingAlias(ctx, tx, source.ProviderID, providerArtistID, "artist")
+		if err != nil {
+			return err
 		}
 		providerArtistIDs[key] = providerArtistID
 	}

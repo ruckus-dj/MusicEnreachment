@@ -15,7 +15,12 @@ type libraryArtistDetailsInput struct {
 }
 
 type libraryArtistDetailsOutput struct {
-	Body service.LibraryArtistDetails `json:"body"`
+	Body libraryArtistDetailsResponse `json:"body"`
+}
+
+type libraryArtistDetailsResponse struct {
+	service.LibraryArtistDetails
+	MusicBrainzIssue *MusicBrainzLookupIssueResponse `json:"musicbrainz_issue,omitempty"`
 }
 
 func registerLibraryArtistDetails(api huma.API, metadata *service.LibraryMetadataService) {
@@ -30,7 +35,9 @@ func registerLibraryArtistDetails(api huma.API, metadata *service.LibraryMetadat
 		if err != nil {
 			return nil, huma.Error503ServiceUnavailable("library artist details are unavailable")
 		}
-		return &libraryArtistDetailsOutput{Body: result}, nil
+		return &libraryArtistDetailsOutput{Body: libraryArtistDetailsResponse{
+			LibraryArtistDetails: result, MusicBrainzIssue: libraryMusicBrainzIssue(result.MusicBrainzIssue),
+		}}, nil
 	}
 	huma.Register(api, huma.Operation{OperationID: "get-library-artist-details", Method: http.MethodGet, Path: "/library/artists/{artist_id}/details", Summary: "Read local artist details", Tags: []string{"Library"}}, func(ctx context.Context, input *libraryArtistDetailsInput) (*libraryArtistDetailsOutput, error) {
 		artistID, err := uuid.Parse(input.ArtistID)

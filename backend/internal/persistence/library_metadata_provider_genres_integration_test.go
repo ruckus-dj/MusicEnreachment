@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
 
@@ -110,7 +111,7 @@ func TestReadMetadataDisplayProviderGenreScopesPostgreSQL(t *testing.T) {
 		WHERE track.provider_source_id=? AND position.id=? AND track.present`, fixture.source.ID, fixture.position).Scan(ctx, &trackID, &trackMedium, &trackPosition, &trackAuthority, &trackFetchOrder); err != nil {
 		t.Fatal(err)
 	}
-	if trackID.String() == nativeTrackKey || uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:track:"+nativeTrackKey)) != trackID {
+	if trackID.String() == nativeTrackKey || musicbrainz.ReleaseTrackID(fixture.releaseKey, nativeTrackKey) != trackID {
 		t.Fatalf("accepted native track %q does not derive internal track %s", nativeTrackKey, trackID)
 	}
 	seedPositionMediaEvidence(t, ctx, fixture, nativeTrackKey, recordingKey, trackMedium, trackPosition, trackAuthority, trackFetchOrder)
@@ -128,6 +129,59 @@ func TestReadMetadataDisplayProviderGenreScopesPostgreSQL(t *testing.T) {
 	if len(positionDisplay.ProviderReleaseLinks) != 0 || len(positionDisplay.ProviderRecordingLinks) != 0 {
 		t.Fatalf("position scope leaked other provider links: %+v %+v", positionDisplay.ProviderReleaseLinks, positionDisplay.ProviderRecordingLinks)
 	}
+
+	// The registry retains the original recording while the source edge and
+	// release evidence describe the accepted replacement.
+	replacementKey := "ffffffff-ffff-4fff-8fff-ffffffffffff"
+	replacementID := uuid.New()
+	if _, err := fixture.f.db.ExecContext(ctx, `INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Replacement')`,
+		replacementID, fixture.source.ProviderID, replacementKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.f.db.ExecContext(ctx, `UPDATE provider_source_release_track SET recording_id=? WHERE provider_source_id=? AND track_id=?`,
+		replacementID, fixture.source.ID, trackID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.f.db.ExecContext(ctx, `UPDATE provider_source_entity
+		SET fields=jsonb_set(jsonb_set(fields,'{normalized_tracks,0,recording_provider_key}',to_jsonb(?::text)),
+			'{normalized_tracks,0,recording_id}',to_jsonb(?::text))
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		replacementKey, replacementID.String(), fixture.source.ID, fixture.releaseKey); err != nil {
+		t.Fatal(err)
+	}
+	seedPositionMediaEvidence(t, ctx, fixture, nativeTrackKey, replacementKey, trackMedium, trackPosition, trackAuthority, trackFetchOrder)
+	unrelated, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopePosition, fixture.release, fixture.position)
+	if err != nil || len(unrelated.ProviderPositionLinks) != 0 {
+		t.Fatalf("unrelated recording position links = %+v, err=%v", unrelated.ProviderPositionLinks, err)
+	}
+	if _, err := fixture.f.db.ExecContext(ctx, `INSERT INTO musicbrainz_accepted_alias
+		(provider_id,entity_kind,old_mbid,target_mbid,issue_target_mbid,provider_source_id,configuration_identity,issue_fetch_order)
+		VALUES (?,'recording',?,?,?,?,?,1)`, fixture.source.ProviderID, recordingKey, replacementKey, replacementKey, fixture.source.ID, pendingGraphTestIdentity); err != nil {
+		t.Fatal(err)
+	}
+	aliased, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopePosition, fixture.release, fixture.position)
+	if err != nil || len(aliased.ProviderPositionLinks) != 1 || aliased.ProviderPositionLinks[0].ProviderKey != nativeTrackKey {
+		t.Fatalf("accepted recording alias position links = %+v, err=%v", aliased.ProviderPositionLinks, err)
+	}
+	if _, err := fixture.f.db.ExecContext(ctx, `UPDATE provider_source_entity SET field_evidence=field_evidence-'media' WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source.ID, fixture.releaseKey); err != nil {
+		t.Fatal(err)
+	}
+	unproven, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopePosition, fixture.release, fixture.position)
+	if err != nil || len(unproven.ProviderPositionLinks) != 0 {
+		t.Fatalf("alias without media evidence position links = %+v, err=%v", unproven.ProviderPositionLinks, err)
+	}
+	if _, err := fixture.f.db.ExecContext(ctx, `UPDATE provider_source_release_track SET recording_id=(SELECT id FROM provider_recording WHERE provider_id=? AND provider_key=?) WHERE provider_source_id=? AND track_id=?`,
+		fixture.source.ProviderID, recordingKey, fixture.source.ID, trackID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.f.db.ExecContext(ctx, `UPDATE provider_source_entity
+		SET fields=jsonb_set(jsonb_set(fields,'{normalized_tracks,0,recording_provider_key}',to_jsonb(?::text)),
+			'{normalized_tracks,0,recording_id}',to_jsonb((SELECT id::text FROM provider_recording WHERE provider_id=? AND provider_key=?)))
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		recordingKey, fixture.source.ProviderID, recordingKey, fixture.source.ID, fixture.releaseKey); err != nil {
+		t.Fatal(err)
+	}
+	seedPositionMediaEvidence(t, ctx, fixture, nativeTrackKey, recordingKey, trackMedium, trackPosition, trackAuthority, trackFetchOrder)
 
 	// Missing media evidence and a conflicting native track MBID both yield no
 	// position key while the accepted normalized/__tracks evidence stays intact.

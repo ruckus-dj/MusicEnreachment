@@ -52,6 +52,7 @@ type LibraryMetadataDisplayResult struct {
 	ProviderReleaseIdentifierBaseline *ProviderReleaseIdentifierBaseline
 	ProviderReleaseLinks              []LibraryCatalogProviderLink
 	ProviderRecordingLinks            []LibraryCatalogProviderLink
+	MusicBrainzIssue                  *persistence.MusicBrainzLookupIssue
 	ProviderPositionLinks             []LibraryCatalogProviderLink
 	ArtistCreditBaseline              []LibraryMetadataArtistCredit
 	EffectiveArtistCredit             *EffectiveArtistCredit
@@ -148,6 +149,7 @@ func (service *LibraryMetadataService) ReadDisplay(ctx context.Context, scope li
 		Metadata:             LibraryMetadataResult{Envelope: display.Metadata.Envelope, Revision: display.Metadata.Revision},
 		EffectiveKey:         display.EffectiveKey,
 		ArtistCreditBaseline: mapLibraryArtistCredits(display.ArtistCreditBaseline),
+		MusicBrainzIssue:     display.MusicBrainzIssue,
 	}
 	result.ProviderReleaseLinks = make([]LibraryCatalogProviderLink, 0, len(display.ProviderReleaseLinks))
 	for _, link := range display.ProviderReleaseLinks {
