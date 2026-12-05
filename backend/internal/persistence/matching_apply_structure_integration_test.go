@@ -85,7 +85,7 @@ func TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL(t *t
 		"TRACKNUMBER": {"7"}, "TRACKTOTAL": {"1"}, "DISCNUMBER": {"1"}, "DISCTOTAL": {"1"},
 		"DISCSUBTITLE": {"Disc A"}, "MEDIA": {"CD"}, "RELEASEDATE": {"2014-09-10"}, "ORIGINALDATE": {"2014-05"},
 		"RELEASETYPE": {"Album"}, "RELEASETYPES": {"Live"}, "RELEASECOUNTRY": {"XW"}, "RELEASESTATUS": {"Official"},
-		"BARCODE": {"1234567890123"}, "ISRC": {"USABC2400001"}, "ALBUMARTISTSORT": {"Artist, Fixture"},
+		"BARCODE": {"1234567890123"}, "ISRC": {"USABC2400001"}, "ALBUMARTISTSORT": {"Fixture Artist"},
 		"MUSICBRAINZ_ALBUMID": {"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}, "MUSICBRAINZ_RELEASEGROUPID": {"aa000000-bbbb-4ccc-8ddd-eeeeeeeeeeee"},
 		"MUSICBRAINZ_TRACKID": {"dddddddd-dddd-4ddd-8ddd-dddddddddddd"}, "MUSICBRAINZ_RELEASETRACKID": {"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},
 	} {

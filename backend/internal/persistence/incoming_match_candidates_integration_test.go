@@ -356,13 +356,46 @@ func (f *incomingMatchFixture) candidate(member uuid.UUID, score float64) persis
 }
 
 func TestLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		mapped     bool
+		noEvidence bool
+		fieldOrder bool
+	}{
+		{name: "release-first"},
+		{name: "artist-already-mapped", mapped: true},
+		{name: "no-lookup-evidence-preserves-name", noEvidence: true},
+		{name: "credit-field-evidence-order", fieldOrder: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t, test.mapped, test.noEvidence, test.fieldOrder)
+		})
+	}
+}
+
+func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing.T, mapped, noEvidence, fieldOrder bool) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
 	fixture := newIncomingMatchFixture(t, ctx, db)
+	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value)
+		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+		ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+		t.Fatal(err)
+	}
 
 	var artistID, recordingID uuid.UUID
-	if err := db.NewRaw(`SELECT id FROM provider_artist WHERE provider_id=? ORDER BY id LIMIT 1`, fixture.provider).Scan(ctx, &artistID); err != nil {
+	if err := db.NewRaw(`SELECT id FROM provider_artist WHERE provider_id=? AND provider_key='cccccccc-cccc-4ccc-8ccc-cccccccccccc'`, fixture.provider).Scan(ctx, &artistID); err != nil {
 		t.Fatalf("read cross-provider artist: %v", err)
+	}
+	if mapped {
+		localArtistID := uuid.New()
+		if _, err := db.ExecContext(ctx, `INSERT INTO local_artist(id,name) VALUES (?,'Fixture Artist')`, localArtistID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method)
+			VALUES (?,?,?,'manual')`, fixture.provider, artistID, localArtistID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := db.NewRaw(`SELECT recording_id FROM provider_release_track WHERE provider_id=? AND release_id=? ORDER BY id LIMIT 1`, fixture.provider, fixture.releaseID).Scan(ctx, &recordingID); err != nil {
 		t.Fatalf("read cross-provider recording: %v", err)
@@ -384,6 +417,80 @@ func TestLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph,
 	}); err != nil {
 		t.Fatalf("accept dedicated recording lookup: %v", err)
+	}
+	browse := json.RawMessage(`{"id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","title":"Later browse","artist-credit":[{"name":"Browse alias","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Wrong browse name"}}]}`)
+	browseGraph, err := service.NormalizeMusicBrainzArtistReleaseBrowse(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: browse}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	browseTicket, err := cache.BeginRefresh(ctx, fixture.source, "artist-release-browse:cccccccc-cccc-4ccc-8ccc-cccccccccccc:0:20", "incoming-match-integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: browseTicket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(browse) + `]}`), Graph: browseGraph,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if noEvidence {
+		if _, err := db.ExecContext(ctx, `UPDATE provider_artist SET name='Fixture Artist' WHERE id=?`, artistID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET fields=fields-'artist-credit'
+			WHERE provider_source_id=? AND entity_kind='release' AND provider_key='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'`, fixture.source); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fieldOrder {
+		const oldKey = "11111111-1111-4111-8111-111111111111"
+		const newKey = "22222222-2222-4222-8222-222222222222"
+		old := json.RawMessage(`{"id":"` + oldKey + `","title":"Old edition","artist-credit":[{"name":"Old credit","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Old Artist"}}]}`)
+		newer := json.RawMessage(`{"id":"` + newKey + `","title":"New edition","artist-credit":[{"name":"New credit","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"New Artist"}}]}`)
+		for _, lookup := range []struct {
+			key  string
+			body json.RawMessage
+		}{{oldKey, old}, {newKey, newer}} {
+			lookupGraph, lookupErr := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: lookup.body}})
+			if lookupErr != nil {
+				t.Fatal(lookupErr)
+			}
+			lookupTicket, lookupErr := cache.BeginRefresh(ctx, fixture.source, "release-lookup:"+lookup.key, "incoming-match-integration")
+			if lookupErr != nil {
+				t.Fatal(lookupErr)
+			}
+			if lookupErr = cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+				Ticket: lookupTicket, FetchedAt: time.Now().UTC(), Payload: lookup.body, Graph: lookupGraph,
+			}); lookupErr != nil {
+				t.Fatal(lookupErr)
+			}
+		}
+		search := json.RawMessage(`{"id":"` + oldKey + `","title":"Old edition","score":100,"artist-credit":[{"name":"Old credit","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Old Artist"}}]}`)
+		searchGraph, searchErr := service.NormalizeMusicBrainzReleaseSearch(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: search}}})
+		if searchErr != nil {
+			t.Fatal(searchErr)
+		}
+		searchTicket, searchErr := cache.BeginRefresh(ctx, fixture.source, "release-search:0:20:old", "incoming-match-integration")
+		if searchErr != nil {
+			t.Fatal(searchErr)
+		}
+		if searchErr = cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: searchTicket, FetchedAt: time.Now().UTC(), Payload: json.RawMessage(`{"releases":[` + string(search) + `]}`), Graph: searchGraph,
+		}); searchErr != nil {
+			t.Fatal(searchErr)
+		}
+		var oldRowOrder, oldCreditOrder, newCreditOrder, scoreOrder int64
+		if err := db.NewRaw(`SELECT old.fetch_order,(old.field_evidence->'artist-credit'->>'fetch_order')::bigint,
+			(newer.field_evidence->'artist-credit'->>'fetch_order')::bigint,(old.field_evidence->'score'->>'fetch_order')::bigint
+			FROM provider_source_entity old JOIN provider_source_entity newer ON newer.provider_source_id=old.provider_source_id
+			WHERE old.provider_source_id=? AND old.entity_kind='release' AND old.provider_key=?
+			AND newer.entity_kind='release' AND newer.provider_key=?`, fixture.source, oldKey, newKey).
+			Scan(ctx, &oldRowOrder, &oldCreditOrder, &newCreditOrder, &scoreOrder); err != nil {
+			t.Fatal(err)
+		}
+		if oldRowOrder <= newCreditOrder || oldCreditOrder >= newCreditOrder || scoreOrder != searchTicket.FetchOrder {
+			t.Fatalf("fixture did not advance only old score: row=%d old credit=%d new credit=%d score=%d",
+				oldRowOrder, oldCreditOrder, newCreditOrder, scoreOrder)
+		}
 	}
 	var publicationRequestsBefore int
 	if err := db.NewRaw(`SELECT count(*) FROM publication_reconciliation_request`).Scan(ctx, &publicationRequestsBefore); err != nil {
@@ -532,6 +639,14 @@ func TestLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	if recordingDuration != 201000 || recordingArtistCredit != "Recording Credit" || trackArtistCredit != "Recording Credit" {
 		t.Fatalf("materialized recording duration/credits = %d/%q/%q", recordingDuration, recordingArtistCredit, trackArtistCredit)
 	}
+	var recordingArtistName string
+	if err := db.NewRaw(`SELECT artist.name FROM recording_artist credit
+		JOIN local_artist artist ON artist.id=credit.artist_id
+		JOIN provider_local_recording binding ON binding.local_recording_id=credit.recording_id
+		WHERE binding.provider_id=? AND binding.provider_recording_id=?`, fixture.provider, recordingID).Scan(ctx, &recordingArtistName); err != nil ||
+		recordingArtistName != "Canonical Recording Artist" {
+		t.Fatalf("recording artist name = %q, err=%v", recordingArtistName, err)
+	}
 	var associated int
 	if err := db.NewRaw(`SELECT count(*) FROM track_source WHERE track_id=(SELECT local_track_id FROM provider_local_track WHERE provider_id=(SELECT id FROM provider WHERE code='local') AND provider_track_id=?) AND media_variant_id IN (SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?)`, created.Tracks[0].ID, fixture.memberA).Scan(ctx, &associated); err != nil || associated == 0 {
 		t.Fatalf("confirmed source association count=%d err=%v", associated, err)
@@ -578,6 +693,15 @@ func TestLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	firstPublication, err := persistence.NewSetupManagerRepository(db).ReadLibraryFirstPublicationContext(ctx, *confirmed.LocalReleaseID, positionID)
 	if err != nil {
 		t.Fatalf("read first-publication context for Local matching result: %v", err)
+	}
+	tags, err := publication.ProjectTags(firstPublication.Tags)
+	wantArtist := "Fixture Artist"
+	if fieldOrder {
+		wantArtist = "New Artist"
+	}
+	if err != nil || len(tags.Tags["ALBUMARTISTS"]) != 1 || tags.Tags["ALBUMARTISTS"][0] != wantArtist ||
+		len(tags.Tags["ALBUMARTIST"]) != 1 || tags.Tags["ALBUMARTIST"][0] != "Local artist credit & " {
+		t.Fatalf("first publication album artist tags = %+v, err=%v", tags.Tags, err)
 	}
 	if len(firstPublication.ProviderGenres) != 1 || firstPublication.ProviderGenres[0].ID != expectedGenreID || firstPublication.ProviderGenres[0].Name != expectedGenreName {
 		t.Fatalf("first-publication Local provider genres = %+v, want saved genre %q without catalog lookup", firstPublication.ProviderGenres, expectedGenreName)

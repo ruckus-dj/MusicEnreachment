@@ -103,6 +103,130 @@ func TestBuildPublicationProviderCanonicalTagPatchUsesDirectRecordingMarkerBefor
 	}
 }
 
+func TestCurrentRepublishProjectionKeepsNestedArtistNamesAndCreditsSeparate(t *testing.T) {
+	const recordingKey = "33333333-3333-4333-8333-333333333333"
+	const artistKey = "44444444-4444-4444-8444-444444444444"
+	context := publicationTagProjectionFixture()
+	context.Release.Fields = json.RawMessage(`{"artist-credit":[{"name":"Album alias","joinphrase":" & ","artist":{"id":"` + artistKey + `","name":"Nested Artist"}}]}`)
+	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"artist-credit": {}}
+	context.Position.RecordingProviderKey = recordingKey
+	context.RecordingBound = true
+	context.Recording = &MatchingProjectionEntity{
+		Kind: "recording", ProviderKey: recordingKey,
+		Fields:        json.RawMessage(`{"artist-credit":[{"name":"Track alias","joinphrase":" feat. ","artist":{"id":"` + artistKey + `","name":"Nested Artist"}}]}`),
+		FieldEvidence: json.RawMessage(`{"artist-credit":{},"__direct_recording_lookup":{}}`),
+	}
+	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string][]string{
+		"ARTISTS": {"Nested Artist"}, "ALBUMARTISTS": {"Nested Artist"},
+		"ARTIST": {"Track alias feat. "}, "ALBUMARTIST": {"Album alias & "},
+	} {
+		if !reflect.DeepEqual(patch[key], want) {
+			t.Errorf("%s = %q, want %q", key, patch[key], want)
+		}
+	}
+}
+
+func TestCurrentRepublishFallsBackToArtistNameForMissingCreditLabel(t *testing.T) {
+	const artist = "44444444-4444-4444-8444-444444444444"
+	context := publicationTagProjectionFixture()
+	context.Release.Fields = json.RawMessage(`{"artist-credit":[{"artist":{"id":"` + artist + `","name":"Nested Artist"}}]}`)
+	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"artist-credit": {}}
+	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+	if err != nil || !reflect.DeepEqual(patch["ALBUMARTIST"], []string{"Nested Artist"}) {
+		t.Fatalf("album credit patch = %v, err=%v", patch, err)
+	}
+}
+
+func TestCurrentRepublishCreditReplacementRequiresCompleteResolvableList(t *testing.T) {
+	const artist = "44444444-4444-4444-8444-444444444444"
+	const recording = "33333333-3333-4333-8333-333333333333"
+	for _, test := range []struct {
+		name     string
+		value    string
+		evidence bool
+		clears   bool
+	}{
+		{name: "absent", value: `{}`},
+		{name: "explicit empty", value: `{"artist-credit":[]}`, evidence: true, clears: true},
+		{name: "unresolved name", value: `{"artist-credit":[{"artist":{"id":"` + artist + `"}}]}`, evidence: true},
+		{name: "unresolved identity", value: `{"artist-credit":[{"name":"Alias"}]}`, evidence: true},
+		{name: "invalid identity", value: `{"artist-credit":[{"name":"Alias","artist":{"id":"not-a-mbid"}}]}`, evidence: true},
+		{name: "partial missing name", value: `{"artist-credit":[{"name":"Good","artist":{"id":"` + artist + `"}},{"artist":{"id":"55555555-5555-4555-8555-555555555555"}}]}`, evidence: true},
+		{name: "partial missing identity", value: `{"artist-credit":[{"name":"Good","artist":{"id":"` + artist + `"}},{"name":"No identity"}]}`, evidence: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			context := publicationTagProjectionFixture()
+			context.Release.Fields = json.RawMessage(test.value)
+			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{}
+			if test.evidence {
+				context.Release.FieldEvidence["artist-credit"] = ProviderFieldEvidence{}
+			}
+			context.Position.RecordingProviderKey = recording
+			context.RecordingBound = true
+			context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: recording, Fields: json.RawMessage(test.value),
+				FieldEvidence: json.RawMessage(`{"artist-credit":{},"__direct_recording_lookup":{}}`)}
+			patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+			if err != nil {
+				t.Fatal(err)
+			}
+			current := map[string][]string{"ARTIST": {"Current"}, "ARTISTS": {"Current Artist"},
+				"ALBUMARTIST": {"Current album"}, "ALBUMARTISTS": {"Current Album Artist"}}
+			updated, err := publication.ApplyProviderTagPatch(current, patch, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"ARTIST", "ARTISTS", "ALBUMARTIST", "ALBUMARTISTS"} {
+				got, exists := patch[key]
+				if exists != test.clears || (exists && len(got) != 0) {
+					t.Errorf("%s = %v, present=%v; want clear=%v", key, got, exists, test.clears)
+				}
+				if test.clears && len(updated[key]) != 0 || !test.clears && !reflect.DeepEqual(updated[key], current[key]) {
+					t.Errorf("CURRENT %s = %v after patch", key, updated[key])
+				}
+			}
+		})
+	}
+}
+
+func TestCurrentRepublishPositionCreditDoesNotReplaceWithPartialEvidence(t *testing.T) {
+	const recording = "33333333-3333-4333-8333-333333333333"
+	const artist = "44444444-4444-4444-8444-444444444444"
+	for _, test := range []struct {
+		name     string
+		position string
+		direct   bool
+	}{
+		{name: "track credit blocks recording fallback", position: `"artist-credit":[{"name":"Unresolved"}]`, direct: true},
+		{name: "embedded recording credit", position: `"recording":{"artist-credit":[{"name":"Good","artist":{"id":"` + artist + `"}},{"name":"Unresolved"}]}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			context := publicationTagProjectionFixture()
+			context.Release.Fields = json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"` + recording + `",` + test.position + `}]}`)
+			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"normalized_tracks": {}}
+			context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 0, 0, recording
+			context.RecordingBound = true
+			if test.direct {
+				context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: recording,
+					Fields:        json.RawMessage(`{"artist-credit":[{"name":"Fallback","artist":{"id":"` + artist + `"}}]}`),
+					FieldEvidence: json.RawMessage(`{"artist-credit":{},"__direct_recording_lookup":{}}`)}
+			}
+			patch, err := BuildPublicationProviderCanonicalTagPatch(context)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"ARTIST", "ARTISTS", "MUSICBRAINZ_ARTISTID"} {
+				if value, present := patch[key]; present {
+					t.Errorf("incomplete position evidence produced %s=%v", key, value)
+				}
+			}
+		})
+	}
+}
+
 func TestBuildPublicationProviderCanonicalTagPatchKeepsLegacyUnmarkedRecordingFallback(t *testing.T) {
 	const recordingKey = "33333333-3333-4333-8333-333333333333"
 	const artistKey = "44444444-4444-4444-8444-444444444444"
@@ -536,8 +660,8 @@ func TestBuildPublicationProviderCanonicalTagPatchFansOutAcceptedCredits(t *test
 	context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 1, 2, "recording-key"
 	context.RecordingBound = true
 	context.ArtistEntities = []MatchingProjectionEntity{
-		{Kind: "artist", ProviderKey: "11111111-1111-4111-8111-111111111111", Name: "not-fields-name", Fields: json.RawMessage(`{"name":"Canonical Album Artist"}`), FieldEvidence: json.RawMessage(`{"name":{}}`)},
-		{Kind: "artist", ProviderKey: "22222222-2222-4222-8222-222222222222", Name: "not-fields-name", Fields: json.RawMessage(`{"name":"Canonical Track Artist"}`), FieldEvidence: json.RawMessage(`{"name":{}}`)},
+		{Kind: "artist", ProviderKey: "11111111-1111-4111-8111-111111111111", Name: "not-fields-name", Complete: true, Fields: json.RawMessage(`{"name":"Canonical Album Artist"}`), FieldEvidence: json.RawMessage(`{"name":{}}`)},
+		{Kind: "artist", ProviderKey: "22222222-2222-4222-8222-222222222222", Name: "not-fields-name", Complete: true, Fields: json.RawMessage(`{"name":"Canonical Track Artist"}`), FieldEvidence: json.RawMessage(`{"name":{}}`)},
 	}
 
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)

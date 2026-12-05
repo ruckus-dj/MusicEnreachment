@@ -1086,6 +1086,7 @@ type acceptedArtistCredit struct {
 	Position    int    `bun:"position"`
 	ProviderKey string `bun:"provider_key"`
 	Name        string `bun:"name"`
+	ArtistName  string `bun:"artist_name"`
 	JoinPhrase  string `bun:"join_phrase"`
 	Authority   int    `bun:"authority"`
 	FetchOrder  int64  `bun:"fetch_order"`
@@ -1120,7 +1121,7 @@ func reactivateProviderArtistKeys(ctx context.Context, tx bun.IDB, providerID uu
 
 func acceptedReleaseArtistCredits(ctx context.Context, tx bun.Tx, providerID, sourceID, releaseID uuid.UUID) ([]acceptedArtistCredit, error) {
 	var credits []acceptedArtistCredit
-	err := tx.NewRaw(`SELECT c.position, a.provider_key, c.name, c.name_join_phrase AS join_phrase, c.authority, c.fetch_order, 'release' AS source_kind, r.provider_key AS source_key, 'artist-credit' AS source_field
+	err := tx.NewRaw(`SELECT c.position, a.provider_key, c.name, COALESCE(e.fields->'artist-credit'->c.position->'artist'->>'name','') AS artist_name, c.name_join_phrase AS join_phrase, c.authority, c.fetch_order, 'release' AS source_kind, r.provider_key AS source_key, 'artist-credit' AS source_field
 		FROM provider_source_release_artist_credit c
 		JOIN provider_artist a ON a.provider_id=c.provider_id AND a.id=c.artist_id
 		JOIN provider_release r ON r.provider_id=c.provider_id AND r.id=c.release_id
@@ -1175,13 +1176,14 @@ func acceptedRecordingArtistCredits(ctx context.Context, tx bun.IDB, providerID,
 			return nil, fmt.Errorf("apply matching evaluation: decode accepted recording artist credit: %w", err)
 		}
 		var artist struct {
-			ID string `json:"id"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
 		}
 		if len(credit.Artist) == 0 || json.Unmarshal(credit.Artist, &artist) != nil || artist.ID == "" {
 			continue
 		}
 		credits = append(credits, acceptedArtistCredit{
-			Position: position, ProviderKey: strings.ToLower(artist.ID), Name: credit.Name, JoinPhrase: credit.JoinPhrase,
+			Position: position, ProviderKey: strings.ToLower(artist.ID), Name: credit.Name, ArtistName: artist.Name, JoinPhrase: credit.JoinPhrase,
 			Authority: creditEvidence.Authority, FetchOrder: creditEvidence.FetchOrder,
 			SourceKind: "recording", SourceKey: recordingKey, SourceField: "artist-credit",
 		})
@@ -1193,7 +1195,7 @@ func acceptedCreditsFromFrozen(credits []FrozenArtistCredit, sourceKind, sourceK
 	result := make([]acceptedArtistCredit, 0, len(credits))
 	for _, credit := range credits {
 		result = append(result, acceptedArtistCredit{
-			Position: credit.Position, ProviderKey: strings.ToLower(credit.ArtistProviderKey), Name: credit.Name,
+			Position: credit.Position, ProviderKey: strings.ToLower(credit.ArtistProviderKey), Name: credit.Name, ArtistName: credit.ArtistName,
 			JoinPhrase: credit.JoinPhrase, Authority: evidence.Authority, FetchOrder: evidence.FetchOrder,
 			SourceKind: sourceKind, SourceKey: sourceKey, SourceField: sourceField,
 		})
@@ -1340,7 +1342,7 @@ func materializeArtistCredits(ctx context.Context, tx bun.Tx, providerID, source
 		var acceptedName string
 		var artistFields, artistEvidence string
 		err := tx.NewRaw(`SELECT name, fields, field_evidence FROM provider_source_entity
-			WHERE provider_source_id=? AND provider_id=? AND entity_kind='artist' AND provider_key=?`, sourceID, providerID, credit.ProviderKey).Scan(ctx, &acceptedName, &artistFields, &artistEvidence)
+			WHERE provider_source_id=? AND provider_id=? AND entity_kind='artist' AND provider_key=? AND complete=true`, sourceID, providerID, credit.ProviderKey).Scan(ctx, &acceptedName, &artistFields, &artistEvidence)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("apply matching evaluation: read accepted artist projection: %w", err)
 		}
@@ -1354,12 +1356,15 @@ func materializeArtistCredits(ctx context.Context, tx bun.Tx, providerID, source
 		nameEvidence, hasNameEvidence := fieldEvidence["name"]
 		nameUsable := strings.TrimSpace(acceptedName) != "" && hasNameEvidence
 		if !nameUsable {
-			acceptedName = credit.Name
+			acceptedName = credit.ArtistName
+			if strings.TrimSpace(acceptedName) == "" {
+				acceptedName = credit.Name
+			}
 		}
 		var artistID uuid.UUID
 		err = tx.NewRaw(`SELECT local_artist_id FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=? FOR UPDATE`, providerID, providerArtistID).Scan(ctx, &artistID)
 		if errors.Is(err, sql.ErrNoRows) {
-			if acceptedName == "" {
+			if strings.TrimSpace(acceptedName) == "" {
 				continue
 			}
 			artistID = uuid.New()

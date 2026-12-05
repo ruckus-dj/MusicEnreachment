@@ -350,7 +350,8 @@ func decodeFrozenCredits(raw json.RawMessage) ([]FrozenArtistCredit, bool, error
 		Name       string `json:"name"`
 		JoinPhrase string `json:"joinphrase"`
 		Artist     struct {
-			ID string `json:"id"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
 		} `json:"artist"`
 	}
 	if err := json.Unmarshal(raw, &values); err != nil {
@@ -361,7 +362,7 @@ func decodeFrozenCredits(raw json.RawMessage) ([]FrozenArtistCredit, bool, error
 		if item.Artist.ID == "" {
 			continue
 		}
-		credits = append(credits, FrozenArtistCredit{Position: position, ArtistProviderKey: strings.ToLower(item.Artist.ID), Name: item.Name, JoinPhrase: item.JoinPhrase})
+		credits = append(credits, FrozenArtistCredit{Position: position, ArtistProviderKey: strings.ToLower(item.Artist.ID), Name: item.Name, ArtistName: item.Artist.Name, JoinPhrase: item.JoinPhrase})
 	}
 	// A list containing only unresolved/non-artist credits is not an explicit
 	// empty list and must not clear another source's or CURRENT's credits.
@@ -394,9 +395,11 @@ func decodeEvidence(raw json.RawMessage) map[string]ProviderFieldEvidence {
 }
 
 func applyFrozenArtistName(entities []MatchingProjectionEntity, credit *FrozenArtistCredit) {
-	credit.ArtistName = credit.Name
+	if strings.TrimSpace(credit.ArtistName) == "" {
+		credit.ArtistName = credit.Name
+	}
 	entity, ok := findProjectionEntity(entities, "artist", credit.ArtistProviderKey)
-	if !ok || entity == nil {
+	if !ok || entity == nil || !entity.Complete {
 		return
 	}
 	fields, _ := decodeFrozenObject(entity.Fields)
@@ -520,27 +523,4 @@ func acceptedNormalizedTrackTitle(raw json.RawMessage, medium, position int, rec
 		}
 	}
 	return "", false
-}
-func acceptedNormalizedTrackCredits(raw json.RawMessage, medium, position int, recordingKey string, release *MatchingRelease) ([]FrozenArtistCredit, bool, error) {
-	var tracks []struct {
-		Medium               int              `json:"medium"`
-		Position             int              `json:"position"`
-		RecordingProviderKey string           `json:"recording_provider_key"`
-		ArtistCredit         *json.RawMessage `json:"artist-credit"`
-	}
-	if len(raw) == 0 {
-		return nil, false, nil
-	}
-	if err := json.Unmarshal(raw, &tracks); err != nil {
-		return nil, false, err
-	}
-	for _, track := range tracks {
-		if track.Medium == medium && track.Position == position && strings.EqualFold(track.RecordingProviderKey, recordingKey) {
-			if track.ArtistCredit == nil {
-				return nil, false, nil
-			}
-			return decodeFrozenCredits(*track.ArtistCredit)
-		}
-	}
-	return nil, false, nil
 }

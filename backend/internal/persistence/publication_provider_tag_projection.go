@@ -142,19 +142,27 @@ func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 		}
 	}
 	if hasProviderFieldEvidence(context.Release.FieldEvidence, "artist-credit") {
-		credits, present, decodeErr := decodeFrozenCredits(releaseFields["artist-credit"])
+		credits, present, usable, decodeErr := decodePublicationCredits(releaseFields["artist-credit"])
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		values.ReleaseCreditsPresent = present
-		values.ReleaseCredits, err = canonicalCredits(credits, context.ArtistEntities, context.ArtistFacts)
-		if err != nil {
-			return nil, err
+		if usable {
+			values.ReleaseCreditsPresent = present
+			values.ReleaseCredits, err = canonicalCredits(credits, context.ArtistEntities, context.ArtistFacts)
+			if err != nil {
+				return nil, err
+			}
+			if len(values.ReleaseCredits) != len(credits) {
+				values.ReleaseCreditsPresent, values.ReleaseCredits = false, nil
+			}
 		}
 	} else if hasProviderFieldEvidence(context.Release.FieldEvidence, "__credits") && len(context.Release.Credits) != 0 {
 		values.ReleaseCredits, err = canonicalRelationalCredits(context.Release.Credits, context.ArtistEntities, context.ArtistFacts)
 		if err != nil {
 			return nil, err
+		}
+		if len(values.ReleaseCredits) != len(context.Release.Credits) {
+			values.ReleaseCredits = nil
 		}
 	}
 
@@ -181,10 +189,15 @@ func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 	positionCreditsAccepted := false
 	if positionRecording.creditsPresent {
 		positionCreditsAccepted = true
-		values.PositionCreditsPresent = true
-		values.PositionCredits, err = canonicalCredits(positionRecording.credits, context.ArtistEntities, context.ArtistFacts)
-		if err != nil {
-			return nil, err
+		if positionRecording.creditsUsable {
+			values.PositionCreditsPresent = true
+			values.PositionCredits, err = canonicalCredits(positionRecording.credits, context.ArtistEntities, context.ArtistFacts)
+			if err != nil {
+				return nil, err
+			}
+			if len(values.PositionCredits) != len(positionRecording.credits) {
+				values.PositionCreditsPresent, values.PositionCredits = false, nil
+			}
 		}
 	}
 	if !positionCreditsAccepted {
@@ -193,20 +206,30 @@ func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
-			credits, present, decodeErr := decodeFrozenCredits(fields["artist-credit"])
+			credits, present, usable, decodeErr := decodePublicationCredits(fields["artist-credit"])
 			if decodeErr != nil {
 				return nil, decodeErr
 			}
-			values.PositionCreditsPresent = present
-			values.PositionCredits, err = canonicalCredits(credits, context.ArtistEntities, context.ArtistFacts)
-			if err != nil {
-				return nil, err
+			if usable {
+				values.PositionCreditsPresent = present
+				values.PositionCredits, err = canonicalCredits(credits, context.ArtistEntities, context.ArtistFacts)
+				if err != nil {
+					return nil, err
+				}
+				if len(values.PositionCredits) != len(credits) {
+					values.PositionCreditsPresent, values.PositionCredits = false, nil
+				}
 			}
 		} else if positionRecording.modern && positionRecording.embeddedCreditsPresent {
-			values.PositionCreditsPresent = true
-			values.PositionCredits, err = canonicalCredits(positionRecording.embeddedCredits, context.ArtistEntities, context.ArtistFacts)
-			if err != nil {
-				return nil, err
+			if positionRecording.embeddedCreditsUsable {
+				values.PositionCreditsPresent = true
+				values.PositionCredits, err = canonicalCredits(positionRecording.embeddedCredits, context.ArtistEntities, context.ArtistFacts)
+				if err != nil {
+					return nil, err
+				}
+				if len(values.PositionCredits) != len(positionRecording.embeddedCredits) {
+					values.PositionCreditsPresent, values.PositionCredits = false, nil
+				}
 			}
 		}
 	}
@@ -243,12 +266,14 @@ type publicationPositionRecording struct {
 	title                  string
 	credits                []FrozenArtistCredit
 	creditsPresent         bool
+	creditsUsable          bool
 	modern                 bool
 	direct                 bool
 	identity               bool
 	embeddedTitle          string
 	embeddedCredits        []FrozenArtistCredit
 	embeddedCreditsPresent bool
+	embeddedCreditsUsable  bool
 }
 
 // resolvePublicationPositionRecording mirrors applyMatchingTrackProjections for
@@ -265,23 +290,26 @@ func resolvePublicationPositionRecording(context PublicationProviderTagContext, 
 	}
 	if normalized {
 		result.title, _ = acceptedNormalizedTrackTitle(releaseFields["normalized_tracks"], context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey)
-		credits, creditsPresent, err := acceptedNormalizedTrackCredits(releaseFields["normalized_tracks"], context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey, &context.Release)
-		if err != nil {
-			return result, err
-		}
-		result.credits, result.creditsPresent = credits, creditsPresent
 		normalized, normalizedPresent := acceptedNormalizedTrackRecord(releaseFields["normalized_tracks"], context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey)
+		if normalizedPresent && normalized.ArtistCredit != nil {
+			var err error
+			result.credits, result.creditsPresent, result.creditsUsable, err = decodePublicationCredits(*normalized.ArtistCredit)
+			if err != nil {
+				return result, err
+			}
+		}
 		result.modern = normalizedPresent && matchingHasEmbeddedRecording(normalized.Recording)
 		if result.modern {
 			if fields, ok := decodeFrozenRecordingObject(normalized.Recording); ok {
 				result.embeddedTitle = jsonString(fields["title"])
-				credits, present, decodeErr := decodeFrozenCredits(fields["artist-credit"])
+				credits, present, usable, decodeErr := decodePublicationCredits(fields["artist-credit"])
 				if decodeErr != nil {
 					return result, decodeErr
 				}
 				if present {
 					result.embeddedCredits = credits
 					result.embeddedCreditsPresent = true
+					result.embeddedCreditsUsable = usable
 				}
 			}
 		}
@@ -291,6 +319,23 @@ func resolvePublicationPositionRecording(context PublicationProviderTagContext, 
 		(!result.modern || matchingDirectRecordingMarker(context.Recording.FieldEvidence))
 	result.identity = result.direct && strings.EqualFold(context.Recording.ProviderKey, context.Position.RecordingProviderKey)
 	return result, nil
+}
+
+// decodePublicationCredits rejects incomplete lists for tag replacement while
+// distinguishing an explicitly empty list from an absent or unresolved one.
+func decodePublicationCredits(raw json.RawMessage) ([]FrozenArtistCredit, bool, bool, error) {
+	if len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
+		return nil, false, false, nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, false, false, err
+	}
+	credits, _, err := decodeFrozenCredits(raw)
+	if err != nil {
+		return nil, false, false, err
+	}
+	return credits, true, len(credits) == len(entries), nil
 }
 
 // BuildPublicationProviderCanonicalTagProjection also returns the notices
@@ -615,11 +660,14 @@ func canonicalRelationalCredits(source []MatchingReleaseCredit, artists []Matchi
 func canonicalCredits(source []FrozenArtistCredit, artists []MatchingProjectionEntity, facts []PublicationProviderTagArtist) ([]librarymetadata.ArtistCredit, error) {
 	credits := make([]librarymetadata.ArtistCredit, 0, len(source))
 	for _, credit := range source {
-		artistName := credit.Name
+		artistName := credit.ArtistName
+		if strings.TrimSpace(artistName) == "" {
+			artistName = credit.Name
+		}
 		localArtist, locallyBound := publicationTagArtistFact(facts, credit.ArtistProviderKey)
 		if locallyBound {
 			artistName = localArtist.Name
-		} else if entity, ok := findProjectionEntity(artists, "artist", credit.ArtistProviderKey); ok && entity != nil {
+		} else if entity, ok := findProjectionEntity(artists, "artist", credit.ArtistProviderKey); ok && entity != nil && entity.Complete {
 			fields, err := decodeFrozenObject(entity.Fields)
 			if err == nil && hasProviderFieldEvidence(decodeEvidence(entity.FieldEvidence), "name") {
 				if canonical := jsonString(fields["name"]); strings.TrimSpace(canonical) != "" {
@@ -630,12 +678,11 @@ func canonicalCredits(source []FrozenArtistCredit, artists []MatchingProjectionE
 		if strings.TrimSpace(artistName) == "" {
 			continue
 		}
-		mbid, err := uuid.Parse(credit.ArtistProviderKey)
-		var artistMBID *string
-		if err == nil {
-			parsed := mbid.String()
-			artistMBID = &parsed
+		parsed, ok := canonicalProviderMBID(credit.ArtistProviderKey)
+		if !ok {
+			continue
 		}
+		artistMBID := &parsed
 		disambiguation, localDisambiguationPresent, decodeErr := localArtistDisambiguation(facts, credit.ArtistProviderKey)
 		if decodeErr != nil {
 			return nil, decodeErr
@@ -656,8 +703,12 @@ func canonicalCredits(source []FrozenArtistCredit, artists []MatchingProjectionE
 				disambiguation = providerDisambiguation
 			}
 		}
+		creditName := credit.Name
+		if strings.TrimSpace(creditName) == "" {
+			creditName = artistName
+		}
 		credits = append(credits, librarymetadata.ArtistCredit{
-			ArtistName: artistName, CreditName: credit.Name, JoinPhrase: credit.JoinPhrase, MBID: artistMBID,
+			ArtistName: artistName, CreditName: creditName, JoinPhrase: credit.JoinPhrase, MBID: artistMBID,
 			SortName: localArtistSortName(facts, credit.ArtistProviderKey), Disambiguation: disambiguation,
 		})
 	}

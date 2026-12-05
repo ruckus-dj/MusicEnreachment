@@ -598,12 +598,19 @@ func materializeMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, par
 		var method string
 		err := tx.NewRaw(`SELECT local_artist_id,method FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=? FOR UPDATE`, credit.ProviderID, credit.ProviderArtistID).Scan(ctx, &artistID, &method)
 		if errors.Is(err, sql.ErrNoRows) {
+			name := credit.ArtistName
+			if strings.TrimSpace(name) == "" {
+				name = credit.Name
+			}
+			if strings.TrimSpace(name) == "" {
+				return errors.New("local matching artist has no usable name")
+			}
 			artistID = uuid.New()
 			metadata, err := encodeMatchedArtistMetadata(nil, credit.SortName, "sort_name", credit.ProviderArtistID.String())
 			if err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES(?,?,?::jsonb)`, artistID, credit.ArtistName, string(metadata)).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`INSERT INTO local_artist(id,name,metadata) VALUES(?,?,?::jsonb)`, artistID, name, string(metadata)).Exec(ctx); err != nil {
 				return err
 			}
 			if _, err := tx.NewRaw(`INSERT INTO provider_local_artist(provider_id,provider_artist_id,local_artist_id,method,policy_version) VALUES(?,?,?,?,?)`, credit.ProviderID, credit.ProviderArtistID, artistID, authority.method, authority.policyVersion).Exec(ctx); err != nil {

@@ -123,9 +123,8 @@ func NormalizeMusicBrainzReleaseLookup(result musicbrainz.LookupResult) (persist
 	return graph, nil
 }
 
-// NormalizeMusicBrainzRecordingLookup stores the directly observed recording
-// and its release summaries as partial evidence only. The direct observation is
-// the only one allowed to publish the provider-wide recording identity details.
+// NormalizeMusicBrainzRecordingLookup stores the directly observed recording.
+// Embedded releases contribute identities, not release cards.
 func NormalizeMusicBrainzRecordingLookup(result musicbrainz.LookupResult) (persistence.ProviderGraph, error) {
 	var graph persistence.ProviderGraph
 	if err := normalizeRecording(result.Entity.Raw, &graph, 3, true); err != nil {
@@ -142,9 +141,18 @@ func NormalizeMusicBrainzRecordingLookup(result musicbrainz.LookupResult) (persi
 		}
 	}
 	for _, release := range releases {
-		if err := normalizeRelease(release, &graph, false, false, 1); err != nil {
-			return persistence.ProviderGraph{}, err
+		var summary map[string]json.RawMessage
+		if err := json.Unmarshal(release, &summary); err != nil {
+			return persistence.ProviderGraph{}, fmt.Errorf("decode MusicBrainz release: %w", err)
 		}
+		id := stringField(summary, "id")
+		if !validMBIDString(id) {
+			return persistence.ProviderGraph{}, fmt.Errorf("MusicBrainz release is missing a valid id")
+		}
+		key := strings.ToLower(id)
+		graph.Releases = appendUniqueRelease(graph.Releases, persistence.ProviderRelease{
+			ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+key)), ProviderKey: key,
+		})
 	}
 	return graph, nil
 }
@@ -165,7 +173,7 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 	if err := appendSourceEntity(graph, "release", id, title, raw, authority, complete); err != nil {
 		return err
 	}
-	if err := normalizeCredits(id, raw["artist-credit"], graph, authority); err != nil {
+	if err := normalizeCredits(id, raw["artist-credit"], graph); err != nil {
 		return err
 	}
 	if !withTracks {
@@ -230,7 +238,7 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 			if value, present := trackRaw["artist-credit"]; present {
 				copy := cloneJSON(value)
 				trackArtistCredit = &copy
-				if err := normalizeArtistEvidence(value, graph, authority); err != nil {
+				if err := appendArtistIdentities(value, graph); err != nil {
 					return err
 				}
 			}
@@ -327,9 +335,6 @@ func normalizeRecording(data json.RawMessage, graph *persistence.ProviderGraph, 
 		}
 	}
 	graph.Recordings = appendUniqueRecording(graph.Recordings, recording)
-	if direct {
-		return normalizeArtistEvidence(raw["artist-credit"], graph, authority)
-	}
 	return appendArtistIdentities(raw["artist-credit"], graph)
 }
 
@@ -398,7 +403,7 @@ func fieldEvidenceWins(previous persistence.ProviderFieldEvidence, authority int
 	return authority >= previous.Authority
 }
 
-func normalizeCredits(releaseID string, rawCredits json.RawMessage, graph *persistence.ProviderGraph, authority int) error {
+func normalizeCredits(releaseID string, rawCredits json.RawMessage, graph *persistence.ProviderGraph) error {
 	if len(rawCredits) == 0 || string(rawCredits) == "null" {
 		return nil
 	}
@@ -417,20 +422,19 @@ func normalizeCredits(releaseID string, rawCredits json.RawMessage, graph *persi
 		}
 		id := stringField(artist, "id")
 		name := stringField(artist, "name")
-		if !validMBIDString(id) || name == "" {
+		if !validMBIDString(id) {
 			continue
 		}
 		artistKey := strings.ToLower(id)
 		artistID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+artistKey))
-		graph.Artists = appendUniqueArtist(graph.Artists, persistence.ProviderArtist{
-			ID: artistID, ProviderKey: artistKey, Name: name, RawSource: cloneJSON(credit["artist"]),
-		})
-		if err := appendSourceEntity(graph, "artist", id, name, artist, authority, false); err != nil {
-			return err
+		graph.Artists = appendUniqueArtist(graph.Artists, persistence.ProviderArtist{ID: artistID, ProviderKey: artistKey})
+		creditName := stringField(credit, "name")
+		if creditName == "" {
+			creditName = name
 		}
 		normalizedCredit := persistence.ProviderReleaseArtistCredit{
 			ReleaseID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+strings.ToLower(releaseID))),
-			Position:  position, ArtistID: artistID, Name: stringField(credit, "name"), NameJoinPhrase: stringField(credit, "joinphrase"),
+			Position:  position, ArtistID: artistID, Name: creditName, NameJoinPhrase: stringField(credit, "joinphrase"),
 		}
 		foundCredit := false
 		for index := range graph.Credits {
@@ -447,45 +451,8 @@ func normalizeCredits(releaseID string, rawCredits json.RawMessage, graph *persi
 	return nil
 }
 
-// normalizeArtistEvidence projects an explicit release, track, or direct
-// recording artist credit as accepted artist evidence.
-func normalizeArtistEvidence(rawCredits json.RawMessage, graph *persistence.ProviderGraph, authority int) error {
-	if len(rawCredits) == 0 || string(rawCredits) == "null" {
-		return nil
-	}
-	var credits []json.RawMessage
-	if err := json.Unmarshal(rawCredits, &credits); err != nil {
-		return fmt.Errorf("decode MusicBrainz artist credits: %w", err)
-	}
-	for _, item := range credits {
-		var credit map[string]json.RawMessage
-		if err := json.Unmarshal(item, &credit); err != nil {
-			return fmt.Errorf("decode MusicBrainz artist credit: %w", err)
-		}
-		var artist map[string]json.RawMessage
-		if len(credit["artist"]) == 0 || json.Unmarshal(credit["artist"], &artist) != nil {
-			continue
-		}
-		id, name := stringField(artist, "id"), stringField(artist, "name")
-		if !validMBIDString(id) || name == "" {
-			continue
-		}
-		artistKey := strings.ToLower(id)
-		artistID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+artistKey))
-		graph.Artists = appendUniqueArtist(graph.Artists, persistence.ProviderArtist{
-			ID: artistID, ProviderKey: artistKey, Name: name, RawSource: cloneJSON(credit["artist"]),
-		})
-		if err := appendSourceEntity(graph, "artist", id, name, artist, authority, false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// appendArtistIdentities keeps recording-credit-derived artist identities
-// without projecting partial nested artist objects into the accepted artist
-// source entity. Search hits and release-embedded recordings use it because
-// only a direct observation may publish provider-wide details.
+// appendArtistIdentities keeps credit-derived artist identities without
+// projecting partial nested artist objects into the accepted artist card.
 func appendArtistIdentities(rawCredits json.RawMessage, graph *persistence.ProviderGraph) error {
 	if len(rawCredits) == 0 || string(rawCredits) == "null" {
 		return nil
@@ -503,8 +470,8 @@ func appendArtistIdentities(rawCredits json.RawMessage, graph *persistence.Provi
 		if len(credit["artist"]) == 0 || json.Unmarshal(credit["artist"], &artist) != nil {
 			continue
 		}
-		id, name := stringField(artist, "id"), stringField(artist, "name")
-		if !validMBIDString(id) || name == "" {
+		id := stringField(artist, "id")
+		if !validMBIDString(id) {
 			continue
 		}
 		artistKey := strings.ToLower(id)
@@ -513,7 +480,7 @@ func appendArtistIdentities(rawCredits json.RawMessage, graph *persistence.Provi
 		// accepted artist projection and raw source.
 		graph.Artists = appendUniqueArtist(graph.Artists, persistence.ProviderArtist{
 			ID:          uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+artistKey)),
-			ProviderKey: artistKey, Name: name,
+			ProviderKey: artistKey,
 		})
 	}
 	return nil

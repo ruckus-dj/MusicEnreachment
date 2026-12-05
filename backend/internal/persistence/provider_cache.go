@@ -1114,6 +1114,8 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		}
 	}
 	providerID := ticket.ProviderID
+	searchOrBrowse := strings.Contains(ticket.CacheKey, "-search:") ||
+		strings.HasPrefix(ticket.CacheKey, "artist-release-browse:")
 	artistIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Artists))
 	releaseIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Releases))
 	recordingIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Recordings))
@@ -1125,8 +1127,8 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 	}
 	for index := range graph.Artists {
 		artist := &graph.Artists[index]
-		if artist.ID == uuid.Nil || artist.ProviderKey == "" || artist.Name == "" {
-			return fmt.Errorf("artist id, provider key, and name are required")
+		if artist.ID == uuid.Nil || artist.ProviderKey == "" {
+			return fmt.Errorf("artist id and provider key are required")
 		}
 		metadata, err := providerJSON(artist.Metadata, true)
 		if err != nil {
@@ -1136,13 +1138,19 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if err != nil {
 			return fmt.Errorf("artist source: %w", err)
 		}
+		insertName, insertMetadata, insertRaw := artist.Name, metadata, raw
+		if searchOrBrowse {
+			insertName, insertMetadata, insertRaw = "", "{}", "{}"
+		}
 		if _, err := tx.NewRaw(`INSERT INTO provider_artist(id, provider_id, provider_key, name, metadata, raw_source)
 			VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb)
 			ON CONFLICT (provider_id, provider_key) DO UPDATE SET
-			name=COALESCE(NULLIF(provider_artist.name, ''), EXCLUDED.name),
+			name=CASE WHEN ? THEN EXCLUDED.name ELSE provider_artist.name END,
 			metadata=CASE WHEN ? THEN EXCLUDED.metadata ELSE provider_artist.metadata END,
 			raw_source=CASE WHEN ? THEN EXCLUDED.raw_source ELSE provider_artist.raw_source END, updated_at=now()`,
-			artist.ID, providerID, artist.ProviderKey, artist.Name, metadata, raw, len(artist.Metadata) > 0, len(artist.RawSource) > 0).Exec(ctx); err != nil {
+			artist.ID, providerID, artist.ProviderKey, insertName, insertMetadata, insertRaw,
+			strings.HasPrefix(ticket.CacheKey, "artist-lookup:"),
+			!searchOrBrowse && len(artist.Metadata) > 0, !searchOrBrowse && len(artist.RawSource) > 0).Exec(ctx); err != nil {
 			return err
 		}
 		inputID := artist.ID
@@ -1153,8 +1161,8 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 	}
 	for index := range graph.Releases {
 		release := &graph.Releases[index]
-		if release.ID == uuid.Nil || release.ProviderKey == "" || release.Title == "" {
-			return fmt.Errorf("release id, provider key, and title are required")
+		if release.ID == uuid.Nil || release.ProviderKey == "" {
+			return fmt.Errorf("release id and provider key are required")
 		}
 		metadata, err := providerJSON(release.Metadata, true)
 		if err != nil {
@@ -1164,13 +1172,19 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		if err != nil {
 			return fmt.Errorf("release source: %w", err)
 		}
+		insertTitle, insertMetadata, insertRaw := release.Title, metadata, raw
+		if searchOrBrowse {
+			insertTitle, insertMetadata, insertRaw = "", "{}", "{}"
+		}
 		if _, err := tx.NewRaw(`INSERT INTO provider_release(id, provider_id, provider_key, title, metadata, raw_source)
 			VALUES (?, ?, ?, ?, ?::jsonb, ?::jsonb)
 			ON CONFLICT (provider_id, provider_key) DO UPDATE SET
-			title=COALESCE(NULLIF(provider_release.title, ''), EXCLUDED.title),
+			title=CASE WHEN ? THEN EXCLUDED.title ELSE provider_release.title END,
 			metadata=CASE WHEN ? THEN EXCLUDED.metadata ELSE provider_release.metadata END,
 			raw_source=CASE WHEN ? THEN EXCLUDED.raw_source ELSE provider_release.raw_source END, updated_at=now()`,
-			release.ID, providerID, release.ProviderKey, release.Title, metadata, raw, len(release.Metadata) > 0, len(release.RawSource) > 0).Exec(ctx); err != nil {
+			release.ID, providerID, release.ProviderKey, insertTitle, insertMetadata, insertRaw,
+			strings.HasPrefix(ticket.CacheKey, "release-lookup:"),
+			!searchOrBrowse && len(release.Metadata) > 0, !searchOrBrowse && len(release.RawSource) > 0).Exec(ctx); err != nil {
 			return err
 		}
 		inputID := release.ID

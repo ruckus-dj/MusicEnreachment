@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -36,6 +37,47 @@ func loadMatchingProviderRelease(ctx context.Context, db bun.IDB, id uuid.UUID, 
 	}
 	if err := db.NewRaw(creditQuery, localProviderID, id).Scan(ctx, &release.Artists); err != nil {
 		return nil, err
+	}
+	source, found, err := catalogMusicBrainzSource(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		for i := range release.Artists {
+			credit := &release.Artists[i]
+			if credit.ProviderID != source.ProviderID {
+				continue
+			}
+			var name string
+			err := db.NewRaw(`SELECT candidate.name FROM (
+				SELECT NULLIF(e.name,'') AS name, 0 AS rank,
+					COALESCE((e.field_evidence->'name'->>'fetch_order')::bigint,0) AS field_fetch_order,
+					e.entity_kind,e.provider_key,0::bigint AS position
+				FROM provider_artist a JOIN provider_source_entity e
+				ON e.provider_id=a.provider_id AND e.provider_key=a.provider_key AND e.entity_kind='artist'
+				WHERE a.id=? AND e.provider_source_id=? AND e.complete=true
+				UNION ALL
+				SELECT NULLIF(c.value#>>'{artist,name}',''), 1,
+					COALESCE((e.field_evidence->'artist-credit'->>'fetch_order')::bigint,0),
+					e.entity_kind,e.provider_key,c.position
+				FROM provider_artist a JOIN provider_source_entity e ON e.provider_id=a.provider_id
+				CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(e.fields->'artist-credit')='array'
+					THEN e.fields->'artist-credit' ELSE '[]'::jsonb END) WITH ORDINALITY c(value,position)
+				WHERE a.id=? AND e.provider_source_id=? AND e.entity_kind IN ('release','recording')
+				AND COALESCE((e.field_evidence->'artist-credit'->>'authority')::int,0)>=3
+				AND ((e.entity_kind='release' AND e.complete=true) OR
+					(e.entity_kind='recording' AND jsonb_exists(e.field_evidence,'__direct_recording_lookup')))
+				AND lower(c.value#>>'{artist,id}')=lower(a.provider_key)
+			) candidate WHERE candidate.name IS NOT NULL
+			ORDER BY candidate.rank,candidate.field_fetch_order DESC,candidate.entity_kind,candidate.provider_key,candidate.position LIMIT 1`,
+				credit.ProviderArtistID, source.ID, credit.ProviderArtistID, source.ID).Scan(ctx, &name)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, fmt.Errorf("resolve local matching release artist name: %w", err)
+			}
+			if strings.TrimSpace(name) != "" {
+				credit.ArtistName = name
+			}
+		}
 	}
 	release.Tracks = make([]MatchingLocalTrack, 0)
 	trackQuery := `SELECT track.id AS provider_track_id,track.recording_id,recording.provider_id AS recording_provider_id,track.medium+1 AS medium,track.position+1 AS position,track.displayed_number,
@@ -116,16 +158,24 @@ func loadMatchingProviderRecordingData(ctx context.Context, db bun.IDB, provider
 			credits = make([]MatchingLocalArtist, 0, len(acceptedCredits))
 			for _, acceptedCredit := range acceptedCredits {
 				var credit MatchingLocalArtist
-				artistQuery := `SELECT id,name FROM provider_artist WHERE provider_id=? AND provider_key=?`
+				artistQuery := `SELECT id,COALESCE((SELECT NULLIF(e.name,'') FROM provider_source_entity e
+						WHERE e.provider_source_id=? AND e.provider_id=a.provider_id AND e.entity_kind='artist'
+						AND e.provider_key=a.provider_key AND e.complete=true), '') FROM provider_artist a WHERE provider_id=? AND provider_key=?`
 				if locking {
-					artistQuery += ` FOR SHARE`
+					artistQuery += ` FOR SHARE OF a`
 				}
-				if err := db.NewRaw(artistQuery, providerID, acceptedCredit.ProviderKey).Scan(ctx, &credit.ProviderArtistID, &credit.ArtistName); err != nil {
+				if err := db.NewRaw(artistQuery, sourceID, providerID, acceptedCredit.ProviderKey).Scan(ctx, &credit.ProviderArtistID, &credit.ArtistName); err != nil {
 					return nil, nil, fmt.Errorf("resolve accepted local matching recording artist: %w", err)
 				}
 				credit.Position = acceptedCredit.Position
 				credit.ProviderID = providerID
 				credit.Name = acceptedCredit.Name
+				if strings.TrimSpace(credit.ArtistName) == "" {
+					credit.ArtistName = acceptedCredit.ArtistName
+				}
+				if strings.TrimSpace(credit.ArtistName) == "" {
+					credit.ArtistName = acceptedCredit.Name
+				}
 				credit.JoinPhrase = acceptedCredit.JoinPhrase
 				credits = append(credits, credit)
 			}

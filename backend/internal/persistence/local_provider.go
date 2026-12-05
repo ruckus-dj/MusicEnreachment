@@ -101,13 +101,23 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 		provider = "local"
 	}
 	result := LocalProviderList{Items: []LocalProviderItem{}, Limit: limit, Offset: offset}
-	table, titleExpr := providerCatalogTable(kind)
-	fieldSearch := "name"
-	if kind != "artists" {
-		fieldSearch = "title"
+	source, found, err := catalogMusicBrainzSource(ctx, r.db)
+	if err != nil {
+		return LocalProviderList{}, err
 	}
+	sourceID := uuid.Nil
+	if found {
+		sourceID = source.ID
+	}
+	table, titleExpr := providerCatalogTable(kind)
+	entityKind := strings.TrimSuffix(kind, "s")
+	from := table + ` e JOIN provider p ON p.id=e.provider_id LEFT JOIN LATERAL (
+		SELECT NULLIF(s.name,'') AS name FROM provider_source_entity s
+		WHERE s.provider_source_id=? AND s.provider_id=e.provider_id AND s.provider_key=e.provider_key AND s.entity_kind='` + entityKind + `'
+	) source_card ON true`
+	titleExpr = "CASE WHEN p.code='musicbrainz' THEN COALESCE(source_card.name,'') ELSE e." + titleExpr + " END"
 	pattern := "%" + strings.TrimSpace(query) + "%"
-	where := "(?='all' OR p.code=?) AND (e." + fieldSearch + " ILIKE ? OR e.provider_key ILIKE ?)"
+	where := "(?='all' OR p.code=?) AND (" + titleExpr + " ILIKE ? OR e.provider_key ILIKE ?)"
 	args := []any{provider, provider, pattern, pattern}
 	// Local release search matches every whitespace-separated term across the
 	// title and the release's ordered artist credits, while provider keys keep
@@ -132,7 +142,7 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 		args = []any{provider, provider, pattern}
 		for _, term := range terms {
 			termPattern := "%" + term + "%"
-			matches = append(matches, `(e.title ILIKE ? OR (p.code='local' AND EXISTS (
+			matches = append(matches, `(`+titleExpr+` ILIKE ? OR (p.code='local' AND EXISTS (
 				SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(e.metadata->'credits')='array' THEN e.metadata->'credits' ELSE '[]'::jsonb END) c
 				LEFT JOIN provider_artist a ON a.id::text=(c->>'artist_id')
 				WHERE c->>'credit_name' ILIKE ? OR a.name ILIKE ?)))`)
@@ -140,10 +150,11 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 		}
 		where = "(?='all' OR p.code=?) AND (e.provider_key ILIKE ? OR (" + strings.Join(matches, " AND ") + "))"
 	}
-	if err := r.db.NewRaw("SELECT count(*) FROM "+table+" e JOIN provider p ON p.id=e.provider_id WHERE "+where, args...).Scan(ctx, &result.Total); err != nil {
+	where = "(" + where + ") AND " + titleExpr + " <> ''"
+	if err := r.db.NewRaw("SELECT count(*) FROM "+from+" WHERE "+where, append([]any{sourceID}, args...)...).Scan(ctx, &result.Total); err != nil {
 		return LocalProviderList{}, fmt.Errorf("count local provider catalog: %w", err)
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT e.id,e.provider_id,e.provider_key,e.`+titleExpr+`,e.metadata::text,p.code FROM `+table+` e JOIN provider p ON p.id=e.provider_id WHERE `+where+` ORDER BY e.`+titleExpr+`,e.id LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+	rows, err := r.db.QueryContext(ctx, `SELECT e.id,e.provider_id,e.provider_key,`+titleExpr+`,e.metadata::text,p.code FROM `+from+` WHERE `+where+` ORDER BY `+titleExpr+`,e.id LIMIT ? OFFSET ?`, append(append([]any{sourceID}, args...), limit, offset)...)
 	if err != nil {
 		return LocalProviderList{}, fmt.Errorf("list local provider catalog: %w", err)
 	}

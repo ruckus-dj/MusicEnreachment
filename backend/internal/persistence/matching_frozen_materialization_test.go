@@ -9,6 +9,24 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestFrozenCreditDistinguishesArtistNameFromCredit(t *testing.T) {
+	credits, present, err := decodeFrozenCredits(json.RawMessage(`[{"name":"Edition alias","joinphrase":" & ","artist":{"id":"artist-a","name":"Artist name"}}]`))
+	if err != nil || !present || len(credits) != 1 {
+		t.Fatalf("decode credits: %+v present=%v err=%v", credits, present, err)
+	}
+	applyFrozenArtistName(nil, &credits[0])
+	if credits[0].ArtistName != "Artist name" || credits[0].Name != "Edition alias" || credits[0].JoinPhrase != " & " {
+		t.Fatalf("contextual credit = %+v", credits[0])
+	}
+	applyFrozenArtistName([]MatchingProjectionEntity{{
+		Kind: "artist", ProviderKey: "artist-a", Name: "Direct card", Complete: true,
+		Fields: json.RawMessage(`{}`), FieldEvidence: json.RawMessage(`{"name":{"authority":3,"fetch_order":1}}`),
+	}}, &credits[0])
+	if credits[0].ArtistName != "Direct card" || credits[0].Name != "Edition alias" {
+		t.Fatalf("direct card must not change credited label: %+v", credits[0])
+	}
+}
+
 func TestAcceptedProjectionToMaterializationUsesSelectedReleaseOnly(t *testing.T) {
 	releaseID := uuid.New()
 	trackID := uuid.New()
@@ -19,7 +37,7 @@ func TestAcceptedProjectionToMaterializationUsesSelectedReleaseOnly(t *testing.T
 	other.Tracks = []MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: recordingKey, RecordingTitle: "wrong recording"}}
 	snapshot := ProviderMatchingSnapshot{Releases: []MatchingRelease{selected, other}, ProjectionEntities: []MatchingProjectionEntity{
 		{Kind: "recording", ProviderKey: recordingKey, Name: "recording source", Fields: json.RawMessage(`{"title":"recording fields title"}`), FieldEvidence: json.RawMessage(`{"title":{"authority":2,"fetch_order":8}}`)},
-		{Kind: "artist", ProviderKey: "artist-a", Name: "Canonical artist", Fields: json.RawMessage(`{}`), FieldEvidence: json.RawMessage(`{"name":{"authority":2,"fetch_order":9}}`)},
+		{Kind: "artist", ProviderKey: "artist-a", Name: "Canonical artist", Complete: true, Fields: json.RawMessage(`{}`), FieldEvidence: json.RawMessage(`{"name":{"authority":2,"fetch_order":9}}`)},
 	}}
 	assignment := FrozenTrackAssignment{ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: recordingKey, Medium: 0, Position: 0}
 	got, err := acceptedProjectionToMaterialization(snapshot, "release-a", []FrozenTrackAssignment{assignment})

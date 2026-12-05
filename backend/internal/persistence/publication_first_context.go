@@ -806,7 +806,7 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	if err != nil || !found {
 		return nil, nil, false, err
 	}
-	var fieldsRaw, evidenceRaw json.RawMessage
+	var fieldsRaw, evidenceRaw string
 	err = tx.NewRaw(`SELECT fields,field_evidence FROM provider_source_entity WHERE provider_source_id=? AND provider_id=? AND entity_kind=? AND provider_key=?`, source.ID, providerID, kind, providerKey).Scan(ctx, &fieldsRaw, &evidenceRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, false, nil
@@ -814,12 +814,12 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("read accepted MusicBrainz linked %s: %w", kind, err)
 	}
-	fields, err := decodeFrozenObject(fieldsRaw)
+	fields, err := decodeFrozenObject(json.RawMessage(fieldsRaw))
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("decode accepted MusicBrainz linked %s fields: %w", kind, err)
 	}
 	var evidence map[string]ProviderFieldEvidence
-	if err := json.Unmarshal(evidenceRaw, &evidence); err != nil {
+	if err := json.Unmarshal([]byte(evidenceRaw), &evidence); err != nil {
 		return nil, nil, false, fmt.Errorf("decode accepted MusicBrainz linked %s evidence: %w", kind, err)
 	}
 	return fields, evidence, true, nil

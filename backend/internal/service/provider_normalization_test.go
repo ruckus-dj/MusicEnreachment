@@ -141,9 +141,13 @@ func TestNormalizeMusicBrainzRecordingEvidenceIsDirectOnly(t *testing.T) {
 				t.Fatalf("artist identities = %+v", item.graph.Artists)
 			}
 			for index, artist := range item.graph.Artists {
-				wantArtistEvidence := item.direct || artist.ProviderKey == trackArtistMBID
-				if artist.ProviderKey != wantArtists[index] || artist.Metadata != nil || (len(artist.RawSource) != 0) != wantArtistEvidence {
-					t.Fatalf("artist %s evidence=%s, want explicit artist evidence=%t", artist.ProviderKey, artist.RawSource, wantArtistEvidence)
+				if artist.ProviderKey != wantArtists[index] || artist.Name != "" || artist.Metadata != nil || len(artist.RawSource) != 0 {
+					t.Fatalf("artist identity contains nested card fields: %+v", artist)
+				}
+			}
+			for _, entity := range item.graph.Entities {
+				if entity.Kind == "artist" {
+					t.Fatalf("nested artist created a source card: %+v", entity)
 				}
 			}
 
@@ -278,7 +282,7 @@ func TestNormalizeMusicBrainzSearchAndRecordingLookupRemainPartial(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if partial.Complete || len(partial.Recordings) != 1 || len(partial.Releases) != 1 || partial.Entities[1].Complete {
+	if partial.Complete || len(partial.Recordings) != 1 || len(partial.Releases) != 1 || len(partial.Entities) != 1 || partial.Releases[0].Title != "" || len(partial.Releases[0].RawSource) != 0 {
 		t.Fatalf("recording lookup incorrectly completed nested release summary: %+v", partial)
 	}
 	if partial.Recordings[0].Title != "Recording" || string(partial.Recordings[0].RawSource) != string(lookup.Entity.Raw) {
