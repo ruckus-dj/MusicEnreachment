@@ -120,9 +120,20 @@ func TestBasicAuthRedirectBoundary(t *testing.T) {
 				_, _ = w.Write([]byte(`{"id":"5b11f4ce-a62d-471e-81fc-a69a8278c7da"}`))
 			}))
 			defer server.Close()
-			result := NewClientWithHTTPClient(server.Client()).CheckConnectivityWithBasicAuth(context.Background(), "self-hosted", server.URL+"/prefix", auth)
-			if result.Success != tc.success {
-				t.Fatalf("result = %+v", result)
+			client, err := withBasicAuth(server.Client(), APIEndpoint(server.URL+"/prefix"), auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/prefix/ws/2/artist/test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := client.Do(request)
+			if (err == nil) != tc.success {
+				t.Fatalf("redirect: %v", err)
+			}
+			if err == nil {
+				_ = response.Body.Close()
 			}
 			if !tc.success && calls != 1 {
 				t.Fatalf("redirect escaped boundary, calls=%d", calls)

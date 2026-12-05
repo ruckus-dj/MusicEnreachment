@@ -717,6 +717,11 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if errors.Is(err, ErrMusicBrainzMetadataFresh) {
 		return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_cache_fresh")
 	}
+	if err != nil && !isDiscoveryKey(ticket.CacheKey) {
+		if handled, issueErr := service.failMusicBrainzLookupIssue(ctx, operations, operation, epoch, ticket, err); handled {
+			return issueErr
+		}
+	}
 	if !intent.TTLRefresh && ctx.Err() == nil && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) && !isDiscoveryKey(fetchKey.cacheKey) {
 		service.fetchGate.pause(fetchKey)
 	}
@@ -1501,7 +1506,7 @@ func fetchProviderResponsePinnedAcceptedMissingOnly[T any](service *ProviderFetc
 			service.fetchGate.pause(key)
 			return readLastGood()
 		}
-		return zero, err
+		return zero, service.recordMusicBrainzLookupIssue(ctx, ticket, err)
 	}
 	if len(payload) == 0 {
 		return zero, fmt.Errorf("MusicBrainz response body is missing")

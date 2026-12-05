@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,10 @@ func WithPreWireCheck(ctx context.Context, check func(context.Context) error) co
 }
 
 type responseCollector struct {
+	directLookup bool
+	status       int
+	location     string
+	requestURL   *url.URL
 	mu           sync.Mutex
 	responses    [][]byte
 	contentTypes []string
@@ -382,6 +387,15 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			return nil, fmt.Errorf("read musicbrainz response: %w", readErr)
 		}
 		collector.add(body, resp.Header.Get("Content-Type"))
+		collector.mu.Lock()
+		collector.status = resp.StatusCode
+		collector.location = ""
+		if locations := resp.Header.Values("Location"); len(locations) == 1 {
+			collector.location = locations[0]
+		}
+		urlCopy := *req.URL
+		collector.requestURL = &urlCopy
+		collector.mu.Unlock()
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		if closeErr != nil {
 			return nil, fmt.Errorf("close musicbrainz response: %w", closeErr)

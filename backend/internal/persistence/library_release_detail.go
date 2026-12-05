@@ -19,6 +19,7 @@ type LibraryReleaseDetail struct {
 	ID                      uuid.UUID
 	Title                   string
 	CanRefreshMusicBrainz   bool
+	MusicBrainzIssue        *MusicBrainzLookupIssue
 	Metadata                json.RawMessage
 	MetadataVersion         int
 	MetadataRevision        int64
@@ -187,6 +188,23 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 			return fmt.Errorf("read library MusicBrainz release binding: %w", bindingErr)
 		}
 		result.CanRefreshMusicBrainz = mbid != ""
+		if mbid != "" {
+			issue := new(MusicBrainzLookupIssue)
+			err := tx.NewRaw(`SELECT issue.status, COALESCE(issue.replacement_mbid::text, ''), issue.observed_at
+				FROM musicbrainz_lookup_issue issue
+				JOIN provider_source source ON source.id=issue.provider_source_id AND source.configuration_identity=issue.configuration_identity
+				JOIN provider ON provider.id=source.provider_id AND provider.code='musicbrainz'
+				JOIN app_setting setting ON setting.setting_name='musicbrainz_config_identity' AND setting.setting_value=issue.configuration_identity
+				WHERE issue.entity_kind='release' AND issue.mbid=?
+				ORDER BY issue.observed_at DESC, issue.provider_source_id LIMIT 1`, mbid).
+				Scan(ctx, &issue.Status, &issue.ReplacementMBID, &issue.ObservedAt)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("read library MusicBrainz lookup issue: %w", err)
+			}
+			if err == nil {
+				result.MusicBrainzIssue = issue
+			}
+		}
 		result.ProviderLinks, err = readProviderReleaseLinks(ctx, tx, id)
 		if err != nil {
 			return err

@@ -39,6 +39,10 @@ type providerMatchingWakeTransitionRepository interface {
 	TransitionProviderOperationForDeliveryWithMatchingWake(context.Context, uuid.UUID, int, int64, int64, persistence.RiverInserter, func(*persistence.Operation) error) (bool, error)
 }
 
+type providerLookupIssueTransitionRepository interface {
+	FailProviderOperationWithMusicBrainzLookupIssue(context.Context, uuid.UUID, int, int64, int64, persistence.RiverInserter, persistence.ProviderRefreshTicket, persistence.MusicBrainzLookupIssue, func(*persistence.Operation) error) (bool, error)
+}
+
 type libraryRecordingReplayTransitionRepository interface {
 	TransitionLibraryRecordingSearchReplay(context.Context, uuid.UUID, int, int64, int64, persistence.RiverInserter, func(*persistence.Operation) error) (bool, error)
 }
@@ -422,6 +426,36 @@ func (s *Operations) FailForProviderDelivery(ctx context.Context, operation *per
 		return fmt.Errorf("operation failures require a safe error")
 	}
 	return s.transitionForProviderDelivery(ctx, operation, epoch, "failed", stage, safe)
+}
+
+func (s *Operations) failForProviderDeliveryWithLookupIssue(ctx context.Context, expected *persistence.Operation, epoch int64, stage, safe string, ticket persistence.ProviderRefreshTicket, issue persistence.MusicBrainzLookupIssue) error {
+	if expected == nil || expected.RiverJobID == nil || epoch < 1 {
+		return fmt.Errorf("provider operation delivery identity is unavailable")
+	}
+	if safe == "" {
+		return fmt.Errorf("operation failures require a safe error")
+	}
+	repository, ok := s.repository.(providerLookupIssueTransitionRepository)
+	if !ok {
+		return fmt.Errorf("provider lookup issue delivery fencing is unavailable")
+	}
+	now := s.now()
+	changed, err := repository.FailProviderOperationWithMusicBrainzLookupIssue(ctx, expected.ID, expected.Attempt, *expected.RiverJobID, epoch, s.river, ticket, issue, func(operation *persistence.Operation) error {
+		if operation.State == "succeeded" || operation.State == "failed" {
+			return fmt.Errorf("operation is already final")
+		}
+		operation.State, operation.Stage = "failed", stage
+		operation.SafeError, operation.FinishedAt = &safe, &now
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("provider operation delivery is no longer current")
+	}
+	s.notify(expected.ID)
+	return nil
 }
 
 func (s *Operations) SucceedForProviderDelivery(ctx context.Context, operation *persistence.Operation, epoch int64, stage string) error {

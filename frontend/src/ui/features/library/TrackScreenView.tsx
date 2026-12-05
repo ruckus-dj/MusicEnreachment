@@ -393,6 +393,7 @@ export type TrackScreenNotFoundView = {
 };
 
 export type TrackProviderRefreshModel = {
+  issue?: string;
   action?: {
     label: string;
     disabled: boolean;
@@ -407,9 +408,11 @@ export type TrackProviderRefreshModel = {
 export function TrackProviderRefreshView({
   action,
   genreError,
+  issue,
 }: TrackProviderRefreshModel) {
   return (
     <>
+      {issue && <p className="my-2 text-sm wrap-anywhere">{issue}</p>}
       {action && (
         <div className="space-y-2">
           <button

@@ -808,6 +808,11 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		if currentGeneration != ticket.Generation || currentFetchOrder != ticket.FetchOrder {
 			return fmt.Errorf("apply successful provider response: refresh generation is stale")
 		}
+		if providerCode == "musicbrainz" {
+			if err := reconcileMusicBrainzLookupIssueOnSuccess(ctx, tx, ticket, directEntity != nil); err != nil {
+				return err
+			}
+		}
 		wireHash := sha256.Sum256(response.Payload)
 		replayed := acceptedGeneration.Valid && acceptedGeneration.Int64 == ticket.Generation
 		if replayed && !bytes.Equal(acceptedHash, wireHash[:]) {

@@ -622,6 +622,9 @@ export function LibraryReleaseScreen({
       if (!isTerminalOperation(snapshot.state)) return;
       if (finishedOperations.current.has(operationID)) return;
       finishedOperations.current.add(operationID);
+      const lookupIssue =
+        snapshot.stage === "provider_entity_not_found" ||
+        snapshot.stage === "provider_entity_replacement_pending";
       setMusicBrainzRefresh((current) =>
         current.scope === requestScope && current.operationID === operationID
           ? {
@@ -629,11 +632,11 @@ export function LibraryReleaseScreen({
               pending: false,
               active: false,
               notice:
-                snapshot.state === "succeeded"
+                snapshot.state === "succeeded" && !lookupIssue
                   ? libraryReleaseText("musicBrainzUpdated")
                   : undefined,
               error:
-                snapshot.state === "succeeded"
+                snapshot.state === "succeeded" || lookupIssue
                   ? undefined
                   : snapshot.safe_error ||
                     libraryReleaseText("musicBrainzFailed", {
@@ -642,10 +645,11 @@ export function LibraryReleaseScreen({
             }
           : current,
       );
-      if (snapshot.state !== "succeeded") return;
+      if (snapshot.state !== "succeeded" && !lookupIssue) return;
       // A provider refresh can change the read-only genre baseline without
       // changing local metadata revision. Ask the editor to reload its GET data.
-      setGenreContextGeneration((generation) => generation + 1);
+      if (!lookupIssue)
+        setGenreContextGeneration((generation) => generation + 1);
       void (async () => {
         try {
           const detail = await refreshReleaseDetail(requestScope);
@@ -1750,7 +1754,18 @@ export function LibraryReleaseScreen({
   const currentRefresh = musicBrainzRefresh.scope === scope.current;
   const refreshBusy =
     currentRefresh && (musicBrainzRefresh.pending || musicBrainzRefresh.active);
+  const issue = release.musicbrainz_issue;
   const providerRefresh: TrackProviderRefreshModel = {
+    issue:
+      issue?.status === "not_found"
+        ? text("musicBrainzNotFound")
+        : issue?.status === "replacement_pending"
+          ? issue.replacement_mbid
+            ? text("musicBrainzReplacementPending", {
+                mbid: issue.replacement_mbid,
+              })
+            : text("musicBrainzReplacementPendingUnknown")
+          : undefined,
     action: release.can_refresh_musicbrainz
       ? {
           label: text(

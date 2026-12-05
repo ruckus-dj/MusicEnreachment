@@ -34,6 +34,12 @@ const messages = {
       "MusicBrainz check complete. Publication refresh runs separately.",
     musicBrainzFresh: "MusicBrainz data is already fresh; no check is due.",
     musicBrainzFailed: "MusicBrainz refresh ended with status: {state}.",
+    musicBrainzNotFound:
+      "MusicBrainz could not find this release. Existing links and files are unchanged.",
+    musicBrainzReplacementPending:
+      "MusicBrainz reports a replacement for this release ({mbid}), but it has not been applied. Existing links and files are unchanged.",
+    musicBrainzReplacementPendingUnknown:
+      "MusicBrainz reports a replacement for this release, but it has not been applied. Existing links and files are unchanged.",
     refreshPreviewFailed: "Could not refresh metadata preview.",
     refreshReleaseFailed: "Could not refresh release data.",
     checkMusicBrainzFailed: "Could not check the MusicBrainz refresh.",
@@ -134,6 +140,12 @@ const messages = {
     libraryNavigation: "Навигация по медиатеке",
     libraryCatalog: "← Каталог медиатеки",
     refreshMusicBrainzRunning: "Обновление MusicBrainz выполняется…",
+    musicBrainzNotFound:
+      "MusicBrainz не нашёл этот релиз. Существующие связи и файлы не изменены.",
+    musicBrainzReplacementPending:
+      "MusicBrainz сообщает о замене этого релиза ({mbid}), но она не применена. Существующие связи и файлы не изменены.",
+    musicBrainzReplacementPendingUnknown:
+      "MusicBrainz сообщает о замене этого релиза, но она не применена. Существующие связи и файлы не изменены.",
     refreshMusicBrainz: "Обновить данные MusicBrainz",
     waitingMusicBrainz: "Ожидание обновления данных MusicBrainz…",
     musicBrainzUpdated:

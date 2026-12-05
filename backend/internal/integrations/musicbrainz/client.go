@@ -152,7 +152,13 @@ func (c *Client) CheckConnectivityWithBasicAuth(ctx context.Context, mode, baseU
 	req.Header.Set("User-Agent", "MeloTrove/0.1.0 (https://github.com/ruckus/MusicEnreachment)")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := httpClient.Do(req)
+	// Verify the endpoint that serves direct lookups, not a redirect target,
+	// without changing the configured policy for search and browse.
+	probeClient := *httpClient
+	probeClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := probeClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return CheckResult{Success: false, Error: "request timeout"}
@@ -162,6 +168,9 @@ func (c *Client) CheckConnectivityWithBasicAuth(ctx context.Context, mode, baseU
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
+		if mode == "self-hosted" && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return CheckResult{Error: "MusicBrainz redirected the request; use its final base URL"}
+		}
 		return CheckResult{
 			Error:                  fmt.Sprintf("unexpected status: %d", resp.StatusCode),
 			AuthenticationRejected: mode == "self-hosted" && auth.IsConfigured() && resp.StatusCode == http.StatusUnauthorized,

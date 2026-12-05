@@ -947,22 +947,39 @@ func (repository *ProviderCacheRepository) ReleaseBusyArtistDiscographyDelivery(
 // TransitionProviderOperationForDelivery applies a transition only for the
 // currently claimed execution, fencing work from an expired lease.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, false, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, nil, false, nil, transition)
 }
 
 // TransitionProviderOperationForDeliveryWithMatchingWake also settles matching
 // dependencies and records durable parent wake deliveries in the same commit.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDeliveryWithMatchingWake(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, nil, transition)
 }
 
 // TransitionLibraryRecordingSearchReplay checks the owned result's current
 // MusicBrainz authority in the same transaction that commits the transition.
 func (repository *SetupManagerRepository) TransitionLibraryRecordingSearchReplay(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, transition func(*Operation) error) (bool, error) {
-	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, true, transition)
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, true, nil, transition)
 }
 
-func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, transition func(*Operation) error) (bool, error) {
+// FailProviderOperationWithMusicBrainzLookupIssue records the observation and
+// settles the delivery, its cooldown, and matching dependencies in one commit.
+func (repository *SetupManagerRepository) FailProviderOperationWithMusicBrainzLookupIssue(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, ticket ProviderRefreshTicket, issue MusicBrainzLookupIssue, transition func(*Operation) error) (bool, error) {
+	fence := &ProviderDeliveryFence{OperationID: id, Attempt: attempt, RiverJobID: riverJobID, ExecutionEpoch: epoch}
+	return repository.transitionProviderOperationForDelivery(ctx, id, attempt, riverJobID, epoch, client, false, func(ctx context.Context, tx bun.Tx) error {
+		return recordMusicBrainzLookupIssue(ctx, tx, ticket, fence, issue)
+	}, func(operation *Operation) error {
+		if err := transition(operation); err != nil {
+			return err
+		}
+		if operation.State != "failed" {
+			return fmt.Errorf("record MusicBrainz lookup issue: operation must fail")
+		}
+		return nil
+	})
+}
+
+func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, beforeTransition func(context.Context, bun.Tx) error, transition func(*Operation) error) (bool, error) {
 	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		// Failure cooldowns and recording search replay share the configuration
@@ -979,6 +996,11 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 		}
 		if libraryReplay {
 			if err := validateLibraryRecordingSearchReplay(ctx, tx, operation); err != nil {
+				return err
+			}
+		}
+		if beforeTransition != nil {
+			if err := beforeTransition(ctx, tx); err != nil {
 				return err
 			}
 		}

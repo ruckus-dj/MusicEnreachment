@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -139,6 +140,22 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Only direct lookups suppress redirects; searches retain the configured policy.
+	copyClient := *httpClient
+	previousRedirect := copyClient.CheckRedirect
+	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok && collector.directLookup {
+			return http.ErrUseLastResponse
+		}
+		if previousRedirect != nil {
+			return previousRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("too many redirects")
+		}
+		return nil
+	}
+	httpClient = &copyClient
 	client := mb.NewWithHTTPClient(mb.AppInfo{Name: "MeloTrove", Version: "0.1.0", URL: "https://github.com/ruckus/MusicEnreachment"}, httpClient)
 	client.SetUserAgent(providerUserAgent)
 	client.SetBaseURL(endpoint)
@@ -151,6 +168,73 @@ func endpointHost(endpoint string) string {
 		return ""
 	}
 	return parsed.Hostname()
+}
+
+// ErrEntityNotFound denotes an authoritative 404 for a direct entity lookup.
+var ErrEntityNotFound = errors.New("musicbrainz entity not found")
+
+// EntityReplacementError reports a permanent redirect to another entity of the same kind.
+// The target must still be looked up and validated independently.
+type EntityReplacementError struct {
+	Kind, FromMBID, ToMBID string
+}
+
+func (e *EntityReplacementError) Error() string {
+	return "musicbrainz entity has a replacement"
+}
+
+func (p *Provider) lookupStatus(c *responseCollector, kind, id string) error {
+	c.mu.Lock()
+	status, location, requestURL, preWireError := c.status, c.location, c.requestURL, c.preWireError
+	c.mu.Unlock()
+	if preWireError != nil {
+		return preWireError
+	}
+	switch status {
+	case 0, http.StatusOK:
+		return nil
+	case http.StatusNotFound:
+		return ErrEntityNotFound
+	case http.StatusMovedPermanently:
+		base, err := url.Parse(p.endpoint)
+		if err != nil || requestURL == nil || location == "" || strings.Contains(location, "#") {
+			break
+		}
+		target, err := url.Parse(location)
+		if err != nil || target.User != nil || target.Fragment != "" || target.RawFragment != "" {
+			break
+		}
+		target = requestURL.ResolveReference(target)
+		prefix := strings.TrimRight(base.Path, "/") + "/" + kind + "/"
+		if target.Scheme != base.Scheme || lookupOriginHost(target) == "" || lookupOriginHost(target) != lookupOriginHost(base) ||
+			target.RawPath != "" || !strings.HasPrefix(target.Path, prefix) {
+			break
+		}
+		to := strings.TrimPrefix(target.Path, prefix)
+		if !validMBID(to) || to == uuid.Nil.String() || strings.EqualFold(to, id) {
+			break
+		}
+		return &EntityReplacementError{Kind: kind, FromMBID: strings.ToLower(id), ToMBID: strings.ToLower(to)}
+	default:
+		if status == http.StatusTooManyRequests || status >= 500 {
+			return nil // Preserve existing temporary-unavailable classification.
+		}
+		return errors.New("unexpected musicbrainz lookup status")
+	}
+	return errors.New("invalid musicbrainz entity redirect")
+}
+
+// lookupOriginHost compares effective ports, including the HTTP default.
+func lookupOriginHost(u *url.URL) string {
+	if originHost(u) == "" {
+		return ""
+	}
+	if u.Scheme == "http" && u.Port() == "" {
+		copyURL := *u
+		copyURL.Host = net.JoinHostPort(u.Hostname(), "80")
+		return originHost(&copyURL)
+	}
+	return originHost(u)
 }
 
 var errMusicBrainzRequestDeadline = errors.New("musicbrainz request deadline")
@@ -167,9 +251,13 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, e
 	}
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
+	collector.directLookup = true
 	artist, err := p.client.LookupArtist(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
 		"genres", "url-rels",
 	}})
+	if lookupErr := p.lookupStatus(collector, "artist", id); lookupErr != nil {
+		return LookupResult{}, lookupErr
+	}
 	if err != nil {
 		return LookupResult{}, safeProviderError(ctx, err)
 	}
@@ -204,10 +292,14 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	}
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
+	collector.directLookup = true
 	release, err := p.client.LookupRelease(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
 		"artists", "artist-credits", "recordings", "labels", "release-groups", "genres", "isrcs",
 		"recording-level-rels", "work-level-rels", "work-rels", "artist-rels", "url-rels",
 	}})
+	if lookupErr := p.lookupStatus(collector, "release", id); lookupErr != nil {
+		return LookupResult{}, lookupErr
+	}
 	if err != nil {
 		return LookupResult{}, safeProviderError(ctx, err)
 	}
@@ -240,9 +332,13 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult
 	}
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
+	collector.directLookup = true
 	recording, err := p.client.LookupRecording(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
 		"artists", "artist-credits", "releases", "genres", "isrcs", "work-level-rels", "work-rels", "artist-rels",
 	}})
+	if lookupErr := p.lookupStatus(collector, "recording", id); lookupErr != nil {
+		return LookupResult{}, lookupErr
+	}
 	if err != nil {
 		return LookupResult{}, safeProviderError(ctx, err)
 	}

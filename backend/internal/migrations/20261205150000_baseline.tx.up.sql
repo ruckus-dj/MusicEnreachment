@@ -11585,3 +11585,21 @@ ALTER TABLE ONLY public.track_source
 
 ALTER TABLE ONLY public.track_source
     ADD CONSTRAINT track_source_track_id_fkey FOREIGN KEY (track_id) REFERENCES public.local_track(id) ON DELETE CASCADE;
+
+
+-- Reversible direct MusicBrainz lookup observations; accepted data remains intact.
+-- Direct lookup outcomes are separate from accepted content and freshness.
+CREATE TABLE public.musicbrainz_lookup_issue (
+    provider_source_id uuid NOT NULL REFERENCES public.provider_source(id) ON DELETE CASCADE,
+    configuration_identity text NOT NULL CHECK (configuration_identity <> ''),
+    entity_kind text NOT NULL CHECK (entity_kind IN ('artist', 'release', 'recording')),
+    mbid uuid NOT NULL,
+    status text NOT NULL CHECK (status IN ('not_found', 'replacement_pending')),
+    replacement_mbid uuid,
+    observed_at timestamp with time zone NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
+    fetch_order bigint NOT NULL CHECK (fetch_order > 0),
+    PRIMARY KEY (provider_source_id, configuration_identity, entity_kind, mbid),
+    CHECK ((status = 'not_found' AND replacement_mbid IS NULL) OR
+           (status = 'replacement_pending' AND replacement_mbid IS NOT NULL AND replacement_mbid <> mbid))
+);

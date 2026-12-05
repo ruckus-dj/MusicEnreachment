@@ -1338,6 +1338,12 @@ export interface LibraryReleaseMediumResponse {
   title: string;
 }
 
+export interface MusicBrainzLookupIssueResponse {
+  observed_at: string;
+  replacement_mbid?: string;
+  status: string;
+}
+
 export interface LibraryReleaseTrackPublicationResponse {
   codec: string;
   container: string;
@@ -1410,6 +1416,7 @@ export interface LibraryReleaseDetailResponse {
   metadata: unknown;
   metadata_revision: number;
   metadata_version: number;
+  musicbrainz_issue?: MusicBrainzLookupIssueResponse;
   primary_artist: LibraryArtistResolution;
   provider_links?: LibraryProviderLinkResponse[];
   title: string;

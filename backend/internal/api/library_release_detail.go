@@ -49,11 +49,18 @@ type LibraryReleaseDetailResponse struct {
 	MetadataVersion       int                             `json:"metadata_version"`
 	MetadataRevision      int64                           `json:"metadata_revision"`
 	CanRefreshMusicBrainz bool                            `json:"can_refresh_musicbrainz"`
+	MusicBrainzIssue      *MusicBrainzLookupIssueResponse `json:"musicbrainz_issue,omitempty"`
 	PrimaryArtist         service.LibraryArtistResolution `json:"primary_artist"`
 	Artists               []LibraryArtistCreditResponse   `json:"artists"`
 	Media                 []LibraryReleaseMediumResponse  `json:"media,omitempty"`
 	Tracks                []LibraryReleaseTrackResponse   `json:"tracks"`
 	ProviderLinks         []LibraryProviderLinkResponse   `json:"provider_links,omitempty" nullable:"false"`
+}
+
+type MusicBrainzLookupIssueResponse struct {
+	Status          string    `json:"status"`
+	ReplacementMBID *string   `json:"replacement_mbid,omitempty"`
+	ObservedAt      time.Time `json:"observed_at"`
 }
 
 type LibraryReleaseMediumResponse struct {
@@ -224,6 +231,15 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 		Media:                 make([]LibraryReleaseMediumResponse, 0, len(detail.Media)),
 		Tracks:                make([]LibraryReleaseTrackResponse, 0, len(detail.Tracks)),
 		ProviderLinks:         libraryProviderLinks(detail.ProviderLinks),
+	}
+	if detail.MusicBrainzIssue != nil {
+		issue := detail.MusicBrainzIssue
+		response.MusicBrainzIssue = &MusicBrainzLookupIssueResponse{
+			Status: issue.Status, ObservedAt: issue.ObservedAt,
+		}
+		if issue.ReplacementMBID != "" {
+			response.MusicBrainzIssue.ReplacementMBID = &issue.ReplacementMBID
+		}
 	}
 	for _, medium := range detail.Media {
 		response.Media = append(response.Media, LibraryReleaseMediumResponse{ID: medium.ID, Medium: medium.Medium, Title: medium.Title, Format: medium.Format})

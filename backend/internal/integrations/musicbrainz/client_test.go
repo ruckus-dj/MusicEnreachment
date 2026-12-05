@@ -94,6 +94,23 @@ func TestCheckConnectivity_UsesWebsitePathPrefixPlusAPISegment(t *testing.T) {
 	}
 }
 
+func TestCheckConnectivity_RequiresFinalBaseURL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/target" {
+			t.Error("connectivity check followed a redirect")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "5b11f4ce-a62d-471e-81fc-a69a8278c7da"})
+			return
+		}
+		http.Redirect(w, r, "/target", http.StatusMovedPermanently)
+	}))
+	defer server.Close()
+	result := musicbrainz.NewClient().CheckConnectivity(t.Context(), "self-hosted", server.URL)
+	if result.Success || result.Error != "MusicBrainz redirected the request; use its final base URL" {
+		t.Fatalf("check result: %+v", result)
+	}
+}
+
 func TestCheckConnectivity_InvalidJSON(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

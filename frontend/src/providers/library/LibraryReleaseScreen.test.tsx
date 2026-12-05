@@ -972,6 +972,94 @@ it("hides stale measurements on a failed position read and recovers with the new
   );
 });
 
+it.each([
+  ["not_found", "provider_entity_not_found", false],
+  ["replacement_pending", "provider_entity_replacement_pending", true],
+])("rereads the persistent MusicBrainz %s issue after refresh", async (status, stage, position) => {
+  const storage = createMemoryStorage();
+  storage.setItem("melotrove-language", "en");
+  vi.stubGlobal("localStorage", storage);
+  let reads = 0;
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () => {
+      reads += 1;
+      return HttpResponse.json({
+        ...release(false, "generation-1", true),
+        ...(reads > 1
+          ? {
+              musicbrainz_issue: {
+                status,
+                replacement_mbid:
+                  status === "replacement_pending"
+                    ? "replacement-id"
+                    : undefined,
+                observed_at: "2026-11-11T10:00:00Z",
+              },
+            }
+          : {}),
+      });
+    }),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/metadata",
+      () => HttpResponse.json(metadata),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/publication",
+      () => HttpResponse.json(publication(false)),
+    ),
+    http.post("*/api/library/releases/:releaseId/musicbrainz-refresh", () =>
+      HttpResponse.json(
+        {
+          id: "43119aa6-c611-4b4e-afbe-421d3e3d2809",
+          kind: "refresh_library_release_musicbrainz",
+          state: "failed",
+          stage,
+          safe_error: "transient failure",
+          bytes_completed: 0,
+          created_at: "2026-11-11T10:00:00Z",
+          updated_at: "2026-11-11T10:00:01Z",
+        },
+        { status: 202 },
+      ),
+    ),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <I18nProvider>
+      <LocaleToggle />
+      <QueryClientProvider client={client}>
+        <LibraryReleaseScreen
+          releaseId={releaseID}
+          positionId={position ? positionID : undefined}
+        />
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+  if (position) await openPositionTab("metadata");
+  else fireEvent.click(await screen.findByRole("button", { name: "Details" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Refresh MusicBrainz data" }),
+  );
+  expect(
+    await screen.findByText(
+      status === "not_found"
+        ? "MusicBrainz could not find this release. Existing links and files are unchanged."
+        : "MusicBrainz reports a replacement for this release (replacement-id), but it has not been applied. Existing links and files are unchanged.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText("transient failure")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Switch locale" }));
+  expect(
+    await screen.findByText(
+      status === "not_found"
+        ? "MusicBrainz не нашёл этот релиз. Существующие связи и файлы не изменены."
+        : "MusicBrainz сообщает о замене этого релиза (replacement-id), но она не применена. Существующие связи и файлы не изменены.",
+    ),
+  ).toBeVisible();
+});
+
 it("reports a fresh MusicBrainz release without subscribing to an operation", async () => {
   const storage = createMemoryStorage();
   storage.setItem("melotrove-language", "en");
