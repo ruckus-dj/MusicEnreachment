@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -701,6 +702,9 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		return nil, fmt.Errorf("apply successful provider response: invalid payload: %w", err)
 	}
 	var acceptedPayload []byte
+	kind, mbid, direct := musicBrainzDirectLookupKey(ticket.CacheKey)
+	musicBrainzSource := false
+	started := time.Now()
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply successful provider response: acquire output admission gate: %w", err)
@@ -754,6 +758,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		if source.ProviderID != ticket.ProviderID || source.ConfigurationIdentity != ticket.ConfigurationIdentity {
 			return fmt.Errorf("apply successful provider response: source configuration changed")
 		}
+		musicBrainzSource = providerCode == "musicbrainz"
 		if providerCode == "musicbrainz" && isMusicBrainzDiscoveryKey(ticket.CacheKey) {
 			return fmt.Errorf("apply successful provider response: MusicBrainz discovery is request-owned")
 		}
@@ -1045,6 +1050,9 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 	})
 	if err != nil {
 		return nil, err
+	}
+	if direct && musicBrainzSource {
+		slog.DebugContext(ctx, "musicbrainz direct write completed", "kind", kind, "mbid", mbid, "transaction_duration_ms", time.Since(started).Milliseconds())
 	}
 	return acceptedPayload, nil
 }

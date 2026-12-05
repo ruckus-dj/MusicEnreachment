@@ -327,34 +327,37 @@ func TestPublicationPreparationRunsInParallelAndInstallsOnSingleSlotPostgreSQL(t
 
 		first.startPreparation(t)
 		second.startPreparation(t)
+		ctx, cancel := context.WithTimeout(first.ctx, 30*time.Second)
 		var wait sync.WaitGroup
+		defer func() {
+			cancel()
+			wait.Wait()
+		}()
 		errorsByPosition := make(chan error, 2)
-		for _, fixture := range []*t11FirstPublication{first, second} {
+		for i, fixture := range []*t11FirstPublication{first, second} {
 			fixture := fixture
 			wait.Add(1)
 			go func() {
 				defer wait.Done()
-				errorsByPosition <- executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1)
+				errorsByPosition <- executor.ExecutePublicationPreparationDelivery(ctx, fixture.operationID, fixture.riverJobID, 1)
 			}()
-		}
-		started := 0
-		for started < 2 {
+			// The command stage is reached after releasing the staging quota lease.
+			// Keep the first command blocked while the second delivery starts.
 			select {
 			case <-runner.started:
-				started++
 			case err := <-errorsByPosition:
 				t.Fatalf("preparation returned before both candidates reached the command stage: %v", err)
-			case <-time.After(30 * time.Second):
-				t.Fatalf("both preparations did not reach the command stage (started %d)", started)
+			case <-ctx.Done():
+				t.Fatalf("both preparations did not reach the command stage (started %d): %v", i, ctx.Err())
 			}
 		}
 		// Preparation must not hold the global mutation or the output root while
 		// a subprocess is running. Installer serialization covers those resources.
-		releaseGlobal, err := coordinator.Acquire(first.ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+		releaseGlobal, err := coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
 		if err != nil {
 			t.Fatalf("acquire global publication lock during preparation: %v", err)
 		}
-		releaseOutput, err := coordinator.Acquire(first.ctx, []publication.ResourceLock{{Key: "publication-output:" + filepath.Clean(first.output), Mode: publication.Exclusive}})
+		releaseOutput, err := coordinator.Acquire(ctx, []publication.ResourceLock{{Key: "publication-output:" + filepath.Clean(first.output), Mode: publication.Exclusive}})
 		if err != nil {
 			releaseGlobal()
 			t.Fatalf("acquire output root lock during preparation: %v", err)

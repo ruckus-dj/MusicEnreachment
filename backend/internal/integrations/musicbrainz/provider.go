@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -249,6 +250,7 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, e
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz artist id")
 	}
+	started := time.Now()
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
 	collector.directLookup = true
@@ -283,6 +285,7 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, e
 	if _, _, err := parseScore(raw["score"]); err != nil {
 		return LookupResult{}, err
 	}
+	slog.DebugContext(ctx, "musicbrainz direct lookup completed", "kind", "artist", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds())
 	return LookupResult{Entity: projectEntity(raw, rawBody, string(artist.ID), "", artist.Name, artist.Score), Raw: cloneRaw(rawBody)}, nil
 }
 
@@ -290,6 +293,7 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz release id")
 	}
+	started := time.Now()
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
 	collector.directLookup = true
@@ -320,6 +324,7 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	var media []json.RawMessage
 	mediaRaw := raw["media"]
 	mediaComplete := !isMissingOrNull(mediaRaw) && json.Unmarshal(mediaRaw, &media) == nil
+	slog.DebugContext(ctx, "musicbrainz direct lookup completed", "kind", "release", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds())
 	return LookupResult{
 		Entity: projectEntity(raw, rawBody, string(release.ID), release.Title, "", release.Score),
 		Raw:    cloneRaw(rawBody), ReleaseMediaComplete: mediaComplete,
@@ -330,6 +335,7 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz recording id")
 	}
+	started := time.Now()
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
 	collector.directLookup = true
@@ -356,6 +362,7 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult
 	if err := validateLookupEntity(raw, id, string(recording.ID), recording.Title); err != nil {
 		return LookupResult{}, err
 	}
+	slog.DebugContext(ctx, "musicbrainz direct lookup completed", "kind", "recording", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds())
 	return LookupResult{Entity: projectEntity(raw, rawBody, string(recording.ID), recording.Title, "", recording.Score), Raw: cloneRaw(rawBody)}, nil
 }
 

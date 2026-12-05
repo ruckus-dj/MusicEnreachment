@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -43,6 +44,8 @@ type responseCollector struct {
 	contentTypes []string
 	unavailable  bool
 	preWireError error
+	wireStarted  time.Time
+	wireDuration time.Duration
 }
 
 type preWireTransport struct{ base http.RoundTripper }
@@ -58,6 +61,11 @@ func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			closeRequestBody(req)
 			return nil, err
 		}
+	}
+	if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok && collector.directLookup {
+		collector.mu.Lock()
+		collector.wireStarted = time.Now()
+		collector.mu.Unlock()
 	}
 	return t.base.RoundTrip(req)
 }
@@ -381,6 +389,14 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok && resp.Body != nil {
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, ResponseBodyLimit+1))
+		if collector.directLookup {
+			collector.mu.Lock()
+			collector.wireDuration = time.Since(collector.wireStarted)
+			duration := collector.wireDuration
+			collector.mu.Unlock()
+			slog.DebugContext(req.Context(), "musicbrainz direct lookup HTTP exchange completed",
+				"status", resp.StatusCode, "wire_duration_us", duration.Microseconds(), "body_read_ok", readErr == nil)
+		}
 		closeErr := resp.Body.Close()
 		if readErr != nil {
 			collector.observeAvailability(resp.StatusCode, readErr)

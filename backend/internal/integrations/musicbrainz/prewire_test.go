@@ -3,9 +3,12 @@ package musicbrainz
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type blockedPreWireWaiter struct {
@@ -66,5 +69,45 @@ func TestPreWireCheckRunsAfterPublicAdmission(t *testing.T) {
 	}
 	if err := safeProviderError(ctx, errors.New("wrapped")); !errors.Is(err, skip) {
 		t.Fatalf("provider error lost pre-wire sentinel: %v", err)
+	}
+}
+
+type timedBody struct {
+	io.Reader
+	readAt time.Time
+}
+
+func (b *timedBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.readAt = time.Now()
+	return n, err
+}
+
+func TestDirectLookupWireDurationExcludesPreWireAndIncludesBody(t *testing.T) {
+	collector := &responseCollector{directLookup: true}
+	body := &timedBody{Reader: strings.NewReader("response")}
+	var checkedAt time.Time
+	transport := &governedTransport{base: musicBrainzTestRoundTripper(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(body)}, nil
+	})}
+	ctx := context.WithValue(t.Context(), requestCollectorKey{}, collector)
+	ctx = WithPreWireCheck(ctx, func(context.Context) error {
+		checkedAt = time.Now()
+		return nil
+	})
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := transport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if collector.wireStarted.Before(checkedAt) || collector.wireStarted.IsZero() {
+		t.Fatal("wire timing started before the pre-wire check completed")
+	}
+	if body.readAt.IsZero() || collector.wireStarted.Add(collector.wireDuration).Before(body.readAt) {
+		t.Fatal("wire timing did not include the bounded response read")
 	}
 }
