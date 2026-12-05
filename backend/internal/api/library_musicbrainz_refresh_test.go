@@ -28,12 +28,24 @@ type musicBrainzRefreshStarterFixture struct {
 	releaseID uuid.UUID
 	mbid      string
 	calls     int
+	err       error
 }
 
 func (fixture *musicBrainzRefreshStarterFixture) StartMusicBrainzReleaseRefresh(_ context.Context, releaseID uuid.UUID, mbid string) (*persistence.Operation, error) {
 	fixture.releaseID, fixture.mbid = releaseID, mbid
 	fixture.calls++
-	return fixture.operation, nil
+	return fixture.operation, fixture.err
+}
+
+func TestLibraryMusicBrainzRefreshHTTPFresh(t *testing.T) {
+	starter := &musicBrainzRefreshStarterFixture{err: service.ErrMusicBrainzMetadataFresh}
+	refresh := service.NewLibraryProviderRefresh(musicBrainzRefreshRepositoryFixture{mbid: uuid.NewString()}, starter)
+	handler := HandlerWithDependencies(Dependencies{LibraryProviderRefresh: refresh, Operations: service.NewOperations(musicBrainzRefreshOperationRepository{})})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/library/releases/"+uuid.NewString()+"/musicbrainz-refresh", nil))
+	if response.Code != http.StatusNoContent || response.Body.Len() != 0 {
+		t.Fatalf("POST status = %d body = %q, want 204 and empty body", response.Code, response.Body.String())
+	}
 }
 
 type musicBrainzRefreshOperationRepository struct{ operation *persistence.Operation }

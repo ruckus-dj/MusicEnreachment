@@ -31,6 +31,10 @@ const english = {
   throttleMusicBrainz: "Throttle requests to self-hosted MusicBrainz",
   throttleHelp: "Saves automatically on an already saved server.",
   requestInterval: "Request interval (seconds)",
+  metadataInterval: "Metadata refresh interval (hours)",
+  metadataIntervalHelp:
+    "Metadata becomes eligible for refresh after this many hours since the last successful check. Default: 336 hours (14 days). Save with Save and check MusicBrainz.",
+  invalidMetadataInterval: "Enter a whole number from 24 to 2,562,047 hours.",
   manualSaveHelp:
     "The URL and request interval are saved only by Save and check MusicBrainz.",
   lastCheck: "Last check:",
@@ -77,6 +81,10 @@ const russian: SettingsProvidersCopy = {
     "Ограничивать частоту запросов к собственному MusicBrainz",
   throttleHelp: "Сохраняется автоматически для уже сохранённого сервера.",
   requestInterval: "Интервал запросов (секунды)",
+  metadataInterval: "Интервал обновления метаданных (часы)",
+  metadataIntervalHelp:
+    "Метаданные становятся доступны для обновления по истечении этого времени после последней успешной проверки. По умолчанию: 336 часов (14 дней). Сохраните кнопкой «Сохранить и проверить MusicBrainz».",
+  invalidMetadataInterval: "Введите целое число от 24 до 2 562 047 часов.",
   manualSaveHelp:
     "URL и интервал запросов сохраняются только кнопкой «Сохранить и проверить MusicBrainz».",
   lastCheck: "Последняя проверка:",
@@ -103,6 +111,7 @@ export interface SettingsProvidersErrors {
   musicBrainzMode?: boolean;
   musicBrainzBaseURL?: boolean;
   musicBrainzDelaySeconds?: boolean;
+  musicBrainzMetadataInterval?: boolean;
 }
 
 export interface SettingsProvidersSnapshot {
@@ -121,6 +130,7 @@ export interface SettingsProvidersSnapshot {
     throttleDisabled?: boolean;
     /** Raw draft text, saved with the explicit check action. */
     delaySeconds: string;
+    metadataInterval: string;
     /** Server-provided value; empty means the configuration was not checked. */
     verifiedAt: string | null;
     checked?: boolean;
@@ -143,6 +153,7 @@ export interface SettingsProvidersActions {
   onMusicBrainzBaseURLChange: (value: string) => void;
   onMusicBrainzThrottleChange: (enabled: boolean) => void;
   onMusicBrainzDelaySecondsChange: (value: string) => void;
+  onMusicBrainzMetadataIntervalChange: (value: string) => void;
   onSaveAndCheckMusicBrainz: () => void;
   onLrclibEnabledChange: (enabled: boolean) => void;
 }
@@ -168,6 +179,10 @@ const fieldIds = {
   musicBrainzBaseURLError: "settings-musicBrainzURL-error",
   musicBrainzDelaySeconds: "settings-musicBrainzDelay",
   musicBrainzDelaySecondsError: "settings-musicBrainzDelay-error",
+  musicBrainzMetadataInterval: "settings-musicBrainzMetadataInterval",
+  musicBrainzMetadataIntervalHelp: "settings-musicBrainzMetadataInterval-help",
+  musicBrainzMetadataIntervalError:
+    "settings-musicBrainzMetadataInterval-error",
   musicBrainzManualSaveHelp: "settings-musicBrainz-save-help",
   musicBrainzThrottle: "settings-musicBrainzThrottle",
   autosaveHelp: "settings-providers-autosave-help",
@@ -409,6 +424,48 @@ export function SettingsProvidersSection({
               </p>
             )}
           </>
+        )}
+        <div className={styles.field}>
+          <label htmlFor={fieldIds.musicBrainzMetadataInterval}>
+            {copy.metadataInterval}
+          </label>
+          <input
+            id={fieldIds.musicBrainzMetadataInterval}
+            type="number"
+            min="24"
+            max="2562047"
+            step="1"
+            required
+            value={musicBrainz.metadataInterval}
+            onChange={(event) =>
+              actions.onMusicBrainzMetadataIntervalChange(
+                event.currentTarget.value,
+              )
+            }
+            aria-invalid={Boolean(errors?.musicBrainzMetadataInterval)}
+            aria-describedby={describedBy(
+              fieldIds.musicBrainzMetadataIntervalHelp,
+              errors?.musicBrainzMetadataInterval
+                ? fieldIds.musicBrainzMetadataIntervalError
+                : undefined,
+            )}
+            className={`${styles.input} max-w-36`}
+          />
+          <p
+            id={fieldIds.musicBrainzMetadataIntervalHelp}
+            className={styles.help}
+          >
+            {copy.metadataIntervalHelp}
+          </p>
+        </div>
+        {errors?.musicBrainzMetadataInterval && (
+          <p
+            id={fieldIds.musicBrainzMetadataIntervalError}
+            className={styles.error}
+            role="alert"
+          >
+            {copy.invalidMetadataInterval}
+          </p>
         )}
         <p className={styles.help}>
           {copy.lastCheck}{" "}

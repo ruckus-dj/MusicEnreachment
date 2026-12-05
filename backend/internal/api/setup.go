@@ -35,6 +35,7 @@ type PlatformResponse struct {
 }
 
 type RuntimeSettingsResponse struct {
+	MusicBrainzMetadataTTLHours       int        `json:"musicbrainz_metadata_ttl_hours"`
 	SourceFileConcurrency             int        `json:"source_file_concurrency"`
 	MatchingPairThreshold             float64    `json:"matching_pair_threshold"`
 	ToolsDirectory                    string     `json:"tools_directory"`
@@ -378,6 +379,7 @@ func setupStateOutput(state service.SetupState) *SetupStateOutput {
 				Reason: state.Platform.Reason,
 			},
 			Settings: RuntimeSettingsResponse{
+				MusicBrainzMetadataTTLHours:       state.Runtime.MusicBrainzMetadataTTLHours,
 				SourceFileConcurrency:             state.Runtime.SourceFileConcurrency,
 				MatchingPairThreshold:             state.Runtime.MatchingPairThreshold,
 				ToolsDirectory:                    state.Runtime.ToolsDirectory,

@@ -6520,15 +6520,45 @@ export type refreshLibraryReleaseMusicbrainzResponse202 = {
   status: 202
 }
 
-export type refreshLibraryReleaseMusicbrainzResponseDefault = {
-  data: ErrorModel
-  status: Exclude<HTTPStatusCodes, 202>
+export type refreshLibraryReleaseMusicbrainzResponse204 = {
+  data: void
+  status: 204
 }
 
-export type refreshLibraryReleaseMusicbrainzResponseSuccess = (refreshLibraryReleaseMusicbrainzResponse202) & {
+export type refreshLibraryReleaseMusicbrainzResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type refreshLibraryReleaseMusicbrainzResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type refreshLibraryReleaseMusicbrainzResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type refreshLibraryReleaseMusicbrainzResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type refreshLibraryReleaseMusicbrainzResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type refreshLibraryReleaseMusicbrainzResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type refreshLibraryReleaseMusicbrainzResponseSuccess = (refreshLibraryReleaseMusicbrainzResponse202 | refreshLibraryReleaseMusicbrainzResponse204) & {
   headers: Headers;
 };
-export type refreshLibraryReleaseMusicbrainzResponseError = (refreshLibraryReleaseMusicbrainzResponseDefault) & {
+export type refreshLibraryReleaseMusicbrainzResponseError = (refreshLibraryReleaseMusicbrainzResponse400 | refreshLibraryReleaseMusicbrainzResponse404 | refreshLibraryReleaseMusicbrainzResponse409 | refreshLibraryReleaseMusicbrainzResponse422 | refreshLibraryReleaseMusicbrainzResponse500 | refreshLibraryReleaseMusicbrainzResponse503) & {
   headers: Headers;
 };
 

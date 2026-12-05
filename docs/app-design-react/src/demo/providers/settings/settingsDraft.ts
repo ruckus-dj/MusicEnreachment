@@ -41,6 +41,7 @@ export type SettingsTextDraft = {
   musicBrainzMode: "" | "public" | "self-hosted";
   musicBrainzURL: string;
   musicBrainzDelay: string;
+  musicBrainzMetadataInterval: string;
   backgroundQueueSourceScan: string;
   backgroundQueueMatchingLocal: string;
   backgroundQueuePublicationPreparation: string;
@@ -90,6 +91,7 @@ const settingsTextDraftFields: SettingsDraftField[] = [
   "musicBrainzMode",
   "musicBrainzURL",
   "musicBrainzDelay",
+  "musicBrainzMetadataInterval",
   ...backgroundLoadTextFields,
 ] as SettingsDraftField[];
 
@@ -249,6 +251,8 @@ export function readSettingsDraft(
     if (!valid(parsed.value) || !valid(parsed.baseline)) return null;
     const complete = (draft: Partial<SettingsTextDraft>): SettingsTextDraft => {
       const next = { ...draft } as SettingsTextDraft;
+      if (typeof next.musicBrainzMetadataInterval !== "string")
+        next.musicBrainzMetadataInterval = "336";
       for (const field of backgroundLoadTextFields) {
         if (typeof next[field] !== "string")
           Object.assign(next, {

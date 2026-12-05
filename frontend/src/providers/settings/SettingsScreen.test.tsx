@@ -80,6 +80,7 @@ const settings = {
     musicbrainz_base_url: "",
     musicbrainz_self_hosted_throttle: false,
     musicbrainz_self_hosted_delay_seconds: 0.5,
+    musicbrainz_metadata_ttl_hours: 336,
     musicbrainz_verified_at: "2026-09-01T00:00:00Z",
     lrclib_enabled: true,
     sha256_enabled: true,
@@ -493,6 +494,96 @@ describe("SettingsScreen", () => {
     expect(
       readSettingsDraft(sessionStorage)?.sourceFileConcurrency?.value,
     ).toBe("not-a-number");
+  });
+
+  it("saves the MusicBrainz metadata interval with its expected value", async () => {
+    let hours = 336;
+    const writes = vi.fn();
+    server.use(
+      http.get("/api/settings", () =>
+        json({
+          ...settings,
+          settings: {
+            ...settings.settings,
+            musicbrainz_metadata_ttl_hours: hours,
+          },
+        }),
+      ),
+      http.put("/api/settings/musicbrainz", async ({ request }) => {
+        const body = (await request.json()) as { metadata_ttl_hours: number };
+        writes(body);
+        hours = body.metadata_ttl_hours;
+        return new HttpResponse(null, {
+          status: 204,
+          headers: { "X-MusicBrainz-Configuration-Identity": "identity" },
+        });
+      }),
+      http.post("/api/settings/musicbrainz/check", () =>
+        json({ success: true, error: "" }),
+      ),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    const input = screen.getByLabelText(
+      "Интервал обновления метаданных (часы)",
+    );
+    expect(input).toHaveValue(336);
+    fireEvent.change(input, { target: { value: "12" } });
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    expect(writes).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "480" } });
+    await waitFor(() =>
+      expect(
+        readSettingsDraft(sessionStorage)?.musicBrainzMetadataInterval?.value,
+      ).toBe("480"),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    await waitFor(() =>
+      expect(writes).toHaveBeenCalledWith({
+        metadata_ttl_hours: 480,
+        expected: { metadata_ttl_hours: 336 },
+      }),
+    );
+    await waitFor(() => expect(input).toHaveValue(480));
+  });
+
+  it("keeps the interval draft visible when the server reports a conflict", async () => {
+    let hours = 336;
+    server.use(
+      http.get("/api/settings", () =>
+        json({
+          ...settings,
+          settings: {
+            ...settings.settings,
+            musicbrainz_metadata_ttl_hours: hours,
+          },
+        }),
+      ),
+      http.put("/api/settings/musicbrainz", () => {
+        hours = 720;
+        return HttpResponse.json({ error: "conflict" }, { status: 409 });
+      }),
+    );
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    const input = screen.getByLabelText(
+      "Интервал обновления метаданных (часы)",
+    );
+    fireEvent.change(input, { target: { value: "480" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
+    );
+    await waitFor(() => expect(input).toHaveValue(480));
+    await waitFor(() =>
+      expect(
+        screen.getByText(/Настройки изменились на сервере/),
+      ).toBeInTheDocument(),
+    );
   });
 
   it("rejects an API path in a self-hosted MusicBrainz website address", async () => {

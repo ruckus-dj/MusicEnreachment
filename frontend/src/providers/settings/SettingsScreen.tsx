@@ -157,6 +157,7 @@ type MusicBrainzSavedSnapshot = {
   baseURL: string;
   delay: number;
   throttle: boolean;
+  metadataInterval: number;
 };
 type SettingsNotice = {
   key: SettingsMessageKey;
@@ -366,6 +367,7 @@ function musicBrainzSavedSnapshot(
     baseURL: settings.musicbrainz_base_url,
     delay: settings.musicbrainz_self_hosted_delay_seconds,
     throttle: settings.musicbrainz_self_hosted_throttle,
+    metadataInterval: settings.musicbrainz_metadata_ttl_hours,
   };
 }
 
@@ -575,18 +577,21 @@ const sameMusicBrainz = (
     baseURL: string;
     selfHostedThrottle: boolean;
     selfHostedDelaySeconds: string;
+    metadataInterval: string;
   },
   right: {
     mode: UpdateMusicBrainzBodyMode;
     baseURL: string;
     selfHostedThrottle: boolean;
     selfHostedDelaySeconds: string;
+    metadataInterval: string;
   },
 ) =>
   left.mode === right.mode &&
   left.baseURL === right.baseURL &&
   left.selfHostedThrottle === right.selfHostedThrottle &&
-  left.selfHostedDelaySeconds === right.selfHostedDelaySeconds;
+  left.selfHostedDelaySeconds === right.selfHostedDelaySeconds &&
+  left.metadataInterval === right.metadataInterval;
 
 function matchingThresholdNumber(value: string): number | undefined {
   const normalized = value.trim().replace(",", ".");
@@ -761,6 +766,7 @@ function useSettingsModel(): SettingsScreenData {
       const mode = restoredSettingsDraft?.musicBrainzMode;
       const url = restoredSettingsDraft?.musicBrainzURL;
       const delay = restoredSettingsDraft?.musicBrainzDelay;
+      const interval = restoredSettingsDraft?.musicBrainzMetadataInterval;
       if (!mode || !url || !delay) return undefined;
       return {
         value: {
@@ -768,14 +774,21 @@ function useSettingsModel(): SettingsScreenData {
           baseURL: url.value,
           selfHostedThrottle: false,
           selfHostedDelaySeconds: delay.value,
+          metadataInterval: interval?.value ?? "336",
         },
         baseline: {
           mode: mode.baseline as UpdateMusicBrainzBodyMode,
           baseURL: url.baseline,
           selfHostedThrottle: false,
           selfHostedDelaySeconds: delay.baseline,
+          metadataInterval: interval?.baseline ?? "336",
         },
-        revision: Math.max(mode.revision, url.revision, delay.revision),
+        revision: Math.max(
+          mode.revision,
+          url.revision,
+          delay.revision,
+          interval?.revision ?? 0,
+        ),
       };
     })(),
   );
@@ -988,6 +1001,7 @@ function useSettingsModel(): SettingsScreenData {
         selfHostedDelaySeconds: String(
           settings.musicbrainz_self_hosted_delay_seconds,
         ),
+        metadataInterval: String(settings.musicbrainz_metadata_ttl_hours),
       });
       lrclib.sync(settings.lrclib_enabled);
       sha256.sync(settings.sha256_enabled);
@@ -1076,6 +1090,11 @@ function useSettingsModel(): SettingsScreenData {
               musicBrainzDelay: {
                 value: musicDraft.value.selfHostedDelaySeconds,
                 baseline: musicDraft.baseline.selfHostedDelaySeconds,
+                revision: musicDraft.revision,
+              },
+              musicBrainzMetadataInterval: {
+                value: musicDraft.value.metadataInterval,
+                baseline: musicDraft.baseline.metadataInterval,
                 revision: musicDraft.revision,
               },
             }
@@ -1487,6 +1506,11 @@ function useSettingsModel(): SettingsScreenData {
             musicBrainzDelay: {
               value: musicValue.selfHostedDelaySeconds,
               baseline: musicBaseline.selfHostedDelaySeconds,
+              revision: musicBrainz.revision,
+            },
+            musicBrainzMetadataInterval: {
+              value: musicValue.metadataInterval,
+              baseline: musicBaseline.metadataInterval,
               revision: musicBrainz.revision,
             },
           }
@@ -2705,6 +2729,18 @@ function useSettingsModel(): SettingsScreenData {
     const delayChanged =
       payload.mode === "self-hosted" &&
       payload.selfHostedDelaySeconds !== baseline.selfHostedDelaySeconds;
+    const intervalChanged =
+      payload.metadataInterval !== baseline.metadataInterval;
+    const interval = Number(payload.metadataInterval);
+    if (
+      intervalChanged &&
+      (!/^\d+$/.test(payload.metadataInterval) ||
+        !Number.isSafeInteger(interval) ||
+        interval < 24 ||
+        interval > 2562047)
+    ) {
+      return { status: "invalid", group: "musicBrainz" };
+    }
     const throttleChanged =
       payload.mode === "self-hosted" &&
       payload.selfHostedThrottle !== baseline.selfHostedThrottle;
@@ -2737,7 +2773,11 @@ function useSettingsModel(): SettingsScreenData {
       addressIdentity.current !== undefined &&
       addressIdentity.current !== authSettings?.musicbrainz_config_identity;
     if (
-      (targetChanged || delayChanged || throttleChanged || authChanged) &&
+      (targetChanged ||
+        delayChanged ||
+        throttleChanged ||
+        authChanged ||
+        intervalChanged) &&
       ("musicBrainz" in conflictValues || identityConflict) &&
       !Object.hasOwn(authorizedConflictExpected.current, "musicBrainz")
     ) {
@@ -2767,7 +2807,11 @@ function useSettingsModel(): SettingsScreenData {
     setError("");
     setNotice(null);
     const shouldSaveDraft =
-      targetChanged || delayChanged || throttleChanged || authChanged;
+      targetChanged ||
+      delayChanged ||
+      throttleChanged ||
+      authChanged ||
+      intervalChanged;
     let targetAccepted = false;
     let targetConfirmed = !shouldSaveDraft;
     let checkIdentity: string | undefined;
@@ -2790,6 +2834,7 @@ function useSettingsModel(): SettingsScreenData {
               baseURL: baseline.baseURL,
               delay: Number(baseline.selfHostedDelaySeconds),
               throttle: baseline.selfHostedThrottle,
+              metadataInterval: Number(baseline.metadataInterval),
             };
         const replacement = expectedForSave("musicBrainz", fallbackSnapshot);
         const body: {
@@ -2797,6 +2842,7 @@ function useSettingsModel(): SettingsScreenData {
           base_url?: string;
           self_hosted_delay_seconds?: number;
           self_hosted_throttle?: boolean;
+          metadata_ttl_hours?: number;
           expected: UpdateMusicBrainzExpectedBody;
           basic_auth?:
             | { username: string; password: string }
@@ -2836,6 +2882,14 @@ function useSettingsModel(): SettingsScreenData {
             ? replacement.throttle
             : baseline.selfHostedThrottle;
         }
+        if (intervalChanged) {
+          body.metadata_ttl_hours = interval;
+          Object.assign(expected, {
+            metadata_ttl_hours: replacingConflict
+              ? replacement.metadataInterval
+              : Number(baseline.metadataInterval),
+          });
+        }
         const saved = await updateMusicbrainzSettings(body);
         await acceptSettingsWrite(saved, 204);
         checkIdentity =
@@ -2863,7 +2917,9 @@ function useSettingsModel(): SettingsScreenData {
                   delay) ||
               (throttleChanged &&
                 fresh.settings.musicbrainz_self_hosted_throttle !==
-                  payload.selfHostedThrottle)
+                  payload.selfHostedThrottle) ||
+              (intervalChanged &&
+                fresh.settings.musicbrainz_metadata_ttl_hours !== interval)
             )
               throw new SettingsLocalizedError(
                 settingsNotice("serverDidNotConfirmMusicBrainz"),
@@ -2895,6 +2951,12 @@ function useSettingsModel(): SettingsScreenData {
                 "selfHostedThrottle",
                 payload.selfHostedThrottle,
                 fresh.settings.musicbrainz_self_hosted_throttle,
+              );
+            if (intervalChanged)
+              musicBrainz.acknowledgeField(
+                "metadataInterval",
+                payload.metadataInterval,
+                String(fresh.settings.musicbrainz_metadata_ttl_hours),
               );
           });
           targetConfirmed = true;
@@ -3554,7 +3616,9 @@ function useSettingsModel(): SettingsScreenData {
         musicDraft.value.selfHostedDelaySeconds !==
           musicDraft.baseline.selfHostedDelaySeconds ||
         musicDraft.value.selfHostedThrottle !==
-          musicDraft.baseline.selfHostedThrottle) &&
+          musicDraft.baseline.selfHostedThrottle ||
+        musicDraft.value.metadataInterval !==
+          musicDraft.baseline.metadataInterval) &&
       ((state.settings.musicbrainz_mode === "self-hosted"
         ? "self-hosted"
         : "public") !== musicDraft.baseline.mode ||
@@ -3562,13 +3626,16 @@ function useSettingsModel(): SettingsScreenData {
         String(state.settings.musicbrainz_self_hosted_delay_seconds) !==
           musicDraft.baseline.selfHostedDelaySeconds ||
         state.settings.musicbrainz_self_hosted_throttle !==
-          musicDraft.baseline.selfHostedThrottle)
+          musicDraft.baseline.selfHostedThrottle ||
+        String(state.settings.musicbrainz_metadata_ttl_hours) !==
+          musicDraft.baseline.metadataInterval)
     ) {
       values.musicBrainz = {
         mode: state.settings.musicbrainz_mode,
         baseURL: state.settings.musicbrainz_base_url,
         delay: state.settings.musicbrainz_self_hosted_delay_seconds,
         throttle: state.settings.musicbrainz_self_hosted_throttle,
+        metadataInterval: state.settings.musicbrainz_metadata_ttl_hours,
       };
     }
     if (
@@ -3689,6 +3756,7 @@ function useSettingsModel(): SettingsScreenData {
               selfHostedDelaySeconds: String(
                 current.musicbrainz_self_hosted_delay_seconds,
               ),
+              metadataInterval: String(current.musicbrainz_metadata_ttl_hours),
             },
             musicBrainz.capture().revision,
           );
@@ -4092,6 +4160,8 @@ function useSettingsModel(): SettingsScreenData {
                     throttle: musicBrainz.value?.selfHostedThrottle ?? false,
                     delaySeconds:
                       musicBrainz.value?.selfHostedDelaySeconds ?? "0.5",
+                    metadataInterval:
+                      musicBrainz.value?.metadataInterval ?? "336",
                     verifiedAt: state.settings.musicbrainz_verified_at ?? null,
                     dirty:
                       musicBrainz.dirty ||
@@ -4132,6 +4202,13 @@ function useSettingsModel(): SettingsScreenData {
                     enabled: lrclib.value ?? state.settings.lrclib_enabled,
                     dirty: lrclib.dirty,
                   },
+                  errors: {
+                    musicBrainzMetadataInterval:
+                      musicBrainz.value !== undefined &&
+                      (!/^\d+$/.test(musicBrainz.value.metadataInterval) ||
+                        Number(musicBrainz.value.metadataInterval) < 24 ||
+                        Number(musicBrainz.value.metadataInterval) > 2562047),
+                  },
                 },
                 actions: {
                   onAcoustIDApplicationKeyChange: setAcoustIDApplicationKey,
@@ -4164,6 +4241,11 @@ function useSettingsModel(): SettingsScreenData {
                         ...currentValue,
                         selfHostedDelaySeconds,
                       });
+                  },
+                  onMusicBrainzMetadataIntervalChange: (metadataInterval) => {
+                    const currentValue = musicBrainz.value;
+                    if (currentValue)
+                      musicBrainz.update({ ...currentValue, metadataInterval });
                   },
                   onSaveAndCheckMusicBrainz: () => void checkMusicBrainz(),
                   onLrclibEnabledChange: saveLrclib,

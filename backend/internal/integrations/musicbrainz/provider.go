@@ -627,6 +627,14 @@ func cloneRaw(raw json.RawMessage) json.RawMessage {
 var ErrTemporarilyUnavailable = errors.New("musicbrainz is temporarily unavailable")
 
 func safeProviderError(ctx context.Context, _ error) error {
+	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
+		collector.mu.Lock()
+		err := collector.preWireError
+		collector.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
 	dispatchedFailure := ctx.Err() == nil || errors.Is(context.Cause(ctx), errMusicBrainzRequestDeadline)
 	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok &&
 		dispatchedFailure && collector.wasUnavailable() {

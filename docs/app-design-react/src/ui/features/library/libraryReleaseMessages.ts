@@ -31,7 +31,8 @@ const messages = {
     refreshMusicBrainz: "Refresh MusicBrainz data",
     waitingMusicBrainz: "Waiting for MusicBrainz refresh…",
     musicBrainzUpdated:
-      "MusicBrainz data updated. Publication refresh runs separately.",
+      "MusicBrainz check complete. Publication refresh runs separately.",
+    musicBrainzFresh: "MusicBrainz data is already fresh; no check is due.",
     musicBrainzFailed: "MusicBrainz refresh ended with status: {state}.",
     refreshPreviewFailed: "Could not refresh metadata preview.",
     refreshReleaseFailed: "Could not refresh release data.",
@@ -136,7 +137,9 @@ const messages = {
     refreshMusicBrainz: "Обновить данные MusicBrainz",
     waitingMusicBrainz: "Ожидание обновления данных MusicBrainz…",
     musicBrainzUpdated:
-      "Данные MusicBrainz обновлены. Обновление публикаций выполняется отдельно.",
+      "Проверка MusicBrainz завершена. Обновление публикаций выполняется отдельно.",
+    musicBrainzFresh:
+      "Данные MusicBrainz актуальны; проверка пока не требуется.",
     musicBrainzFailed:
       "Обновление MusicBrainz завершилось со статусом: {state}.",
     refreshPreviewFailed: "Не удалось обновить предпросмотр метаданных.",

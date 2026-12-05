@@ -406,6 +406,7 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, artifactCleanupWorker)
 		registerPublicationSourceCleanupWorkers(workers, publicationSourceCleanupWorkers)
 		river.AddWorker(workers, providerFetchWorker)
+		river.AddWorker(workers, jobs.NewMusicBrainzTTLSweepWorker(service.NewMusicBrainzTTLSweep(providerFetch, setupManagerRepository, riverSlot)))
 		river.AddWorker(workers, jobs.NewProviderCatalogEntityWorker(providerFetch))
 		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(providerFetch))
 		river.AddWorker(workers, publicationAutoAlbumWorker)
@@ -465,7 +466,7 @@ func Run(ctx context.Context, config Config) error {
 		queueLimits.ApplyBackgroundLoad(next.QueueWorkers, next.MusicBrainzSelfHostedConcurrency)
 	})
 	riverClient, riverListenerPool, err := jobs.PrepareWithWorkerLimits(
-		ctx, config.DatabaseURL, sqldb, registerWorkers, queueLimits,
+		ctx, config.DatabaseURL, sqldb, registerWorkers, queueLimits, jobs.NewMusicBrainzTTLSweepPeriodicJob(),
 	)
 	if err != nil {
 		return err
@@ -553,7 +554,8 @@ func Run(ctx context.Context, config Config) error {
 	catchUpTerminalHandoffs := func(ctx context.Context) error {
 		enrichmentHandoff.Wake()
 		_, reconcileErr := setupManagerRepository.DispatchPendingPublicationReconciliations(ctx, riverSlot)
-		return parkDuringToolInstallation(errors.Join(setupManagerRepository.RecoverTerminalSourceScanHandoffs(ctx),
+		ttlErr := jobs.RecoverTerminalMusicBrainzTTL(ctx, setupManagerRepository, operationService, nil)
+		return errors.Join(ttlErr, parkDuringToolInstallation(errors.Join(setupManagerRepository.RecoverTerminalSourceScanHandoffs(ctx),
 			sourceInventory.RecoverTerminalSourceAnalysisDeliveries(ctx),
 			catchUpSourceCleanup(ctx),
 			setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequests(ctx, riverSlot),
@@ -562,7 +564,7 @@ func Run(ctx context.Context, config Config) error {
 			setupManagerRepository.RecoverAutomaticAlbumArtwork(ctx, riverSlot),
 			setupManagerRepository.RecoverTerminalPublications(ctx),
 			matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx),
-			catchUpLocalRechecks(ctx), reconcileErr))
+			catchUpLocalRechecks(ctx), reconcileErr)))
 	}
 	handoffContext, stopHandoff := context.WithCancel(ctx)
 	enrichmentDispatcher := service.NewProviderEnrichmentDispatcher(registry, persistence.NewProviderCacheRepository(db), riverSlot)
@@ -614,6 +616,8 @@ func Run(ctx context.Context, config Config) error {
 					return catchUpTerminalHandoffs(ctx)
 				}
 				switch kind {
+				case (service.ProviderFetchOperationArgs{}).Kind(), (service.OperationJobArgs{}).Kind():
+					return jobs.RecoverTerminalMusicBrainzTTL(ctx, setupManagerRepository, operationService, &jobID)
 				case (persistence.MusicBrainzCatalogEntityArgs{}).Kind():
 					enrichmentHandoff.Wake()
 					return nil

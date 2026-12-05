@@ -24,12 +24,37 @@ import (
 const ResponseBodyLimit = 8 << 20
 
 type requestCollectorKey struct{}
+type preWireCheckKey struct{}
+
+// WithPreWireCheck installs an optional request-specific check. It runs after
+// all MusicBrainz permits and throttles, immediately before the HTTP transport.
+func WithPreWireCheck(ctx context.Context, check func(context.Context) error) context.Context {
+	return context.WithValue(ctx, preWireCheckKey{}, check)
+}
 
 type responseCollector struct {
 	mu           sync.Mutex
 	responses    [][]byte
 	contentTypes []string
 	unavailable  bool
+	preWireError error
+}
+
+type preWireTransport struct{ base http.RoundTripper }
+
+func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if check, ok := req.Context().Value(preWireCheckKey{}).(func(context.Context) error); ok && check != nil {
+		if err := check(req.Context()); err != nil {
+			if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok {
+				collector.mu.Lock()
+				collector.preWireError = err
+				collector.mu.Unlock()
+			}
+			closeRequestBody(req)
+			return nil, err
+		}
+	}
+	return t.base.RoundTrip(req)
 }
 
 func (c *responseCollector) observeAvailability(status int, err error) {
@@ -294,7 +319,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	base = provideractivity.ObserveTransport(base)
+	base = preWireTransport{base: provideractivity.ObserveTransport(base)}
 	public := IsPublicHost(req.URL.Hostname())
 	requestTransport := base
 	if !public {
@@ -319,7 +344,12 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			if response != nil {
 				status = response.StatusCode
 			}
-			collector.observeAvailability(status, roundTripErr)
+			collector.mu.Lock()
+			preWireError := collector.preWireError
+			collector.mu.Unlock()
+			if preWireError == nil {
+				collector.observeAvailability(status, roundTripErr)
+			}
 		}
 		if roundTripErr != nil {
 			return nil, roundTripErr

@@ -965,12 +965,10 @@ func (repository *SetupManagerRepository) TransitionLibraryRecordingSearchReplay
 func (repository *SetupManagerRepository) transitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, client RiverInserter, libraryReplay bool, transition func(*Operation) error) (bool, error) {
 	changed := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if libraryReplay {
-			// Configuration writers and discovery acceptance take this gate before
-			// operation/source locks. Preserve that order on replay.
-			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-				return fmt.Errorf("lock library recording search configuration: %w", err)
-			}
+		// Failure cooldowns and recording search replay share the configuration
+		// fence, which precedes the operation row lock.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return fmt.Errorf("lock provider operation configuration: %w", err)
 		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, id)
 		if err != nil {
@@ -984,6 +982,7 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 				return err
 			}
 		}
+		wasActive := operation.State == "queued" || operation.State == "running"
 		if err := transition(operation); err != nil {
 			return err
 		}
@@ -1008,6 +1007,11 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 		operation.UpdatedAt = time.Now().UTC()
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "attempt", "started_at", "finished_at", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("transition provider operation delivery: %w", err)
+		}
+		if wasActive && operation.State == "failed" {
+			if err := recordMusicBrainzTTLFailure(ctx, tx, operation); err != nil {
+				return err
+			}
 		}
 		if operation.State == "succeeded" || operation.State == "failed" {
 			if operation.State == "succeeded" {
@@ -1339,6 +1343,15 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		} else if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("retry operation: lock output admission gate: %w", err)
 		}
+		if IsMusicBrainzTTLOperation(captured) {
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+				return fmt.Errorf("retry MusicBrainz TTL: lock configuration: %w", err)
+			}
+			key := fmt.Sprintf("%s:%s:%s:%s", captured.Kind, *captured.ProviderSourceID, *captured.ProviderConfigurationIdentity, *captured.ProviderCacheKey)
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`, "active-provider-operation", key); err != nil {
+				return fmt.Errorf("retry MusicBrainz TTL: lock key: %w", err)
+			}
+		}
 		switch captured.Kind {
 		case "install", "activate", "delete":
 			if err := lockToolsMoveGateShared(ctx, tx); err != nil {
@@ -1382,6 +1395,51 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		}
 		if locked.State != "failed" {
 			return fmt.Errorf("only failed operations can be retried")
+		}
+		if IsMusicBrainzTTLOperation(captured) {
+			if !IsMusicBrainzTTLOperation(locked) || *locked.ProviderSourceID != *captured.ProviderSourceID ||
+				*locked.ProviderConfigurationIdentity != *captured.ProviderConfigurationIdentity || *locked.ProviderCacheKey != *captured.ProviderCacheKey {
+				return fmt.Errorf("retry MusicBrainz TTL: operation target changed")
+			}
+			var current bool
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM provider_source s JOIN provider p ON p.id=s.provider_id AND p.code='musicbrainz'
+				JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
+				WHERE s.id=? AND s.configuration_identity=?)`, *locked.ProviderSourceID, *locked.ProviderConfigurationIdentity).Scan(ctx, &current); err != nil {
+				return fmt.Errorf("retry MusicBrainz TTL: check configuration: %w", err)
+			}
+			if !current {
+				return fmt.Errorf("retry MusicBrainz TTL: configuration changed")
+			}
+			cooling, err := musicBrainzTTLCooling(ctx, tx, locked, time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			if cooling {
+				return ErrMusicBrainzTTLCooling
+			}
+			sibling := new(Operation)
+			err = tx.NewSelect().Model(sibling).
+				Where("id <> ?", locked.ID).Where("kind = ?", locked.Kind).
+				Where("provider_source_id = ?", *locked.ProviderSourceID).
+				Where("provider_configuration_identity = ?", *locked.ProviderConfigurationIdentity).
+				Where("provider_cache_key = ?", *locked.ProviderCacheKey).
+				Where(musicBrainzTTLIntentSQL("")).
+				Where("state IN ('queued','running')").Order("created_at DESC").Limit(1).Scan(ctx)
+			if err == nil {
+				operation = sibling
+				return nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("retry MusicBrainz TTL: read active operation: %w", err)
+			}
+			cooling, err = musicBrainzTTLCooling(ctx, tx, locked, time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			if cooling {
+				return ErrMusicBrainzTTLCooling
+			}
 		}
 		if locked.Kind == "install" && locked.TargetInstallationID != nil {
 			if err := repository.checkInitialInstallationAdmission(ctx, tx, capturedInstallation.PackageKind, locked.ID, *locked.TargetInstallationID); err != nil {

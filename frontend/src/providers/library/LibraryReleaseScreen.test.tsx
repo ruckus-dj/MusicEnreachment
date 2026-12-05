@@ -972,6 +972,60 @@ it("hides stale measurements on a failed position read and recovers with the new
   );
 });
 
+it("reports a fresh MusicBrainz release without subscribing to an operation", async () => {
+  const storage = createMemoryStorage();
+  storage.setItem("melotrove-language", "en");
+  vi.stubGlobal("localStorage", storage);
+  DataChangeEventSource.instances = [];
+  vi.stubGlobal("EventSource", DataChangeEventSource);
+  let operationReads = 0;
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () =>
+      HttpResponse.json(release(false, "generation-1", true)),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/metadata",
+      () => HttpResponse.json(metadata),
+    ),
+    http.get(
+      "*/api/library/releases/:releaseId/positions/:positionId/publication",
+      () => HttpResponse.json(publication(false)),
+    ),
+    http.post(
+      "*/api/library/releases/:releaseId/musicbrainz-refresh",
+      () => new HttpResponse(null, { status: 204 }),
+    ),
+    http.get("*/api/operations/:operationId", () => {
+      operationReads += 1;
+      return HttpResponse.json({}, { status: 500 });
+    }),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <I18nProvider>
+      <QueryClientProvider client={client}>
+        <LibraryReleaseScreen releaseId={releaseID} positionId={positionID} />
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+  await openPositionTab("metadata");
+  const button = await screen.findByRole("button", {
+    name: "Refresh MusicBrainz data",
+  });
+  const streams = DataChangeEventSource.instances.length;
+  fireEvent.click(button);
+  expect(
+    await screen.findByText(
+      "MusicBrainz data is already fresh; no check is due.",
+    ),
+  ).toBeVisible();
+  expect(button).toBeEnabled();
+  expect(operationReads).toBe(0);
+  expect(DataChangeEventSource.instances).toHaveLength(streams);
+});
+
 it("retains a lyrics draft and completed operation notice when locale changes without new requests", async () => {
   const reads = { release: 0, metadata: 0, publication: 0 };
   server.use(
@@ -1030,7 +1084,7 @@ it("retains a lyrics draft and completed operation notice when locale changes wi
     screen.getByRole("button", { name: "Refresh MusicBrainz data" }),
   );
   const successNotice =
-    "MusicBrainz data updated. Publication refresh runs separately.";
+    "MusicBrainz check complete. Publication refresh runs separately.";
   await screen.findByText(successNotice);
   await waitFor(() => {
     expect(reads.release).toBeGreaterThan(1);
@@ -1056,7 +1110,7 @@ it("retains a lyrics draft and completed operation notice when locale changes wi
   ).toHaveValue("unsaved lyrics draft");
   expect(
     await screen.findByText(
-      "Данные MusicBrainz обновлены. Обновление публикаций выполняется отдельно.",
+      "Проверка MusicBrainz завершена. Обновление публикаций выполняется отдельно.",
     ),
   ).toBeInTheDocument();
   expect(reads).toEqual(requestCountsBeforeLocaleChange);

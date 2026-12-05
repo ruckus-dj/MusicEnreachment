@@ -1,0 +1,82 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+)
+
+const musicBrainzTTLSweepBudget = 32
+
+type musicBrainzTTLSweepRepository interface {
+	ListMusicBrainzTTLDue(context.Context, uuid.UUID, string, time.Duration, time.Time, int) ([]persistence.MusicBrainzTTLCandidate, error)
+	AdmitMusicBrainzTTL(context.Context, *persistence.Operation, persistence.RiverInserter, river.JobArgs, time.Duration, time.Time, int) (persistence.MusicBrainzTTLAdmission, error)
+}
+
+// MusicBrainzTTLSweep only reads database state and admits durable jobs.
+type MusicBrainzTTLSweep struct {
+	fetch      *ProviderFetchService
+	repository musicBrainzTTLSweepRepository
+	river      persistence.RiverInserter
+}
+
+func NewMusicBrainzTTLSweep(fetch *ProviderFetchService, repository musicBrainzTTLSweepRepository, client persistence.RiverInserter) *MusicBrainzTTLSweep {
+	return &MusicBrainzTTLSweep{fetch: fetch, repository: repository, river: client}
+}
+
+func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
+	if sweep == nil || sweep.fetch == nil || sweep.repository == nil || sweep.river == nil {
+		return errors.New("MusicBrainz TTL sweep is unavailable")
+	}
+	source, err := sweep.fetch.ResolveCurrentMusicBrainzSource(ctx)
+	if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	hours, err := sweep.fetch.registry.GetMusicBrainzMetadataTTLHours(ctx)
+	if err != nil {
+		return fmt.Errorf("read MusicBrainz metadata TTL: %w", err)
+	}
+	ttl, now := time.Duration(hours)*time.Hour, time.Now().UTC()
+	candidates, err := sweep.repository.ListMusicBrainzTTLDue(ctx, source.ID, source.ConfigurationIdentity, ttl, now, musicBrainzTTLSweepBudget)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
+		kind, limit := candidate.Kind+"_lookup", 0
+		if candidate.Kind == "artist_discography" {
+			kind, limit = "artist_discography", 100
+		}
+		operation, err := sweep.fetch.PrepareOperation(ctx, kind, candidate.MBID, 0, limit, false)
+		if err != nil {
+			return fmt.Errorf("prepare MusicBrainz TTL operation: %w", err)
+		}
+		// PrepareOperation re-reads configuration; do not admit a candidate
+		// selected from a source that changed between the two reads.
+		if *operation.ProviderSourceID != source.ID || *operation.ProviderConfigurationIdentity != source.ConfigurationIdentity {
+			return errors.New("MusicBrainz configuration changed during TTL sweep")
+		}
+		var intent providerFetchIntent
+		if err := json.Unmarshal(operation.InputSnapshot, &intent); err != nil {
+			return fmt.Errorf("decode MusicBrainz TTL intent: %w", err)
+		}
+		intent.TTLRefresh = true
+		operation.InputSnapshot, err = json.Marshal(intent)
+		if err != nil {
+			return fmt.Errorf("encode MusicBrainz TTL intent: %w", err)
+		}
+		args := ProviderFetchOperationArgs{OperationID: operation.ID, Discography: intent.Discography}
+		if _, err := sweep.repository.AdmitMusicBrainzTTL(ctx, operation, sweep.river, args, ttl, now, 4); err != nil {
+			return fmt.Errorf("admit MusicBrainz TTL operation: %w", err)
+		}
+	}
+	return nil
+}

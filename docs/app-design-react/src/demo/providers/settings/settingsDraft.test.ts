@@ -26,6 +26,7 @@ const baseline = {
   musicBrainzMode: "public" as const,
   musicBrainzURL: "",
   musicBrainzDelay: "0",
+  musicBrainzMetadataInterval: "336",
 };
 
 beforeEach(() => {

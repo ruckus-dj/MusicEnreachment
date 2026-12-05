@@ -147,7 +147,7 @@ func TestArtistDiscographyMembershipMigrationPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rollback empty membership migration: %v", err)
 	}
-	assertMigrationGroup(t, group, []string{artistDiscographyMembershipMigration, artistLookupOperationMigration, matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration}, "rolled back membership")
+	assertMigrationGroup(t, group, []string{artistDiscographyMembershipMigration, artistLookupOperationMigration, matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration, musicBrainzTTLCooldownMigration}, "rolled back membership")
 }
 
 func TestArtistDiscographyMembershipMigrationRejectsExistingIncompleteRows(t *testing.T) {

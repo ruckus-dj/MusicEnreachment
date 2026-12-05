@@ -120,6 +120,7 @@ export interface DemoSettings {
   musicBrainzURL?: string;
   musicBrainzThrottle?: boolean;
   musicBrainzDelay?: string;
+  musicBrainzMetadataInterval?: string;
   musicBrainzVerified?: boolean;
   musicBrainzVerifiedFingerprint?: string;
   hasAcoustIDApplicationKey?: boolean;
@@ -171,6 +172,7 @@ export const initialDemoSettings: DemoSettings = {
   musicBrainzURL: "",
   musicBrainzThrottle: false,
   musicBrainzDelay: "",
+  musicBrainzMetadataInterval: "336",
   musicBrainzVerified: false,
   hasAcoustIDApplicationKey: false,
   acoustIDVerified: false,
@@ -235,6 +237,7 @@ function settingsTextBaseline(settings: DemoSettings): SettingsTextDraft {
     musicBrainzMode: settings.musicBrainzMode ?? "",
     musicBrainzURL: settings.musicBrainzURL ?? "",
     musicBrainzDelay: settings.musicBrainzDelay ?? "",
+    musicBrainzMetadataInterval: settings.musicBrainzMetadataInterval ?? "336",
     ...backgroundLoadDraftPatch(
       backgroundLoadValues(
         settings.backgroundLoad ?? initialDemoBackgroundLoad,
@@ -284,7 +287,12 @@ const conflictGroupFields: Record<
   workDirectory: ["workDirectory"],
   outputDirectory: ["outputDirectory"],
   toolsDirectory: ["toolsPath"],
-  musicBrainz: ["musicBrainzMode", "musicBrainzURL", "musicBrainzDelay"],
+  musicBrainz: [
+    "musicBrainzMode",
+    "musicBrainzURL",
+    "musicBrainzDelay",
+    "musicBrainzMetadataInterval",
+  ],
   backgroundLoad: backgroundLoadTextFields,
 };
 
@@ -322,11 +330,16 @@ function conflictGroupValue(
   switch (group) {
     case "musicBrainz": {
       const mode = values.musicBrainzMode;
-      if (mode !== "self-hosted") return displaySettingValue(mode || "—");
+      if (mode !== "self-hosted")
+        return [
+          displaySettingValue(mode || "—"),
+          displaySettingValue(values.musicBrainzMetadataInterval),
+        ].join(" ");
       return [
         displaySettingValue(mode),
         displaySettingValue(values.musicBrainzURL),
         displaySettingValue(values.musicBrainzDelay),
+        displaySettingValue(values.musicBrainzMetadataInterval),
       ].join(" ");
     }
     case "concurrency":
@@ -605,10 +618,12 @@ export function useSettingsScreenDemoProvider({
     "musicBrainzMode",
     "musicBrainzURL",
     "musicBrainzDelay",
+    "musicBrainzMetadataInterval",
   ] as const;
   const selfHostedDraft = draftState.value.musicBrainzMode === "self-hosted";
   const isApplicableProviderField = (field: keyof SettingsTextDraft) =>
     field === "musicBrainzMode" ||
+    field === "musicBrainzMetadataInterval" ||
     (selfHostedDraft &&
       (field === "musicBrainzURL" || field === "musicBrainzDelay"));
   const providerDirty = providerFields.some(
@@ -815,6 +830,13 @@ export function useSettingsScreenDemoProvider({
       !validProviderDelay(value.musicBrainzDelay)
     )
       errors.musicBrainzDelay = copy.invalidDelay;
+    if (
+      providerDirty &&
+      (!/^\d+$/.test(value.musicBrainzMetadataInterval) ||
+        Number(value.musicBrainzMetadataInterval) < 24 ||
+        Number(value.musicBrainzMetadataInterval) > 2562047)
+    )
+      errors.musicBrainzMetadataInterval = "invalid";
     setFieldErrors(errors);
     if (Object.keys(errors).length) {
       const firstBackground = backgroundLoadTextFields.find(
@@ -830,7 +852,9 @@ export function useSettingsScreenDemoProvider({
               ? "musicBrainzMode"
               : errors.musicBrainzURL
                 ? "musicBrainzURL"
-                : "musicBrainzDelay";
+                : errors.musicBrainzDelay
+                  ? "musicBrainzDelay"
+                  : "musicBrainzMetadataInterval";
       const target = first as Parameters<typeof requestSettingsFocus>[0];
       if (leavePrompt && firstBackground) leaveFocusTarget.current = target;
       else requestSettingsFocus(target);
@@ -840,6 +864,7 @@ export function useSettingsScreenDemoProvider({
         musicBrainzMode: "saveLeaveInvalid",
         musicBrainzURL: "invalidMusicBrainzUrl",
         musicBrainzDelay: "invalidMusicBrainzDelay",
+        musicBrainzMetadataInterval: "saveLeaveInvalid",
       } as const;
       setLeaveValidation(
         firstBackground
@@ -904,6 +929,7 @@ export function useSettingsScreenDemoProvider({
       musicBrainzMode,
       musicBrainzURL,
       musicBrainzDelay,
+      musicBrainzMetadataInterval: merged.musicBrainzMetadataInterval,
       publicationTemplate,
       workDirectory,
     };
@@ -913,6 +939,7 @@ export function useSettingsScreenDemoProvider({
       concurrency,
       matchingPairThreshold,
       musicBrainzMode,
+      musicBrainzMetadataInterval: merged.musicBrainzMetadataInterval,
       ...(selfHostedDraft && { musicBrainzURL, musicBrainzDelay }),
       publicationTemplate,
       workDirectory,
@@ -925,6 +952,7 @@ export function useSettingsScreenDemoProvider({
       musicBrainzMode,
       musicBrainzURL,
       musicBrainzDelay,
+      musicBrainzMetadataInterval: merged.musicBrainzMetadataInterval,
       publicationTemplate,
       workDirectory,
       ...(providerDirty && {
@@ -1179,6 +1207,7 @@ export function useSettingsScreenDemoProvider({
       musicBrainzMode,
       musicBrainzURL: savedMusicBrainzURL,
       musicBrainzDelay: savedMusicBrainzDelay,
+      musicBrainzMetadataInterval: draftState.value.musicBrainzMetadataInterval,
       musicBrainzVerified: checkMusicBrainz ? preserveProof : true,
       musicBrainzVerifiedFingerprint: fingerprint,
     });
@@ -1186,6 +1215,7 @@ export function useSettingsScreenDemoProvider({
       baseline: {
         ...current.baseline,
         musicBrainzMode,
+        musicBrainzMetadataInterval: current.value.musicBrainzMetadataInterval,
         ...(selfHosted && {
           musicBrainzURL: savedMusicBrainzURL,
           musicBrainzDelay: savedMusicBrainzDelay,
@@ -1222,12 +1252,20 @@ export function useSettingsScreenDemoProvider({
       "musicBrainzMode",
       "musicBrainzURL",
       "musicBrainzDelay",
+      "musicBrainzMetadataInterval",
     ]);
     const { musicBrainzMode } = merged;
     const selfHosted = musicBrainzMode === "self-hosted";
     const musicBrainzURL = selfHosted ? merged.musicBrainzURL : "";
     const musicBrainzDelay = selfHosted ? merged.musicBrainzDelay : "";
     const errors: Partial<Record<keyof SettingsTextDraft, string>> = {};
+    const interval = Number(merged.musicBrainzMetadataInterval);
+    if (
+      !/^\d+$/.test(merged.musicBrainzMetadataInterval) ||
+      interval < 24 ||
+      interval > 2562047
+    )
+      errors.musicBrainzMetadataInterval = "invalid";
     if (!musicBrainzMode) errors.musicBrainzMode = copy.invalidProvider;
     if (
       musicBrainzMode === "self-hosted" &&
@@ -1249,6 +1287,7 @@ export function useSettingsScreenDemoProvider({
       musicBrainzMode: errors.musicBrainzMode,
       musicBrainzURL: errors.musicBrainzURL,
       musicBrainzDelay: errors.musicBrainzDelay,
+      musicBrainzMetadataInterval: errors.musicBrainzMetadataInterval,
     }));
     if (Object.keys(errors).length) {
       requestSettingsFocus(
@@ -1256,12 +1295,17 @@ export function useSettingsScreenDemoProvider({
           ? "musicBrainzMode"
           : errors.musicBrainzURL
             ? "musicBrainzURL"
-            : "musicBrainzDelay",
+            : errors.musicBrainzDelay
+              ? "musicBrainzDelay"
+              : "musicBrainzMetadataInterval",
       );
       return;
     }
     if (
-      (approval || selfHosted || draftConflicts.includes("musicBrainzMode")) &&
+      (approval ||
+        selfHosted ||
+        draftConflicts.includes("musicBrainzMode") ||
+        draftConflicts.includes("musicBrainzMetadataInterval")) &&
       confirmValueConflict("musicBrainz", approval, {
         details: {
           saved: conflictGroupValue("musicBrainz", currentDraftValues),
@@ -1820,6 +1864,7 @@ export function useSettingsScreenDemoProvider({
           throttle: settings.musicBrainzThrottle ?? false,
           throttleDisabled: settings.musicBrainzMode !== "self-hosted",
           delaySeconds: draftState.value.musicBrainzDelay,
+          metadataInterval: draftState.value.musicBrainzMetadataInterval,
           verifiedAt: null,
           checked: musicBrainzIsVerified,
           dirty: providerDirty,
@@ -1850,6 +1895,9 @@ export function useSettingsScreenDemoProvider({
           musicBrainzMode: Boolean(fieldErrors.musicBrainzMode),
           musicBrainzBaseURL: Boolean(fieldErrors.musicBrainzURL),
           musicBrainzDelaySeconds: Boolean(fieldErrors.musicBrainzDelay),
+          musicBrainzMetadataInterval: Boolean(
+            fieldErrors.musicBrainzMetadataInterval,
+          ),
         },
       },
       actions: {
@@ -1874,6 +1922,8 @@ export function useSettingsScreenDemoProvider({
           update({ musicBrainzThrottle }),
         onMusicBrainzDelaySecondsChange: (musicBrainzDelay) =>
           updateDraft({ musicBrainzDelay }),
+        onMusicBrainzMetadataIntervalChange: (musicBrainzMetadataInterval) =>
+          updateDraft({ musicBrainzMetadataInterval }),
         onSaveAndCheckMusicBrainz: () => commitProviders(),
         onLrclibEnabledChange: (lrclibEnabled) => update({ lrclibEnabled }),
       },

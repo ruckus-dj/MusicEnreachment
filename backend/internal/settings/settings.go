@@ -59,6 +59,13 @@ const (
 	MusicBrainzSelfHostedThrottleKey    = "musicbrainz_self_hosted_throttle"
 	MusicBrainzSelfHostedDelayKey       = "musicbrainz_self_hosted_delay_seconds"
 	MusicBrainzSelfHostedConcurrencyKey = "musicbrainz_self_hosted_concurrency"
+	MusicBrainzMetadataTTLHoursKey      = "musicbrainz_metadata_ttl_hours"
+)
+
+const (
+	DefaultMusicBrainzMetadataTTLHours = 336
+	MinMusicBrainzMetadataTTLHours     = 24
+	MaxMusicBrainzMetadataTTLHours     = 2_562_047
 )
 
 type Store interface {
@@ -182,6 +189,10 @@ type MusicBrainzSettingsExpected struct {
 	SelfHostedThrottle     *bool
 	SelfHostedDelaySeconds *float64
 	ConfigurationIdentity  *string
+	MetadataTTLHours       *int
+	// MetadataTTLHoursUpdate carries the optional new value through the same
+	// conditional provider transaction as the expected projection.
+	MetadataTTLHoursUpdate *int
 }
 
 type ConfigurationHealth struct {
@@ -190,6 +201,7 @@ type ConfigurationHealth struct {
 }
 
 type RuntimeSettings struct {
+	MusicBrainzMetadataTTLHours       int
 	SourceFileConcurrency             int
 	MatchingPairThreshold             float64
 	ToolsDirectory                    string
@@ -1043,7 +1055,7 @@ func (r *Registry) updateMusicBrainzSettings(ctx context.Context, expected Music
 	if edit != nil && expected.ConfigurationIdentity == nil {
 		return fmt.Errorf("expected MusicBrainz configuration identity is required")
 	}
-	if mode == nil && throttle == nil && delaySeconds == nil && edit == nil && identity == nil {
+	if mode == nil && throttle == nil && delaySeconds == nil && expected.MetadataTTLHoursUpdate == nil && edit == nil && identity == nil {
 		return nil
 	}
 	if (mode == nil) != (baseURL == nil) || (expected.Mode == nil) != (expected.BaseURL == nil) {
@@ -1090,6 +1102,16 @@ func (r *Registry) updateMusicBrainzSettings(ctx context.Context, expected Music
 	}
 	if delaySeconds != nil && expected.SelfHostedDelaySeconds == nil {
 		return fmt.Errorf("expected saved value is required for MusicBrainz self-hosted delay")
+	}
+	if expected.MetadataTTLHoursUpdate != nil && expected.MetadataTTLHours == nil {
+		return fmt.Errorf("expected saved value is required for MusicBrainz metadata TTL")
+	}
+	for _, value := range []*int{expected.MetadataTTLHours, expected.MetadataTTLHoursUpdate} {
+		if value != nil {
+			if _, err := serializeSetting(musicBrainzMetadataTTLHoursSetting, *value); err != nil {
+				return err
+			}
+		}
 	}
 	if expected.SelfHostedThrottle != nil {
 		if _, err := serializeSetting(musicBrainzSelfHostedThrottleSetting, *expected.SelfHostedThrottle); err != nil {
@@ -1206,6 +1228,12 @@ func (r *Registry) GetSHA256Enabled(ctx context.Context) (bool, error) {
 // GetSourceFileConcurrency returns the maximum number of files processed at once.
 func (r *Registry) GetSourceFileConcurrency(ctx context.Context) (int, error) {
 	value, _, err := readSetting(ctx, r.store, sourceFileConcurrencySetting)
+	return value, err
+}
+
+// GetMusicBrainzMetadataTTLHours returns the metadata refresh interval in hours.
+func (r *Registry) GetMusicBrainzMetadataTTLHours(ctx context.Context) (int, error) {
+	value, _, err := readSetting(ctx, r.store, musicBrainzMetadataTTLHoursSetting)
 	return value, err
 }
 
@@ -1347,7 +1375,12 @@ func parseRuntimeSettingsValues(snapshot RuntimeSettingsValues) (RuntimeSettings
 	if err != nil {
 		return RuntimeSettings{}, err
 	}
+	metadataTTL, err := parseSnapshotSetting(values, musicBrainzMetadataTTLHoursSetting)
+	if err != nil {
+		return RuntimeSettings{}, err
+	}
 	return RuntimeSettings{
+		MusicBrainzMetadataTTLHours:       metadataTTL,
 		SourceFileConcurrency:             fileConcurrency,
 		MatchingPairThreshold:             matchingPairThreshold,
 		ToolsDirectory:                    tools,

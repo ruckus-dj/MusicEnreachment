@@ -163,7 +163,7 @@ func TestCoverArtArchiveFrontLinkMigrationPreservesAndRestoresBytesPostgreSQL(t 
 		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
 		providerSourceEntityChangeMigration, libraryRecordingSearchResultMigration, artistDiscographyCheckpointMigration,
 		artistDiscographyMembershipMigration,
-		artistLookupOperationMigration, matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration,
+		artistLookupOperationMigration, matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration, musicBrainzTTLCooldownMigration,
 	}, "rolled back front link")
 
 	var restored []byte

@@ -101,3 +101,52 @@ func TestConditionalRuntimeUpdateRejectsStaleBaselineAndPreservesOtherSettings(t
 		t.Fatalf("MusicBrainz throttle changed on stale update = %q, err=%v", got, err)
 	}
 }
+
+func TestMusicBrainzMetadataTTLConditionalUpdate(t *testing.T) {
+	db := testpostgres.OpenMigrated(t)
+	ctx := context.Background()
+	repository := NewSettingsRepository(db)
+	registry := settings.New(repository, nil)
+	if _, err := registry.SetSetupMusicBrainzConfig(ctx, "public", ""); err != nil {
+		t.Fatal(err)
+	}
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.SetMusicBrainzVerified(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	original, err := registry.ReadRuntimeSettings(ctx)
+	if err != nil || original.MusicBrainzMetadataTTLHours != 336 ||
+		original.MusicBrainzConfigIdentity == "" || original.MusicBrainzVerifiedAt == nil {
+		t.Fatalf("default snapshot = %+v, %v", original, err)
+	}
+	old, next := 336, 24
+	expected := settings.MusicBrainzSettingsExpected{MetadataTTLHours: &old, MetadataTTLHoursUpdate: &next}
+	identity, err := registry.UpdateMusicBrainzSettingsWithIdentity(ctx, expected, nil, nil, nil, nil)
+	if err != nil || identity != original.MusicBrainzConfigIdentity {
+		t.Fatalf("update identity = %q, %v", identity, err)
+	}
+	got, err := registry.ReadRuntimeSettings(ctx)
+	if err != nil || got.MusicBrainzMetadataTTLHours != 24 || got.MusicBrainzConfigIdentity != original.MusicBrainzConfigIdentity ||
+		got.MusicBrainzVerifiedAt == nil || !got.MusicBrainzVerifiedAt.Equal(*original.MusicBrainzVerifiedAt) {
+		t.Fatalf("updated snapshot = %+v, %v", got, err)
+	}
+	value, err := registry.GetMusicBrainzMetadataTTLHours(ctx)
+	if err != nil || value != 24 {
+		t.Fatalf("getter = %d, %v", value, err)
+	}
+	throttle := true
+	oldThrottle := false
+	expected.SelfHostedThrottle = &oldThrottle
+	if _, err := registry.UpdateMusicBrainzSettingsWithIdentity(ctx, expected, nil, nil, &throttle, nil); !errors.Is(err, settings.ErrSettingsConflict) {
+		t.Fatalf("stale update = %v", err)
+	}
+	got, err = registry.ReadRuntimeSettings(ctx)
+	if err != nil || got.MusicBrainzMetadataTTLHours != 24 || got.MusicBrainzSelfHostedThrottle ||
+		got.MusicBrainzConfigIdentity != original.MusicBrainzConfigIdentity ||
+		got.MusicBrainzVerifiedAt == nil || !got.MusicBrainzVerifiedAt.Equal(*original.MusicBrainzVerifiedAt) {
+		t.Fatalf("stale update changed settings: %+v, %v", got, err)
+	}
+}

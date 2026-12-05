@@ -10,6 +10,7 @@ const settingsDraftFields = [
   "musicBrainzMode",
   "musicBrainzURL",
   "musicBrainzDelay",
+  "musicBrainzMetadataInterval",
   "backgroundQueueSourceScan",
   "backgroundQueueMatchingLocal",
   "backgroundQueuePublicationPreparation",

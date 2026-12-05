@@ -193,6 +193,7 @@ var (
 	defaultInfo                          = "info"
 	defaultTrue                          = true
 	defaultFileConcurrency               = 4
+	defaultMusicBrainzMetadataTTLHours   = DefaultMusicBrainzMetadataTTLHours
 	defaultSelfHostedDelay               = 0.5
 	defaultSelfHostedConcurrency         = 4
 	defaultMatchingPairThreshold         = 0.70
@@ -256,6 +257,17 @@ var (
 		},
 		defaultVal: &defaultSelfHostedConcurrency, mutable: true,
 	}
+	musicBrainzMetadataTTLHoursSetting = settingDefinition[int]{
+		name: MusicBrainzMetadataTTLHoursKey, kind: "int",
+		parse: strconv.Atoi, serialize: strconv.Itoa,
+		validate: func(value int) error {
+			if value < MinMusicBrainzMetadataTTLHours || value > MaxMusicBrainzMetadataTTLHours {
+				return fmt.Errorf("MusicBrainz metadata TTL must be between %d and %d hours", MinMusicBrainzMetadataTTLHours, MaxMusicBrainzMetadataTTLHours)
+			}
+			return nil
+		},
+		defaultVal: &defaultMusicBrainzMetadataTTLHours, mutable: true,
+	}
 	sourceFileConcurrencySetting = settingDefinition[int]{
 		name: SourceFileConcurrencyKey, kind: "int",
 		parse: strconv.Atoi, serialize: strconv.Itoa,
@@ -306,7 +318,7 @@ var registeredSettings = []registeredSetting{
 	publicationAutoCompleteAlbumsSetting,
 	musicBrainzModeSetting, musicBrainzURLSetting, musicBrainzIdentitySetting,
 	musicBrainzVerifiedSetting, lrclibSetting, sha256Setting, logSetting,
-	activeFFmpegSetting, activeFPCalcSetting, sourceFileConcurrencySetting,
+	activeFFmpegSetting, activeFPCalcSetting, sourceFileConcurrencySetting, musicBrainzMetadataTTLHoursSetting,
 	matchingPairThresholdSetting,
 	musicBrainzSelfHostedThrottleSetting, musicBrainzSelfHostedDelaySetting,
 	musicBrainzSelfHostedConcurrencySetting, backgroundLoadSetting, setupCompletedSetting,

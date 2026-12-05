@@ -16,6 +16,7 @@ const actions: SettingsProvidersActions = {
   onMusicBrainzBaseURLChange: noop,
   onMusicBrainzThrottleChange: noop,
   onMusicBrainzDelaySecondsChange: noop,
+  onMusicBrainzMetadataIntervalChange: noop,
   onSaveAndCheckMusicBrainz: noop,
   onLrclibEnabledChange: noop,
 };
@@ -29,6 +30,7 @@ function snapshot(): SettingsProvidersSnapshot {
       baseURL: "https://mb.example.org",
       throttle: true,
       delaySeconds: "1",
+      metadataInterval: "336",
       verifiedAt: null,
       dirty: false,
     },

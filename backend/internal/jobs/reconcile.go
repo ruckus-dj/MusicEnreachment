@@ -267,6 +267,22 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 				}
 				return nil
 			}
+			if persistence.IsMusicBrainzTTLOperation(operation) {
+				recovery, ok := repository.(interface {
+					FailInterruptedMusicBrainzTTL(context.Context, *persistence.Operation, string) (bool, error)
+				})
+				if !ok {
+					return fmt.Errorf("recover MusicBrainz TTL: exact-fence persistence recovery is unavailable")
+				}
+				changed, err := recovery.FailInterruptedMusicBrainzTTL(ctx, operation, safeError)
+				if err != nil {
+					return fmt.Errorf("recover MusicBrainz TTL: %w", err)
+				}
+				if changed {
+					operations.Notify(operation.ID)
+				}
+				return nil
+			}
 			if err := operations.Fail(ctx, operation.ID, operation.Stage, safeError); err != nil {
 				return fmt.Errorf("mark interrupted operation failed: %w", err)
 			}

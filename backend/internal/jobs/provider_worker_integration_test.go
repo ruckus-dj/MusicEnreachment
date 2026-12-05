@@ -233,14 +233,19 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	beforeProjection := readProjection(*accepted.ProviderSourceID)
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET last_successful_check_at=? WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		time.Now().Add(-time.Duration(settings.DefaultMusicBrainzMetadataTTLHours+1)*time.Hour), *accepted.ProviderSourceID, releaseID); err != nil {
+		t.Fatal(err)
+	}
 	var beforeReceipts int
 	if err := db.NewRaw(`SELECT count(*) FROM matching_fallback_lookup_receipt`).Scan(ctx, &beforeReceipts); err != nil {
 		t.Fatal(err)
 	}
 	releaseBody.Store(partial)
+	beforeRequests := requests.Load()
 	failedLookup := startLookup(true)
-	if failedLookup.State != "failed" || readProjection(*accepted.ProviderSourceID) != beforeProjection {
-		t.Fatalf("partial refresh state=%s, projection changed=%t", failedLookup.State, readProjection(*accepted.ProviderSourceID) != beforeProjection)
+	if failedLookup.State != "failed" || requests.Load() <= beforeRequests || readProjection(*accepted.ProviderSourceID) != beforeProjection {
+		t.Fatalf("partial refresh state=%s, calls=%d, projection changed=%t", failedLookup.State, requests.Load()-beforeRequests, readProjection(*accepted.ProviderSourceID) != beforeProjection)
 	}
 	var afterReceipts int
 	if err := db.NewRaw(`SELECT count(*) FROM matching_fallback_lookup_receipt`).Scan(ctx, &afterReceipts); err != nil || afterReceipts != beforeReceipts {
@@ -249,7 +254,7 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	if _, err := db.NewRaw(`UPDATE provider_response_cache SET payload=?::jsonb WHERE provider_source_id=? AND cache_key=?`, partial, *accepted.ProviderSourceID, *accepted.ProviderCacheKey).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	beforeRequests := requests.Load()
+	beforeRequests = requests.Load()
 	legacy := startLookup(false)
 	if legacy.State != "failed" || requests.Load() <= beforeRequests || readProjection(*accepted.ProviderSourceID) != beforeProjection {
 		t.Fatalf("legacy cache state=%s/%s calls=%d or projection changed", legacy.State, legacy.Stage, requests.Load()-beforeRequests)
@@ -358,12 +363,14 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	var partialFirst atomic.Bool
 	var lookupRequests atomic.Int32
 	var pregapRequests atomic.Int32
+	var releaseRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch strings.TrimSuffix(r.URL.Path, "/") {
 		case "/ws/2/recording":
 			_, _ = w.Write([]byte(`{"created":"2026-10-12T00:00:00Z","count":1,"offset":0,"recordings":[{"id":"` + recordingID + `","title":"Receipt Track","releases":[{"id":"` + releaseID + `","title":"Captured Album"},{"id":"` + partialReleaseID + `","title":"Other Edition"},{"id":"` + pregapReleaseID + `","title":"Pregap Album"}]}]}`))
 		case "/ws/2/release/" + releaseID:
+			releaseRequests.Add(1)
 			if partialFirst.Load() {
 				_, _ = w.Write([]byte(`{"id":"` + releaseID + `","title":"Partial","media":[{"track-count":2,"track-offset":0,"tracks":[]}]}`))
 			} else {
@@ -587,6 +594,10 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET last_successful_check_at=? WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		time.Now().Add(-time.Duration(settings.DefaultMusicBrainzMetadataTTLHours+1)*time.Hour), *search.ProviderSourceID, pregapReleaseID); err != nil {
+		t.Fatal(err)
+	}
 	pregapRefresh, err := fetch.StartProviderOperation(ctx, "release_lookup", pregapReleaseID, 0, 0, true)
 	if err != nil {
 		t.Fatal(err)
@@ -605,12 +616,17 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	// Also refresh the same release as the accepted receipt, so the projection
 	// preservation assertion exercises a genuine overwrite attempt.
 	partialFirst.Store(true)
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET last_successful_check_at=? WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		time.Now().Add(-time.Duration(settings.DefaultMusicBrainzMetadataTTLHours+1)*time.Hour), *search.ProviderSourceID, releaseID); err != nil {
+		t.Fatal(err)
+	}
+	beforeReleaseRequests := releaseRequests.Load()
 	refresh, err := fetch.StartProviderOperation(ctx, "release_lookup", releaseID, 0, 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if op := runProvider(refresh.ID); op.State != "failed" {
-		t.Fatalf("partial refresh state=%s/%s", op.State, op.Stage)
+	if op := runProvider(refresh.ID); op.State != "failed" || releaseRequests.Load() <= beforeReleaseRequests {
+		t.Fatalf("partial refresh state=%s/%s calls=%d", op.State, op.Stage, releaseRequests.Load()-beforeReleaseRequests)
 	}
 	if op := runProvider(partialLookupID); op.State != "failed" {
 		t.Fatalf("partial lookup state=%s/%s", op.State, op.Stage)

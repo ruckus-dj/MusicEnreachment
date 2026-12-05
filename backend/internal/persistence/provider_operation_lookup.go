@@ -39,6 +39,23 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 	)
 	result := operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		// Match createOperationAndEnqueueTx and TTL admission: never take the
+		// per-key lock before the global admission and configuration locks.
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return fmt.Errorf("lock provider output admission gate: %w", err)
+		}
+		configLock := "musicbrainz-config"
+		if operation.Kind == "provider_acoustid_lookup" {
+			configLock = "acoustid-config"
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, configLock); err != nil {
+			return fmt.Errorf("lock provider configuration: %w", err)
+		}
+		if operation.MusicBrainzReleaseBinding != nil {
+			if err := repository.ValidateMusicBrainzReleaseBindingTx(ctx, tx, *operation.MusicBrainzReleaseBinding); err != nil {
+				return fmt.Errorf("validate MusicBrainz release binding: %w", err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`, "active-provider-operation", key); err != nil {
 			return fmt.Errorf("lock active provider operation key: %w", err)
 		}

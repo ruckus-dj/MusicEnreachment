@@ -1606,6 +1606,15 @@ export function LibraryReleaseScreen({
     try {
       const response = await refreshLibraryReleaseMusicbrainz(releaseId);
       if (!mounted.current || scope.current !== requestScope) return;
+      if (response.status === 204) {
+        setMusicBrainzRefresh({
+          scope: requestScope,
+          pending: false,
+          active: false,
+          notice: libraryReleaseText("musicBrainzFresh"),
+        });
+        return;
+      }
       if (response.status !== 202)
         throw errorMessage(response.data, response.status);
       setMusicBrainzRefresh({

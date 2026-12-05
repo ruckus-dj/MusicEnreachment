@@ -12,6 +12,8 @@ import (
 var (
 	ErrLibraryProviderRefreshNotFound = errors.New("library release not found")
 	ErrLibraryProviderRefreshConflict = errors.New("MusicBrainz release binding is unavailable or changed")
+	ErrLibraryProviderRefreshFresh    = errors.New("MusicBrainz release metadata is already fresh")
+	ErrLibraryProviderRefreshCooling  = errors.New("MusicBrainz release metadata refresh is cooling down")
 )
 
 type libraryProviderRefreshRepository interface {
@@ -47,6 +49,12 @@ func (service *LibraryProviderRefresh) Start(ctx context.Context, releaseID uuid
 	}
 	operation, err := service.provider.StartMusicBrainzReleaseRefresh(ctx, releaseID, mbid)
 	if err != nil {
+		if errors.Is(err, ErrMusicBrainzMetadataFresh) {
+			return uuid.Nil, ErrLibraryProviderRefreshFresh
+		}
+		if errors.Is(err, ErrMusicBrainzMetadataCooling) {
+			return uuid.Nil, ErrLibraryProviderRefreshCooling
+		}
 		if errors.Is(err, persistence.ErrMusicBrainzReleaseBindingChanged) {
 			return uuid.Nil, fmt.Errorf("start library MusicBrainz refresh: %w", ErrLibraryProviderRefreshConflict)
 		}

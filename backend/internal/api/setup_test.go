@@ -116,6 +116,15 @@ func (store apiSettingsStore) SetMany(_ context.Context, values map[string]strin
 }
 
 func (store apiSettingsStore) UpdateMusicBrainzSettingsIfCurrent(_ context.Context, expected settings.MusicBrainzSettingsExpected, mode, baseURL *string, throttle *bool, delay *float64) error {
+	if expected.MetadataTTLHoursUpdate != nil {
+		actual, exists := store[settings.MusicBrainzMetadataTTLHoursKey]
+		if !exists {
+			actual = strconv.Itoa(settings.DefaultMusicBrainzMetadataTTLHours)
+		}
+		if expected.MetadataTTLHours == nil || actual != strconv.Itoa(*expected.MetadataTTLHours) {
+			return settings.ErrSettingsConflict
+		}
+	}
 	if expected.Mode != nil {
 		actualMode, ok := store[settings.MusicBrainzModeKey]
 		if !ok {
@@ -155,6 +164,9 @@ func (store apiSettingsStore) UpdateMusicBrainzSettingsIfCurrent(_ context.Conte
 	}
 	if delay != nil {
 		store[settings.MusicBrainzSelfHostedDelayKey] = strconv.FormatFloat(*delay, 'f', -1, 64)
+	}
+	if expected.MetadataTTLHoursUpdate != nil {
+		store[settings.MusicBrainzMetadataTTLHoursKey] = strconv.Itoa(*expected.MetadataTTLHoursUpdate)
 	}
 	return nil
 }
@@ -431,6 +443,75 @@ func TestSaveRuntimeDistinguishesOmittedAndEmptyOutputDirectory(t *testing.T) {
 			if store[settings.OutputDirectoryKey] != outputDirectory {
 				t.Fatalf("output directory changed: %q", store[settings.OutputDirectoryKey])
 			}
+		})
+	}
+}
+
+func TestMusicBrainzMetadataTTLSettings(t *testing.T) {
+	const identity = "5c28a1f2-4c62-493b-a37b-0b6df03108bf"
+	const verifiedAt = "2024-01-02T03:04:05Z"
+	store := apiSettingsStore{
+		settings.SetupCompletedAtKey:          "complete",
+		settings.MusicBrainzModeKey:           "public",
+		settings.MusicBrainzConfigIdentityKey: identity,
+		settings.MusicBrainzVerifiedAtKey:     verifiedAt,
+	}
+	registry := settings.New(store, nil)
+	setup := service.NewSetup(store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil)
+	handler := api.HandlerWithSetup(setup)
+	send := func(method, path, body string) *httptest.ResponseRecorder {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	checkState := func(t *testing.T, wantTTL int) {
+		t.Helper()
+		response := send(http.MethodGet, "/settings", "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET settings: status=%d body=%s", response.Code, response.Body.String())
+		}
+		var body struct {
+			Settings struct {
+				TTL        int    `json:"musicbrainz_metadata_ttl_hours"`
+				Mode       string `json:"musicbrainz_mode"`
+				Identity   string `json:"musicbrainz_config_identity"`
+				VerifiedAt string `json:"musicbrainz_verified_at"`
+			} `json:"settings"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.Settings.TTL != wantTTL || body.Settings.Mode != "public" || body.Settings.Identity != identity || body.Settings.VerifiedAt != verifiedAt {
+			t.Fatalf("GET settings = %+v, want TTL=%d, public mode, unchanged identity and verification", body.Settings, wantTTL)
+		}
+	}
+	checkState(t, 336)
+	response := send(http.MethodPut, "/settings/musicbrainz", `{"metadata_ttl_hours":24,"expected":{"metadata_ttl_hours":336}}`)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("PUT minimum TTL: status=%d body=%s", response.Code, response.Body.String())
+	}
+	checkState(t, 24)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
+	}{
+		{"below minimum", `{"metadata_ttl_hours":23,"expected":{"metadata_ttl_hours":24}}`, http.StatusUnprocessableEntity},
+		{"above maximum", `{"metadata_ttl_hours":2562048,"expected":{"metadata_ttl_hours":24}}`, http.StatusUnprocessableEntity},
+		{"fraction", `{"metadata_ttl_hours":24.5,"expected":{"metadata_ttl_hours":24}}`, http.StatusUnprocessableEntity},
+		{"fractional expected", `{"metadata_ttl_hours":48,"expected":{"metadata_ttl_hours":24.5}}`, http.StatusUnprocessableEntity},
+		{"missing expected field", `{"metadata_ttl_hours":48,"expected":{}}`, http.StatusUnprocessableEntity},
+		{"missing expected object", `{"metadata_ttl_hours":48}`, http.StatusUnprocessableEntity},
+		{"stale expected", `{"metadata_ttl_hours":48,"expected":{"metadata_ttl_hours":336}}`, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := send(http.MethodPut, "/settings/musicbrainz", tc.body)
+			if response.Code != tc.status {
+				t.Fatalf("PUT: status=%d want=%d body=%s", response.Code, tc.status, response.Body.String())
+			}
+			checkState(t, 24)
 		})
 	}
 }

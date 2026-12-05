@@ -543,7 +543,7 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 				appsettings.OutputCaseSensitiveKey, appsettings.OutputUnicodeNormalizationKey, appsettings.PublicationFormatKey,
 				appsettings.PublicationPathTemplateKey, appsettings.PublicationRemoveSourcesKey, appsettings.PublicationAutoCompleteAlbumsKey,
 				appsettings.MusicBrainzModeKey, appsettings.MusicBrainzBaseURLKey, appsettings.MusicBrainzConfigIdentityKey, appsettings.MusicBrainzVerifiedAtKey,
-				appsettings.MusicBrainzSelfHostedThrottleKey, appsettings.MusicBrainzSelfHostedDelayKey,
+				appsettings.MusicBrainzSelfHostedThrottleKey, appsettings.MusicBrainzSelfHostedDelayKey, appsettings.MusicBrainzMetadataTTLHoursKey,
 				appsettings.LRCLIBEnabledKey, appsettings.LogLevelKey, appsettings.ActiveFFmpegInstallationKey, appsettings.ActiveFPCalcInstallationKey,
 				appsettings.SourceFileConcurrencyKey, appsettings.MatchingPairThresholdKey, appsettings.AcoustIDApplicationKey, appsettings.GitHubTokenKey,
 				appsettings.AcoustIDApplicationKeyVerifiedKey,

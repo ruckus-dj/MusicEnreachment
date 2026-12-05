@@ -34,6 +34,7 @@ function settings(
     musicbrainz_base_url,
     musicbrainz_self_hosted_throttle: false,
     musicbrainz_self_hosted_delay_seconds: 0.5,
+    musicbrainz_metadata_ttl_hours: 336,
     lrclib_enabled: true,
     sha256_enabled: true,
     log_level: "info",

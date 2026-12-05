@@ -40,6 +40,34 @@ function SettingsScreen(props: SettingsScreenProps) {
   );
 }
 
+it("edits and saves the default metadata interval in the demo", async () => {
+  localStorage.setItem("music-design-v2-language", "en");
+  let current: DemoSettings = {
+    ...initialDemoSettings,
+    musicBrainzMode: "public",
+  };
+  const element = () => (
+    <I18nProvider>
+      <SettingsScreen
+        settings={current}
+        onSettings={(next) => {
+          current = next;
+          view.rerender(element());
+        }}
+      />
+    </I18nProvider>
+  );
+  const view = render(element());
+  fireEvent.click(screen.getByRole("tab", { name: "Providers" }));
+  const input = screen.getByLabelText("Metadata refresh interval (hours)");
+  expect(input).toHaveValue(336);
+  fireEvent.change(input, { target: { value: "500" } });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Save and check MusicBrainz" }),
+  );
+  await waitFor(() => expect(current.musicBrainzMetadataInterval).toBe("500"));
+});
+
 it("keeps a saved provider target unverified until its check succeeds", async () => {
   localStorage.setItem("music-design-v2-language", "en");
   let current: typeof initialDemoSettings = {

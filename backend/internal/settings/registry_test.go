@@ -37,6 +37,7 @@ func TestRegistryDefinesEveryTypedSetting(t *testing.T) {
 		MusicBrainzSelfHostedThrottleKey:    {"bool", false, true},
 		MusicBrainzSelfHostedDelayKey:       {"float", true, true},
 		MusicBrainzSelfHostedConcurrencyKey: {"int", true, true},
+		MusicBrainzMetadataTTLHoursKey:      {"int", true, true},
 		backgroundLoadKey:                   {"json", true, true},
 		SetupCompletedAtKey:                 {"timestamp", false, false},
 	}
@@ -54,6 +55,30 @@ func TestRegistryDefinesEveryTypedSetting(t *testing.T) {
 	}
 	if len(expected) != 0 {
 		t.Fatalf("missing setting definitions: %v", expected)
+	}
+}
+
+func TestMusicBrainzMetadataTTLHours(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		raw    string
+		exists bool
+		want   int
+		valid  bool
+	}{
+		{"default", "", false, 336, true},
+		{"minimum", "24", true, 24, true},
+		{"maximum", "2562047", true, 2562047, true},
+		{"below minimum", "23", true, 0, false},
+		{"above maximum", "2562048", true, 0, false},
+		{"malformed", "24.5", true, 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseSettingValue(musicBrainzMetadataTTLHoursSetting, tt.raw, tt.exists)
+			if (err == nil) != tt.valid || got != tt.want {
+				t.Fatalf("got %d, %v; want %d, valid=%v", got, err, tt.want, tt.valid)
+			}
+		})
 	}
 }
 

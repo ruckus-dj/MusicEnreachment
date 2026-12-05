@@ -11,6 +11,7 @@ const settingsFocusSelectors = {
   musicBrainzMode: "#settings-musicBrainzMode",
   musicBrainzURL: "#settings-musicBrainzURL",
   musicBrainzDelay: "#settings-musicBrainzDelay",
+  musicBrainzMetadataInterval: "#settings-musicBrainzMetadataInterval",
   publicationTemplate: '[aria-describedby="publication-template-help"]',
   backgroundQueueSourceScan: "#settings-background-load-source-scan",
   backgroundQueueMatchingLocal: "#settings-background-load-matching-local",

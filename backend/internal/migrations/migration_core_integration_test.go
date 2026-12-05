@@ -47,6 +47,7 @@ const artistDiscographyMembershipMigration = "20261204143000"
 const artistLookupOperationMigration = "20261204144000"
 const matchingCanonicalDependenciesMigration = "20261204145000"
 const musicBrainzEnrichmentMigration = "20261205120000"
+const musicBrainzTTLCooldownMigration = "20261205130000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
@@ -57,7 +58,7 @@ var currentMigrationNames = []string{
 	artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
 	providerSourceEntityChangeMigration, libraryRecordingSearchResultMigration, artistDiscographyCheckpointMigration,
 	artistDiscographyMembershipMigration,
-	artistLookupOperationMigration, matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration,
+	artistLookupOperationMigration, matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration, musicBrainzTTLCooldownMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {

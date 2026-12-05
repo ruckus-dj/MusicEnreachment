@@ -2172,6 +2172,7 @@ export interface RuntimeSettingsResponse {
   musicbrainz_base_url: string;
   musicbrainz_basic_auth_configured: boolean;
   musicbrainz_config_identity: string;
+  musicbrainz_metadata_ttl_hours: number;
   musicbrainz_mode: string;
   musicbrainz_self_hosted_delay_seconds: number;
   musicbrainz_self_hosted_throttle: boolean;
@@ -2612,6 +2613,11 @@ export interface UpdateMusicBrainzExpectedBody {
   /** @maxLength 2048 */
   base_url?: string;
   configuration_identity?: string;
+  /**
+     * @minimum 24
+     * @maximum 2562047
+     */
+  metadata_ttl_hours?: number;
   mode?: UpdateMusicBrainzExpectedBodyMode;
   /**
      * @minimum 0
@@ -2628,6 +2634,11 @@ export interface UpdateMusicBrainzBody {
   base_url?: string;
   basic_auth?: MusicBrainzBasicAuthEdit;
   expected: UpdateMusicBrainzExpectedBody;
+  /**
+     * @minimum 24
+     * @maximum 2562047
+     */
+  metadata_ttl_hours?: number;
   mode?: UpdateMusicBrainzBodyMode;
   /**
      * @minimum 0

@@ -55,6 +55,16 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsWithIdentity(
 	if (throttle != nil && expected.SelfHostedThrottle == nil) || (delaySeconds != nil && expected.SelfHostedDelaySeconds == nil) {
 		return "", fmt.Errorf("expected MusicBrainz provider values are required for every changed field")
 	}
+	if expected.MetadataTTLHoursUpdate != nil {
+		if expected.MetadataTTLHours == nil {
+			return "", fmt.Errorf("expected MusicBrainz metadata TTL is required")
+		}
+		for _, value := range []int{*expected.MetadataTTLHours, *expected.MetadataTTLHoursUpdate} {
+			if value < appsettings.MinMusicBrainzMetadataTTLHours || value > appsettings.MaxMusicBrainzMetadataTTLHours {
+				return "", fmt.Errorf("invalid MusicBrainz metadata TTL")
+			}
+		}
+	}
 	values := make(map[string]string, 6)
 	if mode != nil {
 		values[appsettings.MusicBrainzModeKey] = *mode
@@ -67,6 +77,9 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsWithIdentity(
 	}
 	if delaySeconds != nil {
 		values[appsettings.MusicBrainzSelfHostedDelayKey] = strconv.FormatFloat(*delaySeconds, 'f', -1, 64)
+	}
+	if expected.MetadataTTLHoursUpdate != nil {
+		values[appsettings.MusicBrainzMetadataTTLHoursKey] = strconv.Itoa(*expected.MetadataTTLHoursUpdate)
 	}
 	var identity string
 	err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -204,6 +217,12 @@ func checkMusicBrainzSettingsExpected(ctx context.Context, tx bun.Tx, expected a
 			appsettings.MusicBrainzSelfHostedDelayKey,
 			strconv.FormatFloat(*expected.SelfHostedDelaySeconds, 'f', -1, 64),
 			strconv.FormatFloat(0.5, 'f', -1, 64),
+		})
+	}
+	if expected.MetadataTTLHoursUpdate != nil {
+		checks = append(checks, struct{ name, expected, defaultValue string }{
+			appsettings.MusicBrainzMetadataTTLHoursKey,
+			strconv.Itoa(*expected.MetadataTTLHours), strconv.Itoa(appsettings.DefaultMusicBrainzMetadataTTLHours),
 		})
 	}
 	for _, check := range checks {

@@ -43,6 +43,7 @@ type UpdateMusicBrainzInput struct {
 }
 
 type UpdateMusicBrainzBody struct {
+	MetadataTTLHours       *int                               `json:"metadata_ttl_hours,omitempty" minimum:"24" maximum:"2562047"`
 	Mode                   *string                            `json:"mode,omitempty" enum:"public,self-hosted"`
 	BaseURL                *string                            `json:"base_url,omitempty" maxLength:"2048"`
 	SelfHostedThrottle     *bool                              `json:"self_hosted_throttle,omitempty"`
@@ -52,6 +53,7 @@ type UpdateMusicBrainzBody struct {
 }
 
 type UpdateMusicBrainzExpectedBody struct {
+	MetadataTTLHours       *int     `json:"metadata_ttl_hours,omitempty" minimum:"24" maximum:"2562047"`
 	Mode                   *string  `json:"mode,omitempty" enum:"public,self-hosted"`
 	BaseURL                *string  `json:"base_url,omitempty" maxLength:"2048"`
 	SelfHostedThrottle     *bool    `json:"self_hosted_throttle,omitempty"`
@@ -242,7 +244,7 @@ func registerSettings(api huma.API, setup *service.SetupService) {
 			(input.Body.Expected != nil && (input.Body.Expected.Mode == nil) != (input.Body.Expected.BaseURL == nil)) {
 			return nil, huma.Error422UnprocessableEntity("MusicBrainz mode and base URL must be supplied together")
 		}
-		if input.Body.Expected == nil && (targetChanged || input.Body.SelfHostedThrottle != nil || input.Body.SelfHostedDelaySeconds != nil || input.Body.BasicAuth != nil) {
+		if input.Body.Expected == nil && (targetChanged || input.Body.SelfHostedThrottle != nil || input.Body.SelfHostedDelaySeconds != nil || input.Body.MetadataTTLHours != nil || input.Body.BasicAuth != nil) {
 			return nil, huma.Error422UnprocessableEntity("expected MusicBrainz settings are required")
 		}
 		if targetChanged && (input.Body.Expected.Mode == nil || input.Body.Expected.BaseURL == nil) {
@@ -252,7 +254,8 @@ func registerSettings(api huma.API, setup *service.SetupService) {
 			return nil, huma.Error422UnprocessableEntity("MusicBrainz target expectation requires a target update")
 		}
 		if (input.Body.SelfHostedThrottle != nil && input.Body.Expected.SelfHostedThrottle == nil) ||
-			(input.Body.SelfHostedDelaySeconds != nil && input.Body.Expected.SelfHostedDelaySeconds == nil) {
+			(input.Body.SelfHostedDelaySeconds != nil && input.Body.Expected.SelfHostedDelaySeconds == nil) ||
+			(input.Body.MetadataTTLHours != nil && input.Body.Expected.MetadataTTLHours == nil) {
 			return nil, huma.Error422UnprocessableEntity("expected saved provider settings are required for every changed field")
 		}
 		var expected settings.MusicBrainzSettingsExpected
@@ -260,8 +263,10 @@ func registerSettings(api huma.API, setup *service.SetupService) {
 			expected.Mode, expected.BaseURL = input.Body.Expected.Mode, input.Body.Expected.BaseURL
 			expected.SelfHostedThrottle = input.Body.Expected.SelfHostedThrottle
 			expected.SelfHostedDelaySeconds = input.Body.Expected.SelfHostedDelaySeconds
+			expected.MetadataTTLHours = input.Body.Expected.MetadataTTLHours
 			expected.ConfigurationIdentity = input.Body.Expected.ConfigurationIdentity
 		}
+		expected.MetadataTTLHoursUpdate = input.Body.MetadataTTLHours
 		identity, err := setup.SaveMusicBrainzSettingsWithIdentity(ctx, input.Body.Mode, input.Body.BaseURL, expected, input.Body.SelfHostedThrottle, input.Body.SelfHostedDelaySeconds, input.Body.BasicAuth)
 		if err != nil {
 			if errors.Is(err, service.ErrSettingsConflict) {
