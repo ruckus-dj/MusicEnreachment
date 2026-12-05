@@ -113,6 +113,7 @@ it("shows the artist's persistent MusicBrainz issue above details", async () => 
         publication_applied: false,
         musicbrainz_issue: {
           status: "not_found",
+          can_rematch: true,
           observed_at: "2026-01-01T00:00:00Z",
         },
       }),

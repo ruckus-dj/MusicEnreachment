@@ -277,6 +277,28 @@ func (service *ProviderFetchService) StartMusicBrainzRematchCandidate(ctx contex
 	return starter.StartOrReuseActiveProviderOperation(ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID})
 }
 
+// StartMusicBrainzEntityRematchCandidate acquires an exact artist or recording
+// after the repository reauthorizes the unresolved local binding.
+func (service *ProviderFetchService) StartMusicBrainzEntityRematchCandidate(ctx context.Context, kind string, localID, oldMBID, targetMBID uuid.UUID) (*persistence.Operation, error) {
+	if (kind != "artist" && kind != "recording") || localID == uuid.Nil || oldMBID == uuid.Nil || targetMBID == uuid.Nil || oldMBID == targetMBID {
+		return nil, errors.New("invalid MusicBrainz entity rematch selection")
+	}
+	starter, ok := service.operations.(activeProviderOperationStarter)
+	if !ok || service.river == nil {
+		return nil, errors.New("durable provider operations are unavailable")
+	}
+	operation, err := service.PrepareOperation(ctx, kind+"_lookup", targetMBID.String(), 0, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	operation.InputSnapshot, err = json.Marshal(providerFetchIntent{SchemaVersion: 1, MBID: targetMBID.String(), RematchCandidate: true})
+	if err != nil {
+		return nil, fmt.Errorf("encode provider operation intent: %w", err)
+	}
+	operation.EntityRematchAdmission = &persistence.LibraryMusicBrainzEntityRematchAdmission{Kind: kind, LocalID: localID, OldMBID: oldMBID}
+	return starter.StartOrReuseActiveProviderOperation(ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID})
+}
+
 // StartMusicBrainzReleaseRefresh admits a release lookup using the MBID resolved
 // from a local binding. The binding is revalidated transactionally by the
 // repository before the durable provider job is inserted.
@@ -472,10 +494,12 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("provider operation intent has trailing data"))
 	}
+	rematchKind := strings.TrimSuffix(strings.TrimPrefix(operation.Kind, "provider_"), "_lookup")
 	if intent.RematchCandidate && (intent.TTLRefresh || intent.InitialAcquisition || intent.Discography ||
 		intent.Query != "" || intent.Offset != 0 || intent.Limit != 0 || operation.ProviderExplicitRefresh ||
-		operation.Kind != "provider_release_lookup" || !validProviderMBID(intent.MBID) ||
-		*operation.ProviderCacheKey != "release-lookup:"+intent.MBID) {
+		(rematchKind != "release" && rematchKind != "artist" && rematchKind != "recording") ||
+		operation.Kind != "provider_"+rematchKind+"_lookup" || !validProviderMBID(intent.MBID) ||
+		*operation.ProviderCacheKey != rematchKind+"-lookup:"+intent.MBID) {
 		return service.failProviderOperation(ctx, operations, operation, epoch, errors.New("invalid rematch candidate intent"))
 	}
 	if intent.Discography {

@@ -28,7 +28,7 @@ const (
 func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string, mode MusicBrainzReservationMode) (ProviderRefreshTicket, bool, error) {
 	var ticket ProviderRefreshTicket
 	if sourceID == uuid.Nil || identity == "" || !validCanonicalKey(MatchingCanonicalKey{Kind: kind, MBID: mbid}) ||
-		mode < MusicBrainzReserveTTL || mode > MusicBrainzReserveRematchCandidate || (mode != MusicBrainzReserveTTL && kind != "release") {
+		mode < MusicBrainzReserveTTL || mode > MusicBrainzReserveRematchCandidate || (mode == MusicBrainzReserveInitialRelease && kind != "release") {
 		return ticket, false, errors.New("invalid MusicBrainz conditional reservation")
 	}
 	var fresh bool
@@ -113,10 +113,12 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 				err := tx.NewRaw(`SELECT c.payload FROM provider_response_cache c
 				JOIN provider_source_entity e ON e.provider_source_id=c.provider_source_id AND e.provider_id=c.provider_id
 					AND e.entity_kind=? AND e.provider_key=?
-				JOIN provider_release p ON p.provider_id=c.provider_id AND p.provider_key=e.provider_key
 				WHERE c.provider_source_id=? AND c.provider_id=? AND c.cache_key=?
 					AND c.accepted_generation IS NOT NULL AND c.accepted_configuration_identity=?
 					AND e.raw_source=c.payload
+					AND ((?='release' AND EXISTS (SELECT 1 FROM provider_release p WHERE p.provider_id=c.provider_id AND p.provider_key=e.provider_key))
+						OR (?='artist' AND EXISTS (SELECT 1 FROM provider_artist p WHERE p.provider_id=c.provider_id AND p.provider_key=e.provider_key))
+						OR (?='recording' AND EXISTS (SELECT 1 FROM provider_recording p WHERE p.provider_id=c.provider_id AND p.provider_key=e.provider_key)))
 					AND NOT EXISTS (
 					SELECT 1 FROM musicbrainz_lookup_issue i
 					WHERE i.provider_source_id=? AND i.configuration_identity=? AND i.entity_kind=?
@@ -125,7 +127,7 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 					SELECT 1 FROM musicbrainz_accepted_alias a
 					WHERE a.provider_id=? AND a.entity_kind=? AND a.old_mbid=?::uuid
 				)`, kind, mbid, sourceID, source.ProviderID, kind+"-lookup:"+mbid, identity,
-					sourceID, identity, kind, mbid, source.ProviderID, kind, mbid).Scan(ctx, &payload)
+					kind, kind, kind, sourceID, identity, kind, mbid, source.ProviderID, kind, mbid).Scan(ctx, &payload)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return fmt.Errorf("reserve MusicBrainz card: read candidate proof: %w", err)
 				}

@@ -49,6 +49,17 @@ func (repository *ProviderCacheRepository) ReconcileMusicBrainzReplacements(
 			AND (i.entity_kind<>'release' OR NOT EXISTS (SELECT 1 `+musicBrainzRetiredReleaseFrom+`
 				AND previous.provider_id=s.provider_id AND previous.provider_key IN (i.mbid::text,i.replacement_mbid::text)))
 			AND NOT EXISTS (
+				SELECT 1 FROM musicbrainz_manual_entity_receipt receipt
+				WHERE receipt.provider_id=s.provider_id AND receipt.entity_kind=i.entity_kind AND (
+					(i.entity_kind='artist' AND EXISTS (SELECT 1 FROM provider_artist p
+						WHERE p.provider_id=s.provider_id AND p.id=receipt.old_provider_entity_id
+							AND p.provider_key IN (i.mbid::text,i.replacement_mbid::text)))
+					OR (i.entity_kind='recording' AND EXISTS (SELECT 1 FROM provider_recording p
+						WHERE p.provider_id=s.provider_id AND p.id=receipt.old_provider_entity_id
+							AND p.provider_key IN (i.mbid::text,i.replacement_mbid::text)))
+				)
+			)
+			AND NOT EXISTS (
 				SELECT 1 FROM musicbrainz_lookup_issue blocked
 				WHERE blocked.provider_source_id=i.provider_source_id AND blocked.configuration_identity=i.configuration_identity
 				  AND blocked.entity_kind=i.entity_kind AND blocked.mbid=i.replacement_mbid
@@ -77,6 +88,7 @@ func (repository *ProviderCacheRepository) ReconcileMusicBrainzReplacements(
 			Kind: row.Kind, OldMBID: row.OldMBID, TargetMBID: row.TargetMBID, IssueFetchOrder: row.IssueFetchOrder,
 			TargetContentRevision: row.TargetContentRevision, TargetAcceptedGeneration: row.TargetAcceptedGeneration,
 			TargetPayloadSHA256: row.TargetPayloadSHA256,
+			FreshAfter:          freshAfter,
 		}, move)
 		if !errors.Is(err, errMusicBrainzMergeStale) {
 			result = errors.Join(result, err)

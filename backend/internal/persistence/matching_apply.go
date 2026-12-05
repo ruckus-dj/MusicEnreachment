@@ -878,16 +878,29 @@ func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UU
 	default:
 		return uuid.Nil, ErrIncomingMatchConflict
 	}
+	// A user's rematch retires the old binding, not the provider identity.
+	// Never recreate it from a frozen release edge or treat it as an alias.
+	var hasAlias, retired bool
 	var target uuid.NullUUID
-	err := tx.NewRaw(`SELECT target.id FROM `+entityTable+` old
-		JOIN musicbrainz_accepted_alias a ON a.provider_id=old.provider_id AND a.entity_kind=? AND a.old_mbid::text=lower(old.provider_key)
+	err := tx.NewRaw(`SELECT a.old_mbid IS NOT NULL,target.id,EXISTS (
+			SELECT 1 FROM musicbrainz_manual_entity_receipt receipt
+			WHERE receipt.provider_id=old.provider_id AND receipt.entity_kind=? AND receipt.old_provider_entity_id=old.id
+			AND NOT EXISTS (SELECT 1 FROM `+bindingTable+` live WHERE live.provider_id=old.provider_id AND live.`+bindingColumn+`=old.id)
+		) FROM `+entityTable+` old
+		LEFT JOIN musicbrainz_accepted_alias a ON a.provider_id=old.provider_id AND a.entity_kind=? AND a.old_mbid::text=lower(old.provider_key)
 		LEFT JOIN `+entityTable+` target ON target.provider_id=old.provider_id AND target.provider_key=a.target_mbid::text
-		WHERE old.provider_id=? AND old.id=?`, kind, providerID, id).Scan(ctx, &target)
+		WHERE old.provider_id=? AND old.id=?`, kind, kind, providerID, id).Scan(ctx, &hasAlias, &target, &retired)
 	if errors.Is(err, sql.ErrNoRows) {
 		return id, nil
 	}
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("resolve matching %s alias: %w", kind, err)
+	}
+	if retired {
+		return uuid.Nil, ErrIncomingMatchConflict
+	}
+	if !hasAlias {
+		return id, nil
 	}
 	if !target.Valid {
 		return uuid.Nil, ErrIncomingMatchConflict
@@ -895,12 +908,13 @@ func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UU
 	var oldOwner, targetOwner uuid.NullUUID
 	err = tx.NewRaw(`SELECT
 		(SELECT `+localColumn+` FROM `+bindingTable+` WHERE provider_id=? AND `+bindingColumn+`=?),
-		(SELECT `+localColumn+` FROM `+bindingTable+` WHERE provider_id=? AND `+bindingColumn+`=?)`,
-		providerID, id, providerID, target.UUID).Scan(ctx, &oldOwner, &targetOwner)
+		(SELECT `+localColumn+` FROM `+bindingTable+` WHERE provider_id=? AND `+bindingColumn+`=?),
+		EXISTS (SELECT 1 FROM musicbrainz_manual_entity_receipt WHERE provider_id=? AND entity_kind=? AND old_provider_entity_id=?)`,
+		providerID, id, providerID, target.UUID, providerID, kind, target.UUID).Scan(ctx, &oldOwner, &targetOwner, &retired)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("check matching %s alias ownership: %w", kind, err)
 	}
-	if oldOwner.Valid && (!targetOwner.Valid || oldOwner.UUID != targetOwner.UUID) {
+	if retired && !targetOwner.Valid || oldOwner.Valid && (!targetOwner.Valid || oldOwner.UUID != targetOwner.UUID) {
 		return uuid.Nil, ErrIncomingMatchConflict
 	}
 	return target.UUID, nil

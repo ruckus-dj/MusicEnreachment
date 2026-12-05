@@ -982,6 +982,7 @@ it("shows the selected recording issue on its position", async () => {
           ...track,
           recording_musicbrainz_issue: {
             status: "not_found",
+            can_rematch: true,
             observed_at: "2026-01-01T00:00:00Z",
           },
         })),

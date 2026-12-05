@@ -86,7 +86,10 @@ import {
   releaseOverviewCredits,
   releaseOverviewMedia,
 } from "./LibraryReleaseFacts";
-import { rematchOldMBID } from "./libraryReleaseRematchIdentity";
+import {
+  entityRematchOldMBID,
+  rematchOldMBID,
+} from "./libraryReleaseRematchIdentity";
 import { libraryArtistRouteHref } from "./libraryRoute";
 import {
   musicBrainzIssueText,
@@ -102,6 +105,7 @@ import {
   ReleaseMetadataEditor,
   ScopedLibraryMetadataEditor,
 } from "./ReleaseMetadataEditor";
+import { useEntityRematch } from "./useEntityRematch";
 import { useLibraryReleaseRematch } from "./useLibraryReleaseRematch";
 
 type PositionData = {
@@ -591,6 +595,26 @@ export function LibraryReleaseScreen({
       );
     },
   });
+  const recordingTrack =
+    loadedReleaseID === releaseId
+      ? release?.tracks?.find((track) => track.id === positionId)
+      : undefined;
+  const recordingRematch = useEntityRematch(
+    "recording",
+    recordingTrack?.recording_id ?? undefined,
+    entityRematchOldMBID(
+      recordingTrack?.recording_provider_links,
+      recordingTrack?.recording_musicbrainz_issue,
+    ),
+    locale,
+    async () => {
+      const requestScope = scope.current;
+      await refreshReleaseDetail(requestScope);
+      if (recordingTrack && mounted.current && scope.current === requestScope)
+        await refreshPosition(recordingTrack.id);
+    },
+    `${releaseId}:${positionId ?? ""}`,
+  );
 
   useDataChangeSubscription(async (changes: readonly DataChange[]) => {
     if (!mounted.current) return;
@@ -2364,6 +2388,8 @@ export function LibraryReleaseScreen({
                 "recording",
                 track.recording_musicbrainz_issue,
               ),
+              recordingRematch:
+                track.id === recordingTrack?.id ? recordingRematch : undefined,
               queueBackHref,
               tab: showWorkspace ? tab : undefined,
               onTabChange: showWorkspace

@@ -10,6 +10,33 @@ import (
 )
 
 func moveMusicBrainzRecordingBinding(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (string, error) {
+	incompatible, err := musicBrainzRecordingBindingIncompatible(ctx, tx, merge)
+	if err != nil {
+		return "", err
+	}
+	if incompatible {
+		return "local_recording_conflict", nil
+	}
+	if merge.OldOwnerID == uuid.Nil {
+		return "", nil
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE provider_local_recording SET provider_recording_id=?
+		WHERE provider_id=? AND provider_recording_id=? AND local_recording_id=?`,
+		merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
+	if err != nil {
+		return "", fmt.Errorf("move MusicBrainz recording binding: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return "", fmt.Errorf("check moved MusicBrainz recording binding: %w", err)
+	}
+	if n != 1 {
+		return "", errors.New("musicbrainz recording binding changed during merge")
+	}
+	return "", nil
+}
+
+func musicBrainzRecordingBindingIncompatible(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (bool, error) {
 	// Bindings alone are not all the evidence: a local track can be mapped to
 	// a provider track even if the recording association was edited manually.
 	// Check both provider recordings' mapped positions without coalescing any.
@@ -41,27 +68,7 @@ func moveMusicBrainzRecordingBinding(ctx context.Context, tx bun.Tx, merge music
 	)`, merge.ProviderID, merge.OldProviderEntityID, merge.TargetProviderEntityID, merge.OldMBID, merge.TargetMBID,
 		merge.ProviderID, merge.ProviderSourceID, owner, owner).
 		Scan(ctx, &incompatible); err != nil {
-		return "", fmt.Errorf("check local positions for MusicBrainz recording merge: %w", err)
+		return false, fmt.Errorf("check local positions for MusicBrainz recording rebind: %w", err)
 	}
-	if incompatible {
-		return "local_recording_conflict", nil
-	}
-	if merge.OldOwnerID == uuid.Nil {
-		return "", nil
-	}
-
-	result, err := tx.ExecContext(ctx, `UPDATE provider_local_recording SET provider_recording_id=?
-		WHERE provider_id=? AND provider_recording_id=? AND local_recording_id=?`,
-		merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
-	if err != nil {
-		return "", fmt.Errorf("move MusicBrainz recording binding: %w", err)
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return "", fmt.Errorf("check moved MusicBrainz recording binding: %w", err)
-	}
-	if n != 1 {
-		return "", errors.New("musicbrainz recording binding changed during merge")
-	}
-	return "", nil
+	return incompatible, nil
 }

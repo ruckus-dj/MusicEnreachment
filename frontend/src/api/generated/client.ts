@@ -42,6 +42,7 @@ import type {
   GenreCatalogSearchBody,
   GenreCatalogStatus,
   GetLibraryFirstPublicationPreviewParams,
+  GetLibraryMusicBrainzRematchCandidateParams,
   GetLibraryReleaseRematchCandidateParams,
   IncomingGroupCountOutputBody,
   IncomingGroupReturnAutomaticResult,
@@ -67,6 +68,8 @@ import type {
   LibraryMetadataBody,
   LibraryMetadataGetResponse,
   LibraryMetadataResponse,
+  LibraryMusicBrainzRematchCandidate,
+  LibraryMusicBrainzRematchConfirmInputBody,
   LibraryPositionMetadataGetResponse,
   LibraryPositionPage,
   LibraryPrimaryArtistBody,
@@ -3632,6 +3635,465 @@ export const useConfirmLibraryDeletion = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getConfirmLibraryDeletionMutationOptions(options), queryClient);
+    }
+
+export type getLibraryMusicBrainzRematchCandidateResponse200 = {
+  data: LibraryMusicBrainzRematchCandidate
+  status: 200
+}
+
+export type getLibraryMusicBrainzRematchCandidateResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getLibraryMusicBrainzRematchCandidateResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getLibraryMusicBrainzRematchCandidateResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type getLibraryMusicBrainzRematchCandidateResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getLibraryMusicBrainzRematchCandidateResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getLibraryMusicBrainzRematchCandidateResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getLibraryMusicBrainzRematchCandidateResponseSuccess = (getLibraryMusicBrainzRematchCandidateResponse200) & {
+  headers: Headers;
+};
+export type getLibraryMusicBrainzRematchCandidateResponseError = (getLibraryMusicBrainzRematchCandidateResponse400 | getLibraryMusicBrainzRematchCandidateResponse404 | getLibraryMusicBrainzRematchCandidateResponse409 | getLibraryMusicBrainzRematchCandidateResponse422 | getLibraryMusicBrainzRematchCandidateResponse500 | getLibraryMusicBrainzRematchCandidateResponse503) & {
+  headers: Headers;
+};
+
+export type getLibraryMusicBrainzRematchCandidateResponse = (getLibraryMusicBrainzRematchCandidateResponseSuccess | getLibraryMusicBrainzRematchCandidateResponseError)
+
+export const getGetLibraryMusicBrainzRematchCandidateUrl = (kind: 'artist' | 'recording',
+    localId: string,
+    params: GetLibraryMusicBrainzRematchCandidateParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/library/musicbrainz/rematch/${kind}/${localId}/candidate?${stringifiedParams}` : `/api/library/musicbrainz/rematch/${kind}/${localId}/candidate`
+}
+
+/**
+ * @summary Read a verified MusicBrainz entity rematch candidate
+ */
+export const getLibraryMusicBrainzRematchCandidate = async (kind: 'artist' | 'recording',
+    localId: string,
+    params: GetLibraryMusicBrainzRematchCandidateParams, options?: RequestInit): Promise<getLibraryMusicBrainzRematchCandidateResponse> => {
+
+  const res = await fetch(getGetLibraryMusicBrainzRematchCandidateUrl(kind,localId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getLibraryMusicBrainzRematchCandidateResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getLibraryMusicBrainzRematchCandidateResponse
+}
+
+
+
+
+
+export const getGetLibraryMusicBrainzRematchCandidateQueryKey = (kind: 'artist' | 'recording',
+    localId: string,
+    params?: GetLibraryMusicBrainzRematchCandidateParams,) => {
+    return [
+    `/api/library/musicbrainz/rematch/${kind}/${localId}/candidate`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getGetLibraryMusicBrainzRematchCandidateQueryOptions = <TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(kind: 'artist' | 'recording',
+    localId: string,
+    params: GetLibraryMusicBrainzRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetLibraryMusicBrainzRematchCandidateQueryKey(kind,localId,params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>> = ({ signal }) => getLibraryMusicBrainzRematchCandidate(kind,localId,params, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: kind !== null && kind !== undefined && localId !== null && localId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetLibraryMusicBrainzRematchCandidateQueryResult = NonNullable<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>>
+export type GetLibraryMusicBrainzRematchCandidateQueryError = ErrorModel
+
+
+export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(
+ kind: 'artist' | 'recording',
+    localId: string,
+    params: GetLibraryMusicBrainzRematchCandidateParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>,
+          TError,
+          Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(
+ kind: 'artist' | 'recording',
+    localId: string,
+    params: GetLibraryMusicBrainzRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>,
+          TError,
+          Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(
+ kind: 'artist' | 'recording',
+    localId: string,
+    params: GetLibraryMusicBrainzRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read a verified MusicBrainz entity rematch candidate
+ */
+
+export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(
+ kind: 'artist' | 'recording',
+    localId: string,
+    params: GetLibraryMusicBrainzRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetLibraryMusicBrainzRematchCandidateQueryOptions(kind,localId,params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type confirmLibraryMusicBrainzRematchResponse204 = {
+  data: void
+  status: 204
+}
+
+export type confirmLibraryMusicBrainzRematchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type confirmLibraryMusicBrainzRematchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type confirmLibraryMusicBrainzRematchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type confirmLibraryMusicBrainzRematchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type confirmLibraryMusicBrainzRematchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type confirmLibraryMusicBrainzRematchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type confirmLibraryMusicBrainzRematchResponseSuccess = (confirmLibraryMusicBrainzRematchResponse204) & {
+  headers: Headers;
+};
+export type confirmLibraryMusicBrainzRematchResponseError = (confirmLibraryMusicBrainzRematchResponse400 | confirmLibraryMusicBrainzRematchResponse404 | confirmLibraryMusicBrainzRematchResponse409 | confirmLibraryMusicBrainzRematchResponse422 | confirmLibraryMusicBrainzRematchResponse500 | confirmLibraryMusicBrainzRematchResponse503) & {
+  headers: Headers;
+};
+
+export type confirmLibraryMusicBrainzRematchResponse = (confirmLibraryMusicBrainzRematchResponseSuccess | confirmLibraryMusicBrainzRematchResponseError)
+
+export const getConfirmLibraryMusicBrainzRematchUrl = (kind: 'artist' | 'recording',
+    localId: string,) => {
+
+
+
+
+  return `/api/library/musicbrainz/rematch/${kind}/${localId}/confirm`
+}
+
+/**
+ * @summary Confirm a MusicBrainz entity rematch candidate
+ */
+export const confirmLibraryMusicBrainzRematch = async (kind: 'artist' | 'recording',
+    localId: string,
+    libraryMusicBrainzRematchConfirmInputBody: NonReadonly<LibraryMusicBrainzRematchConfirmInputBody>, options?: RequestInit): Promise<confirmLibraryMusicBrainzRematchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getConfirmLibraryMusicBrainzRematchUrl(kind,localId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(libraryMusicBrainzRematchConfirmInputBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmLibraryMusicBrainzRematchResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as confirmLibraryMusicBrainzRematchResponse
+}
+
+
+
+
+
+export const getConfirmLibraryMusicBrainzRematchMutationKey = () => ['confirmLibraryMusicBrainzRematch'] as const;
+
+export const getConfirmLibraryMusicBrainzRematchMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmLibraryMusicBrainzRematch>>, TError,ConfirmLibraryMusicBrainzRematchMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof confirmLibraryMusicBrainzRematch>>, TError,ConfirmLibraryMusicBrainzRematchMutationVariables, TContext> => {
+
+const mutationKey = getConfirmLibraryMusicBrainzRematchMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof confirmLibraryMusicBrainzRematch>>, ConfirmLibraryMusicBrainzRematchMutationVariables> = (props) => {
+          const {kind,localId,data} = props ?? {};
+
+          return  confirmLibraryMusicBrainzRematch(kind,localId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ConfirmLibraryMusicBrainzRematchMutationResult = NonNullable<Awaited<ReturnType<typeof confirmLibraryMusicBrainzRematch>>>
+    export type ConfirmLibraryMusicBrainzRematchMutationBody = NonReadonly<LibraryMusicBrainzRematchConfirmInputBody>
+    export type ConfirmLibraryMusicBrainzRematchMutationError = ErrorModel
+    export type ConfirmLibraryMusicBrainzRematchMutationVariables = {kind: 'artist' | 'recording';localId: string;data: NonReadonly<LibraryMusicBrainzRematchConfirmInputBody>}
+
+    /**
+ * @summary Confirm a MusicBrainz entity rematch candidate
+ */
+export const useConfirmLibraryMusicBrainzRematch = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmLibraryMusicBrainzRematch>>, TError,ConfirmLibraryMusicBrainzRematchMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof confirmLibraryMusicBrainzRematch>>,
+        TError,
+        ConfirmLibraryMusicBrainzRematchMutationVariables,
+        TContext
+      > => {
+      return useMutation(getConfirmLibraryMusicBrainzRematchMutationOptions(options), queryClient);
+    }
+
+export type startLibraryMusicBrainzRematchLookupResponse202 = {
+  data: OperationResponse
+  status: 202
+}
+
+export type startLibraryMusicBrainzRematchLookupResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type startLibraryMusicBrainzRematchLookupResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type startLibraryMusicBrainzRematchLookupResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type startLibraryMusicBrainzRematchLookupResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type startLibraryMusicBrainzRematchLookupResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type startLibraryMusicBrainzRematchLookupResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type startLibraryMusicBrainzRematchLookupResponseSuccess = (startLibraryMusicBrainzRematchLookupResponse202) & {
+  headers: Headers;
+};
+export type startLibraryMusicBrainzRematchLookupResponseError = (startLibraryMusicBrainzRematchLookupResponse400 | startLibraryMusicBrainzRematchLookupResponse404 | startLibraryMusicBrainzRematchLookupResponse409 | startLibraryMusicBrainzRematchLookupResponse422 | startLibraryMusicBrainzRematchLookupResponse500 | startLibraryMusicBrainzRematchLookupResponse503) & {
+  headers: Headers;
+};
+
+export type startLibraryMusicBrainzRematchLookupResponse = (startLibraryMusicBrainzRematchLookupResponseSuccess | startLibraryMusicBrainzRematchLookupResponseError)
+
+export const getStartLibraryMusicBrainzRematchLookupUrl = (kind: 'artist' | 'recording',
+    localId: string,) => {
+
+
+
+
+  return `/api/library/musicbrainz/rematch/${kind}/${localId}/lookup`
+}
+
+/**
+ * @summary Look up a proposed MusicBrainz entity for manual rematching
+ */
+export const startLibraryMusicBrainzRematchLookup = async (kind: 'artist' | 'recording',
+    localId: string,
+    libraryReleaseRematchSelection: NonReadonly<LibraryReleaseRematchSelection>, options?: RequestInit): Promise<startLibraryMusicBrainzRematchLookupResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getStartLibraryMusicBrainzRematchLookupUrl(kind,localId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(libraryReleaseRematchSelection)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: startLibraryMusicBrainzRematchLookupResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as startLibraryMusicBrainzRematchLookupResponse
+}
+
+
+
+
+
+export const getStartLibraryMusicBrainzRematchLookupMutationKey = () => ['startLibraryMusicBrainzRematchLookup'] as const;
+
+export const getStartLibraryMusicBrainzRematchLookupMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof startLibraryMusicBrainzRematchLookup>>, TError,StartLibraryMusicBrainzRematchLookupMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof startLibraryMusicBrainzRematchLookup>>, TError,StartLibraryMusicBrainzRematchLookupMutationVariables, TContext> => {
+
+const mutationKey = getStartLibraryMusicBrainzRematchLookupMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof startLibraryMusicBrainzRematchLookup>>, StartLibraryMusicBrainzRematchLookupMutationVariables> = (props) => {
+          const {kind,localId,data} = props ?? {};
+
+          return  startLibraryMusicBrainzRematchLookup(kind,localId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type StartLibraryMusicBrainzRematchLookupMutationResult = NonNullable<Awaited<ReturnType<typeof startLibraryMusicBrainzRematchLookup>>>
+    export type StartLibraryMusicBrainzRematchLookupMutationBody = NonReadonly<LibraryReleaseRematchSelection>
+    export type StartLibraryMusicBrainzRematchLookupMutationError = ErrorModel
+    export type StartLibraryMusicBrainzRematchLookupMutationVariables = {kind: 'artist' | 'recording';localId: string;data: NonReadonly<LibraryReleaseRematchSelection>}
+
+    /**
+ * @summary Look up a proposed MusicBrainz entity for manual rematching
+ */
+export const useStartLibraryMusicBrainzRematchLookup = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof startLibraryMusicBrainzRematchLookup>>, TError,StartLibraryMusicBrainzRematchLookupMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof startLibraryMusicBrainzRematchLookup>>,
+        TError,
+        StartLibraryMusicBrainzRematchLookupMutationVariables,
+        TContext
+      > => {
+      return useMutation(getStartLibraryMusicBrainzRematchLookupMutationOptions(options), queryClient);
     }
 
 export type listLibraryPositionsResponse200 = {

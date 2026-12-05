@@ -59,7 +59,7 @@ export function withMusicBrainzConflict(
     case "replacement_target_not_found":
       return `${text} ${ru ? "MusicBrainz не нашёл целевой MBID." : "MusicBrainz could not find the target MBID."}`;
     case "target_manually_retired":
-      return `${text} ${ru ? "Связь с целевым изданием ранее была заменена вручную." : "The target edition’s link was previously replaced manually."}`;
+      return `${text} ${ru ? "Связь с целевой карточкой ранее была заменена вручную." : "The target’s link was previously replaced manually."}`;
     default:
       return `${text} ${ru ? "Текущая привязка требует ручной проверки." : "The existing link needs manual review."}`;
   }

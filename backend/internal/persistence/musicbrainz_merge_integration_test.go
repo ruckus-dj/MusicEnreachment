@@ -75,6 +75,19 @@ func TestMusicBrainzMergeWitnessReplayAndOwnersPostgreSQL(t *testing.T) {
 	if _, err := repo.acceptMusicBrainzMerge(ctx, stale, moveMusicBrainzArtistBinding); !errors.Is(err, errMusicBrainzMergeStale) {
 		t.Fatalf("stale target: %v", err)
 	}
+	stale = input
+	stale.FreshAfter = time.Now().Add(time.Hour)
+	if _, err := repo.acceptMusicBrainzMerge(ctx, stale, moveMusicBrainzArtistBinding); !errors.Is(err, errMusicBrainzMergeStale) {
+		t.Fatalf("expired target: %v", err)
+	}
+	for _, retired := range []uuid.UUID{oldID, targetID} {
+		exec(`INSERT INTO musicbrainz_manual_entity_receipt(preview_digest,provider_id,entity_kind,old_provider_entity_id,intent)
+			VALUES (repeat('a',64),?,'artist',?,'{}')`, source.ProviderID, retired)
+		if _, err := repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding); !errors.Is(err, errMusicBrainzMergeStale) {
+			t.Fatalf("retired artist %s: %v", retired, err)
+		}
+		exec(`DELETE FROM musicbrainz_manual_entity_receipt WHERE preview_digest=repeat('a',64)`)
+	}
 	if conflict, err := repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzArtistBinding); err != nil || conflict != "" {
 		t.Fatalf("accept: conflict=%q err=%v", conflict, err)
 	}

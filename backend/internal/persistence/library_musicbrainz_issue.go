@@ -15,7 +15,17 @@ const libraryMusicBrainzConflictReason = `CASE
 	WHEN issue.merge_conflict_fetch_order=issue.fetch_order THEN COALESCE(issue.merge_conflict_reason,'')
 	WHEN issue.entity_kind='release' AND EXISTS (SELECT 1 ` + musicBrainzRetiredReleaseFrom + `
 		AND previous.provider_id=source.provider_id AND previous.provider_key=issue.replacement_mbid::text)
-		THEN 'target_manually_retired'
+	THEN 'target_manually_retired'
+	WHEN issue.entity_kind IN ('artist','recording') AND EXISTS (
+		SELECT 1 FROM musicbrainz_manual_entity_receipt r
+		WHERE r.provider_id=source.provider_id AND r.entity_kind=issue.entity_kind
+		AND (r.entity_kind='artist' AND EXISTS (
+			SELECT 1 FROM provider_artist a WHERE a.provider_id=r.provider_id
+			AND a.id=r.old_provider_entity_id AND a.provider_key=issue.replacement_mbid::text)
+		OR r.entity_kind='recording' AND EXISTS (
+			SELECT 1 FROM provider_recording a WHERE a.provider_id=r.provider_id
+			AND a.id=r.old_provider_entity_id AND a.provider_key=issue.replacement_mbid::text)))
+	THEN 'target_manually_retired'
 	WHEN target.status='not_found' THEN 'replacement_target_not_found'
 	WHEN target.status='replacement_pending' OR target_alias.old_mbid IS NOT NULL THEN 'target_is_alias_or_cycle'
 	ELSE '' END`
@@ -30,7 +40,7 @@ const libraryMusicBrainzIssueSource = `FROM musicbrainz_lookup_issue issue
 	LEFT JOIN musicbrainz_accepted_alias target_alias ON target_alias.provider_id=source.provider_id
 		AND target_alias.entity_kind=issue.entity_kind AND target_alias.old_mbid=issue.replacement_mbid`
 
-const libraryMusicBrainzRematchAllowed = `(issue.entity_kind='release' AND (issue.status='not_found' OR
+const libraryMusicBrainzRematchAllowed = `(issue.entity_kind IN ('release','artist','recording') AND (issue.status='not_found' OR
 	(issue.status='replacement_pending' AND (` + libraryMusicBrainzConflictReason + `) <> '')))`
 
 // readLibraryMusicBrainzIssue only reports observations for an exact, current
@@ -93,7 +103,7 @@ func readLibraryRecordingIssues(ctx context.Context, db bun.IDB, links map[uuid.
 	}
 	err := db.NewRaw(`SELECT DISTINCT ON (issue.mbid) issue.mbid, issue.status,
 		COALESCE(issue.replacement_mbid::text, '') AS replacement_mbid, issue.observed_at,
-		`+libraryMusicBrainzConflictReason+` AS conflict_reason `+libraryMusicBrainzIssueSource+`
+		`+libraryMusicBrainzConflictReason+` AS conflict_reason, `+libraryMusicBrainzRematchAllowed+` AS can_rematch `+libraryMusicBrainzIssueSource+`
 		WHERE issue.entity_kind='recording' AND issue.mbid IN (?)
 		ORDER BY issue.mbid, issue.observed_at DESC, issue.provider_source_id`, bun.List(mbids)).Scan(ctx, &rows)
 	if err != nil {

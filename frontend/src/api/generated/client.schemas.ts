@@ -996,6 +996,28 @@ export interface LibraryMetadataResponse {
   revision: number;
 }
 
+export interface LibraryMusicBrainzRematchCandidate {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  label: string;
+  local_id: string;
+  old_mbid: string;
+  preview_digest: string;
+  target_mbid: string;
+}
+
+export interface LibraryMusicBrainzRematchConfirmInputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  old_mbid: string;
+  /**
+     * @minLength 64
+     * @maxLength 64
+     */
+  preview_digest: string;
+  target_mbid: string;
+}
+
 export interface LibraryPositionMetadataGetResponse {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -2873,6 +2895,11 @@ export const ListLibraryArtistsAvailability = {
   available: 'available',
   missing: 'missing',
 } as const;
+
+export type GetLibraryMusicBrainzRematchCandidateParams = {
+old_mbid: string;
+target_mbid: string;
+};
 
 export type ListLibraryPositionsParams = {
 /**

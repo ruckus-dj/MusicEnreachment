@@ -46,8 +46,18 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 			return nil, fmt.Errorf("decode provider operation intent: %w", err)
 		}
 	}
-	if intent.RematchCandidate != (operation.RematchAdmission != nil) {
+	if intent.RematchCandidate != (operation.RematchAdmission != nil || operation.EntityRematchAdmission != nil) ||
+		(operation.RematchAdmission != nil && operation.EntityRematchAdmission != nil) {
 		return nil, errors.New("rematch candidate admission authority is required")
+	}
+	if operation.RematchAdmission != nil && operation.Kind != "provider_release_lookup" {
+		return nil, errors.New("invalid release rematch operation")
+	}
+	if scope := operation.EntityRematchAdmission; scope != nil {
+		if (scope.Kind != "artist" && scope.Kind != "recording") || operation.Kind != "provider_"+scope.Kind+"_lookup" ||
+			scope.LocalID == uuid.Nil || scope.OldMBID == uuid.Nil {
+			return nil, errors.New("invalid entity rematch operation")
+		}
 	}
 	result := operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
@@ -80,17 +90,23 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 			if err != nil {
 				return fmt.Errorf("lock rematch provider source: %w", err)
 			}
-			scope := operation.RematchAdmission
-			if err := repository.ValidateMusicBrainzReleaseBindingTx(ctx, tx, MusicBrainzReleaseBinding{
-				LocalReleaseID: scope.LocalReleaseID, MBID: scope.OldMBID.String(),
-			}); err != nil {
-				if errors.Is(err, ErrMusicBrainzReleaseBindingChanged) {
-					return ErrLibraryReleaseNotFound
+			if scope := operation.RematchAdmission; scope != nil {
+				if err := repository.ValidateMusicBrainzReleaseBindingTx(ctx, tx, MusicBrainzReleaseBinding{
+					LocalReleaseID: scope.LocalReleaseID, MBID: scope.OldMBID.String(),
+				}); err != nil {
+					if errors.Is(err, ErrMusicBrainzReleaseBindingChanged) {
+						return ErrLibraryReleaseNotFound
+					}
+					return err
 				}
-				return err
-			}
-			if err := authorizeLibraryReleaseRematchTx(ctx, tx, scope.LocalReleaseID, scope.OldMBID, sourceID, *operation.ProviderConfigurationIdentity); err != nil {
-				return err
+				if err := authorizeLibraryReleaseRematchTx(ctx, tx, scope.LocalReleaseID, scope.OldMBID, sourceID, *operation.ProviderConfigurationIdentity); err != nil {
+					return err
+				}
+			} else {
+				scope := operation.EntityRematchAdmission
+				if err := authorizeLibraryMusicBrainzRematchTx(ctx, tx, scope.Kind, scope.LocalID, scope.OldMBID, sourceID, *operation.ProviderConfigurationIdentity); err != nil {
+					return err
+				}
 			}
 		}
 		if operation.MusicBrainzReleaseBinding != nil {

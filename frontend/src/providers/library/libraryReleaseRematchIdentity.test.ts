@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import {
+  entityRematchOldMBID,
   parseRematchTarget,
   rematchOldMBID,
 } from "./libraryReleaseRematchIdentity";
@@ -28,6 +29,19 @@ it("requires a unique bound key and a durable blocking issue", () => {
       { status: "not_found", can_rematch: true },
     ),
   ).toBeUndefined();
+});
+
+it("requires explicit entity rematch eligibility", () => {
+  expect(entityRematchOldMBID(links, { status: "not_found" })).toBeUndefined();
+  expect(
+    entityRematchOldMBID(links, { status: "not_found", can_rematch: false }),
+  ).toBeUndefined();
+  expect(
+    entityRematchOldMBID(links, {
+      status: "replacement_pending",
+      can_rematch: true,
+    }),
+  ).toBe(old);
 });
 
 it("accepts only exact IDs or release pages on the configured website", () => {

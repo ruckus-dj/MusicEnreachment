@@ -18,6 +18,10 @@ import {
   type ContextPublicationPreviewSource,
 } from "../publication/ContextPublicationPreview";
 import {
+  type EntityRematchModel,
+  EntityRematchView,
+} from "./EntityRematchView";
+import {
   LibraryPositionEditorsView,
   type LibraryPositionEditorsViewProps,
 } from "./LibraryPositionEditorsView";
@@ -465,6 +469,7 @@ export type TrackScreenViewProps<
   heading?: TrackScreenHeadingView;
   providerRefresh?: TrackProviderRefreshModel;
   recordingIssue?: string;
+  recordingRematch?: EntityRematchModel;
   /**
    * Selected position section. `tab` is controlled; `initialTab` seeds the
    * internal selection for an uncontrolled deep link. Both use route values
@@ -1058,6 +1063,7 @@ export function TrackScreenView<
   notFound,
   heading,
   providerRefresh,
+  recordingRematch,
   recordingIssue,
   tab,
   initialTab,
@@ -1160,7 +1166,10 @@ export function TrackScreenView<
         <TrackProviderRefreshView {...providerRefresh} />
       )}
       {active && recordingIssue && (
-        <TrackProviderRefreshView issue={recordingIssue} />
+        <>
+          <TrackProviderRefreshView issue={recordingIssue} />
+          {recordingRematch && <EntityRematchView {...recordingRematch} />}
+        </>
       )}
       <article
         aria-labelledby={active ? libraryPositionTitleId : undefined}

@@ -42,6 +42,7 @@ import { LibraryArtistMetadataCard } from "./LibraryArtistMetadataCard";
 import { useLibraryArtistPhoto } from "./LibraryArtistPhotos";
 import { LibraryDeletionControl } from "./LibraryDeletionControl";
 import { libraryPositionSourceFacts } from "./libraryPositionSourceFacts";
+import { entityRematchOldMBID } from "./libraryReleaseRematchIdentity";
 import {
   type LibraryRoute,
   libraryArtistRouteHref,
@@ -55,6 +56,7 @@ import {
   useMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
 import { exactMusicBrainzReleaseArtworkURL } from "./providerArtwork";
+import { useEntityRematch } from "./useEntityRematch";
 
 const PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 250;
@@ -314,6 +316,19 @@ function useLibraryArtistModel(
         : "";
   const artist =
     artistQuery.data?.status === 200 ? artistQuery.data.data : undefined;
+  const artistIssue =
+    artistDetailsQuery.data?.status === 200
+      ? artistDetailsQuery.data.data.musicbrainz_issue
+      : undefined;
+  const entityRematch = useEntityRematch(
+    "artist",
+    artistId,
+    entityRematchOldMBID(artist?.provider_links, artistIssue),
+    locale,
+    async () => {
+      await Promise.all([artistQuery.refetch(), artistDetailsQuery.refetch()]);
+    },
+  );
   const releasesError =
     releasesQuery.data?.status !== undefined &&
     releasesQuery.data.status !== 200
@@ -547,6 +562,7 @@ function useLibraryArtistModel(
         ? artistDetailsQuery.data.data.musicbrainz_issue
         : undefined,
     ),
+    entityRematch,
     query: searchInput,
     filter: stateFilterFor(route),
     onQueryChange: changeQuery,

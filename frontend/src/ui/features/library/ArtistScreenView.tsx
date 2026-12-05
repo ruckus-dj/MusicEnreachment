@@ -13,6 +13,10 @@ import type { Locale } from "../../i18n/types";
 import { ArtistEditionRowView } from "./ArtistEditionRowView";
 import { type CatalogueMessage, catalogueMessage } from "./catalogueMessages";
 import { catalogueStyles } from "./catalogueStyles";
+import {
+  type EntityRematchModel,
+  EntityRematchView,
+} from "./EntityRematchView";
 import { LibraryArtistHeadingView } from "./LibraryArtistHeadingView";
 import type { LibraryArtistPhoto } from "./LibraryArtistPhoto";
 import type { LibraryArtistReleaseTrackRow } from "./LibraryArtistReleaseTracksView";
@@ -172,6 +176,7 @@ export type ArtistStatusModel =
 export type ArtistScreenViewContent = {
   deletion: ArtistDeletionAction;
   providerIssue?: string;
+  entityRematch?: EntityRematchModel;
   /** Independent artist metadata editor actor, keyed by the host. */
   metadataCard: ReactElement;
   query: string;
@@ -320,6 +325,7 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
     heading,
     deletion,
     providerIssue,
+    entityRematch,
     metadataCard,
     query,
     filter,
@@ -360,6 +366,9 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
         selection={heading.selection}
       />
       {providerIssue && <TrackProviderRefreshView issue={providerIssue} />}
+      {providerIssue && entityRematch && (
+        <EntityRematchView {...entityRematch} />
+      )}
       <Disclosure
         className={detailsDisclosureClass}
         isExpanded={detailsExpanded}

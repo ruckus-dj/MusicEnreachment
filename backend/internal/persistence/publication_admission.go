@@ -354,23 +354,23 @@ func (repository *SetupManagerRepository) AdmitAutomaticAudioUpgradeFromReconcil
 }
 
 func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context, tx bun.Tx, request PublicationAdmission, input PublicationInputs, operationID uuid.UUID, client RiverInserter) (uuid.UUID, error) {
-	if request.validatedProviderTags {
-		if request.ExpectedReleaseID == uuid.Nil || request.ExpectedGeneration == nil || input.ProviderTags == nil {
-			return uuid.Nil, fmt.Errorf("admit provider tag publication: missing current identity: %w", ErrPublicationAdmissionConflict)
-		}
-		if err := validatePublicationProviderTagAuthorityTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, input); err != nil {
-			return uuid.Nil, err
-		}
-	}
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: lock output gate: %w", err)
 	}
 	var pinnedInstallation *ToolInstallation
 	var sourceSelectionTrackID uuid.UUID
 	var sourceSelectionChanged bool
-	if request.Source != nil || repository.publicationScorer != nil {
+	if request.Source != nil || repository.publicationScorer != nil || request.validatedProviderTags {
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return uuid.Nil, fmt.Errorf("admit publication: lock source mutation gate: %w", err)
+		}
+	}
+	if request.validatedProviderTags {
+		if request.ExpectedReleaseID == uuid.Nil || request.ExpectedGeneration == nil || input.ProviderTags == nil {
+			return uuid.Nil, fmt.Errorf("admit provider tag publication: missing current identity: %w", ErrPublicationAdmissionConflict)
+		}
+		if err := validatePublicationProviderTagAuthorityTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, input); err != nil {
+			return uuid.Nil, err
 		}
 	}
 	if request.ToolsReadRequired {

@@ -11640,3 +11640,15 @@ CREATE TABLE public.musicbrainz_manual_release_receipt (
 );
 CREATE INDEX musicbrainz_manual_release_receipt_retired_idx
     ON public.musicbrainz_manual_release_receipt (provider_id, retired_mbid);
+
+-- A manual rematch retires the prior local binding without creating a provider alias.
+CREATE TABLE public.musicbrainz_manual_entity_receipt (
+    preview_digest text PRIMARY KEY CHECK (preview_digest ~ '^[0-9a-f]{64}$'),
+    provider_id uuid NOT NULL REFERENCES public.provider(id) ON DELETE CASCADE,
+    entity_kind text NOT NULL CHECK (entity_kind IN ('artist', 'recording')),
+    old_provider_entity_id uuid NOT NULL,
+    intent jsonb NOT NULL CHECK (jsonb_typeof(intent) = 'object'),
+    confirmed_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX musicbrainz_manual_entity_receipt_retired_idx
+    ON public.musicbrainz_manual_entity_receipt (provider_id, entity_kind, old_provider_entity_id);

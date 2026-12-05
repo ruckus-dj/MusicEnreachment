@@ -339,6 +339,11 @@ func lockMusicBrainzManualReleaseScope(
 		return state, fmt.Errorf("lock source for manual musicbrainz release rematch: %w", err)
 	}
 	state.Configuration, state.LocalID = source.ConfigurationIdentity, input.LocalID
+	// Provider-tag publication readers lock these tables before the output
+	// epoch. Acquire the write-compatible locks in that order, not at UPDATE.
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE provider_local_release, provider_local_track IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return state, fmt.Errorf("lock bindings for manual musicbrainz release rematch: %w", err)
+	}
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).
 		Scan(ctx, &state.OutputEpoch); err != nil {
 		return state, fmt.Errorf("lock publication namespace for manual musicbrainz release rematch: %w", err)

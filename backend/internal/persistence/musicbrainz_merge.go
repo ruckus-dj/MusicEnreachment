@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -22,6 +23,7 @@ type musicBrainzMerge struct {
 	TargetContentRevision    int64
 	TargetAcceptedGeneration int64
 	TargetPayloadSHA256      []byte
+	FreshAfter               time.Time
 }
 
 type musicBrainzMergeContext struct {
@@ -127,6 +129,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			WHERE e.provider_source_id=? AND e.provider_id=? AND e.entity_kind=? AND e.provider_key=?
 			  AND (e.entity_kind<>'release' OR e.complete) AND e.authority=3
 			  AND e.content_revision=? AND c.accepted_generation=?
+			  AND (?::timestamptz IS NULL OR e.last_successful_check_at>=?::timestamptz)
 			  AND c.accepted_payload_sha256=? AND lower(c.payload->>'id')=?
 			  AND c.accepted_configuration_identity=?
 			  AND e.raw_source=c.payload
@@ -139,7 +142,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			    WHERE i.provider_source_id=e.provider_source_id AND i.configuration_identity=?
 			      AND i.entity_kind=e.entity_kind AND i.mbid=?::uuid)
 		)`, input.Kind, source.ID, source.ProviderID, input.Kind, input.TargetMBID,
-			input.TargetContentRevision, input.TargetAcceptedGeneration, input.TargetPayloadSHA256,
+			input.TargetContentRevision, input.TargetAcceptedGeneration, mergeFreshAfter(input.FreshAfter), mergeFreshAfter(input.FreshAfter), input.TargetPayloadSHA256,
 			input.TargetMBID, source.ConfigurationIdentity, source.ConfigurationIdentity, input.OldMBID,
 			input.TargetMBID, input.IssueFetchOrder, source.ConfigurationIdentity, input.TargetMBID).Scan(ctx, &witness)
 		if err != nil {
@@ -170,6 +173,24 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			merge, err := readMusicBrainzMergeBindings(ctx, tx, input)
 			if err != nil {
 				return err
+			}
+			if input.Kind != "release" {
+				var retired bool
+				if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM musicbrainz_manual_entity_receipt
+					WHERE provider_id=? AND entity_kind=? AND old_provider_entity_id IN (?,?))`,
+					source.ProviderID, input.Kind, merge.OldProviderEntityID, merge.TargetProviderEntityID).Scan(ctx, &retired); err != nil {
+					return fmt.Errorf("check manually retired MusicBrainz entity: %w", err)
+				}
+				if retired {
+					return fmt.Errorf("entity was manually retired: %w", errMusicBrainzMergeStale)
+				}
+			}
+			blocked, err := musicBrainzMergePublicationBlocked(ctx, tx, merge)
+			if err != nil {
+				return err
+			}
+			if blocked {
+				return fmt.Errorf("retained publication authority: %w", errMusicBrainzMergeStale)
 			}
 			if merge.OldOwnerID != uuid.Nil && merge.TargetOwnerID != uuid.Nil && merge.OldOwnerID != merge.TargetOwnerID {
 				conflict = "distinct_local_" + input.Kind + "_owners"

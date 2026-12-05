@@ -28,6 +28,17 @@ export function rematchOldMBID(
   return ids.size === 1 ? [...ids][0] : undefined;
 }
 
+/** Entity rematches require explicit backend eligibility. */
+export function entityRematchOldMBID(
+  links: Parameters<typeof rematchOldMBID>[0],
+  issue:
+    | Pick<MusicBrainzLookupIssueResponse, "status" | "can_rematch">
+    | null
+    | undefined,
+): string | undefined {
+  return rematchOldMBID(links, issue);
+}
+
 /** Accept a bare MBID or an exact release page on the configured website. */
 export function parseRematchTarget(
   value: string,

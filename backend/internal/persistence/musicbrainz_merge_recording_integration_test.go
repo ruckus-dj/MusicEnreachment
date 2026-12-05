@@ -81,4 +81,35 @@ func TestMusicBrainzRecordingMergeChecksPredecessorPositionsPostgreSQL(t *testin
 		provider.ID, owner).Scan(ctx, &retained); err != nil || retained != old {
 		t.Fatalf("conflicting merge moved recording binding: %s (%v)", retained, err)
 	}
+	var position, epoch uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM release_track WHERE track_id=?`, trackID).Scan(ctx, &position); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
+		t.Fatal(err)
+	}
+	operation := uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot)
+			VALUES (?,'publish_track_v1','queued','queued',jsonb_build_object(
+				'version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','rewrite'))`, operation, position, epoch); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication_attempt
+			(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
+			VALUES (?,?,?,?,'rewrite','queued','{}','{}')`, operation, position, epoch, uuid.New()); err != nil {
+			return err
+		}
+		blocked, err := musicBrainzMergePublicationBlocked(ctx, tx, musicBrainzMergeContext{
+			ProviderSourceID: source.ID, ProviderID: provider.ID, Kind: "recording",
+			OldMBID: oldKey.String(), TargetMBID: targetKey.String(),
+			OldProviderEntityID: old, TargetProviderEntityID: target, OldOwnerID: owner,
+		})
+		if err == nil && !blocked {
+			t.Error("retained publication on alias-backed position did not block merge")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
