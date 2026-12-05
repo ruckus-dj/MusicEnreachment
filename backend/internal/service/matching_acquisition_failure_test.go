@@ -32,27 +32,22 @@ func TestMatchingAcquisitionFencesFailedProviderDependency(t *testing.T) {
 	}
 }
 
-// TestMatchingAcquisitionClassifiesMalformedCatalogPageSentinel pins the
-// invalid-response sentinel for catalog pages that the existing envelope test
-// only checked for a non-nil error: missing envelope keys, a count that changed
-// during pagination, duplicate release ids, and a non-UUID release id. The
-// worker relies on this sentinel to fail the delivery with a safe error.
+// Malformed and legacy page-shaped payloads cannot serve as compound receipts.
 func TestMatchingAcquisitionClassifiesMalformedCatalogPageSentinel(t *testing.T) {
 	artistID := "11111111-1111-4111-8111-111111111111"
 	duplicateID := "22222222-2222-4222-8222-222222222222"
 	cases := []struct {
-		name         string
-		payload      string
-		catalogCount *int
+		name    string
+		payload string
 	}{
 		{name: "missing envelope keys", payload: `{"releases":[]}`},
-		{name: "count changed during pagination", payload: `{"release-count":0,"release-offset":0,"releases":[]}`, catalogCount: matchingAcquisitionFailureIntPtr(5)},
-		{name: "duplicate release id", payload: `{"release-count":2,"release-offset":0,"releases":[{"id":"` + duplicateID + `"},{"id":"` + duplicateID + `"}]}`, catalogCount: matchingAcquisitionFailureIntPtr(2)},
-		{name: "invalid release id", payload: `{"release-count":1,"release-offset":0,"releases":[{"id":"not-a-uuid"}]}`, catalogCount: matchingAcquisitionFailureIntPtr(1)},
+		{name: "legacy empty page", payload: `{"release-count":0,"release-offset":0,"releases":[]}`},
+		{name: "legacy duplicate release id", payload: `{"release-count":2,"release-offset":0,"releases":[{"id":"` + duplicateID + `"},{"id":"` + duplicateID + `"}]}`},
+		{name: "legacy invalid release id", payload: `{"release-count":1,"release-offset":0,"releases":[{"id":"not-a-uuid"}]}`},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			repository, provider := matchingAcquisitionFailureCatalogFixture(artistID, testCase.catalogCount, []byte(testCase.payload))
+			repository, provider := matchingAcquisitionFailureCatalogFixture(artistID, nil, []byte(testCase.payload))
 			acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
 			changed, acquired, err := acquisition.Advance(context.Background(), uuid.New(), 1, 1, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
 			if changed || !acquired || !errors.Is(err, ErrInvalidMatchingAcquisitionResponse) {
@@ -62,13 +57,27 @@ func TestMatchingAcquisitionClassifiesMalformedCatalogPageSentinel(t *testing.T)
 	}
 }
 
-func matchingAcquisitionFailureIntPtr(value int) *int { return &value }
+func TestMatchingAcquisitionIncompleteLegacyCatalogRequiresReplan(t *testing.T) {
+	artistID := "11111111-1111-4111-8111-111111111111"
+	repository, provider := matchingAcquisitionFailureCatalogFixture(artistID, nil, nil)
+	var output map[string]any
+	if err := json.Unmarshal(repository.snapshot.Output, &output); err != nil {
+		t.Fatal(err)
+	}
+	output["next_cache_key"] = "artist-release-browse:" + artistID + ":0:100"
+	repository.snapshot.Output, _ = json.Marshal(output)
+	service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
+	changed, acquired, err := service.Advance(context.Background(), uuid.New(), 1, 1, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
+	if changed || !acquired || !errors.Is(err, ErrMatchingAcquisitionReceiptMissing) || len(provider.prepared) != 0 {
+		t.Fatalf("legacy cursor: changed=%t acquired=%t err=%v prepared=%d", changed, acquired, err, len(provider.prepared))
+	}
+}
 
 // matchingAcquisitionFailureCatalogFixture builds a saved artist_catalog_page
 // cursor whose cached browse page is the supplied raw payload, so a single
 // advance reads and classifies exactly that page.
 func matchingAcquisitionFailureCatalogFixture(artistID string, catalogCount *int, payload []byte) (*matchingAcquisitionRepositoryFixture, *matchingAcquisitionProviderFixture) {
-	cacheKey := fmt.Sprintf("artist-release-browse:%s:0:%d", artistID, matchingCatalogPageSize)
+	cacheKey := "artist-discography:" + artistID
 	output := map[string]any{
 		"artist_mbid":     artistID,
 		"next_offset":     0,

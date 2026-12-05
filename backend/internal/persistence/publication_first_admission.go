@@ -370,6 +370,7 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 			JOIN provider ON provider.id=source.provider_id AND provider.code='musicbrainz'
 			WHERE completion.artist_mbid=? AND completion.configuration_identity=?
 			AND source.configuration_identity=completion.configuration_identity
+			AND completion.release_mbids IS NOT NULL AND completion.content_revision IS NOT NULL
 		)`, artist, snapshot.Settings["musicbrainz_config_identity"]).Scan(ctx, &complete); err != nil {
 			return nil, fmt.Errorf("read first publication artist discography: %w", err)
 		}

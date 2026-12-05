@@ -58,6 +58,9 @@ func (worker *PublicationAlbumDiscographyWorker) Work(ctx context.Context, job *
 	args.JobID = job.ID
 	args.Attempt = job.Attempt
 	replan, err := worker.fetch.EnsureArtistDiscographyForDelivery(ctx, args)
+	if errors.Is(err, persistence.ErrArtistDiscographyBusy) {
+		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+	}
 	if errors.Is(err, persistence.ErrArtistDiscographyOwnerStale) {
 		return nil
 	}

@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -81,9 +83,78 @@ func (provider *retrievalAcquisitionProvider) CachedResponse(_ context.Context, 
 
 func (provider *retrievalAcquisitionProvider) PrepareOperation(_ context.Context, kind, identity string, offset, limit int, _ bool) (*persistence.Operation, error) {
 	key := "release-lookup:" + identity
+	if kind == "artist_discography" {
+		key = "artist-discography:" + identity
+		kind = "artist_release_browse"
+	}
 	operation := persistence.Operation{ID: uuid.New(), Kind: "provider_" + kind, State: "queued", ProviderCacheKey: &key}
 	provider.prepared = append(provider.prepared, operation)
 	return &provider.prepared[len(provider.prepared)-1], nil
+}
+
+func TestMatchingAcquisitionCompoundCatalogRankingAndEmpty(t *testing.T) {
+	const artistID = "11111111-1111-4111-8111-111111111111"
+	const searchKey = "artist-search:0:100:Artist"
+	catalogKey := "artist-discography:" + artistID
+	for _, count := range []int{0, 11} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			ids := make([]string, count)
+			for i := range ids {
+				ids[i] = fmt.Sprintf("22222222-2222-4222-8222-%012x", i+1)
+			}
+			payload := matchingDiscographyFixture(t, artistID, ids)
+			requestID := uuid.New()
+			digest := sha256.Sum256(payload)
+			provenance, _ := json.Marshal([]map[string]string{{"request_id": requestID.String(), "cache_key": catalogKey, "payload_sha256": fmt.Sprintf("%x", digest)}})
+			searchProvenance, _ := json.Marshal([]map[string]string{{"request_id": uuid.NewString(), "cache_key": searchKey, "payload_sha256": fmt.Sprintf("%064x", 1)}})
+			output, _ := json.Marshal(map[string]any{"artist_mbid": artistID, "complete": true, "catalog_count": count, "covered_releases": count, "next_offset": count, "release_ids": ids, "catalog_revision": 1})
+			admissionOutput, _ := json.Marshal(map[string]any{"artist_mbid": artistID, "next_request_id": requestID, "next_cache_key": catalogKey})
+			intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{OperationID: uuid.New(), Kind: "provider_artist_search", CacheKey: searchKey}}, Targets: []persistence.MatchingTarget{{GroupID: uuid.New()}}}
+			repository := &retrievalAcquisitionRepository{
+				matchingAcquisitionRepositoryFixture: &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Revision: 2, Phase: "catalog_ready", Output: output}},
+				capture:                              []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.New(), Tags: json.RawMessage(`{"ALBUM":["Album"]}`)}},
+				phases: []persistence.MatchingAcquisitionPhase{
+					{Revision: 1, Phase: persistence.MatchingAcquisitionArtistCatalogPage, Output: admissionOutput, ResponseProvenance: searchProvenance},
+					{Revision: 2, Phase: "catalog_ready", Input: json.RawMessage(`{"artist_mbid":"` + artistID + `","offset":0,"limit":100}`), Output: output, ResponseProvenance: provenance},
+				},
+				keys: []string{searchKey, catalogKey},
+			}
+			repository.acceptArtistResponse(requestID, "provider_artist_release_browse", catalogKey, payload)
+			provider := &retrievalAcquisitionProvider{}
+			service := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
+			changed, acquired, err := service.Advance(context.Background(), uuid.New(), 1, 1, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
+			if err != nil || !changed || !acquired {
+				t.Fatalf("advance: changed=%t acquired=%t err=%v", changed, acquired, err)
+			}
+			if count == 0 && len(repository.parked) != 1 || count > 0 && (repository.started == nil || len(repository.children) != 10) {
+				t.Fatalf("parked=%d started=%v children=%d", len(repository.parked), repository.started, len(repository.children))
+			}
+		})
+	}
+}
+
+func TestMatchingDiscographyPreservesRankingHints(t *testing.T) {
+	artistID, releaseID := uuid.NewString(), uuid.NewString()
+	catalog := persistence.ArtistDiscographySnapshot{
+		Key:         persistence.ArtistDiscographyKey{ProviderSourceID: uuid.New(), ConfigurationIdentity: "config", ArtistMBID: artistID},
+		ReleaseKeys: []string{releaseID},
+		ReleaseHints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: releaseID, Title: "Title", Disambiguation: "Edition",
+			Date: "2001", ArtistCredit: "Artist & Other", ArtistCredits: []string{"Artist", "Other"}, CatalogNumbers: []string{"CAT"}}},
+		ContentRevision: 3, LastVerifiedAt: time.Now(),
+	}
+	payload, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, candidates, err := parseMatchingDiscography(payload, artistID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := MatchingRetrievalCandidate{ID: releaseID, Title: "Title", Disambiguation: "Edition", Date: "2001",
+		ArtistCredit: "Artist & Other", ArtistCredits: []string{"Artist", "Other"}, CatalogNumbers: []string{"CAT"}}
+	if !reflect.DeepEqual(candidates[releaseID], want) {
+		t.Fatalf("candidate = %+v, want %+v", candidates[releaseID], want)
+	}
 }
 
 func TestMatchingAcquisitionUnsupportedPhaseIgnoresStaleDeliveryOnly(t *testing.T) {

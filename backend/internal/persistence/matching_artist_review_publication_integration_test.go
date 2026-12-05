@@ -342,10 +342,17 @@ func prepareAutomaticArtistOutageDelivery(t *testing.T) *automaticArtistReviewDe
 }
 
 func prepareAutomaticArtistDelivery(t *testing.T, payload json.RawMessage, outage bool) *automaticArtistReviewDelivery {
+	return prepareAutomaticArtistDeliveryWithSetup(t, payload, outage, nil)
+}
+
+func prepareAutomaticArtistDeliveryWithSetup(t *testing.T, payload json.RawMessage, outage bool, setup func(context.Context, *bun.DB, *incomingMatchFixture)) *automaticArtistReviewDelivery {
 	t.Helper()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	sourceFixture := newIncomingMatchFixture(t, ctx, db)
+	if setup != nil {
+		setup(ctx, db, sourceFixture)
+	}
 	repository := persistence.NewSetupManagerRepository(db)
 	inventory := persistence.NewSourceInventoryRepository(db)
 	client := openScanEnqueueRiver(t, db)

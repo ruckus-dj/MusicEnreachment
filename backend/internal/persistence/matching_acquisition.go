@@ -1308,7 +1308,10 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 				JOIN operation ON operation.id=dependency.request_id
 				WHERE dependency.parent_run_id=? AND dependency.terminal_outcome='succeeded' AND operation.kind='provider_artist_release_browse'
 				AND operation.input_snapshot->>'mbid'=? AND COALESCE((operation.input_snapshot->>'offset')::integer, 0)=?
-				AND (operation.input_snapshot->>'limit')::integer=? AND dependency.cache_key=?`, operationID, strings.ToLower(priorOutput.ArtistMBID), priorOutput.NextOffset, nextInput.Limit, provenance[0].CacheKey).Scan(ctx, &precedingRequestIDs); err != nil {
+				AND ((operation.input_snapshot->>'limit')::integer=? OR
+					(operation.input_snapshot->>'discography'='true' AND dependency.cache_key=?))
+				AND dependency.cache_key=?`, operationID, strings.ToLower(priorOutput.ArtistMBID), priorOutput.NextOffset, nextInput.Limit,
+				"artist-discography:"+strings.ToLower(priorOutput.ArtistMBID), provenance[0].CacheKey).Scan(ctx, &precedingRequestIDs); err != nil {
 				return fmt.Errorf("advance matching acquisition: resolve persisted preceding child: %w", err)
 			}
 			if len(precedingRequestIDs) != 1 || precedingRequestIDs[0] != provenance[0].RequestID {
@@ -1340,7 +1343,14 @@ func (repository *SetupManagerRepository) advanceMatchingAcquisitionForDelivery(
 				if kind != "provider_artist_search" || !responseIsTopArtist(payload, phase.Output) {
 					return fmt.Errorf("advance matching acquisition: first browse target is not the top artist from accepted search")
 				}
-			} else if kind != "provider_artist_release_browse" || !responseCursorMatches(payload, phase.Input, phase.Output, previous.Output) {
+			} else if kind != "provider_artist_release_browse" {
+				return fmt.Errorf("advance matching acquisition: next browse response kind is invalid")
+			} else if strings.HasPrefix(response.CacheKey, "artist-discography:") {
+				if acquisition.Revision != 1 || phase.Revision != 2 || phase.Phase != "catalog_ready" ||
+					!matchingDiscographyReceiptMatches(payload, phase.Input, phase.Output, previous.Output, response, sourceFence.SourceID, sourceFence.Identity) {
+					return fmt.Errorf("advance matching acquisition: compound catalog receipt is invalid")
+				}
+			} else if !responseCursorMatches(payload, phase.Input, phase.Output, previous.Output) {
 				return fmt.Errorf("advance matching acquisition: next browse cursor does not follow the accepted page")
 			}
 		}
@@ -1629,6 +1639,7 @@ func validateMatchingAcquisitionChildren(children []MatchingProviderRequest, sou
 		MBID          string `json:"mbid"`
 		Offset        int    `json:"offset"`
 		Limit         int    `json:"limit"`
+		Discography   bool   `json:"discography"`
 	}
 	var output struct {
 		ArtistMBID string    `json:"artist_mbid"`
@@ -1671,12 +1682,27 @@ func validateMatchingAcquisitionChildren(children []MatchingProviderRequest, sou
 		}
 		var args struct {
 			OperationID uuid.UUID `json:"operation_id"`
+			Discography bool      `json:"discography"`
 		}
 		if err := json.Unmarshal(encodedArgs, &args); err != nil || args.OperationID != operation.ID {
 			return fmt.Errorf("advance matching acquisition: provider child River arguments do not match operation")
 		}
 		var request browseIntent
-		if err := json.Unmarshal(operation.InputSnapshot, &request); err != nil || request.SchemaVersion != 1 || !strings.EqualFold(request.MBID, output.ArtistMBID) || request.Offset != output.NextOffset || request.Limit != input.Limit || output.RequestID != uuid.Nil && output.RequestID != operation.ID || output.CacheKey != "" && output.CacheKey != *operation.ProviderCacheKey {
+		if err := json.Unmarshal(operation.InputSnapshot, &request); err != nil || request.SchemaVersion != 1 || !strings.EqualFold(request.MBID, output.ArtistMBID) {
+			return fmt.Errorf("advance matching acquisition: browse child does not follow the saved artist cursor")
+		}
+		if request.Discography {
+			id, err := uuid.Parse(request.MBID)
+			if err != nil || id == uuid.Nil || id.String() != request.MBID || input.ArtistMBID != request.MBID ||
+				phase.Revision != 1 || input.Offset != 0 || input.Limit != 100 || output.NextOffset != 0 ||
+				request.Offset != 0 || request.Limit != 100 || !args.Discography || operation.ProviderExplicitRefresh ||
+				output.RequestID != operation.ID || output.CacheKey != *operation.ProviderCacheKey ||
+				*operation.ProviderCacheKey != "artist-discography:"+request.MBID {
+				return fmt.Errorf("advance matching acquisition: compound browse child is invalid")
+			}
+			continue
+		}
+		if args.Discography || request.Offset != output.NextOffset || request.Limit != input.Limit || output.RequestID != uuid.Nil && output.RequestID != operation.ID || output.CacheKey != "" && output.CacheKey != *operation.ProviderCacheKey {
 			return fmt.Errorf("advance matching acquisition: browse child does not follow the saved artist cursor")
 		}
 		expectedCacheKey := fmt.Sprintf("artist-release-browse:%s:%d:%d", strings.ToLower(request.MBID), request.Offset, request.Limit)

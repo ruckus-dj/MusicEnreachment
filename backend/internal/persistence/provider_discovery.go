@@ -18,14 +18,21 @@ func isMusicBrainzDiscoveryKey(key string) bool {
 // ApplySuccessfulDiscovery accepts one request's discovery response without
 // reserving or persisting a shared response-cache entry.
 func (repository *ProviderCacheRepository) ApplySuccessfulDiscovery(ctx context.Context, response ProviderSuccessfulResponse) error {
-	return repository.applySuccessfulDiscovery(ctx, response, nil, nil)
+	return repository.applySuccessfulDiscovery(ctx, response, nil, nil, nil)
 }
 
-func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx context.Context, response ProviderSuccessfulResponse, owner ArtistDiscographyOwner, artist string, progress ArtistDiscographyProgress, previousOffset int) error {
+func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx context.Context, response ProviderSuccessfulResponse, owner ArtistDiscographyOwner, artist string, progress ArtistDiscographyProgress, previousOffset int, claim *ArtistDiscographyClaim) error {
 	var accepted ArtistDiscographyProgress
 	return repository.applySuccessfulDiscovery(ctx, response,
 		func(ctx context.Context, tx bun.Tx) error {
 			if err := lockArtistDiscographyOwner(ctx, tx, owner, response.Ticket.ProviderSourceID, response.Ticket.ConfigurationIdentity, artist); err != nil {
+				return err
+			}
+			return nil
+		},
+		func(ctx context.Context, tx bun.Tx) error {
+			key := ArtistDiscographyKey{ProviderSourceID: response.Ticket.ProviderSourceID, ConfigurationIdentity: response.Ticket.ConfigurationIdentity, ArtistMBID: artist}
+			if err := lockArtistDiscographyClaim(ctx, tx, claim, owner, key); err != nil {
 				return err
 			}
 			var err error
@@ -37,7 +44,7 @@ func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx co
 		})
 }
 
-func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.Context, response ProviderSuccessfulResponse, beforeSource, afterGraph func(context.Context, bun.Tx) error) error {
+func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.Context, response ProviderSuccessfulResponse, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error) error {
 	ticket := response.Ticket
 	kind := ""
 	for prefix, operation := range map[string]string{
@@ -121,6 +128,11 @@ func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.
 		}
 		if code != "musicbrainz" || source.ProviderID != ticket.ProviderID || source.ConfigurationIdentity != ticket.ConfigurationIdentity {
 			return fmt.Errorf("apply successful discovery: source configuration changed")
+		}
+		if beforeGraph != nil {
+			if err := beforeGraph(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if err := tx.NewRaw(`SELECT nextval('provider_fetch_order_seq')`).Scan(ctx, &ticket.FetchOrder); err != nil {
 			return fmt.Errorf("apply successful discovery: allocate fetch order: %w", err)

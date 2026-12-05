@@ -102,6 +102,37 @@ func TestFirstPublicationAdmissionGuardsPhantomTrackSourcePostgreSQL(t *testing.
 		t.Fatal(err)
 	}
 	request := PublicationAdmission{PositionID: positionID, ExpectedReleaseID: releaseID, ExpectedEpoch: epoch, CandidateGeneration: uuid.New(), IntentKind: "audio", ToolsReadRequired: true, Tools: tools, Source: &PublicationSourceSelection{RootID: rootID, LocationID: locationID, WorkID: workID, MediaVariantID: variantID, ConfiguredPath: rootPath, InventoryPath: rootPath, RelativePath: "track.flac", SizeBytes: 42, MTime: now, HoldUUID: uuid.New()}, FrozenInputs: frozen, NamespaceManifest: []PublicationNamespaceNode{{CanonicalKey: "root", RelativePath: "root", NodeKind: "dir", DirectoryScope: "root"}, {CanonicalKey: "root/provisional.flac", RelativePath: "root/provisional.flac", NodeKind: "file"}}}
+	artistID, musicBrainzID, musicBrainzSourceID := uuid.New(), uuid.New(), uuid.New()
+	for _, row := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity','discography-config')`, nil},
+		{`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, []any{musicBrainzID}},
+		{`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity) VALUES (?,?,'musicbrainz','https://musicbrainz.test','discography-config')`, []any{musicBrainzSourceID, musicBrainzID}},
+	} {
+		if _, err := db.ExecContext(ctx, row.query, row.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plannerReached := errors.New("planner reached")
+	discographyAdmission := FirstPublicationAdmission{
+		PublicationAdmission:  request,
+		PreviewDigest:         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		DiscographyArtistMBID: artistID.String(),
+		PrepareFirst: func(context.Context, FirstPublicationAdmissionSnapshot, PublicationAdmission) ([]PublicationNamespaceNode, error) {
+			return nil, plannerReached
+		},
+	}
+	if _, err := repo.AdmitFirstPublicationFromPreview(ctx, discographyAdmission, new(publicationAdmissionInserter)); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("missing discography manual admission: got %v, want conflict", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at) VALUES (?,?,'discography-config',?,0,now(),'[]','[]',1,now())`, musicBrainzSourceID, musicBrainzID, artistID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.AdmitFirstPublicationFromPreview(ctx, discographyAdmission, new(publicationAdmissionInserter)); !errors.Is(err, plannerReached) {
+		t.Fatalf("verified empty manual admission: got %v, want planner reached", err)
+	}
 	entered := make(chan struct{})
 	writerDone := make(chan error, 1)
 	writerStarted := make(chan struct{})

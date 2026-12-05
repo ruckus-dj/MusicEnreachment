@@ -1063,7 +1063,7 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 
 func legacyMatchingDiscoveryWithoutProvenance(acceptedArtist bool, targetFenceVersion int, key string) bool {
 	return !acceptedArtist && targetFenceVersion != 2 &&
-		(strings.HasPrefix(key, "artist-search:") || strings.HasPrefix(key, "artist-release-browse:") ||
+		(strings.HasPrefix(key, "artist-search:") || strings.HasPrefix(key, "artist-release-browse:") || strings.HasPrefix(key, "artist-discography:") ||
 			strings.HasPrefix(key, "release-search:") || strings.HasPrefix(key, "recording-search:"))
 }
 

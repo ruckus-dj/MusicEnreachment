@@ -145,10 +145,25 @@ func TestBrowseReleasesByArtistValidatesBrowseEnvelopeAndDoesNotRequestTracks(t 
 			badServer.Close()
 			t.Fatal(providerErr)
 		}
-		if _, browseErr := badProvider.BrowseReleasesByArtist(context.Background(), "11111111-1111-4111-8111-111111111111", 50, 25); browseErr == nil {
-			t.Errorf("accepted malformed browse response: %s", body)
+		if _, browseErr := badProvider.BrowseReleasesByArtist(context.Background(), "11111111-1111-4111-8111-111111111111", 50, 25); !errors.Is(browseErr, musicbrainz.ErrInvalidArtistBrowseResponse) {
+			t.Errorf("malformed browse response %s: got %v", body, browseErr)
 		}
 		badServer.Close()
+	}
+}
+
+func TestArtistBrowseDistinguishesBadGateway(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer server.Close()
+	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = provider.BrowseReleasesByArtist(context.Background(), "11111111-1111-4111-8111-111111111111", 0, 25)
+	if !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) || errors.Is(err, musicbrainz.ErrInvalidArtistBrowseResponse) {
+		t.Fatalf("bad gateway classification: %v", err)
 	}
 }
 

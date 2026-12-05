@@ -920,6 +920,32 @@ func (repository *SetupManagerRepository) ClaimProviderOperationDelivery(ctx con
 	return epoch, true, nil
 }
 
+// ReleaseBusyArtistDiscographyDelivery relinquishes only the exact compound
+// delivery that observed a busy catalog lease. Incrementing the epoch fences
+// its in-flight work immediately, before the next delivery claims the row.
+func (repository *ProviderCacheRepository) ReleaseBusyArtistDiscographyDelivery(ctx context.Context, fence ProviderDeliveryFence, cacheKey string) (bool, error) {
+	const prefix = "artist-discography:"
+	artist, err := uuid.Parse(strings.TrimPrefix(cacheKey, prefix))
+	if err != nil || cacheKey != prefix+artist.String() {
+		return false, errors.New("release busy artist discography delivery: invalid cache key")
+	}
+	var epoch int64
+	err = repository.db.NewRaw(`UPDATE operation SET provider_delivery_claimed_at=NULL,
+		provider_execution_epoch=provider_execution_epoch+1, updated_at=now()
+		WHERE id=? AND kind='provider_artist_release_browse' AND provider_cache_key=?
+		AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
+		AND state IN ('queued','running') AND provider_delivery_claimed_at IS NOT NULL
+		RETURNING provider_execution_epoch`,
+		fence.OperationID, cacheKey, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch).Scan(ctx, &epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("release busy artist discography delivery: %w", err)
+	}
+	return true, nil
+}
+
 // TransitionProviderOperationForDelivery applies a transition only for the
 // currently claimed execution, fencing work from an expired lease.
 func (repository *SetupManagerRepository) TransitionProviderOperationForDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64, epoch int64, transition func(*Operation) error) (bool, error) {

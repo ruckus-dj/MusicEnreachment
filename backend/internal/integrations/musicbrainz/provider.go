@@ -336,6 +336,9 @@ func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limi
 	return projected, nil
 }
 
+// ErrInvalidArtistBrowseResponse identifies structurally invalid browse data.
+var ErrInvalidArtistBrowseResponse = errors.New("invalid musicbrainz artist browse response")
+
 // BrowseReleasesByArtist returns one provider page of lightweight release
 // summaries for an artist. It intentionally does not request tracklists.
 func (p *Provider) BrowseReleasesByArtist(ctx context.Context, artistID string, offset, limit int) (SearchResult, error) {
@@ -355,7 +358,7 @@ func (p *Provider) BrowseReleasesByArtist(ctx context.Context, artistID string, 
 	}
 	projected, err := projectBrowseReleases(collector.last(), result.Count, result.Offset, offset, result.Releases)
 	if err != nil {
-		return SearchResult{}, err
+		return SearchResult{}, fmt.Errorf("%w: %v", ErrInvalidArtistBrowseResponse, err)
 	}
 	projected.Raw = cloneRaw(collector.last())
 	return projected, nil

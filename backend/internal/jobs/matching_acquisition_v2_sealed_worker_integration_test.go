@@ -5,12 +5,12 @@ package jobs
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -330,58 +330,22 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	if err != nil || !exists || acquisitionSnapshot.Phase != persistence.MatchingAcquisitionArtistCatalogPage {
 		t.Fatalf("after artist settlement acquisition phase=%q exists=%t err=%v; want artist catalog page", acquisitionSnapshot.Phase, exists, err)
 	}
-	// Read the first browse child from its persisted acquisition input, not from
+	// Read the compound browse child from its persisted acquisition input, not from
 	// assumptions about generated IDs or in-memory service state.
 	var firstBrowseID uuid.UUID
 	if err := database.NewRaw(`SELECT id FROM operation WHERE kind='provider_artist_release_browse' AND id IN (SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=?) ORDER BY created_at LIMIT 1`, parentID).Scan(ctx, &firstBrowseID); err != nil {
 		t.Fatalf("read first browse operation: %v", err)
 	}
 	runProviderDelivery(firstBrowseID)
-	// Simulate a worker restart after the first page fetch. The continuation must
-	// come entirely from the persisted cursor and the newly registered child.
+	// Both HTTP pages are fetched within this one delivery. Restart the matching
+	// worker before consuming its persisted receipt.
 	matchingWorker = NewMatchingEvaluationWorker(repository, evaluator, operations).
 		WithAcquisition(service.NewMatchingAcquisitionService(repository, fetch, client))
 	runMatchingDelivery(nextWake())
-	assertParentWaiting("waiting_provider")
-
-	acquisitionSnapshot, exists, err = repository.GetMatchingAcquisition(ctx, parentID)
-	if err != nil || !exists || acquisitionSnapshot.Phase != persistence.MatchingAcquisitionArtistCatalogPage {
-		t.Fatalf("after first browse page acquisition phase=%q exists=%t err=%v", acquisitionSnapshot.Phase, exists, err)
+	var browseChildren int
+	if err := database.NewRaw(`SELECT count(*) FROM operation WHERE kind='provider_artist_release_browse' AND id IN (SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=?)`, parentID).Scan(ctx, &browseChildren); err != nil || browseChildren != 1 {
+		t.Fatalf("browse children=%d err=%v; want one compound child", browseChildren, err)
 	}
-	var secondBrowseID uuid.UUID
-	// No competing matching worker remains: the fixture consumer is stopped and
-	// the manual delivery above commits the continuation synchronously. The
-	// bounded wait is retained only as persistence synchronization safety, not
-	// because another worker races this delivery to commit the continuation.
-	deadline := time.NewTicker(10 * time.Millisecond)
-	defer deadline.Stop()
-	for {
-		err := database.NewRaw(`SELECT id FROM operation WHERE kind='provider_artist_release_browse' AND id IN (SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=?) AND id<>?`, parentID, firstBrowseID).Scan(ctx, &secondBrowseID)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			t.Fatalf("read second browse operation admitted by first page: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("wait for second browse operation admitted by first page: %v", ctx.Err())
-		case <-deadline.C:
-		}
-	}
-	secondBrowse, err := repository.GetOperation(ctx, secondBrowseID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var secondIntent struct {
-		Offset int `json:"offset"`
-		Limit  int `json:"limit"`
-	}
-	if err := json.Unmarshal(secondBrowse.InputSnapshot, &secondIntent); err != nil || secondIntent.Offset != 100 || secondIntent.Limit != 100 {
-		t.Fatalf("next-page browse intent=%+v err=%v; want offset 100 limit 100", secondIntent, err)
-	}
-	runProviderDelivery(secondBrowseID)
-	runMatchingDelivery(nextWake())
 
 	acquisitionSnapshot, exists, err = repository.GetMatchingAcquisition(ctx, parentID)
 	if err != nil || !exists || acquisitionSnapshot.Phase != "catalog_ready" {
@@ -413,6 +377,14 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	for index := range releaseKeys {
 		releaseKeys[index] = fmt.Sprintf("%08x-4444-4444-8444-%012x", index+1, index+1)
 	}
+	if !slices.Contains(rankedHydration.ReleaseIDs, editionMBID) {
+		t.Fatalf("ranked shortlist %v does not contain matching edition", rankedHydration.ReleaseIDs)
+	}
+	for _, id := range rankedHydration.ReleaseIDs {
+		if !slices.Contains(releaseKeys, id) {
+			t.Fatalf("ranked release %s is not in the artist catalog", id)
+		}
+	}
 	var capturedRunGroupingEpoch int64
 	if err := database.NewRaw(`SELECT grouping_epoch FROM matching_run WHERE id=?`, parentID).Scan(ctx, &capturedRunGroupingEpoch); err != nil || capturedRunGroupingEpoch != groupingEpoch {
 		t.Fatalf("version-2 run grouping epoch=%d err=%v; want admission epoch %d", capturedRunGroupingEpoch, err, groupingEpoch)
@@ -440,17 +412,29 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly bool) {
 	if err != nil || firstBrowse.ProviderCacheKey == nil {
 		t.Fatalf("read first browse cache identity: operation=%+v err=%v", firstBrowse, err)
 	}
-	firstResponse, err := repository.GetMatchingArtistResponse(ctx, parentID, firstBrowseID)
-	if err != nil || firstResponse == nil || !bytes.Contains(firstResponse.Payload, []byte("preserve-artist-release-browse-0")) {
-		t.Fatalf("accepted first browse response=%+v err=%v; want retained raw browse envelope", firstResponse, err)
-	}
-	secondResponse, err := repository.GetMatchingArtistResponse(ctx, parentID, secondBrowseID)
-	if err != nil || secondResponse == nil || !bytes.Contains(secondResponse.Payload, []byte("preserve-artist-release-browse-100")) {
-		t.Fatalf("accepted second browse response=%+v err=%v; want retained raw browse envelope", secondResponse, err)
-	}
 	configuration, err := registry.GetMusicBrainzConfig(ctx)
 	if err != nil {
 		t.Fatal(err)
+	}
+	firstResponse, err := repository.GetMatchingArtistResponse(ctx, parentID, firstBrowseID)
+	if err != nil || firstResponse == nil || firstResponse.CacheKey != *firstBrowse.ProviderCacheKey {
+		t.Fatalf("accepted browse receipt=%+v err=%v", firstResponse, err)
+	}
+	var receipt persistence.ArtistDiscographySnapshot
+	key := persistence.ArtistDiscographyKey{ProviderSourceID: sourceID, ConfigurationIdentity: configuration.Identity, ArtistMBID: artistID}
+	snapshot, err := cache.ReadArtistDiscography(ctx, key)
+	if err != nil || snapshot == nil {
+		t.Fatalf("read artist catalog snapshot=%+v err=%v", snapshot, err)
+	}
+	if err := json.Unmarshal(firstResponse.Payload, &receipt); err != nil || receipt.Key != key ||
+		receipt.ContentRevision != snapshot.ContentRevision || !receipt.LastVerifiedAt.Equal(snapshot.LastVerifiedAt) ||
+		!slices.Equal(receipt.ReleaseKeys, releaseKeys) || !slices.Equal(receipt.ReleaseKeys, snapshot.ReleaseKeys) ||
+		!reflect.DeepEqual(receipt.ReleaseHints, snapshot.ReleaseHints) {
+		t.Fatalf("browse receipt=%+v snapshot=%+v err=%v; want exact 101-release snapshot", receipt, snapshot, err)
+	}
+	sharedBrowseResponse, err := fetch.CachedResponse(ctx, *firstBrowse.ProviderCacheKey)
+	if err != nil || sharedBrowseResponse != nil {
+		t.Fatalf("shared browse response=%+v err=%v; want miss", sharedBrowseResponse, err)
 	}
 	graph, err := cache.GetMusicBrainzMatchingSnapshot(ctx, server.URL+"/ws/2", configuration.Identity, releaseKeys, nil)
 	if err != nil || len(graph.Releases) != 101 {

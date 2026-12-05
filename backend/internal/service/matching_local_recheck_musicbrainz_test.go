@@ -1,0 +1,98 @@
+package service
+
+import (
+	"encoding/json"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+)
+
+func TestMatchingDiscographyHeadersPreservesBrowseRankingEvidence(t *testing.T) {
+	const id = "12345678-1234-1234-1234-123456789abc"
+	count := 12
+	raw := []byte(`{"id":"12345678-1234-1234-1234-123456789abc","title":"Album","disambiguation":"Deluxe","date":"2001-02-03","track-count":12,"artist-credit":[{"name":"First","joinphrase":" & "},{"name":"Second"}],"label-info":[{"catalog-number":"ABC"},{"catalog-number":""}]}`)
+	var release musicBrainzMatchingReleaseHeader
+	if err := json.Unmarshal(raw, &release); err != nil {
+		t.Fatal(err)
+	}
+	want, err := release.shortlistHeader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := &persistence.ArtistDiscographySnapshot{
+		ReleaseKeys: []string{id},
+		ReleaseHints: []persistence.ArtistDiscographyReleaseHint{{
+			ReleaseID: id, Title: "Album", Disambiguation: "Deluxe", Date: "2001-02-03",
+			TrackCount: &count, ArtistCredit: "First & Second", ArtistCredits: []string{"First", "Second"},
+			CatalogNumbers: []string{"ABC", ""},
+		}},
+	}
+	got, err := matchingDiscographyHeaders(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, []MatchingReleaseHeader{want}) {
+		t.Fatalf("headers = %#v, want %#v", got, want)
+	}
+}
+
+func TestMatchingDiscographyHeadersRankPerFolder(t *testing.T) {
+	first := "12345678-1234-1234-1234-123456789abc"
+	second := "12345678-1234-1234-1234-123456789abd"
+	headers, err := matchingDiscographyHeaders(&persistence.ArtistDiscographySnapshot{
+		ReleaseKeys: []string{first, second},
+		ReleaseHints: []persistence.ArtistDiscographyReleaseHint{
+			{ReleaseID: first, Title: "First Album"},
+			{ReleaseID: second, Title: "Second Album"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		album string
+		want  string
+	}{{"First Album", first}, {"Second Album", second}} {
+		t.Run(tt.album, func(t *testing.T) {
+			tags, err := json.Marshal(map[string][]string{"ALBUM": {tt.album}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			members := []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.New(), Tags: tags}}
+			ranked, err := RankMatchingReleaseShortlist(members, headers)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(ranked) != 2 || ranked[0] != tt.want {
+				t.Fatalf("shortlist = %v, want first %s", ranked, tt.want)
+			}
+		})
+	}
+}
+
+func TestMatchingDiscographyHeadersRejectsIncompleteMembership(t *testing.T) {
+	const id = "12345678-1234-1234-1234-123456789abc"
+	negative := -1
+	tests := []struct {
+		name  string
+		keys  []string
+		hints []persistence.ArtistDiscographyReleaseHint
+	}{
+		{name: "missing hint", keys: []string{id}},
+		{name: "extra hint", hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: id}}},
+		{name: "duplicate hint", keys: []string{id, id}, hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: id}, {ReleaseID: id}}},
+		{name: "invalid identity", keys: []string{"invalid"}, hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: "invalid"}}},
+		{name: "negative count", keys: []string{id}, hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: id, TrackCount: &negative}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := matchingDiscographyHeaders(&persistence.ArtistDiscographySnapshot{ReleaseKeys: tt.keys, ReleaseHints: tt.hints})
+			if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+				t.Fatalf("error = %v, want incomplete", err)
+			}
+		})
+	}
+}

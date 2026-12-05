@@ -307,7 +307,7 @@ func (repository *LibraryRepository) ReadLibraryArtist(ctx context.Context, id u
 			JOIN provider_artist_discography catalog ON catalog.provider_id=artist.provider_id AND catalog.artist_mbid::text=artist.provider_key
 			JOIN provider_source source ON source.id=catalog.provider_source_id AND source.configuration_identity=catalog.configuration_identity
 			JOIN app_setting config ON config.setting_name='musicbrainz_config_identity' AND config.setting_value=catalog.configuration_identity
-			WHERE binding.local_artist_id=?
+			WHERE binding.local_artist_id=? AND catalog.release_mbids IS NOT NULL AND catalog.content_revision IS NOT NULL
 		)`, result.ID).Scan(ctx, &result.DiscographyComplete); err != nil {
 			return fmt.Errorf("read artist discography state: %w", err)
 		}

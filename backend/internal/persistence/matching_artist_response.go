@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 
 	"github.com/google/uuid"
@@ -24,6 +25,102 @@ func hasAcceptedArtistResponses(ctx context.Context, tx bun.Tx, runID uuid.UUID)
 			AND run.immutable_plan->>'intent'='automatic_artist_acquisition'
 	)`, runID).Scan(ctx, &frozen)
 	return frozen, err
+}
+
+func validMatchingDiscographySnapshot(snapshot ArtistDiscographySnapshot) bool {
+	if validateDiscographyKey(snapshot.Key) != nil || snapshot.LastVerifiedAt.IsZero() ||
+		snapshot.ReleaseKeys == nil || snapshot.ReleaseHints == nil || len(snapshot.ReleaseKeys) != len(snapshot.ReleaseHints) {
+		return false
+	}
+	seen := make(map[string]bool, len(snapshot.ReleaseKeys))
+	for i, key := range snapshot.ReleaseKeys {
+		id, err := uuid.Parse(key)
+		if err != nil || id.String() != key || seen[key] || snapshot.ReleaseHints[i].ReleaseID != key {
+			return false
+		}
+		seen[key] = true
+	}
+	return true
+}
+
+// CaptureMatchingArtistDiscography freezes the completed compound catalog for
+// matching owners before the provider delivery is settled.
+func (repository *ProviderCacheRepository) CaptureMatchingArtistDiscography(ctx context.Context, fence ProviderDeliveryFence, snapshot ArtistDiscographySnapshot) error {
+	key := "artist-discography:" + snapshot.Key.ArtistMBID
+	var needed bool
+	if err := repository.db.NewRaw(`SELECT EXISTS(SELECT 1 `+artistResponseScope+`
+		AND dependency.request_id=? AND child.kind='provider_artist_release_browse'
+		AND dependency.cache_key LIKE 'artist-discography:%')`, fence.OperationID).Scan(ctx, &needed); err != nil || !needed {
+		return err
+	}
+	if validateDiscographyKey(snapshot.Key) != nil {
+		return errors.New("matching discography snapshot is invalid")
+	}
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return err
+		}
+		var operationID uuid.UUID
+		if err := tx.NewRaw(`SELECT id FROM operation WHERE id=? AND kind='provider_artist_release_browse'
+			AND provider_cache_key=? AND provider_source_id=? AND provider_configuration_identity=?
+			AND state='running' AND attempt=? AND river_job_id=? AND provider_execution_epoch=? FOR UPDATE`,
+			fence.OperationID, key, snapshot.Key.ProviderSourceID, snapshot.Key.ConfigurationIdentity,
+			fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch).Scan(ctx, &operationID); err != nil {
+			return fmt.Errorf("lock matching discography delivery: %w", err)
+		}
+		var source ProviderSource
+		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity FROM provider_source source
+			JOIN app_setting config ON config.setting_name='musicbrainz_config_identity' AND config.setting_value=source.configuration_identity
+			WHERE source.id=? AND source.configuration_identity=? FOR SHARE OF source`,
+			snapshot.Key.ProviderSourceID, snapshot.Key.ConfigurationIdentity).Scan(ctx, &source); err != nil {
+			return fmt.Errorf("lock matching discography source: %w", err)
+		}
+		// Once captured, retries keep the original immutable receipt even if the
+		// shared catalog was subsequently refreshed.
+		receipt, err := getMatchingArtistResponse(ctx, tx, uuid.Nil, fence.OperationID, key, &fence)
+		if err != nil {
+			return err
+		}
+		if receipt != nil {
+			var saved ArtistDiscographySnapshot
+			if receipt.Kind != "provider_artist_release_browse" || json.Unmarshal(receipt.Payload, &saved) != nil ||
+				saved.Key != snapshot.Key || !validMatchingDiscographySnapshot(saved) {
+				return errors.New("saved matching discography receipt is invalid")
+			}
+			return captureMatchingArtistResponse(ctx, tx, fence, source, key, receipt.Payload, receipt.Revision)
+		}
+		if !validMatchingDiscographySnapshot(snapshot) {
+			return errors.New("matching discography snapshot is invalid")
+		}
+		var locked uuid.UUID
+		if err := tx.NewRaw(`SELECT provider_source_id FROM provider_artist_discography
+			WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? FOR SHARE`,
+			snapshot.Key.ProviderSourceID, snapshot.Key.ConfigurationIdentity, snapshot.Key.ArtistMBID).Scan(ctx, &locked); err != nil {
+			return fmt.Errorf("lock matching discography snapshot: %w", err)
+		}
+		current, err := readDiscographySnapshot(ctx, tx, snapshot.Key)
+		if err != nil {
+			return err
+		}
+		if current == nil || !reflect.DeepEqual(*current, snapshot) {
+			return errors.New("matching discography snapshot changed before capture")
+		}
+		payload, err := json.Marshal(current)
+		if err != nil {
+			return err
+		}
+		if err := captureMatchingArtistResponse(ctx, tx, fence, source, key, payload, nil); err != nil {
+			return err
+		}
+		receipt, err = getMatchingArtistResponse(ctx, tx, uuid.Nil, fence.OperationID, key, &fence)
+		if err != nil {
+			return err
+		}
+		if receipt == nil {
+			return errors.New("matching discography lost its delivery")
+		}
+		return nil
+	})
 }
 
 // GetAcceptedArtistMatchingSnapshot uses the exact release lookups accepted by

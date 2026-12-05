@@ -43,6 +43,7 @@ const publicationCleanupHoldWaitMigration = "20261204120000"
 const providerSourceEntityChangeMigration = "20261204130000"
 const libraryRecordingSearchResultMigration = "20261204140000"
 const artistDiscographyCheckpointMigration = "20261204141000"
+const artistDiscographyMembershipMigration = "20261204143000"
 
 var currentMigrationNames = []string{
 	initialSchemaMigration, scanPipelineMigration, incomingGroupLocationScopeMigration,
@@ -52,6 +53,7 @@ var currentMigrationNames = []string{
 	operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
 	artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
 	providerSourceEntityChangeMigration, libraryRecordingSearchResultMigration, artistDiscographyCheckpointMigration,
+	artistDiscographyMembershipMigration,
 }
 
 func TestScanPipelineMigrationUpgradesExistingSchemaAndRollsBackSeparately(t *testing.T) {
@@ -223,6 +225,7 @@ func TestPublicationAlbumHandoffMigrationRefusesPendingWork(t *testing.T) {
 		operationCompletionReceiptMigration, coverArtArchiveResumeMigration,
 		artistPhotoAppleMusicMigration, releaseFrontAppleMusicMigration, publicationCleanupHoldWaitMigration,
 		providerSourceEntityChangeMigration, libraryRecordingSearchResultMigration, artistDiscographyCheckpointMigration,
+		artistDiscographyMembershipMigration,
 	}, "rolled back album handoffs and lyrics lookup")
 }
 

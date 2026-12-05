@@ -482,6 +482,55 @@ func matchingAcquisitionCatalogManifest(ctx context.Context, tx bun.Tx, runID uu
 			}
 			priorOutput.ArtistMBID, priorOutput.RequestID, priorOutput.CacheKey = firstOutput.ArtistMBID, firstOutput.RequestID, firstOutput.CacheKey
 		} else {
+			if strings.HasPrefix(provenance[0].CacheKey, "artist-discography:") {
+				var savedIntent string
+				var intent MatchingAcquisitionIntent
+				var initialProvenance []matchingAcquisitionResponseProvenance
+				var initialInput struct {
+					ArtistMBID string `json:"artist_mbid"`
+					Offset     int    `json:"offset"`
+					Limit      int    `json:"limit"`
+				}
+				var child struct {
+					SourceID uuid.UUID `bun:"provider_source_id"`
+					Identity string    `bun:"provider_configuration_identity"`
+					Input    string    `bun:"input_snapshot"`
+				}
+				var request struct {
+					SchemaVersion int    `json:"schema_version"`
+					MBID          string `json:"mbid"`
+					Discography   bool   `json:"discography"`
+					Offset        int    `json:"offset"`
+					Limit         int    `json:"limit"`
+				}
+				if len(phases) != 2 || index != 1 || phase.Phase != "catalog_ready" {
+					return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: compound catalog phase sequence is invalid")
+				}
+				if err := tx.NewRaw(`SELECT intent::text FROM matching_acquisition WHERE run_id=?`, runID).Scan(ctx, &savedIntent); err != nil {
+					return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: read compound catalog intent: %w", err)
+				}
+				if err := tx.NewRaw(`SELECT provider_source_id, provider_configuration_identity, input_snapshot::text AS input_snapshot FROM operation WHERE id=? AND kind='provider_artist_release_browse' AND provider_cache_key=?`, provenance[0].RequestID, provenance[0].CacheKey).Scan(ctx, &child); err != nil {
+					return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: read compound catalog child: %w", err)
+				}
+				if json.Unmarshal([]byte(savedIntent), &intent) != nil || len(intent.InitialProviderInputs) != 1 ||
+					json.Unmarshal(phases[0].ResponseProvenance, &initialProvenance) != nil || len(initialProvenance) != 1 ||
+					intent.InitialProviderInputs[0].Kind != "provider_artist_search" ||
+					intent.InitialProviderInputs[0].OperationID != initialProvenance[0].RequestID || intent.InitialProviderInputs[0].CacheKey != initialProvenance[0].CacheKey ||
+					json.Unmarshal(phases[0].Input, &initialInput) != nil || initialInput.ArtistMBID != priorOutput.ArtistMBID || initialInput.Offset != 0 || initialInput.Limit != 100 ||
+					json.Unmarshal([]byte(child.Input), &request) != nil || request.SchemaVersion != 1 || !request.Discography || request.MBID != priorOutput.ArtistMBID || request.Offset != 0 || request.Limit != 100 ||
+					!matchingDiscographyReceiptMatches(payload, phase.Input, phase.Output, phases[0].Output, provenance[0], child.SourceID, child.Identity) {
+					return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: compound catalog receipt is invalid")
+				}
+				var snapshot ArtistDiscographySnapshot
+				if err := json.Unmarshal(payload, &snapshot); err != nil {
+					return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: decode compound catalog: %w", err)
+				}
+				for _, id := range snapshot.ReleaseKeys {
+					ids[id] = struct{}{}
+				}
+				manifest = append(manifest, manifestPage{phase.Revision, provenance[0].RequestID, provenance[0].CacheKey, provenance[0].PayloadSHA})
+				continue
+			}
 			var page struct {
 				Count    *int               `json:"release-count"`
 				Offset   *int               `json:"release-offset"`
@@ -573,4 +622,53 @@ func matchingAcquisitionCatalogManifest(ctx context.Context, tx bun.Tx, runID uu
 		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: encode catalog manifest: %w", err)
 	}
 	return sha256.Sum256(encoded), ids, nil
+}
+
+// matchingDiscographyReceiptMatches validates only the owned immutable receipt;
+// the shared catalog and individual browse pages may have changed since capture.
+func matchingDiscographyReceiptMatches(payload, input, output, previous json.RawMessage, provenance matchingAcquisitionResponseProvenance, sourceID uuid.UUID, identity string) bool {
+	var snapshot ArtistDiscographySnapshot
+	var cursor struct {
+		ArtistMBID string `json:"artist_mbid"`
+		Offset     int    `json:"offset"`
+		Limit      int    `json:"limit"`
+	}
+	var prior struct {
+		ArtistMBID string    `json:"artist_mbid"`
+		NextOffset int       `json:"next_offset"`
+		RequestID  uuid.UUID `json:"next_request_id"`
+		CacheKey   string    `json:"next_cache_key"`
+	}
+	var result struct {
+		ArtistMBID string    `json:"artist_mbid"`
+		Complete   bool      `json:"complete"`
+		Count      *int      `json:"catalog_count"`
+		Covered    *int      `json:"covered_releases"`
+		NextOffset *int      `json:"next_offset"`
+		ReleaseIDs []string  `json:"release_ids"`
+		Revision   *int64    `json:"catalog_revision"`
+		RequestID  uuid.UUID `json:"next_request_id"`
+		CacheKey   string    `json:"next_cache_key"`
+	}
+	if json.Unmarshal(payload, &snapshot) != nil || json.Unmarshal(input, &cursor) != nil ||
+		json.Unmarshal(output, &result) != nil || json.Unmarshal(previous, &prior) != nil ||
+		!validMatchingDiscographySnapshot(snapshot) || snapshot.ContentRevision < 1 ||
+		snapshot.Key.ProviderSourceID != sourceID || snapshot.Key.ConfigurationIdentity != identity ||
+		snapshot.Key.ArtistMBID != cursor.ArtistMBID || cursor.ArtistMBID != prior.ArtistMBID ||
+		result.ArtistMBID != cursor.ArtistMBID || cursor.Offset != 0 || cursor.Limit != 100 || prior.NextOffset != 0 ||
+		prior.RequestID != provenance.RequestID || prior.CacheKey != provenance.CacheKey ||
+		provenance.CacheKey != "artist-discography:"+cursor.ArtistMBID ||
+		!result.Complete || result.Count == nil || result.Covered == nil || result.NextOffset == nil || result.Revision == nil ||
+		*result.Revision != snapshot.ContentRevision || *result.Count != len(snapshot.ReleaseKeys) ||
+		*result.Covered != *result.Count || *result.NextOffset != *result.Count ||
+		result.RequestID != uuid.Nil || result.CacheKey != "" || result.ReleaseIDs == nil ||
+		!equalStringSlices(result.ReleaseIDs, snapshot.ReleaseKeys) {
+		return false
+	}
+	for i := 1; i < len(snapshot.ReleaseKeys); i++ {
+		if snapshot.ReleaseKeys[i-1] >= snapshot.ReleaseKeys[i] {
+			return false
+		}
+	}
+	return true
 }

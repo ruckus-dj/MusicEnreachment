@@ -695,14 +695,17 @@ func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Con
 		return changed, true, err
 	}
 	input, _ := json.Marshal(map[string]any{"artist_mbid": artistID, "offset": 0, "limit": matchingCatalogPageSize})
-	child, err := acquisition.providers.PrepareOperation(ctx, "artist_release_browse", artistID, 0, matchingCatalogPageSize, false)
+	child, err := acquisition.providers.PrepareOperation(ctx, "artist_discography", artistID, 0, matchingCatalogPageSize, false)
 	if err != nil {
 		return false, true, err
+	}
+	if child == nil || child.ID == uuid.Nil || child.ProviderCacheKey == nil || *child.ProviderCacheKey != "artist-discography:"+artistID {
+		return false, true, fmt.Errorf("prepared artist discography has an invalid cache scope")
 	}
 	output, _ := json.Marshal(map[string]any{"artist_mbid": artistID, "next_offset": 0, "complete": false, "next_request_id": child.ID, "next_cache_key": *child.ProviderCacheKey})
 	changed, err := acquisition.repository.AdvanceMatchingAcquisitionForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision,
 		acquisitionPhase(snapshot.Revision+1, persistence.MatchingAcquisitionArtistCatalogPage, input, output, initial.OperationID, initial.CacheKey, response.Payload),
-		[]persistence.MatchingProviderRequest{{Operation: child, Args: ProviderFetchOperationArgs{OperationID: child.ID}}})
+		[]persistence.MatchingProviderRequest{{Operation: child, Args: ProviderFetchOperationArgs{OperationID: child.ID, Discography: true}}})
 	return changed, true, err
 }
 
@@ -742,11 +745,12 @@ func (acquisition *MatchingAcquisitionService) rankAcceptedCatalog(ctx context.C
 		return false, true, fmt.Errorf("automatic matching acquisition currently requires exactly one target group")
 	}
 	var manifest struct {
-		ArtistMBID string   `json:"artist_mbid"`
-		Complete   bool     `json:"complete"`
-		Count      *int     `json:"catalog_count"`
-		Covered    *int     `json:"covered_releases"`
-		ReleaseIDs []string `json:"release_ids"`
+		ArtistMBID      string   `json:"artist_mbid"`
+		Complete        bool     `json:"complete"`
+		Count           *int     `json:"catalog_count"`
+		Covered         *int     `json:"covered_releases"`
+		ReleaseIDs      []string `json:"release_ids"`
+		CatalogRevision *int64   `json:"catalog_revision"`
 	}
 	if json.Unmarshal(snapshot.Output, &manifest) != nil || canonicalArtistCursor(manifest.ArtistMBID, 0) != nil || !manifest.Complete || manifest.Count == nil || manifest.Covered == nil || *manifest.Count < 0 || *manifest.Count != *manifest.Covered {
 		return false, true, fmt.Errorf("saved matching catalog manifest is invalid")
@@ -777,6 +781,7 @@ func (acquisition *MatchingAcquisitionService) rankAcceptedCatalog(ctx context.C
 	}
 	initialSearchKey := snapshot.Intent.InitialProviderInputs[0].CacheKey
 	searchProvenanceCount := 0
+	var admissionPhase persistence.MatchingAcquisitionPhase
 	filteredPhases := make([]persistence.MatchingAcquisitionPhase, 0, len(phases))
 	for _, phase := range phases {
 		var provenance []struct {
@@ -787,6 +792,7 @@ func (acquisition *MatchingAcquisitionService) rankAcceptedCatalog(ctx context.C
 		}
 		if phase.Revision == 1 && phase.Phase == persistence.MatchingAcquisitionArtistCatalogPage && provenance[0].CacheKey == initialSearchKey {
 			searchProvenanceCount++
+			admissionPhase = phase
 			continue
 		}
 		filteredPhases = append(filteredPhases, phase)
@@ -808,6 +814,9 @@ func (acquisition *MatchingAcquisitionService) rankAcceptedCatalog(ctx context.C
 		return false, true, fmt.Errorf("accepted initial artist search cache scope is missing or duplicated")
 	}
 	keys = filteredKeys
+	if manifest.CatalogRevision != nil || len(keys) == 1 && strings.HasPrefix(keys[0], "artist-discography:") {
+		return acquisition.rankAcceptedDiscography(ctx, snapshot, runID, attempt, riverJobID, claim, admissionPhase, phases, keys)
+	}
 	if len(keys) == 0 || len(keys) != len(phases) {
 		return false, true, fmt.Errorf("accepted matching catalog pages do not match their phase ledger")
 	}
@@ -984,6 +993,10 @@ func (acquisition *MatchingAcquisitionService) rankAcceptedCatalog(ctx context.C
 			acquisitionPhase(snapshot.Revision+1, "waiting_policy", input, output, provenance[0].RequestID, provenance[0].CacheKey, finalPayload))
 		return changed, true, err
 	}
+	return acquisition.hydrateCatalogCandidates(ctx, snapshot, runID, attempt, riverJobID, claim, candidatesByID)
+}
+
+func (acquisition *MatchingAcquisitionService) hydrateCatalogCandidates(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim, candidatesByID map[string]MatchingRetrievalCandidate) (bool, bool, error) {
 	captured, err := acquisition.artistRetrievalCapture(ctx, snapshot, runID)
 	if err != nil {
 		return false, true, err
@@ -1023,6 +1036,104 @@ func (acquisition *MatchingAcquisitionService) rankAcceptedCatalog(ctx context.C
 	return changed, true, err
 }
 
+func parseMatchingDiscography(payload []byte, artistID string) (*persistence.ArtistDiscographySnapshot, map[string]MatchingRetrievalCandidate, error) {
+	var catalog persistence.ArtistDiscographySnapshot
+	canonical, err := canonicalMBID(artistID)
+	if err != nil || canonical != artistID || json.Unmarshal(payload, &catalog) != nil ||
+		catalog.Key.ArtistMBID != artistID || catalog.Key.ProviderSourceID == uuid.Nil ||
+		catalog.Key.ConfigurationIdentity == "" || catalog.ContentRevision <= 0 || catalog.LastVerifiedAt.IsZero() ||
+		catalog.ReleaseKeys == nil || catalog.ReleaseHints == nil || len(catalog.ReleaseKeys) != len(catalog.ReleaseHints) {
+		return nil, nil, fmt.Errorf("accepted artist discography is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+	}
+	headers, err := matchingDiscographyHeaders(&catalog)
+	if err != nil {
+		return nil, nil, fmt.Errorf("accepted artist discography hints are invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+	}
+	candidates := make(map[string]MatchingRetrievalCandidate, len(headers))
+	for i, header := range headers {
+		id, err := canonicalMBID(catalog.ReleaseKeys[i])
+		if err != nil || id != catalog.ReleaseKeys[i] || catalog.ReleaseHints[i].ReleaseID != id {
+			return nil, nil, fmt.Errorf("accepted artist discography membership is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+		}
+		if _, exists := candidates[id]; exists {
+			return nil, nil, fmt.Errorf("accepted artist discography contains duplicate releases: %w", ErrInvalidMatchingAcquisitionResponse)
+		}
+		candidates[id] = header.MatchingRetrievalCandidate
+	}
+	return &catalog, candidates, nil
+}
+
+func (acquisition *MatchingAcquisitionService) rankAcceptedDiscography(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim, admissionPhase persistence.MatchingAcquisitionPhase, phases []persistence.MatchingAcquisitionPhase, keys []string) (bool, bool, error) {
+	var manifest struct {
+		ArtistMBID      string   `json:"artist_mbid"`
+		Complete        bool     `json:"complete"`
+		Count           *int     `json:"catalog_count"`
+		Covered         *int     `json:"covered_releases"`
+		NextOffset      *int     `json:"next_offset"`
+		ReleaseIDs      []string `json:"release_ids"`
+		CatalogRevision *int64   `json:"catalog_revision"`
+	}
+	if json.Unmarshal(snapshot.Output, &manifest) != nil || !manifest.Complete || manifest.Count == nil ||
+		manifest.Covered == nil || manifest.NextOffset == nil || manifest.CatalogRevision == nil ||
+		*manifest.CatalogRevision <= 0 || *manifest.Count != *manifest.Covered || *manifest.Count != *manifest.NextOffset ||
+		*manifest.Count != len(manifest.ReleaseIDs) || len(phases) != 1 || len(keys) != 1 ||
+		keys[0] != "artist-discography:"+manifest.ArtistMBID {
+		return false, true, fmt.Errorf("saved matching discography manifest is invalid")
+	}
+	phase := phases[0]
+	var admission struct {
+		ArtistMBID string    `json:"artist_mbid"`
+		RequestID  uuid.UUID `json:"next_request_id"`
+		CacheKey   string    `json:"next_cache_key"`
+	}
+	var phaseInput struct {
+		ArtistMBID string `json:"artist_mbid"`
+		Offset     int    `json:"offset"`
+		Limit      int    `json:"limit"`
+	}
+	var provenance []struct {
+		RequestID  uuid.UUID `json:"request_id"`
+		CacheKey   string    `json:"cache_key"`
+		PayloadSHA string    `json:"payload_sha256"`
+	}
+	if phase.Phase != "catalog_ready" || phase.Revision != snapshot.Revision || !bytes.Equal(phase.Output, snapshot.Output) ||
+		json.Unmarshal(phase.ResponseProvenance, &provenance) != nil || len(provenance) != 1 ||
+		provenance[0].RequestID == uuid.Nil || provenance[0].CacheKey != keys[0] ||
+		json.Unmarshal(admissionPhase.Output, &admission) != nil || admission.ArtistMBID != manifest.ArtistMBID ||
+		admission.RequestID != provenance[0].RequestID || admission.CacheKey != keys[0] ||
+		json.Unmarshal(phase.Input, &phaseInput) != nil || phaseInput.ArtistMBID != manifest.ArtistMBID ||
+		phaseInput.Offset != 0 || phaseInput.Limit != matchingCatalogPageSize {
+		return false, true, fmt.Errorf("accepted matching discography provenance is invalid")
+	}
+	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, provenance[0].RequestID, "provider_artist_release_browse", keys[0])
+	if err != nil {
+		return false, true, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(response.Payload)) != provenance[0].PayloadSHA {
+		return false, true, fmt.Errorf("accepted matching discography payload changed")
+	}
+	catalog, candidates, err := parseMatchingDiscography(response.Payload, manifest.ArtistMBID)
+	if err != nil {
+		return false, true, err
+	}
+	if catalog.ContentRevision != *manifest.CatalogRevision || len(catalog.ReleaseKeys) != len(manifest.ReleaseIDs) {
+		return false, true, fmt.Errorf("accepted matching discography differs from manifest")
+	}
+	for i, id := range catalog.ReleaseKeys {
+		if manifest.ReleaseIDs[i] != id {
+			return false, true, fmt.Errorf("accepted matching discography differs from manifest")
+		}
+	}
+	if len(candidates) == 0 {
+		input := append(json.RawMessage(nil), snapshot.Output...)
+		output, _ := json.Marshal(map[string]string{"state": "waiting_policy", "reason": "catalog_no_results"})
+		changed, err := acquisition.repository.ParkMatchingAcquisitionForDelivery(ctx, runID, attempt, riverJobID, claim, snapshot.Revision,
+			acquisitionPhase(snapshot.Revision+1, "waiting_policy", input, output, provenance[0].RequestID, keys[0], response.Payload))
+		return changed, true, err
+	}
+	return acquisition.hydrateCatalogCandidates(ctx, snapshot, runID, attempt, riverJobID, claim, candidates)
+}
+
 func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
 	var prior struct {
 		ArtistMBID   string    `json:"artist_mbid"`
@@ -1039,69 +1150,33 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	if responseRequestID == uuid.Nil || prior.CacheKey == "" {
 		return false, true, fmt.Errorf("saved matching catalog child descriptor is invalid")
 	}
-	cacheKey := fmt.Sprintf("artist-release-browse:%s:%d:%d", strings.ToLower(prior.ArtistMBID), prior.NextOffset, matchingCatalogPageSize)
-	if cacheKey != prior.CacheKey {
-		return false, true, fmt.Errorf("saved matching catalog child cache key does not match its cursor")
+	cacheKey := "artist-discography:" + prior.ArtistMBID
+	if cacheKey != prior.CacheKey || prior.NextOffset != 0 {
+		return false, true, fmt.Errorf("legacy incomplete artist catalog: %w", ErrMatchingAcquisitionReceiptMissing)
+	}
+	var inputCursor struct {
+		ArtistMBID string `json:"artist_mbid"`
+		Offset     int    `json:"offset"`
+		Limit      int    `json:"limit"`
+	}
+	if prior.CatalogCount != nil || len(prior.ReleaseIDs) != 0 ||
+		json.Unmarshal(snapshot.Input, &inputCursor) != nil || inputCursor.ArtistMBID != prior.ArtistMBID ||
+		inputCursor.Offset != 0 || inputCursor.Limit != matchingCatalogPageSize {
+		return false, true, fmt.Errorf("saved matching discography cursor is invalid")
 	}
 	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, responseRequestID, "provider_artist_release_browse", cacheKey)
 	if err != nil {
 		return false, true, err
 	}
-	// The accepted payload is the raw MusicBrainz artist release browse envelope,
-	// which reports hyphenated release-count/release-offset keys. Parse them
-	// strictly: absent or null values must not be silently read as zero, while a
-	// genuine zero count with zero offset and no releases is a valid empty catalog.
-	var page struct {
-		Count    *int `json:"release-count"`
-		Offset   *int `json:"release-offset"`
-		Releases *[]struct {
-			ID string `json:"id"`
-		} `json:"releases"`
+	catalog, _, err := parseMatchingDiscography(response.Payload, prior.ArtistMBID)
+	if err != nil {
+		return false, true, err
 	}
-	if err := json.Unmarshal(response.Payload, &page); err != nil || page.Count == nil || page.Offset == nil || page.Releases == nil ||
-		*page.Count < 0 || *page.Offset < 0 || *page.Offset != prior.NextOffset ||
-		len(*page.Releases) > matchingCatalogPageSize || len(*page.Releases) == 0 && *page.Offset < *page.Count ||
-		*page.Offset+len(*page.Releases) > *page.Count {
-		return false, true, fmt.Errorf("accepted artist catalog page is invalid or made no progress: %w", ErrInvalidMatchingAcquisitionResponse)
-	}
-	if prior.CatalogCount != nil && *prior.CatalogCount != *page.Count {
-		return false, true, fmt.Errorf("accepted artist catalog count changed during pagination: %w", ErrInvalidMatchingAcquisitionResponse)
-	}
-	seen := make(map[string]struct{}, len(prior.ReleaseIDs)+len(*page.Releases))
-	releaseIDs := append([]string(nil), prior.ReleaseIDs...)
-	for _, id := range releaseIDs {
-		seen[strings.ToLower(id)] = struct{}{}
-	}
-	for _, release := range *page.Releases {
-		id, err := canonicalMBID(release.ID)
-		if err != nil {
-			return false, true, fmt.Errorf("accepted artist catalog contains an invalid release id: %w", ErrInvalidMatchingAcquisitionResponse)
-		}
-		if _, duplicate := seen[strings.ToLower(id)]; duplicate {
-			return false, true, fmt.Errorf("accepted artist catalog contains duplicate release ids: %w", ErrInvalidMatchingAcquisitionResponse)
-		}
-		seen[strings.ToLower(id)] = struct{}{}
-		releaseIDs = append(releaseIDs, id)
-	}
-	nextOffset := *page.Offset + len(*page.Releases)
-	complete := nextOffset >= *page.Count
-	input, _ := json.Marshal(map[string]any{"artist_mbid": prior.ArtistMBID, "offset": *page.Offset, "limit": matchingCatalogPageSize})
-	phaseName := persistence.MatchingAcquisitionArtistCatalogPage
-	var children []persistence.MatchingProviderRequest
-	if complete {
-		phaseName = "catalog_ready"
-	} else {
-		child, err := acquisition.providers.PrepareOperation(ctx, "artist_release_browse", prior.ArtistMBID, nextOffset, matchingCatalogPageSize, false)
-		if err != nil {
-			return false, true, err
-		}
-		children = []persistence.MatchingProviderRequest{{Operation: child, Args: ProviderFetchOperationArgs{OperationID: child.ID}}}
-		prior.RequestID = child.ID
-		prior.CacheKey = *child.ProviderCacheKey
-	}
-	output, _ := json.Marshal(map[string]any{"artist_mbid": prior.ArtistMBID, "next_offset": nextOffset, "complete": complete, "catalog_count": *page.Count, "covered_releases": nextOffset, "release_ids": releaseIDs, "next_request_id": prior.RequestID, "next_cache_key": prior.CacheKey})
+	count := len(catalog.ReleaseKeys)
+	input, _ := json.Marshal(map[string]any{"artist_mbid": prior.ArtistMBID, "offset": 0, "limit": matchingCatalogPageSize})
+	output, _ := json.Marshal(map[string]any{"artist_mbid": prior.ArtistMBID, "next_offset": count, "complete": true, "catalog_count": count, "covered_releases": count, "release_ids": catalog.ReleaseKeys, "catalog_revision": catalog.ContentRevision})
 	changed, err := acquisition.repository.AdvanceMatchingAcquisitionForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision,
-		acquisitionPhase(snapshot.Revision+1, phaseName, input, output, responseRequestID, cacheKey, response.Payload), children)
+		acquisitionPhase(snapshot.Revision+1, "catalog_ready", input, output, responseRequestID, cacheKey, response.Payload), nil)
 	return changed, true, err
 }
 

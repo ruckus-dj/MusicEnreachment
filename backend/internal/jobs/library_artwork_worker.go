@@ -126,6 +126,7 @@ func (worker *LibraryArtistArtworkWorker) Work(ctx context.Context, job *river.J
 		return nil // The exact identity changed; the new sweep will enqueue it.
 	}
 	problems := make([]error, 0)
+	discographyBusy := false
 	if err := worker.discography.EnsureArtistDiscography(ctx, args.ArtistMBID); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -133,7 +134,11 @@ func (worker *LibraryArtistArtworkWorker) Work(ctx context.Context, job *river.J
 		// The projection also returns exact source-linked local editions while
 		// the provider discography is incomplete. Keep that work moving and let
 		// the joined error retry only the failed provider branch.
-		problems = append(problems, fmt.Errorf("ensure library artist discography: %w", err))
+		if errors.Is(err, persistence.ErrArtistDiscographyBusy) {
+			discographyBusy = true
+		} else {
+			problems = append(problems, fmt.Errorf("ensure library artist discography: %w", err))
+		}
 	}
 	releaseMBIDs, err := worker.projection.ReadLibraryArtistCoverArtReleaseMBIDs(ctx, args.ArtistID)
 	if err != nil {
@@ -183,6 +188,9 @@ func (worker *LibraryArtistArtworkWorker) Work(ctx context.Context, job *river.J
 		if err := worker.editions.EnqueueEdition(ctx, releaseMBID); err != nil {
 			problems = append(problems, fmt.Errorf("enqueue edition %s artwork: %w", releaseMBID, err))
 		}
+	}
+	if len(problems) == 0 && discographyBusy {
+		return river.JobSnooze(5 * time.Second)
 	}
 	return errors.Join(problems...)
 }

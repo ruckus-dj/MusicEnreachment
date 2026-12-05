@@ -221,6 +221,23 @@ func visibleArtworkArtist(id uuid.UUID, mbid string) *persistence.LibraryCatalog
 	}
 }
 
+func TestLibraryArtistArtworkWorkerSnoozesBusyDiscographyAndEnqueuesLocalEditions(t *testing.T) {
+	artistID, artistMBID, releaseMBID := uuid.New(), uuid.NewString(), uuid.NewString()
+	projection := &libraryArtworkProjectionFixture{
+		artist: visibleArtworkArtist(artistID, artistMBID), releaseMBIDs: []string{releaseMBID},
+	}
+	editions := &libraryArtworkEditionEnqueuerFixture{}
+	worker := NewLibraryArtistArtworkWorker(projection, &libraryArtworkDiscographyFixture{err: persistence.ErrArtistDiscographyBusy}, editions)
+	job := &river.Job[service.LibraryArtistArtworkArgs]{Args: service.LibraryArtistArtworkArgs{ArtistID: artistID, ArtistMBID: artistMBID}}
+	var snooze *river.JobSnoozeError
+	if err := worker.Work(t.Context(), job); !errors.As(err, &snooze) {
+		t.Fatalf("error = %v, want snooze", err)
+	}
+	if len(editions.args) != 1 || editions.args[0].ReleaseMBID != releaseMBID {
+		t.Fatalf("local editions = %v", editions.args)
+	}
+}
+
 func TestLibraryArtistArtworkWorkerWarmsDiscographyAndNeededEditions(t *testing.T) {
 	artistID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
 	artistMBID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

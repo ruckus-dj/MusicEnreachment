@@ -19,7 +19,6 @@ import (
 )
 
 const (
-	matchingLocalRecheckArtistPageSize   = 100
 	matchingLocalRecheckArtistFitMinimum = 0.70
 )
 
@@ -296,51 +295,25 @@ func (service *ProviderFetchService) retrieveMatchingArtistCatalog(ctx context.C
 		return service.finishLocalRecheckRetrieval(ctx, nil, expected, matchingLocalRecheckArtistNotFit, cachedOnly, scope)
 	}
 
-	headers := make([]MatchingReleaseHeader, 0)
-	seen := make(map[string]struct{})
-	var total *int
-	for offset := 0; ; {
-		key := fmt.Sprintf("artist-release-browse:%s:%d:%d", artistID, offset, matchingLocalRecheckArtistPageSize)
-		browse, err := service.matchingCatalogPayload(ctx, cachedOnly, key, func() ([]byte, error) {
-			response, err := service.browseReleasesByArtistForConfig(
-				ctx, scope.Config, scope.Source, artistID, offset, matchingLocalRecheckArtistPageSize,
-			)
-			return response.Raw, err
-		})
-		if err != nil {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("browse MusicBrainz artist catalog: %w", err)
+	if cachedOnly || scope == nil {
+		return MatchingLocalRecheckMusicBrainzRetrieval{}, ErrMatchingLocalRecheckMusicBrainzIncomplete
+	}
+	key := persistence.ArtistDiscographyKey{
+		ProviderSourceID: scope.Source.ID, ConfigurationIdentity: scope.Source.ConfigurationIdentity, ArtistMBID: artistID,
+	}
+	catalog, err := service.EnsureArtistDiscographySnapshotForSource(ctx, key)
+	if err != nil {
+		if errors.Is(err, persistence.ErrArtistDiscographyBusy) || errors.Is(err, ErrInvalidArtistDiscographyEvidence) {
+			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: %w", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
 		}
-		expected[key] = browse
-		var page struct {
-			Count    *int                                `json:"release-count"`
-			Offset   *int                                `json:"release-offset"`
-			Releases *[]musicBrainzMatchingReleaseHeader `json:"releases"`
-		}
-		if json.Unmarshal(browse, &page) != nil || page.Count == nil || page.Offset == nil || page.Releases == nil ||
-			*page.Count < 0 || *page.Offset != offset || len(*page.Releases) > matchingLocalRecheckArtistPageSize ||
-			len(*page.Releases) == 0 && *page.Offset < *page.Count ||
-			*page.Offset+len(*page.Releases) > *page.Count {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: accepted artist catalog page is malformed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
-		}
-		if total != nil && *total != *page.Count {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: accepted artist catalog count changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
-		}
-		total = page.Count
-		for _, release := range *page.Releases {
-			header, err := release.shortlistHeader()
-			if err != nil {
-				return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: %v", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
-			}
-			if _, duplicate := seen[header.ID]; duplicate {
-				return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: accepted artist catalog contains duplicate releases", ErrMatchingLocalRecheckMusicBrainzIncomplete)
-			}
-			seen[header.ID] = struct{}{}
-			headers = append(headers, header)
-		}
-		offset = *page.Offset + len(*page.Releases)
-		if offset >= *page.Count {
-			break
-		}
+		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("ensure MusicBrainz artist catalog: %w", err)
+	}
+	if catalog == nil || catalog.Key != key {
+		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("%w: artist catalog source changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+	}
+	headers, err := matchingDiscographyHeaders(catalog)
+	if err != nil {
+		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
 	}
 	if len(headers) == 0 {
 		return service.finishLocalRecheckRetrieval(ctx, nil, expected, matchingLocalRecheckCatalogNoResults, cachedOnly, scope)
@@ -350,6 +323,27 @@ func (service *ProviderFetchService) retrieveMatchingArtistCatalog(ctx context.C
 		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("rank MusicBrainz release shortlist: %w", err)
 	}
 	return service.finishLocalRecheckRetrieval(ctx, shortlist, expected, "", cachedOnly, scope)
+}
+
+func matchingDiscographyHeaders(catalog *persistence.ArtistDiscographySnapshot) ([]MatchingReleaseHeader, error) {
+	headers := make([]MatchingReleaseHeader, 0, len(catalog.ReleaseHints))
+	for _, hint := range catalog.ReleaseHints {
+		id, err := canonicalMBID(hint.ReleaseID)
+		if err != nil || hint.TrackCount != nil && *hint.TrackCount < 0 {
+			return nil, fmt.Errorf("%w: invalid artist catalog release hint", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+		}
+		headers = append(headers, MatchingReleaseHeader{
+			MatchingRetrievalCandidate: MatchingRetrievalCandidate{
+				ID: id, Title: hint.Title, Disambiguation: hint.Disambiguation, Date: hint.Date,
+				ArtistCredit: hint.ArtistCredit, ArtistCredits: hint.ArtistCredits, CatalogNumbers: hint.CatalogNumbers,
+			},
+			PositionCount: hint.TrackCount,
+		})
+	}
+	if err := validateMatchingSearchHeaderKeys(catalog.ReleaseKeys, headers); err != nil {
+		return nil, fmt.Errorf("%w: artist catalog release hints do not match membership", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+	}
+	return headers, nil
 }
 
 func (service *ProviderFetchService) matchingCatalogPayload(ctx context.Context, cachedOnly bool, key string, fetch func() ([]byte, error)) ([]byte, error) {

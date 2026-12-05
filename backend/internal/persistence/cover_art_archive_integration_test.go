@@ -502,6 +502,7 @@ func TestReadLibraryArtistCoverArtReleaseMBIDsWithPostgreSQL(t *testing.T) {
 	otherLocalArtistID := uuid.New()
 	providerDiscographyRelease := uuid.NewString()
 	providerOtherArtistRelease := uuid.NewString()
+	providerRemovedRelease := uuid.NewString()
 	providerInvalidRelease := "not-a-release-mbid"
 	localReleaseMBID := uuid.NewString()
 	localNoSourceMBID := uuid.NewString()
@@ -529,8 +530,9 @@ func TestReadLibraryArtistCoverArtReleaseMBIDsWithPostgreSQL(t *testing.T) {
 		providerID, providerArtistID, localArtistID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at)
-		VALUES (?,?,?,?,2,now())`, sourceID, providerID, configIdentity, artistMBID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
+		VALUES (?,?,?,?,1,now(),jsonb_build_array(?::text),jsonb_build_array(jsonb_build_object('release_id',?::text,'title','Release','artist_credit','Discography Artist')),1,now())`,
+		sourceID, providerID, configIdentity, artistMBID, providerDiscographyRelease, providerDiscographyRelease).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -542,8 +544,8 @@ func TestReadLibraryArtistCoverArtReleaseMBIDsWithPostgreSQL(t *testing.T) {
 		fields   string
 		evidence string
 	}{
-		{providerDiscographyRelease, credit, evidence},
 		{providerOtherArtistRelease, otherCredit, evidence},
+		{providerRemovedRelease, credit, evidence},
 		{providerInvalidRelease, credit, evidence},
 	} {
 		if _, err := db.NewRaw(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,fields,field_evidence,raw_source,authority,fetch_order)
@@ -622,7 +624,17 @@ func TestReadLibraryArtistCoverArtReleaseMBIDsWithPostgreSQL(t *testing.T) {
 		}
 	}
 
-	// A stale/incomplete discography marker does not authorize provider
+	// A verified empty catalog contributes no provider releases, even when
+	// matching credit projections remain.
+	if _, err := db.NewRaw(`UPDATE provider_artist_discography SET release_mbids='[]'::jsonb, release_hints='[]'::jsonb, release_count=0 WHERE provider_source_id=?`, sourceID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err = repository.ReadLibraryArtistCoverArtReleaseMBIDs(ctx, localArtistID)
+	if err != nil || len(got) != 1 || got[0] != localReleaseMBID {
+		t.Fatalf("projection with empty discography = %#v, %v", got, err)
+	}
+
+	// A missing discography does not authorize provider
 	// releases, but a source-linked local release remains eligible.
 	if _, err := db.NewRaw(`DELETE FROM provider_artist_discography WHERE provider_source_id=?`, sourceID).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -636,8 +648,9 @@ func TestReadLibraryArtistCoverArtReleaseMBIDsWithPostgreSQL(t *testing.T) {
 	}
 
 	// A configuration change invalidates the cached discography scope.
-	if _, err := db.NewRaw(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at)
-		VALUES (?,?,?,?,1,now())`, sourceID, providerID, configIdentity, artistMBID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
+		VALUES (?,?,?,?,1,now(),jsonb_build_array(?::text),jsonb_build_array(jsonb_build_object('release_id',?::text,'title','Release','artist_credit','Discography Artist')),1,now())`,
+		sourceID, providerID, configIdentity, artistMBID, providerDiscographyRelease, providerDiscographyRelease).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.NewRaw(`UPDATE app_setting SET setting_value='musicbrainz-config-2' WHERE setting_name='musicbrainz_config_identity'`).Exec(ctx); err != nil {

@@ -712,7 +712,7 @@ func (repository *LibraryRepository) ReadLibraryArtistCoverArtReleaseMBIDs(ctx c
 	var rows []string
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		return tx.NewRaw(`WITH provider_releases AS (
-			SELECT DISTINCT lower(entity.provider_key) AS release_mbid
+			SELECT DISTINCT lower(member.release_mbid) AS release_mbid
 			FROM local_artist requested
 			JOIN provider_local_artist link ON link.local_artist_id=requested.id
 			JOIN provider ON provider.id=link.provider_id AND provider.code='musicbrainz'
@@ -727,16 +727,8 @@ func (repository *LibraryRepository) ReadLibraryArtistCoverArtReleaseMBIDs(ctx c
 			JOIN app_setting config
 				ON config.setting_name='musicbrainz_config_identity'
 				AND config.setting_value=completion.configuration_identity
-			JOIN provider_source_entity entity
-				ON entity.provider_source_id=completion.provider_source_id
-				AND entity.provider_id=completion.provider_id
-				AND entity.entity_kind='release'
+			CROSS JOIN LATERAL jsonb_array_elements_text(completion.release_mbids) AS member(release_mbid)
 			WHERE requested.id=? AND requested.catalog_visible IS TRUE
-				AND jsonb_exists(entity.field_evidence,'artist-credit')
-				AND EXISTS (
-					SELECT 1 FROM jsonb_array_elements(COALESCE(entity.fields->'artist-credit','[]'::jsonb)) credit
-					WHERE lower(COALESCE(credit#>>'{artist,id}', credit->>'artist'))=lower(artist.provider_key)
-				)
 		), local_releases AS (
 			SELECT DISTINCT lower(provider_release.provider_key) AS release_mbid
 			FROM local_artist requested

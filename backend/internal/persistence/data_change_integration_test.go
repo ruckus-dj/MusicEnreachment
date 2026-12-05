@@ -402,8 +402,8 @@ func TestDataChangeProviderDiscographyAndNoOpRescan(t *testing.T) {
 	}
 	listener.expect(t, libraryListChange(), artistChange(artistID))
 
-	if _, err := db.NewRaw(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at)
-		VALUES (?,?,'identity',?,2,now())`, sourceID, providerID, artistMBID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
+		VALUES (?,?,'identity',?,0,now(),'[]','[]',1,now())`, sourceID, providerID, artistMBID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), artistChange(artistID))
@@ -414,7 +414,9 @@ func TestDataChangeProviderDiscographyAndNoOpRescan(t *testing.T) {
 	}
 	listener.expectNone(t)
 
-	if _, err := db.NewRaw(`UPDATE provider_artist_discography SET release_count=3 WHERE provider_source_id=?`, sourceID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`UPDATE provider_artist_discography SET release_count=1,
+		release_mbids='["00000000-0000-0000-0000-000000000001"]',
+		release_hints='[{"release_id":"00000000-0000-0000-0000-000000000001"}]' WHERE provider_source_id=?`, sourceID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), artistChange(artistID))
