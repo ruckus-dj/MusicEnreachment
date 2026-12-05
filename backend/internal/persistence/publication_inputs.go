@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"path"
 	"path/filepath"
@@ -523,6 +524,11 @@ func (input PublicationInputs) Clone() PublicationInputs {
 	}
 	if input.ProviderTags != nil {
 		providerTags := *input.ProviderTags
+		if providerTags.Refresh != nil {
+			refresh := *providerTags.Refresh
+			refresh.AfterPathTokens = maps.Clone(refresh.AfterPathTokens)
+			providerTags.Refresh = &refresh
+		}
 		providerTags.Current = clonePublicationCurrentWitness(providerTags.Current)
 		providerTags.Patch = cloneProviderTagMap(providerTags.Patch)
 		providerTags.Notices = append([]string{}, providerTags.Notices...)

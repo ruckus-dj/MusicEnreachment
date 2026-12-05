@@ -29,6 +29,9 @@ type PublicationResult struct {
 	SourceRepublishOptionalResult *PublicationSourceRepublishOptionalResult
 	ObsoleteOutputCleanup         *ObsoletePublicationOutputCleanupAdmission
 	ObsoleteOutputAbsent          *PublicationObsoleteOutputAbsent
+	// ProviderRefreshNativeRecovery is transient proof from the guarded installer
+	// that the exact prepared file is already at its target. It is never stored.
+	ProviderRefreshNativeRecovery bool `json:"-"`
 }
 
 // audioUpgradeObservationEligible checks only the frozen witness and candidate
@@ -92,6 +95,9 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 	if result.PreservedAudioSHA256 != "" && !validSHA256(result.PreservedAudioSHA256) {
 		return false, errors.New("commit publication result: invalid preserved audio proof")
 	}
+	if result.ProviderRefreshNativeRecovery && install == nil {
+		return false, errors.New("commit publication result: native recovery requires guarded installation")
+	}
 	committed := false
 	err := func() error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -114,8 +120,13 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				return err
 			}
 		}
-		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
-			return err
+		// Once the exact prepared inode has already been renamed, provider
+		// changes cannot undo that filesystem mutation. The callback must
+		// recheck the native proof without performing a new rename.
+		if !result.ProviderRefreshNativeRecovery {
+			if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
+				return err
+			}
 		}
 		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "commit publication result")
 		if err != nil || !live {
@@ -133,6 +144,13 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 		input, err := DecodePublicationInputs(attempt.FrozenInputs)
 		v4Inputs := err == nil && input.Version == PublicationSourceRepublishInputsVersion
 		providerTags := err == nil && validProviderTagRewrite(input)
+		providerRefresh := providerTags && input.ProviderTags.Refresh != nil
+		if result.ProviderRefreshNativeRecovery && (!providerTags || input.ProviderTags.Refresh == nil || attempt.PreparedCandidate == nil) {
+			return errors.New("commit publication result: native recovery requires a prepared provider refresh")
+		}
+		if providerTags && input.ProviderTags.Refresh != nil && (attempt.PreparedCandidate == nil || install == nil) {
+			return errors.New("commit publication result: provider refresh requires guarded prepared installation")
+		}
 		if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget && !v4Inputs {
 			return errors.New("commit publication result: interruption recovery requires v4 frozen inputs")
 		}
@@ -303,7 +321,10 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 		if pathChanged && result.ObsoleteOutputCleanup == nil && result.ObsoleteOutputAbsent == nil {
 			return errors.New("commit publication result: superseded output cleanup or absence proof is required")
 		}
-		if install != nil && input.AudioUpgrade != nil && pathChanged {
+		if install != nil && (input.AudioUpgrade != nil || providerTags && input.ProviderTags.Refresh != nil) && pathChanged {
+			if result.ObsoleteOutputCleanup == nil {
+				return errors.New("commit publication result: prepared rewrite requires obsolete output cleanup")
+			}
 			if repository.riverInserter == nil {
 				return errors.New("commit publication result: River inserter is unavailable for obsolete output cleanup")
 			}
@@ -571,7 +592,7 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				return fmt.Errorf("commit publication result: record source-republish manual lyrics receipt: %w", err)
 			}
 		}
-		if member == nil {
+		if member == nil && !providerRefresh {
 			if err := repository.requestSourceCleanupTx(ctx, tx, attempt.OperationID, attempt.PositionID, attempt.Epoch, attempt.CandidateGeneration); err != nil {
 				return fmt.Errorf("commit publication result: request source cleanup: %w", err)
 			}
@@ -645,11 +666,19 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			return fmt.Errorf("commit publication result: lock reconciliation request: %w", err)
 		}
 		if requestExists {
+			if providerRefresh {
+				if err := settleMusicBrainzPublicationDeltaTx(ctx, tx, attempt.Epoch, attempt.PositionID, input.ProviderTags.Refresh.DeltaDigest); err != nil {
+					return fmt.Errorf("commit publication result: settle provider reconciliation: %w", err)
+				}
+			}
 			var scopes []string
 			if err := tx.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? ORDER BY scope`, attempt.Epoch, attempt.PositionID).Scan(ctx, &scopes); err != nil {
 				return fmt.Errorf("commit publication result: read dirty reconciliation scopes: %w", err)
 			}
-			if len(scopes) != 0 {
+			// A refresh already has a successor from admission. Its existing
+			// notification wakes a parked successor after the attempt is removed;
+			// do not restamp newer or independent work on its behalf.
+			if len(scopes) != 0 && !providerRefresh {
 				if err := repository.RequestPublicationReconciliationWith(ctx, tx, attempt.Epoch, []uuid.UUID{attempt.PositionID}, scopes); err != nil {
 					return fmt.Errorf("commit publication result: wake reconciliation after settlement: %w", err)
 				}

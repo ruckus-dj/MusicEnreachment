@@ -1,0 +1,76 @@
+package persistence
+
+import (
+	"encoding/json"
+	"reflect"
+	"testing"
+)
+
+func TestBuildMusicBrainzPublicationPathTokens(t *testing.T) {
+	const artist = "44444444-4444-4444-8444-444444444444"
+	context := publicationTagProjectionFixture()
+	context.Release.Fields = json.RawMessage(`{"title":"New album","disambiguation":"edition","date":"2001-02-03","release-group":{"primary-type":"Album","secondary-types":["Live"]},"artist-credit":[{"name":"New artist","artist":{"id":"` + artist + `"}}],"normalized_tracks":[{"medium":1,"position":2,"recording_provider_key":"recording-key","title":"New track"}]}`)
+	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{
+		"title": {}, "disambiguation": {}, "date": {}, "release-group": {}, "artist-credit": {}, "normalized_tracks": {},
+	}
+	context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 1, 2, "recording-key"
+	base := map[string]string{
+		"ALBUM_NAME": "Old", "TRACK_NAME": "Old track", "ALBUM_YEAR": "1999",
+		"ALBUM_PRIMARY_TYPE": "Single", "ALBUM_TYPE": "Single",
+		"ALBUM_PRIMARY_ARTIST": "Old artist", "ALBUM_PRIMARY_ARTIST_MBID": artist,
+		"ALBUM_ID": "local album", "DISC_NUMBER": "2", "TRACK_NUMBER": "03", "EXT": "flac",
+	}
+	original := make(map[string]string, len(base))
+	for key, value := range base {
+		original[key] = value
+	}
+	got := BuildMusicBrainzPublicationPathTokens(&context, base, nil)
+	for key, want := range map[string]string{
+		"ALBUM_NAME": "New album", "TRACK_NAME": "New track", "ALBUM_YEAR": "2001",
+		"ALBUM_PRIMARY_TYPE": "Album", "ALBUM_SECONDARY_TYPES": "Live", "ALBUM_TYPE": "Album - Live",
+		"ALBUM_PRIMARY_ARTIST": "New artist", "ALBUM_ID": "local album", "DISC_NUMBER": "2", "TRACK_NUMBER": "03", "EXT": "flac",
+	} {
+		if got[key] != want {
+			t.Errorf("%s = %q, want %q", key, got[key], want)
+		}
+	}
+	if !reflect.DeepEqual(base, original) {
+		t.Fatal("baseline was mutated")
+	}
+	protected := BuildMusicBrainzPublicationPathTokens(&context, base, []string{"ALBUM", "TITLE", "RELEASEDATE", "RELEASETYPE", "RELEASETYPES", "ALBUMARTIST"})
+	if !reflect.DeepEqual(protected, base) {
+		t.Fatalf("protected projection = %#v, want %#v", protected, base)
+	}
+}
+
+func TestMusicBrainzPathProjectionRequiresEvidenceAndExactArtist(t *testing.T) {
+	context := publicationTagProjectionFixture()
+	context.Release.Fields = json.RawMessage(`{"title":"Unproven","date":"invalid","artist-credit":[{"name":"Wrong","artist":{"id":"44444444-4444-4444-8444-444444444444"}}]}`)
+	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"date": {}, "artist-credit": {}}
+	base := map[string]string{"ALBUM_NAME": "Local", "ALBUM_YEAR": "1990", "ALBUM_PRIMARY_ARTIST": "Local artist", "ALBUM_PRIMARY_ARTIST_MBID": "55555555-5555-4555-8555-555555555555"}
+	if got := BuildMusicBrainzPublicationPathTokens(&context, base, nil); !reflect.DeepEqual(got, base) {
+		t.Fatalf("projection = %#v, want unchanged %#v", got, base)
+	}
+	if got := BuildMusicBrainzPublicationPathTokens(nil, base, nil); !reflect.DeepEqual(got, base) {
+		t.Fatalf("nil context projection = %#v", got)
+	}
+}
+
+func TestMusicBrainzPathProjectionTrackArtistUsesBoundDirectCredit(t *testing.T) {
+	const artist = "44444444-4444-4444-8444-444444444444"
+	context := publicationTagProjectionFixture()
+	context.Position.RecordingProviderKey = "recording-key"
+	context.RecordingBound = true
+	context.Recording = &MatchingProjectionEntity{
+		Kind: "recording", ProviderKey: "recording-key",
+		Fields:        json.RawMessage(`{"artist-credit":[{"name":"Track credit","artist":{"id":"` + artist + `"}}]}`),
+		FieldEvidence: json.RawMessage(`{"artist-credit":{},"__direct_recording_lookup":{}}`),
+	}
+	base := map[string]string{"TRACK_PRIMARY_ARTIST": "Old", "TRACK_PRIMARY_ARTIST_MBID": artist}
+	if got := BuildMusicBrainzPublicationPathTokens(&context, base, nil)["TRACK_PRIMARY_ARTIST"]; got != "Track credit" {
+		t.Fatalf("track artist = %q", got)
+	}
+	if got := BuildMusicBrainzPublicationPathTokens(&context, base, []string{"ARTIST"})["TRACK_PRIMARY_ARTIST"]; got != "Old" {
+		t.Fatalf("protected track artist = %q", got)
+	}
+}

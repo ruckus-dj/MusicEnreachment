@@ -705,6 +705,14 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply successful provider response: acquire output admission gate: %w", err)
 		}
+		if _, _, direct := musicBrainzDirectLookupKey(ticket.CacheKey); direct {
+			// Project before/after against one CURRENT. The publication
+			// installer and binding writers take this gate before their DB
+			// authorities. No provider request runs under this gate.
+			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+				return fmt.Errorf("apply successful provider response: lock publication facts: %w", err)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 			return fmt.Errorf("apply successful provider response: lock configuration: %w", err)
 		}
@@ -868,6 +876,14 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 				}
 			}
 		}
+		var beforePublication *musicBrainzPublicationCapture
+		if !replayed && !equal && directEntity != nil {
+			var err error
+			beforePublication, err = captureMusicBrainzPublicationBefore(ctx, tx, ticket, source, *directEntity)
+			if err != nil {
+				return fmt.Errorf("apply successful provider response: capture publication before: %w", err)
+			}
+		}
 		var accepted acceptedProviderSourceChanges
 		if !replayed && !equal {
 			if directEntity != nil && decision.PreviousRevision == 0 {
@@ -898,6 +914,11 @@ func (repository *ProviderCacheRepository) ApplySuccessfulResponseWithAcceptedPa
 			}
 			if err := applyProviderGraph(ctx, tx, ticket, response.Graph, accepted); err != nil {
 				return fmt.Errorf("apply successful provider response: save graph: %w", err)
+			}
+			if beforePublication != nil {
+				if err := finishMusicBrainzPublicationCapture(ctx, tx, ticket, source, accepted, beforePublication); err != nil {
+					return fmt.Errorf("apply successful provider response: capture publication after: %w", err)
+				}
 			}
 		}
 		if !replayed && directEntity != nil {

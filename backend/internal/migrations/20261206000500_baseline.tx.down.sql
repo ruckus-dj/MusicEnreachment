@@ -1,4 +1,5 @@
 -- Roll back the fresh-instance application baseline.
+-- The publication dirty-scope payload is part of the reconciliation table.
 --
 -- This migration owns only the public application namespace. River and any
 -- unrelated tables, functions, sequences, or data in the same database are

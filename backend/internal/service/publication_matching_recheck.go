@@ -2,13 +2,11 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -121,6 +119,25 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 			ProtectedKeys:         protection.Keys,
 		}}, nil
 	}
+	return service.prepareProviderTagRewrite(ctx, repository, planningReader, snapshot, providerContext, patch, protection, desired, nil, nil)
+}
+
+// prepareProviderTagRewrite captures the owned CURRENT bytes once the caller
+// has established that a rewrite is necessary. It performs no admission.
+func (service *LibraryPublications) prepareProviderTagRewrite(
+	ctx context.Context,
+	repository matchingRecheckPublicationRepository,
+	planningReader firstPublicationFormatSettings,
+	snapshot *persistence.LibraryPublicationContext,
+	providerContext *persistence.PublicationProviderTagContext,
+	patch publication.ProviderCanonicalTagProjection,
+	protection persistence.PublicationProviderTagProtection,
+	desired map[string][]string,
+	refresh *persistence.PublicationProviderTagRefresh,
+	namespace []persistence.PublicationNamespaceNode,
+) (*persistence.MatchingRecheckPublicationPreparation, error) {
+	current := snapshot.Current
+	positionID, localReleaseID := snapshot.PositionID, snapshot.ReleaseID
 	runtimeSettings, err := planningReader.ReadPublicationPlanningSettings(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read matching recheck planning settings: %w", err)
@@ -150,11 +167,24 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 		return nil, fmt.Errorf("open matching recheck output root: %w", err)
 	}
 	defer func() { _ = root.Close() }()
-	before, err := captureObsoletePublicationOutput(ctx, root, runtimeSettings.OutputDirectory, current.Record, claimID)
+	parent, chain, err := openExistingPublicationParent(ctx, root, current.Record.RelativePath)
 	if err != nil {
-		return nil, fmt.Errorf("capture matching recheck CURRENT: %w", err)
+		return nil, fmt.Errorf("open provider rewrite CURRENT parent: %w", err)
 	}
-	private, err := os.MkdirTemp(filepath.Dir(before.NativePath), ".publication-matching-recheck-")
+	defer closeOutputChain(chain)
+	mutation, ok := parent.(sourcefs.OutputMutation)
+	if !ok {
+		return nil, sourcefs.ErrUnsupported
+	}
+	file, err := mutation.OpenExistingRegular(ctx, path.Base(current.Record.RelativePath))
+	if err != nil {
+		return nil, fmt.Errorf("open provider rewrite CURRENT: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+
+	// Do not open a scratch directory or reopen input through a mutable path
+	// under the CURRENT parent. Copy from its pinned regular-file handle.
+	private, err := os.MkdirTemp("", "melotrove-provider-inspection-")
 	if err != nil {
 		return nil, fmt.Errorf("create matching recheck private directory: %w", err)
 	}
@@ -164,16 +194,12 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 			_ = os.RemoveAll(private)
 		}
 	}()
-	privateCurrent := filepath.Join(private, filepath.Base(before.NativePath))
-	if err := copyCurrentPublication(before.NativePath, privateCurrent); err != nil {
-		return nil, err
+	privateCurrent := filepath.Join(private, path.Base(current.Record.RelativePath))
+	if err := copyFrozenAudioUpgradeInspection(ctx, file, current.Ownership.Identity, privateCurrent); err != nil {
+		return nil, fmt.Errorf("copy provider rewrite CURRENT: %w", err)
 	}
-	copyDigest, err := matchingRecheckFileSHA256(privateCurrent)
-	if err != nil {
-		return nil, err
-	}
-	if copyDigest != current.Ownership.Identity.SHA256 {
-		return nil, errors.New("matching recheck CURRENT copy does not match owned bytes")
+	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
+		return nil, fmt.Errorf("verify provider rewrite CURRENT parent: %w", err)
 	}
 	request := metadata.ReadRequest{CoverInspection: true, LimitSourceCover: false}
 	capture, err := (metadata.Reader{}).Read(ctx, privateCurrent, request)
@@ -212,6 +238,7 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 			AudioFacts:        current.Audio.Facts,
 		},
 		ProviderTags: &persistence.PublicationProviderTagInput{
+			Refresh: refresh,
 			Current: persistence.PublicationCurrentWitness{
 				Generation:       current.Record.Generation,
 				RelativePath:     current.Record.RelativePath,
@@ -251,6 +278,9 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 			CanonicalKey: node.Claim.CanonicalKey, RelativePath: node.Claim.RelativePath,
 			NodeKind: kind, DirectoryScope: optionalString(node.Claim.DirectoryScopeKey),
 		})
+	}
+	if namespace != nil {
+		nodes = namespace
 	}
 	generation := current.Record.Generation
 	return &persistence.MatchingRecheckPublicationPreparation{Admission: &persistence.PublicationAdmission{
@@ -302,17 +332,4 @@ func (commands *matchingRecheckCommands) Run(ctx context.Context, executable str
 		commands.quiescent = false
 	}
 	return result, err
-}
-
-func matchingRecheckFileSHA256(path string) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("open matching recheck CURRENT copy: %w", err)
-	}
-	hash := sha256.New()
-	_, readErr := io.Copy(hash, file)
-	if err := errors.Join(readErr, file.Close()); err != nil {
-		return "", fmt.Errorf("hash matching recheck CURRENT copy: %w", err)
-	}
-	return hex.EncodeToString(hash.Sum(nil)), nil
 }

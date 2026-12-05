@@ -13,6 +13,9 @@ import (
 // a private candidate before installation. Rewrites, upgrades, republishes and
 // matching-recheck moves stay on the sequential installer pool.
 func publicationUsesPreparationQueue(input PublicationInputs, expectedGeneration *uuid.UUID, matchingRecheckMove bool) bool {
+	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
+		return expectedGeneration != nil && !matchingRecheckMove && validProviderTagRewrite(input)
+	}
 	return input.Audio != nil && expectedGeneration == nil && !matchingRecheckMove
 }
 

@@ -28,7 +28,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 	var input PublicationInputs
 	valid := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
+		if err := lockProviderTagDeliveryAuthorityForLoad(ctx, tx, guard, true); err != nil {
 			return err
 		}
 		attempt, operation, _, ok, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "read publication preparation inputs")

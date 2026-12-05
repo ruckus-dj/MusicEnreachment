@@ -326,7 +326,24 @@ func providerTagResultCurrent(current TrackPublication, observation PublicationS
 		return false
 	}
 	var before, after PublicationCommitMetadata
-	if strictMetadata(current.ActualMetadata, &before) != nil || strictMetadata(observation.ActualMetadata, &after) != nil || !sameJSONValue(mustPublicationJSON(after.Tags), mustPublicationJSON(input.DesiredTags)) {
+	if strictMetadata(current.ActualMetadata, &before) != nil || strictMetadata(observation.ActualMetadata, &after) != nil {
+		return false
+	}
+	if input.ProviderTags.Refresh != nil {
+		// Native readers omit a tag that was explicitly cleared. This is
+		// equivalent to its admitted empty value list, but extra nonempty
+		// values or a nonempty value for a cleared field still fail.
+		for key, values := range input.DesiredTags {
+			if !publicationDeltaTagsEqual(values, after.Tags[key]) {
+				return false
+			}
+		}
+		for key, values := range after.Tags {
+			if !publicationDeltaTagsEqual(values, input.DesiredTags[key]) {
+				return false
+			}
+		}
+	} else if !sameJSONValue(mustPublicationJSON(after.Tags), mustPublicationJSON(input.DesiredTags)) {
 		return false
 	}
 	beforeAssets, err := DecodePublicationAssetOutcomes(current.ActualAssets)

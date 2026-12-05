@@ -1,0 +1,296 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"reflect"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+)
+
+type reconciliationProviderRepository interface {
+	matchingRecheckPublicationRepository
+	ReadLibraryFirstPublicationContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryFirstPublicationContext, error)
+	AdmitPublicationProviderTagsFromReconciliation(context.Context, persistence.PublicationAdmission, persistence.PublicationReconciliationDeliveryGuard, persistence.RiverInserter) (uuid.UUID, error)
+}
+
+func (service *LibraryPublications) reconcileProviderDelta(
+	ctx context.Context,
+	releaseID uuid.UUID,
+	guard persistence.PublicationReconciliationDeliveryGuard,
+	delta *persistence.PublicationMusicBrainzDelta,
+) (bool, error) {
+	repository, ok := service.repository.(reconciliationProviderRepository)
+	if !ok || service.coordinator == nil || service.commands == nil || service.river == nil {
+		return false, errors.New("provider reconciliation dependencies are unavailable")
+	}
+	configReader, ok := service.settings.(matchingConfigurationReader)
+	if !ok {
+		return false, errors.New("provider reconciliation configuration is unavailable")
+	}
+	planningReader, ok := service.settings.(firstPublicationFormatSettings)
+	if !ok {
+		return false, errors.New("provider reconciliation planning settings are unavailable")
+	}
+	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	snapshot, err := repository.ReadLibraryPublicationContext(ctx, releaseID, guard.PositionID)
+	if err != nil {
+		return false, err
+	}
+	if snapshot == nil || snapshot.ReleaseID != releaseID || snapshot.PositionID != guard.PositionID ||
+		snapshot.ActiveAttempt != nil || snapshot.Current == nil || snapshot.ActiveEpoch != guard.OutputEpoch ||
+		snapshot.Current.Record.Epoch != guard.OutputEpoch {
+		return false, persistence.ErrPublicationAdmissionConflict
+	}
+	config, err := configReader.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		return false, err
+	}
+	if delta.Endpoint != musicBrainzEndpoint(config) || delta.ConfigurationIdentity != config.Identity {
+		return false, nil
+	}
+	provider, err := repository.ReadPublicationProviderTagContextForPosition(ctx, releaseID, guard.PositionID, delta.Endpoint, delta.ConfigurationIdentity)
+	if err != nil {
+		if errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+			return false, nil
+		}
+		return false, err
+	}
+	if provider == nil || provider.ReleaseOwner.ID != releaseID || provider.PositionOwner.Owner.ID != guard.PositionID ||
+		provider.Source.ID != delta.ProviderSourceID || provider.Digest == "" ||
+		provider.Release.ProviderKey != delta.ReleaseKey || provider.Position.ID.String() != delta.TrackKey {
+		return false, nil
+	}
+	provider.OutputContainer = snapshot.Current.Audio.Facts.Container
+	protection, err := persistence.BuildPublicationProviderTagProtection(provider)
+	if err != nil {
+		return false, err
+	}
+	projection, err := persistence.BuildMusicBrainzRefreshTagProjection(*provider)
+	if err != nil {
+		return false, err
+	}
+	patch, desired, err := reconciliationProviderPatch(delta, projection.Tags, snapshot.Current.Metadata.Tags, protection.Keys)
+	if err != nil {
+		return false, err
+	}
+	target := snapshot.Current.Record.RelativePath
+	var namespace []persistence.PublicationNamespaceNode
+	pathTemplate := ""
+	if !reflect.DeepEqual(delta.BeforePathTokens, delta.AfterPathTokens) {
+		settings, err := planningReader.ReadPublicationPlanningSettings(ctx)
+		if err != nil {
+			return false, err
+		}
+		first, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, guard.PositionID)
+		if err != nil {
+			return false, err
+		}
+		if first == nil {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
+		if settings.PublicationPathTemplate == delta.PathTemplate {
+			liveTokens := persistence.BuildMusicBrainzPublicationPathTokens(provider, first.TemplateTokens, protection.Keys)
+			target, namespace, err = planReconciliationProviderPath(ctx, first, settings.OutputDirectory, settings.PublicationPathTemplate, snapshot, delta, liveTokens)
+			if err != nil {
+				return false, err
+			}
+		}
+		if target != snapshot.Current.Record.RelativePath {
+			pathTemplate = settings.PublicationPathTemplate
+		}
+	}
+	if reflect.DeepEqual(desired, snapshot.Current.Metadata.Tags) && target == snapshot.Current.Record.RelativePath {
+		return false, nil
+	}
+	projection.Tags = patch
+	refresh := &persistence.PublicationProviderTagRefresh{
+		TargetRelativePath: target, DeltaDigest: delta.Digest(),
+		ReleaseKey: delta.ReleaseKey, TrackKey: delta.TrackKey, PathTemplate: pathTemplate,
+	}
+	if target != snapshot.Current.Record.RelativePath {
+		refresh.AfterPathTokens = delta.AfterPathTokens
+	}
+	prepared, err := service.prepareProviderTagRewrite(ctx, repository, planningReader, snapshot, provider, projection, protection, desired,
+		refresh, namespace)
+	if err != nil {
+		return false, err
+	}
+	if prepared == nil || prepared.Admission == nil {
+		return false, persistence.ErrPublicationAdmissionConflict
+	}
+	id, err := repository.AdmitPublicationProviderTagsFromReconciliation(ctx, *prepared.Admission, guard, service.river)
+	if err != nil {
+		return false, err
+	}
+	if id == uuid.Nil {
+		return false, persistence.ErrPublicationAdmissionConflict
+	}
+	return true, nil
+}
+
+func planReconciliationProviderPath(
+	ctx context.Context,
+	first *persistence.LibraryFirstPublicationContext,
+	root, template string,
+	snapshot *persistence.LibraryPublicationContext,
+	delta *persistence.PublicationMusicBrainzDelta,
+	liveTokens map[string]string,
+) (string, []persistence.PublicationNamespaceNode, error) {
+	current := snapshot.Current.Record.RelativePath
+	extension := strings.TrimPrefix(path.Ext(current), ".")
+	claim := currentPublicationNamespaceClaim(snapshot, current)
+	if claim == uuid.Nil || extension == "" {
+		return "", nil, persistence.ErrPublicationAdmissionConflict
+	}
+	for key, after := range delta.AfterPathTokens {
+		before, existed := delta.BeforePathTokens[key]
+		if existed && before == after {
+			continue
+		}
+		value, present := liveTokens[key]
+		if resolved, handled := firstPublicationPrimaryArtistToken(first, key); handled && value == first.TemplateTokens[key] {
+			if resolved.Err != nil {
+				return "", nil, resolved.Err
+			}
+			value, present = resolved.Value, resolved.Present
+		}
+		if value != after || !present && after != "" {
+			return current, nil, nil
+		}
+	}
+	for key := range delta.BeforePathTokens {
+		if _, present := delta.AfterPathTokens[key]; !present {
+			return current, nil, nil
+		}
+	}
+	plan := func(changes map[string]string, before bool) ([]persistence.PublicationNamespaceNode, error) {
+		tokens := make(map[string]string, len(first.TemplateTokens)+len(changes))
+		for key, value := range first.TemplateTokens {
+			tokens[key] = value
+		}
+		for _, key := range []string{
+			"ALBUM_PRIMARY_ARTIST", "ALBUM_PRIMARY_ARTIST_ID", "ALBUM_PRIMARY_ARTIST_MBID", "ALBUM_PRIMARY_ARTIST_MBID_PART",
+			"TRACK_PRIMARY_ARTIST", "TRACK_PRIMARY_ARTIST_ID", "TRACK_PRIMARY_ARTIST_MBID", "TRACK_PRIMARY_ARTIST_MBID_PART",
+		} {
+			resolved, handled := firstPublicationPrimaryArtistToken(first, key)
+			if handled && resolved.Err != nil {
+				return nil, resolved.Err
+			}
+			if handled && resolved.Present {
+				tokens[key] = resolved.Value
+			} else if handled {
+				delete(tokens, key)
+			}
+		}
+		for key, value := range changes {
+			tokens[key] = value
+		}
+		components, err := publication.RenderPathFromTokens(template, extension, tokens)
+		if err != nil {
+			return nil, err
+		}
+		copyContext := *first
+		copyContext.TemplateTokens = tokens
+		candidates, err := firstPublicationNamespaceCandidates(&copyContext, template, components, snapshot.ReleaseID, snapshot.PositionID)
+		if err != nil {
+			return nil, err
+		}
+		if before || strings.Join(components, "/") == current {
+			return planCurrentComparisonNamespace(ctx, root, snapshot.PositionID, candidates, first.NamespaceClaims, current, &claim)
+		}
+		// Do not let first-publication planning reuse an older same-position
+		// filename: a refresh moves only to the newly rendered target (or its
+		// normal collision suffix). The existing claims still occupy their names.
+		claims := append([]persistence.PublicationNamespaceClaim(nil), first.NamespaceClaims...)
+		otherOwner := uuid.New()
+		for otherOwner == snapshot.PositionID {
+			otherOwner = uuid.New()
+		}
+		for i := range claims {
+			if claims[i].NodeKind == "file" && claims[i].OwnerPositionID != nil && *claims[i].OwnerPositionID == snapshot.PositionID {
+				claims[i].OwnerPositionID = &otherOwner
+			}
+		}
+		return planFirstPublicationNamespace(ctx, root, snapshot.PositionID, candidates, claims)
+	}
+	before, err := plan(delta.BeforePathTokens, true)
+	if err != nil {
+		return "", nil, err
+	}
+	if reconciliationNamespaceFile(before) != current {
+		return current, nil, nil
+	}
+	after, err := plan(delta.AfterPathTokens, false)
+	if err != nil {
+		return "", nil, err
+	}
+	target := reconciliationNamespaceFile(after)
+	if target == "" {
+		return "", nil, persistence.ErrPublicationAdmissionConflict
+	}
+	return target, after, nil
+}
+
+func reconciliationNamespaceFile(nodes []persistence.PublicationNamespaceNode) string {
+	var result string
+	for _, node := range nodes {
+		if node.NodeKind == "file" {
+			if result != "" {
+				return ""
+			}
+			result = node.RelativePath
+		}
+	}
+	return result
+}
+
+// reconciliationProviderPatch limits the live projection to fields changed by
+// this delivery. Omission is not a request to delete a tag. A newer live
+// authority must not be overwritten by the older delivery either.
+func reconciliationProviderPatch(
+	delta *persistence.PublicationMusicBrainzDelta,
+	live, current map[string][]string,
+	protected []string,
+) (map[string][]string, map[string][]string, error) {
+	if delta == nil {
+		return nil, nil, fmt.Errorf("provider reconciliation delta is missing")
+	}
+	patch := make(map[string][]string)
+	protectedSet := make(map[string]bool, len(protected))
+	for _, key := range protected {
+		protectedSet[key] = true
+	}
+	for key, after := range delta.AfterTags {
+		before, existed := delta.BeforeTags[key]
+		if existed && reflect.DeepEqual(before, after) {
+			continue
+		}
+		liveValue, present := live[key]
+		if !present || !reflect.DeepEqual(liveValue, after) {
+			continue
+		}
+		if len(current[key]) == 0 && len(after) == 0 {
+			continue
+		}
+		if protectedSet[key] || protectedSet["MUSICBRAINZ_PERFORMERID"] &&
+			(strings.HasPrefix(key, "PERFORMER:") || strings.HasPrefix(key, "MUSICBRAINZ_PERFORMERID:")) {
+			continue
+		}
+		patch[key] = append([]string{}, liveValue...)
+	}
+	desired, err := publication.ApplyProviderTagPatch(current, patch, protected)
+	if err != nil {
+		return nil, nil, err
+	}
+	return patch, desired, nil
+}

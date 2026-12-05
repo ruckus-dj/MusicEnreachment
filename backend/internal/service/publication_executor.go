@@ -235,6 +235,9 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 		return executor.installFirstPublicationCandidate(ctx, attempt, input, guard, root)
 	}
+	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
+		return errors.New("provider-tag refresh requires a prepared publication candidate")
+	}
 	var matchingMove *persistence.MatchingRecheckPublicationMoveInput
 	if reader, ok := executor.repository.(interface {
 		ReadMatchingRecheckPublicationMoveInput(context.Context, persistence.PublicationDeliveryGuard) (*persistence.MatchingRecheckPublicationMoveInput, error)

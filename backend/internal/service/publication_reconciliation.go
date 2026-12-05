@@ -55,6 +55,23 @@ func (service *LibraryPublications) ReconcilePublication(ctx context.Context, gu
 		return nil
 	}
 	if facts.HasCurrentPublication {
+		if reader, ok := service.repository.(interface {
+			ReadPublicationMusicBrainzDelta(context.Context, persistence.PublicationReconciliationDeliveryGuard) (*persistence.PublicationMusicBrainzDelta, error)
+		}); ok {
+			delta, err := reader.ReadPublicationMusicBrainzDelta(ctx, guard)
+			if err != nil {
+				return fmt.Errorf("read publication reconciliation provider delta: %w", err)
+			}
+			if delta != nil {
+				admitted, err := service.reconcileProviderDelta(ctx, facts.ReleaseID, guard, delta)
+				if err != nil {
+					return err
+				}
+				if admitted {
+					return nil
+				}
+			}
+		}
 		return service.reconcileCurrentPublication(ctx, repository, facts.ReleaseID, guard)
 	}
 

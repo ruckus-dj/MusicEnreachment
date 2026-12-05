@@ -225,6 +225,9 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return fmt.Errorf("commit publication prepared candidate: lock source mutations: %w", err)
 		}
+		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
+			return err
+		}
 		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "commit publication prepared candidate")
 		if err != nil || !live {
 			return err
@@ -256,6 +259,13 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 			candidate.Result.Observation.QualityPolicyVersion != input.QualityPolicyVersion {
 			return fmt.Errorf("commit publication prepared candidate: candidate observation does not match the frozen namespace or policy: %w", ErrPublicationAdmissionConflict)
 		}
+		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil &&
+			(target.RelativePath != input.ProviderTags.Refresh.TargetRelativePath ||
+				candidate.Result.PreservedAudioSHA256 != input.ProviderTags.AudioPayloadSHA256 ||
+				candidate.Result.InitialLyrics != nil || candidate.Result.CoverEmbedding != nil ||
+				candidate.Result.SourceRepublishOptionalResult != nil || candidate.Result.ObsoleteOutputCleanup != nil || candidate.Result.ObsoleteOutputAbsent != nil) {
+			return fmt.Errorf("commit publication prepared candidate: invalid provider refresh evidence: %w", ErrPublicationAdmissionConflict)
+		}
 		current, err := checkPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
 		if err != nil {
 			return err
@@ -263,17 +273,29 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		if !current {
 			return nil
 		}
-		hold := new(PublicationSourceHold)
-		holdErr := tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx)
-		if errors.Is(holdErr, sql.ErrNoRows) {
-			return nil
+		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
+			var publication TrackPublication
+			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
+				return err
+			}
+			if !providerTagResultCurrent(publication, candidate.Result.Observation, input) {
+				return fmt.Errorf("commit publication prepared candidate: provider refresh changed preserved content: %w", ErrPublicationAdmissionConflict)
+			}
 		}
-		if holdErr != nil {
-			return fmt.Errorf("commit publication prepared candidate: lock source hold: %w", holdErr)
-		}
-		if hold.ApplicationAttempt != guard.ApplicationAttempt || hold.RiverJobID != guard.RiverJobID ||
-			hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio) {
-			return nil
+		var hold *PublicationSourceHold
+		if input.Audio != nil {
+			hold = new(PublicationSourceHold)
+			holdErr := tx.NewSelect().Model(hold).Where("operation_id=?", guard.OperationID).For("UPDATE").Scan(ctx)
+			if errors.Is(holdErr, sql.ErrNoRows) {
+				return nil
+			}
+			if holdErr != nil {
+				return fmt.Errorf("commit publication prepared candidate: lock source hold: %w", holdErr)
+			}
+			if hold.ApplicationAttempt != guard.ApplicationAttempt || hold.RiverJobID != guard.RiverJobID ||
+				hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio) {
+				return nil
+			}
 		}
 		inserted, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: guard.OperationID}, nil)
 		if err != nil {
@@ -317,9 +339,11 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		if affected, err := frozen.RowsAffected(); err != nil || affected != 1 {
 			return fmt.Errorf("commit publication prepared candidate: store prepared candidate: rows=%d err=%v", affected, err)
 		}
-		hold.RiverJobID = inserted.Job.ID
-		if _, err := tx.NewInsert().Model(hold).Exec(ctx); err != nil {
-			return fmt.Errorf("commit publication prepared candidate: transfer source hold identity: %w", err)
+		if hold != nil {
+			hold.RiverJobID = inserted.Job.ID
+			if _, err := tx.NewInsert().Model(hold).Exec(ctx); err != nil {
+				return fmt.Errorf("commit publication prepared candidate: transfer source hold identity: %w", err)
+			}
 		}
 		changed = true
 		return nil
@@ -410,6 +434,8 @@ func publicationFirstAudioCandidateInput(attempt *TrackPublicationAttempt, input
 
 func publicationPreparedCandidateInput(attempt *TrackPublicationAttempt, input PublicationInputs) bool {
 	return publicationFirstAudioCandidateInput(attempt, input) ||
+		attempt != nil && attempt.ExpectedGeneration != nil && attempt.IntentKind == "rewrite" &&
+			validProviderTagRewrite(input) && input.ProviderTags.Refresh != nil && *attempt.ExpectedGeneration == input.ProviderTags.Current.Generation ||
 		attempt != nil && attempt.ExpectedGeneration != nil && attempt.IntentKind == "audio" &&
 			validAudioUpgradeExecution(input) && *attempt.ExpectedGeneration == input.AudioUpgrade.Current.Generation
 }
@@ -424,6 +450,40 @@ func validateUpgradeCandidateResult(input PublicationInputs, result PublicationR
 }
 
 func checkPreparedPublicationCandidateCurrentTx(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, input PublicationInputs) (bool, error) {
+	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
+		if !publicationPreparedCandidateInput(attempt, input) {
+			return false, nil
+		}
+		var current TrackPublication
+		if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		if !providerTagCurrent(current, input, attempt.Epoch) {
+			return false, nil
+		}
+		var oldClaim PublicationNamespaceClaim
+		if err := tx.NewSelect().Model(&oldClaim).Where("epoch=? AND relative_path=? AND node_kind='file' AND owner_position_id=?", current.Epoch, current.RelativePath, current.PositionID).For("UPDATE").Scan(ctx); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		var oldReservation PublicationNamespaceReservation
+		if err := tx.NewSelect().Model(&oldReservation).Where("namespace_claim_id=? AND position_id=? AND generation=?", oldClaim.ID, current.PositionID, current.Generation).For("UPDATE").Scan(ctx); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, err
+		}
+		err := validatePublicationRewriteNamespace(ctx, tx, attempt, input.ProviderTags.Refresh.TargetRelativePath)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return err == nil, err
+	}
 	if input.AudioUpgrade == nil {
 		return checkFirstPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
 	}
@@ -671,7 +731,7 @@ func validatePublicationPreparedCandidateForCommit(
 		return err
 	}
 	if !publicationPreparedCandidateInput(attempt, input) {
-		return errors.New("prepared candidate attempt is not eligible audio")
+		return errors.New("prepared candidate attempt is not eligible")
 	}
 	if err := validateUpgradeCandidateResult(input, candidate.Result); err != nil {
 		return err
@@ -687,6 +747,9 @@ func validatePublicationPreparedCandidateForCommit(
 		candidate.Result.Observation.QualityPolicyVersion != input.QualityPolicyVersion {
 		return fmt.Errorf("prepared candidate observation does not match the frozen namespace or policy: %w", ErrPublicationAdmissionConflict)
 	}
+	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil && target.RelativePath != input.ProviderTags.Refresh.TargetRelativePath {
+		return fmt.Errorf("prepared candidate target differs from provider refresh: %w", ErrPublicationAdmissionConflict)
+	}
 	if !samePreparedResultForInput(input, candidate.Result, result) {
 		return fmt.Errorf("installed result does not match the prepared candidate receipt: %w", ErrPublicationAdmissionConflict)
 	}
@@ -694,7 +757,7 @@ func validatePublicationPreparedCandidateForCommit(
 }
 
 func samePreparedResultForInput(input PublicationInputs, prepared, actual PublicationResult) bool {
-	if input.AudioUpgrade != nil {
+	if input.AudioUpgrade != nil || input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 		actual.ObsoleteOutputCleanup = nil
 		actual.ObsoleteOutputAbsent = nil
 	}

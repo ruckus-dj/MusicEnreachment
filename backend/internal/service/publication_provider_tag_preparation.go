@@ -75,11 +75,13 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 	if err := copyCurrentPublication(privateCurrent, outputPath); err != nil {
 		return PublicationSimplePreparationResult{}, err
 	}
-	if _, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(input.DesiredTags), nil); err != nil {
-		return PublicationSimplePreparationResult{}, fmt.Errorf("write provider-tag candidate metadata: %w", err)
-	}
-	if err := metadata.RestoreArtworkSnapshot(ctx, outputPath, artwork); err != nil {
-		return PublicationSimplePreparationResult{}, fmt.Errorf("restore provider-tag candidate artwork: %w", err)
+	if input.ProviderTags.Refresh == nil || !equalTags(before.Tags, input.DesiredTags) {
+		if _, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(input.DesiredTags), nil); err != nil {
+			return PublicationSimplePreparationResult{}, fmt.Errorf("write provider-tag candidate metadata: %w", err)
+		}
+		if err := metadata.RestoreArtworkSnapshot(ctx, outputPath, artwork); err != nil {
+			return PublicationSimplePreparationResult{}, fmt.Errorf("restore provider-tag candidate artwork: %w", err)
+		}
 	}
 	after, err := preparation.MetadataReader.Read(ctx, outputPath, request)
 	if err != nil {

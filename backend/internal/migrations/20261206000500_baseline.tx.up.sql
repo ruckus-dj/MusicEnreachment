@@ -5873,6 +5873,10 @@ CREATE TABLE public.publication_reconciliation_dirty_scope (
     position_id uuid NOT NULL,
     scope text NOT NULL,
     generation bigint NOT NULL,
+    provider_delta jsonb,
+    CONSTRAINT publication_reconciliation_musicbrainz_delta_check CHECK (
+        provider_delta IS NULL OR (scope = 'musicbrainz_metadata' AND jsonb_typeof(provider_delta) = 'object')
+    ),
     CONSTRAINT publication_reconciliation_dirty_scope_generation_check CHECK ((generation > 0)),
     CONSTRAINT publication_reconciliation_dirty_scope_scope_check CHECK ((scope <> ''::text))
 );

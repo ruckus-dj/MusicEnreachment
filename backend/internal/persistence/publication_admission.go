@@ -218,11 +218,17 @@ func (repository *SetupManagerRepository) admitPreparedPublication(ctx context.C
 		if err != nil || request.reconciliationGuard == nil {
 			return err
 		}
+		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
+			guard := *request.reconciliationGuard
+			if err := validateMusicBrainzDeltaAdmissionTx(ctx, tx, guard, input); err != nil {
+				return err
+			}
+		}
 		if err := recordScanPipelinePublication(ctx, tx, request.reconciliationGuard.OperationID, admittedOperationID); err != nil {
 			return err
 		}
 		if request.validatedAudioUpgrade || request.validatedProviderTags {
-			if err := repository.continuePublicationAudioReconciliationWith(ctx, tx, *request.reconciliationGuard); err != nil {
+			if err := repository.continuePublicationReconciliationWith(ctx, tx, *request.reconciliationGuard); err != nil {
 				return fmt.Errorf("admit publication: continue current-publication reconciliation: %w", err)
 			}
 		}
@@ -241,12 +247,10 @@ func (repository *SetupManagerRepository) admitPreparedPublication(ctx context.C
 	return admittedOperationID, nil
 }
 
-// continuePublicationAudioReconciliationWith preserves the evaluated obligation
-// for every dirty scope observed by an audio-only or provider-only admission.
-// Neither admission alone proves every current-publication branch is complete.
-// The scopes are
-// restamped into a successor generation before acknowledging this delivery.
-func (repository *SetupManagerRepository) continuePublicationAudioReconciliationWith(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard) error {
+// continuePublicationReconciliationWith restamps observed work into a successor
+// before acknowledging this delivery. Admission is not installation: the
+// metadata delta must remain until a successor can compare it against CURRENT.
+func (repository *SetupManagerRepository) continuePublicationReconciliationWith(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard) error {
 	event, err := repository.lockPublicationReconciliationDelivery(ctx, tx, guard)
 	if err != nil {
 		return err
@@ -256,7 +260,8 @@ func (repository *SetupManagerRepository) continuePublicationAudioReconciliation
 	}
 	var scopes []string
 	if err := tx.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope
-		WHERE output_epoch=? AND position_id=? AND generation<=? ORDER BY scope`, guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Scan(ctx, &scopes); err != nil {
+		WHERE output_epoch=? AND position_id=? AND generation<=? ORDER BY scope`,
+		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Scan(ctx, &scopes); err != nil {
 		return fmt.Errorf("read observed dirty scopes: %w", err)
 	}
 	if len(scopes) == 0 {
@@ -286,6 +291,11 @@ func (request *PublicationAdmission) prepareProviderTagAdmission(client RiverIns
 	input, err := DecodePublicationInputs(request.FrozenInputs)
 	if err != nil || input.Version != PublicationProviderTagInputsVersion || input.ProviderTags == nil || request.IntentKind != "rewrite" || request.Source != nil || !request.ToolsReadRequired || len(request.Tools) != 2 {
 		return PublicationInputs{}, fmt.Errorf("admit provider tag publication: invalid frozen request: %w", ErrPublicationAdmissionConflict)
+	}
+	if refresh := input.ProviderTags.Refresh; refresh != nil {
+		if request.reconciliationGuard == nil || !matchesMusicBrainzRefreshDestination(request.NamespaceManifest, refresh.TargetRelativePath) {
+			return PublicationInputs{}, fmt.Errorf("admit provider tag publication: refresh requires its guarded destination: %w", ErrPublicationAdmissionConflict)
+		}
 	}
 	request.validatedProviderTags = true
 	return request.prepareAdmission(client)
@@ -370,6 +380,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 			return uuid.Nil, fmt.Errorf("admit provider tag publication: missing current identity: %w", ErrPublicationAdmissionConflict)
 		}
 		if err := validatePublicationProviderTagAuthorityTx(ctx, tx, request.ExpectedReleaseID, request.PositionID, input); err != nil {
+			return uuid.Nil, err
+		}
+		if err := validateMusicBrainzRefreshPathTemplateTx(ctx, tx, input); err != nil {
 			return uuid.Nil, err
 		}
 	}

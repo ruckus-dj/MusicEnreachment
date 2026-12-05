@@ -108,3 +108,39 @@ func TestPublicationProviderTagInputsCloneDetachesNestedWitness(t *testing.T) {
 		t.Fatal("provider tag clone shares mutable authority data")
 	}
 }
+
+func TestPublicationProviderTagRefreshPathOnly(t *testing.T) {
+	input := publicationProviderTagFixture(t)
+	input.ProviderTags.Refresh = &PublicationProviderTagRefresh{
+		TargetRelativePath: "other/track.mka",
+		DeltaDigest:        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		PathTemplate:       "{artist}/{title}",
+	}
+	input.ProviderTags.Patch = map[string][]string{}
+	input.DesiredTags = cloneProviderTagMap(input.ProviderTags.Current.Tags)
+	if err := input.Validate(); err != nil {
+		t.Fatalf("path-only refresh rejected: %v", err)
+	}
+	generation := input.ProviderTags.Current.Generation
+	attempt := &TrackPublicationAttempt{IntentKind: "rewrite", ExpectedGeneration: &generation}
+	if !publicationPreparedCandidateInput(attempt, input) || !publicationUsesPreparationQueue(input, &generation, false) {
+		t.Fatal("refresh must use prepared candidate handoff")
+	}
+	clone := input.Clone()
+	clone.ProviderTags.Refresh.TargetRelativePath = input.ProviderTags.Current.RelativePath
+	if err := clone.Validate(); err == nil {
+		t.Fatal("same-path no-op accepted")
+	}
+	if input.ProviderTags.Refresh.TargetRelativePath != "other/track.mka" {
+		t.Fatal("refresh clone shares marker")
+	}
+	clone.ProviderTags.Refresh.TargetRelativePath = "other/track.mka"
+	clone.ProviderTags.Refresh.PathTemplate = ""
+	if err := clone.Validate(); err == nil {
+		t.Fatal("changed path without template accepted")
+	}
+	clone.ProviderTags.Refresh.TargetRelativePath = "../escape"
+	if err := clone.Validate(); err == nil {
+		t.Fatal("invalid destination accepted")
+	}
+}

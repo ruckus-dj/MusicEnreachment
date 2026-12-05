@@ -132,6 +132,21 @@ func TestPrepareProviderTagsPreservesCurrentAssetsAndAcceptsInstalledRetry(t *te
 	if unchanged, err := os.ReadFile(current); err != nil || !reflect.DeepEqual(unchanged, original) {
 		t.Fatalf("provider preparation changed CURRENT input: %v", err)
 	}
+	pathOnly := input.Clone()
+	pathOnly.ProviderTags.Refresh = &persistence.PublicationProviderTagRefresh{
+		TargetRelativePath: "renamed.flac",
+		DeltaDigest:        strings.Repeat("a", 64),
+		PathTemplate:       "renamed",
+	}
+	pathOnly.ProviderTags.Patch = map[string][]string{}
+	pathOnly.DesiredTags = cloneTagMap(capture.Tags)
+	_, pathOnlyOutput, err := prepare(pathOnly, current)
+	if err != nil {
+		t.Fatalf("prepare path-only provider refresh: %v", err)
+	}
+	if copied, err := os.ReadFile(pathOnlyOutput); err != nil || !reflect.DeepEqual(copied, original) {
+		t.Fatalf("path-only refresh must preserve the exact CURRENT bytes: %v", err)
+	}
 	changed := input.Clone()
 	changed.ProviderTags.Current.ArtworkInventory[1].Description = "unauthorized change"
 	if _, _, err := prepare(changed, current); err == nil {

@@ -155,7 +155,18 @@ func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurre
 	var audioRequired bool
 	var audioWitness string
 	var audioErr error
-	if err := tx.NewSelect().Model(&authority).Where("position_id=?", guard.PositionID).For("UPDATE").Scan(ctx); err != nil {
+	var hasIndependentWork bool
+	if err := tx.NewRaw(`SELECT COALESCE(bool_or(scope NOT IN (?,?)),false)
+		FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND generation<=?`,
+		musicbrainzMetadataReconciliationScope, providerRefreshReconciliationScope,
+		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Scan(ctx, &hasIndependentWork); err != nil {
+		return PublicationReconciliationDecision{}, err
+	}
+	if !hasIndependentWork {
+		// A canonical metadata change alone grants no permission to pick
+		// new audio, even if a better source is already in the library.
+		audioWitness = musicbrainzMetadataReconciliationScope
+	} else if err := tx.NewSelect().Model(&authority).Where("position_id=?", guard.PositionID).For("UPDATE").Scan(ctx); err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			return PublicationReconciliationDecision{}, err
 		}
@@ -167,8 +178,6 @@ func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurre
 	if audioRequired {
 		action = AudioUpgradeRequired
 	}
-	// A required audio upgrade remains independently actionable. Metadata-only
-	// provider changes are deliberately not an automatic CURRENT rewrite.
 	if action == AllNoop && audioErr != nil {
 		return PublicationReconciliationDecision{}, audioErr
 	}

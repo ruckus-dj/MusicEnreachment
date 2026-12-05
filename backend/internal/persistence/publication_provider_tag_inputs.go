@@ -14,15 +14,26 @@ import (
 // PublicationProviderTagInput freezes provider authority for a source-free
 // CURRENT metadata rewrite.
 type PublicationProviderTagInput struct {
-	Current               PublicationCurrentWitness `json:"current"`
-	AudioPayloadSHA256    string                    `json:"audio_payload_sha256"`
-	ProviderSourceID      uuid.UUID                 `json:"provider_source_id"`
-	Endpoint              string                    `json:"endpoint"`
-	ConfigurationIdentity string                    `json:"configuration_identity"`
-	AuthorityRevision     string                    `json:"authority_revision"`
-	Patch                 map[string][]string       `json:"patch"`
-	Notices               []string                  `json:"notices,omitempty"`
-	ProtectedKeys         []string                  `json:"protected_keys"`
+	Current               PublicationCurrentWitness      `json:"current"`
+	Refresh               *PublicationProviderTagRefresh `json:"refresh,omitempty"`
+	AudioPayloadSHA256    string                         `json:"audio_payload_sha256"`
+	ProviderSourceID      uuid.UUID                      `json:"provider_source_id"`
+	Endpoint              string                         `json:"endpoint"`
+	ConfigurationIdentity string                         `json:"configuration_identity"`
+	AuthorityRevision     string                         `json:"authority_revision"`
+	Patch                 map[string][]string            `json:"patch"`
+	Notices               []string                       `json:"notices,omitempty"`
+	ProtectedKeys         []string                       `json:"protected_keys"`
+}
+
+// PublicationProviderTagRefresh identifies a reconciliation-driven rewrite.
+type PublicationProviderTagRefresh struct {
+	ReleaseKey         string            `json:"release_key,omitempty"`
+	TrackKey           string            `json:"track_key,omitempty"`
+	AfterPathTokens    map[string]string `json:"after_path_tokens,omitempty"`
+	TargetRelativePath string            `json:"target_relative_path"`
+	DeltaDigest        string            `json:"delta_digest"`
+	PathTemplate       string            `json:"path_template,omitempty"`
 }
 
 func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInput, desiredTags map[string][]string) error {
@@ -49,7 +60,13 @@ func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInpu
 	if !validSHA256(input.AuthorityRevision) {
 		return errors.New("provider authority revision must be a lowercase SHA-256 digest")
 	}
-	if len(input.Patch) == 0 || input.ProtectedKeys == nil {
+	if input.Refresh != nil && (!frozenPublicationRelativePath(input.Refresh.TargetRelativePath) || !validSHA256(input.Refresh.DeltaDigest)) {
+		return errors.New("provider refresh requires a portable target path and canonical delta digest")
+	}
+	if input.Refresh != nil && input.Refresh.TargetRelativePath != input.Current.RelativePath && strings.TrimSpace(input.Refresh.PathTemplate) == "" {
+		return errors.New("provider refresh changing path requires a path template")
+	}
+	if input.ProtectedKeys == nil || len(input.Patch) == 0 && (input.Refresh == nil || input.Refresh.TargetRelativePath == input.Current.RelativePath) {
 		return errors.New("provider patch must be non-empty and protected keys must be explicitly frozen")
 	}
 	for key, values := range input.Patch {
@@ -66,7 +83,7 @@ func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInpu
 	if err != nil {
 		return fmt.Errorf("invalid provider tag patch: %w", err)
 	}
-	if reflect.DeepEqual(desired, input.Current.Tags) {
+	if reflect.DeepEqual(desired, input.Current.Tags) && (input.Refresh == nil || input.Refresh.TargetRelativePath == input.Current.RelativePath) {
 		return errors.New("provider tag patch must change current tags")
 	}
 	if !reflect.DeepEqual(desired, desiredTags) {
