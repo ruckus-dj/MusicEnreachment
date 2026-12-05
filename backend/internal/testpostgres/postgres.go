@@ -271,6 +271,8 @@ func adminDatabase(t *testing.T) *bun.DB {
 			config := postgres.DefaultConfig().Version(postgres.V18).Port(0).StartParameters(map[string]string{
 				"fsync": "off", "full_page_writes": "off", "synchronous_commit": "off",
 				"wal_level": "minimal", "max_wal_senders": "0",
+				// Parallel fixtures can each hold locks for the entire baseline.
+				"max_locks_per_transaction": "512",
 			})
 			config = config.Hooks(postgres.Hooks{Ready: []postgres.Hook{
 				func(_ context.Context, info postgres.InstanceInfo) (func(context.Context) error, error) {

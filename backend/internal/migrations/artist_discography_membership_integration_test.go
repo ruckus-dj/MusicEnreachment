@@ -10,26 +10,16 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
-	"github.com/uptrace/bun/migrate"
 )
 
 func TestArtistDiscographyMembershipMigrationPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.Open(t)
-	prior := migrate.NewMigrations()
-	for _, migration := range loadMigrations(t).Sorted() {
-		if migration.Name < artistDiscographyMembershipMigration {
-			prior.Add(migration)
-		}
-	}
-	migrator := migrate.NewMigrator(db, prior, migrate.WithMarkAppliedOnSuccess(true))
-	if err := migrator.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := migrator.Migrate(ctx); err != nil {
+	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	provider, source, artist := uuid.New(), uuid.New(), uuid.New()
@@ -39,9 +29,6 @@ func TestArtistDiscographyMembershipMigrationPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider_source
 		(id, provider_id, namespace, endpoint, configuration_identity) VALUES (?, ?, 'musicbrainz', 'https://example.test', 'config')`,
 		source, provider); err != nil {
-		t.Fatal(err)
-	}
-	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography
@@ -108,9 +95,6 @@ func TestArtistDiscographyMembershipMigrationPostgreSQL(t *testing.T) {
 		t.Fatalf("revision update notification: %v", err)
 	}
 
-	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard artist discography membership") {
-		t.Fatalf("rollback with membership = %v", err)
-	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM provider_artist_discography WHERE artist_mbid=?`, artist); err != nil {
 		t.Fatal(err)
 	}
@@ -118,12 +102,6 @@ func TestArtistDiscographyMembershipMigrationPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography_lease
 		(provider_source_id, configuration_identity, artist_mbid, token, owner_kind, owner_id, expires_at)
 		VALUES (?, 'config', ?, ?, 'inline', ?, now())`, source, artist, uuid.New(), owner); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard artist discography lease") {
-		t.Fatalf("rollback with lease = %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM provider_artist_discography_lease`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO artist_discography_checkpoint
@@ -137,67 +115,15 @@ func TestArtistDiscographyMembershipMigrationPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE artist_discography_checkpoint SET release_hints='[{}]' WHERE owner_id=?`, owner); err == nil {
 		t.Fatal("mismatched checkpoint hints accepted")
 	}
-	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "cannot discard artist discography continuation") {
-		t.Fatalf("rollback with checkpoint = %v", err)
-	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM artist_discography_checkpoint`); err != nil {
-		t.Fatal(err)
-	}
-	group, err := migrations.RollbackLastGroup(ctx, db)
-	if err != nil {
-		t.Fatalf("rollback empty membership migration: %v", err)
-	}
-	assertMigrationGroup(t, group, []string{artistDiscographyMembershipMigration, artistLookupOperationMigration, matchingCanonicalDependenciesMigration, musicBrainzEnrichmentMigration, musicBrainzTTLCooldownMigration}, "rolled back membership")
-}
-
-func TestArtistDiscographyMembershipMigrationRejectsExistingIncompleteRows(t *testing.T) {
-	for _, kind := range []string{"membership", "checkpoint"} {
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			ctx := t.Context()
-			db := testpostgres.Open(t)
-			prior := migrate.NewMigrations()
-			for _, migration := range loadMigrations(t).Sorted() {
-				if migration.Name < artistDiscographyMembershipMigration {
-					prior.Add(migration)
+	for _, table := range []string{"provider_artist_discography_lease", "artist_discography_checkpoint"} {
+		for _, kind := range []string{"album", "unknown"} {
+			t.Run(table+"/"+kind, func(t *testing.T) {
+				_, err := db.ExecContext(ctx, `UPDATE `+table+` SET owner_kind=?`, kind)
+				pgerr, ok := err.(*pgconn.PgError)
+				if !ok || pgerr.Code != "23514" {
+					t.Fatalf("invalid owner kind %q in %s: expected check violation, got %v", kind, table, err)
 				}
-			}
-			migrator := migrate.NewMigrator(db, prior, migrate.WithMarkAppliedOnSuccess(true))
-			if err := migrator.Init(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := migrator.Migrate(ctx); err != nil {
-				t.Fatal(err)
-			}
-			provider, source, artist := uuid.New(), uuid.New(), uuid.New()
-			if _, err := db.ExecContext(ctx, `INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity) VALUES (?,?,'musicbrainz','https://example.test','config')`, source, provider); err != nil {
-				t.Fatal(err)
-			}
-			if kind == "membership" {
-				_, err := db.ExecContext(ctx, `INSERT INTO provider_artist_discography(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at) VALUES (?,?,'config',?,0,now())`, source, provider, artist)
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				_, err := db.ExecContext(ctx, `INSERT INTO artist_discography_checkpoint(owner_kind,owner_id,provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys) VALUES ('operation',?,?,'config',?,0,0,'[]')`, uuid.New(), source, artist)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := migrations.Apply(ctx, db); err == nil {
-				t.Fatal("migration accepted incomplete existing row")
-			}
-			table := "provider_artist_discography"
-			if kind == "checkpoint" {
-				table = "artist_discography_checkpoint"
-			}
-			var count int
-			if err := db.NewRaw(`SELECT count(*) FROM `+table).Scan(ctx, &count); err != nil || count != 1 {
-				t.Fatalf("existing row after rejected migration: count=%d error=%v", count, err)
-			}
-		})
+			})
+		}
 	}
 }

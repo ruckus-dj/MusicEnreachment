@@ -49,8 +49,8 @@ func TestEmbeddedMigrationInventoryHasUniquePrefixesAndUpDownPairs(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pairs) == 0 {
-		t.Fatal("no embedded migrations found")
+	if len(pairs) != 1 || pairs["20261205140000"] == nil || pairs["20261205140000"].stem != "baseline" {
+		t.Fatalf("embedded migrations = %#v; want only 20261205140000_baseline", pairs)
 	}
 	for prefix, migration := range pairs {
 		if len(migration.directions) != 2 || migration.directions["up"] == "" || migration.directions["down"] == "" {

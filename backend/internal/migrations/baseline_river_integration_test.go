@@ -5,6 +5,7 @@ package migrations_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,6 +72,25 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 	}
 	if err := migrations.Apply(ctx, database); err != nil {
 		t.Fatalf("reapply current application schema alongside River: %v", err)
+	}
+}
+
+func TestBaselineRollbackRefusesLiveMusicBrainzCatalogJob(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	var jobID int64
+	if err := db.NewRaw(`INSERT INTO river_job(kind,args) VALUES ('musicbrainz_catalog_entity_v1','{}') RETURNING id`).Scan(ctx, &jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "MusicBrainz enrichment while jobs are live") {
+		t.Fatalf("rollback with a live catalog job = %v; want a refusal", err)
+	}
+	assertBaselineHistory(t, db, 1)
+	var state string
+	if err := db.NewRaw(`SELECT state::text FROM river_job WHERE id=?`, jobID).Scan(ctx, &state); err != nil || state != "available" {
+		t.Fatalf("catalog job after refused rollback = %q, %v; want available", state, err)
 	}
 }
 

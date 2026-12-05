@@ -131,8 +131,9 @@ rows to bypass this boundary. For a disposable local test stand,
 `task stand:reset` clears the stand's generated data but preserves
 `test_stand/data/downloads`. Run it only from the checkout that owns the stand;
 the Compose project name is shared across checkouts.
-Baseline rollback refuses populated application tables and never drops River's
-schema/history or unrelated tables. Stop the server before manual rollback.
+Baseline rollback refuses retained application state; regenerable cover
+derivatives alone do not block it. Rollback never drops River's schema/history
+or unrelated tables. Stop the server before manual rollback.
 
 ## Local launch
 

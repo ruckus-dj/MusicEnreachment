@@ -1,1 +1,0 @@
-CREATE INDEX incoming_group_member_location_location_idx ON incoming_group_member_location (location_id, group_id);
