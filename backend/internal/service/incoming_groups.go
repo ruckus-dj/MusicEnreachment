@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path"
 	"slices"
 	"sort"
 	"time"
@@ -118,7 +117,7 @@ func (groups *IncomingGroups) Count(ctx context.Context) (int, error) {
 }
 
 func buildIncomingSnapshot(epoch int64, captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) (IncomingGroupingSnapshot, error) {
-	view, err := incomingFilesFromCaptures(captures)
+	view, err := incomingGroupingCaptureView(captures, persisted)
 	if err != nil {
 		return IncomingGroupingSnapshot{}, err
 	}
@@ -131,9 +130,8 @@ func buildIncomingSnapshot(epoch int64, captures []persistence.IncomingGroupingC
 	return IncomingGroupingSnapshot{Epoch: epoch, Groups: groups, Files: files}, nil
 }
 
-// Refresh recomputes automatic groups from persisted current inventory and
-// analysis. Manual membership is retained only for files with a surviving exact
-// location/stat identity; new files stay in automatic groups.
+// Refresh keeps committed memberships with surviving inventory identities and
+// groups only newly ready, unassigned files.
 func (groups *IncomingGroups) Refresh(ctx context.Context) error {
 	if groups == nil || groups.store == nil {
 		return fmt.Errorf("incoming grouping store is unavailable")
@@ -146,7 +144,7 @@ func (groups *IncomingGroups) Refresh(ctx context.Context) error {
 }
 
 func computeIncomingGroups(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
-	view, err := incomingFilesFromCaptures(captures)
+	view, err := incomingGroupingCaptureView(captures, persisted)
 	if err != nil {
 		return nil, err
 	}
@@ -214,14 +212,15 @@ func (groups *IncomingGroups) Confirm(ctx context.Context, epoch int64, draft In
 		return fmt.Errorf("incoming grouping store is unavailable")
 	}
 	err := groups.store.Confirm(ctx, epoch, func(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
-		view, err := incomingFilesFromCaptures(captures)
+		view, err := incomingGroupingCaptureView(captures, persisted)
 		if err != nil {
 			return nil, err
 		}
-		current, err := reconcileActiveIncomingGroups(view, persisted)
+		raw, err := reconcileIncomingGroups(view, persisted)
 		if err != nil {
 			return nil, err
 		}
+		current := projectActiveIncomingGroups(raw, view.Dormant)
 		visible := visibleIncomingGroups(current)
 		actualBase, err := IncomingGroupsRevision(visible)
 		if err != nil {
@@ -245,7 +244,7 @@ func (groups *IncomingGroups) Confirm(ctx context.Context, epoch int64, draft In
 			return nil, err
 		}
 		confirmed = retainUnreadyMembers(current, confirmed)
-		confirmed = retainDormantMembers(persisted, view, confirmed)
+		confirmed = retainDormantMembers(raw, view.Dormant, confirmed)
 		return persistableIncomingGroups(confirmed, view.Locations, view.Files)
 	})
 	if err != nil {
@@ -260,14 +259,15 @@ func (groups *IncomingGroups) ConfirmActions(ctx context.Context, epoch int64, b
 		return fmt.Errorf("incoming grouping store is unavailable")
 	}
 	err := groups.store.Confirm(ctx, epoch, func(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
-		view, err := incomingFilesFromCaptures(captures)
+		view, err := incomingGroupingCaptureView(captures, persisted)
 		if err != nil {
 			return nil, err
 		}
-		current, err := reconcileActiveIncomingGroups(view, persisted)
+		raw, err := reconcileIncomingGroups(view, persisted)
 		if err != nil {
 			return nil, err
 		}
+		current := projectActiveIncomingGroups(raw, view.Dormant)
 		visible := visibleIncomingGroups(current)
 		draft, err := ReplayIncomingGroupingActions(visible, baseRevision, actions)
 		if err != nil {
@@ -288,7 +288,7 @@ func (groups *IncomingGroups) ConfirmActions(ctx context.Context, epoch int64, b
 			return nil, err
 		}
 		confirmed = retainUnreadyMembers(current, confirmed)
-		confirmed = retainDormantMembers(persisted, view, confirmed)
+		confirmed = retainDormantMembers(raw, view.Dormant, confirmed)
 		return persistableIncomingGroups(confirmed, view.Locations, view.Files)
 	})
 	if err != nil {
@@ -309,18 +309,100 @@ type incomingCaptureView struct {
 	Dormant map[uuid.UUID]bool
 }
 
-type incomingAnalysisFolder struct {
-	root uuid.UUID
-	dir  string
+func incomingFilesFromCaptures(captures []persistence.IncomingGroupingCapture) (incomingCaptureView, error) {
+	return buildIncomingCaptureView(captures, pendingIncomingFolders(captures))
 }
 
-func incomingFilesFromCaptures(captures []persistence.IncomingGroupingCapture) (incomingCaptureView, error) {
+func pendingIncomingFolders(captures []persistence.IncomingGroupingCapture) map[incomingAnalysisFolder]bool {
+	pending := make(map[incomingAnalysisFolder]bool)
+	for _, capture := range captures {
+		if !capture.RootStale && !capture.NonAudioAnalysisSettled && !incomingCaptureReady(capture) {
+			pending[incomingDirectFolder(capture.RootID, capture.RelativePath)] = true
+		}
+	}
+	return pending
+}
+
+func incomingCaptureReady(capture persistence.IncomingGroupingCapture) bool {
+	return capture.Ready && capture.CaptureAnalysisID != nil
+}
+
+// Scope captures before reading evidence. In particular, a ready duplicate in
+// another folder cannot supply tags or readiness for an existing membership.
+func incomingGroupingCaptureView(
+	captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup,
+) (incomingCaptureView, error) {
+	pending := pendingIncomingFolders(captures)
+	saved := make(map[uuid.UUID][]persistence.IncomingGroupingMemberLocation)
+	for _, group := range persisted {
+		for _, location := range group.Locations {
+			saved[location.VariantID] = append(saved[location.VariantID], location)
+		}
+	}
+
+	// A temporary loss of selected SHA evidence may expose the work's
+	// provisional ID. The canonical anchor can still identify an unready
+	// member, but only when its saved physical witness also survives.
+	scoped := make([]persistence.IncomingGroupingCapture, 0, len(captures))
+	surviving := make(map[uuid.UUID]bool)
+	protected := make([]bool, len(captures))
+	for i, capture := range captures {
+		if capture.RootStale {
+			continue
+		}
+		member := capture.VariantID
+		location := incomingInventoryLocation(capture)
+		exact := hasSurvivingLocation(member, saved[member], []IncomingLocation{location})
+		provisional := capture.VariantID == capture.WorkID || capture.VariantID == capture.LocationID
+		if !exact && provisional && !incomingCaptureReady(capture) && capture.MediaVariantID != nil {
+			member = *capture.MediaVariantID
+			exact = hasSurvivingLocation(member, saved[member], []IncomingLocation{location})
+		}
+		if exact {
+			capture.VariantID = member
+			scoped = append(scoped, capture)
+			surviving[member] = true
+			protected[i] = true
+		}
+	}
+
+	folders := make(map[uuid.UUID]incomingAnalysisFolder)
+	for _, capture := range captures {
+		if surviving[capture.VariantID] || capture.RootStale || !incomingCaptureReady(capture) {
+			continue
+		}
+		folder := incomingDirectFolder(capture.RootID, capture.RelativePath)
+		prior, selected := folders[capture.VariantID]
+		if !selected || (pending[prior] && !pending[folder]) ||
+			(pending[prior] == pending[folder] && folder.less(prior)) {
+			folders[capture.VariantID] = folder
+		}
+	}
+	for i, capture := range captures {
+		if folder, selected := folders[capture.VariantID]; selected && !protected[i] && !capture.RootStale &&
+			folder == incomingDirectFolder(capture.RootID, capture.RelativePath) {
+			scoped = append(scoped, capture)
+		}
+	}
+	return buildIncomingCaptureView(scoped, pending)
+}
+
+func incomingInventoryLocation(capture persistence.IncomingGroupingCapture) IncomingLocation {
+	return IncomingLocation{
+		RootID: capture.RootID, WorkID: capture.WorkID, LocationID: capture.LocationID,
+		ConfiguredPath: capture.ConfiguredPath, InventoryPath: capture.InventoryPath,
+		RelativePath: capture.RelativePath, SizeBytes: capture.SizeBytes, Mtime: normalizedIncomingMtime(capture.Mtime),
+	}
+}
+
+func buildIncomingCaptureView(
+	captures []persistence.IncomingGroupingCapture, pendingFolders map[incomingAnalysisFolder]bool,
+) (incomingCaptureView, error) {
 	filesByID := make(map[uuid.UUID]*IncomingFile)
 	locations := make(map[uuid.UUID][]IncomingLocation)
 	ready := make(map[uuid.UUID]bool)
 	dormant := make(map[uuid.UUID]bool)
-	pendingFolders := make(map[incomingAnalysisFolder]bool)
-	currentFolders := make(map[uuid.UUID][]incomingAnalysisFolder)
+	blocked := make(map[uuid.UUID]bool)
 	for _, capture := range captures {
 		technicalIdentity, err := incomingTechnicalIdentity(capture)
 		if err != nil {
@@ -329,21 +411,14 @@ func incomingFilesFromCaptures(captures []persistence.IncomingGroupingCapture) (
 		if capture.Linked {
 			dormant[capture.VariantID] = true
 		}
-		location := IncomingLocation{
-			RootID: capture.RootID, WorkID: capture.WorkID, LocationID: capture.LocationID,
-			ConfiguredPath: capture.ConfiguredPath, InventoryPath: capture.InventoryPath,
-			TechnicalIdentity: technicalIdentity,
-			RelativePath:      capture.RelativePath, SizeBytes: capture.SizeBytes, Mtime: normalizedIncomingMtime(capture.Mtime),
-		}
+		location := incomingInventoryLocation(capture)
+		location.TechnicalIdentity = technicalIdentity
 		locations[capture.VariantID] = append(locations[capture.VariantID], location)
-		if !capture.RootStale {
-			folder := incomingAnalysisFolder{root: capture.RootID, dir: path.Dir(capture.RelativePath)}
-			currentFolders[capture.VariantID] = append(currentFolders[capture.VariantID], folder)
-			if (!capture.Ready || capture.CaptureAnalysisID == nil) && !capture.NonAudioAnalysisSettled {
-				pendingFolders[folder] = true
-			}
+		folder := incomingDirectFolder(capture.RootID, capture.RelativePath)
+		if !capture.RootStale && pendingFolders[folder] {
+			blocked[capture.VariantID] = true
 		}
-		if !capture.Ready || capture.CaptureAnalysisID == nil {
+		if !incomingCaptureReady(capture) {
 			continue
 		}
 		file := filesByID[capture.VariantID]
@@ -374,15 +449,6 @@ func incomingFilesFromCaptures(captures []persistence.IncomingGroupingCapture) (
 		locations[variant] = uniqueIncomingLocations(locations[variant])
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].VariantID.String() < files[j].VariantID.String() })
-	blocked := make(map[uuid.UUID]bool)
-	for member, folders := range currentFolders {
-		for _, folder := range folders {
-			if pendingFolders[folder] {
-				blocked[member] = true
-				break
-			}
-		}
-	}
 	return incomingCaptureView{Files: files, Locations: locations, Ready: ready, Blocked: blocked, Dormant: dormant}, nil
 }
 
@@ -391,10 +457,18 @@ func incomingFilesFromCaptures(captures []persistence.IncomingGroupingCapture) (
 // or bypass a readiness block that the persisted matching target still sees.
 func reconcileActiveIncomingGroups(view incomingCaptureView, persisted []persistence.IncomingGroupingGroup) ([]IncomingGroup, error) {
 	current, err := reconcileIncomingGroups(view, persisted)
-	if err != nil || len(view.Dormant) == 0 {
+	if err != nil {
 		return current, err
 	}
-	isDormant := func(member uuid.UUID) bool { return view.Dormant[member] }
+	return projectActiveIncomingGroups(current, view.Dormant), nil
+}
+
+func projectActiveIncomingGroups(raw []IncomingGroup, dormant map[uuid.UUID]bool) []IncomingGroup {
+	if len(dormant) == 0 {
+		return raw
+	}
+	current := cloneIncomingGroups(raw)
+	isDormant := func(member uuid.UUID) bool { return dormant[member] }
 	for i := range current {
 		group := &current[i]
 		readyCount := len(group.Members)
@@ -403,7 +477,7 @@ func reconcileActiveIncomingGroups(view incomingCaptureView, persisted []persist
 		group.Revision = persistence.IncomingActiveRevision(group.Revision, readyCount, group.Members)
 	}
 	trimIncomingDiagnostics(current)
-	return current, nil
+	return current
 }
 
 // trimIncomingDiagnostics keeps only diagnostics belonging to the group's
@@ -515,74 +589,75 @@ func normalizedIncomingMtime(value time.Time) string {
 }
 
 func reconcileIncomingGroups(view incomingCaptureView, persisted []persistence.IncomingGroupingGroup) ([]IncomingGroup, error) {
-	derived, err := GroupIncomingFiles(view.Files)
-	if err != nil {
-		return nil, err
-	}
 	filesByID := incomingFilesByVariant(view.Files)
 	occupied := make(map[uuid.UUID]bool)
-	manual := make([]IncomingGroup, 0)
+	retained := make([]IncomingGroup, 0, len(persisted))
 	for _, group := range persisted {
-		if !group.Manual {
-			continue
-		}
 		kept := make([]uuid.UUID, 0, len(group.Members))
 		unready := make([]uuid.UUID, 0, len(group.UnreadyMembers))
-		allMembers := append(append([]uuid.UUID(nil), group.Members...), group.UnreadyMembers...)
-		blocked := false
+		allMembers := slices.Concat(group.Members, group.UnreadyMembers)
+		manualBlocked := false
 		for _, member := range allMembers {
 			currentLocations, current := view.Locations[member]
 			if !current || !hasSurvivingLocation(member, group.Locations, currentLocations) {
 				continue
 			}
-			blocked = blocked || view.Blocked[member]
+			occupied[member] = true
+			manualBlocked = manualBlocked || (group.Manual && view.Blocked[member])
 			if view.Ready[member] {
 				if _, hasReadyCapture := filesByID[member]; hasReadyCapture {
 					kept = append(kept, member)
-					occupied[member] = true
 					continue
 				}
 			}
 			unready = append(unready, member)
 		}
-		if blocked {
+		if manualBlocked {
 			unready = append(unready, kept...)
 			kept = nil
 		}
 		if len(kept) == 0 && len(unready) == 0 {
 			continue
 		}
-		revision, err := incomingGroupRevision(kept, filesByID)
-		if err != nil {
-			if len(kept) > 0 {
-				return nil, err
-			}
-			revision = group.Revision
-		}
-		diagnostics := make([]IncomingGroupingDiagnostic, 0)
-		_ = json.Unmarshal(group.Diagnostics, &diagnostics)
-		manual = append(manual, IncomingGroup{ID: group.ID, Revision: revision, Manual: true, Members: kept, UnreadyMembers: unready, Diagnostics: diagnostics})
-	}
-	filtered := make([]IncomingGroup, 0, len(derived))
-	for _, group := range derived {
-		kept := make([]uuid.UUID, 0, len(group.Members))
-		blocked := false
-		for _, member := range group.Members {
-			if !occupied[member] {
-				kept = append(kept, member)
-				blocked = blocked || view.Blocked[member]
-			}
-		}
-		if len(kept) > 0 && !blocked {
-			group.Members = kept
-			group.Revision, err = incomingGroupRevision(kept, filesByID)
+		sort.Slice(kept, func(i, j int) bool { return kept[i].String() < kept[j].String() })
+		sort.Slice(unready, func(i, j int) bool { return unready[i].String() < unready[j].String() })
+		revision := group.Revision
+		if len(kept) > 0 {
+			var err error
+			revision, err = incomingGroupRevision(kept, filesByID)
 			if err != nil {
 				return nil, err
 			}
-			filtered = append(filtered, group)
+		}
+		diagnostics := make([]IncomingGroupingDiagnostic, 0)
+		_ = json.Unmarshal(group.Diagnostics, &diagnostics)
+		if !group.Manual {
+			diagnostics = slices.DeleteFunc(diagnostics, func(diagnostic IncomingGroupingDiagnostic) bool {
+				return !slices.Contains(unready, diagnostic.VariantID)
+			})
+			for _, member := range kept {
+				diagnostics = append(diagnostics, incomingEditionDiagnostics(filesByID[member])...)
+			}
+		}
+		sortIncomingDiagnostics(diagnostics)
+		retained = append(retained, IncomingGroup{
+			ID: group.ID, Revision: revision, Manual: group.Manual,
+			Members: kept, UnreadyMembers: unready, Diagnostics: diagnostics,
+		})
+	}
+	trimIncomingDiagnostics(retained)
+
+	fresh := make([]IncomingFile, 0, len(view.Files))
+	for _, file := range view.Files {
+		if !occupied[file.VariantID] && !view.Blocked[file.VariantID] {
+			fresh = append(fresh, file)
 		}
 	}
-	return append(filtered, manual...), nil
+	derived, err := GroupIncomingFiles(fresh)
+	if err != nil {
+		return nil, err
+	}
+	return append(derived, retained...), nil
 }
 
 func visibleIncomingGroups(groups []IncomingGroup) []IncomingGroup {
@@ -609,7 +684,7 @@ func retainUnreadyMembers(previous, proposed []IncomingGroup) []IncomingGroup {
 			byID[prior.ID] = group
 			continue
 		}
-		byID[prior.ID] = IncomingGroup{ID: prior.ID, Revision: prior.Revision, Manual: true, UnreadyMembers: append([]uuid.UUID(nil), prior.UnreadyMembers...), Diagnostics: prior.Diagnostics}
+		byID[prior.ID] = IncomingGroup{ID: prior.ID, Revision: prior.Revision, Manual: prior.Manual, UnreadyMembers: slices.Clone(prior.UnreadyMembers), Diagnostics: prior.Diagnostics}
 	}
 	result := make([]IncomingGroup, 0, len(byID))
 	for _, group := range byID {
@@ -625,8 +700,8 @@ func retainUnreadyMembers(previous, proposed []IncomingGroup) []IncomingGroup {
 // merely because their association exists. When the active part of a group was
 // reassigned or merged, its dormant members retain the original group identity
 // and become invisible until their source identity is unlinked again.
-func retainDormantMembers(raw []persistence.IncomingGroupingGroup, view incomingCaptureView, confirmed []IncomingGroup) []IncomingGroup {
-	if len(view.Dormant) == 0 {
+func retainDormantMembers(raw []IncomingGroup, dormant map[uuid.UUID]bool, confirmed []IncomingGroup) []IncomingGroup {
+	if len(dormant) == 0 {
 		return confirmed
 	}
 	byID := make(map[uuid.UUID]IncomingGroup, len(confirmed))
@@ -638,21 +713,19 @@ func retainDormantMembers(raw []persistence.IncomingGroupingGroup, view incoming
 	for _, prior := range raw {
 		var ready, unready []uuid.UUID
 		for _, member := range prior.Members {
-			if view.Dormant[member] && hasSurvivingLocation(member, prior.Locations, view.Locations[member]) {
+			if dormant[member] {
 				ready = append(ready, member)
 			}
 		}
 		for _, member := range prior.UnreadyMembers {
-			if view.Dormant[member] && hasSurvivingLocation(member, prior.Locations, view.Locations[member]) {
+			if dormant[member] {
 				unready = append(unready, member)
 			}
 		}
 		if len(ready) == 0 && len(unready) == 0 {
 			continue
 		}
-		var priorDiagnostics []IncomingGroupingDiagnostic
-		_ = json.Unmarshal(prior.Diagnostics, &priorDiagnostics)
-		diagnostics := dormantIncomingDiagnostics(priorDiagnostics, view.Dormant)
+		diagnostics := dormantIncomingDiagnostics(prior.Diagnostics, dormant)
 		group, exists := byID[prior.ID]
 		if exists {
 			group.Members = uniqueUUIDs(append(append([]uuid.UUID(nil), group.Members...), ready...))
@@ -697,7 +770,10 @@ func hasSurvivingLocation(member uuid.UUID, old []persistence.IncomingGroupingMe
 			continue
 		}
 		for _, location := range current {
-			if prior.RootID == location.RootID && prior.ConfiguredPath == location.ConfiguredPath && prior.InventoryPath == location.InventoryPath && prior.RelativePath == location.RelativePath && prior.SizeBytes == location.SizeBytes && normalizedIncomingMtime(prior.Mtime) == location.Mtime {
+			if prior.LocationID == location.LocationID && prior.RootID == location.RootID &&
+				prior.ConfiguredPath == location.ConfiguredPath && prior.InventoryPath == location.InventoryPath &&
+				prior.RelativePath == location.RelativePath && prior.SizeBytes == location.SizeBytes &&
+				normalizedIncomingMtime(prior.Mtime) == location.Mtime {
 				return true
 			}
 		}

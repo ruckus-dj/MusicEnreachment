@@ -1072,16 +1072,17 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 
 type matchingDependencyWake struct {
 	RunID    uuid.UUID `bun:"parent_run_id"`
-	Quiesced bool      `bun:"quiesced"`
+	SkipWake bool      `bun:"skip_wake"`
 }
 
 func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation) error {
 	// Coordinate with obsolete-run classification before settling dependency rows.
 	// The classifier locks matching_run before writing quiesced_at; taking the same
-	// row lock here makes its marker authoritative for whether a fresh parent wake
-	// may be admitted. Provider outcome settlement remains truthful either way.
+	// row lock here fences a fresh wake when the parent is quiesced or has
+	// completed. Provider outcome settlement remains truthful either way.
 	parents := make([]matchingDependencyWake, 0)
-	if err := tx.NewRaw(`SELECT dependency.parent_run_id, run.quiesced_at IS NOT NULL AS quiesced
+	if err := tx.NewRaw(`SELECT dependency.parent_run_id,
+			(run.quiesced_at IS NOT NULL OR run.state='succeeded') AS skip_wake
 		FROM matching_provider_dependency dependency
 		JOIN matching_run run ON run.id=dependency.parent_run_id
 		WHERE dependency.request_id=? AND dependency.terminal_outcome IS NULL
@@ -1101,14 +1102,14 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 	if client == nil {
 		return fmt.Errorf("matching dependency settlement requires a River client")
 	}
-	quiesced := make(map[uuid.UUID]struct{}, len(parents))
+	skipWake := make(map[uuid.UUID]struct{}, len(parents))
 	for _, parent := range parents {
-		if parent.Quiesced {
-			quiesced[parent.RunID] = struct{}{}
+		if parent.SkipWake {
+			skipWake[parent.RunID] = struct{}{}
 		}
 	}
 	for _, dependency := range dependencies {
-		if _, isQuiesced := quiesced[dependency.RunID]; isQuiesced {
+		if _, skip := skipWake[dependency.RunID]; skip {
 			continue
 		}
 		var parentID uuid.UUID

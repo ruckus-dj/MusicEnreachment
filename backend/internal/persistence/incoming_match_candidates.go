@@ -766,13 +766,9 @@ func validateCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation Incom
 			}
 		}
 	}
-	current, err := loadIncomingGroupingCaptures(ctx, tx)
+	byVariant, err := loadCurrentMatchWitnessCaptures(ctx, tx, evaluation.Groups)
 	if err != nil {
 		return err
-	}
-	byVariant := make(map[uuid.UUID][]IncomingGroupingCapture, len(current))
-	for _, capture := range current {
-		byVariant[capture.VariantID] = append(byVariant[capture.VariantID], capture)
 	}
 	for _, group := range evaluation.Groups {
 		for _, member := range group.Members {
@@ -824,13 +820,9 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 				slog.String("expected_member_id", member.FileMemberID.String()), slog.String("observed_member_id", fence.ActiveMembers[i].String()))
 		}
 	}
-	captures, err := loadIncomingGroupingCaptures(ctx, tx)
+	byVariant, err := loadCurrentMatchWitnessCaptures(ctx, tx, evaluation.Groups)
 	if err != nil {
 		return err
-	}
-	byVariant := make(map[uuid.UUID][]IncomingGroupingCapture, len(captures))
-	for _, capture := range captures {
-		byVariant[capture.VariantID] = append(byVariant[capture.VariantID], capture)
 	}
 	for _, member := range expected.Members {
 		matched := false
@@ -848,6 +840,54 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 		}
 	}
 	return nil
+}
+
+// loadCurrentMatchWitnessCaptures reads exactly the saved locations of the
+// evaluated members. The caller holds the matching prelude's source and group
+// fences; a different copy of the variant cannot stand in for a saved witness.
+func loadCurrentMatchWitnessCaptures(ctx context.Context, tx bun.Tx, groups []IncomingMatchGroupEvaluation) (map[uuid.UUID][]IncomingGroupingCapture, error) {
+	var locations []IncomingGroupingMemberLocation
+	for _, group := range groups {
+		if len(group.Members) == 0 {
+			return nil, ErrIncomingMatchConflict
+		}
+		members := make([]uuid.UUID, 0, len(group.Members))
+		for _, member := range group.Members {
+			members = append(members, member.FileMemberID)
+		}
+		var saved []IncomingGroupingMemberLocation
+		if err := tx.NewRaw(`SELECT variant_id, source_root_id AS root_id, work_id, location_id,
+				configured_path, inventory_path, relative_path, size_bytes, mtime
+			FROM incoming_group_member_location WHERE group_id=? AND variant_id IN (?)`,
+			group.GroupID, bun.List(members)).Scan(ctx, &saved); err != nil {
+			return nil, fmt.Errorf("read saved matching member locations: %w", err)
+		}
+		locations = append(locations, saved...)
+	}
+	byVariant := make(map[uuid.UUID][]IncomingGroupingCapture)
+	if len(locations) == 0 {
+		return byVariant, nil
+	}
+	ids := make([]uuid.UUID, 0, len(locations))
+	for _, location := range locations {
+		ids = append(ids, location.LocationID)
+	}
+	captures, err := loadIncomingGroupingCapturesForLocations(ctx, tx, ids)
+	if err != nil {
+		return nil, err
+	}
+	byLocation := make(map[uuid.UUID]IncomingGroupingCapture, len(captures))
+	for _, capture := range captures {
+		byLocation[capture.LocationID] = capture
+	}
+	for _, location := range locations {
+		capture, ok := byLocation[location.LocationID]
+		if !ok || !matchingLayoutTargetLocationMatches(location, capture) {
+			return nil, matchConflict("member_location", slog.String("location_id", location.LocationID.String()))
+		}
+		byVariant[location.VariantID] = append(byVariant[location.VariantID], capture)
+	}
+	return byVariant, nil
 }
 
 func equalOptionalBytes(left, right []byte) bool {
@@ -951,13 +991,13 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			return ErrIncomingMatchConflict
 		}
 		seenFiles := make(map[uuid.UUID]bool, len(fence.AcoustIDSources))
-		currentCaptures, err := loadIncomingGroupingCaptures(ctx, tx)
-		if err != nil {
-			return err
-		}
-		capturesByFile := make(map[uuid.UUID][]IncomingGroupingCapture)
-		for _, capture := range currentCaptures {
-			capturesByFile[capture.VariantID] = append(capturesByFile[capture.VariantID], capture)
+		var capturesByFile map[uuid.UUID][]IncomingGroupingCapture
+		if len(fence.AcoustIDSources) != 0 {
+			var err error
+			capturesByFile, err = loadCurrentMatchWitnessCaptures(ctx, tx, evaluation.Groups)
+			if err != nil {
+				return err
+			}
 		}
 		for _, expected := range fence.AcoustIDSources {
 			if seenFiles[expected.FileMemberID] {
@@ -968,9 +1008,11 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			if len(current) != len(expected.SourceInputs) {
 				return ErrIncomingMatchConflict
 			}
-			sort.Slice(current, func(i, j int) bool { return current[i].WorkID.String() < current[j].WorkID.String() })
+			sort.Slice(current, func(i, j int) bool { return current[i].LocationID.String() < current[j].LocationID.String() })
 			copied := append([]IncomingMatchAcoustIDSourceInputFence(nil), expected.SourceInputs...)
-			sort.Slice(copied, func(i, j int) bool { return copied[i].Capture.WorkID.String() < copied[j].Capture.WorkID.String() })
+			sort.Slice(copied, func(i, j int) bool {
+				return copied[i].Capture.LocationID.String() < copied[j].Capture.LocationID.String()
+			})
 			for index, capture := range current {
 				// The display-only overlay is intentionally outside this frozen
 				// AcoustID evidence envelope.

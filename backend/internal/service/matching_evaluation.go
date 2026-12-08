@@ -151,7 +151,7 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 			return prepared, ErrMatchingEvaluationDeferred
 		}
 	}
-	captures, err := evaluator.captures.CurrentCaptures(ctx)
+	captures, err := evaluator.readMatchingWitnessCaptures(ctx, grouping, requestedGroups)
 	if err != nil {
 		return prepared, err
 	}
@@ -280,6 +280,49 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 	prepared.Results = results
 	prepared.evaluation = combined
 	return prepared, nil
+}
+
+// readMatchingWitnessCaptures binds live evaluation to the locations selected
+// by grouping, before AcoustID or scoring can inspect a same-SHA copy.
+func (evaluator *MatchingEvaluationService) readMatchingWitnessCaptures(ctx context.Context, grouping IncomingGroupingSnapshot, groups []IncomingGroup) ([]persistence.IncomingGroupingCapture, error) {
+	captures, err := evaluator.captures.CurrentCaptures(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byLocation := make(map[uuid.UUID]persistence.IncomingGroupingCapture, len(captures))
+	for _, capture := range captures {
+		byLocation[capture.LocationID] = capture
+	}
+	files := incomingFilesByVariant(grouping.Files)
+	var selected []persistence.IncomingGroupingCapture
+	for _, group := range groups {
+		for _, member := range group.Members {
+			file := files[member]
+			if len(file.Locations) == 0 {
+				return nil, fmt.Errorf("%w: member has no selected capture locations", ErrMatchingEvaluationDeferred)
+			}
+			for _, location := range file.Locations {
+				capture, ok := byLocation[location.LocationID]
+				technicalIdentity := location.TechnicalIdentity
+				location.TechnicalIdentity = "" // Compare the physical witness separately.
+				if !ok || location.LocationID == uuid.Nil || capture.VariantID != member || capture.RootStale ||
+					incomingInventoryLocation(capture) != location {
+					return nil, fmt.Errorf("%w: selected member location changed", ErrMatchingEvaluationDeferred)
+				}
+				if technicalIdentity != "" {
+					observed, err := incomingTechnicalIdentity(capture)
+					if err != nil {
+						return nil, err
+					}
+					if observed != technicalIdentity {
+						return nil, fmt.Errorf("%w: selected member analysis changed", ErrMatchingEvaluationDeferred)
+					}
+				}
+				selected = append(selected, capture)
+			}
+		}
+	}
+	return selected, nil
 }
 
 // PublishForDelivery publishes only a prepared evaluation through the durable

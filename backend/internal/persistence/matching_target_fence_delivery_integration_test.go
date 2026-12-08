@@ -49,8 +49,12 @@ func TestMatchingTargetFenceDeliveryRejectsChangedCapturedSourcePostgreSQL(t *te
 		t.Fatalf("start stale matching delivery job: %v", err)
 	}
 	_, outcome, err := fixture.repository.ClaimMatchingDelivery(fixture.ctx, fixture.runID, 1, fixture.jobID, 1)
-	if !errors.Is(err, persistence.ErrIncomingMatchConflict) || outcome != persistence.MatchingDeliveryNotClaimed {
-		t.Fatalf("claim accepted changed captured target: outcome=%v err=%v", outcome, err)
+	if err != nil || outcome != persistence.MatchingDeliveryObsolete {
+		t.Fatalf("claim did not retire changed captured target: outcome=%v err=%v", outcome, err)
+	}
+	op, err := fixture.repository.GetOperation(fixture.ctx, fixture.runID)
+	if err != nil || op.State != "succeeded" || op.Stage != "stale" {
+		t.Fatalf("stale operation should settle without failure: operation=%+v err=%v", op, err)
 	}
 	// Reads still return the saved values so callers can diagnose the stale run.
 	readBack, digest, exists, err := fixture.repository.GetMatchingAcquisitionMetadataCapture(fixture.ctx, fixture.runID, "admitted")

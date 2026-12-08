@@ -151,7 +151,7 @@ func invalidateIncomingGroupingForLocations(ctx context.Context, tx bun.IDB, loc
 // Canonical results can be changed in place or receive references migrated
 // from a digest-less row. A different location may select the same row.
 type incomingSharedAnalysisResults struct {
-	variant, probe, fingerprint, metadata *uuid.UUID
+	probe, fingerprint, metadata *uuid.UUID
 }
 
 func invalidateIncomingGroupingForAnalysis(ctx context.Context, tx bun.IDB, locationIDs []uuid.UUID, shared incomingSharedAnalysisResults) error {
@@ -160,12 +160,6 @@ func invalidateIncomingGroupingForAnalysis(ctx context.Context, tx bun.IDB, loca
 	}
 	sharedGroups := ""
 	args := []any{bun.List(locationIDs)}
-	if shared.variant != nil {
-		// This location may only now have joined a digest that was already
-		// grouped in a different folder or root.
-		sharedGroups += ` UNION SELECT group_id FROM incoming_group_member WHERE variant_id=?`
-		args = append(args, *shared.variant)
-	}
 	if shared.probe != nil || shared.fingerprint != nil || shared.metadata != nil {
 		sharedGroups += ` UNION
 			SELECT location.group_id
@@ -289,18 +283,26 @@ func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx cont
 			authorities[authority.GroupID] = authority
 		}
 		byLocation := make(map[uuid.UUID]IncomingGroupingCapture, len(captures))
-		dormant := make(map[uuid.UUID]bool)
 		for _, capture := range captures {
 			byLocation[capture.LocationID] = capture
-			if capture.Linked {
-				dormant[capture.VariantID] = true
-			}
 		}
 		snapshot.Groups = make([]IncomingMatchingReconcileGroup, 0, len(groups))
 		for _, group := range groups {
 			authority, ok := authorities[group.ID]
 			if !ok {
 				authority = IncomingGroupMatchingAuthority{GroupID: group.ID, Mode: "automatic"}
+			}
+			memberCaptures := make(map[uuid.UUID][]IncomingGroupingCapture, len(group.Members)+len(group.UnreadyMembers))
+			dormant := make(map[uuid.UUID]bool)
+			for _, location := range group.Locations {
+				capture, ok := byLocation[location.LocationID]
+				if !ok || !currentIncomingGroupingWitness(location, capture) {
+					continue
+				}
+				memberCaptures[location.VariantID] = append(memberCaptures[location.VariantID], capture)
+				if capture.Linked {
+					dormant[location.VariantID] = true
+				}
 			}
 			readyCount := len(group.Members)
 			group.Members = slices.DeleteFunc(group.Members, func(id uuid.UUID) bool { return dormant[id] })
@@ -309,18 +311,25 @@ func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx cont
 				return dormant[location.VariantID]
 			})
 			group.Revision = IncomingActiveRevision(group.Revision, readyCount, group.Members)
-			memberCaptures := make(map[uuid.UUID][]IncomingGroupingCapture, len(group.Members)+len(group.UnreadyMembers))
-			for _, location := range group.Locations {
-				capture, ok := byLocation[location.LocationID]
-				if ok && capture.VariantID == location.VariantID {
-					memberCaptures[location.VariantID] = append(memberCaptures[location.VariantID], capture)
-				}
+			for member := range dormant {
+				delete(memberCaptures, member)
 			}
 			snapshot.Groups = append(snapshot.Groups, IncomingMatchingReconcileGroup{Group: group, Authority: authority, MemberCaptures: memberCaptures})
 		}
 		return nil
 	})
 	return snapshot, err
+}
+
+func currentIncomingGroupingWitness(location IncomingGroupingMemberLocation, capture IncomingGroupingCapture) bool {
+	provisional := capture.VariantID == capture.WorkID || capture.VariantID == capture.LocationID
+	ready := capture.Ready && capture.CaptureAnalysisID != nil
+	sameMember := capture.VariantID == location.VariantID ||
+		(provisional && !ready && capture.MediaVariantID != nil && *capture.MediaVariantID == location.VariantID)
+	return sameMember && !capture.RootStale &&
+		location.LocationID == capture.LocationID && location.RootID == capture.RootID && location.WorkID == capture.WorkID &&
+		location.ConfiguredPath == capture.ConfiguredPath && location.InventoryPath == capture.InventoryPath &&
+		location.RelativePath == capture.RelativePath && location.SizeBytes == capture.SizeBytes && location.Mtime.Equal(capture.Mtime)
 }
 
 func loadIncomingGroupingCaptures(ctx context.Context, database bun.IDB) ([]IncomingGroupingCapture, error) {
@@ -535,14 +544,14 @@ func prepareIncomingGroupingReplacement(
 	nextByID := make(map[uuid.UUID]IncomingGroupingGroup, len(next))
 	var replacement incomingGroupingReplacement
 	for _, group := range next {
-		// A manual correction can retain a group whose remaining files lost
-		// their analysis. Automatic groups always require a ready member.
-		unreadyOnly := group.Manual && len(group.UnreadyMembers) > 0
+		previous, exists := currentByID[group.ID]
+		// A committed group can retain exact inventory members whose analysis
+		// is temporarily unavailable. New automatic groups still need a ready file.
+		unreadyOnly := len(group.UnreadyMembers) > 0 && (exists || group.Manual)
 		if group.ID == uuid.Nil || (len(group.Members) == 0 && !unreadyOnly) {
 			return incomingGroupingReplacement{}, fmt.Errorf("computed incoming group is invalid")
 		}
 		nextByID[group.ID] = group
-		previous, exists := currentByID[group.ID]
 		// Rewriting the whole projection would wake every group on every
 		// refresh. Write only new or visibly changed groups; unchanged groups
 		// keep their rows, members, and location fences untouched.

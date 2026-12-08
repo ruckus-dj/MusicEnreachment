@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -74,14 +75,6 @@ type incomingTagFields struct {
 	ReleaseMBID []string `json:"release_mbid"`
 }
 
-// sufficientForTagGroup reports whether the captured fields carry enough
-// album, artist, and date/catalog evidence to group by tags instead of falling
-// back to folder location. Artist is the effective artist already resolved by
-// incomingFields (album artist when present, otherwise artist).
-func (fields incomingTagFields) sufficientForTagGroup() bool {
-	return fields.Album != nil && fields.Artist != nil && (fields.Date != nil || fields.Catalog != nil)
-}
-
 var incomingTagAliases = map[string]string{
 	"ALBUM": "album", "ARTIST": "artist", "ALBUMARTIST": "album_artist", "ALBUM ARTIST": "album_artist", "ALBUM_ARTIST": "album_artist",
 	"DATE": "date", "YEAR": "date", "ALBUMDATE": "date",
@@ -100,73 +93,49 @@ type incomingGroupKey struct {
 	MBID    string            `json:"mbid,omitempty"`
 }
 
-// GroupIncomingFiles builds a deterministic, derived grouping from current
-// file/analysis/location identities and captured tags.
+// GroupIncomingFiles partitions new files by source root and direct folder,
+// then by their captured edition evidence.
 func GroupIncomingFiles(files []IncomingFile) ([]IncomingGroup, error) {
 	keys := make(map[string][]uuid.UUID)
 	diagnostics := make(map[uuid.UUID][]IncomingGroupingDiagnostic)
-	seenVariants := make(map[uuid.UUID]bool, len(files))
+	filesByVariant := make(map[uuid.UUID]IncomingFile, len(files))
 	for _, file := range files {
 		if file.VariantID == uuid.Nil {
 			return nil, fmt.Errorf("incoming file variant ID is required")
 		}
-		if seenVariants[file.VariantID] {
+		if _, exists := filesByVariant[file.VariantID]; exists {
 			return nil, fmt.Errorf("incoming file variant %s is duplicated", file.VariantID)
 		}
-		seenVariants[file.VariantID] = true
 		if file.CaptureAnalysisID == uuid.Nil {
 			return nil, fmt.Errorf("incoming file capture analysis ID is required")
 		}
 		if len(file.Locations) == 0 {
 			return nil, fmt.Errorf("incoming file %s has no current location", file.VariantID)
 		}
-		fields := incomingFields(file.Tags)
-		mbids, invalid := incomingMBIDs(fields.ReleaseMBID)
-		// MBID is a grouping selector, not an identity field to compare again.
-		// In particular, malformed IDs must not accidentally partition fallback
-		// tag groups after being ignored as diagnostics.
-		fields.ReleaseMBID = nil
-		if len(invalid) > 0 {
-			diagnostics[file.VariantID] = append(diagnostics[file.VariantID], IncomingGroupingDiagnostic{VariantID: file.VariantID, Code: "invalid_release_mbid", Values: invalid})
-		}
-		if len(mbids) > 1 {
-			diagnostics[file.VariantID] = append(diagnostics[file.VariantID], IncomingGroupingDiagnostic{VariantID: file.VariantID, Code: "multiple_release_mbids", Values: mbids})
-		}
-		keysForFile := make(map[string]incomingGroupKey)
+		folder := incomingDirectFolder(file.Locations[0].RootID, file.Locations[0].RelativePath)
 		for _, location := range file.Locations {
 			if err := validateIncomingLocation(location); err != nil {
 				return nil, fmt.Errorf("incoming file %s location: %w", file.VariantID, err)
 			}
-			var key incomingGroupKey
-			switch {
-			case len(mbids) == 1:
-				key = incomingGroupKey{Kind: "mbid", MBID: mbids[0], Fields: fields}
-			case len(mbids) > 1:
-				key = incomingGroupKey{Kind: "unresolved_mbid", Variant: file.VariantID.String()}
-			case fields.sufficientForTagGroup():
-				fields.Artist = incomingEffectiveArtist(file.Tags)
-				key = incomingGroupKey{Kind: "tags", Fields: fields}
-			default:
-				key = incomingFolderKey(file.VariantID, location, fields)
+			if candidate := incomingDirectFolder(location.RootID, location.RelativePath); candidate.less(folder) {
+				folder = candidate
 			}
-			encoded, err := json.Marshal(key)
-			if err != nil { // Structs above are JSON-safe; retain a defensive boundary.
-				return nil, fmt.Errorf("encode incoming grouping key: %w", err)
+		}
+		locations := make([]IncomingLocation, 0, len(file.Locations))
+		for _, location := range file.Locations {
+			if incomingDirectFolder(location.RootID, location.RelativePath) == folder {
+				locations = append(locations, location)
 			}
-			keysForFile[string(encoded)] = key
 		}
-		if len(keysForFile) > 1 && len(mbids) != 1 && !fields.sufficientForTagGroup() {
-			// Multiple fallback folders cannot establish which location owns the
-			// variant. Keep it isolated rather than arbitrarily selecting a path.
-			keysForFile = map[string]incomingGroupKey{}
-			key := incomingGroupKey{Kind: "ambiguous_locations", Variant: file.VariantID.String()}
-			encoded, _ := json.Marshal(key)
-			keysForFile[string(encoded)] = key
-			diagnostics[file.VariantID] = append(diagnostics[file.VariantID], IncomingGroupingDiagnostic{VariantID: file.VariantID, Code: "multiple_fallback_folders"})
+		file.Locations = locations
+		filesByVariant[file.VariantID] = file
+		key, issues := incomingEditionKey(file, folder)
+		diagnostics[file.VariantID] = issues
+		encoded, err := json.Marshal(key)
+		if err != nil {
+			return nil, fmt.Errorf("encode incoming grouping key: %w", err)
 		}
-		for encoded := range keysForFile {
-			keys[encoded] = append(keys[encoded], file.VariantID)
-		}
+		keys[string(encoded)] = append(keys[string(encoded)], file.VariantID)
 	}
 
 	orderedKeys := make([]string, 0, len(keys))
@@ -174,16 +143,14 @@ func GroupIncomingFiles(files []IncomingFile) ([]IncomingGroup, error) {
 		orderedKeys = append(orderedKeys, key)
 	}
 	sort.Strings(orderedKeys)
-	filesByVariant := incomingFilesByVariant(files)
 	groups := make([]IncomingGroup, 0, len(orderedKeys))
 	for _, encoded := range orderedKeys {
-		members := uniqueUUIDs(keys[encoded])
+		members := keys[encoded]
 		sort.Slice(members, func(i, j int) bool { return members[i].String() < members[j].String() })
-		var key incomingGroupKey
-		if err := json.Unmarshal([]byte(encoded), &key); err != nil {
-			return nil, fmt.Errorf("decode incoming grouping key: %w", err)
+		id, err := initialIncomingGroupID(encoded, members, filesByVariant)
+		if err != nil {
+			return nil, err
 		}
-		id := deterministicIncomingGroupID(key)
 		revision, err := incomingGroupRevision(members, filesByVariant)
 		if err != nil {
 			return nil, err
@@ -196,6 +163,45 @@ func GroupIncomingFiles(files []IncomingFile) ([]IncomingGroup, error) {
 		groups = append(groups, group)
 	}
 	return groups, nil
+}
+
+func incomingEditionKey(file IncomingFile, folder incomingAnalysisFolder) (incomingGroupKey, []IncomingGroupingDiagnostic) {
+	fields := incomingFields(file.Tags)
+	mbids, invalid := incomingMBIDs(fields.ReleaseMBID)
+	// Malformed MBIDs are diagnostics, not edition evidence.
+	fields.ReleaseMBID = nil
+	key := incomingGroupKey{Kind: "folder", Root: folder.root.String(), Folder: folder.dir, Fields: fields}
+	switch {
+	case len(mbids) == 1:
+		key.Kind, key.MBID = "mbid", mbids[0]
+	case len(mbids) > 1:
+		key.Kind, key.Variant = "unresolved_mbid", file.VariantID.String()
+		key.Fields = incomingTagFields{}
+	}
+	if folder.root == uuid.Nil {
+		key.Variant = file.VariantID.String()
+	}
+	return key, incomingMBIDDiagnostics(file.VariantID, mbids, invalid)
+}
+
+func incomingEditionDiagnostics(file IncomingFile) []IncomingGroupingDiagnostic {
+	mbids, invalid := incomingMBIDs(incomingFields(file.Tags).ReleaseMBID)
+	return incomingMBIDDiagnostics(file.VariantID, mbids, invalid)
+}
+
+func incomingMBIDDiagnostics(variant uuid.UUID, mbids, invalid []string) []IncomingGroupingDiagnostic {
+	var diagnostics []IncomingGroupingDiagnostic
+	if len(invalid) > 0 {
+		diagnostics = append(diagnostics, IncomingGroupingDiagnostic{
+			VariantID: variant, Code: "invalid_release_mbid", Values: invalid,
+		})
+	}
+	if len(mbids) > 1 {
+		diagnostics = append(diagnostics, IncomingGroupingDiagnostic{
+			VariantID: variant, Code: "multiple_release_mbids", Values: mbids,
+		})
+	}
+	return diagnostics
 }
 
 func incomingFields(tags map[string][]string) incomingTagFields {
@@ -226,11 +232,6 @@ func incomingFields(tags map[string][]string) incomingTagFields {
 	return incomingTagFields{Album: values["album"], Artist: albumArtist, Date: values["date"], Catalog: values["catalog"], Country: values["country"], ReleaseMBID: values["release_mbid"]}
 }
 
-func incomingEffectiveArtist(tags map[string][]string) []string {
-	fields := incomingFields(tags)
-	return fields.Artist
-}
-
 func normalizeIncomingTag(value string) string {
 	return cases.Fold().String(norm.NFC.String(strings.TrimSpace(value)))
 }
@@ -256,20 +257,24 @@ func incomingMBIDs(values []string) (valid, invalid []string) {
 	return valid, invalid
 }
 
-// incomingFolderKey is the fallback for files whose edition keys are not
-// sufficient for cross-folder grouping (see sufficientForTagGroup). It retains
-// the normalized fields so sharing a folder only groups files whose captured
-// edition evidence also agrees: conflicting filled values and missing-versus-
-// filled values stay in separate groups instead of being silently merged.
-func incomingFolderKey(variant uuid.UUID, location IncomingLocation, fields incomingTagFields) incomingGroupKey {
-	folder := path.Dir(strings.TrimPrefix(path.Clean("/"+location.RelativePath), "/"))
+type incomingAnalysisFolder struct {
+	root uuid.UUID
+	dir  string
+}
+
+func incomingDirectFolder(root uuid.UUID, relativePath string) incomingAnalysisFolder {
+	folder := path.Dir(strings.TrimPrefix(path.Clean("/"+relativePath), "/"))
 	if folder == "." {
 		folder = ""
 	}
-	if location.RootID == uuid.Nil {
-		return incomingGroupKey{Kind: "folder", Variant: variant.String(), Fields: fields}
+	return incomingAnalysisFolder{root: root, dir: folder}
+}
+
+func (folder incomingAnalysisFolder) less(other incomingAnalysisFolder) bool {
+	if folder.root != other.root {
+		return folder.root.String() < other.root.String()
 	}
-	return incomingGroupKey{Kind: "folder", Root: location.RootID.String(), Folder: folder, Fields: fields}
+	return folder.dir < other.dir
 }
 
 // validateIncomingLocation rejects locations whose relative path cannot be
@@ -291,7 +296,41 @@ func validateIncomingLocation(location IncomingLocation) error {
 
 func deterministicIncomingGroupID(key incomingGroupKey) uuid.UUID {
 	encoded, _ := json.Marshal(key)
-	hash := sha256.Sum256(append([]byte("melotrove:incoming-group:v1:"), encoded...))
+	return incomingGroupHashID("melotrove:incoming-group:v1:", encoded)
+}
+
+func initialIncomingGroupID(key string, members []uuid.UUID, files map[uuid.UUID]IncomingFile) (uuid.UUID, error) {
+	type initialMember struct {
+		ID        uuid.UUID `json:"id"`
+		Locations []string  `json:"locations"`
+	}
+	identities := make([]initialMember, 0, len(members))
+	for _, member := range members {
+		file := files[member]
+		locations := make([]string, 0, len(file.Locations))
+		for _, location := range file.Locations {
+			// Analysis and work selection may change while this physical
+			// identity remains in inventory.
+			location.WorkID = uuid.Nil
+			location.TechnicalIdentity = ""
+			encoded, err := json.Marshal(location)
+			if err != nil {
+				return uuid.Nil, fmt.Errorf("encode initial incoming location: %w", err)
+			}
+			locations = append(locations, string(encoded))
+		}
+		sort.Strings(locations)
+		identities = append(identities, initialMember{ID: member, Locations: slices.Compact(locations)})
+	}
+	encoded, err := json.Marshal(identities)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("encode initial incoming membership: %w", err)
+	}
+	return incomingGroupHashID("melotrove:incoming-group:v2:"+key+"\n", encoded), nil
+}
+
+func incomingGroupHashID(domain string, encoded []byte) uuid.UUID {
+	hash := sha256.Sum256(append([]byte(domain), encoded...))
 	var id uuid.UUID
 	copy(id[:], hash[:16])
 	id[6] = (id[6] & 0x0f) | 0x50

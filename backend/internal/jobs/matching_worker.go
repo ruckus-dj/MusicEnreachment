@@ -62,6 +62,9 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	switch outcome {
 	case persistence.MatchingDeliveryNotClaimed:
 		return nil
+	case persistence.MatchingDeliveryObsolete:
+		worker.operations.Notify(operation.ID)
+		return nil
 	case persistence.MatchingDeliveryBusy, persistence.MatchingDeliveryGroupingDirty:
 		return river.JobSnooze(time.Second)
 	case persistence.MatchingDeliveryClaimed:

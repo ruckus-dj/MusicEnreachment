@@ -102,6 +102,16 @@ func recordScanPipelineMatchingFollowup(ctx context.Context, tx bun.IDB, runID, 
 	return nil
 }
 
+func recordScanPipelineMatchingReplacement(ctx context.Context, tx bun.IDB, runID, replacementRunID, groupID uuid.UUID, admittedGeneration int64) error {
+	if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_match_followup
+		SELECT ?,group_id,reconciliation_generation FROM matching_run_target
+		WHERE run_id=? AND group_id=? AND reconciliation_generation>?
+		ON CONFLICT DO NOTHING`, runID, replacementRunID, groupID, admittedGeneration).Exec(ctx); err != nil {
+		return fmt.Errorf("attribute replacement of obsolete matching run: %w", err)
+	}
+	return nil
+}
+
 func recordScanPipelineMatchingReview(ctx context.Context, tx bun.IDB, runID, groupID uuid.UUID) error {
 	if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_match_review
 		SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM scan_pipeline_operation_end WHERE operation_id=?)

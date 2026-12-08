@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -114,6 +115,113 @@ func TestIncomingCapturesCoalesceSameSHAMetadataButRetainTechnicalPerLocation(t 
 	}
 	if len(view.Files) != 1 || len(view.Files[0].Locations) != 2 || view.Files[0].Locations[0].TechnicalIdentity == view.Files[0].Locations[1].TechnicalIdentity {
 		t.Fatalf("same SHA should coalesce metadata but retain per-location technical selections: %+v", view)
+	}
+}
+
+func TestAutomaticGroupsKeepMembershipWhenEvidenceAndInventoryChange(t *testing.T) {
+	root, analysis := uuid.New(), uuid.New()
+	first := persistence.IncomingGroupingCapture{
+		WorkID: uuid.New(), VariantID: uuid.New(), RootID: root, LocationID: uuid.New(),
+		CaptureAnalysisID: &analysis, RelativePath: "album/a.flac", ConfiguredPath: "/music", InventoryPath: "/music",
+		SizeBytes: 10, Mtime: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Tags: []byte(`{"ALBUM":["Album"],"ARTIST":["Artist"],"DATE":["2000"]}`), Ready: true,
+	}
+	second := first
+	second.WorkID, second.VariantID, second.LocationID = uuid.New(), uuid.New(), uuid.New()
+	second.RelativePath = "album/b.flac"
+	initial, err := computeIncomingGroups([]persistence.IncomingGroupingCapture{first, second}, nil)
+	if err != nil || len(initial) != 1 || len(initial[0].Members) != 2 {
+		t.Fatalf("initial group = %+v, err=%v", initial, err)
+	}
+	first.Tags = []byte(`{"ALBUM":["Changed"],"ARTIST":["Artist"],"DATE":["2001"]}`)
+	newcomer := second
+	newcomer.WorkID, newcomer.VariantID, newcomer.LocationID = uuid.New(), uuid.New(), uuid.New()
+	newcomer.RelativePath = "album/c.flac"
+	refreshed, err := computeIncomingGroups([]persistence.IncomingGroupingCapture{first, second, newcomer}, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refreshed) != 2 {
+		t.Fatalf("refresh must retain original group and create a newcomer group: %+v", refreshed)
+	}
+	var retained, added bool
+	for _, group := range refreshed {
+		if group.ID == initial[0].ID && reflect.DeepEqual(group.Members, initial[0].Members) {
+			retained = true
+		}
+		if len(group.Members) == 1 && group.Members[0] == newcomer.VariantID {
+			added = true
+		}
+	}
+	if !retained || !added {
+		t.Fatalf("retained=%v added=%v groups=%+v", retained, added, refreshed)
+	}
+}
+
+func TestAutomaticGroupWaitsForDirectFolderAnalysis(t *testing.T) {
+	root, analysis := uuid.New(), uuid.New()
+	ready := persistence.IncomingGroupingCapture{
+		WorkID: uuid.New(), VariantID: uuid.New(), RootID: root, LocationID: uuid.New(),
+		CaptureAnalysisID: &analysis, RelativePath: "album/a.flac", Tags: []byte(`{}`), Ready: true,
+	}
+	pending := persistence.IncomingGroupingCapture{RootID: root, VariantID: uuid.New(), LocationID: uuid.New(), RelativePath: "album/b.flac"}
+	snapshot, err := buildIncomingSnapshot(0, []persistence.IncomingGroupingCapture{ready, pending}, nil)
+	if err != nil || len(snapshot.Groups) != 0 {
+		t.Fatalf("group appeared before folder analysis: %+v err=%v", snapshot.Groups, err)
+	}
+	pending.WorkID, pending.CaptureAnalysisID, pending.Tags, pending.Ready = uuid.New(), uuidPointer(uuid.New()), []byte(`{}`), true
+	snapshot, err = buildIncomingSnapshot(0, []persistence.IncomingGroupingCapture{ready, pending}, nil)
+	if err != nil || len(snapshot.Groups) != 1 || len(snapshot.Groups[0].Members) != 2 {
+		t.Fatalf("ready folder not grouped: %+v err=%v", snapshot.Groups, err)
+	}
+}
+
+func TestAutomaticGroupsDoNotBridgeFoldersThroughDuplicateVariant(t *testing.T) {
+	root, analysis := uuid.New(), uuid.New()
+	base := persistence.IncomingGroupingCapture{
+		WorkID: uuid.New(), VariantID: uuid.New(), RootID: root, LocationID: uuid.New(),
+		CaptureAnalysisID: &analysis, RelativePath: "a/shared.flac", Tags: []byte(`{}`),
+		SourceSHA256: []byte("same-digest"), Ready: true,
+	}
+	duplicate := base
+	duplicate.WorkID, duplicate.LocationID, duplicate.RelativePath = uuid.New(), uuid.New(), "b/shared.flac"
+	a := base
+	a.WorkID, a.VariantID, a.LocationID, a.RelativePath = uuid.New(), uuid.New(), uuid.New(), "a/other.flac"
+	a.SourceSHA256 = []byte("a-digest")
+	b := a
+	b.WorkID, b.VariantID, b.LocationID, b.RelativePath = uuid.New(), uuid.New(), uuid.New(), "b/other.flac"
+	b.SourceSHA256 = []byte("b-digest")
+	check := func(captures []persistence.IncomingGroupingCapture) []persistence.IncomingGroupingGroup {
+		t.Helper()
+		groups, err := computeIncomingGroups(captures, nil)
+		if err != nil || len(groups) != 2 {
+			t.Fatalf("duplicate bridged folders: groups=%+v err=%v", groups, err)
+		}
+		var paired, separate bool
+		for _, group := range groups {
+			hasShared, hasA, hasB := false, false, false
+			for _, member := range group.Members {
+				hasShared = hasShared || member == base.VariantID
+				hasA = hasA || member == a.VariantID
+				hasB = hasB || member == b.VariantID
+			}
+			paired = paired || (hasShared && hasA && !hasB && len(group.Members) == 2)
+			separate = separate || (hasB && len(group.Members) == 1)
+			for _, location := range group.Locations {
+				if location.VariantID == base.VariantID && location.RelativePath != "a/shared.flac" {
+					t.Fatalf("duplicate location leaked into group evidence: %+v", group.Locations)
+				}
+			}
+		}
+		if !paired || !separate {
+			t.Fatalf("canonical variant must choose folder a: %+v", groups)
+		}
+		return groups
+	}
+	forward := check([]persistence.IncomingGroupingCapture{base, duplicate, a, b})
+	reverse := check([]persistence.IncomingGroupingCapture{b, a, duplicate, base})
+	if !reflect.DeepEqual(forward, reverse) {
+		t.Fatalf("input order changed initial partition: %+v vs %+v", forward, reverse)
 	}
 }
 

@@ -154,7 +154,7 @@ func (evaluator *MatchingEvaluationService) prepareSealed(ctx context.Context, i
 			layoutThreshold = reviewThreshold
 		}
 	} else {
-		captures, err = evaluator.captures.CurrentCaptures(ctx)
+		captures, err = evaluator.readMatchingWitnessCaptures(ctx, grouping, groups)
 	}
 	if err != nil {
 		return prepared, err

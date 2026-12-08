@@ -23,11 +23,12 @@ const (
 	MatchingDeliveryClaimed
 	MatchingDeliveryBusy
 	MatchingDeliveryGroupingDirty
+	MatchingDeliveryObsolete
 )
 
-// ClaimMatchingDelivery claims a registered current delivery only while the
-// corresponding River job is running or retryable. Active work is fenced by
-// the durable run epoch, never by elapsed wall-clock time.
+// ClaimMatchingDelivery claims a registered running River delivery, or settles
+// it without calculation if its immutable automatic target is obsolete.
+// Active work is fenced by the durable run epoch, never by elapsed wall-clock time.
 func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, riverAttempt int) (MatchingDeliveryClaim, MatchingDeliveryClaimOutcome, error) {
 	var claim MatchingDeliveryClaim
 	outcome := MatchingDeliveryNotClaimed
@@ -44,6 +45,11 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if runPlan.QuiescedAt != nil {
 			return nil
 		}
+		if runPlan.FenceVersion == 2 {
+			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return fmt.Errorf("claim matching delivery: lock output admission gate: %w", err)
+			}
+		}
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return fmt.Errorf("claim matching delivery: lock source mutation gate: %w", err)
 		}
@@ -56,7 +62,7 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if err := tx.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=? FOR SHARE`, runPlan.SourceID).Scan(ctx, &sourceIdentity); err != nil {
 			return fmt.Errorf("claim matching delivery: lock provider source: %w", err)
 		}
-		if sourceIdentity != runPlan.Identity {
+		if runPlan.FenceVersion == 1 && sourceIdentity != runPlan.Identity {
 			return nil
 		}
 		var lockedGroups []uuid.UUID
@@ -70,17 +76,8 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
 			return fmt.Errorf("claim matching delivery: read provider configuration: %w", err)
 		}
-		if identity != runPlan.Identity {
+		if runPlan.FenceVersion == 1 && identity != runPlan.Identity {
 			return nil
-		}
-		switch runPlan.FenceVersion {
-		case 2:
-			if err := validateMatchingRunFence(ctx, tx, operationID, runPlan.FenceVersion); err != nil {
-				return err
-			}
-		case 1:
-		default:
-			return fmt.Errorf("claim matching delivery: unsupported fence version %d", runPlan.FenceVersion)
 		}
 		var stale bool
 		if err := tx.NewRaw(`SELECT EXISTS (
@@ -93,7 +90,7 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		)`, operationID).Scan(ctx, &stale); err != nil {
 			return fmt.Errorf("claim matching delivery: validate target generations: %w", err)
 		}
-		if stale {
+		if runPlan.FenceVersion == 1 && stale {
 			return nil
 		}
 		var river struct {
@@ -145,12 +142,17 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if run.ActiveRiverJobID != nil && run.ActiveRiverAttempt != nil {
 			var activeState string
 			var activeAttempt int
-			if err := tx.NewRaw(`SELECT state, attempt FROM river_job WHERE id=?`, *run.ActiveRiverJobID).Scan(ctx, &activeState, &activeAttempt); err == nil && activeState == "running" && activeAttempt == *run.ActiveRiverAttempt {
+			err := tx.NewRaw(`SELECT state, attempt FROM river_job WHERE id=?`, *run.ActiveRiverJobID).Scan(ctx, &activeState, &activeAttempt)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("claim matching delivery: read active execution: %w", err)
+			}
+			if err == nil && activeState == "running" && activeAttempt == *run.ActiveRiverAttempt {
 				outcome = MatchingDeliveryBusy
 				return nil
 			}
 		}
-		if runPlan.FenceVersion == 1 {
+		switch runPlan.FenceVersion {
+		case 1:
 			var dirty bool
 			if err := tx.NewRaw(`SELECT EXISTS (
 				SELECT 1 FROM incoming_grouping_state WHERE singleton=true AND needs_refresh=true
@@ -161,6 +163,43 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 				outcome = MatchingDeliveryGroupingDirty
 				return nil
 			}
+		case 2:
+			fenceErr := validateMatchingRunFence(ctx, tx, operationID, runPlan.FenceVersion)
+			switch {
+			case errors.Is(fenceErr, ErrMatchingTargetNeedsRefresh):
+				outcome = MatchingDeliveryGroupingDirty
+				return nil
+			case fenceErr != nil && !errors.Is(fenceErr, ErrIncomingMatchConflict):
+				return fenceErr
+			}
+			if stale || fenceErr != nil || identity != runPlan.Identity || sourceIdentity != runPlan.Identity {
+				// Provider wakes can claim after the previous registration is consumed.
+				// A second registration must not retire an outstanding current owner.
+				if run.CurrentRiverJobID != nil && *run.CurrentRiverJobID != riverJobID {
+					var pending bool
+					if err := tx.NewRaw(`SELECT EXISTS (
+						SELECT 1 FROM matching_delivery delivery JOIN river_job job ON job.id=delivery.river_job_id
+						WHERE delivery.run_id=? AND delivery.river_job_id=? AND delivery.operation_attempt=?
+							AND delivery.consumed_at IS NULL
+							AND job.state IN ('available','pending','running','retryable','scheduled')
+					)`, operationID, *run.CurrentRiverJobID, attempt).Scan(ctx, &pending); err != nil {
+						return fmt.Errorf("claim matching delivery: check outstanding current delivery: %w", err)
+					}
+					if pending {
+						return nil
+					}
+				}
+				if err := followUpObsoleteMatchingDelivery(ctx, tx, operationID); err != nil {
+					return err
+				}
+				if err := settleMatchingEvaluationDelivery(ctx, tx, operation, riverJobID, run.ExecutionEpoch, "stale"); err != nil {
+					return err
+				}
+				outcome = MatchingDeliveryObsolete
+				return nil
+			}
+		default:
+			return fmt.Errorf("claim matching delivery: unsupported fence version %d", runPlan.FenceVersion)
 		}
 		now := time.Now().UTC()
 		claim.ExecutionEpoch = run.ExecutionEpoch + 1
@@ -180,6 +219,56 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		return nil
 	})
 	return claim, outcome, err
+}
+
+// followUpObsoleteMatchingDelivery runs with the source mutation gate and the
+// current group's generation locked. Only uncovered eligible work needs a new
+// generation; the scan can follow an existing newer request without changing it.
+func followUpObsoleteMatchingDelivery(ctx context.Context, tx bun.Tx, runID uuid.UUID) error {
+	var target struct {
+		GroupID      uuid.UUID  `bun:"group_id"`
+		Admitted     *int64     `bun:"reconciliation_generation"`
+		Requested    int64      `bun:"requested_generation"`
+		Reconciled   int64      `bun:"reconciled_generation"`
+		CurrentRunID *uuid.UUID `bun:"current_run_id"`
+		Mode         string     `bun:"mode"`
+	}
+	if err := tx.NewRaw(`SELECT target.group_id,target.reconciliation_generation,
+			generation.requested_generation,generation.reconciled_generation,generation.current_run_id,
+			COALESCE(authority.mode,'automatic') AS mode
+		FROM matching_run_target target
+		JOIN incoming_group groups ON groups.id=target.group_id
+		JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
+		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=target.group_id
+		WHERE target.run_id=?`, runID).Scan(ctx, &target); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("settle obsolete matching delivery: read current target: %w", err)
+	}
+	if target.Mode != "automatic" {
+		return nil
+	}
+	activity, err := ReadIncomingMembershipActivity(ctx, tx, target.GroupID)
+	if err != nil {
+		return err
+	}
+	if len(activity.ActiveReady) == 0 || len(activity.ActiveReady) != len(activity.ActiveMembers) {
+		return nil
+	}
+	var admitted int64
+	if target.Admitted != nil {
+		admitted = *target.Admitted
+	}
+	// A replacement may already have completed before this newer request.
+	// The scan needs to follow the pending request, not just that run.
+	if target.Requested > admitted && target.Requested > target.Reconciled {
+		return recordScanPipelineMatchingFollowup(ctx, tx, runID, target.GroupID)
+	}
+	if target.CurrentRunID != nil && *target.CurrentRunID != runID {
+		return recordScanPipelineMatchingReplacement(ctx, tx, runID, *target.CurrentRunID, target.GroupID, admitted)
+	}
+	return requestFrozenMatchingRefresh(ctx, tx, runID, target.GroupID)
 }
 
 type matchingClaimRun struct {

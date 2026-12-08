@@ -95,10 +95,97 @@ func TestMatchingEvaluationDoesNotAdoptRevisionPublishedAfterBaseline(t *testing
 	}
 }
 
+func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
+	workID, variantID, analysisID, groupID, fingerprintID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	fingerprint, namespace, version := "witness-fingerprint", "chromaprint", "1.5.1"
+	algorithm, parser, duration := int16(1), 1, 120.0
+	witness := persistence.IncomingGroupingCapture{
+		WorkID: workID, VariantID: variantID, CaptureAnalysisID: &analysisID, Ready: true,
+		RootID: uuid.New(), LocationID: uuid.New(), ConfiguredPath: "/music", InventoryPath: "/music",
+		RelativePath: "selected/track.flac", SizeBytes: 10, Mtime: time.Unix(1, 0),
+		Tags: json.RawMessage(`{"ALBUM":["Album"]}`), ProbeResult: json.RawMessage(`{}`), SourceSHA256: make([]byte, 32),
+		Fingerprint: &fingerprint, FingerprintWinner: &fingerprintID, FingerprintResultID: &fingerprintID,
+		FingerprintAlgorithmNamespace: &namespace, FingerprintAlgorithmID: &algorithm, FingerprintVersion: &version,
+		FingerprintParserVersion: &parser, FingerprintDuration: &duration,
+	}
+	location := incomingInventoryLocation(witness)
+	var err error
+	location.TechnicalIdentity, err = incomingTechnicalIdentity(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grouping := IncomingGroupingSnapshot{
+		Epoch: 1, Groups: []IncomingGroup{{ID: groupID, Revision: "group-r1", Members: []uuid.UUID{variantID}}},
+		Files: []IncomingFile{{VariantID: variantID, CaptureAnalysisID: analysisID, Locations: []IncomingLocation{location}}},
+	}
+	key, err := persistence.AcoustIDRequestCacheKeyForCapture(witness)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, foreignReady := range []bool{false, true} {
+		t.Run(fmt.Sprintf("foreign-ready=%t", foreignReady), func(t *testing.T) {
+			foreign := witness
+			foreign.RootID, foreign.WorkID, foreign.LocationID = uuid.New(), uuid.New(), uuid.New()
+			foreign.RelativePath = "foreign/track.flac"
+			foreign.Ready = foreignReady
+			otherFingerprint := "foreign-fingerprint"
+			foreign.Fingerprint = &otherFingerprint
+			if !foreignReady {
+				foreign.Fingerprint = nil
+			}
+			evaluator := newMatchingEvaluationService(
+				staticMatchingGroups{snapshot: grouping}, staticMatchingCaptures{foreign, witness},
+				staticAcoustIDMatchingProvider{staticMatchingProvider{snapshot: persistence.ProviderMatchingSnapshot{
+					Source:                     persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
+					Responses:                  map[string]*persistence.ProviderCachedResponse{"release-query": nil, "recording-query": nil},
+					AcceptedProjectionRevision: "projection-r1",
+				}}},
+				&baselineRaceStore{}, staticMatchingConfig{config: settings.MusicBrainzConfig{Mode: "self-hosted", BaseURL: "https://mb.example", Identity: "config"}},
+			)
+			scope := MatchingEvaluationQueryScope{
+				GroupIDs: []uuid.UUID{groupID}, ReleaseKeysByFile: map[uuid.UUID][]string{variantID: {}},
+				SearchKeysByFile:   map[uuid.UUID]MatchingSearchKeys{variantID: {Release: "release-query", Recording: "recording-query"}},
+				AcoustIDKeysByFile: map[uuid.UUID]string{variantID: key},
+			}
+			prepared, err := evaluator.Prepare(t.Context(), scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fences := prepared.evaluation.Provider.AcoustIDSources
+			if len(fences) != 1 || len(fences[0].SourceInputs) != 1 || fences[0].SourceInputs[0].Capture.LocationID != witness.LocationID {
+				t.Fatalf("AcoustID sources = %+v, want only selected witness", fences)
+			}
+			if got := prepared.evaluation.Groups[0].Members[0].WorkID; got != workID {
+				t.Fatalf("member work = %s, want selected witness %s", got, workID)
+			}
+			sealed, err := evaluator.prepareSealed(t.Context(), persistence.MatchingAcquisitionEvaluationInput{
+				SchemaVersion: 1, GroupIDs: scope.GroupIDs,
+				EvidenceCacheKeysByFile: map[uuid.UUID][]string{variantID: {"release-query"}},
+			}, nil, nil, nil)
+			if err != nil {
+				t.Fatalf("prepare live sealed evaluation: %v", err)
+			}
+			if got := sealed.evaluation.Groups[0].Members[0].WorkID; got != workID {
+				t.Fatalf("sealed member work = %s, want selected witness %s", got, workID)
+			}
+			evaluator.captures = staticMatchingCaptures{foreign}
+			if _, err := evaluator.Prepare(t.Context(), scope); !errors.Is(err, ErrMatchingEvaluationDeferred) {
+				t.Fatalf("missing witness = %v, want deferred instead of using foreign copy", err)
+			}
+		})
+	}
+}
+
 type staticMatchingGroups struct{ snapshot IncomingGroupingSnapshot }
 
 func (groups staticMatchingGroups) Snapshot(context.Context) (IncomingGroupingSnapshot, error) {
 	return groups.snapshot, nil
+}
+
+type staticMatchingCaptures []persistence.IncomingGroupingCapture
+
+func (captures staticMatchingCaptures) CurrentCaptures(context.Context) ([]persistence.IncomingGroupingCapture, error) {
+	return captures, nil
 }
 
 type blockingMatchingCaptures struct {
@@ -118,6 +205,12 @@ type staticMatchingProvider struct {
 
 func (provider staticMatchingProvider) GetMusicBrainzMatchingSnapshot(context.Context, string, string, []string, []string) (persistence.ProviderMatchingSnapshot, error) {
 	return provider.snapshot, nil
+}
+
+type staticAcoustIDMatchingProvider struct{ staticMatchingProvider }
+
+func (staticAcoustIDMatchingProvider) GetAcoustIDMatchingSnapshot(context.Context, []string) (persistence.AcoustIDCachedResponseSnapshot, error) {
+	return persistence.AcoustIDCachedResponseSnapshot{}, nil
 }
 
 type staticMatchingConfig struct{ config settings.MusicBrainzConfig }

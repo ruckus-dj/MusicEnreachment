@@ -68,6 +68,25 @@ func TestIncomingMatchEvaluationCASDistinguishesNeverAndEmptyAndSerializesWriter
 	}
 }
 
+func TestIncomingMatchEvaluationRejectsChangedSavedLocationWitness(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	fixture := newIncomingMatchFixture(t, ctx, db)
+	evaluation := fixture.evaluation(nil)
+
+	// Leave the current same-variant capture intact but make it differ from the
+	// saved physical witness. A capture found by variant alone still looks valid.
+	if _, err := db.ExecContext(ctx, `UPDATE incoming_group_member_location SET size_bytes=size_bytes+1
+		WHERE group_id=? AND variant_id=?`, fixture.group.ID, fixture.memberA); err != nil {
+		t.Fatal(err)
+	}
+	repository := persistence.NewIncomingMatchCandidateRepository(db)
+	if err := repository.ReplaceIfCurrent(ctx, evaluation, map[uuid.UUID]*string{fixture.group.ID: nil}); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("publish with changed location witness = %v, want conflict", err)
+	}
+}
+
 func TestIncomingMatchEvaluationRejectsStaleLookupAndUnownedDiscoveryPostgreSQL(t *testing.T) {
 	for _, test := range []struct {
 		name   string

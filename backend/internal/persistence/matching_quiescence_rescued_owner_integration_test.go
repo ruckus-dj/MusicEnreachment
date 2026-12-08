@@ -187,6 +187,29 @@ func TestQuiescencePreservesRescuedActiveOwnerPostgreSQL(t *testing.T) {
 	if currentRunID != newAdmission.OriginalRunID || generationAfter != newerGeneration {
 		t.Fatalf("quiescence changed the newer current run/generation: run=%s generation=%d, want run=%s generation=%d", currentRunID, generationAfter, newAdmission.OriginalRunID, newerGeneration)
 	}
+
+	// Another request arrived after the replacement was admitted and before the
+	// rescued delivery restarted. The scan must follow the pending generation,
+	// not just the intermediate replacement.
+	if err := inventory.AcknowledgeCurrentRequest(ctx, fixture.group.ID, newerGeneration); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{fixture.group.ID})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2 WHERE id=?`, parentJobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, outcome, err := setup.ClaimMatchingDelivery(ctx, parent.ID, 1, parentJobID, 2); err != nil || outcome != persistence.MatchingDeliveryObsolete {
+		t.Fatalf("restart obsolete delivery: outcome=%v err=%v", outcome, err)
+	}
+	var followup int64
+	if err := db.NewRaw(`SELECT generation FROM scan_pipeline_match_followup WHERE parent_run_id=? AND group_id=?`,
+		parent.ID, fixture.group.ID).Scan(ctx, &followup); err != nil || followup != newerGeneration+1 {
+		t.Fatalf("scan follows generation %d, want %d: %v", followup, newerGeneration+1, err)
+	}
 }
 
 func equalNullableInt64(left, right *int64) bool {

@@ -281,7 +281,7 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if canonical.SizeBytes != locked.Work.SizeBytes {
 			return fmt.Errorf("apply source sha256: canonical digest has conflicting size")
 		}
-		shared := incomingSharedAnalysisResults{variant: &canonical.ID}
+		var shared incomingSharedAnalysisResults
 		if err := promoteSourceResults(ctx, tx, locked, canonical, &shared); err != nil {
 			return fmt.Errorf("apply source sha256: promote selected results: %w", err)
 		}

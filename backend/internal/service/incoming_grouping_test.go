@@ -7,31 +7,41 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestGroupIncomingFilesMBIDCrossRootAndStableRevision(t *testing.T) {
+func TestGroupIncomingFilesMBIDDoesNotCrossFolders(t *testing.T) {
 	first := incomingTestFile("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000021", "one/track.flac", map[string][]string{"MUSICBRAINZ_ALBUMID": {" 123E4567-E89B-12D3-A456-426614174000 "}, "ALBUM": {"Record"}, "ARTIST": {"Artist"}})
 	second := incomingTestFile("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000022", "other/track.flac", map[string][]string{"MUSICBRAINZ_ALBUMID": {"123e4567-e89b-12d3-a456-426614174000"}, "ALBUM": {"Record"}, "ARTIST": {"Artist"}})
 	groups, err := GroupIncomingFiles([]IncomingFile{first, second})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(groups) != 1 || len(groups[0].Members) != 2 {
-		t.Fatalf("expected cross-root MBID group, got %#v", groups)
+	if len(groups) != 2 || len(groups[0].Members) != 1 || len(groups[1].Members) != 1 {
+		t.Fatalf("identical MBIDs must not merge folders, got %#v", groups)
 	}
 	reversed, err := GroupIncomingFiles([]IncomingFile{second, first})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if groups[0].ID != reversed[0].ID || groups[0].Revision != reversed[0].Revision {
+	if !reflect.DeepEqual(groups, reversed) {
 		t.Fatalf("input permutation changed identity/revision: %#v %#v", groups, reversed)
 	}
-	changed := second
-	changed.Locations = []IncomingLocation{second.Locations[0], {RootID: second.Locations[0].RootID, RelativePath: "alternate/track.flac", SizeBytes: 10, Mtime: "mtime"}}
-	updated, err := GroupIncomingFiles([]IncomingFile{first, changed})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated[0].ID != groups[0].ID || updated[0].Revision == groups[0].Revision {
-		t.Fatalf("membership identity or revision semantics wrong: %#v %#v", groups[0], updated[0])
+}
+
+func TestGroupIncomingFilesFolderBoundaries(t *testing.T) {
+	first := incomingTestFile("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000021", "album/a.flac", map[string][]string{"MUSICBRAINZ_ALBUMID": {"123e4567-e89b-12d3-a456-426614174000"}})
+	for _, tc := range []struct {
+		name, root, path string
+	}{
+		{"sibling", "00000000-0000-4000-8000-000000000021", "other/b.flac"},
+		{"nested", "00000000-0000-4000-8000-000000000021", "album/CD2/b.flac"},
+		{"other_root_same_path", "00000000-0000-4000-8000-000000000022", "album/b.flac"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			second := incomingTestFile("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000012", tc.root, tc.path, first.Tags)
+			groups, err := GroupIncomingFiles([]IncomingFile{first, second})
+			if err != nil || len(groups) != 2 {
+				t.Fatalf("different root/direct parent must stay separate: groups=%+v err=%v", groups, err)
+			}
+		})
 	}
 }
 
@@ -64,7 +74,7 @@ func TestReplayIncomingGroupingActionsUsesCurrentPartition(t *testing.T) {
 func TestGroupIncomingFilesEditionFieldsAndDiscNumber(t *testing.T) {
 	baseTags := map[string][]string{"ALBUM": {"Album"}, "ALBUMARTIST": {"Artist"}, "ALBUMDATE": {"2001"}, "CATALOGNUMBER": {"cat"}, "RELEASECOUNTRY": {"US"}, "DISCNUMBER": {"1"}}
 	a := incomingTestFile("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000021", "a.flac", baseTags)
-	b := incomingTestFile("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000022", "b.flac", map[string][]string{"ALBUM": {"Album"}, "ALBUMARTIST": {"Artist"}, "DATE": {"2001"}, "CATALOG": {"cat"}, "RELEASECOUNTRY": {"US"}, "DISCNUMBER": {"2"}})
+	b := incomingTestFile("00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000012", "00000000-0000-4000-8000-000000000021", "b.flac", map[string][]string{"ALBUM": {"Album"}, "ALBUMARTIST": {"Artist"}, "DATE": {"2001"}, "CATALOG": {"cat"}, "RELEASECOUNTRY": {"US"}, "DISCNUMBER": {"2"}})
 	groups, err := GroupIncomingFiles([]IncomingFile{a, b})
 	if err != nil {
 		t.Fatal(err)
@@ -97,8 +107,8 @@ func TestGroupIncomingFilesFallbackAndMultiValueNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(groups) != 1 {
-		t.Fatalf("normalized full arrays should group across roots, got %#v", groups)
+	if len(groups) != 2 {
+		t.Fatalf("normalized full arrays must not group across roots, got %#v", groups)
 	}
 	if !reflect.DeepEqual(incomingFields(a.Tags).Artist, []string{"first", "second"}) {
 		t.Fatalf("artist order/dedup not retained: %#v", incomingFields(a.Tags).Artist)
@@ -134,8 +144,7 @@ func TestGroupIncomingFilesFallbackAndMultiValueNormalization(t *testing.T) {
 }
 
 // TestGroupIncomingFilesFolderFallbackKeepsEditionFields locks the fallback
-// contract: A4 sufficiency governs cross-folder grouping, it is not permission
-// to ignore same-folder conflicts. Files that fall back to their folder must
+// contract: folder boundaries do not override same-folder conflicts. Files must
 // still agree on every captured edition field; conflicting filled values and a
 // missing value versus a filled one stay in separate groups, while genuinely
 // absent edition tags and cross-folder insufficiency keep their prior behavior.

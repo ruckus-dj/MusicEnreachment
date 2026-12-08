@@ -86,13 +86,14 @@ func incomingGroupsRequest(t *testing.T, handler http.Handler, method, path, bod
 
 func incomingCaptures(ids ...uuid.UUID) []persistence.IncomingGroupingCapture {
 	result := make([]persistence.IncomingGroupingCapture, len(ids))
+	root := uuid.New()
 	for i, id := range ids {
-		analysis, work, root, location := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-		date := "2020"
+		analysis, work, location := uuid.New(), uuid.New(), uuid.New()
+		folder := "album"
 		if i == len(ids)-1 {
-			date = "2021"
+			folder = "other-folder"
 		}
-		result[i] = persistence.IncomingGroupingCapture{VariantID: id, WorkID: work, CaptureAnalysisID: &analysis, RootID: root, LocationID: location, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: fmt.Sprintf("album/%s.flac", id), SizeBytes: 10, Mtime: time.Now(), Tags: json.RawMessage(fmt.Sprintf(`{"ALBUM":["A"],"ARTIST":["B"],"DATE":["%s"]}`, date)), Ready: true}
+		result[i] = persistence.IncomingGroupingCapture{VariantID: id, WorkID: work, CaptureAnalysisID: &analysis, RootID: root, LocationID: location, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: fmt.Sprintf("%s/%s.flac", folder, id), SizeBytes: 10, Mtime: time.Now(), Tags: json.RawMessage(`{"ALBUM":["A"],"ARTIST":["B"],"DATE":["2020"]}`), Ready: true}
 	}
 	return result
 }
@@ -130,10 +131,6 @@ func TestIncomingGroupsAPIStaleAndInvalidEdits(t *testing.T) {
 
 func TestIncomingGroupsPreviewDraftConfirmsAreStatelessAndFenced(t *testing.T) {
 	first, second, third := uuid.New(), uuid.New(), uuid.New()
-	auto := []service.IncomingGroup{
-		{ID: uuid.New(), Members: []uuid.UUID{first, second}},
-		{ID: uuid.New(), Members: []uuid.UUID{third}},
-	}
 	cases := []struct {
 		name   string
 		action func(*testing.T, incomingGroupsBody) map[string]any
@@ -159,10 +156,11 @@ func TestIncomingGroupsPreviewDraftConfirmsAreStatelessAndFenced(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := &incomingGroupsTestStore{state: persistence.IncomingGroupingState{Revision: 4}}
 			store.captures = incomingCaptures(first, second, third)
-			// The fake's persisted groups are materialized by the initial GET just as a
-			// production GET refreshes its derived view. The snapshot shape remains real.
-			store.groups = persistedIncoming(auto)
-			handler := HandlerWithDependencies(Dependencies{IncomingGroups: service.NewIncomingGroups(store)})
+			groups := service.NewIncomingGroups(store)
+			if err := groups.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			handler := HandlerWithDependencies(Dependencies{IncomingGroups: groups})
 			initial := incomingGroupsRequest(t, handler, http.MethodGet, "/incoming-groups", "")
 			if initial.Code != http.StatusOK {
 				t.Fatalf("initial snapshot: %d %s", initial.Code, initial.Body.String())

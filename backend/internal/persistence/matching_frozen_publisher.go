@@ -115,7 +115,7 @@ func (repository *SetupManagerRepository) PublishFrozenMatchingEvaluationForDeli
 			if err := requestFrozenMatchingRefresh(ctx, tx, runID, groupID); err != nil {
 				return err
 			}
-			if err := settleFrozenEvaluationDelivery(ctx, tx, operation, claim, "stale"); err != nil {
+			if err := settleMatchingEvaluationDelivery(ctx, tx, operation, riverJobID, claim.ExecutionEpoch, "stale"); err != nil {
 				return err
 			}
 			changed = true
@@ -159,7 +159,7 @@ func (repository *SetupManagerRepository) PublishFrozenMatchingEvaluationForDeli
 		} else if err := recordScanPipelineMatchingReview(ctx, tx, runID, groupID); err != nil {
 			return err
 		}
-		if err := settleFrozenEvaluationDelivery(ctx, tx, operation, claim, "succeeded"); err != nil {
+		if err := settleMatchingEvaluationDelivery(ctx, tx, operation, riverJobID, claim.ExecutionEpoch, "succeeded"); err != nil {
 			return err
 		}
 		changed = true
@@ -289,29 +289,29 @@ func requestFrozenMatchingRefresh(ctx context.Context, tx bun.Tx, parentRunID, g
 	return recordScanPipelineMatchingFollowup(ctx, tx, parentRunID, groupID)
 }
 
-func settleFrozenEvaluationDelivery(ctx context.Context, tx bun.Tx, operation *Operation, claim MatchingDeliveryClaim, stage string) error {
+func settleMatchingEvaluationDelivery(ctx context.Context, tx bun.Tx, operation *Operation, riverJobID, executionEpoch int64, stage string) error {
 	now := time.Now().UTC()
 	operation.State, operation.Stage = "succeeded", stage
 	operation.SafeError, operation.ProviderDeliveryClaimedAt = nil, nil
 	operation.FinishedAt, operation.UpdatedAt = &now, now
 	if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "provider_delivery_claimed_at", "updated_at").WherePK().Exec(ctx); err != nil {
-		return fmt.Errorf("publish frozen matching evaluation: complete operation: %w", err)
+		return fmt.Errorf("settle matching evaluation delivery: complete operation: %w", err)
 	}
 	result, err := tx.NewRaw(`UPDATE matching_run SET state='succeeded',active_river_job_id=NULL,active_river_attempt=NULL,active_execution_epoch=NULL,updated_at=? WHERE id=? AND execution_epoch=?`,
-		now, operation.ID, claim.ExecutionEpoch).Exec(ctx)
+		now, operation.ID, executionEpoch).Exec(ctx)
 	if err != nil {
-		return fmt.Errorf("publish frozen matching evaluation: complete run: %w", err)
+		return fmt.Errorf("settle matching evaluation delivery: complete run: %w", err)
 	}
 	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		return fmt.Errorf("publish frozen matching evaluation: run completion was not applied")
+		return fmt.Errorf("settle matching evaluation delivery: run completion was not applied")
 	}
 	result, err = tx.NewRaw(`UPDATE matching_delivery SET consumed_at=? WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`,
-		now, operation.ID, *operation.RiverJobID, operation.Attempt).Exec(ctx)
+		now, operation.ID, riverJobID, operation.Attempt).Exec(ctx)
 	if err != nil {
-		return fmt.Errorf("publish frozen matching evaluation: consume delivery: %w", err)
+		return fmt.Errorf("settle matching evaluation delivery: consume delivery: %w", err)
 	}
 	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		return fmt.Errorf("publish frozen matching evaluation: delivery consumption was not applied")
+		return fmt.Errorf("settle matching evaluation delivery: delivery consumption was not applied")
 	}
 	return nil
 }
