@@ -46,9 +46,10 @@ func (executor *blockingCatalogExecutor) ExecuteCatalogEntity(ctx context.Contex
 func TestMusicBrainzEnrichmentTerminalUncapsRiverPostgreSQL(t *testing.T) {
 	for _, reconnect := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reconnect=%t", reconnect), func(t *testing.T) {
+			// Fixture cloning has its own deadline and must not consume the delivery budget.
+			db := testpostgres.OpenMigratedWithRiver(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			db := testpostgres.OpenMigratedWithRiver(t)
 			registry := settings.New(persistence.NewSettingsRepository(db), nil)
 			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://musicbrainz.example"); err != nil {
 				t.Fatal(err)
@@ -151,11 +152,19 @@ func TestMusicBrainzEnrichmentTerminalUncapsRiverPostgreSQL(t *testing.T) {
 			if err := client.Start(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			defer stopRiverClient(t, client)
+			defer func() {
+				// Stop waits for running jobs, including a delivery that starts just after a test failure.
+				select {
+				case <-executor.release:
+				default:
+					close(executor.release)
+				}
+				stopRiverClient(t, client)
+			}()
 			select {
 			case <-executor.started:
 			case <-ctx.Done():
-				t.Fatal("capped delivery did not start")
+				t.Fatalf("capped delivery did not start: %v", ctx.Err())
 			}
 			close(executor.release)
 			if reconnect {
