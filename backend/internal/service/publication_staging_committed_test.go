@@ -22,7 +22,9 @@ func TestRemoveCommittedPublicationStaging(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				_ = work.dir.Close()
+				if work.dir != nil {
+					_ = work.dir.Close()
+				}
 				if work.lease != nil {
 					_ = work.lease.Close()
 				}
@@ -70,6 +72,12 @@ func TestRemoveCommittedPublicationStaging(t *testing.T) {
 			if mode == "removed" {
 				if err != nil {
 					t.Fatal(err)
+				}
+				// Windows removes the directory only after its last handle closes.
+				closeErr := work.dir.Close()
+				work.dir = nil
+				if closeErr != nil {
+					t.Fatal(closeErr)
 				}
 				if _, err := os.Stat(work.absolute); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("committed directory still exists: %v", err)
