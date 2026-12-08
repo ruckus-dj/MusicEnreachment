@@ -1,10 +1,6 @@
-import type { ReactNode } from "react";
 import type { SourceTechnicalResultResponse } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import {
-  MeloTroveSourcesBinder,
-  MeloTroveSourcesContent,
-} from "../../ui/app/MeloTroveProvider";
+import type { SourcesPage } from "../../ui/features/sources/SourcesRouteOutlet";
 import {
   type SourceInspectorStepName,
   type SourceInspectorTechnicalResult,
@@ -19,15 +15,10 @@ import {
 import { renderSourceError } from "./sourcesApi";
 import { useSourceInspector } from "./useSourceInspector";
 
-export function SourceInspectorScreen({
-  sourceId,
-  locationId,
-  children,
-}: {
-  readonly sourceId: string;
-  readonly locationId: string;
-  readonly children?: ReactNode;
-}) {
+export function useSourceInspectorModel(
+  sourceId: string,
+  locationId: string,
+): Extract<SourcesPage, { view: "location" }> {
   const { locale } = useI18n();
   const t = (
     key: Parameters<typeof sourceMessage>[1],
@@ -107,56 +98,50 @@ export function SourceInspectorScreen({
       }
     : undefined;
 
-  return (
-    <MeloTroveSourcesBinder
-      model={{
-        view: "location",
-        locale,
-        sourcesHref,
-        sourceHref: sourceDetailHref(sourceId),
-        file,
-        steps,
-        sha256: sha256 && {
-          value: sha256.value,
-          provenance: getStep("sha256")?.reuse_origin,
-        },
-        probe: detail?.result && {
-          result: technicalResult(detail.result),
-          provenance: getStep("probe")?.reuse_origin,
-        },
-        fingerprintReady: !!fingerprint,
-        metadata: metadata && {
-          tags: metadata.tags,
-          provenance: metadata.provenance,
-        },
-        artifact,
-        retryAvailable,
-        onRetryStep: (name) => void inspector.action("retry", name),
-        fingerprintRerunAvailable,
-        onRerunFingerprint: () => void inspector.action("rerun"),
-        matching: detail && {
-          eligible: detail.matching_eligible,
-          reason: !detail.matching_eligible
-            ? detail.result?.streams?.length === 0
-              ? t("noAudioSupport")
-              : detail.result?.streams && detail.result.streams.length > 1
-                ? t("multipleAudioSupport")
-                : undefined
-            : undefined,
-        },
-        loading,
-        busy,
-        pending,
-        operationState: operation?.state,
-        operationStage: operation?.stage,
-        streamInterrupted: !!streamError,
-        error: error ? renderSourceError(error, locale) : undefined,
-        onRetryLoad: () => void inspector.load(),
-      }}
-    >
-      {children ?? <MeloTroveSourcesContent />}
-    </MeloTroveSourcesBinder>
-  );
+  return {
+    view: "location",
+    locale,
+    sourcesHref,
+    sourceHref: sourceDetailHref(sourceId),
+    file,
+    steps,
+    sha256: sha256 && {
+      value: sha256.value,
+      provenance: getStep("sha256")?.reuse_origin,
+    },
+    probe: detail?.result && {
+      result: technicalResult(detail.result),
+      provenance: getStep("probe")?.reuse_origin,
+    },
+    fingerprintReady: !!fingerprint,
+    metadata: metadata && {
+      tags: metadata.tags,
+      provenance: metadata.provenance,
+    },
+    artifact,
+    retryAvailable,
+    onRetryStep: (name) => void inspector.action("retry", name),
+    fingerprintRerunAvailable,
+    onRerunFingerprint: () => void inspector.action("rerun"),
+    matching: detail && {
+      eligible: detail.matching_eligible,
+      reason: !detail.matching_eligible
+        ? detail.result?.streams?.length === 0
+          ? t("noAudioSupport")
+          : detail.result?.streams && detail.result.streams.length > 1
+            ? t("multipleAudioSupport")
+            : undefined
+        : undefined,
+    },
+    loading,
+    busy,
+    pending,
+    operationState: operation?.state,
+    operationStage: operation?.stage,
+    streamInterrupted: !!streamError,
+    error: error ? renderSourceError(error, locale) : undefined,
+    onRetryLoad: () => void inspector.load(),
+  };
 }
 
 function technicalResult(

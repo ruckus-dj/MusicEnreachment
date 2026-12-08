@@ -2,10 +2,10 @@ import type { Key, ReactNode } from "react";
 import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import { type SettingsTabID, settingsTabIDs } from "./settingsRoute";
 
-export const settingsTabKeys = settingsTabIDs;
-export type SettingsTabKey = SettingsTabID;
+const settingsTabKeys = settingsTabIDs;
+type SettingsTabKey = SettingsTabID;
 
-export type SettingsTabsLocale = "en" | "ru";
+type SettingsTabsLocale = "en" | "ru";
 
 type SettingsTabsCopy = { label: string } & Record<SettingsTabKey, string>;
 

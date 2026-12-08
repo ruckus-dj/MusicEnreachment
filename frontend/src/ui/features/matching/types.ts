@@ -63,18 +63,6 @@ export type MatchingWorkspaceSavedScores =
       Record<string, Readonly<Record<string, Readonly<Record<string, number>>>>>
     >;
 
-export type MatchingWorkspaceSavedReference = {
-  memberId: string;
-  trackId: string;
-  confidence?: number;
-};
-
-export type MatchingWorkspacePositionContext = {
-  position: MatchingWorkspacePosition;
-  assigned: readonly MatchingWorkspaceSource[];
-  saved: readonly MatchingWorkspaceSavedReference[];
-};
-
 /** One saved candidate position, including the assignment confidence. */
 export type MatchingWorkspaceCandidatePosition = {
   track_id: string;

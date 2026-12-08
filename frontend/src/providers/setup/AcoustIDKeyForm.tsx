@@ -1,14 +1,10 @@
-import { type ReactNode, useState } from "react";
+import { useState } from "react";
 import {
   deleteAcoustidApplicationKey,
   setAcoustidApplicationKey,
 } from "../../api/generated/client";
 import { useI18n } from "../../app/i18n/host";
 import type { SetupAcoustIDViewProps } from "../../ui/features/setup/SetupProvidersView";
-import {
-  SetupAcoustIDDataBinder,
-  type SetupAcoustIDProviderProps,
-} from "../../ui/features/setup/SetupScreenView";
 import {
   type SetupFeedback,
   setupFeedback,
@@ -17,23 +13,19 @@ import {
   setupMessage,
 } from "../../ui/features/setup/setupMessages";
 
-export function SetupAcoustIDBinder({
-  children,
-  ...props
-}: SetupAcoustIDProviderProps & { children: ReactNode }) {
-  const model = useSetupAcoustIDModel(props);
-  return (
-    <SetupAcoustIDDataBinder model={model}>{children}</SetupAcoustIDDataBinder>
-  );
-}
-
-function useSetupAcoustIDModel({
+export function useSetupAcoustIDModel({
   hasKey,
   verified,
   onChanged,
   onBusyChange,
   disabled,
-}: SetupAcoustIDProviderProps): SetupAcoustIDViewProps {
+}: {
+  hasKey: boolean;
+  verified?: boolean;
+  onChanged: () => unknown;
+  onBusyChange?: (busy: boolean) => void;
+  disabled?: boolean;
+}): SetupAcoustIDViewProps {
   const { locale } = useI18n();
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);

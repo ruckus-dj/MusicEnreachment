@@ -1,5 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { ReleaseMetadataEditorOutlet } from "../../../../ui/features/library/metadata/ReleaseMetadataEditorOutlet";
 import { I18nProvider } from "../../demoPreferences";
@@ -9,7 +8,7 @@ import {
   originalArtists,
   originalReleases,
 } from "../catalogData";
-import { ReleaseMetadataEditor } from "./ReleaseMetadataEditor";
+import { useDemoReleaseMetadataEditorModel } from "./ReleaseMetadataEditor";
 
 let previousLanguagePreference: string | null = null;
 
@@ -30,30 +29,41 @@ afterEach(() => {
     );
 });
 
-function renderEditor(release: (typeof originalReleases)[number]) {
+function renderEditor(
+  release: (typeof originalReleases)[number],
+  onSave?: (updated: typeof release) => Promise<void>,
+) {
   let saved: typeof release | undefined;
-  const view = render(
+  const editor = (visible: boolean) => (
     <I18nProvider>
       <ReleaseMetadataEditorOutlet
+        visible={visible}
         source={{
-          bind: (children: ReactNode, visible: boolean) => (
-            <ReleaseMetadataEditor
-              release={release}
-              artists={originalArtists}
-              genresLoaded
-              visible={visible}
-              onSave={(updated) => {
-                saved = updated;
-              }}
-            >
-              {children}
-            </ReleaseMetadataEditor>
-          ),
+          key: release.id,
+          useModel(editing) {
+            return useDemoReleaseMetadataEditorModel(
+              {
+                release,
+                artists: originalArtists,
+                genresLoaded: true,
+                onSave(updated) {
+                  saved = updated;
+                  return onSave?.(updated);
+                },
+              },
+              editing,
+            );
+          },
         }}
       />
-    </I18nProvider>,
+    </I18nProvider>
   );
-  return { saved: () => saved, unmount: view.unmount };
+  const view = render(editor(true));
+  return {
+    saved: () => saved,
+    unmount: view.unmount,
+    show: (visible: boolean) => view.rerender(editor(visible)),
+  };
 }
 
 function titleState() {
@@ -67,6 +77,43 @@ function titleInput() {
     'input[data-metadata-keys~="album"]',
   );
 }
+
+it("keeps the draft on failure and returns to read mode when a hidden save completes", async () => {
+  const release = structuredClone(originalReleases[0]);
+  if (!release) throw new Error("Missing release fixture");
+  let finishSave: () => void = () => {
+    throw new Error("No save pending");
+  };
+  let failSave = true;
+  const editor = renderEditor(release, () => {
+    if (failSave) return Promise.reject(new Error("Save could not complete"));
+    return new Promise<void>((resolve) => {
+      finishSave = resolve;
+    });
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  fireEvent.change(titleState(), { target: { value: "value" } });
+  const title = titleInput();
+  if (!title) throw new Error("Missing album metadata field");
+  fireEvent.change(title, { target: { value: "Updated title" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Save could not complete",
+  );
+  expect(titleInput()).toHaveValue("Updated title");
+
+  failSave = false;
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  editor.show(false);
+  expect(
+    screen.queryByRole("button", { name: "Cancel" }),
+  ).not.toBeInTheDocument();
+  await act(async () => finishSave());
+  editor.show(true);
+  expect(screen.getByRole("button", { name: "Edit" })).toBeEnabled();
+});
 
 it("persists an explicitly cleared release title and resets it on cancel", () => {
   const release = structuredClone(originalReleases[0]);

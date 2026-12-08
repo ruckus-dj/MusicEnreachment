@@ -12,10 +12,7 @@ interface GroupEvidence {
   otherFiles: number;
 }
 
-export type IncomingGroupName = Pick<
-  GroupEvidence,
-  "album" | "path" | "otherFiles"
->;
+type IncomingGroupName = Pick<GroupEvidence, "album" | "path" | "otherFiles">;
 
 function foldedTitle(title: string) {
   return title.normalize("NFC").toLowerCase();

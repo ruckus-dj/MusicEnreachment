@@ -16,6 +16,8 @@ import type {
 } from "../../api/generated/client.schemas";
 import { I18nProvider } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
+import { GenreMetadataEditorOutlet } from "../../ui/features/library/GenreMetadataEditorOutlet";
+import { LibraryPositionEditorsView } from "../../ui/features/library/LibraryPositionEditorsView";
 
 const api = vi.hoisted(() => ({
   getGenreCatalog: vi.fn(),
@@ -30,7 +32,22 @@ const api = vi.hoisted(() => ({
 
 vi.mock("../../api/generated/client", () => api);
 
-import { GenreMetadataEditor } from "./GenreMetadataEditor";
+import { useGenreMetadataEditorModel } from "./GenreMetadataEditor";
+
+function GenreMetadataEditor(
+  props: Parameters<typeof useGenreMetadataEditorModel>[0],
+) {
+  return (
+    <GenreMetadataEditorOutlet
+      source={{
+        key: `${props.owner}:${props.ownerId}`,
+        useModel(context) {
+          return useGenreMetadataEditorModel(props, context);
+        },
+      }}
+    />
+  );
+}
 
 const metadata = (
   revision = 4,
@@ -733,6 +750,7 @@ it("cancels Escape only in the focused editor and preserves another editor's dra
   });
 
   fireEvent.click(release.getByRole("button", { name: "Изменить" }));
+  expect(release.getByRole("button", { name: "Жанры релиза" })).toHaveFocus();
   fireEvent.click(release.getByRole("button", { name: "Очистить жанры" }));
   fireEvent.click(recording.getByRole("button", { name: "Изменить" }));
   fireEvent.click(recording.getByRole("button", { name: "Очистить жанры" }));
@@ -742,7 +760,7 @@ it("cancels Escape only in the focused editor and preserves another editor's dra
   focusedReleaseAction.focus();
   fireEvent.keyDown(focusedReleaseAction, { key: "Escape" });
 
-  expect(release.getByRole("button", { name: "Изменить" })).toBeInTheDocument();
+  expect(release.getByRole("button", { name: "Изменить" })).toHaveFocus();
   expect(recording.getByRole("button", { name: "Сохранить" })).toBeEnabled();
   expect(recording.getByText("Жанры явно очищены.")).toBeInTheDocument();
 });
@@ -768,4 +786,44 @@ it("closes the genre dialog on Escape without canceling the parent draft", async
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Сохранить" })).toBeEnabled();
   expect(screen.getByText("Жанры явно очищены.")).toBeInTheDocument();
+});
+
+it("mounts the genre adapter only for an active position and does not restore a hidden draft", async () => {
+  api.getLibraryRecordingMetadata.mockResolvedValue({
+    status: 200,
+    data: metadata(8, { state: "value", value: [indie] }),
+  });
+  function position(active: boolean) {
+    return (
+      <I18nProvider>
+        <LibraryPositionEditorsView
+          locale="ru"
+          active={active}
+          genre={{
+            key: "recording:visible",
+            useModel(context) {
+              return useGenreMetadataEditorModel(
+                { owner: "recording", ownerId: "visible" },
+                context,
+              );
+            },
+          }}
+        />
+      </I18nProvider>
+    );
+  }
+  const view = render(position(false));
+  expect(api.getLibraryRecordingMetadata).not.toHaveBeenCalled();
+  view.rerender(position(true));
+  expect(await screen.findByText("Indie Rock")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Изменить" }));
+  fireEvent.click(screen.getByRole("button", { name: "Очистить жанры" }));
+  expect(screen.getByRole("button", { name: "Сохранить" })).toBeEnabled();
+
+  view.rerender(position(false));
+  expect(screen.queryByRole("region", { name: "Жанры записи" })).toBeNull();
+  view.rerender(position(true));
+  expect(await screen.findByText("Indie Rock")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Изменить" })).toBeEnabled();
+  expect(api.patchLibraryRecordingMetadata).not.toHaveBeenCalled();
 });

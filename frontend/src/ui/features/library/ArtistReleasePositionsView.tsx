@@ -1,4 +1,4 @@
-import type { ComponentProps } from "react";
+import { type ComponentProps, useContext } from "react";
 import { AppButton } from "../../components/AppButton";
 import type { Locale } from "../../i18n/types";
 import { catalogueMessage } from "./catalogueMessages";
@@ -7,6 +7,11 @@ import {
   LibraryArtistReleaseTracksView,
 } from "./LibraryArtistReleaseTracksView";
 import { LibraryPaginationControls } from "./LibraryPaginationView";
+import { LibrarySelectionControlContext } from "./LibrarySelectionWorkspace";
+import type {
+  LibraryModelReader,
+  LibraryModelSource,
+} from "./libraryModelSource";
 
 /** Separate positions transport states; the edition heading stays outside. */
 export type ArtistReleasePositionsModel =
@@ -30,19 +35,24 @@ const errorPanelClass =
  * module renders the shared track table, pagination and status copy for one
  * expanded edition.
  */
-export function ArtistReleasePositionsView({
-  locale,
-  releaseTitle,
-  positions,
-  releaseSelection,
-}: {
+type ArtistReleasePositionsViewProps = {
   locale: Locale;
+  releaseId?: string;
   releaseTitle: string;
   positions: ArtistReleasePositionsModel;
   releaseSelection?: ComponentProps<
     typeof LibraryArtistReleaseTracksView
   >["releaseSelection"];
-}) {
+};
+
+function ArtistReleasePositionsView({
+  locale,
+  releaseId,
+  releaseTitle,
+  positions,
+  releaseSelection,
+}: ArtistReleasePositionsViewProps) {
+  const control = useContext(LibrarySelectionControlContext);
   if (positions.state === "loading")
     return <p role="status">{catalogueMessage(locale, "loadingPositions")}</p>;
   if (positions.state === "error")
@@ -59,12 +69,58 @@ export function ArtistReleasePositionsView({
       <LibraryArtistReleaseTracksView
         locale={locale}
         releaseTitle={releaseTitle}
-        tracks={positions.tracks}
-        releaseSelection={releaseSelection}
+        tracks={
+          control && releaseId
+            ? positions.tracks.map((track) => ({
+                ...track,
+                selection: control({
+                  kind: "position",
+                  position: {
+                    release_id: releaseId,
+                    position_id: track.id,
+                    title: track.title,
+                    release_title: releaseTitle,
+                  },
+                }),
+              }))
+            : positions.tracks
+        }
+        releaseSelection={
+          control && releaseId
+            ? control({ kind: "release", id: releaseId })
+            : releaseSelection
+        }
       />
       {positions.pagination && (
         <LibraryPaginationControls {...positions.pagination} />
       )}
     </div>
+  );
+}
+
+export type ArtistReleasePositionsSource =
+  LibraryModelSource<ArtistReleasePositionsModel>;
+
+type PositionsFrame = Omit<ArtistReleasePositionsViewProps, "positions">;
+
+function ReadPositions({
+  useModel,
+  ...frame
+}: PositionsFrame &
+  Pick<LibraryModelReader<ArtistReleasePositionsModel>, "useModel">) {
+  const positions = useModel();
+  return positions ? (
+    <ArtistReleasePositionsView {...frame} positions={positions} />
+  ) : null;
+}
+
+export function ArtistReleasePositionsOutlet({
+  source,
+  ...frame
+}: PositionsFrame & { source: ArtistReleasePositionsSource }) {
+  return "useModel" in source ? (
+    <ReadPositions {...frame} key={source.key} useModel={source.useModel} />
+  ) : (
+    <ArtistReleasePositionsView {...frame} positions={source} />
   );
 }

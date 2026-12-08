@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   getGetIncomingGroupMatchingQueryKey,
   getGetIncomingGroupsQueryKey,
@@ -7,19 +7,20 @@ import {
 } from "../../api/generated/client";
 import type { OperationResponse } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import { ManualReleasePreparationDataBinder } from "../../ui/features/matching/ManualReleasePreparationOutlet";
+import type { ManualReleasePreparationModel } from "../../ui/features/matching/ManualReleasePreparationOutlet";
 import {
   type ManualReleasePreparationError,
   type ManualReleasePreparationMessageKey,
   manualReleasePreparationMessage,
 } from "../../ui/features/matching/manualReleasePreparationContract";
+import { bindIncomingHook } from "./bindIncomingHook";
 import {
   errorAfterSnapshotRead,
   type IncomingOperationError,
-  IncomingOperationFollower,
+  useIncomingOperationFollower,
 } from "./IncomingOperationFollower";
 
-export type ManualReleasePickerProps = {
+type ManualReleasePickerProps = {
   groupId: string;
   groupRevision: string;
   evaluationRevision?: string;
@@ -104,7 +105,7 @@ function operationIsPending(
   );
 }
 
-export function ManualReleasePicker({
+export function useManualReleasePicker({
   groupId,
   groupRevision,
   evaluationRevision,
@@ -113,8 +114,7 @@ export function ManualReleasePicker({
   requestedRelease,
   onPendingChange,
   onPrepared,
-  children,
-}: ManualReleasePickerProps & { children: ReactNode }) {
+}: ManualReleasePickerProps): ManualReleasePreparationModel {
   const { locale } = useI18n();
   const message = (
     key: ManualReleasePreparationMessageKey,
@@ -413,93 +413,81 @@ export function ManualReleasePicker({
     void admit(state.value);
   }
 
-  return (
-    <>
-      {operations.map(([, item]) => (
-        <IncomingOperationFollower
-          key={item.operationId}
-          operationId={item.operationId as string}
-          enabled={
-            snapshots[item.operationId as string]?.state !== "succeeded" &&
-            snapshots[item.operationId as string]?.state !== "failed"
-          }
-          refreshers={refreshers}
-          onSnapshot={(snapshot) => {
-            setSnapshots((current) => ({
-              ...current,
-              [snapshot.id]: snapshot,
-            }));
-            if (snapshot.state === "succeeded" || snapshot.state === "failed")
-              setOperationErrors((current) => {
-                if (current[snapshot.id]?.kind !== "stream") return current;
-                const next = { ...current };
-                delete next[snapshot.id];
-                return next;
-              });
-          }}
-          onSnapshotRead={(_snapshot, source) =>
+  return {
+    observers: operations.map(([, item]) => ({
+      key: item.operationId as string,
+      useObserver: bindIncomingHook(useIncomingOperationFollower, {
+        operationId: item.operationId as string,
+        enabled:
+          snapshots[item.operationId as string]?.state !== "succeeded" &&
+          snapshots[item.operationId as string]?.state !== "failed",
+        refreshers,
+        onSnapshot: (snapshot) => {
+          setSnapshots((current) => ({
+            ...current,
+            [snapshot.id]: snapshot,
+          }));
+          if (snapshot.state === "succeeded" || snapshot.state === "failed")
             setOperationErrors((current) => {
-              const error = errorAfterSnapshotRead(
-                current[item.operationId as string],
-                source,
-              );
-              if (error === current[item.operationId as string]) return current;
+              if (current[snapshot.id]?.kind !== "stream") return current;
               const next = { ...current };
-              if (error) next[item.operationId as string] = error;
-              else delete next[item.operationId as string];
+              delete next[snapshot.id];
               return next;
-            })
-          }
-          onError={(error) =>
-            setOperationErrors((current) =>
-              current[item.operationId as string]?.kind === "stream"
-                ? current
-                : {
-                    ...current,
-                    [item.operationId as string]: {
-                      message: error.message,
-                      kind: "rest",
-                    },
+            });
+        },
+        onSnapshotRead: (_snapshot, source) =>
+          setOperationErrors((current) => {
+            const error = errorAfterSnapshotRead(
+              current[item.operationId as string],
+              source,
+            );
+            if (error === current[item.operationId as string]) return current;
+            const next = { ...current };
+            if (error) next[item.operationId as string] = error;
+            else delete next[item.operationId as string];
+            return next;
+          }),
+        onError: (error) =>
+          setOperationErrors((current) =>
+            current[item.operationId as string]?.kind === "stream"
+              ? current
+              : {
+                  ...current,
+                  [item.operationId as string]: {
+                    message: error.message,
+                    kind: "rest",
                   },
-            )
-          }
-          onStreamError={(error) =>
-            setOperationErrors((current) => ({
-              ...current,
-              [item.operationId as string]: {
-                message: error.message,
-                kind: "stream",
-              },
-            }))
-          }
-        />
-      ))}
-      <ManualReleasePreparationDataBinder
-        model={{
-          value: state.value,
-          disabled,
-          pending: operationPending,
-          prepared: Boolean(state.finished),
-          prepareDisabled: operation?.state === "failed",
-          errors,
-          onValueChange: (value) =>
-            setStates((current) => ({
-              ...current,
-              [groupId]: {
-                ...current[groupId],
-                value,
-                body: undefined,
-                error: undefined,
-                errorKey: undefined,
-                errorStatus: undefined,
-                finished: false,
-              },
-            })),
-          onPrepare: () => void submit(),
-        }}
-      >
-        {children}
-      </ManualReleasePreparationDataBinder>
-    </>
-  );
+                },
+          ),
+        onStreamError: (error) =>
+          setOperationErrors((current) => ({
+            ...current,
+            [item.operationId as string]: {
+              message: error.message,
+              kind: "stream",
+            },
+          })),
+      }),
+    })),
+    value: state.value,
+    disabled,
+    pending: operationPending,
+    prepared: Boolean(state.finished),
+    prepareDisabled: operation?.state === "failed",
+    errors,
+    onValueChange: (value) =>
+      setStates((current) => ({
+        ...current,
+        [groupId]: {
+          ...current[groupId],
+          value,
+          body: undefined,
+          error: undefined,
+          errorKey: undefined,
+          errorStatus: undefined,
+          finished: false,
+        },
+      })),
+    onPrepare: () => void submit(),
+  };
 }

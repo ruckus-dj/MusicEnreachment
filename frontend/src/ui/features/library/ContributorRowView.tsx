@@ -21,13 +21,13 @@ export type ContributorRowItem =
   | ({ kind?: "field" } & ContributorRowField)
   | { kind: "slot"; key: string; content: ReactNode };
 
-export type ContributorRowAction = {
+type ContributorRowAction = {
   label: string;
   disabled?: boolean;
   onPress: () => void;
 };
 
-export type ContributorRowActions = {
+type ContributorRowActions = {
   moveUp: ContributorRowAction;
   moveDown: ContributorRowAction;
   remove: ContributorRowAction & { text: string };

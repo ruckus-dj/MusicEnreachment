@@ -1,19 +1,18 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import {
-  DemoMeloTroveDataChanged,
-  demoMeloTroveProvider,
-} from "../demo/demoMeloTroveProvider";
+import { createDemoMeloTroveProvider } from "../demo/demoMeloTroveProvider";
 import { createIncomingState } from "../demo/providers/incoming/incomingModel";
 import { createPublicationWalkthroughReleases } from "../demo/providers/incoming/incomingPublicationFixtures";
 import { originalArtists } from "../demo/providers/library/catalogData";
-import {
-  createDemoDataChangedStream,
-  type DemoDataChangedEvent,
-  type DemoDataChangedScope,
-  demoDataChanged,
+import type {
+  DemoDataChangedEvent,
+  DemoDataChangedScope,
 } from "../demo/providers/operations/dataChanged";
 import { MeloTroveUI } from "../ui/app/MeloTroveUI";
+import {
+  createDemoDataChangedStream,
+  demoDataChanged,
+} from "./demoDataChanged";
 
 afterEach(() => {
   window.history.replaceState(
@@ -32,9 +31,9 @@ it("keeps catalog search, filter and selection across a library-list read", () =
   let event: DemoDataChangedEvent | undefined;
   const source = createDemoDataChangedStream(() => event);
   render(
-    <DemoMeloTroveDataChanged source={source}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveDataChanged>,
+    <MeloTroveUI
+      provider={createDemoMeloTroveProvider({ dataChanged: source })}
+    />,
   );
 
   const search = screen.getByRole("searchbox", {
@@ -85,9 +84,9 @@ it("keeps a release metadata draft and selection across a scoped release read", 
   let event: DemoDataChangedEvent | undefined;
   const source = createDemoDataChangedStream(() => event);
   render(
-    <DemoMeloTroveDataChanged source={source}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveDataChanged>,
+    <MeloTroveUI
+      provider={createDemoMeloTroveProvider({ dataChanged: source })}
+    />,
   );
 
   fireEvent.click(screen.getByText("Сведения", { exact: true }));
@@ -155,9 +154,9 @@ it("reads an off-route scope when the affected screen mounts", async () => {
   );
   const source = createDemoDataChangedStream(read);
   render(
-    <DemoMeloTroveDataChanged source={source}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveDataChanged>,
+    <MeloTroveUI
+      provider={createDemoMeloTroveProvider({ dataChanged: source })}
+    />,
   );
 
   act(() => source.publish("library-list"));
@@ -189,9 +188,9 @@ it("keeps artist search and filter across a scoped artist read", () => {
   let event: DemoDataChangedEvent | undefined;
   const source = createDemoDataChangedStream(() => event);
   render(
-    <DemoMeloTroveDataChanged source={source}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveDataChanged>,
+    <MeloTroveUI
+      provider={createDemoMeloTroveProvider({ dataChanged: source })}
+    />,
   );
 
   expect(
@@ -238,9 +237,9 @@ it("keeps an expanded incoming group across an incoming-list read", () => {
   let event: DemoDataChangedEvent | undefined;
   const source = createDemoDataChangedStream(() => event);
   render(
-    <DemoMeloTroveDataChanged source={source}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveDataChanged>,
+    <MeloTroveUI
+      provider={createDemoMeloTroveProvider({ dataChanged: source })}
+    />,
   );
 
   expect(
@@ -273,9 +272,9 @@ it("keeps matching search and preparation while the open group is re-read", () =
   let event: DemoDataChangedEvent | undefined;
   const source = createDemoDataChangedStream(() => event);
   render(
-    <DemoMeloTroveDataChanged source={source}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveDataChanged>,
+    <MeloTroveUI
+      provider={createDemoMeloTroveProvider({ dataChanged: source })}
+    />,
   );
 
   const search = within(
@@ -314,9 +313,9 @@ it("updates only the shell incoming count for an incoming-count signal", () => {
   let event: DemoDataChangedEvent | undefined;
   const source = createDemoDataChangedStream(() => event);
   render(
-    <DemoMeloTroveDataChanged source={source}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveDataChanged>,
+    <MeloTroveUI
+      provider={createDemoMeloTroveProvider({ dataChanged: source })}
+    />,
   );
 
   const reviewLink = () => screen.getByRole("link", { name: /Входящие/ });
@@ -353,9 +352,9 @@ it("re-reads the active snapshot after a stream reconnect", () => {
       : demoDataChanged.libraryList(originalArtists, releases),
   );
   render(
-    <DemoMeloTroveDataChanged source={source}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveDataChanged>,
+    <MeloTroveUI
+      provider={createDemoMeloTroveProvider({ dataChanged: source })}
+    />,
   );
 
   source.disconnect();

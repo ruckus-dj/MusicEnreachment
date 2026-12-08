@@ -1,12 +1,14 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { SourcesContent } from "../../../ui/features/sources/SourcesRouteOutlet";
+import type { SourcesRoute } from "../../../ui/features/sources/sourcesRoute";
 import { I18nProvider } from "../demoPreferences";
 import type { SourceFiles } from "../library/catalogData";
 import {
   initialSourceRoots,
   type SourceRoot,
-  SourcesScreen,
+  useDemoSourcesReaders,
 } from "./SourcesScreen";
 import { useSourceArtifactCleanupDemoExecution } from "./sourceArtifactCleanupDemoProvider";
 import {
@@ -42,11 +44,15 @@ function Harness({
   selectedLocationId,
   onRoots,
   onProcessingState,
+  sourceFiles = files,
+  onRemove,
 }: {
   selectedRootId?: string;
   selectedLocationId?: string;
   onRoots: (roots: SourceRoot[]) => void;
   onProcessingState: (state: SourceProcessingState) => void;
+  sourceFiles?: SourceFiles;
+  onRemove?: (id: string) => void;
 }) {
   const [roots, setRoots] = useState(() => structuredClone(initialSourceRoots));
   const [processing, setProcessing] = useState(initialSourceProcessingState);
@@ -56,7 +62,7 @@ function Harness({
     updateProcessing: setProcessing,
   });
   const scans = useSourceScanDemoProvider({
-    files,
+    files: sourceFiles,
     workDirectory: "/work",
     updateRoots: setRoots,
     updateProcessing: setProcessing,
@@ -66,19 +72,30 @@ function Harness({
     () => onProcessingState(processing),
     [onProcessingState, processing],
   );
+  const route: SourcesRoute = !selectedRootId
+    ? { view: "list" }
+    : selectedLocationId
+      ? { view: "location", id: selectedRootId, locationId: selectedLocationId }
+      : { view: "detail", id: selectedRootId };
   return (
-    <SourcesScreen
-      roots={roots}
-      onRoots={setRoots}
-      files={files}
-      onRemove={() => {}}
-      selectedRootId={selectedRootId}
-      selectedLocationId={selectedLocationId}
-      workDirectory="/work"
-      processing={processing}
-      scans={scans}
-      onProcessingState={setProcessing}
-      cleanupExecution={cleanupExecution}
+    <SourcesContent
+      route={route}
+      useReaders={() =>
+        useDemoSourcesReaders({
+          roots,
+          onRoots: setRoots,
+          files: sourceFiles,
+          onRemove: (id) => {
+            onRemove?.(id);
+            setRoots((current) => current.filter((root) => root.id !== id));
+          },
+          workDirectory: "/work",
+          processing,
+          scans,
+          onProcessingState: setProcessing,
+          cleanupExecution,
+        })
+      }
     />
   );
 }
@@ -88,6 +105,7 @@ const element = (
   onRoots: (roots: SourceRoot[]) => void,
   onProcessingState: (state: SourceProcessingState) => void,
   selectedLocationId?: string,
+  options?: Pick<Parameters<typeof Harness>[0], "sourceFiles" | "onRemove">,
 ) => (
   <I18nProvider>
     <Harness
@@ -95,6 +113,7 @@ const element = (
       selectedLocationId={selectedLocationId}
       onRoots={onRoots}
       onProcessingState={onProcessingState}
+      {...options}
     />
   </I18nProvider>
 );
@@ -122,7 +141,126 @@ it("discards removal confirmation when leaving the selected root", () => {
   ).toHaveFocus();
 });
 
-it("registers without scanning, opens its route, and scans only on explicit start", () => {
+it("cancels without removing and only returns to the list after accepted removal", async () => {
+  const onRemove = vi.fn();
+  const onRoots = vi.fn();
+  const onProcessingState = vi.fn();
+  window.location.hash = "#/sources/root-library";
+  const view = render(
+    element("root-library", onRoots, onProcessingState, undefined, {
+      onRemove,
+    }),
+  );
+  const open = () =>
+    fireEvent.click(screen.getByRole("button", { name: /^Remove source/ }));
+  open();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(onRemove).not.toHaveBeenCalled();
+  expect(window.location.hash).toBe("#/sources/root-library");
+
+  open();
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "File records in inventory: 1.",
+  );
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Confirm removal" }));
+  });
+  expect(onRemove).toHaveBeenCalledExactlyOnceWith("root-library");
+  expect(window.location.hash).toBe("#/sources");
+  view.rerender(element(undefined, onRoots, onProcessingState));
+  expect(
+    screen.getByText("Source removed from the prototype inventory."),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("link", { name: "Музыкальная библиотека" }),
+  ).toBeNull();
+  expect(
+    within(
+      screen.getByRole("grid", { name: "Connected directories" }),
+    ).getByRole("link", { name: "Резервный источник" }),
+  ).toBeVisible();
+});
+
+it("rejects stale confirmation when the inventory membership changes at the same count", async () => {
+  const onRemove = vi.fn();
+  const onRoots = vi.fn();
+  const onProcessingState = vi.fn();
+  window.location.hash = "#/sources/root-library";
+  const view = render(
+    element("root-library", onRoots, onProcessingState, undefined, {
+      onRemove,
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: /^Remove source/ }));
+  const sourceFiles = structuredClone(files);
+  const location = sourceFiles["track-1"].locations?.[0];
+  if (!location) throw new Error("Missing file location fixture");
+  location.id = "loc-2";
+  view.rerender(
+    element("root-library", onRoots, onProcessingState, undefined, {
+      sourceFiles,
+      onRemove,
+    }),
+  );
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Confirm removal" }));
+  });
+  expect(onRemove).not.toHaveBeenCalled();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByText(/Confirmation is out of date/)).toBeVisible();
+  expect(window.location.hash).toBe("#/sources/root-library");
+});
+
+it("guards path changes and removal during a scan without losing the source", async () => {
+  const onRoots = vi.fn();
+  const onProcessingState = vi.fn();
+  render(element("root-library", onRoots, onProcessingState));
+  fireEvent.click(screen.getByRole("button", { name: "Scan directory" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Remove source/ }));
+  expect(screen.getByText(/Removal blocked/)).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "Choose folder" })),
+  );
+  const picker = screen.getByRole("dialog");
+  await act(async () =>
+    fireEvent.click(within(picker).getByRole("button", { name: "Albums" })),
+  );
+  await act(async () =>
+    fireEvent.click(
+      within(picker).getByRole("button", { name: "Choose folder" }),
+    ),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "The folder cannot be changed while this source is being scanned.",
+  );
+  expect(screen.getByLabelText("Server directory")).toHaveValue("/mnt/music");
+});
+
+it("keeps the name draft in the UI until saved and discards it on Escape", async () => {
+  const onRoots = vi.fn<(roots: SourceRoot[]) => void>();
+  const onProcessingState = vi.fn();
+  render(element("root-library", onRoots, onProcessingState));
+  const name = screen.getByRole("textbox", { name: "Source name" });
+  fireEvent.change(name, { target: { value: "  Archive  " } });
+  expect(onRoots).toHaveBeenCalledOnce();
+  fireEvent.keyDown(name, { key: "Escape" });
+  expect(name).toHaveValue("Музыкальная библиотека");
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+
+  fireEvent.change(name, { target: { value: "  Archive  " } });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  });
+  expect(
+    onRoots.mock.calls.at(-1)?.[0].find((item) => item.id === "root-library")
+      ?.name,
+  ).toBe("Archive");
+  expect(name).toHaveValue("Archive");
+});
+
+it("registers without scanning, opens its route, and scans only on explicit start", async () => {
   const onRoots = vi.fn<(roots: SourceRoot[]) => void>();
   const onProcessingState = vi.fn<(state: SourceProcessingState) => void>();
   const lastRoots = () => onRoots.mock.calls.at(-1)?.[0] ?? [];
@@ -143,7 +281,9 @@ it("registers without scanning, opens its route, and scans only on explicit star
     target: { value: "Новый источник" },
   });
   fireEvent.click(within(form).getByRole("radio", { name: "In place" }));
-  fireEvent.click(within(form).getByRole("button", { name: "Add source" }));
+  await act(async () => {
+    fireEvent.click(within(form).getByRole("button", { name: "Add source" }));
+  });
 
   const added = lastRoots().find(
     (root) => !initialSourceRoots.some((item) => item.id === root.id),

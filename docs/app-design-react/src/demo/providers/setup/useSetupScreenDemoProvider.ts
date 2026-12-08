@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { navigateHash } from "../../../ui/app/hashLocation";
-import { meloTrovePaths } from "../../../ui/app/MeloTroveRoute";
-import { settingsMessages } from "../../../ui/features/settings/settingsFormMessages";
-import type { SetupScreenViewProps } from "../../../ui/features/setup/SetupScreenView";
-import type { SetupToolCard } from "../../../ui/features/setup/SetupToolCardsView";
+import type {
+  SetupManagedToolCard,
+  SetupWorkflowViewProps,
+} from "../../../ui/features/setup/SetupScreenView";
 import { setupMessages } from "../../../ui/features/setup/setupMessages";
-import { useSetupTriggerFocus } from "../../../ui/features/setup/useSetupTriggerFocus";
+import type { SetupReadiness } from "../../../ui/features/setup/setupStepValidation";
+import type {
+  SetupConfirmInstallOutcome,
+  SetupInstallOutcome,
+  SetupInstallPlan,
+} from "../../../ui/features/setup/setupWorkflow";
 import {
   browseDemoDirectory,
   demoDirectoryStart,
@@ -20,12 +24,11 @@ import type {
   SettingsScreenProps,
 } from "../settings/SettingsScreen";
 import {
-  type DemoInstallPreflight,
   initialDemoUnmanagedToolFiles,
   installPreflightDemo,
   isAbsoluteDemoServerPath,
 } from "../settings/ToolLifecycleDemo";
-import { useGitHubTokenDemo } from "../tools/useGitHubTokenDemo";
+import { toolDemoMessages } from "../tools/toolDemoMessages";
 import type { SetupDraftSnapshot } from "./setupDraft";
 import {
   type SetupToolKind,
@@ -39,73 +42,12 @@ import {
 import type { SetupToolDownloadActivity } from "./useSetupToolDownloadsDemoProvider";
 
 /** Demo scheduling: the in-memory connection check must remain visibly busy. */
-export const demoMusicBrainzCheckDelayMs = 400;
+const demoMusicBrainzCheckDelayMs = 400;
 
-type NoticeKey =
-  | "toolsDirectoryRequired"
-  | "missingPath"
-  | "missingTools"
-  | "missingPublication"
-  | "missingGenres"
-  | "musicBrainzUnavailable"
-  | "summaryChecked"
-  | "staleMove"
-  | "invalidProvider";
-
-type SetupAcoustIDNotice = "saved" | "deleted";
-
-/**
- * The AcoustID draft lives only while the publication step is mounted. The
- * provider keeps the state, but resets it exactly as the former step-local
- * component did when the step is left or the platform check blocks the form.
- */
-function useSetupAcoustIDDraftProvider({
-  active,
-  hasKey,
-  verified,
-  onChanged,
-}: {
-  active: boolean;
-  hasKey: boolean;
-  verified: boolean;
-  onChanged: (change: { hasKey: boolean; verified: boolean }) => void;
-}) {
-  const [draft, setDraft] = useState("");
-  const [notice, setNotice] = useState<SetupAcoustIDNotice>();
-  useEffect(() => {
-    if (active) return;
-    setDraft("");
-    setNotice(undefined);
-  }, [active]);
-  const changeKey = (next: { hasKey: boolean; verified: boolean }) => {
-    onChanged(next);
-    setDraft("");
-    setNotice(next.hasKey ? "saved" : "deleted");
-  };
-  return {
-    hasKey,
-    verified,
-    draft,
-    notice,
-    onDraftChange: setDraft,
-    onSave: () => {
-      if (!draft) return;
-      // The prototype has no network: the save action stands in for a
-      // successful AcoustID API check of the write-only draft.
-      changeKey({ hasKey: true, verified: true });
-    },
-    onDelete: () => changeKey({ hasKey: false, verified: false }),
-  };
-}
-
-export type SetupScreenProps = SettingsScreenProps & {
-  /** Step requested by the browser URL, when it names one. */
-  step?: number;
-  /** Tab-local step hint used when the URL does not name a step. */
-  fallbackStep?: number;
-  /** Route integration: clamp the requested step and canonicalize the URL. */
-  stepSync?: boolean;
-  onStepChange?: (step: number, options?: { replace?: boolean }) => void;
+type SetupScreenProps = SettingsScreenProps & {
+  persistedStep?: number;
+  onPersistStep?: (step: number) => void;
+  routed?: boolean;
   /** Current tool activity supplied by the prototype data host, if available. */
   toolActivity?: Partial<SetupToolDownloadActivity>;
   initialDraft?: Pick<
@@ -123,35 +65,25 @@ export type SetupScreenProps = SettingsScreenProps & {
 };
 
 /**
- * Demo provider for Setup. Owns step selection, validation, tool catalog
- * state, directory checks and transient drafts; the view owns all markup.
+ * Demo data and commands for Setup, including draft persistence, tool
+ * preflight and the simulated provider/catalog checks.
  */
 export function useSetupScreenDemoProvider({
   settings,
   onSettings,
-  step: savedStep,
-  fallbackStep,
-  stepSync = false,
-  onStepChange,
+  persistedStep,
+  onPersistStep,
+  routed,
   toolActivity,
   initialDraft,
   onDraftChange,
   initialGenreCatalogEndpoint,
   onGenreCatalogReady,
-}: SetupScreenProps): SetupScreenViewProps {
+}: SetupScreenProps): SetupWorkflowViewProps {
   const { locale } = useI18n();
-  const copy = settingsMessages[locale];
-  const setupCopy = setupMessages[locale];
-  const [localStep, setLocalStep] = useState(savedStep ?? fallbackStep ?? 0);
-  const [seenRouteStep, setSeenRouteStep] = useState(savedStep);
-  if (savedStep !== seenRouteStep) {
-    setSeenRouteStep(savedStep);
-    if (savedStep !== undefined) setLocalStep(savedStep);
-  }
   const [toolsDirectory, setToolsDirectory] = useState(
     initialDraft?.toolsDirectory ?? settings.toolsPath,
   );
-  const [notice, setNotice] = useState<NoticeKey | "">("");
   const lrclibDefault = initialDraft?.lrclib ?? settings.lrclibEnabled ?? true;
   const [lrclibDraft, setLrclibDraft] = useState(lrclibDefault);
   const autoCompleteAlbumsDefault =
@@ -175,11 +107,6 @@ export function useSetupScreenDemoProvider({
   const urlEdited = useRef(false);
   const latestSettings = useRef(settings);
   latestSettings.current = settings;
-  const [installPlan, setInstallPlan] = useState<DemoInstallPreflight | null>(
-    null,
-  );
-  const [installPlanChanged, setInstallPlanChanged] = useState(false);
-  const installTriggerFocus = useSetupTriggerFocus();
   const update = (values: Partial<DemoSettings>) =>
     onSettings(
       values.hasAcoustIDApplicationKey === undefined
@@ -243,16 +170,6 @@ export function useSetupScreenDemoProvider({
     !authUsername &&
     !authPassword &&
     !musicBrainzVerificationPending;
-  const publicationReady = Boolean(
-    outputPath &&
-      format &&
-      settings.outputChecked &&
-      providerReady &&
-      providerVerified,
-  );
-  const publicationAutoCompleteAlbumsDirty =
-    autoCompleteAlbumsDraft !==
-    (settings.publicationAutoCompleteAlbums ?? false);
   useEffect(
     () => () => {
       if (checkTimer.current !== undefined) {
@@ -326,38 +243,29 @@ export function useSetupScreenDemoProvider({
     (kind) => !verifiedInstallation(kind),
   );
 
-  const routed = stepSync;
-  const requestedStep = localStep;
-  // A URL names a destination, not proof. Keep the wizard at the first step
-  // that the tab-locally restored evidence actually reaches.
-  const pathCommitted =
-    settings.pathChecked && toolsDirectory.trim() === settings.toolsPath.trim();
-  const readyStep =
-    platformMismatch || !pathCommitted
-      ? 0
-      : !toolsReady
-        ? 1
-        : !(publicationReady && genreCatalogReady) ||
-            publicationAutoCompleteAlbumsDirty
-          ? 2
-          : 3;
-  const step = routed ? Math.min(requestedStep, readyStep) : requestedStep;
-
-  useEffect(() => {
-    if (!routed) return;
-    if (savedStep !== undefined && step === savedStep) return;
-    onStepChange?.(step, { replace: true });
-  }, [onStepChange, routed, savedStep, step]);
-
-  const setStep = (nextStep: number) => {
-    if (nextStep === 2) {
-      const lrclib = settings.lrclibEnabled ?? true;
-      setLrclibDraft(lrclib);
-      onDraftChange?.({ lrclib });
-    }
-    setNotice("");
-    setLocalStep(nextStep);
-    onStepChange?.(nextStep);
+  const candidateToolsDirectory = toolsDirectory.trim();
+  const outputValid = isAbsoluteDemoServerPath(outputPath.trim());
+  const readiness: SetupReadiness = {
+    platformBlocked: platformMismatch,
+    pathChecked: settings.pathChecked,
+    toolsDirectory: candidateToolsDirectory,
+    toolsDirectoryValid: isAbsoluteDemoServerPath(candidateToolsDirectory),
+    toolsDirectoryCommitted:
+      settings.pathChecked &&
+      candidateToolsDirectory === settings.toolsPath.trim(),
+    toolsReady,
+    outputSelected: Boolean(outputPath),
+    outputValid,
+    outputChecked: settings.outputChecked ?? false,
+    formatSelected: Boolean(format),
+    providerSelected: Boolean(musicBrainzMode),
+    selfHosted: musicBrainzMode === "self-hosted",
+    providerValid: providerReady,
+    providerVerified,
+    catalogReady: genreCatalogReady,
+    publicationDirty:
+      autoCompleteAlbumsDraft !==
+      (settings.publicationAutoCompleteAlbums ?? false),
   };
   const changeToolsDirectory = (value: string) => {
     setToolsDirectory(value);
@@ -381,7 +289,7 @@ export function useSetupScreenDemoProvider({
       outputChecked: accepted,
       musicBrainzVerified: false,
     });
-    setNotice(accepted ? "" : "missingPublication");
+    return accepted;
   };
   const preflightInstall = (kind: SetupToolKind, release: string) =>
     // Mirror the server: a clean preflight starts directly, and only exact
@@ -393,201 +301,111 @@ export function useSetupScreenDemoProvider({
       installations,
       unmanagedToolFiles,
     );
-  const beginInstall = (preflight: DemoInstallPreflight) => {
-    // The host owns the admitted download lifecycle and settles settings only
-    // while the frozen root and token still match the current state.
-    toolActivity?.start?.(preflight);
-    setInstallPlan(null);
-    setNotice("");
-  };
-  const requestInstall = (kind: SetupToolKind, target: EventTarget | null) => {
+  const requestInstall = (kind: SetupToolKind): SetupInstallOutcome => {
     const release = toolSelection[kind];
-    if (!release || platformMismatch || installPlan) return;
-    if (!isAbsoluteDemoServerPath(settings.toolsPath)) {
-      setNotice("missingPath");
-      return;
-    }
-    setInstallPlanChanged(false);
-    installTriggerFocus.capture(target);
+    if (!release || platformMismatch || toolActivity?.busyKinds?.has(kind))
+      return { kind: "unavailable" };
+    if (!isAbsoluteDemoServerPath(settings.toolsPath))
+      return { kind: "missingPath" };
     const preflight = preflightInstall(kind, release);
     if (!preflight.conflicts.length) {
-      beginInstall(preflight);
-      return;
+      toolActivity?.start?.(preflight);
+      return { kind: "started" };
     }
-    setInstallPlan(preflight);
+    return {
+      kind: "conflicts",
+      plan: {
+        kind,
+        release,
+        executables: setupToolExecutables(kind),
+        conflicts: preflight.conflicts,
+        targets: preflight.targets,
+        token: preflight.token,
+      },
+    };
   };
-  const confirmInstall = () => {
-    if (!installPlan) return;
-    const release = toolSelection[installPlan.kind];
+  const confirmInstall = (
+    plan: SetupInstallPlan,
+  ): SetupConfirmInstallOutcome => {
+    const release = toolSelection[plan.kind];
     const fresh =
       !platformMismatch &&
+      !toolActivity?.busyKinds?.has(plan.kind) &&
       release &&
       isAbsoluteDemoServerPath(settings.toolsPath)
-        ? preflightInstall(installPlan.kind, release)
+        ? preflightInstall(plan.kind, release)
         : undefined;
-    if (!fresh || fresh.token !== installPlan.token) {
-      setInstallPlanChanged(true);
-      return;
-    }
-    beginInstall(fresh);
+    if (!fresh || fresh.token !== plan.token)
+      return {
+        kind: "rejected",
+        feedback: { kind: "message", key: "staleInstall" },
+      };
+    toolActivity?.start?.(fresh);
+    return { kind: "started" };
   };
-  const cancelInstall = () => {
-    setInstallPlan(null);
-    setInstallPlanChanged(false);
-    installTriggerFocus.restore();
-  };
-  const next = () => {
-    if (platformMismatch) return;
-    if (step === 0) {
-      const candidate = toolsDirectory.trim();
-      if (!isAbsoluteDemoServerPath(candidate)) {
-        setNotice(candidate ? "missingPath" : "toolsDirectoryRequired");
-        return;
-      }
-      changeToolsDirectory(candidate);
-      if (candidate !== settings.toolsPath || !settings.pathChecked) {
-        update({
-          toolsPath: candidate,
-          pathChecked: true,
-          ...(candidate !== settings.toolsPath ? { setupVerified: {} } : {}),
-        });
-      }
-    } else if (step === 1) {
-      if (!toolsReady) {
-        setNotice("missingTools");
-        return;
-      }
-    } else if (step === 2) {
-      const validOutput = isAbsoluteDemoServerPath(outputPath.trim());
-      const validProvider = providerReady;
-      if (!validProvider && musicBrainzMode === "self-hosted") {
-        setNotice("invalidProvider");
-        return;
-      }
-      if (!validOutput || !validProvider || !format) {
-        setNotice("missingPublication");
-        return;
-      }
-      if (!providerVerified) {
-        setNotice("musicBrainzUnavailable");
-        return;
-      }
-      if (!genreCatalogReady) {
-        setNotice("missingGenres");
-        return;
-      }
-      // Continue only commits the step. Connection and catalog proof were
-      // earned by their own checks and are not re-created here.
+  const saveToolsDirectory = () => {
+    if (platformMismatch || !readiness.toolsDirectoryValid) return false;
+    const candidate = candidateToolsDirectory;
+    changeToolsDirectory(candidate);
+    if (candidate !== settings.toolsPath || !settings.pathChecked) {
       update({
-        outputChecked: true,
-        genresLoaded: true,
-        lrclibEnabled: lrclibDraft,
-        publicationAutoCompleteAlbums: autoCompleteAlbumsDraft,
+        toolsPath: candidate,
+        pathChecked: true,
+        ...(candidate !== settings.toolsPath ? { setupVerified: {} } : {}),
       });
-      setStep(3);
-      return;
-    } else {
-      if (!genreCatalogReady) {
-        setNotice("missingGenres");
-        return;
-      }
-      if (
-        !settings.pathChecked ||
-        !toolsReady ||
-        !publicationReady ||
-        !isAbsoluteDemoServerPath(outputPath.trim())
-      ) {
-        setNotice("staleMove");
-        return;
-      }
-      update({ currentOutput: outputPath });
-      navigateHash(meloTrovePaths.home);
-      return;
     }
-    setStep(Math.min(step + 1, 3));
+    return true;
   };
-  const canProceed =
-    step === 0
-      ? true
-      : step === 1
-        ? toolsReady
-        : step === 2
-          ? Boolean(
-              outputPath &&
-                musicBrainzMode &&
-                format &&
-                providerVerified &&
-                genreCatalogReady,
-            )
-          : settings.pathChecked &&
-            toolsReady &&
-            publicationReady &&
-            genreCatalogReady;
-  const noticeText =
-    notice === "summaryChecked"
-      ? locale === "ru"
-        ? "Настройки прототипа проверены."
-        : "Prototype selections checked."
-      : notice === "toolsDirectoryRequired"
-        ? setupCopy.toolsDirectoryRequired
-        : notice === "musicBrainzUnavailable"
-          ? setupCopy.musicBrainzUnavailable
-          : notice
-            ? copy[notice]
-            : "";
-
-  const acoustID = useSetupAcoustIDDraftProvider({
-    active: step === 2 && !platformMismatch,
-    hasKey: settings.hasAcoustIDApplicationKey ?? false,
-    verified:
-      settings.hasAcoustIDApplicationKey === true &&
-      settings.acoustIDVerified === true,
-    onChanged: ({ hasKey, verified }) =>
-      update({
-        hasAcoustIDApplicationKey: hasKey,
-        acoustIDVerified: verified,
-      }),
-  });
-  const githubToken = useGitHubTokenDemo(
-    {
-      locale,
-      hasGitHubToken: settings.hasGitHubToken ?? false,
-      onGitHubTokenChange: (hasGitHubToken) => update({ hasGitHubToken }),
-    },
-    step === 1,
-  );
-  // Only the portable activity fields belong to the view model; the host's
-  // start and duplicate-package authority stay out of the presentation tree.
-  const toolActivityView = toolActivity
-    ? {
-        operations: toolActivity.operations,
-        completed: toolActivity.completed,
-        operationError: toolActivity.operationError,
-        loadingOperations: toolActivity.loadingOperations,
-      }
-    : undefined;
+  const publicationProven =
+    outputValid &&
+    Boolean(format) &&
+    providerReady &&
+    providerVerified &&
+    genreCatalogReady;
+  const savePublication = () => {
+    if (platformMismatch || !publicationProven) return false;
+    // Saving selections cannot earn connection or catalog proof.
+    update({
+      outputChecked: true,
+      genresLoaded: true,
+      lrclibEnabled: lrclibDraft,
+      publicationAutoCompleteAlbums: autoCompleteAlbumsDraft,
+    });
+    return true;
+  };
+  const finish = () => {
+    if (
+      platformMismatch ||
+      !readiness.toolsDirectoryCommitted ||
+      !toolsReady ||
+      !settings.outputChecked ||
+      !publicationProven ||
+      readiness.publicationDirty
+    )
+      return false;
+    update({ currentOutput: outputPath });
+    return true;
+  };
 
   return {
     locale,
-    wizard: {
-      step,
-      help: [
-        setupCopy.toolsDirectoryHelp,
-        setupCopy.toolsHelp,
-        `${setupCopy.publicationHelp} ${setupCopy.metadataHelp}`,
+    workflow: {
+      readiness,
+      persistedStep,
+      onPersistStep,
+      routed,
+      saveToolsDirectory,
+      savePublication,
+      finish,
+      resetLrclibDraft: () => changeLrclibDraft(settings.lrclibEnabled ?? true),
+      summaryHelp:
         locale === "ru"
           ? "Итог составлен по выбранным данным прототипа. Если что-то не готово, вернитесь к нужному шагу."
           : "The summary uses the prototype’s selections. If anything is not ready, return to the relevant step.",
-      ][step],
-      error: platformMismatch
-        ? copy.conflicts
-        : step === 0
-          ? noticeText || undefined
-          : undefined,
-      notice: step === 0 ? undefined : noticeText || undefined,
-      nextDisabled: !canProceed || platformMismatch,
-      onBack: () => setStep(step - 1),
-      onNext: next,
+      summaryCheckedNotice:
+        locale === "ru"
+          ? "Настройки прототипа проверены."
+          : "Prototype selections checked.",
     },
     directories: {
       kind: "tools",
@@ -604,79 +422,74 @@ export function useSetupScreenDemoProvider({
       resolveInitialPath: demoDirectoryStart,
     },
     tools: {
-      ...toolActivityView,
-      description: copy.toolDescription,
-      cards: {
-        locale,
-        tools: (["ffmpeg", "fpcalc"] as const).map((kind): SetupToolCard => {
-          const verified = verifiedInstallation(kind);
-          if (verified) {
-            return {
-              kind,
-              state: "ready",
-              versions: [
-                {
-                  id: verified.id,
-                  version: verified.release,
-                  active: verified.status === "active",
-                },
-              ],
-            };
-          }
-          const selected = toolSelection[kind];
-          const pendingDownload = toolActivity?.busyKinds?.has(kind) ?? false;
-          return {
-            kind,
-            state: "install",
-            releases: setupToolReleases[kind].map((identity) => ({
-              identity,
-            })),
-            selected: selected ?? null,
-            pending: pendingDownload,
-            onSelect: (identity) =>
-              update({
-                selectedRelease: {
-                  ...toolSelection,
-                  [kind]: identity ?? undefined,
-                },
-                setupVerified: {
-                  ...settings.setupVerified,
-                  [kind]: undefined,
-                },
-                setupFailures: {
-                  ...settings.setupFailures,
-                  [kind]: undefined,
-                },
-              }),
-            action: {
-              disabled:
-                !selected ||
-                platformMismatch ||
-                Boolean(installPlan) ||
-                pendingDownload,
-              onPress: (event) => requestInstall(kind, event.target),
+      locale,
+      description: setupMessages[locale].toolDescription,
+      managed: {
+        requestInstall,
+        confirmInstall,
+        downloads: toolActivity?.downloads,
+        token: {
+          simulatedCopy: toolDemoMessages[locale],
+          hasToken: settings.hasGitHubToken ?? false,
+          save: (draft) => {
+            if (!draft.trim()) return false;
+            update({ hasGitHubToken: true });
+            return true;
+          },
+          remove: () => update({ hasGitHubToken: false }),
+        },
+        cards: {
+          installDisabled: platformMismatch,
+          tools: (["ffmpeg", "fpcalc"] as const).map(
+            (kind): SetupManagedToolCard => {
+              const verified = verifiedInstallation(kind);
+              if (verified) {
+                return {
+                  kind,
+                  state: "ready",
+                  versions: [
+                    {
+                      id: verified.id,
+                      version: verified.release,
+                      active: verified.status === "active",
+                    },
+                  ],
+                };
+              }
+              const selected = toolSelection[kind];
+              const pendingDownload =
+                toolActivity?.busyKinds?.has(kind) ?? false;
+              return {
+                kind,
+                state: "install",
+                releases: setupToolReleases[kind].map((identity) => ({
+                  identity,
+                })),
+                selected: selected ?? null,
+                pending: pendingDownload,
+                onSelect: (identity) =>
+                  update({
+                    selectedRelease: {
+                      ...toolSelection,
+                      [kind]: identity ?? undefined,
+                    },
+                    setupVerified: {
+                      ...settings.setupVerified,
+                      [kind]: undefined,
+                    },
+                    setupFailures: {
+                      ...settings.setupFailures,
+                      [kind]: undefined,
+                    },
+                  }),
+                verification: { state: "available" },
+                executables: setupToolExecutables(kind),
+              };
             },
-            verification: { state: "available" },
-            executables: setupToolExecutables(kind),
-          };
-        }),
-        nextTool: toolsReady ? undefined : nextTool,
+          ),
+          nextTool: toolsReady ? undefined : nextTool,
+        },
       },
-      confirmation: installPlan
-        ? {
-            title: setupCopy.confirmOverwrite,
-            packageName: setupCopy[installPlan.kind],
-            release: installPlan.release,
-            executables: setupToolExecutables(installPlan.kind),
-            conflicts: installPlan.conflicts,
-            confirmLabel: setupCopy.confirmOverwriteButton,
-            cancelLabel: setupCopy.cancel,
-            error: installPlanChanged ? copy.staleInstall : undefined,
-            onConfirm: confirmInstall,
-            onCancel: cancelInstall,
-          }
-        : undefined,
-      token: githubToken,
     },
     publication: {
       directory: {
@@ -715,9 +528,6 @@ export function useSetupScreenDemoProvider({
             : musicBrainzChanged
               ? "changed"
               : "untested",
-          verificationError: musicBrainzInvalid
-            ? copy.invalidProvider
-            : undefined,
           verificationPending: musicBrainzVerificationPending,
           disabled: platformMismatch || musicBrainzVerificationPending,
           basicAuth: {
@@ -776,7 +586,29 @@ export function useSetupScreenDemoProvider({
             update({ musicBrainzURL, musicBrainzVerified: false });
           },
         },
-        acoustID: platformMismatch ? undefined : { locale, ...acoustID },
+        invalidConfiguration: musicBrainzInvalid,
+        acoustIDCommands: platformMismatch
+          ? undefined
+          : {
+              hasKey: settings.hasAcoustIDApplicationKey ?? false,
+              verified:
+                settings.hasAcoustIDApplicationKey === true &&
+                settings.acoustIDVerified === true,
+              save: (draft) => {
+                if (!draft) return false;
+                // The prototype stands in for a successful write-only API check.
+                update({
+                  hasAcoustIDApplicationKey: true,
+                  acoustIDVerified: true,
+                });
+                return true;
+              },
+              remove: () =>
+                update({
+                  hasAcoustIDApplicationKey: false,
+                  acoustIDVerified: false,
+                }),
+            },
       },
       genres: {
         locale,
@@ -793,85 +625,35 @@ export function useSetupScreenDemoProvider({
         },
       },
     },
-    summary: {
-      locale,
-      status: {
-        healthy:
-          !platformMismatch &&
-          settings.pathChecked &&
-          toolsReady &&
-          publicationReady &&
-          genreCatalogReady &&
-          isAbsoluteDemoServerPath(outputPath.trim()),
-        problems: [
-          ...(platformMismatch ? [copy.conflicts] : []),
-          ...(!settings.pathChecked ? [copy.missingPath] : []),
-          ...(!toolsReady ? [copy.missingTools] : []),
-          ...(!publicationReady || !isAbsoluteDemoServerPath(outputPath.trim())
-            ? [copy.missingPublication]
-            : []),
-          ...(!genreCatalogReady ? [copy.missingGenres] : []),
-        ],
+    summaryValues: {
+      publication: {
+        directory: outputPath,
+        format,
+        removeSources: settings.sourceCleanupEnabled ?? false,
+        autoCompleteAlbums: settings.publicationAutoCompleteAlbums ?? false,
       },
-      values: {
-        publication: {
-          directory: outputPath || setupCopy.notSpecified,
-          format: format || "unselected",
-          explanation:
-            format === "source"
-              ? setupCopy.sourceFormatExplanation
-              : format === "mka"
-                ? setupCopy.mkaExplanation
-                : format === "m4a"
-                  ? setupCopy.m4aExplanation
-                  : "",
-          removeSources: settings.sourceCleanupEnabled ?? false,
-          autoCompleteAlbums: settings.publicationAutoCompleteAlbums ?? false,
-        },
-        tools: {
-          ffmpeg: ffmpeg
-            ? `${setupCopy.ready}${ffmpeg.release}`
-            : setupCopy.unknownToolState,
-          fpcalc: fpcalc
-            ? `${setupCopy.ready}${fpcalc.release}`
-            : setupCopy.unknownToolState,
-        },
-        metadata: {
-          lrclibEnabled: settings.lrclibEnabled ?? true,
-          hasAcoustIdKey: settings.hasAcoustIDApplicationKey ?? false,
-          musicbrainz: providerVerified
-            ? `${setupCopy.connectionChecked}${musicBrainzMode === "self-hosted" ? musicBrainzURL : setupCopy.publicService}`
-            : setupCopy.connectionNotChecked,
-          genres: genreCatalogReady
-            ? setupCopy.genreCatalogLoaded
-            : setupCopy.genreCatalogMissing,
-        },
-        technical: {
-          platform: setupCopy.noData,
-          toolsDirectory: settings.toolsPath || setupCopy.notSpecified,
-          musicbrainzCheckedAt: setupCopy.noData,
-          ffmpegCheckedAt: setupCopy.noData,
-          fpcalcCheckedAt: setupCopy.noData,
-        },
-        showNextStep: true,
+      tools: {
+        ffmpeg: ffmpeg
+          ? { state: "ready", version: ffmpeg.release }
+          : { state: "unknown" },
+        fpcalc: fpcalc
+          ? { state: "ready", version: fpcalc.release }
+          : { state: "unknown" },
       },
-    },
-    summaryRecheck: {
-      label: setupCopy.updateCheck,
-      disabled: platformMismatch,
-      onPress: () => {
-        if (!providerVerified) {
-          setStep(2);
-          setNotice("musicBrainzUnavailable");
-          return;
-        }
-        if (!genreCatalogReady) {
-          setStep(2);
-          setNotice("missingGenres");
-          return;
-        }
-        setNotice("summaryChecked");
+      metadata: {
+        lrclibEnabled: settings.lrclibEnabled ?? true,
+        hasAcoustIdKey: settings.hasAcoustIDApplicationKey ?? false,
+        musicbrainz: {
+          verified: providerVerified,
+          endpoint:
+            musicBrainzMode === "self-hosted" ? musicBrainzURL : undefined,
+        },
+        genreCatalogReady,
       },
+      technical: {
+        toolsDirectory: settings.toolsPath,
+      },
+      showNextStep: true,
     },
   };
 }

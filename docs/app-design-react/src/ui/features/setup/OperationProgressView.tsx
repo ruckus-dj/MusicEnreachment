@@ -1,8 +1,22 @@
-import type { RefObject } from "react";
+import { useRef } from "react";
 import { AppButton } from "../../components/AppButton";
+import {
+  operationStageLabel,
+  operationTargetFallback,
+} from "../operations/operationsRowPresentation";
 import { SetupFeedbackView } from "./SetupFeedbackView";
+import type { SetupToolKind } from "./SetupToolCardsView";
+import {
+  type SetupFeedback,
+  setupFeedbackText,
+  setupMessages,
+} from "./setupMessages";
+import {
+  type SetupAlertFocusKey,
+  useSetupAlertFocus,
+} from "./useSetupAlertFocus";
 
-export type OperationProgressLocale = "en" | "ru";
+type OperationProgressLocale = "en" | "ru";
 
 const messages = {
   en: {
@@ -32,7 +46,7 @@ const messages = {
  * while the snapshot reports a truthful total; every other running stage uses
  * an indeterminate bar so the UI never implies measured progress.
  */
-export type OperationProgressBar =
+type OperationProgressBar =
   | {
       kind: "determinate";
       /** Accessible name, already localized. */
@@ -51,7 +65,7 @@ export type OperationProgressBar =
     };
 
 /** Controller-formatted operation line; the view owns the separator layout. */
-export type OperationProgressStatus = {
+type OperationProgressStatus = {
   /** Target or settled outcome; already localized. */
   text: string;
   /** Current stage label, omitted when the snapshot has no stage. */
@@ -62,23 +76,103 @@ export type OperationProgressStatus = {
   warning?: string;
 };
 
+type ToolOperationTarget = {
+  kind: string;
+  tool?: { kind: SetupToolKind; release: string };
+};
+
+type ToolOperationSnapshot = ToolOperationTarget & {
+  state: string;
+  stage: string;
+  bytesCompleted: number;
+  bytesTotal?: number;
+  safeError?: string;
+};
+
+function installTarget(
+  { kind, tool }: ToolOperationTarget,
+  locale: OperationProgressLocale,
+) {
+  return tool
+    ? `${setupMessages[locale][tool.kind]} ${tool.release}`
+    : operationTargetFallback(kind, locale);
+}
+
+export function completedInstallText(
+  target: ToolOperationTarget,
+  locale: OperationProgressLocale,
+) {
+  return `${installTarget(target, locale)} — ${setupMessages[locale].downloadInstalled}`;
+}
+
+function installStatus(
+  snapshot: ToolOperationSnapshot,
+  locale: OperationProgressLocale,
+): OperationProgressStatus {
+  const { state, stage, bytesTotal, bytesCompleted, safeError } = snapshot;
+  const text =
+    state === "succeeded"
+      ? completedInstallText(snapshot, locale)
+      : installTarget(snapshot, locale);
+  const stageLabel = operationStageLabel(
+    state === "queued"
+      ? "waiting"
+      : state === "failed"
+        ? "failed"
+        : state === "running"
+          ? stage
+          : "",
+    locale,
+  );
+  let progress: OperationProgressBar | undefined;
+  if (state === "running") {
+    const label = `${text} — ${stageLabel ?? (locale === "ru" ? "Ход выполнения" : "Progress")}`;
+    if (
+      (stage === "download" || stage === "retry:download") &&
+      bytesTotal != null &&
+      bytesTotal > 0
+    ) {
+      const value = Math.max(0, Math.min(bytesCompleted, bytesTotal));
+      progress = {
+        kind: "determinate",
+        label,
+        value,
+        max: bytesTotal,
+        text: new Intl.NumberFormat(locale, {
+          style: "percent",
+          maximumFractionDigits: 0,
+        }).format(Math.floor((value / bytesTotal) * 100) / 100),
+      };
+    } else {
+      progress = { kind: "indeterminate", label };
+    }
+  }
+  return {
+    text,
+    stage: stageLabel,
+    progress,
+    warning: state !== "failed" ? safeError || undefined : undefined,
+  };
+}
+
 export type OperationProgressViewProps = {
   locale: OperationProgressLocale;
+  snapshot?: ToolOperationSnapshot;
   /** Omit until the first snapshot arrives; the view then shows loading copy. */
   status?: OperationProgressStatus;
   /** Terminal failure text that ends the download. */
   failure?: string;
   /** Snapshot read failure; offers reading the operation state again. */
   statusRead?: {
-    message: string;
-    alertRef?: RefObject<HTMLParagraphElement | null>;
+    message: string | SetupFeedback;
+    focusKey?: SetupAlertFocusKey;
     pending: boolean;
     onRetry: () => void;
   };
   /** Tool inventory refresh failure after a successful download. */
   toolsRefresh?: {
-    message: string;
-    alertRef?: RefObject<HTMLParagraphElement | null>;
+    message: string | SetupFeedback;
+    focusKey?: SetupAlertFocusKey;
     pending: boolean;
     onRetry: () => void;
   };
@@ -107,12 +201,12 @@ function statusText(
 }
 
 /**
- * One managed-tool operation card. The controller owns the follower, retries
- * and alert focus; this view renders the operation line, its terminal failure
- * and the supplied controls in the established order.
+ * One managed-tool operation card. The controller owns the follower and
+ * retries; the view renders and focuses feedback in the established order.
  */
 export function OperationProgressView({
   locale,
+  snapshot,
   status,
   failure,
   statusRead,
@@ -122,6 +216,18 @@ export function OperationProgressView({
   pending,
 }: OperationProgressViewProps) {
   const copy = messages[locale];
+  const feedbackText = (message?: string | SetupFeedback) =>
+    typeof message === "string" || !message
+      ? message
+      : setupFeedbackText(message, locale);
+  if (snapshot) {
+    status = installStatus(snapshot, locale);
+    failure = snapshot.state === "failed" ? snapshot.safeError : undefined;
+  }
+  const statusAlert = useRef<HTMLParagraphElement>(null);
+  const toolsAlert = useRef<HTMLParagraphElement>(null);
+  useSetupAlertFocus(statusAlert, statusRead?.focusKey);
+  useSetupAlertFocus(toolsAlert, toolsRefresh?.focusKey);
   return (
     <div className={cardClass}>
       <p role="status">{statusText(status, copy)}</p>
@@ -169,12 +275,12 @@ export function OperationProgressView({
         }
       />
       <SetupFeedbackView
-        error={toolsRefresh?.message}
-        errorRef={toolsRefresh?.alertRef}
+        error={feedbackText(toolsRefresh?.message)}
+        errorRef={toolsAlert}
       />
       <SetupFeedbackView
-        error={statusRead?.message}
-        errorRef={statusRead?.alertRef}
+        error={feedbackText(statusRead?.message)}
+        errorRef={statusAlert}
       />
     </div>
   );

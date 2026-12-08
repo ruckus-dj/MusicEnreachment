@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
+import { applyMetadataPreview } from "../../../test/applyMetadataPreview";
 import {
-  applyMetadataPreview,
   type CatalogArtist,
   desiredTags,
   originalArtists,

@@ -8,7 +8,7 @@ import (
 )
 
 // MatchingReleaseHeader is the complete public release-header evidence shared
-// by the pure T02 experiment and the Plan 14 shortlist. It deliberately
+// by the Plan 14 shortlist. It deliberately
 // contains no tracklist or assignment evidence: callers compare headers
 // against frozen group metadata only.
 type MatchingReleaseHeader struct {
@@ -18,62 +18,14 @@ type MatchingReleaseHeader struct {
 	PositionCount *int
 }
 
-// MatchingExperimentReleaseHeader keeps the frozen experiment, fixture, and
-// report name for the shared header shape. It is not a distinct type.
-type MatchingExperimentReleaseHeader = MatchingReleaseHeader
-
 // MatchingReleaseShortlistLimit is the approved maximum number of release
-// headers a pure shortlist may select. It bounds selection only; it never
-// truncates a diagnostic ranking.
+// headers a pure shortlist may select.
 const MatchingReleaseShortlistLimit = persistence.MatchingReleaseShortlistLimit
-
-// MatchingExperimentTextEvidence reports how much full-release text evidence
-// was available for one header. It is a diagnostic, not a score modifier.
-type MatchingExperimentTextEvidence struct {
-	// Available reports whether at least one full-artist or album/title
-	// comparison had usable text on both sides. It stays true when the
-	// available similarity itself is zero.
-	Available         bool
-	Files             int
-	ArtistComparisons int
-	AlbumComparisons  int
-}
-
-// MatchingExperimentReleaseRank is one result of the pure experiment ranking.
-type MatchingExperimentReleaseRank struct {
-	// ReleaseID is the canonical lowercase provider release UUID.
-	ReleaseID string
-	// Rank is the 1-based position in the full experiment ranking.
-	Rank int
-	// BaselineRank is the 1-based position in the current shortlist order,
-	// computed without the position-count signal.
-	BaselineRank int
-	// Shortlisted reports whether this header is inside the requested top
-	// limit. It does not imply that the release was selected or assigned.
-	Shortlisted bool
-	// TextScore is the display value of the current full-release text score.
-	// Ordering itself uses the exact rational score, so equal display values
-	// do not reorder headers.
-	TextScore float64
-	// ExactMatches is the current exact full DATE/catalog evidence count.
-	ExactMatches int
-	// AvailableText diagnoses how many files contributed text evidence.
-	AvailableText MatchingExperimentTextEvidence
-	// PositionCount is the header's known release position count, if any.
-	PositionCount *int
-	// CountDelta is PositionCount minus the number of captured files. It is
-	// zero for an exact agreement, positive when the release is wider than the
-	// group, negative when it is narrower, and nil when the count is unknown.
-	CountDelta *int
-}
 
 type matchingReleaseHeaderEntry struct {
 	evidence      matchingRetrievalRank
-	positionCount *int
-	countDelta    *int
 	countKnown    bool
 	countDistance int
-	baselineRank  int
 }
 
 // RankMatchingReleaseShortlist is the pure Plan 14 release-selection step. It
@@ -110,66 +62,6 @@ func RankMatchingReleaseShortlist(captured []persistence.MatchingAcquisitionCapt
 	return selected, nil
 }
 
-// RankMatchingExperimentCatalog returns the complete reproducible T02 ranking.
-// The primary key is the current full-release text score, followed by the
-// current exact DATE/catalog evidence. A known position count then acts as a
-// soft signal on a remaining tie: exact agreement ranks first, an unknown count
-// stays neutral between exact agreement and a known non-exact count, and known
-// non-exact counts follow by absolute proximity. Counts never reject a header.
-// The release ID is only the final display order for fully equal headers.
-//
-// limit marks the top entries as Shortlisted; it never truncates the returned
-// ranking. A negative limit is invalid. An empty header list is a valid empty
-// experiment, not a malformed fixture; only missing captured group evidence is
-// rejected.
-func RankMatchingExperimentCatalog(captured []persistence.MatchingAcquisitionCapturedMember, candidates []MatchingExperimentReleaseHeader, limit int) ([]MatchingExperimentReleaseRank, error) {
-	if limit < 0 {
-		return nil, fmt.Errorf("matching experiment requires a non-negative shortlist limit")
-	}
-	if len(captured) == 0 {
-		return nil, fmt.Errorf("matching experiment retrieval requires captured members")
-	}
-	if len(candidates) == 0 {
-		return []MatchingExperimentReleaseRank{}, nil
-	}
-	entries, err := matchingReleaseHeaderEntries(captured, candidates)
-	if err != nil {
-		return nil, err
-	}
-	baseline := append([]*matchingReleaseHeaderEntry(nil), entries...)
-	sort.Slice(baseline, func(i, j int) bool {
-		return compareMatchingRetrievalRank(baseline[i].evidence, baseline[j].evidence) < 0
-	})
-	for index, entry := range baseline {
-		entry.baselineRank = index + 1
-	}
-	ordered := append([]*matchingReleaseHeaderEntry(nil), entries...)
-	sort.Slice(ordered, func(i, j int) bool {
-		return compareMatchingReleaseHeaderRank(ordered[i], ordered[j]) < 0
-	})
-	results := make([]MatchingExperimentReleaseRank, len(ordered))
-	for index, entry := range ordered {
-		textScore, _ := entry.evidence.Score.Float64()
-		results[index] = MatchingExperimentReleaseRank{
-			ReleaseID:    entry.evidence.ReleaseID,
-			Rank:         index + 1,
-			BaselineRank: entry.baselineRank,
-			Shortlisted:  index < limit,
-			TextScore:    textScore,
-			ExactMatches: entry.evidence.ExactMatches,
-			AvailableText: MatchingExperimentTextEvidence{
-				Available:         entry.evidence.ArtistComparisons > 0 || entry.evidence.AlbumComparisons > 0,
-				Files:             entry.evidence.Files,
-				ArtistComparisons: entry.evidence.ArtistComparisons,
-				AlbumComparisons:  entry.evidence.AlbumComparisons,
-			},
-			PositionCount: entry.positionCount,
-			CountDelta:    entry.countDelta,
-		}
-	}
-	return results, nil
-}
-
 // matchingReleaseHeaderEntries decodes the frozen group evidence once and
 // evaluates every header through the shared ranking inputs. Headers are
 // processed in raw ID order so duplicate detection and error reporting are
@@ -202,8 +94,6 @@ func matchingReleaseHeaderEntries(captured []persistence.MatchingAcquisitionCapt
 			if distance < 0 {
 				distance = -distance
 			}
-			entry.positionCount = intPointer(*header.PositionCount)
-			entry.countDelta = intPointer(delta)
 			entry.countKnown = true
 			entry.countDistance = distance
 		}

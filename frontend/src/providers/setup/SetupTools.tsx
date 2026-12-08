@@ -1,7 +1,7 @@
 import {
-  type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -14,19 +14,22 @@ import type {
   OperationResponse,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import { SetupToolsDataBinder } from "../../ui/features/setup/SetupScreenView";
-import type { SetupToolCard } from "../../ui/features/setup/SetupToolCardsView";
+import type {
+  SetupManagedToolCard,
+  SetupScreenToolsStepView,
+} from "../../ui/features/setup/SetupScreenView";
 import {
   type SetupFeedback,
   setupFeedback,
-  setupFeedbackText,
   setupHttpError,
   setupMessage,
-  setupMessages,
 } from "../../ui/features/setup/setupMessages";
-import { useSetupAlertFocus } from "../../ui/features/setup/useSetupAlertFocus";
-import { useSetupTriggerFocus } from "../../ui/features/setup/useSetupTriggerFocus";
-import { toolInstallCompletedText } from "../operations/operationPresentation";
+import type {
+  SetupConfirmInstallOutcome,
+  SetupInstallOutcome,
+  SetupInstallPlan,
+} from "../../ui/features/setup/setupWorkflow";
+import { toolInstallIdentity } from "../operations/operationPresentation";
 import { useGitHubTokenFormModel } from "../tools/GitHubTokenForm";
 import {
   loadManagedToolCatalogs,
@@ -34,10 +37,7 @@ import {
   preflightManagedToolInstall,
   startManagedToolInstall,
 } from "../tools/toolWorkflow";
-import {
-  SetupOperationProgressBinder,
-  SetupOperationsContext,
-} from "./OperationProgress";
+import { useOperationProgressModel } from "./OperationProgress";
 
 type Kind = ManagedToolKind;
 const kinds: readonly Kind[] = ["ffmpeg", "fpcalc"];
@@ -53,23 +53,22 @@ function toolExecutables(kind: Kind): string[] {
   return kind === "ffmpeg" ? ["ffmpeg", "ffprobe"] : ["fpcalc"];
 }
 
-export function SetupToolsBinder({
+export function useSetupToolsModel({
+  toolsDirectory,
   onBlockedChange,
   hasGitHubToken = false,
   onGitHubTokenChanged,
   initialSelected,
   onSelectedChange,
-  children,
 }: {
+  toolsDirectory: string;
   onBlockedChange?: (blocked: boolean) => void;
   hasGitHubToken?: boolean;
   onGitHubTokenChanged?: () => void | Promise<void>;
   initialSelected?: Partial<Record<Kind, string>>;
   onSelectedChange?: (selected: Partial<Record<Kind, string>>) => void;
-  children: ReactNode;
-}) {
+}): SetupScreenToolsStepView {
   const { locale } = useI18n();
-  const messages = setupMessages[locale];
   const token = useGitHubTokenFormModel({
     hasToken: hasGitHubToken,
     onChanged: onGitHubTokenChanged,
@@ -90,22 +89,14 @@ export function SetupToolsBinder({
   const [selected, setSelected] = useState<Partial<Record<Kind, string>>>(
     () => ({ ...initialSelected }),
   );
-  const [preflight, setPreflight] = useState<{
-    kind: Kind;
-    release: string;
-    plan: InstallPreflightBody;
-  }>();
-  const [confirmError, setConfirmError] = useState<SetupFeedback | null>(null);
-  const installTriggerFocus = useSetupTriggerFocus();
   const [pending, setPending] = useState(false);
+  const pendingRequest = useRef(false);
   const [error, setError] = useState<SetupFeedback | null>(null);
   const [operationsError, setOperationsError] = useState<SetupFeedback | null>(
     null,
   );
   const [discovering, setDiscovering] = useState(false);
   const mounted = useRef(true);
-  const alert = useRef<HTMLParagraphElement>(null);
-  const operationsAlert = useRef<HTMLParagraphElement>(null);
   const onBlockedChangeRef = useRef(onBlockedChange);
   onBlockedChangeRef.current = onBlockedChange;
   const readyByKind = (kind: Kind) =>
@@ -113,12 +104,9 @@ export function SetupToolsBinder({
       (item) => item.package_kind === kind && item.state === "ready",
     );
   const legacyConflict = kinds.some((kind) => readyByKind(kind).length > 1);
-  useSetupAlertFocus(alert, error);
-  useSetupAlertFocus(alert, legacyConflict);
   useEffect(() => {
     onBlockedChangeRef.current?.(legacyConflict);
   }, [legacyConflict]);
-  useSetupAlertFocus(operationsAlert, operationsError);
   const discover = useCallback(async () => {
     setDiscovering(true);
     setOperationsError(null);
@@ -168,6 +156,8 @@ export function SetupToolsBinder({
     setIds([...initialIds.current]);
   }, []);
   const load = useCallback(async () => {
+    if (pendingRequest.current) return;
+    pendingRequest.current = true;
     setPending(true);
     setError(null);
     try {
@@ -184,6 +174,7 @@ export function SetupToolsBinder({
     } catch (reason) {
       setError(setupFeedback(reason, "setupToolsInventoryError"));
     } finally {
+      pendingRequest.current = false;
       setPending(false);
     }
   }, []);
@@ -200,6 +191,16 @@ export function SetupToolsBinder({
       ? identity
       : undefined;
   };
+  const revision = JSON.stringify([
+    toolsDirectory,
+    ...kinds.map((kind) =>
+      readyByKind(kind).length ? null : selectedFor(kind),
+    ),
+  ]);
+  const currentRevision = useRef({ key: revision });
+  useLayoutEffect(() => {
+    currentRevision.current = { key: revision };
+  }, [revision]);
 
   async function start(plan: InstallPreflightBody, kind: Kind) {
     if (readyByKind(kind).length) {
@@ -216,14 +217,13 @@ export function SetupToolsBinder({
       window.localStorage.setItem(operationKey, initialIds.current.join(","));
       setIds([...initialIds.current]);
     }
-    setPreflight(undefined);
-    setConfirmError(null);
   }
-  async function install(kind: Kind) {
+  async function install(kind: Kind): Promise<SetupInstallOutcome> {
+    if (pendingRequest.current) return { kind: "unavailable" };
+    pendingRequest.current = true;
     setPending(true);
     setError(null);
-    setPreflight(undefined);
-    setConfirmError(null);
+    const requestRevision = currentRevision.current;
     try {
       if (readyByKind(kind).length) {
         throw setupMessage("readyVersionExists");
@@ -235,137 +235,131 @@ export function SetupToolsBinder({
         identity,
         setupHttpError,
       );
-      if (plan.conflicts?.length)
-        setPreflight({ kind, release: identity, plan });
-      else await start(plan, kind);
+      if (!mounted.current || currentRevision.current !== requestRevision)
+        return { kind: "unavailable" };
+      if (plan.conflicts?.length) {
+        return {
+          kind: "conflicts",
+          plan: Object.freeze({
+            kind,
+            release: identity,
+            executables: Object.freeze(toolExecutables(kind)),
+            conflicts: Object.freeze([...plan.conflicts]),
+            targets: plan.targets && Object.freeze([...plan.targets]),
+            token: plan.preflight_token,
+          }),
+        };
+      }
+      await start(plan, kind);
+      return { kind: "started" };
     } catch (reason) {
-      setError(setupFeedback(reason, "unknownError"));
+      return {
+        kind: "rejected",
+        feedback: setupFeedback(reason, "unknownError"),
+      };
     } finally {
+      pendingRequest.current = false;
       setPending(false);
     }
   }
-  async function confirm() {
-    if (!preflight || pending) return;
+  async function confirm(
+    plan: SetupInstallPlan,
+  ): Promise<SetupConfirmInstallOutcome> {
+    if (pendingRequest.current) return { kind: "unavailable" };
+    pendingRequest.current = true;
     setPending(true);
     setError(null);
-    setConfirmError(null);
     try {
-      await start(preflight.plan, preflight.kind);
+      if (selectedFor(plan.kind) !== plan.release)
+        throw setupMessage("staleInstall");
+      await start(
+        {
+          preflight_token: plan.token,
+          conflicts: [...plan.conflicts],
+          targets: plan.targets ? [...plan.targets] : null,
+        },
+        plan.kind,
+      );
+      return { kind: "started" };
     } catch (reason) {
-      setConfirmError(setupFeedback(reason, "unknownError"));
+      return {
+        kind: "rejected",
+        feedback: setupFeedback(reason, "unknownError"),
+      };
     } finally {
+      pendingRequest.current = false;
       setPending(false);
     }
   }
-  const cards: SetupToolCard[] = kinds.map((kind): SetupToolCard => {
-    const ready = readyByKind(kind);
-    if (ready.length) {
+  const cards: SetupManagedToolCard[] = kinds.map(
+    (kind): SetupManagedToolCard => {
+      const ready = readyByKind(kind);
+      if (ready.length) {
+        return {
+          kind,
+          state: "ready",
+          versions: ready.map(({ id, version, active }) => ({
+            id,
+            version,
+            active,
+          })),
+        };
+      }
       return {
         kind,
-        state: "ready",
-        versions: ready.map(({ id, version, active }) => ({
-          id,
-          version,
-          active,
-        })),
+        state: "install",
+        notice: catalog[kind]?.notice,
+        releases: catalog[kind]?.releases ?? [],
+        selected: selectedFor(kind) ?? null,
+        onSelect: (identity) => {
+          const next = { ...selected };
+          if (identity) next[kind] = identity;
+          else delete next[kind];
+          setSelected(next);
+          onSelectedChange?.(next);
+        },
       };
-    }
-    return {
-      kind,
-      state: "install",
-      notice: catalog[kind]?.notice,
-      releases: catalog[kind]?.releases ?? [],
-      selected: selectedFor(kind) ?? null,
-      pending,
-      onSelect: (identity) => {
-        const next = { ...selected };
-        if (identity) next[kind] = identity;
-        else delete next[kind];
-        setSelected(next);
-        onSelectedChange?.(next);
-        setPreflight(undefined);
-        setConfirmError(null);
-      },
-      action: {
-        disabled: pending || !selectedFor(kind),
-        onPress: ({ target }) => {
-          installTriggerFocus.capture(target);
-          void install(kind);
+    },
+  );
+  return {
+    locale,
+    refresh: legacyConflict ? undefined : { onPress: load },
+    managed: legacyConflict
+      ? undefined
+      : {
+          revision,
+          cards: { tools: cards },
+          requestInstall: install,
+          confirmInstall: confirm,
+        },
+    completed: completed.map((item) => ({
+      id: item.id,
+      kind: item.kind,
+      tool: toolInstallIdentity(item),
+    })),
+    operations: ids.map((id) => ({
+      id,
+      source: {
+        useModel() {
+          return useOperationProgressModel({
+            id,
+            initial: snapshots[id],
+            onSuccess: loadInstallations,
+            onFinished: forget,
+          });
         },
       },
-    };
-  });
-  const errorText = error
-    ? setupFeedbackText(error, locale)
-    : legacyConflict
-      ? setupFeedbackText(setupMessage("multipleReadyTools"), locale)
-      : undefined;
-  return (
-    <SetupOperationsContext.Provider
-      value={{ snapshots, onSuccess: loadInstallations, onFinished: forget }}
-    >
-      <SetupToolsDataBinder
-        model={{
-          refresh: legacyConflict
-            ? undefined
-            : {
-                label: messages.toolCatalogRefresh,
-                disabled: pending,
-                onPress: load,
-              },
-          cards: legacyConflict ? undefined : { locale, tools: cards },
-          confirmation:
-            !legacyConflict && preflight?.plan.conflicts?.length
-              ? {
-                  title: messages.confirmOverwrite,
-                  packageName: messages[preflight.kind],
-                  release: preflight.release,
-                  executables: toolExecutables(preflight.kind),
-                  conflicts: preflight.plan.conflicts,
-                  confirmLabel: messages.confirmOverwriteButton,
-                  cancelLabel: messages.cancel,
-                  busy: pending,
-                  busyLabel: messages.startingToolDownload,
-                  error: confirmError
-                    ? setupFeedbackText(confirmError, locale)
-                    : undefined,
-                  onConfirm: () => {
-                    void confirm();
-                  },
-                  onCancel: () => {
-                    setPreflight(undefined);
-                    setConfirmError(null);
-                    installTriggerFocus.restore();
-                  },
-                }
-              : undefined,
-          completed: completed.map((item) => ({
-            key: item.id,
-            text: toolInstallCompletedText(item, locale),
-          })),
-          operations: ids.map((id) => ({
-            id,
-            source: { Component: SetupOperationProgressBinder, props: { id } },
-          })),
-          error: errorText ? { text: errorText, errorRef: alert } : undefined,
-          operationError: operationsError
-            ? {
-                text: setupFeedbackText(operationsError, locale),
-                errorRef: operationsAlert,
-                retryLabel: messages.retryOperations,
-                discovering,
-                onRetry: discover,
-              }
-            : undefined,
-          loadingOperations: discovering
-            ? messages.loadingOperations
-            : undefined,
-          requestPending: pending ? messages.requestInProgress : undefined,
-          token,
-        }}
-      >
-        {children}
-      </SetupToolsDataBinder>
-    </SetupOperationsContext.Provider>
-  );
+    })),
+    error: error ?? undefined,
+    installationConflict: legacyConflict,
+    operationError: operationsError
+      ? {
+          feedback: operationsError,
+          onRetry: discover,
+        }
+      : undefined,
+    loadingOperations: discovering,
+    pending,
+    token,
+  };
 }

@@ -43,7 +43,7 @@ const disclosure =
 
 /** Stable variant identity for keyed audio sources. */
 function editorSourceKey(source: LibraryPositionMetadataEditorSource) {
-  return "bind" in source ? source.key : undefined;
+  return "useModel" in source ? source.key : undefined;
 }
 
 export function TrackMetadataEditorsView({

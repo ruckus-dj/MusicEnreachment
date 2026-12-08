@@ -1,71 +1,42 @@
 import {
-  type ComponentProps,
-  type ComponentType,
-  createContext,
-  type ReactNode,
-  useContext,
-} from "react";
-import { SourceInventoryPanel } from "./SourceInventoryPanel";
+  SourceInventoryPanel,
+  type SourceInventoryPanelProps,
+} from "./SourceInventoryPanel";
 
-export type SourceInventoryModel = Omit<
-  ComponentProps<typeof SourceInventoryPanel>,
-  "locale"
->;
+export type SourceInventoryModel = Omit<SourceInventoryPanelProps, "locale">;
 
-/** Host-owned inventory controller props, opaque to this portable tree. */
-type SourceInventoryHost<P extends object> = {
-  Component: ComponentType<P & { children: ReactNode }>;
+/** Keep the reader implementation fixed for a mount; new props rebind it. */
+export type SourceInventoryReader<P extends object> = {
+  useModel: (props: P) => SourceInventoryModel;
   props: P;
 };
 
-/** Inventory data, or a host component that binds its own controller here. */
+/** Inventory data, or a lazy reader that runs only on the root detail page. */
 export type SourceInventorySource<P extends object> =
   | SourceInventoryModel
-  | SourceInventoryHost<P>;
+  | SourceInventoryReader<P>;
 
-const InventoryModelContext = createContext<SourceInventoryModel | null>(null);
-
-/** Host adapter: binds inventory panel data without rendering the portable view. */
-export function SourceInventoryDataBinder({
-  model,
-  children,
+function ReadInventory<P extends object>({
+  reader: { useModel, props },
+  locale,
 }: {
-  model: SourceInventoryModel;
-  children: ReactNode;
+  reader: SourceInventoryReader<P>;
+  locale: SourceInventoryPanelProps["locale"];
 }) {
-  return (
-    <InventoryModelContext.Provider value={model}>
-      {children}
-    </InventoryModelContext.Provider>
-  );
-}
-
-function BoundInventoryView({ locale }: { locale: "en" | "ru" }) {
-  const model = useContext(InventoryModelContext);
-  if (!model) throw new Error("missing source inventory view model");
+  const model = useModel(props);
   return <SourceInventoryPanel {...model} locale={locale} />;
 }
 
-// A host controller keeps its own hook mounted and rebindable: changing the
-// opaque props updates this component in place instead of remounting it.
 export function SourceInventoryOutlet<P extends object>({
   source,
   locale,
 }: {
   source: SourceInventorySource<P>;
-  locale: "en" | "ru";
+  locale: SourceInventoryPanelProps["locale"];
 }) {
-  if ("Component" in source) {
-    const { Component, props } = source;
-    return (
-      <Component {...props}>
-        <BoundInventoryView locale={locale} />
-      </Component>
-    );
-  }
-  return (
-    <SourceInventoryDataBinder model={source}>
-      <BoundInventoryView locale={locale} />
-    </SourceInventoryDataBinder>
+  return "useModel" in source ? (
+    <ReadInventory reader={source} locale={locale} />
+  ) : (
+    <SourceInventoryPanel {...source} locale={locale} />
   );
 }

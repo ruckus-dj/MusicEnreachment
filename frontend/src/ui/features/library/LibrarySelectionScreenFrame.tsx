@@ -1,22 +1,30 @@
 import type { ReactNode } from "react";
 import { catalogueStyles } from "./catalogueStyles";
+import {
+  LibrarySelectionDockContent,
+  type LibrarySelectionDockModel,
+} from "./LibrarySelectionDockContent";
+import {
+  LibrarySelectionPreviewView,
+  type LibrarySelectionPreviewViewProps,
+} from "./LibrarySelectionPreviewView";
 
 export function LibrarySelectionScreenFrame({
   children,
   dockSpace = true,
-  selectionDock,
-  selectionPreview,
+  dock,
+  preview,
 }: {
   children: ReactNode;
   dockSpace?: boolean;
-  selectionDock?: ReactNode;
-  selectionPreview?: ReactNode;
+  dock: LibrarySelectionDockModel;
+  preview?: LibrarySelectionPreviewViewProps;
 }) {
   return (
     <section className={dockSpace ? catalogueStyles.dockScreen : undefined}>
       {children}
-      {selectionDock}
-      {selectionPreview}
+      <LibrarySelectionDockContent {...dock} />
+      {preview && <LibrarySelectionPreviewView {...preview} />}
     </section>
   );
 }

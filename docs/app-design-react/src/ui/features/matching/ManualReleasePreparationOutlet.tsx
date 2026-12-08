@@ -1,62 +1,74 @@
-import { createContext, type ReactNode, useContext } from "react";
+import type { MountedIncomingModel } from "../incoming/IncomingModelSource";
+import {
+  type IncomingObserver,
+  IncomingObservers,
+} from "../incoming/IncomingObservers";
 import { ManualReleasePreparationView } from "./ManualReleasePreparationView";
 import type { ManualReleasePreparationViewProps } from "./manualReleasePreparationContract";
+import {
+  type MatchingPreparationController,
+  useMatchingPreparation,
+} from "./useMatchingPreparation";
 
 /** Preparation presentation data; the portable shell supplies the locale. */
 export type ManualReleasePreparationModel = Omit<
   ManualReleasePreparationViewProps,
   "locale"
->;
+> & {
+  observers?: readonly IncomingObserver[];
+};
 
-/**
- * Preparation data, or a host binder that mounts its controller around the
- * portable view. The binder supplies a module-level controller element; this
- * outlet owns the child, so a host cannot substitute its own presentation here.
- */
 export type ManualReleasePreparationSource =
   | ManualReleasePreparationModel
-  | { bind: (children: ReactNode) => ReactNode };
+  | MountedIncomingModel<ManualReleasePreparationModel>
+  | (Omit<MatchingPreparationController, "locale"> & { key: string });
 
-const PreparationModelContext =
-  createContext<ManualReleasePreparationModel | null>(null);
+type PreparationLocale = Pick<ManualReleasePreparationViewProps, "locale">;
 
-/** Host adapter: binds preparation data without rendering the portable view. */
-export function ManualReleasePreparationDataBinder({
-  model,
-  children,
-}: {
-  model: ManualReleasePreparationModel;
-  children: ReactNode;
-}) {
+function MatchingPreparationContent(props: MatchingPreparationController) {
+  const model = useMatchingPreparation(props);
   return (
-    <PreparationModelContext.Provider value={model}>
-      {children}
-    </PreparationModelContext.Provider>
+    <ManualReleasePreparationContent model={model} locale={props.locale} />
   );
 }
 
-function BoundManualReleasePreparationView({
+function ManualReleasePreparationContent({
+  model: { observers, ...model },
   locale,
-}: {
-  locale: ManualReleasePreparationViewProps["locale"];
-}) {
-  const model = useContext(PreparationModelContext);
-  if (!model) throw new Error("missing manual release preparation view model");
-  return <ManualReleasePreparationView {...model} locale={locale} />;
+}: { model: ManualReleasePreparationModel } & PreparationLocale) {
+  return (
+    <>
+      <IncomingObservers observers={observers} />
+      <ManualReleasePreparationView {...model} locale={locale} />
+    </>
+  );
+}
+
+function MountedManualReleasePreparationView({
+  useModel,
+  locale,
+}: MountedIncomingModel<ManualReleasePreparationModel> & PreparationLocale) {
+  const model = useModel();
+  return <ManualReleasePreparationContent model={model} locale={locale} />;
 }
 
 export function ManualReleasePreparationOutlet({
   source,
   locale,
-}: {
-  source: ManualReleasePreparationSource;
-  locale: ManualReleasePreparationViewProps["locale"];
-}) {
-  const view = <BoundManualReleasePreparationView locale={locale} />;
-  if ("bind" in source) return <>{source.bind(view)}</>;
-  return (
-    <ManualReleasePreparationDataBinder model={source}>
-      {view}
-    </ManualReleasePreparationDataBinder>
-  );
+}: { source: ManualReleasePreparationSource } & PreparationLocale) {
+  if ("prepare" in source) {
+    const { key, ...controller } = source;
+    return (
+      <MatchingPreparationContent key={key} {...controller} locale={locale} />
+    );
+  }
+  if ("useModel" in source)
+    return (
+      <MountedManualReleasePreparationView
+        key={source.key}
+        useModel={source.useModel}
+        locale={locale}
+      />
+    );
+  return <ManualReleasePreparationContent model={source} locale={locale} />;
 }

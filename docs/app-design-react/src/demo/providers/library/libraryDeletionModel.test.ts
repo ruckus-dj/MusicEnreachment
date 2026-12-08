@@ -7,11 +7,29 @@ import {
 } from "./catalogData";
 import type { DeletionOperation } from "./DeletionRequest";
 import {
-  completeLibraryDeletion,
   completeManagedLibraryDeletion,
-  type ManagedDeletionEvidence,
   managedDeletionObservation,
 } from "./libraryDeletionModel";
+
+type ManagedDeletionEvidence = Parameters<
+  typeof completeManagedLibraryDeletion
+>[3];
+
+function completeLibraryDeletion(
+  operation: DeletionOperation,
+  releases: typeof originalReleases,
+  artists: typeof originalArtists,
+) {
+  const result = completeManagedLibraryDeletion(
+    operation,
+    releases,
+    artists,
+    managedEvidence(operation),
+  );
+  if (result.status === "stale") return null;
+  expect(result.status).toBe("completed");
+  return result;
+}
 
 const clone = <T>(value: T): T => structuredClone(value);
 

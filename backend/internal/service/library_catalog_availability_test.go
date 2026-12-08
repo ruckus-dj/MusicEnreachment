@@ -59,7 +59,7 @@ func TestObserveCatalogAudioSourceAndPublication(t *testing.T) {
 		{PositionID: other, RootPath: root, RelativePath: "changed", Kind: "source", SizeBytes: changedSize - 1, MTimeNS: changedMtime},
 		{PositionID: other, RootPath: root, RelativePath: "published", Kind: "publication"},
 	}
-	got, err := observeCatalogAudio(context.Background(), sourcefs.NewOpener(), candidates)
+	got, _, err := observeCatalogAudioAvailability(context.Background(), sourcefs.NewOpener(), candidates, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,9 +164,9 @@ func TestObserveCatalogAudioUsesInventoryMtimePrecision(t *testing.T) {
 	positionID := uuid.New()
 	observe := func(size int64, stamp int64) []uuid.UUID {
 		t.Helper()
-		ids, err := observeCatalogAudio(context.Background(), sourcefs.NewOpener(), []persistence.LibraryCatalogAudioCandidate{{
+		ids, _, err := observeCatalogAudioAvailability(context.Background(), sourcefs.NewOpener(), []persistence.LibraryCatalogAudioCandidate{{
 			PositionID: positionID, RootPath: root, RelativePath: "audio", Kind: "source", SizeBytes: size, MTimeNS: stamp,
-		}})
+		}}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,7 +186,7 @@ func TestObserveCatalogAudioUsesInventoryMtimePrecision(t *testing.T) {
 func TestObserveCatalogAudioCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := observeCatalogAudio(ctx, sourcefs.NewOpener(), nil)
+	_, _, err := observeCatalogAudioAvailability(ctx, sourcefs.NewOpener(), nil, false)
 	if err != context.Canceled {
 		t.Fatalf("error = %v, want context canceled", err)
 	}

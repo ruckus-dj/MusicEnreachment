@@ -1,21 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { navigateHash } from "../../app/hashLocation";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { navigateHash, useHashObservation } from "../../app/hashLocation";
 import type { LibraryStateFilter } from "./LibraryCatalogFilterView";
 import type {
   LibraryAvailabilityFilter,
   LibraryPublicationFilter,
 } from "./libraryDetailRoute";
+import { parseLibraryListRoute } from "./libraryListRoute";
 import {
   buildLibraryRouteHref,
+  defaultLibraryRouteState,
   LIBRARY_PAGE_SIZE,
   type LibraryRouteState,
   type LibraryView,
   libraryFilterFor,
-  parseLibraryRoute,
   withLibraryFilter,
 } from "./libraryRouteState";
 
-export const LIBRARY_SEARCH_DEBOUNCE_MS = 250;
+const LIBRARY_SEARCH_DEBOUNCE_MS = 250;
 
 const pageForOffset = (offset: number) =>
   Math.floor(offset / LIBRARY_PAGE_SIZE) + 1;
@@ -24,18 +25,29 @@ const pageForOffset = (offset: number) =>
  * Keeps the paged library controls and the hash route in sync. Search input is
  * immediate while the effective query, page and URL settle after the debounce.
  */
-export function useLibraryRouteState(route: string) {
-  const routeHash = route.startsWith("#") ? route : `#${route}`;
-  const [state, setState] = useState<LibraryRouteState>(() =>
-    parseLibraryRoute(route),
+export function useLibraryRouteState(route?: string) {
+  const observation = useHashObservation();
+  // An observation can confirm an earlier accepted route after immediate Back
+  // without changing the hash text, so retain its identity when parsing.
+  const observedState = useMemo(
+    () => parseLibraryListRoute(route ?? observation.hash),
+    [route, observation],
   );
-  const [searchInput, setSearchInput] = useState(
-    () => parseLibraryRoute(route).query,
+  const [state, setState] = useState<LibraryRouteState>(
+    () => observedState ?? defaultLibraryRouteState,
   );
+  const [searchInput, setSearchInput] = useState(state.query);
   const lastHref = useRef(buildLibraryRouteHref(state));
   const pendingSearch = useRef<number | null>(null);
   const skipNextUrlWrite = useRef(false);
-  const isLibraryRoute = routeHash.split("?", 1)[0] === "#/library";
+  const isLibraryRoute = observedState !== undefined;
+  const adoptedRoute =
+    observedState !== undefined &&
+    observedState.view === state.view &&
+    observedState.query === state.query &&
+    observedState.offset === state.offset &&
+    observedState.publication === state.publication &&
+    observedState.availability === state.availability;
 
   const clearPendingSearch = useCallback(() => {
     if (pendingSearch.current !== null) {
@@ -46,16 +58,15 @@ export function useLibraryRouteState(route: string) {
 
   // Adopt browser back/forward or a copied link without fighting our own writes.
   useEffect(() => {
-    if (!isLibraryRoute) return;
-    const next = parseLibraryRoute(route);
-    const href = buildLibraryRouteHref(next);
-    if (routeHash === lastHref.current || href === lastHref.current) return;
+    if (!observedState) return;
+    const href = buildLibraryRouteHref(observedState);
+    if (href === lastHref.current) return;
     lastHref.current = href;
     skipNextUrlWrite.current = true;
     clearPendingSearch();
-    setSearchInput(next.query);
-    setState(next);
-  }, [route, routeHash, isLibraryRoute, clearPendingSearch]);
+    setSearchInput(observedState.query);
+    setState(observedState);
+  }, [observedState, clearPendingSearch]);
 
   useEffect(() => {
     if (isLibraryRoute) return;
@@ -166,15 +177,13 @@ export function useLibraryRouteState(route: string) {
     clearPendingSearch();
     setSearchInput("");
     setState((current) => ({
-      ...current,
-      query: "",
-      publication: "all",
-      availability: "all",
-      offset: 0,
+      ...defaultLibraryRouteState,
+      view: current.view,
     }));
   }, [clearPendingSearch]);
 
   return {
+    route: state,
     view: state.view,
     query: state.query,
     filter: libraryFilterFor(state),
@@ -184,6 +193,7 @@ export function useLibraryRouteState(route: string) {
     availability: state.availability,
     searchInput,
     isLibraryRoute,
+    adoptedRoute,
     setView,
     setFilter,
     setPublication,

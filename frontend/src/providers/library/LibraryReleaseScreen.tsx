@@ -1,10 +1,4 @@
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type DataChange,
   subscribeToOperation,
@@ -15,7 +9,6 @@ import {
   getLibraryPositionMetadata,
   getLibraryPublication,
   getLibraryRelease,
-  getSourceLocation,
   patchLibraryPositionMetadata,
   refreshLibraryReleaseMusicbrainz,
   retryPublicationSourceCleanup,
@@ -29,22 +22,14 @@ import type {
   OperationResponse,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import {
-  MeloTroveReleaseBinder,
-  MeloTroveReleaseContent,
-} from "../../ui/app/MeloTroveProvider";
 import type { LibraryArtistReleaseTrackRow } from "../../ui/features/library/LibraryArtistReleaseTracksView";
 import type {
   LibraryReleaseOverviewModel,
   LibraryReleasePositionEntry,
-  LibraryReleaseWorkspaceSelection,
+  LibraryReleaseSelection,
   LibraryReleaseWorkspaceViewProps,
 } from "../../ui/features/library/LibraryReleaseWorkspaceView";
-import type { LibraryTagValues } from "../../ui/features/library/LibraryTagComparisonTable";
-import type {
-  LibraryPositionFrom,
-  LibraryPositionTab,
-} from "../../ui/features/library/libraryDetailRoute";
+import type { LibraryPositionFrom } from "../../ui/features/library/libraryDetailRoute";
 import {
   libraryPositionHref,
   libraryReleaseHref,
@@ -65,21 +50,19 @@ import type {
   TrackScreenPublicationView,
   TrackScreenTechnicalView,
 } from "../../ui/features/library/TrackScreenView";
-import type { ContextPublicationPreviewSource } from "../../ui/features/publication/ContextPublicationPreview";
 import { useDataChangeSubscription } from "../live/dataChanges";
 import {
-  AggregatePublicationPreview,
+  useAggregatePublicationPreviewModel,
   useReleasePublicationPreviewState,
 } from "./AggregatePublicationPreview";
 import {
-  FirstPublicationPreview,
-  type FirstPublicationPreviewBinderProps,
+  firstPublicationPreviewSource,
   type PublicationPreviewController,
   type PublicationPreviewState,
 } from "./FirstPublicationPreview";
-import { GenreMetadataEditor } from "./GenreMetadataEditor";
-import { LibraryDeletionControl } from "./LibraryDeletionControl";
-import { LibraryPositionTagEvidence } from "./LibraryPositionTagEvidence";
+import { useGenreMetadataEditorModel } from "./GenreMetadataEditor";
+import { useLibraryDeletionControlModel } from "./LibraryDeletionControl";
+import { useLibraryPositionSourceInspection } from "./LibraryPositionTagEvidence";
 import {
   positionSourceItems,
   releaseCreditViews,
@@ -99,11 +82,11 @@ import {
   musicBrainzProviderHref,
   useMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
-import { ReleaseCoverEditor } from "./newReleaseCoverEditor";
+import { useReleaseCoverEditorModel } from "./newReleaseCoverEditor";
 import { exactMusicBrainzReleaseArtworkURL } from "./providerArtwork";
 import {
-  ReleaseMetadataEditor,
-  ScopedLibraryMetadataEditor,
+  useReleaseMetadataEditorModel,
+  useScopedLibraryMetadataEditorModel,
 } from "./ReleaseMetadataEditor";
 import { useEntityRematch } from "./useEntityRematch";
 import { useLibraryReleaseRematch } from "./useLibraryReleaseRematch";
@@ -155,34 +138,27 @@ function metadataGenreNames(metadata?: LibraryMetadataResponse) {
     .join(", ");
 }
 
-function LibraryReleaseBinder<Props extends object>({
-  children,
-  ...model
-}: LibraryReleaseWorkspaceViewProps<Props> & { children?: ReactNode }) {
-  return (
-    <MeloTroveReleaseBinder model={model}>
-      {children ?? <MeloTroveReleaseContent />}
-    </MeloTroveReleaseBinder>
-  );
-}
-
-export function LibraryReleaseScreen({
-  releaseId,
-  positionId,
-  tab,
-  from,
-  resolvePrimaryArtist = false,
-  resolvePrimaryArtistPositionId,
-  children,
-}: {
+type LibraryReleaseModelInput = {
   releaseId: string;
   positionId?: string;
-  tab?: LibraryPositionTab;
   from?: LibraryPositionFrom;
   resolvePrimaryArtist?: boolean;
   resolvePrimaryArtistPositionId?: string;
-  children?: ReactNode;
-}) {
+};
+
+export function useProductionLibraryReleaseModel(
+  {
+    releaseId,
+    positionId,
+    from,
+    resolvePrimaryArtist = false,
+    resolvePrimaryArtistPositionId,
+  }: LibraryReleaseModelInput,
+  {
+    selected: selectedPositions,
+    onSelect: changePositionSelection,
+  }: LibraryReleaseSelection,
+): LibraryReleaseWorkspaceViewProps {
   const { locale } = useI18n();
   const text = (
     key: LibraryReleaseMessage,
@@ -195,134 +171,14 @@ export function LibraryReleaseScreen({
   if (scope.current.releaseId !== releaseId) {
     scope.current = { releaseId, generation: scope.current.generation + 1 };
   }
-  const [selectedPositions, setSelectedPositions] = useState<
-    ReadonlySet<string>
-  >(() => new Set());
-  const [selectionReleaseID, setSelectionReleaseID] = useState(releaseId);
-  if (selectionReleaseID !== releaseId) {
-    setSelectionReleaseID(releaseId);
-    setSelectedPositions(new Set());
-  }
+  const [deletedReleaseScope, setDeletedReleaseScope] =
+    useState<typeof scope.current>();
+  const outcome =
+    deletedReleaseScope === scope.current ? "release-deleted" : undefined;
   const publicationPreview = useReleasePublicationPreviewState(releaseId);
   const [release, setRelease] = useState<LibraryReleaseDetailResponse>();
   const [loadedReleaseID, setLoadedReleaseID] = useState("");
   const [positions, setPositions] = useState<Record<string, PositionData>>({});
-  const [tagInspection, setTagInspection] = useState<{
-    releaseId: string;
-    positionId: string;
-    variantId?: string;
-    open: boolean;
-  }>();
-  useEffect(() => {
-    setTagInspection((current) =>
-      current?.releaseId === releaseId && current.positionId === positionId
-        ? current
-        : undefined,
-    );
-  }, [releaseId, positionId]);
-  const [inspectedSourceTags, setInspectedSourceTags] = useState<{
-    key: string;
-    positionId: string;
-    variantId: string;
-    state: "loading" | "saved" | "failed" | "missing";
-    tags?: LibraryTagValues;
-  }>();
-  const inspectedTagPositionId = tagInspection?.open
-    ? tagInspection.positionId
-    : undefined;
-  const inspectedTagSource = inspectedTagPositionId
-    ? release?.tracks
-        ?.find((candidate) => candidate.id === inspectedTagPositionId)
-        ?.sources?.find(
-          (candidate) =>
-            candidate.media_variant_id === tagInspection?.variantId,
-        )
-    : undefined;
-  const inspectedTagLocation = inspectedTagSource?.locations?.[0];
-  const inspectedTagsKey =
-    inspectedTagPositionId && inspectedTagSource && inspectedTagLocation
-      ? [
-          releaseId,
-          inspectedTagPositionId,
-          inspectedTagSource.media_variant_id,
-          inspectedTagLocation.root_id,
-          inspectedTagLocation.location_id,
-        ].join(":")
-      : undefined;
-  const inspectedTagsRead = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    if (!tagInspection?.open) inspectedTagsRead.current = undefined;
-  }, [tagInspection?.open]);
-  useEffect(() => {
-    if (
-      !inspectedTagsKey ||
-      !inspectedTagPositionId ||
-      !inspectedTagSource ||
-      !inspectedTagLocation
-    )
-      return;
-    if (inspectedTagsRead.current === inspectedTagsKey) return;
-    inspectedTagsRead.current = inspectedTagsKey;
-    const variantId = inspectedTagSource.media_variant_id;
-    const rootId = inspectedTagLocation.root_id;
-    const locationId = inspectedTagLocation.location_id;
-    const controller = new AbortController();
-    const settle = (state: "failed" | "missing") =>
-      setInspectedSourceTags({
-        key: inspectedTagsKey,
-        positionId: inspectedTagPositionId,
-        variantId,
-        state,
-      });
-    setInspectedSourceTags({
-      key: inspectedTagsKey,
-      positionId: inspectedTagPositionId,
-      variantId,
-      state: "loading",
-    });
-    void getSourceLocation(rootId, locationId, {
-      signal: controller.signal,
-      cache: "no-store",
-    })
-      .then((response) => {
-        if (controller.signal.aborted) return;
-        const metadata =
-          response.status === 200
-            ? response.data.steps?.find((step) => step.name === "metadata")
-                ?.metadata
-            : undefined;
-        if (
-          response.status !== 200 ||
-          response.data.root_id !== rootId ||
-          response.data.location_id !== locationId ||
-          (response.data.media_variant_id &&
-            response.data.media_variant_id !== variantId)
-        ) {
-          settle(response.status === 200 ? "missing" : "failed");
-          return;
-        }
-        if (!metadata) {
-          settle("missing");
-          return;
-        }
-        setInspectedSourceTags({
-          key: inspectedTagsKey,
-          positionId: inspectedTagPositionId,
-          variantId,
-          state: "saved",
-          tags: metadata.tags,
-        });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) settle("failed");
-      });
-    return () => controller.abort();
-  }, [
-    inspectedTagLocation,
-    inspectedTagPositionId,
-    inspectedTagSource,
-    inspectedTagsKey,
-  ]);
   const [selectedCover, setSelectedCover] = useState<{
     scope: typeof scope.current;
     releaseID: string;
@@ -428,20 +284,6 @@ export function LibraryReleaseScreen({
       aggregateCallbacks.current.set(positionID, callbacks);
     }
     return callbacks;
-  }
-
-  function changePositionSelection(
-    positionIDs: readonly string[],
-    selected: boolean,
-  ) {
-    setSelectedPositions((current) => {
-      const next = new Set(current);
-      for (const positionID of positionIDs) {
-        if (selected) next.add(positionID);
-        else next.delete(positionID);
-      }
-      return next;
-    });
   }
 
   function acquirePositionWrite(positionId: string) {
@@ -1729,7 +1571,7 @@ export function LibraryReleaseScreen({
           ),
         ),
       );
-      if (snapshot.state === "succeeded") window.location.hash = "/library";
+      if (snapshot.state === "succeeded") setDeletedReleaseScope(requestScope);
       return;
     }
     if (targetPositionId) {
@@ -1741,45 +1583,32 @@ export function LibraryReleaseScreen({
   }
 
   if (error)
-    return (
-      <LibraryReleaseBinder
-        locale={locale}
-        selection={{ kind: "unavailable" }}
-        overview={{
-          libraryHref: "#/library",
-          heading: null,
-          unavailable: {
-            status: "error",
-            title: text("library"),
-            message: displayText(error),
-            action: {
-              label: text("incoming"),
-              onPress: () => {
-                window.location.hash = "/incoming-groups";
-              },
-            },
-          },
-        }}
-        positions={[]}
-      >
-        {children}
-      </LibraryReleaseBinder>
-    );
+    return {
+      locale,
+      outcome,
+      overview: {
+        libraryHref: "#/library",
+        heading: null,
+        unavailable: {
+          status: "error",
+          title: text("library"),
+          message: displayText(error),
+          incomingLabel: text("incoming"),
+        },
+      },
+      positions: [],
+    };
   if (!release || loadedReleaseID !== releaseId)
-    return (
-      <LibraryReleaseBinder
-        locale={locale}
-        selection={{ kind: "unavailable" }}
-        overview={{
-          libraryHref: "#/library",
-          heading: null,
-          unavailable: { status: "loading", message: text("loadingRelease") },
-        }}
-        positions={[]}
-      >
-        {children}
-      </LibraryReleaseBinder>
-    );
+    return {
+      locale,
+      outcome,
+      overview: {
+        libraryHref: "#/library",
+        heading: null,
+        unavailable: { status: "loading", message: text("loadingRelease") },
+      },
+      positions: [],
+    };
   const releaseRenderScope = scope.current;
   const selectedCoverGeneration =
     selectedCover?.scope === releaseRenderScope &&
@@ -1800,7 +1629,6 @@ export function LibraryReleaseScreen({
       `${track.displayed_number.trim() || track.position}. ${track.title}`,
     ]),
   );
-  const showPosition = Boolean(selectedTrack);
   const currentRefresh = musicBrainzRefresh.scope === scope.current;
   const refreshBusy =
     currentRefresh && (musicBrainzRefresh.pending || musicBrainzRefresh.active);
@@ -1957,46 +1785,38 @@ export function LibraryReleaseScreen({
       (track) => positions[track.id]?.publication?.current_generation ?? "",
     ),
   ].join(":");
-  const overviewPublication = !positionId ? (
-    <AggregatePublicationPreview
-      key={releaseId}
-      positions={visibleTracks.map((track) => ({
-        id: track.id,
-        label: `${track.displayed_number.trim() || track.position}. ${track.title}`,
-        current: Boolean(
-          positions[track.id]?.publication?.current_path ||
-            positions[track.id]?.publication?.current_generation,
-        ),
-      }))}
-      selectedIds={selectedPositions}
-      preview={publicationPreview}
-      authority={publicationAuthority}
-      controllers={aggregateControllers.current}
-      states={aggregateStates}
-    />
-  ) : undefined;
-  const overviewDeletion = !positionId ? (
-    <LibraryDeletionControl
-      target={{ type: "release", releaseId }}
-      releaseTitle={release.title}
-      positionLabels={positionLabels}
-      onSnapshot={(snapshot) =>
-        handleDeletionSnapshot("release", snapshot, releaseRenderScope)
+  const overviewPublication = !positionId
+    ? {
+        key: releaseId,
+        useModel: useAggregatePublicationPreviewModel.bind(null, {
+          positions: visibleTracks.map((track) => ({
+            id: track.id,
+            label: `${track.displayed_number.trim() || track.position}. ${track.title}`,
+            current: Boolean(
+              positions[track.id]?.publication?.current_path ||
+                positions[track.id]?.publication?.current_generation,
+            ),
+          })),
+          selectedIds: selectedPositions,
+          preview: publicationPreview,
+          authority: publicationAuthority,
+          controllers: aggregateControllers.current,
+          states: aggregateStates,
+        }),
       }
-    />
-  ) : undefined;
-  const workspaceSelection: LibraryReleaseWorkspaceSelection = selectedTrack
-    ? { kind: "position", positionId: selectedTrack.id }
-    : positionId
-      ? {
-          kind: "missing",
-          notFound: {
-            message: text("positionNotFound"),
-            releaseHref: libraryReleaseHref(releaseId),
-            releaseLabel: text("fullRelease"),
-          },
-        }
-      : { kind: "edition" };
+    : undefined;
+  const overviewDeletion = !positionId
+    ? {
+        key: releaseId,
+        useModel: useLibraryDeletionControlModel.bind(null, {
+          target: { type: "release", releaseId },
+          releaseTitle: release.title,
+          positionLabels,
+          onSnapshot: (snapshot) =>
+            handleDeletionSnapshot("release", snapshot, releaseRenderScope),
+        }),
+      }
+    : undefined;
   const overview: LibraryReleaseOverviewModel = {
     libraryHref: "#/library",
     heading: overviewHeading,
@@ -2011,618 +1831,522 @@ export function LibraryReleaseScreen({
     primaryArtist: overviewPrimaryArtist,
     primaryArtistResolution: overviewPrimaryArtistResolution,
     metadataEditor: {
-      bind: (children: ReactNode, visible: boolean) => (
-        <ReleaseMetadataEditor
-          releaseId={releaseId}
-          refreshToken={`${scope.current.generation}:${release.metadata_revision}:${genreContextGeneration}`}
-          onSaved={refreshAfterMetadataSave}
-          visible={visible}
-        >
-          {children}
-        </ReleaseMetadataEditor>
-      ),
+      key: releaseId,
+      useModel: useReleaseMetadataEditorModel.bind(null, {
+        releaseId,
+        refreshToken: `${scope.current.generation}:${release.metadata_revision}:${genreContextGeneration}`,
+        onSaved: refreshAfterMetadataSave,
+      }),
     },
     publication: overviewPublication,
     deletion: overviewDeletion,
     cover: {
-      bind: (children: ReactNode) => (
-        <ReleaseCoverEditor
-          releaseId={releaseId}
-          epoch={
-            Object.values(positions).find(
-              (position) => position.publication?.active_epoch,
-            )?.publication?.active_epoch
-          }
-          onOperationsAdmitted={(operations) => {
-            // The callback belongs to the release scope that rendered this
-            // editor. A late 202 from a previous release must not mark
-            // positions in the new release; same-release modal-close
-            // admissions keep the same scope and still apply.
+      key: releaseId,
+      useModel: useReleaseCoverEditorModel.bind(null, {
+        releaseId,
+        epoch: Object.values(positions).find(
+          (position) => position.publication?.active_epoch,
+        )?.publication?.active_epoch,
+        onOperationsAdmitted: (operations) => {
+          // The callback belongs to the release scope that rendered this
+          // editor. A late 202 from a previous release must not mark
+          // positions in the new release; same-release modal-close
+          // admissions keep the same scope and still apply.
+          if (
+            !mounted.current ||
+            scope.current !== releaseRenderScope ||
+            currentReleaseID.current !== releaseId
+          )
+            return;
+          setPositions((current) => {
             if (
               !mounted.current ||
               scope.current !== releaseRenderScope ||
               currentReleaseID.current !== releaseId
             )
-              return;
-            setPositions((current) => {
+              return current;
+            const next = { ...current };
+            for (const operation of operations) {
+              next[operation.position_id] = {
+                ...next[operation.position_id],
+                applyOperationID: operation.operation_id,
+                applying: true,
+                notice: libraryReleaseText("coverApplyAdmitted"),
+              };
+            }
+            return next;
+          });
+        },
+        onAuthorityConflict: () => {
+          // An apply/retry conflict means the frozen publication epoch is
+          // stale. Re-read the release and its publications for this exact
+          // scope; the editor already surfaces the conflict, so a failed
+          // refresh must not become an unhandled rejection.
+          void (async () => {
+            try {
+              const detail = await refreshReleaseDetail(releaseRenderScope);
               if (
+                !detail ||
                 !mounted.current ||
-                scope.current !== releaseRenderScope ||
-                currentReleaseID.current !== releaseId
+                scope.current !== releaseRenderScope
               )
-                return current;
-              const next = { ...current };
-              for (const operation of operations) {
-                next[operation.position_id] = {
-                  ...next[operation.position_id],
-                  applyOperationID: operation.operation_id,
-                  applying: true,
-                  notice: libraryReleaseText("coverApplyAdmitted"),
-                };
-              }
-              return next;
-            });
-          }}
-          onAuthorityConflict={() => {
-            // An apply/retry conflict means the frozen publication epoch is
-            // stale. Re-read the release and its publications for this exact
-            // scope; the editor already surfaces the conflict, so a failed
-            // refresh must not become an unhandled rejection.
-            void (async () => {
-              try {
-                const detail = await refreshReleaseDetail(releaseRenderScope);
-                if (
-                  !detail ||
-                  !mounted.current ||
-                  scope.current !== releaseRenderScope
-                )
-                  return;
-                await Promise.all(
-                  (detail.tracks ?? []).map((track) =>
-                    refreshPosition(track.id).catch(() => undefined),
-                  ),
-                );
-              } catch {
-                // Keep the existing conflict notice; a later retry re-reads.
-              }
-            })();
-          }}
-          onCoverSnapshot={(snapshotReleaseID, generation) => {
-            if (
-              scope.current !== releaseRenderScope ||
-              snapshotReleaseID !== releaseId
-            )
-              return;
-            setSelectedCover({
-              scope: releaseRenderScope,
-              releaseID: snapshotReleaseID,
-              generation,
-            });
-          }}
-        >
-          {children}
-        </ReleaseCoverEditor>
-      ),
+                return;
+              await Promise.all(
+                (detail.tracks ?? []).map((track) =>
+                  refreshPosition(track.id).catch(() => undefined),
+                ),
+              );
+            } catch {
+              // Keep the existing conflict notice; a later retry re-reads.
+            }
+          })();
+        },
+        onCoverSnapshot: (snapshotReleaseID, generation) => {
+          if (
+            scope.current !== releaseRenderScope ||
+            snapshotReleaseID !== releaseId
+          )
+            return;
+          setSelectedCover({
+            scope: releaseRenderScope,
+            releaseID: snapshotReleaseID,
+            generation,
+          });
+        },
+      }),
     },
   };
-  return (
-    <LibraryReleaseBinder<FirstPublicationPreviewBinderProps>
-      locale={locale}
-      selection={workspaceSelection}
-      overview={overview}
-      overviewProviderRefresh={showPosition ? undefined : providerRefresh}
-      positions={(release.tracks ?? []).map(
-        (
-          track,
-        ): LibraryReleasePositionEntry<FirstPublicationPreviewBinderProps> => {
-          const showWorkspace = positionId === track.id;
-          const renderScope = scope.current;
-          const position = positions[track.id];
-          const publication = position?.publication;
-          const currentTags =
-            publication?.current_generation && !position?.readError
-              ? publication.current_metadata?.tags
-              : undefined;
-          const hasCurrentPublication = publication
-            ? Boolean(
-                publication.current_generation || publication.current_path,
-              )
-            : Boolean(track.publication?.generation);
-          const inspection =
-            showWorkspace &&
-            tagInspection?.releaseId === releaseId &&
-            tagInspection.positionId === track.id
-              ? tagInspection
-              : undefined;
-          const inspectedSource = (track.sources ?? []).find(
-            (source) => source.media_variant_id === inspection?.variantId,
+  return {
+    locale,
+    outcome,
+    overview,
+    overviewProviderRefresh: providerRefresh,
+    positions: (release.tracks ?? []).map(
+      (track): LibraryReleasePositionEntry => {
+        const showWorkspace = positionId === track.id;
+        const renderScope = scope.current;
+        const position = positions[track.id];
+        const publication = position?.publication;
+        const currentTags =
+          publication?.current_generation && !position?.readError
+            ? publication.current_metadata?.tags
+            : undefined;
+        const hasCurrentPublication = publication
+          ? Boolean(publication.current_generation || publication.current_path)
+          : Boolean(track.publication?.generation);
+        const currentDeletionIdentity =
+          publication?.current_generation ??
+          publication?.current_path ??
+          track.publication?.generation ??
+          track.publication?.relative_path;
+        if (currentDeletionIdentity)
+          deletionIdentityByPosition.current.set(
+            track.id,
+            currentDeletionIdentity,
           );
-          const currentDeletionIdentity =
-            publication?.current_generation ??
-            publication?.current_path ??
-            track.publication?.generation ??
-            track.publication?.relative_path;
-          if (currentDeletionIdentity)
-            deletionIdentityByPosition.current.set(
-              track.id,
-              currentDeletionIdentity,
-            );
-          // Once the position is read, its snapshot supersedes release detail,
-          // including when it reports that publication was removed.
-          const publicationSummary = publication
-            ? {
-                relative_path: publication.current_path,
-                validated_at: publication.current_validated_at,
-                codec: publication.current_audio?.codec,
-                container: publication.current_audio?.container,
-                generation: publication.current_generation,
-              }
-            : track.publication;
-          const lyricsField =
-            position?.metadata?.envelope.desired.synced_lyrics;
-          const hasManualLyrics =
-            lyricsField?.authority === "manual" &&
-            ["value", "explicit_empty"].includes(lyricsField.state);
-          const credits = track.artists ?? [];
-          const recordingId = track.recording_id;
-          const editorRefreshToken = `${scope.current.generation}:${release.metadata_revision}:${genreContextGeneration}`;
+        // Once the position is read, its snapshot supersedes release detail,
+        // including when it reports that publication was removed.
+        const publicationSummary = publication
+          ? {
+              relative_path: publication.current_path,
+              validated_at: publication.current_validated_at,
+              codec: publication.current_audio?.codec,
+              container: publication.current_audio?.container,
+              generation: publication.current_generation,
+            }
+          : track.publication;
+        const lyricsField = position?.metadata?.envelope.desired.synced_lyrics;
+        const hasManualLyrics =
+          lyricsField?.authority === "manual" &&
+          ["value", "explicit_empty"].includes(lyricsField.state);
+        const credits = track.artists ?? [];
+        const recordingId = track.recording_id;
+        const editorRefreshToken = `${scope.current.generation}:${release.metadata_revision}:${genreContextGeneration}`;
 
-          function isPositionScopeCurrent() {
-            return (
-              mounted.current &&
-              currentReleaseID.current === releaseId &&
-              scope.current === renderScope
-            );
-          }
+        function isPositionScopeCurrent() {
+          return (
+            mounted.current &&
+            currentReleaseID.current === releaseId &&
+            scope.current === renderScope
+          );
+        }
 
-          function refreshReadState() {
+        function refreshReadState() {
+          if (!isPositionScopeCurrent()) return;
+          void refreshPosition(track.id).catch((reason: unknown) => {
             if (!isPositionScopeCurrent()) return;
-            void refreshPosition(track.id).catch((reason: unknown) => {
-              if (!isPositionScopeCurrent()) return;
-              setPositions((current) => {
-                if (!isPositionScopeCurrent()) return current;
-                return {
-                  ...current,
-                  [track.id]: {
-                    ...current[track.id],
-                    readError: libraryReleaseError(
-                      reason,
-                      "publicationRefreshFailed",
-                    ),
-                  },
-                };
-              });
+            setPositions((current) => {
+              if (!isPositionScopeCurrent()) return current;
+              return {
+                ...current,
+                [track.id]: {
+                  ...current[track.id],
+                  readError: libraryReleaseError(
+                    reason,
+                    "publicationRefreshFailed",
+                  ),
+                },
+              };
             });
-          }
-          const displayNumber =
-            track.displayed_number.trim() || String(track.position);
-          const artist = credits
-            .map(
-              (credit, index) =>
-                `${credit.credit_name || credit.artist_name}${index < credits.length - 1 ? (credit.join_phrase ?? " ") : ""}`,
-            )
-            .join("");
-          const sourceTags =
-            inspectedSourceTags?.state === "saved" &&
-            inspectedSourceTags.positionId === track.id &&
-            inspectedSourceTags.tags
-              ? {
-                  [inspectedSourceTags.variantId]: inspectedSourceTags.tags,
-                }
-              : undefined;
-          const metadataFacts = [
-            {
-              id: "artists",
-              label: locale === "ru" ? "Исполнители" : "Artists",
-              value: artist || "—",
-            },
-            {
-              id: "genres",
-              label: locale === "ru" ? "Жанры" : "Genres",
-              value: metadataGenreNames(position?.metadata) || "—",
-            },
-          ];
-          const queueBackHref =
-            showWorkspace && from === "publication-queue"
-              ? publicationQueueHref
-              : undefined;
-          const publicationView: TrackScreenPublicationView = {
-            published: hasCurrentPublication,
-            output: publicationSummary?.relative_path
-              ? {
-                  label:
-                    publicationSummary.relative_path.split(/[/\\]/).at(-1) ||
-                    publicationSummary.relative_path,
-                  summary: [
-                    publicationSummary.codec,
-                    publicationSummary.container,
-                  ]
-                    .filter(Boolean)
-                    .join(" · "),
-                }
-              : undefined,
-            current: hasCurrentPublication
-              ? {
-                  details: {
-                    path: publicationSummary?.relative_path,
-                    container: publicationSummary?.container,
-                    codec: publicationSummary?.codec,
-                    observed: publicationSummary?.validated_at
-                      ? {
-                          kind: "verified",
-                          value: publicationSummary.validated_at,
-                        }
-                      : undefined,
-                  },
-                  generation: publicationSummary?.generation,
-                  cover: publication?.current_generation
+          });
+        }
+        const displayNumber =
+          track.displayed_number.trim() || String(track.position);
+        const artist = credits
+          .map(
+            (credit, index) =>
+              `${credit.credit_name || credit.artist_name}${index < credits.length - 1 ? (credit.join_phrase ?? " ") : ""}`,
+          )
+          .join("");
+        const metadataFacts = [
+          {
+            id: "artists",
+            label: locale === "ru" ? "Исполнители" : "Artists",
+            value: artist || "—",
+          },
+          {
+            id: "genres",
+            label: locale === "ru" ? "Жанры" : "Genres",
+            value: metadataGenreNames(position?.metadata) || "—",
+          },
+        ];
+        const queueBackHref =
+          showWorkspace && from === "publication-queue"
+            ? publicationQueueHref
+            : undefined;
+        const publicationView: TrackScreenPublicationView = {
+          published: hasCurrentPublication,
+          output: publicationSummary?.relative_path
+            ? {
+                label:
+                  publicationSummary.relative_path.split(/[/\\]/).at(-1) ||
+                  publicationSummary.relative_path,
+                summary: [
+                  publicationSummary.codec,
+                  publicationSummary.container,
+                ]
+                  .filter(Boolean)
+                  .join(" · "),
+              }
+            : undefined,
+          current: hasCurrentPublication
+            ? {
+                details: {
+                  path: publicationSummary?.relative_path,
+                  container: publicationSummary?.container,
+                  codec: publicationSummary?.codec,
+                  observed: publicationSummary?.validated_at
                     ? {
-                        state: publication.current_assets?.cover.state,
-                        sha256: publication.current_assets?.cover.sha256,
+                        kind: "verified",
+                        value: publicationSummary.validated_at,
                       }
                     : undefined,
-                  lyrics: publication
-                    ? (publication.current_assets?.lyrics.state ??
-                      text("lyricsUnknown"))
-                    : undefined,
-                  tags: currentTags,
+                },
+                generation: publicationSummary?.generation,
+                cover: publication?.current_generation
+                  ? {
+                      state: publication.current_assets?.cover.state,
+                      sha256: publication.current_assets?.cover.sha256,
+                    }
+                  : undefined,
+                lyrics: publication
+                  ? (publication.current_assets?.lyrics.state ??
+                    text("lyricsUnknown"))
+                  : undefined,
+                tags: currentTags,
+              }
+            : undefined,
+          coverEmbedding:
+            publication?.current_generation && publication.cover_embedding
+              ? {
+                  outcome: publication.cover_embedding.outcome,
+                  warningCode: publication.cover_embedding.warning_code,
                 }
               : undefined,
-            coverEmbedding:
-              publication?.current_generation && publication.cover_embedding
+          lyricsResult: publication?.initial_lyrics
+            ? {
+                outcome: publication.initial_lyrics.outcome,
+                source: publication.initial_lyrics.source,
+                resolutionWarningCode:
+                  publication.initial_lyrics.resolution_warning_code,
+                outcomeWarningCode:
+                  publication.initial_lyrics.outcome_warning_code,
+              }
+            : undefined,
+          cleanupWarnings: publication?.source_cleanup_warnings?.map(
+            (warning) => ({
+              key: warning.original_operation_id,
+              message: warning.safe_error,
+              canRetry: warning.can_retry,
+              retryPending: Boolean(
+                position?.cleanupRetryPendingIDs?.includes(
+                  warning.original_operation_id,
+                ),
+              ),
+              disabled:
+                Boolean(position?.readError) ||
+                cleanupRetryLocks.current.has(warning.original_operation_id),
+              running: Boolean(
+                warning.active_retry_operation_id &&
+                  !finishedOperations.current.has(
+                    warning.active_retry_operation_id,
+                  ),
+              ),
+              onRetry: () =>
+                void retryCleanup(track.id, warning.original_operation_id),
+            }),
+          ),
+          activity: publication?.active_attempt
+            ? {
+                kind: "operation",
+                stage: publication.active_attempt.stage,
+                state: publication.active_attempt.state,
+              }
+            : publication?.manual_lyrics?.pending
+              ? { kind: "savedLyricsPending" }
+              : { kind: "none" },
+          receipt: publication?.manual_lyrics_receipt
+            ? {
+                desiredState: publication.manual_lyrics_receipt.desired_state,
+                confirmedGeneration:
+                  publication.manual_lyrics_receipt.confirmed_generation,
+                publishedGeneration:
+                  publication.manual_lyrics_receipt.published_generation,
+                warningCode: publication.manual_lyrics_receipt.warning_code,
+              }
+            : undefined,
+          notice: position?.notice ? displayText(position.notice) : undefined,
+          error: position?.error ? displayText(position.error) : undefined,
+          readError: position?.readError
+            ? {
+                text: displayText(position.readError),
+                onRefresh: refreshReadState,
+              }
+            : undefined,
+        };
+        const technicalView: TrackScreenTechnicalView = {
+          position: displayNumber,
+          title: track.title,
+          durationMs: track.duration_ms ?? null,
+          recordingTitle: track.recording_title,
+          current: publicationView.current,
+        };
+        const contextualPublication =
+          !publication?.active_attempt && !position?.firstPublicationOperationID
+            ? firstPublicationPreviewSource(track.id, {
+                releaseId,
+                positionId: track.id,
+                aggregateManaged: !showWorkspace,
+                comparisonOnly: Boolean(
+                  publication?.current_path || publication?.current_generation,
+                ),
+                refreshToken: `${scope.current.generation}:${release.metadata_revision}:${genreContextGeneration}:${publication?.current_generation ?? ""}`,
+                onAdmitted: (operationID) => {
+                  if (!isPositionScopeCurrent()) return;
+                  setPositions((current) => {
+                    if (!isPositionScopeCurrent()) return current;
+                    return {
+                      ...current,
+                      [track.id]: {
+                        ...current[track.id],
+                        firstPublicationOperationID: operationID,
+                      },
+                    };
+                  });
+                  refreshReadState();
+                },
+                onRefresh: refreshReadState,
+                ...aggregateCallbacksFor(track.id),
+              })
+            : undefined;
+        return {
+          id: track.id,
+          aggregatePublication: true,
+          screen: {
+            providerRefresh,
+            recordingIssue: musicBrainzIssueText(
+              locale,
+              "recording",
+              track.recording_musicbrainz_issue,
+            ),
+            recordingRematch:
+              track.id === recordingTrack?.id ? recordingRematch : undefined,
+            queueBackHref,
+            metadataFacts: showWorkspace ? metadataFacts : undefined,
+            heading: showWorkspace
+              ? {
+                  displayNumber,
+                  title: track.title,
+                  artist,
+                  releaseTitle: release.title,
+                  releaseHref: libraryReleaseHref(release.id),
+                  libraryHref: "#/library",
+                  providerHref: musicBrainzProviderHref(
+                    musicBrainzBaseURL,
+                    "recording",
+                    track.recording_provider_links,
+                  ),
+                }
+              : undefined,
+            sources: showWorkspace
+              ? {
+                  position: displayNumber,
+                  items: positionSourceItems(track, locale),
+                  tagInspection: {
+                    key: JSON.stringify([releaseId, track.id]),
+                    useModel: useLibraryPositionSourceInspection.bind(null, {
+                      releaseId,
+                      positionId: track.id,
+                      refreshToken: editorRefreshToken,
+                      sources: track.sources ?? [],
+                      current: currentTags
+                        ? { state: "saved", tags: currentTags }
+                        : position?.readError
+                          ? { state: "unavailable" }
+                          : !publication
+                            ? { state: "loading" }
+                            : {
+                                state: hasCurrentPublication
+                                  ? "unavailable"
+                                  : "absent",
+                              },
+                    }),
+                  },
+                }
+              : undefined,
+            editors: {
+              positionNumber: track.displayed_number,
+              credits: releaseCreditViews(credits),
+              genre: recordingId
                 ? {
-                    outcome: publication.cover_embedding.outcome,
-                    warningCode: publication.cover_embedding.warning_code,
+                    key: recordingId,
+                    useModel: useGenreMetadataEditorModel.bind(null, {
+                      owner: "recording",
+                      ownerId: recordingId,
+                      refreshToken: editorRefreshToken,
+                      onSaved: refreshAfterMetadataSave,
+                    }),
                   }
                 : undefined,
-            lyricsResult: publication?.initial_lyrics
-              ? {
-                  outcome: publication.initial_lyrics.outcome,
-                  source: publication.initial_lyrics.source,
-                  resolutionWarningCode:
-                    publication.initial_lyrics.resolution_warning_code,
-                  outcomeWarningCode:
-                    publication.initial_lyrics.outcome_warning_code,
-                }
-              : undefined,
-            cleanupWarnings: publication?.source_cleanup_warnings?.map(
-              (warning) => ({
-                key: warning.original_operation_id,
-                message: warning.safe_error,
-                canRetry: warning.can_retry,
-                retryPending: Boolean(
-                  position?.cleanupRetryPendingIDs?.includes(
-                    warning.original_operation_id,
+              metadata: {
+                recording: recordingId
+                  ? {
+                      key: recordingId,
+                      useModel: useScopedLibraryMetadataEditorModel.bind(null, {
+                        scope: "recording",
+                        ownerId: recordingId,
+                        refreshToken: editorRefreshToken,
+                        onSaved: refreshAfterMetadataSave,
+                      }),
+                    }
+                  : undefined,
+                position: {
+                  key: track.id,
+                  useModel: useScopedLibraryMetadataEditorModel.bind(null, {
+                    scope: "position",
+                    ownerId: track.id,
+                    releaseId,
+                    refreshToken: editorRefreshToken,
+                    onSaved: refreshAfterMetadataSave,
+                  }),
+                },
+              },
+              primaryArtist:
+                credits.length > 1
+                  ? {
+                      selectedId: track.primary_artist.selected_artist_id,
+                      options: uniqueArtists(credits).map((artist) => ({
+                        id: artist.artist_id,
+                        name: artist.credit_name || artist.artist_name || "",
+                      })),
+                      disabled: !position?.metadata || position.writePending,
+                      onChange: (id) => void selectPrimaryArtist(track.id, id),
+                    }
+                  : undefined,
+              lyrics: {
+                value: position?.lyrics ?? "",
+                onChange: (value) => {
+                  lyricsEditGenerations.current.set(
+                    track.id,
+                    (lyricsEditGenerations.current.get(track.id) ?? 0) + 1,
+                  );
+                  setPositions((current) => {
+                    const position = current[track.id];
+                    return {
+                      ...current,
+                      [track.id]: {
+                        ...position,
+                        lyrics: value,
+                        draftDirty: true,
+                        draftRevision:
+                          position?.draftDirty &&
+                          position.draftRevision !== undefined
+                            ? position.draftRevision
+                            : position?.metadata?.revision,
+                      },
+                    };
+                  });
+                },
+                saveDisabled:
+                  !position?.metadata ||
+                  Boolean(
+                    position.writePending ||
+                      position.saving ||
+                      position.readError,
                   ),
-                ),
-                disabled:
-                  Boolean(position?.readError) ||
-                  cleanupRetryLocks.current.has(warning.original_operation_id),
-                running: Boolean(
-                  warning.active_retry_operation_id &&
-                    !finishedOperations.current.has(
-                      warning.active_retry_operation_id,
+                applyDisabled:
+                  !publication?.can_apply_manual_lyrics ||
+                  !hasManualLyrics ||
+                  Boolean(
+                    position?.readError ||
+                      position?.applyOperationID ||
+                      publication.active_attempt ||
+                      position?.applying,
+                  ),
+                onSave: () => void saveLyrics(track.id),
+                onClear: () => void saveLyrics(track.id, true),
+                onApply: () => void applyLyrics(track.id),
+              },
+            },
+            publication: publicationView,
+            contextualPublication,
+            deletion: showWorkspace
+              ? {
+                  key: track.id,
+                  useModel: useLibraryDeletionControlModel.bind(null, {
+                    target: {
+                      type: "publication",
+                      releaseId,
+                      positionId: track.id,
+                    },
+                    releaseTitle: release.title,
+                    targetIdentity: deletionIdentityByPosition.current.get(
+                      track.id,
                     ),
-                ),
-                onRetry: () =>
-                  void retryCleanup(track.id, warning.original_operation_id),
-              }),
-            ),
-            activity: publication?.active_attempt
-              ? {
-                  kind: "operation",
-                  stage: publication.active_attempt.stage,
-                  state: publication.active_attempt.state,
-                }
-              : publication?.manual_lyrics?.pending
-                ? { kind: "savedLyricsPending" }
-                : { kind: "none" },
-            receipt: publication?.manual_lyrics_receipt
-              ? {
-                  desiredState: publication.manual_lyrics_receipt.desired_state,
-                  confirmedGeneration:
-                    publication.manual_lyrics_receipt.confirmed_generation,
-                  publishedGeneration:
-                    publication.manual_lyrics_receipt.published_generation,
-                  warningCode: publication.manual_lyrics_receipt.warning_code,
+                    positionLabel: `${track.displayed_number.trim() || track.position}. ${track.title}`,
+                    positionLabels,
+                    showButton: hasCurrentPublication,
+                    onSnapshot: (snapshot) =>
+                      handleDeletionSnapshot(
+                        "publication",
+                        snapshot,
+                        renderScope,
+                        track.id,
+                      ),
+                  }),
                 }
               : undefined,
-            notice: position?.notice ? displayText(position.notice) : undefined,
-            error: position?.error ? displayText(position.error) : undefined,
-            readError: position?.readError
+            technical: showWorkspace ? technicalView : undefined,
+          },
+          notice:
+            !positionId && position?.readError
               ? {
-                  text: displayText(position.readError),
+                  message: displayText(position.readError),
                   onRefresh: refreshReadState,
                 }
               : undefined,
-          };
-          const technicalView: TrackScreenTechnicalView = {
-            position: displayNumber,
-            title: track.title,
-            durationMs: track.duration_ms ?? null,
-            recordingTitle: track.recording_title,
-            current: publicationView.current,
-          };
-          const contextualPublication:
-            | ContextPublicationPreviewSource<FirstPublicationPreviewBinderProps>
-            | undefined =
-            !publication?.active_attempt &&
-            !position?.firstPublicationOperationID
-              ? {
-                  key: track.id,
-                  Component: FirstPublicationPreview,
-                  props: {
-                    releaseId,
-                    positionId: track.id,
-                    aggregateManaged: !showWorkspace,
-                    comparisonOnly: Boolean(
-                      publication?.current_path ||
-                        publication?.current_generation,
-                    ),
-                    refreshToken: `${scope.current.generation}:${release.metadata_revision}:${genreContextGeneration}:${publication?.current_generation ?? ""}`,
-                    onAdmitted: (operationID) => {
-                      if (!isPositionScopeCurrent()) return;
-                      setPositions((current) => {
-                        if (!isPositionScopeCurrent()) return current;
-                        return {
-                          ...current,
-                          [track.id]: {
-                            ...current[track.id],
-                            firstPublicationOperationID: operationID,
-                          },
-                        };
-                      });
-                      refreshReadState();
-                    },
-                    onRefresh: refreshReadState,
-                    ...aggregateCallbacksFor(track.id),
-                  },
-                }
-              : undefined;
-          return {
-            id: track.id,
-            screen: {
-              providerRefresh,
-              recordingIssue: musicBrainzIssueText(
-                locale,
-                "recording",
-                track.recording_musicbrainz_issue,
-              ),
-              recordingRematch:
-                track.id === recordingTrack?.id ? recordingRematch : undefined,
-              queueBackHref,
-              tab: showWorkspace ? tab : undefined,
-              onTabChange: showWorkspace
-                ? (nextTab) => {
-                    const href = libraryPositionHref(releaseId, track.id, {
-                      tab: nextTab === "overview" ? undefined : nextTab,
-                      from,
-                    });
-                    if (window.location.hash !== href)
-                      window.location.hash = href.slice(1);
-                  }
-                : undefined,
-              metadataFacts: showWorkspace ? metadataFacts : undefined,
-              heading: showWorkspace
-                ? {
-                    displayNumber,
-                    title: track.title,
-                    artist,
-                    releaseTitle: release.title,
-                    releaseHref: libraryReleaseHref(release.id),
-                    libraryHref: "#/library",
-                    providerHref: musicBrainzProviderHref(
-                      musicBrainzBaseURL,
-                      "recording",
-                      track.recording_provider_links,
-                    ),
-                  }
-                : undefined,
-              sources: showWorkspace
-                ? {
-                    position: displayNumber,
-                    items: positionSourceItems(track, locale, {
-                      tags: sourceTags,
-                    }),
-                    inspection: {
-                      value: inspection?.open
-                        ? inspectedSource?.media_variant_id
-                        : undefined,
-                      onChange: (variantId) =>
-                        setTagInspection({
-                          releaseId,
-                          positionId: track.id,
-                          variantId,
-                          open: true,
-                        }),
-                    },
-                  }
-                : undefined,
-              editors: {
-                positionNumber: track.displayed_number,
-                credits: releaseCreditViews(credits),
-                genre: recordingId
-                  ? {
-                      bind: (children: ReactNode) => (
-                        <GenreMetadataEditor
-                          owner="recording"
-                          ownerId={recordingId}
-                          refreshToken={editorRefreshToken}
-                          onSaved={refreshAfterMetadataSave}
-                        >
-                          {children}
-                        </GenreMetadataEditor>
-                      ),
-                    }
-                  : undefined,
-                metadata: {
-                  recording: recordingId
-                    ? {
-                        bind: (children: ReactNode) => (
-                          <ScopedLibraryMetadataEditor
-                            scope="recording"
-                            ownerId={recordingId}
-                            refreshToken={editorRefreshToken}
-                            onSaved={refreshAfterMetadataSave}
-                          >
-                            {children}
-                          </ScopedLibraryMetadataEditor>
-                        ),
-                      }
-                    : undefined,
-                  position: {
-                    bind: (children: ReactNode) => (
-                      <ScopedLibraryMetadataEditor
-                        scope="position"
-                        ownerId={track.id}
-                        releaseId={releaseId}
-                        refreshToken={editorRefreshToken}
-                        onSaved={refreshAfterMetadataSave}
-                      >
-                        {children}
-                      </ScopedLibraryMetadataEditor>
-                    ),
-                  },
-                },
-                primaryArtist:
-                  credits.length > 1
-                    ? {
-                        selectedId: track.primary_artist.selected_artist_id,
-                        options: uniqueArtists(credits).map((artist) => ({
-                          id: artist.artist_id,
-                          name: artist.credit_name || artist.artist_name || "",
-                        })),
-                        disabled: !position?.metadata || position.writePending,
-                        onChange: (id) =>
-                          void selectPrimaryArtist(track.id, id),
-                      }
-                    : undefined,
-                lyrics: {
-                  value: position?.lyrics ?? "",
-                  onChange: (value) => {
-                    lyricsEditGenerations.current.set(
-                      track.id,
-                      (lyricsEditGenerations.current.get(track.id) ?? 0) + 1,
-                    );
-                    setPositions((current) => {
-                      const position = current[track.id];
-                      return {
-                        ...current,
-                        [track.id]: {
-                          ...position,
-                          lyrics: value,
-                          draftDirty: true,
-                          draftRevision:
-                            position?.draftDirty &&
-                            position.draftRevision !== undefined
-                              ? position.draftRevision
-                              : position?.metadata?.revision,
-                        },
-                      };
-                    });
-                  },
-                  saveDisabled:
-                    !position?.metadata ||
-                    Boolean(
-                      position.writePending ||
-                        position.saving ||
-                        position.readError,
-                    ),
-                  applyDisabled:
-                    !publication?.can_apply_manual_lyrics ||
-                    !hasManualLyrics ||
-                    Boolean(
-                      position?.readError ||
-                        position?.applyOperationID ||
-                        publication.active_attempt ||
-                        position?.applying,
-                    ),
-                  onSave: () => void saveLyrics(track.id),
-                  onClear: () => void saveLyrics(track.id, true),
-                  onApply: () => void applyLyrics(track.id),
-                },
-              },
-              publication: publicationView,
-              contextualPublication,
-              deletion: showWorkspace ? (
-                <LibraryDeletionControl
-                  target={{
-                    type: "publication",
-                    releaseId,
-                    positionId: track.id,
-                  }}
-                  releaseTitle={release.title}
-                  targetIdentity={deletionIdentityByPosition.current.get(
-                    track.id,
-                  )}
-                  positionLabel={`${track.displayed_number.trim() || track.position}. ${track.title}`}
-                  positionLabels={positionLabels}
-                  showButton={hasCurrentPublication}
-                  onSnapshot={(snapshot) =>
-                    handleDeletionSnapshot(
-                      "publication",
-                      snapshot,
-                      renderScope,
-                      track.id,
-                    )
-                  }
-                />
-              ) : undefined,
-              technical: showWorkspace ? technicalView : undefined,
-              tags: showWorkspace
-                ? {
-                    open: inspection?.open ?? false,
-                    onOpenChange: (open) => {
-                      if (open === (inspection?.open ?? false)) return;
-                      setTagInspection({
-                        releaseId,
-                        positionId: track.id,
-                        variantId: inspection?.variantId,
-                        open,
-                      });
-                    },
-                    sourceId: inspection?.open
-                      ? inspection.variantId
-                      : undefined,
-                    comparison: (
-                      <LibraryPositionTagEvidence
-                        key={track.id}
-                        locale={locale}
-                        open={inspection?.open ?? false}
-                        releaseId={releaseId}
-                        positionId={track.id}
-                        refreshToken={`${scope.current.generation}:${release.metadata_revision}:${genreContextGeneration}`}
-                        source={inspectedSource}
-                        current={
-                          currentTags
-                            ? { state: "saved", tags: currentTags }
-                            : position?.readError
-                              ? { state: "unavailable" }
-                              : !publication
-                                ? { state: "loading" }
-                                : {
-                                    state: hasCurrentPublication
-                                      ? "unavailable"
-                                      : "absent",
-                                  }
-                        }
-                      />
-                    ),
-                  }
-                : undefined,
-            },
-            notice:
-              !positionId && position?.readError
-                ? {
-                    message: displayText(position.readError),
-                    onRefresh: refreshReadState,
-                  }
-                : undefined,
-          };
-        },
-      )}
-    >
-      {children}
-    </LibraryReleaseBinder>
-  );
+        };
+      },
+    ),
+  };
 }

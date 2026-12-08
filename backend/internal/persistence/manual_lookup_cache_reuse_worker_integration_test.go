@@ -24,7 +24,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/jobfixture"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 type manualCacheReuseRiverInserter struct {
@@ -56,10 +57,6 @@ func TestManualLookupWorkerReplaysUnsettledCaptureAfterReplacementPostgreSQL(t *
 
 func TestManualLookupSelectedReleaseChangesBeforePublicationPostgreSQL(t *testing.T) {
 	testManualLookupCacheReuseWorker(t, false, false, true)
-}
-
-func TestManualLookupCanonicalReviewRefreshPostgreSQL(t *testing.T) {
-	testManualLookupCacheReuseWorker(t, false, false, false, true)
 }
 
 func TestManualLookupPublicationTakesMutationGateBeforeProviderSourcePostgreSQL(t *testing.T) {
@@ -173,7 +170,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 	matchingWorker := jobs.NewMatchingEvaluationWorker(repository,
 		service.NewMatchingEvaluationService(service.NewIncomingGroups(grouping), grouping, cache,
 			persistence.NewIncomingMatchCandidateRepository(db), registry), operations)
-	client, listenerPool, err := jobs.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+	client, listenerPool, err := jobfixture.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, providerWorker)
 		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(fetch))
 		river.AddWorker(workers, matchingWorker)
@@ -498,14 +495,6 @@ func testManualLookupCacheReuseWorker(t *testing.T, stalePregap, replayAfterRepl
 		if err != nil || header == nil || header.CanonicalDependencies == nil {
 			state, _ := repository.GetOperation(ctx, parent.ID)
 			t.Fatalf("manual proposal was not published with canonical dependencies: header=%+v operation=%+v err=%v", header, state, err)
-		}
-		if len(refreshReview) > 0 && refreshReview[0] {
-			// The fixture calls workers directly, outside River's executor. Model
-			// River finalizing the initial parent delivery and completed wake.
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed', finalized_at=now() WHERE id IN (?, ?)`, *parent.RiverJobID, wakeID); err != nil {
-				t.Fatalf("finalize manual matching deliveries: %v", err)
-			}
-			testManualLookupCanonicalReviewRefresh(t, ctx, db, fixture, repository, grouping, cache, registry, source, identity, cacheKey, payloadA, requestID, &requests)
 		}
 	}
 }

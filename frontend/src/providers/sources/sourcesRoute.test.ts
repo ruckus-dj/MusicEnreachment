@@ -1,12 +1,9 @@
 import { describe, expect, it } from "vitest";
-import {
-  parseSourcesRoute,
-  sourcesListRoute,
-} from "../../ui/features/sources/sourcesRoute";
+import { parseSourcesRoute } from "../../ui/features/sources/sourcesRoute";
 
 describe("parseSourcesRoute", () => {
   it("parses list, detail, and location addresses", () => {
-    expect(parseSourcesRoute("#/sources")).toBe(sourcesListRoute);
+    expect(parseSourcesRoute("#/sources")).toEqual({ view: "list" });
     expect(parseSourcesRoute("#/sources/root")).toEqual({
       view: "detail",
       id: "root",

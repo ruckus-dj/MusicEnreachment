@@ -2,7 +2,6 @@ import {
   type ComponentProps,
   Fragment,
   type Key,
-  type ReactNode,
   useEffect,
   useId,
   useRef,
@@ -17,10 +16,15 @@ import {
   ContextPublicationPreviewOutlet,
   type ContextPublicationPreviewSource,
 } from "../publication/ContextPublicationPreview";
+import { PublicationMetadataChanges } from "../publication/PublicationInspector";
 import {
   type EntityRematchModel,
   EntityRematchView,
 } from "./EntityRematchView";
+import {
+  LibraryDeletionControlOutlet,
+  type LibraryReleaseDeletionSource,
+} from "./LibraryDeletionControlOutlet";
 import {
   LibraryPositionEditorsView,
   type LibraryPositionEditorsViewProps,
@@ -35,7 +39,10 @@ import {
   type LibraryPositionSource,
   LibraryPositionSourcesView,
 } from "./LibraryPositionSourcesView";
-import { LibraryPositionSourceTagsDrawer } from "./LibraryPositionSourceTagsDrawer";
+import {
+  type LibraryPositionSourceInspection,
+  LibraryPositionSourceTagsOutlet,
+} from "./LibraryPositionSourceTagsDrawer";
 import { LibraryPositionTechnicalDetailsView } from "./LibraryPositionTechnicalDetailsView";
 import { LibraryPositionPreviewButton } from "./LibraryPositionWorkspace";
 import type { LibraryPositionTab } from "./libraryDetailRoute";
@@ -282,16 +289,13 @@ export type TrackScreenSourcesView = {
   position: string;
   items: readonly LibraryPositionSource[];
   choice?: { value: string; onChange: (id: string) => void };
-  inspection?: {
-    value?: string;
-    onChange: (id: string, trigger?: HTMLElement | null) => void;
-  };
+  tagInspection?: LibraryPositionSourceInspection;
 };
 
 /** Selected track screen section. The route codec uses the same identifiers. */
 export type TrackScreenTab = LibraryPositionTab;
 
-export const trackScreenTabs = [
+const trackScreenTabs = [
   "overview",
   "publication",
   "metadata",
@@ -362,7 +366,7 @@ export type TrackScreenManualLyricsReceiptView = {
 export type TrackScreenPublicationView = {
   published?: boolean;
   status?: string;
-  diff?: ReactNode;
+  metadataChanges?: ComponentProps<typeof PublicationMetadataChanges>["groups"];
   /** Actual output identity, separate from filesystem observation. */
   output?: { label: string; summary?: string };
   outputStatus?: string;
@@ -455,14 +459,12 @@ export function TrackProviderRefreshView({
 /**
  * Whole position route composition. The route owns every read and action
  * admission; this view renders a typed snapshot, a typed editor stack with
- * named host bridges, and narrow slots for the contextual publication preview,
- * deletion, source tags and tag comparison actors. The publication preview slot
- * stays outside the active-only branches so its controller keeps one
+ * named host bridges, and typed sources for publication, deletion and tag
+ * evidence. The contextual publication preview stays outside the active-only
+ * branches so its controller keeps one
  * reconciliation identity across overview and position routes.
  */
-export type TrackScreenViewProps<
-  ContextProps extends object = Record<never, never>,
-> = {
+export type TrackScreenViewProps = {
   locale: Locale;
   active?: boolean;
   notFound?: TrackScreenNotFoundView;
@@ -501,18 +503,9 @@ export type TrackScreenViewProps<
   editors?: Omit<LibraryPositionEditorsViewProps, "locale" | "active">;
   sources?: TrackScreenSourcesView;
   publication?: TrackScreenPublicationView;
-  contextualPublication?: ContextPublicationPreviewSource<ContextProps>;
-  actions?: ReactNode;
-  deletion?: ReactNode;
+  contextualPublication?: ContextPublicationPreviewSource;
+  deletion?: LibraryReleaseDeletionSource;
   technical?: TrackScreenTechnicalView;
-  tags?: {
-    open: boolean;
-    onOpenChange: (open: boolean) => void;
-    /** Exact source whose "Inspect tags" action opened the drawer. */
-    sourceId?: string;
-    /** Comparison actor for that source; shown only for a reported CURRENT. */
-    comparison?: ReactNode;
-  };
 };
 
 function PublicationCurrentView({
@@ -600,15 +593,19 @@ function PublicationReads({
 }: {
   locale: Locale;
   publication?: TrackScreenPublicationView;
-  deletion?: ReactNode;
+  deletion?: LibraryReleaseDeletionSource;
 }) {
   const activity = publication?.activity;
   return (
     <div className="grid min-w-0 gap-2">
-      {publication?.diff && (
+      {publication?.metadataChanges && (
         <details>
           <summary>{text(locale, "compareEffectiveMetadata")}</summary>
-          {publication.diff}
+          <PublicationMetadataChanges
+            locale={locale}
+            groups={publication.metadataChanges}
+            compact
+          />
         </details>
       )}
       <PublicationCurrentSummaryView
@@ -724,7 +721,13 @@ function PublicationReads({
           <summary className="cursor-pointer font-semibold">
             {text(locale, "moreActions")}
           </summary>
-          <div className="mt-2">{deletion}</div>
+          <div className="mt-2">
+            <LibraryDeletionControlOutlet
+              locale={locale}
+              kind="publication"
+              source={deletion}
+            />
+          </div>
         </details>
       )}
     </div>
@@ -877,13 +880,55 @@ function TrackScreenOverview({
   );
 }
 
-function PublicationPanel<ContextProps extends object = Record<never, never>>({
+/** Unmount with the visible tab, independently of the retained publication actor. */
+function PositionSources({
+  locale,
+  sources,
+  currentReported,
+}: {
+  locale: Locale;
+  sources: TrackScreenSourcesView;
+  currentReported: boolean;
+}) {
+  const [inspectedId, setInspectedId] = useState<string>();
+  const tagTrigger = useRef<HTMLElement | null>(null);
+  const inspection = sources.tagInspection;
+  return (
+    <>
+      <LibraryPositionSourcesView
+        locale={locale}
+        position={sources.position}
+        sources={sources.items}
+        choice={sources.choice}
+        onInspect={
+          inspection
+            ? (id, trigger) => {
+                tagTrigger.current = trigger;
+                setInspectedId(id);
+              }
+            : undefined
+        }
+      />
+      {inspection && inspectedId !== undefined && (
+        <LibraryPositionSourceTagsOutlet
+          locale={locale}
+          inspection={inspection}
+          source={sources.items.find((source) => source.id === inspectedId)}
+          currentReported={currentReported}
+          onClose={() => setInspectedId(undefined)}
+          returnFocusRef={tagTrigger}
+        />
+      )}
+    </>
+  );
+}
+
+function PublicationPanel({
   locale,
   visible,
   sources,
   publication,
   contextualPublication,
-  actions,
   deletion,
   technical,
 }: {
@@ -891,9 +936,8 @@ function PublicationPanel<ContextProps extends object = Record<never, never>>({
   visible: boolean;
   sources?: TrackScreenSourcesView;
   publication?: TrackScreenPublicationView;
-  contextualPublication?: ContextPublicationPreviewSource<ContextProps>;
-  actions?: ReactNode;
-  deletion?: ReactNode;
+  contextualPublication?: ContextPublicationPreviewSource;
+  deletion?: LibraryReleaseDeletionSource;
   technical?: TrackScreenTechnicalView;
 }) {
   const publicationTitle = useId();
@@ -902,12 +946,12 @@ function PublicationPanel<ContextProps extends object = Record<never, never>>({
       <div className="grid min-w-0 gap-3 [grid-template-columns:minmax(0,1.05fr)_minmax(0,.95fr)] max-[1000px]:grid-cols-1">
         <div className="min-w-0">
           {visible && sources ? (
-            <LibraryPositionSourcesView
+            <PositionSources
               locale={locale}
-              position={sources.position}
-              sources={sources.items}
-              choice={sources.choice}
-              inspection={sources.inspection}
+              sources={sources}
+              currentReported={Boolean(
+                publication?.current ?? technical?.current,
+              )}
             />
           ) : null}
         </div>
@@ -934,7 +978,6 @@ function PublicationPanel<ContextProps extends object = Record<never, never>>({
               {publication?.previewNotice ? (
                 <ScreenStatus>{publication.previewNotice}</ScreenStatus>
               ) : null}
-              {actions}
             </>
           ) : null}
           {contextualPublication ? (
@@ -1055,9 +1098,7 @@ function TechnicalDetails({
   );
 }
 
-export function TrackScreenView<
-  ContextProps extends object = Record<never, never>,
->({
+export function TrackScreenView({
   locale,
   active = true,
   notFound,
@@ -1075,11 +1116,9 @@ export function TrackScreenView<
   sources,
   publication,
   contextualPublication,
-  actions,
   deletion,
   technical,
-  tags,
-}: TrackScreenViewProps<ContextProps>) {
+}: TrackScreenViewProps) {
   const [internalTab, setInternalTab] = useState<TrackScreenTab>(
     initialTab ?? "overview",
   );
@@ -1101,39 +1140,6 @@ export function TrackScreenView<
     if (tab === undefined) setInternalTab(next);
     onTabChange?.(next);
   };
-  const tagsOpen = tags?.open ?? false;
-  const tagTrigger = useRef<HTMLElement | null>(null);
-  const activeTab = useRef(selectedTab);
-  useEffect(() => {
-    if (activeTab.current === selectedTab) return;
-    activeTab.current = selectedTab;
-    if (!tagsOpen) return;
-    tagTrigger.current = null;
-    tags?.onOpenChange(false);
-  }, [selectedTab, tags, tagsOpen]);
-  const wasActive = useRef(active);
-  useEffect(() => {
-    if (wasActive.current === active) return;
-    wasActive.current = active;
-    if (active || !tagsOpen) return;
-    tagTrigger.current = null;
-    tags?.onOpenChange(false);
-  }, [active, tags, tagsOpen]);
-  const inspection = sources?.inspection
-    ? {
-        value: sources.inspection.value,
-        onChange: (id: string, trigger?: HTMLElement | null) => {
-          tagTrigger.current = trigger ?? null;
-          sources.inspection?.onChange(id, trigger);
-        },
-      }
-    : undefined;
-  const taggedSources = sources ? { ...sources, inspection } : undefined;
-  const tagSourceId = tags?.sourceId ?? inspection?.value;
-  const tagSource = tagSourceId
-    ? taggedSources?.items.find((source) => source.id === tagSourceId)
-    : undefined;
-  const currentTags = publication?.current ?? technical?.current;
   if (notFound) {
     return (
       <section className={libraryPositionPageClassName}>
@@ -1224,10 +1230,9 @@ export function TrackScreenView<
               <PublicationPanel
                 locale={locale}
                 visible={active && selectedTab === "publication"}
-                sources={taggedSources}
+                sources={sources}
                 publication={publication}
                 contextualPublication={contextualPublication}
-                actions={actions}
                 deletion={deletion}
                 technical={technical}
               />
@@ -1249,16 +1254,6 @@ export function TrackScreenView<
             </div>
           </TabPanel>
         </Tabs>
-        {active && tagsOpen && tags && (
-          <LibraryPositionSourceTagsDrawer
-            locale={locale}
-            source={tagSource}
-            currentReported={Boolean(currentTags)}
-            comparison={tags.comparison}
-            onClose={() => tags.onOpenChange(false)}
-            returnFocusRef={tagTrigger}
-          />
-        )}
       </article>
     </section>
   );

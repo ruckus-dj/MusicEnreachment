@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { OperationMessage } from "../../../ui/features/operations/operationMessages";
 import type { OperationsPipelineSnapshot } from "../../../ui/features/operations/pipelineSnapshot";
 import {
   type OriginalTrack,
@@ -9,16 +8,26 @@ import {
 import type { DeletionOperation } from "../library/DeletionRequest";
 import type { ManagedPublicationDeletionResult } from "../publication/managedPublicationDeletionModel";
 
+type OperationMessage =
+  | "abandoned"
+  | "dismissed"
+  | "recoveryFailed"
+  | "recoveryRegistered"
+  | "removalSucceeded"
+  | "removalStale"
+  | "removalRetry"
+  | "removalConflict";
+
 /** Demo scheduling: admission is visible before the provider settles the work. */
-export const demoOperationStartDelayMs = 400;
-export const demoOperationSettleDelayMs = 800;
+const demoOperationStartDelayMs = 400;
+const demoOperationSettleDelayMs = 800;
 
 /** The demo reads a pipeline snapshot after admission, then advances stages. */
-export const demoPipelineLoadingDelayMs = 250;
-export const demoPipelineStepDelayMs = 1200;
+const demoPipelineLoadingDelayMs = 250;
+const demoPipelineStepDelayMs = 1200;
 
 export type DemoOperationStatus = "queued" | "running" | "failed" | "succeeded";
-export type DemoDeletionFailure = "retry" | "conflict" | "stale";
+type DemoDeletionFailure = "retry" | "conflict" | "stale";
 
 export interface DemoDeletionState {
   status: DemoOperationStatus;
@@ -502,14 +511,14 @@ function demoPipelineSnapshot(step: number): OperationsPipelineSnapshot {
   };
 }
 
-export type RecoveredSnapshot = NonNullable<OriginalTrack["published"]>;
+type RecoveredSnapshot = NonNullable<OriginalTrack["published"]>;
 
-export interface OperationsDemoInitialState {
+interface OperationsDemoInitialState {
   signals?: DemoOperationStatus;
   recovery?: DemoOperationStatus;
 }
 
-export interface OperationsDemoProviderOptions {
+interface OperationsDemoProviderOptions {
   deletions: DeletionOperation[];
   /** Applies the confirmed scope and reports the resulting operation state. */
   settleDeletion: (

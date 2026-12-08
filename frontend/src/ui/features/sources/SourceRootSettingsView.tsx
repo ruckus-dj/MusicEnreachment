@@ -4,11 +4,8 @@ import { AppButton } from "../../components/AppButton";
 import { DirectoryPathFieldView } from "../../components/DirectoryPathFieldView";
 import type { BrowseDirectory } from "../../components/DirectoryPickerView";
 import { sourceRegistrationMessages } from "./SourceRegistrationView";
-
-export type SourceRootChange =
-	| { field: "name"; value: string }
-	| { field: "path"; value: string }
-	| { field: "mode"; value: "in_place" | "staged" };
+import { renderSourceError, type SourceError } from "./sourceError";
+import type { SourceRootChange, SourceRootUpdate } from "./sourceRootCommands";
 
 export type SourceRootSettingsViewProps = {
 	locale: "en" | "ru";
@@ -18,8 +15,7 @@ export type SourceRootSettingsViewProps = {
 	browse: BrowseDirectory;
 	resolveInitialPath?: (value: string) => string;
 	disabled?: boolean;
-	error?: string;
-	onSave: (change: SourceRootChange) => Promise<boolean>;
+	update: SourceRootUpdate;
 };
 
 const messages = {
@@ -63,8 +59,7 @@ export function SourceRootSettingsView({
 	browse,
 	resolveInitialPath,
 	disabled = false,
-	error,
-	onSave,
+	update,
 }: SourceRootSettingsViewProps) {
 	const copy = messages[locale];
 	const common = sourceRegistrationMessages[locale];
@@ -75,12 +70,20 @@ export function SourceRootSettingsView({
 	const [nameDraft, setNameDraft] = useState<string | null>(null);
 	const [showNameError, setShowNameError] = useState(false);
 	const [pending, setPending] = useState<SourceRootChange | null>(null);
-	const [failure, setFailure] = useState(false);
+	const [failure, setFailure] = useState<
+		"pathOverlap" | "unexpected" | SourceError
+	>();
 	const inFlight = useRef(false);
 	const alert = useRef<HTMLParagraphElement>(null);
 	const nameField = useRef<HTMLInputElement>(null);
 
-	const shownError = !pending && (error || (failure && copy.fallbackError));
+	const shownError =
+		!pending &&
+		(failure === "pathOverlap"
+			? common.pathOverlap
+			: failure === "unexpected"
+				? copy.fallbackError
+				: failure && renderSourceError(failure, locale));
 	useEffect(() => {
 		if (shownError) alert.current?.focus();
 	}, [shownError]);
@@ -99,17 +102,17 @@ export function SourceRootSettingsView({
 		if (inFlight.current || disabled) return;
 		inFlight.current = true;
 		setPending(change);
-		setFailure(false);
+		setFailure(undefined);
 		try {
-			const saved = await onSave(change);
-			if (!saved) setFailure(true);
+			const result = await update(change);
+			if (!result.ok) setFailure(result.error);
 			else if (change.field === "name") {
 				setNameDraft((draft) =>
 					draft?.trim() === change.value ? null : draft,
 				);
 			}
 		} catch {
-			setFailure(true);
+			setFailure("unexpected");
 		} finally {
 			inFlight.current = false;
 			setPending(null);

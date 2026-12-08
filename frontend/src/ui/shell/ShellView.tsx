@@ -13,7 +13,7 @@ import { shell } from "../i18n/namespaces/shell";
 import type { Locale } from "../i18n/types";
 import { shellStartupMessages } from "./shellStartupMessages";
 
-export interface ShellNavigationItem {
+interface ShellNavigationItem {
 	id: string;
 	label: string;
 	href: string;
@@ -21,13 +21,13 @@ export interface ShellNavigationItem {
 	count?: number;
 }
 
-export interface ShellBrand {
+interface ShellBrand {
 	href: string;
 	label: string;
 	mark: string;
 }
 
-export interface ShellControls {
+interface ShellControls {
 	language: ReactNode;
 	theme: ReactNode;
 }
@@ -63,7 +63,7 @@ export interface ProductShellProps {
 	children: ReactNode;
 }
 
-export interface ShellViewProps {
+interface ShellViewProps {
 	brand: ShellBrand;
 	skipLabel: string;
 	navigationLabel: string;
@@ -91,7 +91,7 @@ export function shellControls(themeStore: ThemePreferenceStore): ShellControls {
 	};
 }
 
-export function ShellContent({ children }: { children: ReactNode }) {
+function ShellContent({ children }: { children: ReactNode }) {
 	return (
 		<div className="min-w-0 px-6 py-6 max-[700px]:px-3 max-[700px]:py-4">
 			{children}
@@ -99,7 +99,7 @@ export function ShellContent({ children }: { children: ReactNode }) {
 	);
 }
 
-export function ProductShellView({ children, ...props }: ShellViewProps) {
+function ProductShellView({ children, ...props }: ShellViewProps) {
 	return (
 		<div className="text-[14px]/[1.5]">
 			<ShellView {...props}>
@@ -160,7 +160,7 @@ export function ProductShell({
  * Portable shell presentation: navigation, chrome and keyboard skip target.
  * Copy, controls, counts, links and footer identity come from the caller.
  */
-export function ShellView({
+function ShellView({
 	brand,
 	skipLabel,
 	navigationLabel,

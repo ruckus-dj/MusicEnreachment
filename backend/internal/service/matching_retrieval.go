@@ -28,12 +28,6 @@ type matchingRetrievalRank struct {
 	ReleaseID    string
 	Score        *big.Rat
 	ExactMatches int
-
-	// The remaining fields are retrieval-time diagnostics. They do not change
-	// the runtime shortlist ordering.
-	Files             int
-	ArtistComparisons int
-	AlbumComparisons  int
 }
 
 type matchingRetrievalSourceFile struct {
@@ -57,37 +51,6 @@ func MatchingArtistFit(captured []persistence.MatchingAcquisitionCapturedMember,
 		tags = append(tags, member.Tags)
 	}
 	return matchingfit.Fit(tags, artistCredit)
-}
-
-// RankMatchingCatalog is a pure, reproducible candidate ranking policy. Each
-// source file contributes the mean of its available full-artist and
-// album/title text comparisons. Exact DATE/catalog matches only break text ties.
-func RankMatchingCatalog(captured []persistence.MatchingAcquisitionCapturedMember, candidates []MatchingRetrievalCandidate) ([]string, error) {
-	if len(captured) == 0 || len(candidates) == 0 {
-		return nil, fmt.Errorf("matching retrieval requires captured members and catalog candidates")
-	}
-	files, err := matchingRetrievalSourceFiles(captured)
-	if err != nil {
-		return nil, err
-	}
-	candidates = append([]MatchingRetrievalCandidate(nil), candidates...)
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
-	ranks := make([]matchingRetrievalRank, 0, len(candidates))
-	for _, candidate := range candidates {
-		rank, rankErr := matchingRetrievalRankFor(files, candidate)
-		if rankErr != nil {
-			return nil, rankErr
-		}
-		ranks = append(ranks, rank)
-	}
-	sort.Slice(ranks, func(i, j int) bool { return compareMatchingRetrievalRank(ranks[i], ranks[j]) < 0 })
-	limit := min(10, len(ranks))
-	selected := make([]string, limit)
-	for i := range selected {
-		selected[i] = ranks[i].ReleaseID
-	}
-	sort.Strings(selected) // persistence's immutable shortlist is canonical.
-	return selected, nil
 }
 
 // matchingRetrievalSourceFiles decodes the frozen capture once so every
@@ -159,7 +122,6 @@ func matchingRetrievalRankFor(files []matchingRetrievalSourceFile, candidate Mat
 		if artistFactor.State == MatchingFactorAvailable {
 			textTotal.Add(&textTotal, new(big.Rat).SetFloat64(artistFactor.Value))
 			textCount++
-			rank.ArtistComparisons++
 		}
 		albumFactor, err := matchingTextFactor(MatchingReleaseTitle, MatchingTextPair{Source: file.fields["album"], Candidate: []string{candidate.Title}})
 		if err != nil {
@@ -179,10 +141,8 @@ func matchingRetrievalRankFor(files []matchingRetrievalSourceFile, candidate Mat
 		if albumFactor.State == MatchingFactorAvailable {
 			textTotal.Add(&textTotal, new(big.Rat).SetFloat64(albumFactor.Value))
 			textCount++
-			rank.AlbumComparisons++
 		}
 		if textCount > 0 {
-			rank.Files++
 			rank.Score.Add(rank.Score, new(big.Rat).Quo(&textTotal, big.NewRat(int64(textCount), 1)))
 		}
 		// Date comparison is deliberately exact against the complete saved
@@ -217,22 +177,6 @@ func compareMatchingRetrievalTextEvidence(left, right matchingRetrievalRank) int
 	case left.ExactMatches > right.ExactMatches:
 		return -1
 	case left.ExactMatches < right.ExactMatches:
-		return 1
-	default:
-		return 0
-	}
-}
-
-// compareMatchingRetrievalRank is the runtime shortlist order. The release ID
-// resolves the final tie for a reproducible shortlist only.
-func compareMatchingRetrievalRank(left, right matchingRetrievalRank) int {
-	if comparison := compareMatchingRetrievalTextEvidence(left, right); comparison != 0 {
-		return comparison
-	}
-	switch {
-	case left.ReleaseID < right.ReleaseID:
-		return -1
-	case left.ReleaseID > right.ReleaseID:
 		return 1
 	default:
 		return 0

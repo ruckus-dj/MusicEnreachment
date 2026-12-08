@@ -1,11 +1,6 @@
 import type { MetadataFieldState } from "../../../../ui/features/library/MetadataFieldPresentation";
-import type { ReleaseMetadataEditorViewProps } from "../../../../ui/features/library/metadata/ReleaseMetadataEditorView";
-import {
-  releaseMetadataEditorMessages,
-  releaseScalarFieldHint,
-  releaseScalarFieldLabel,
-  releaseScalarFields,
-} from "../../../../ui/features/library/metadata/releaseMetadataEditorMessages";
+import type { ReleaseMetadataEditorModel } from "../../../../ui/features/library/metadata/ReleaseMetadataEditorView";
+import { releaseMetadataEditorMessages } from "../../../../ui/features/library/metadata/releaseMetadataEditorMessages";
 import { useI18n } from "../../demoPreferences";
 import {
   acceptedReleaseIdentifier,
@@ -13,19 +8,20 @@ import {
   type OriginalRelease,
   releaseBasicsBaseValues,
   releaseScalarDraftValues,
+  releaseScalarFields,
   releaseScalarIntentState,
   releaseTitleDraftValues,
   releaseTitleOverrideState,
   type ScopedScalarIntentMap,
 } from "../catalogData";
 import { mergeComparisonOverrides } from "../comparisonOverrides";
-import type { MetadataEditorProps } from "./MetadataEditor";
 import type { MetadataGenre, MetadataValues } from "./projection";
 import {
   releaseCreditBaseline,
   saveScopedArtistCredit,
   scopedArtistCreditEditor,
 } from "./scopedArtistCredits";
+import type { MetadataEditorProps } from "./useMetadataEditorProvider";
 
 function releaseValues(release: OriginalRelease): MetadataValues {
   const values: MetadataValues = Object.fromEntries(
@@ -67,7 +63,7 @@ export function useReleaseMetadataEditorDemoProvider({
   onSave,
 }: ReleaseMetadataEditorProps): {
   editor: MetadataEditorProps;
-  providerLinks: ReleaseMetadataEditorViewProps["providerLinks"];
+  providerLinks: ReleaseMetadataEditorModel["providerLinks"];
 } {
   const { locale } = useI18n();
   const releaseText = releaseMetadataEditorMessages[locale];
@@ -81,19 +77,18 @@ export function useReleaseMetadataEditorDemoProvider({
     ]),
   );
   const fieldLabels = Object.fromEntries(
-    releaseScalarFields.map((field) => [
-      field.metadataKey,
-      releaseScalarFieldLabel(locale, field),
+    releaseScalarFields.map(({ key, metadataKey }) => [
+      metadataKey,
+      releaseText.labels[key],
     ]),
   );
   const fieldKinds = Object.fromEntries(
     releaseScalarFields.map(({ metadataKey, kind }) => [metadataKey, kind]),
   ) as NonNullable<MetadataEditorProps["fieldKinds"]>;
   const fieldHints = Object.fromEntries(
-    releaseScalarFields.flatMap((field) => {
-      const hint = releaseScalarFieldHint(locale, field);
-      return hint ? [[field.metadataKey, hint]] : [];
-    }),
+    releaseScalarFields.flatMap((field) =>
+      "hint" in field ? [[field.metadataKey, releaseText[field.hint]]] : [],
+    ),
   );
   const values = releaseValues(release);
   return {

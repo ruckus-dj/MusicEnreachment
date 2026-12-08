@@ -6,9 +6,6 @@ import type { SetupStateBody } from "../../api/generated/client.schemas";
 import { server } from "../../test/server";
 import { normalizeMusicBrainzBaseURL } from "../musicBrainzWebsite";
 import {
-  musicBrainzBaseURLFromSettings,
-  musicBrainzEntityHref,
-  musicBrainzOfficialWebsite,
   musicBrainzProviderHref,
   useMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
@@ -49,37 +46,6 @@ function Probe() {
   return <output>{useMusicBrainzBaseURL()}</output>;
 }
 
-it("uses the public website and treats the empty default as public", () => {
-  expect(
-    musicBrainzBaseURLFromSettings(settings("public", "https://stale.example")),
-  ).toBe(musicBrainzOfficialWebsite);
-  expect(musicBrainzBaseURLFromSettings(settings("", "/ws/2"))).toBe(
-    musicBrainzOfficialWebsite,
-  );
-});
-
-it("uses the saved self-hosted website base with its path prefix", () => {
-  expect(
-    musicBrainzBaseURLFromSettings(
-      settings("self-hosted", "https://mb.example.test/music/"),
-    ),
-  ).toBe("https://mb.example.test/music");
-});
-
-it("keeps invalid self-hosted settings linkless without official fallback", () => {
-  for (const value of [
-    "https://mb.example.test/ws/2",
-    "https://mb.example.test/music/ws/2/",
-    "not a URL",
-    "",
-  ]) {
-    expect(musicBrainzBaseURLFromSettings(settings("self-hosted", value))).toBe(
-      "",
-    );
-  }
-  expect(musicBrainzBaseURLFromSettings(undefined)).toBe("");
-});
-
 it("rejects API suffixes even when they look like a path prefix", () => {
   expect(
     normalizeMusicBrainzBaseURL("https://mb.example.test/ws/2/"),
@@ -108,42 +74,31 @@ it("rejects credentials, query and hash instead of stripping them", () => {
       normalizeMusicBrainzBaseURL(`https://mb.example.test/music${suffix}`),
     ).toBeUndefined();
   }
-  expect(
-    musicBrainzBaseURLFromSettings(
-      settings("self-hosted", "https://mb.example.test/music?token=secret"),
-    ),
-  ).toBe("");
 });
 
-it("builds every supported object page and normalizes a valid MBID", () => {
+it.each([
+  "artist",
+  "release",
+  "release-group",
+  "recording",
+] as const)("builds the %s object page and normalizes a valid MBID", (kind) => {
   expect(
-    musicBrainzEntityHref("https://mb.example.test/music", "artist", mbid),
-  ).toBe(`https://mb.example.test/music/artist/${mbid}`);
-  expect(
-    musicBrainzEntityHref("https://mb.example.test", "release", mbid),
-  ).toBe(`https://mb.example.test/release/${mbid}`);
-  expect(
-    musicBrainzEntityHref("https://mb.example.test", "release-group", mbid),
-  ).toBe(`https://mb.example.test/release-group/${mbid}`);
-  expect(
-    musicBrainzEntityHref(
-      "https://mb.example.test",
-      "recording",
-      mbid.toUpperCase(),
-    ),
-  ).toBe(`https://mb.example.test/recording/${mbid}`);
+    musicBrainzProviderHref("https://mb.example.test/music", kind, [
+      { provider_code: "musicbrainz", provider_key: mbid.toUpperCase() },
+    ]),
+  ).toBe(`https://mb.example.test/music/${kind}/${mbid}`);
 });
 
-it("hides links without a website base or a valid MBID", () => {
-  expect(musicBrainzEntityHref("", "artist", mbid)).toBeUndefined();
+it.each([
+  ["", mbid],
+  ["https://mb.example.test/ws/2", mbid],
+  ["https://mb.example.test", ""],
+  ["https://mb.example.test", "not-an-mbid"],
+])("hides links for base %s and ID %s", (base, id) => {
   expect(
-    musicBrainzEntityHref("https://mb.example.test/ws/2", "artist", mbid),
-  ).toBeUndefined();
-  expect(musicBrainzEntityHref("https://mb.example.test", "artist", "")).toBe(
-    undefined,
-  );
-  expect(
-    musicBrainzEntityHref("https://mb.example.test", "artist", "not-an-mbid"),
+    musicBrainzProviderHref(base, "artist", [
+      { provider_code: "musicbrainz", provider_key: id },
+    ]),
   ).toBeUndefined();
 });
 
@@ -191,7 +146,21 @@ it("builds a recording page only from provider evidence", () => {
   ).toBeUndefined();
 });
 
-it("binds the accepted self-hosted base to the hook", async () => {
+it.each([
+  ["public", "https://stale.example", "https://musicbrainz.org"],
+  ["", "/ws/2", "https://musicbrainz.org"],
+  [
+    "self-hosted",
+    "https://mb.example.test/music/",
+    "https://mb.example.test/music",
+  ],
+  ["self-hosted", "https://mb.example.test/ws/2", ""],
+  ["self-hosted", "https://mb.example.test/music/ws/2/", ""],
+  ["self-hosted", "not a URL", ""],
+  ["self-hosted", "", ""],
+  ["self-hosted", "https://mb.example.test/music?token=secret", ""],
+  [null, "", ""],
+])("resolves accepted settings mode %s and base %s", async (mode, base, expected) => {
   const state: SetupStateBody = {
     completed: true,
     musicbrainz_configuration_identity: "identity",
@@ -202,10 +171,16 @@ it("binds the accepted self-hosted base to the hook", async () => {
       goarch: "amd64",
       supported: true,
     },
-    settings: settings("self-hosted", "https://mb.example.test/music"),
+    settings: settings(mode ?? "", base),
     configuration_health: { healthy: true, problems: [] },
   };
-  server.use(http.get("*/api/settings", () => HttpResponse.json(state)));
+  server.use(
+    http.get("*/api/settings", () =>
+      mode === null
+        ? HttpResponse.json({}, { status: 503 })
+        : HttpResponse.json(state),
+    ),
+  );
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -214,7 +189,8 @@ it("binds the accepted self-hosted base to the hook", async () => {
       <Probe />
     </QueryClientProvider>,
   );
-  await waitFor(() =>
-    expect(screen.getByText("https://mb.example.test/music")).toBeVisible(),
-  );
+  await waitFor(() => {
+    expect(client.isFetching()).toBe(0);
+    expect(screen.getByRole("status").textContent).toBe(expected);
+  });
 });

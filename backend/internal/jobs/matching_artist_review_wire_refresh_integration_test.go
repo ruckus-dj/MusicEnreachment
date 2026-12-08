@@ -13,13 +13,11 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/uptrace/bun"
 )
 
 func verifyCanonicalWireOnlyPreviewApply(t *testing.T, ctx context.Context, db *bun.DB,
-	repository *persistence.SetupManagerRepository, client persistence.RiverInserter, evaluator *service.MatchingEvaluationService,
-	fetch *service.ProviderFetchService, applyWorker *MatchingApplyWorker,
+	repository *persistence.SetupManagerRepository, client persistence.RiverInserter, applyWorker *MatchingApplyWorker,
 	groupID, runID, sourceID uuid.UUID, releaseMBID, revision string, lookupIDs []uuid.UUID, requests *atomic.Int64,
 	verifyRecovery bool,
 ) {
@@ -52,14 +50,6 @@ func verifyCanonicalWireOnlyPreviewApply(t *testing.T, ctx context.Context, db *
 	if _, err := db.NewRaw(`UPDATE matching_provider_dependency SET accepted_artist_response=NULL
 		WHERE parent_run_id=? AND request_id=?`, runID, requestID).Exec(ctx); err == nil {
 		t.Fatal("historical accepted receipt was mutable")
-	}
-	rows, err := results.ListMatchingCanonicalReviewDrift(ctx, uuid.Nil, 100)
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("wire-only revision caused canonical drift: %+v err=%v", rows, err)
-	}
-	detector := service.NewArtistMatchingReviewRefreshDetector(repository, evaluator, repository).WithArtistRetrieval(fetch)
-	if err := detector.Refresh(ctx); err != nil {
-		t.Fatalf("detect wire-only refresh: %v", err)
 	}
 	var current string
 	if err := db.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &current); err != nil || current != revision {

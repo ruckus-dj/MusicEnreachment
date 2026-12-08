@@ -10,7 +10,7 @@ import {
   within,
 } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
-import { type ReactNode, useEffect } from "react";
+import { useEffect } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type {
   LibraryMetadataResponse,
@@ -20,8 +20,24 @@ import type {
 import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
-import { LibraryReleaseScreen } from "./LibraryReleaseScreen";
-import { parseLibraryPositionRoute } from "./libraryRoute";
+import {
+  LibraryReleaseWorkspaceView,
+  useLibraryReleaseSelection,
+} from "../../ui/features/library/LibraryReleaseWorkspaceView";
+import {
+  type LibraryPositionTab,
+  parseLibraryPositionAddress,
+} from "../../ui/features/library/libraryDetailRoute";
+import type { ReleaseCoverEditorOutlet as CoverOutlet } from "../../ui/features/library/ReleaseCoverEditorOutlet";
+import type { ContextPublicationPreviewModel } from "../../ui/features/publication/ContextPublicationPreview";
+import type { useFirstPublicationPreviewModel } from "./FirstPublicationPreview";
+import { useProductionLibraryReleaseModel } from "./LibraryReleaseScreen";
+import { isUuid } from "./libraryRoute";
+import type { useReleaseCoverEditorModel } from "./newReleaseCoverEditor";
+
+type FirstPublicationPreviewArgs = Parameters<
+  typeof useFirstPublicationPreviewModel
+>[0];
 
 const coverEditorMockState = vi.hoisted(() => ({
   releaseID: "",
@@ -31,34 +47,42 @@ const coverEditorMockState = vi.hoisted(() => ({
   staleSnapshot: undefined as
     | ((releaseID: string, generation?: string) => void)
     | undefined,
+  onConflict: undefined as (() => void) | undefined,
 }));
 
 vi.mock("./FirstPublicationPreview", () => ({
-  FirstPublicationPreview: ({
-    positionId,
-    refreshToken,
-    aggregateManaged,
-    onController,
-    onRefresh,
-  }: {
-    positionId: string;
-    refreshToken?: string | number;
-    aggregateManaged?: boolean;
-    onController?: unknown;
-    onRefresh?: () => void;
-  }) => {
-    useEffect(() => {
-      const register = onController as
-        | ((controller: unknown) => void)
-        | undefined;
-      register?.({
-        prepare: () => {},
-        confirm: () => {},
-        selectSource: () => {},
-        refresh: () => {},
-      });
-      return () => register?.(null);
-    }, [onController]);
+  firstPublicationPreviewSource: (
+    key: string,
+    args: FirstPublicationPreviewArgs,
+  ) => ({
+    key,
+    useModel() {
+      useEffect(() => {
+        args.onController?.({
+          prepare: () => {},
+          confirm: () => {},
+          selectSource: () => {},
+          refresh: () => {},
+        });
+        return () => args.onController?.(null);
+      }, [args.onController]);
+      return {
+        locale: "en",
+        sourceGroupName: "",
+        onRefresh: args.onRefresh,
+        testArgs: args,
+      };
+    },
+  }),
+}));
+
+vi.mock("../../ui/features/publication/ContextPublicationPreviewView", () => ({
+  ContextPublicationPreviewView: (
+    model: ContextPublicationPreviewModel & {
+      testArgs: FirstPublicationPreviewArgs;
+    },
+  ) => {
+    const { positionId, refreshToken, aggregateManaged } = model.testArgs;
     return (
       <div
         data-testid="publication-preview"
@@ -69,7 +93,7 @@ vi.mock("./FirstPublicationPreview", () => ({
         <button
           type="button"
           data-testid="refresh-publication"
-          onClick={() => onRefresh?.()}
+          onClick={() => model.onRefresh?.()}
         >
           Refresh publication
         </button>
@@ -96,17 +120,13 @@ vi.mock("./musicBrainzLinks", () => {
   };
 });
 vi.mock("./newReleaseCoverEditor", () => ({
-  ReleaseCoverEditor: ({
+  useReleaseCoverEditorModel: ({
     releaseId,
     onCoverSnapshot,
     onAuthorityConflict,
-    children,
-  }: {
-    releaseId: string;
-    onCoverSnapshot?: (releaseID: string, generation?: string) => void;
-    onAuthorityConflict?: () => void;
-    children?: ReactNode;
-  }) => {
+  }: Parameters<typeof useReleaseCoverEditorModel>[0]): ReturnType<
+    typeof useReleaseCoverEditorModel
+  > => {
     if (
       coverEditorMockState.releaseID &&
       coverEditorMockState.releaseID !== releaseId
@@ -114,46 +134,90 @@ vi.mock("./newReleaseCoverEditor", () => ({
       coverEditorMockState.staleSnapshot = coverEditorMockState.onSnapshot;
     coverEditorMockState.releaseID = releaseId;
     coverEditorMockState.onSnapshot = onCoverSnapshot;
-    return (
-      <div>
-        <button
-          type="button"
-          data-testid="emit-selected-cover"
-          onClick={() => onCoverSnapshot?.(releaseId, "selected-generation")}
-        >
-          Emit selected cover
-        </button>
-        <button
-          type="button"
-          data-testid="emit-pending-cover"
-          onClick={() => onCoverSnapshot?.(releaseId, undefined)}
-        >
-          Emit pending-only cover
-        </button>
-        <button
-          type="button"
-          data-testid="emit-stale-cover"
-          onClick={() =>
-            coverEditorMockState.staleSnapshot?.(
-              "release-1",
-              "late-old-generation",
-            )
-          }
-        >
-          Emit stale cover
-        </button>
-        <button
-          type="button"
-          data-testid="emit-authority-conflict"
-          onClick={() => onAuthorityConflict?.()}
-        >
-          Emit authority conflict
-        </button>
-        {children}
-      </div>
-    );
+    coverEditorMockState.onConflict = onAuthorityConflict;
+    return {
+      releaseId,
+      busy: false,
+      applyDisabled: true,
+      retryDisabled: true,
+      stageUpload: () => {},
+      onApply: () => {},
+      onRetry: () => {},
+    };
   },
 }));
+
+vi.mock(
+  "../../ui/features/library/ReleaseCoverEditorOutlet",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("../../ui/features/library/ReleaseCoverEditorOutlet")
+      >();
+    return {
+      ...actual,
+      ReleaseCoverEditorOutlet: ({
+        source,
+        children,
+      }: Parameters<typeof CoverOutlet>[0]) => (
+        <actual.ReleaseCoverEditorOutlet source={source}>
+          <CoverTestControls />
+          {children}
+        </actual.ReleaseCoverEditorOutlet>
+      ),
+    };
+  },
+);
+
+function CoverTestControls() {
+  return (
+    <div>
+      <button
+        type="button"
+        data-testid="emit-selected-cover"
+        onClick={() =>
+          coverEditorMockState.onSnapshot?.(
+            coverEditorMockState.releaseID,
+            "selected-generation",
+          )
+        }
+      >
+        Emit selected cover
+      </button>
+      <button
+        type="button"
+        data-testid="emit-pending-cover"
+        onClick={() =>
+          coverEditorMockState.onSnapshot?.(
+            coverEditorMockState.releaseID,
+            undefined,
+          )
+        }
+      >
+        Emit pending-only cover
+      </button>
+      <button
+        type="button"
+        data-testid="emit-stale-cover"
+        onClick={() =>
+          coverEditorMockState.staleSnapshot?.(
+            "release-1",
+            "late-old-generation",
+          )
+        }
+      >
+        Emit stale cover
+      </button>
+      <button
+        type="button"
+        data-testid="emit-authority-conflict"
+        onClick={() => coverEditorMockState.onConflict?.()}
+      >
+        Emit authority conflict
+      </button>
+    </div>
+  );
+}
 
 function LocaleToggle() {
   const { setPreference } = useI18n();
@@ -161,6 +225,25 @@ function LocaleToggle() {
     <button type="button" onClick={() => setPreference("ru")}>
       Switch locale
     </button>
+  );
+}
+
+function LibraryReleaseScreen({
+  tab,
+  ...input
+}: Parameters<typeof useProductionLibraryReleaseModel>[0] & {
+  tab?: LibraryPositionTab;
+}) {
+  const { releaseId, positionId, from } = input;
+  const selection = useLibraryReleaseSelection(releaseId);
+  const model = useProductionLibraryReleaseModel(input, selection);
+  return (
+    <LibraryReleaseWorkspaceView
+      {...model}
+      address={
+        positionId ? { releaseId, positionId, tab, from } : { releaseId }
+      }
+    />
   );
 }
 
@@ -478,6 +561,7 @@ afterEach(() => {
   coverEditorMockState.releaseID = "";
   coverEditorMockState.onSnapshot = undefined;
   coverEditorMockState.staleSnapshot = undefined;
+  coverEditorMockState.onConflict = undefined;
 });
 
 beforeEach(() => {
@@ -549,9 +633,11 @@ it("shows publication and source details from release detail without source inve
 
 it("shows the saved source tag snapshot and its publication comparison", async () => {
   installHandlers(true);
+  const readSource = vi.fn();
   server.use(
-    http.get("*/api/sources/:rootId/locations/:locationId", () =>
-      HttpResponse.json({
+    http.get("*/api/sources/:rootId/locations/:locationId", () => {
+      readSource();
+      return HttpResponse.json({
         location_id: "test-location",
         root_id: "test-root",
         media_variant_id: mediaVariantID,
@@ -573,8 +659,8 @@ it("shows the saved source tag snapshot and its publication comparison", async (
             },
           },
         ],
-      }),
-    ),
+      });
+    }),
     http.get(
       "*/api/library/releases/:releaseId/positions/:positionId/tag-comparison",
       () =>
@@ -592,6 +678,7 @@ it("shows the saved source tag snapshot and its publication comparison", async (
   renderScreen(releaseID, positionID);
   await openPositionTab("publication");
   const trigger = await screen.findByRole("button", { name: "Inspect tags" });
+  expect(readSource).not.toHaveBeenCalled();
   fireEvent.click(trigger);
   const dialog = await screen.findByRole("dialog", { name: "Source tags" });
   expect(within(dialog).getByText("TITLE")).toBeVisible();
@@ -604,6 +691,8 @@ it("shows the saved source tag snapshot and its publication comparison", async (
   expect(
     await within(dialog).findByRole("columnheader", { name: /MusicBrainz/ }),
   ).toBeVisible();
+  // Both drawer tabs address the same saved location; one read is sufficient.
+  expect(readSource).toHaveBeenCalledTimes(1);
 
   fireEvent.keyDown(dialog, { key: "Escape" });
   await waitFor(() =>
@@ -1493,6 +1582,9 @@ it("refreshes deletion from authoritative position state without remounting publ
   fireEvent.click(screen.getByRole("button", { name: "Подтвердить удаление" }));
 
   await waitFor(() => expect(summary).toHaveTextContent("Не опубликовано"));
+  expect(window.location.hash).toBe(
+    `#/library/releases/${releaseID}/positions/${positionID}?tab=publication`,
+  );
   expect(
     within(positionArticle).queryByRole("button", {
       name: "Удалить текущую публикацию",
@@ -1536,6 +1628,72 @@ it("refreshes deletion from authoritative position state without remounting publ
   expect(within(publicationRegion("ru")).queryByText(/-7\.50 dB/)).toBeNull();
   expect(screen.getByTestId("publication-preview")).toBe(publicationPreview);
   expect(screen.getByTestId("publication-preview")).toBe(publicationPreview);
+});
+
+it.each([
+  "succeeded",
+  "failed",
+] as const)("keeps release readback for %s deletion and only leaves the edition on success", async (state) => {
+  installHandlers(false);
+  const editionHash = `#/library/releases/${releaseID}`;
+  window.history.replaceState(null, "", editionHash);
+  let readAfterConfirmation = false;
+  let confirmed = false;
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () => {
+      if (confirmed) {
+        readAfterConfirmation = true;
+        return HttpResponse.json(
+          { detail: "Readback unavailable" },
+          { status: 503 },
+        );
+      }
+      return HttpResponse.json(release(false));
+    }),
+    http.get("*/api/library/releases/:releaseId/deletion/preview", () =>
+      HttpResponse.json({
+        blockers: [],
+        confirmation_digest: "b".repeat(64),
+        kind: "release",
+        outputs: [],
+        position_ids: [positionID],
+        recording_count: 0,
+        release_id: releaseID,
+        title: "Contextual Release",
+      }),
+    ),
+    http.post("*/api/library/deletion/confirm", () => {
+      confirmed = true;
+      return HttpResponse.json(
+        {
+          id: "76092c63-0e0f-4dc1-af39-674dc1ce037c",
+          kind: "delete_library_v1",
+          state,
+          stage: state,
+          created_at: "2026-11-11T10:00:00Z",
+          updated_at: "2026-11-11T10:00:01Z",
+        },
+        { status: 202 },
+      );
+    }),
+  );
+
+  renderScreen(releaseID);
+  fireEvent.click(await screen.findByRole("button", { name: "Details" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete release" }));
+  fireEvent.click(screen.getByRole("button", { name: "Load exact preview" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Confirm deletion" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Confirm deletion" }));
+  await waitFor(() => expect(readAfterConfirmation).toBe(true));
+  await waitFor(() =>
+    expect(window.location.hash).toBe(
+      state === "succeeded" ? "#/library" : editionHash,
+    ),
+  );
 });
 
 it("keeps overview positions linked and publication controllers registered without mounting workspaces", async () => {
@@ -1827,8 +1985,9 @@ it("opens the position tab and publication queue context from the parsed route",
       () => HttpResponse.json(publication(false)),
     ),
   );
-  const route = parseLibraryPositionRoute(
+  const route = parseLibraryPositionAddress(
     `#/library/releases/${routedReleaseID}/positions/${routedPositionID}?tab=metadata&from=publication-queue`,
+    isUuid,
   );
   if (!route) throw new Error("position route should parse");
 
@@ -1844,12 +2003,14 @@ it("opens the position tab and publication queue context from the parsed route",
     screen.getByRole("link", { name: "Back to publication queue" }),
   ).toHaveAttribute("href", "#/incoming-groups?tab=publication");
 
+  const historyLength = window.history.length;
   fireEvent.click(screen.getByRole("tab", { name: "Files and publication" }));
   await waitFor(() =>
     expect(window.location.hash).toBe(
       `#/library/releases/${routedReleaseID}/positions/${routedPositionID}?tab=publication&from=publication-queue`,
     ),
   );
+  expect(window.history.length).toBe(historyLength + 1);
 });
 
 it("resolves the release primary artist from the publication queue deep link", async () => {

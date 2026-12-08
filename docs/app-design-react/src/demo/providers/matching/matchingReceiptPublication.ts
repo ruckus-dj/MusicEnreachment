@@ -29,11 +29,11 @@ import { demoPathInside } from "../sources/demoPathValidation";
 
 const sourceEncoderTags = new Set(["ENCODEDBY", "ENCODING", "ENCODERSETTINGS"]);
 
-export type MatchingReceiptPublicationSelections =
+type MatchingReceiptPublicationSelections =
   | Readonly<Record<string, string | null | undefined>>
   | ReadonlyMap<string, string | null | undefined>;
 
-export type MatchingReceiptPublicationOptions = {
+type MatchingReceiptPublicationOptions = {
   /** Scope preparation and application to one exact saved track ID. */
   positionId?: string;
   /** Saved receipt list; when supplied, apply requires exact membership. */
@@ -127,14 +127,14 @@ export type MatchingReceiptPublicationPreview = {
   digest: string;
 };
 
-export type MatchingReceiptPublicationRowResult = {
+type MatchingReceiptPublicationRowResult = {
   trackId: string;
   action: MatchingReceiptPublicationAction;
   applied: boolean;
   notice?: MatchingReceiptPublicationNotice;
 };
 
-export type MatchingReceiptPublicationApplyResult = {
+type MatchingReceiptPublicationApplyResult = {
   applied: boolean;
   changed: number;
   created: number;

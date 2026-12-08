@@ -2,6 +2,7 @@ import type { IncomingPublicationEdition } from "../../../ui/features/incoming/i
 import {
   libraryPositionHref,
   libraryReleaseHref,
+  libraryReleasePrimaryArtistHref,
 } from "../../../ui/features/library/libraryDetailRoute";
 import {
   type CatalogArtist,
@@ -30,7 +31,7 @@ export const demoPrimaryArtistPublication = {
     tab: "publication",
     from: "publication-queue",
   }),
-  resolveHref: `${libraryReleaseHref(releaseId)}?resolve=primary-artist`,
+  resolveHref: libraryReleasePrimaryArtistHref(releaseId),
 } as const;
 
 /** Keep the exercise in the demo catalogue, not in shared UI or canonical fixtures. */

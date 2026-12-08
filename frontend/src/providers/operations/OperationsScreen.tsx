@@ -1,6 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { apiResponseError, errorMessage } from "../../api/client/errors";
+import { useEffect, useRef, useState } from "react";
 import {
   abandonMatchingRecheckPublications,
   dismissOperation,
@@ -19,49 +18,36 @@ import type {
   OperationTargetRef,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import { useHashLocation } from "../../app/navigation/hashLocation";
-import {
-  ApplicationOperationsBinder,
-  type ApplicationOperationsModel,
-  type ApplicationRouteProviderProps,
-} from "../../ui/app/ApplicationRouteOutlet";
 import { incomingGroupMatchingHref } from "../../ui/features/incoming/incomingGroupsRoute";
 import {
   libraryPositionHref,
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
-import type { MatchingRecheckAbandonPosition } from "../../ui/features/operations/MatchingRecheckAbandonDialog";
 import type {
-  OperationsListAction,
-  OperationsListRow,
-  OperationsListStatus,
-} from "../../ui/features/operations/OperationsList";
-import {
-  defaultOperationsLocation,
-  type OperationsLocation,
-  operationsLocationHref,
-  parseOperationsLocation,
-} from "../../ui/features/operations/operationsLocation";
-import { operationsControllerCopy as messages } from "../../ui/features/operations/operationsScreenCopy";
-import { formatOperationTimestamp } from "../../ui/features/operations/operationTimestamp";
-import { useOperationsHeadingFocus } from "../../ui/features/operations/useOperationsHeadingFocus";
+  OperationsReadRequest,
+  OperationsScreenModel,
+} from "../../ui/features/operations/OperationsScreenView";
+import type {
+  OperationCommandKind,
+  OperationsAbandonPreview,
+  OperationsAbandonResult,
+  OperationsActionFailure,
+  OperationsCommand,
+  OperationsFailure,
+  OperationsNotice,
+  OperationsPendingAction,
+  OperationsReadStatus,
+  OperationsRowAction,
+  OperationsScreenRow,
+} from "../../ui/features/operations/operationsScreenModel";
 import {
   sourceDetailHref,
   sourceLocationHref,
 } from "../../ui/features/sources/sourcesRoute";
-import type { Locale } from "../../ui/i18n/locale";
 import { libraryArtistRouteHref } from "../library/libraryRoute";
-import {
-  operationKindLabel,
-  operationStageLabel,
-  operationStateLabel,
-  operationTargetLabel,
-  toolInstallProgressBar,
-} from "./operationPresentation";
+import { toolInstallIdentity } from "./operationPresentation";
 import { useOperationsLiveRefresh } from "./operationsLiveRefresh";
 
-const PAGE_SIZE = 50;
-const MAX_QUERY_LENGTH = 200;
 const operationsListQueryKey = getListCurrentOperationsQueryKey();
 
 const DISMISSIBLE_TOOL_KINDS = new Set(["install", "move_tools_root"]);
@@ -81,8 +67,6 @@ const GENERIC_RETRY_KINDS = new Set([
   "scan_source",
   "analyze_source",
 ]);
-
-type Copy = (typeof messages)[Locale];
 
 function pageShowsState(
   state: string,
@@ -145,44 +129,6 @@ function reconcilePage(
   };
 }
 
-type OperationAction = "retry" | "dismiss" | "abandon";
-
-type ActionFailure = { rowId: string } & (
-  | {
-      action: OperationAction;
-      response: { status: number; data?: unknown };
-    }
-  | { action: OperationAction; reason: unknown }
-);
-
-/**
- * Measured progress only. Operations without an observable count stay hidden
- * rather than showing a fabricated or zero percentage.
- */
-function measuredProgressLabel(
-  operation: OperationResponse,
-  locale: Locale,
-): string | undefined {
-  if (operation.kind === "move_tools_root") {
-    const total = operation.bytes_total;
-    if (operation.stage !== "copy" || total == null || total <= 0)
-      return undefined;
-    const completed = Math.max(0, Math.min(operation.bytes_completed, total));
-    const percent = Math.floor((completed / total) * 100);
-    return new Intl.NumberFormat(locale, {
-      style: "percent",
-      maximumFractionDigits: 0,
-    }).format(percent / 100);
-  }
-  if (operation.kind === "install") {
-    // Share the wizard formatter: only the download stage reports a truthful
-    // total, and later install/extract stages stay without a stale percentage.
-    const progress = toolInstallProgressBar(operation, locale);
-    return progress?.kind === "determinate" ? progress.text : undefined;
-  }
-  return undefined;
-}
-
 function targetHref(ref: OperationTargetRef | undefined) {
   if (!ref) return undefined;
   const {
@@ -206,31 +152,31 @@ function targetHref(ref: OperationTargetRef | undefined) {
   return undefined;
 }
 
-function actionErrorText(failure: ActionFailure, copy: Copy) {
-  if ("response" in failure) {
-    const { status } = failure.response;
-    return apiResponseError(
-      failure.response,
-      failure.action === "retry"
-        ? copy.retryHttpError(status)
-        : failure.action === "dismiss"
-          ? copy.dismissHttpError(status)
-          : copy.abandonHttpError(status),
-    ).message;
-  }
-  return errorMessage(
-    failure.reason,
-    failure.action === "retry"
-      ? copy.retryError
-      : failure.action === "dismiss"
-        ? copy.dismissError
-        : copy.abandonError,
-  );
+function responseFailure({
+  status,
+  data,
+}: {
+  status: number;
+  data?: unknown;
+}): OperationsFailure {
+  return {
+    httpStatus: status,
+    safeDetail:
+      typeof data === "object" &&
+      data !== null &&
+      "detail" in data &&
+      typeof data.detail === "string"
+        ? data.detail || undefined
+        : undefined,
+  };
 }
 
-interface PendingAction {
-  id: string;
-  action: OperationAction;
+// Report the committed change independently of the revalidation that keeps
+// the action pending. The UI can restore focus without waiting for that read.
+function removalOutcome(run: (removed: () => void) => Promise<void>) {
+  return new Promise<"removed" | undefined>((resolve, reject) => {
+    run(() => resolve("removed")).then(() => resolve(undefined), reject);
+  });
 }
 
 async function readWithAdmissionRetry<
@@ -267,47 +213,32 @@ async function readWithAdmissionRetry<
 
 function operationRow(
   operation: OperationResponse,
-  locale: Locale,
-  pending: PendingAction | undefined,
-  perform: (id: string, action: OperationAction, trigger: Element) => void,
-  copy: Copy,
+  perform: (
+    id: string,
+    action: Exclude<OperationCommandKind, "abandon">,
+  ) => ReturnType<OperationsCommand>,
+  readAbandonPreview: (
+    id: string,
+  ) => Promise<OperationsAbandonPreview | undefined>,
   actionsAvailable: boolean,
-): OperationsListRow {
-  const targetLabel =
-    operation.target_label || operationTargetLabel(operation, locale);
-  const stageLabel = operationStageLabel(operation.stage, locale);
-  const stage =
-    operation.kind === "install" &&
-    stageLabel === operationStateLabel(operation.state, locale)
-      ? ""
-      : stageLabel;
+): OperationsScreenRow {
   const failed = operation.state === "failed";
-  const actions: OperationsListAction[] = [];
+  const actions: OperationsRowAction[] = [];
 
   const canRetry =
     GENERIC_RETRY_KINDS.has(operation.kind) ||
     (operation.kind === "publication_reconcile_v1" &&
       operation.stage === "failed");
   if (actionsAvailable && failed && canRetry) {
-    const isPending =
-      pending?.id === operation.id && pending.action === "retry";
     actions.push({
-      id: "retry",
-      label: isPending ? copy.retrying : copy.retry,
-      onPress: (trigger) => perform(operation.id, "retry", trigger),
-      isPending,
-      isDisabled: Boolean(pending) && !isPending,
+      kind: "retry",
+      onPress: () => perform(operation.id, "retry"),
     });
   }
   if (actionsAvailable && failed && operation.matching_recheck_member) {
-    const isPending =
-      pending?.id === operation.id && pending.action === "abandon";
     actions.push({
-      id: "abandon",
-      label: isPending ? copy.abandoning : copy.abandon,
-      onPress: (trigger) => perform(operation.id, "abandon", trigger),
-      isPending,
-      isDisabled: Boolean(pending) && !isPending,
+      kind: "abandon",
+      readPreview: () => readAbandonPreview(operation.id),
     });
   }
   if (
@@ -315,62 +246,36 @@ function operationRow(
     failed &&
     DISMISSIBLE_TOOL_KINDS.has(operation.kind)
   ) {
-    const isPending =
-      pending?.id === operation.id && pending.action === "dismiss";
     actions.push({
-      id: "dismiss",
-      label: isPending ? copy.dismissing : copy.dismiss,
-      onPress: (trigger) => perform(operation.id, "dismiss", trigger),
-      isPending,
-      isDisabled: Boolean(pending) && !isPending,
+      kind: "dismiss",
+      onPress: () => perform(operation.id, "dismiss"),
     });
   }
 
   return {
     id: operation.id,
-    target: targetLabel,
+    targetLabel: operation.target_label,
     targetHref: targetHref(operation.target_ref),
-    operation: operationKindLabel(operation.kind, locale),
-    state: operationStateLabel(operation.state, locale),
-    stateTone: failed
-      ? "error"
-      : operation.state === "running" || operation.state === "queued"
-        ? "info"
-        : "neutral",
-    stage: stage || undefined,
-    progress: measuredProgressLabel(operation, locale),
-    created: formatOperationTimestamp(operation.created_at, locale),
-    error: failed ? operation.safe_error || undefined : undefined,
+    tool: toolInstallIdentity(operation),
+    kind: operation.kind,
+    state: operation.state,
+    stage: operation.stage,
+    progress: {
+      completed: operation.bytes_completed,
+      total: operation.bytes_total,
+    },
+    createdAt: operation.created_at,
+    safeError: operation.safe_error || undefined,
     actions: actions.length > 0 ? actions : undefined,
   };
 }
 
-export function ProductionOperationsBinder({
-  children,
-}: ApplicationRouteProviderProps) {
-  const model = useOperationsModel();
-  return (
-    <ApplicationOperationsBinder model={model}>
-      {children}
-    </ApplicationOperationsBinder>
-  );
-}
-
-function useOperationsModel(): ApplicationOperationsModel {
+export function useOperationsModel({
+  location: route,
+  search,
+}: OperationsReadRequest): OperationsScreenModel {
   const { locale } = useI18n();
-  const copy = messages[locale];
   const queryClient = useQueryClient();
-  const hash = useHashLocation();
-  const route = parseOperationsLocation(hash);
-  const { headingRef, focusHeading, restoreHeadingFocus } =
-    useOperationsHeadingFocus();
-  // PageHeader only makes its heading programmatically focusable when it also
-  // receives an id, and the portable operations list does not pass one. Keep
-  // the shared heading focusable so post-action focus restoration works.
-  useEffect(() => {
-    const heading = headingRef.current;
-    if (heading && !heading.hasAttribute("tabindex")) heading.tabIndex = -1;
-  });
   const pendingGuard = useRef(false);
   const manualRefreshGuard = useRef(false);
   const lastGood = useRef<
@@ -381,36 +286,11 @@ function useOperationsModel(): ApplicationOperationsModel {
       }
     | undefined
   >(undefined);
-  const [searchText, setSearchText] = useState("");
-  const [pending, setPending] = useState<PendingAction>();
-  const [notice, setNotice] = useState<"dismissed" | "abandoned">();
-  const [actionError, setActionError] = useState<ActionFailure | null>(null);
-  const [abandonPreview, setAbandonPreview] = useState<{
-    id: string;
-    revision: string;
-    positions: MatchingRecheckAbandonPosition[];
-  }>();
-  const [abandonBusy, setAbandonBusy] = useState(false);
-  const [abandonError, setAbandonError] = useState<string>();
+  const [pending, setPending] = useState<OperationsPendingAction>();
+  const [notice, setNotice] = useState<OperationsNotice>();
+  const [actionError, setActionError] = useState<OperationsActionFailure>();
   const [manualRefreshing, setManualRefreshing] = useState(false);
 
-  const updateRoute = useCallback(
-    (next: Partial<OperationsLocation>, replace = false) => {
-      const href = operationsLocationHref({
-        status: route.status,
-        kind: route.kind,
-        sort: route.sort,
-        direction: route.direction,
-        offset: route.offset,
-        ...next,
-      });
-      if (replace) window.location.replace(href);
-      else window.location.hash = href;
-    },
-    [route.direction, route.kind, route.offset, route.sort, route.status],
-  );
-
-  const search = searchText.trim().slice(0, MAX_QUERY_LENGTH);
   const localeSorting = route.sort === "target" || route.sort === "operation";
   const params = {
     status: route.status,
@@ -457,7 +337,7 @@ function useOperationsModel(): ApplicationOperationsModel {
     !pipelineQuery.isError && pipelineQuery.data?.status === 200
       ? pipelineQuery.data.data
       : undefined;
-  const pipeline: ApplicationOperationsModel["pipeline"] = pipelineData
+  const pipeline: OperationsScreenModel["pipeline"] = pipelineData
     ? {
         status: "ready",
         pools: (pipelineData.pools ?? []).map((pool) => ({
@@ -510,37 +390,16 @@ function useOperationsModel(): ApplicationOperationsModel {
     operationsQuery.data && operationsQuery.data.status !== 200
       ? operationsQuery.data
       : undefined;
-  const loadError = operationsQuery.isError
-    ? errorMessage(operationsQuery.error, copy.loadError)
+  const read: OperationsReadStatus = operationsQuery.isError
+    ? { kind: "error" }
     : responseError
-      ? apiResponseError(
-          responseError,
-          copy.loadHttpError(responseError.status),
-        ).message
-      : undefined;
-  const listStatus: OperationsListStatus = loadError
-    ? "error"
-    : operationsQuery.isPending && operations.length === 0
-      ? "loading"
-      : "ready";
-
-  const lastOffset =
-    currentData && currentData.total > 0
-      ? Math.floor((currentData.total - 1) / PAGE_SIZE) * PAGE_SIZE
-      : 0;
-  useEffect(() => {
-    if (!currentData || loadError || pending || operationsQuery.isFetching)
-      return;
-    if (route.offset > lastOffset) updateRoute({ offset: lastOffset }, true);
-  }, [
-    currentData,
-    lastOffset,
-    loadError,
-    operationsQuery.isFetching,
-    pending,
-    route.offset,
-    updateRoute,
-  ]);
+      ? { kind: "error", ...responseFailure(responseError) }
+      : {
+          kind:
+            operationsQuery.isPending && operations.length === 0
+              ? "loading"
+              : "ready",
+        };
 
   async function reconcileCachedPages(
     id: string,
@@ -569,149 +428,126 @@ function useOperationsModel(): ApplicationOperationsModel {
   async function perform(
     id: string,
     action: "retry" | "dismiss",
-    trigger: Element,
+    removed?: () => void,
   ) {
     if (pendingGuard.current) return;
     pendingGuard.current = true;
-    setPending({ id, action });
-    setActionError(null);
+    setPending({ rowId: id, action });
+    setActionError(undefined);
     setNotice(undefined);
     try {
       if (action === "retry") {
         const response = await retryOperation(id);
         if (response.status !== 200) {
-          setActionError({ rowId: id, action, response });
+          setActionError({ rowId: id, action, ...responseFailure(response) });
           return;
         }
         await reconcileCachedPages(id, response.data);
       } else {
         const response = await dismissOperation(id);
         if (response.status !== 204) {
-          setActionError({ rowId: id, action, response });
+          setActionError({ rowId: id, action, ...responseFailure(response) });
           return;
         }
         await reconcileCachedPages(id, null);
-        setNotice("dismissed");
-        restoreHeadingFocus(trigger);
+        setNotice({ kind: "dismissed" });
+        removed?.();
       }
       await queryClient.invalidateQueries({ queryKey: operationsListQueryKey });
-    } catch (reason) {
-      setActionError({ rowId: id, action, reason });
+    } catch {
+      setActionError({ rowId: id, action });
     } finally {
       pendingGuard.current = false;
       setPending(undefined);
     }
   }
 
-  async function openAbandon(id: string) {
+  async function readAbandonPreview(
+    id: string,
+  ): Promise<OperationsAbandonPreview | undefined> {
     if (pendingGuard.current) return;
     pendingGuard.current = true;
-    setPending({ id, action: "abandon" });
-    setActionError(null);
+    setPending({ rowId: id, action: "abandon" });
+    setActionError(undefined);
     setNotice(undefined);
     try {
       const response = await previewMatchingRecheckAbandonment(id, {
         cache: "no-store",
       });
       if (response.status !== 200) {
-        setActionError({ rowId: id, action: "abandon", response });
+        setActionError({
+          rowId: id,
+          action: "abandon",
+          ...responseFailure(response),
+        });
         return;
       }
-      setAbandonError(undefined);
-      setAbandonPreview({
-        id,
-        revision: response.data.revision,
+      const { revision } = response.data;
+      return {
         positions: (response.data.positions ?? []).map((position) => ({
           operationId: position.operation_id,
           relativePath: position.relative_path,
           committed: position.committed,
         })),
-      });
-    } catch (reason) {
-      setActionError({ rowId: id, action: "abandon", reason });
+        confirm: () => confirmAbandon(id, revision),
+      };
+    } catch {
+      setActionError({ rowId: id, action: "abandon" });
     } finally {
       pendingGuard.current = false;
       setPending(undefined);
     }
   }
 
-  async function confirmAbandon() {
-    if (!abandonPreview || abandonBusy) return;
-    setAbandonBusy(true);
-    setAbandonError(undefined);
+  async function confirmAbandon(
+    id: string,
+    revision: string,
+  ): Promise<OperationsAbandonResult> {
+    if (pendingGuard.current) return { kind: "error", failure: {} };
+    pendingGuard.current = true;
+    setPending({ rowId: id, action: "abandon" });
     try {
-      const response = await abandonMatchingRecheckPublications(
-        abandonPreview.id,
-        { revision: abandonPreview.revision },
-      );
+      const response = await abandonMatchingRecheckPublications(id, {
+        revision,
+      });
       if (response.status !== 204) {
         if (response.status === 409) {
-          setAbandonPreview(undefined);
           setActionError({
-            rowId: abandonPreview.id,
+            rowId: id,
             action: "abandon",
-            response,
+            ...responseFailure(response),
           });
-          await queryClient.invalidateQueries({
+          void queryClient.invalidateQueries({
             queryKey: operationsListQueryKey,
           });
-          return;
+          return { kind: "stale" };
         }
-        setAbandonError(
-          apiResponseError(response, copy.abandonHttpError(response.status))
-            .message,
-        );
-        return;
+        return { kind: "error", failure: responseFailure(response) };
       }
-      const { id } = abandonPreview;
-      setAbandonPreview(undefined);
       await reconcileCachedPages(id, null);
-      setNotice("abandoned");
-      focusHeading();
-      await queryClient.invalidateQueries({ queryKey: operationsListQueryKey });
-    } catch (reason) {
-      setAbandonError(errorMessage(reason, copy.abandonError));
+      setNotice({ kind: "abandoned" });
+      void queryClient.invalidateQueries({ queryKey: operationsListQueryKey });
+      return { kind: "removed" };
+    } catch {
+      return { kind: "error", failure: {} };
     } finally {
-      setAbandonBusy(false);
+      pendingGuard.current = false;
+      setPending(undefined);
     }
   }
 
   const rows = operations.map((operation) =>
     operationRow(
       operation,
-      locale,
-      pending,
-      (id, action, trigger) => {
-        if (action === "abandon") {
-          void openAbandon(id);
-          return;
-        }
-        void perform(id, action, trigger);
+      (id, action) => {
+        if (action === "dismiss")
+          return removalOutcome((removed) => perform(id, action, removed));
+        return perform(id, action);
       },
-      copy,
-      !loadError,
+      readAbandonPreview,
+      read.kind !== "error",
     ),
   );
-  const pagination =
-    rows.length > 0 && total > 0
-      ? {
-          from: Math.min(route.offset + 1, total),
-          to: Math.min(route.offset + PAGE_SIZE, total),
-          total,
-          onPrevious:
-            route.offset > 0
-              ? () =>
-                  updateRoute({
-                    offset: Math.max(0, route.offset - PAGE_SIZE),
-                  })
-              : undefined,
-          onNext:
-            route.offset + PAGE_SIZE < total
-              ? () => updateRoute({ offset: route.offset + PAGE_SIZE })
-              : undefined,
-        }
-      : undefined;
-
   async function refresh() {
     if (manualRefreshGuard.current) return;
     manualRefreshGuard.current = true;
@@ -731,62 +567,23 @@ function useOperationsModel(): ApplicationOperationsModel {
     locale,
     pipeline,
     rows,
-    status: listStatus,
-    error: loadError,
-    notice: notice ? copy[notice] : undefined,
-    actionError: actionError
-      ? {
-          rowId: actionError.rowId,
-          message: actionErrorText(actionError, copy),
-        }
-      : undefined,
-    headingRef,
-    sortColumn: route.sort,
-    sortDirection: route.direction,
-    onSortChange: (sort, direction) =>
-      updateRoute({ sort, direction, offset: 0 }),
+    read,
+    notice,
+    actionError,
+    pendingAction: pending,
     onRefresh: () => {
       void refresh();
     },
     isRefreshing: manualRefreshing,
-    filters: {
-      query: searchText,
-      onQueryChange: (value) => {
-        setSearchText(value);
-        if (route.offset !== 0) updateRoute({ offset: 0 });
-      },
-      status: route.status,
-      onStatusChange: (value) => {
-        updateRoute({ status: value, offset: 0 });
-      },
-      kind: route.kind,
-      onKindChange: (value) => {
-        updateRoute({ kind: value, offset: 0 });
-      },
-      onResetFilters: () => {
-        setSearchText("");
-        updateRoute({
-          status: defaultOperationsLocation.status,
-          kind: defaultOperationsLocation.kind,
-          offset: 0,
-        });
-      },
+    page: {
+      offset: route.offset,
+      total,
+      canClamp: Boolean(
+        currentData &&
+          read.kind !== "error" &&
+          !pending &&
+          !operationsQuery.isFetching,
+      ),
     },
-    pagination,
-    matchingRecheckAbandon: abandonPreview
-      ? {
-          positions: abandonPreview.positions,
-          busy: abandonBusy,
-          error: abandonError,
-          onConfirm: () => {
-            void confirmAbandon();
-          },
-          onCancel: () => {
-            if (abandonBusy) return;
-            setAbandonPreview(undefined);
-            setAbandonError(undefined);
-          },
-        }
-      : undefined,
   };
 }

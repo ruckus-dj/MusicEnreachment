@@ -3,7 +3,7 @@ import type { CatalogArtist, OriginalRelease } from "../library/catalogData";
 
 export const DEFAULT_MATCHING_PAGE_SIZE = 10;
 
-export type MatchingEditionDetails = {
+type MatchingEditionDetails = {
   disambiguation?: string;
   date?: string;
   country?: string;

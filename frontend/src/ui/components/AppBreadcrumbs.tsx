@@ -1,7 +1,7 @@
 import { Breadcrumb, Breadcrumbs, Link } from "react-aria-components";
 import { AppIcon } from "./AppIcon";
 
-export type AppBreadcrumbItem = {
+type AppBreadcrumbItem = {
   id: string;
   label: string;
   href?: string;

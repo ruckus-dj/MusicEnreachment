@@ -1,4 +1,24 @@
 import { useCallback, useEffect } from "react";
+import { IncomingWorkspaceView } from "../features/incoming/IncomingWorkspaceView";
+import type { IncomingGroupsRoute } from "../features/incoming/incomingGroupsRoute";
+import { LibraryArtistRoute } from "../features/library/LibraryArtistRoute";
+import { LibraryCatalogRoute } from "../features/library/LibraryCatalogRoute";
+import {
+  type LibraryReleaseSelection,
+  LibraryReleaseWorkspaceView,
+  type LibraryReleaseWorkspaceViewProps,
+  useLibraryReleaseSelection,
+} from "../features/library/LibraryReleaseWorkspaceView";
+import { LibrarySelectionWorkspace } from "../features/library/LibrarySelectionWorkspace";
+import type {
+  LibraryPositionAddress,
+  LibraryReleaseAddress,
+} from "../features/library/libraryDetailRoute";
+import { OwnCatalogRoute } from "../features/local-catalog/OwnCatalogRoute";
+import { OperationsScreenView } from "../features/operations/OperationsScreenView";
+import { SettingsScreenView } from "../features/settings/SettingsScreenView";
+import { SetupScreenView } from "../features/setup/SetupScreenView";
+import { SourcesContent } from "../features/sources/SourcesRouteOutlet";
 import type { Locale } from "../i18n/types";
 import {
   ApplicationFrame,
@@ -7,15 +27,8 @@ import {
 } from "../shell/ShellStartupView";
 import { shellApplicationFrameState } from "../shell/shellRoute";
 import { useShellPageEffects } from "../shell/useShellPageEffects";
-import {
-  MeloTroveIncomingContent,
-  type MeloTroveProvider,
-  MeloTroveReleaseContent,
-  type MeloTroveScreens,
-  MeloTroveSetupContent,
-  MeloTroveSourcesContent,
-  useMeloTroveHomeSources,
-} from "./MeloTroveProvider";
+import { useMeloTroveHashLocation } from "./hashLocation";
+import type { MeloTroveModel, MeloTroveProvider } from "./MeloTroveProvider";
 import {
   type MeloTroveRoute,
   meloTrovePaths,
@@ -32,9 +45,10 @@ const sectionLinks = {
 };
 
 export function MeloTroveUI({ provider }: { provider: MeloTroveProvider }) {
-  const { useLocation, useModel, validateLibraryId } = provider;
-  const { hash, navigate } = useLocation();
+  const { useModel, validateLibraryId } = provider;
+  const { hash, navigate } = useMeloTroveHashLocation();
   const route = parseMeloTroveRoute(hash, validateLibraryId);
+  const model = useModel(route);
   const {
     locale,
     themeStore,
@@ -43,8 +57,8 @@ export function MeloTroveUI({ provider }: { provider: MeloTroveProvider }) {
     setupLink,
     incomingCount,
     startup,
-    screens,
-  } = useModel(route);
+    useSetupModel,
+  } = model;
   const setupRequested =
     startup.kind === "ready" && route.kind === "setup" && setupLink;
   const redirect =
@@ -84,11 +98,11 @@ export function MeloTroveUI({ provider }: { provider: MeloTroveProvider }) {
 
   const content =
     startup.kind === "setup" || setupRequested ? (
-      screens.setup()(<MeloTroveSetupContent />)
+      <SetupContent useModel={useSetupModel} />
     ) : startup.kind !== "ready" ? (
       <ShellStartupView locale={locale} state={startup} />
     ) : (
-      !redirect && renderRoute(route, screens, locale, openIncoming)
+      !redirect && renderRoute(route, model, openIncoming)
     );
   return (
     <ApplicationFrame
@@ -106,51 +120,153 @@ export function MeloTroveUI({ provider }: { provider: MeloTroveProvider }) {
         },
       )}
     >
-      {content}
+      <LibrarySelectionWorkspace data={model.librarySelection}>
+        {content}
+      </LibrarySelectionWorkspace>
     </ApplicationFrame>
   );
 }
 
 function renderRoute(
   route: MeloTroveRoute,
-  screens: MeloTroveScreens,
-  locale: Locale,
+  {
+    locale,
+    useHomeSources,
+    useOperationsModel,
+    useOwnCatalogAdapter,
+    useSettingsModel,
+    useSourcesReaders,
+    useIncomingModel,
+    readLibraryRelease,
+    useLibraryArtistModel,
+    useLibraryCatalogModel,
+  }: MeloTroveModel,
   openIncoming: () => void,
 ) {
   switch (route.kind) {
     case "home":
-      return screens.home()(
-        <MeloTroveHomeContent locale={locale} openIncoming={openIncoming} />,
+      return (
+        <MeloTroveHomeContent
+          locale={locale}
+          openIncoming={openIncoming}
+          useHomeSources={useHomeSources}
+        />
       );
     case "setup":
       return null;
     case "incoming":
-      return screens.incoming(route.route)(<MeloTroveIncomingContent />);
+      return (
+        <IncomingContent route={route.route} useModel={useIncomingModel} />
+      );
     case "sources":
-      return screens.sources(route.route)(<MeloTroveSourcesContent />);
-    case "library-release":
-      return screens.libraryRelease(route.address)(<MeloTroveReleaseContent />);
+      return (
+        <SourcesContent route={route.route} useReaders={useSourcesReaders} />
+      );
+    case "library-release": {
+      const read = readLibraryRelease(
+        route.address,
+        route.primaryArtistResolution,
+      );
+      return "model" in read ? (
+        <LibraryReleaseWorkspaceView
+          {...read.model}
+          address={route.address}
+          replacePositionTab={read.replacePositionTab}
+        />
+      ) : (
+        <ReleaseContent
+          key={route.address.releaseId}
+          useModel={read.useModel}
+          address={route.address}
+          replacePositionTab={read.replacePositionTab}
+        />
+      );
+    }
     case "library-artist":
-      return screens.libraryArtist(route.address)("library-artist");
+      return (
+        <LibraryArtistRoute
+          key={route.address.artistId}
+          artistId={route.address.artistId}
+          useModel={useLibraryArtistModel}
+        />
+      );
     case "library-catalog":
-      return screens.libraryCatalog()("library-catalog");
+      return (
+        <LibraryCatalogRoute
+          locale={locale}
+          hash={route.hash}
+          useModel={useLibraryCatalogModel}
+        />
+      );
     case "own-catalog":
-      return screens.ownCatalog()("own-catalog");
+      return (
+        <OwnCatalogRoute locale={locale} useAdapter={useOwnCatalogAdapter} />
+      );
     case "settings":
-      return screens.settings()("settings");
+      return <SettingsContent useModel={useSettingsModel} />;
     case "operations":
-      return screens.operations()("operations");
+      return <OperationsScreenView useModel={useOperationsModel} />;
   }
+}
+
+function SettingsContent({
+  useModel,
+}: {
+  useModel: MeloTroveModel["useSettingsModel"];
+}) {
+  return <SettingsScreenView {...useModel()} />;
+}
+
+function SetupContent({
+  useModel,
+}: {
+  useModel: MeloTroveModel["useSetupModel"];
+}) {
+  const model = useModel();
+  return model ? <SetupScreenView {...model} /> : null;
+}
+
+function IncomingContent({
+  route,
+  useModel,
+}: {
+  route: IncomingGroupsRoute;
+  useModel: MeloTroveModel["useIncomingModel"];
+}) {
+  return <IncomingWorkspaceView {...useModel()} route={route} />;
+}
+
+function ReleaseContent({
+  useModel,
+  address,
+  replacePositionTab,
+}: {
+  useModel: (
+    selection: LibraryReleaseSelection,
+  ) => LibraryReleaseWorkspaceViewProps;
+  address: LibraryReleaseAddress | LibraryPositionAddress;
+  replacePositionTab?: boolean;
+}) {
+  const selection = useLibraryReleaseSelection(address.releaseId);
+  return (
+    <LibraryReleaseWorkspaceView
+      {...useModel(selection)}
+      address={address}
+      replacePositionTab={replacePositionTab}
+    />
+  );
 }
 
 function MeloTroveHomeContent({
   locale,
   openIncoming,
+  useHomeSources,
 }: {
   locale: Locale;
   openIncoming: () => void;
+  useHomeSources: MeloTroveModel["useHomeSources"];
 }) {
-  const sources = useMeloTroveHomeSources();
+  const sources = useHomeSources();
   return (
     <ShellHomeView
       locale={locale}

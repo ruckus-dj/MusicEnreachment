@@ -10,7 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestListDueMatchingLocalRechecksSkipsActiveHandoffsPostgreSQL(t *testing.T) {

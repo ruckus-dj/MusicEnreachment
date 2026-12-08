@@ -52,7 +52,7 @@ export function demoPathInside(root: string, path: string): boolean {
 }
 
 /** Lexical demo-fixture comparison only; this does not resolve symlinks or touch a filesystem. */
-export function demoPathsOverlap(first: string, second: string): boolean {
+function demoPathsOverlap(first: string, second: string): boolean {
   const a = parsePath(first);
   const b = parsePath(second);
   if (!a || !b || a.root !== b.root) return false;

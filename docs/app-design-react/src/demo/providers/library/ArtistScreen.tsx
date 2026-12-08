@@ -1,13 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  ApplicationLibraryArtistBinder,
-  type ApplicationLibraryArtistModel,
-  type ApplicationRouteProviderProps,
-} from "../../../ui/app/ApplicationRouteOutlet";
-import { navigateHash, useHashLocation } from "../../../ui/app/hashLocation";
-import {
-  ArtistMetadataCard,
-  type ArtistMetadataValues,
+import { useMemo, useState } from "react";
+import type {
+  ArtistMetadataCardProps,
+  ArtistMetadataValues,
 } from "../../../ui/features/library/ArtistMetadataCard";
 import type {
   ArtistDeletionAction,
@@ -15,28 +9,22 @@ import type {
   ArtistHeadingModel,
   ArtistMissingGroupModel,
   ArtistReleaseRowModel,
-  ArtistReleasesModel,
+  LibraryArtistPageData,
 } from "../../../ui/features/library/ArtistScreenView";
 import {
   type CatalogueMessage,
   catalogueMessage,
 } from "../../../ui/features/library/catalogueMessages";
-import {
-  type LibraryArtistAddress,
-  libraryArtistAddressHref,
-  libraryPositionHref,
-  parseLibraryArtistAddress,
-} from "../../../ui/features/library/libraryDetailRoute";
+import { libraryPositionHref } from "../../../ui/features/library/libraryDetailRoute";
+import { libraryFilterFor } from "../../../ui/features/library/libraryRouteState";
+import type { LibraryArtistRequest } from "../../../ui/features/library/useLibraryArtistRouteState";
 import { useI18n } from "../demoPreferences";
 import { genreCatalog as demoGenres } from "../genres/catalogue";
-import { ArtistDeletionRequest } from "./ArtistDeletionRequest";
+import { artistDeletionSource } from "./ArtistDeletionRequest";
 import { albumCoverSample } from "./albumCoverSamples";
 import { artistPhotoSample } from "./artistPhotoSamples";
 import { releaseHref } from "./artistReleaseRoute";
-import {
-  availabilityRowClass,
-  type CatalogFilter as CatalogFilterValue,
-} from "./availabilityRows";
+import { availabilityRowClass } from "./availabilityRows";
 import {
   type CatalogArtist,
   catalogData,
@@ -46,54 +34,24 @@ import {
   originalArtistName,
   originalProviders,
   type SourceFiles,
-  trackNumberLabel,
+  trackNumberFacts,
 } from "./catalogData";
 import {
+  artistReleases,
   missingCatalogGroupsForAxes,
   normalizeCatalogSearch,
   releaseMatchesFilterAxes,
 } from "./catalogViewModel";
 import type { DeletionOperation } from "./DeletionRequest";
-import { LibraryMissingEditionDemo } from "./LibraryMissingEditionDemo";
+import { demoMissingEditionSource } from "./LibraryMissingEditionDemo";
 import {
   libraryPositionSourceFacts,
   sourceVariantIds,
 } from "./libraryPositionSourceFacts";
-import { LIBRARY_PAGE_SIZE, libraryRootHref } from "./libraryRoute";
 import {
   demoMusicBrainzEntityId,
   musicBrainzEntityHref,
-  useDemoMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
-
-const libraryHref = libraryRootHref();
-const SEARCH_DEBOUNCE_MS = 250;
-
-function filterForRoute(route: LibraryArtistAddress): CatalogFilterValue {
-  if (route.publication === "published") return "published";
-  if (route.availability === "available") return "available";
-  if (route.availability === "missing") return "missing";
-  return "all";
-}
-
-function routeWithFilter(
-  route: LibraryArtistAddress,
-  filter: CatalogFilterValue,
-): LibraryArtistAddress {
-  return {
-    ...route,
-    publication: filter === "published" ? "published" : "all",
-    availability:
-      filter === "available"
-        ? "available"
-        : filter === "missing"
-          ? "missing"
-          : "all",
-  };
-}
-
-const releaseFields = (release: OriginalRelease) =>
-  release.credits?.some((credit) => credit.artistId) ?? false;
 
 /** Live edition search matches title, release artists/credits and catalogue. */
 function editionMatchesQuery(
@@ -153,195 +111,70 @@ function genreOptions(query: string) {
   return [...exact, ...partial];
 }
 
-export function ArtistScreen({
-  artistId,
-  artists,
-  releases,
-  files,
-  availableSourceIds,
-  selected = new Set(),
-  onSelect,
-  onDeleteArtist,
-  onQueueDeletion,
-  onUpdateArtist,
-  genresLoaded = false,
-  onLoadGenres,
-  children,
-}: {
-  artistId: string;
+type DemoLibraryArtistModelProps = {
   artists: CatalogArtist[];
   releases: OriginalRelease[];
   files: SourceFiles;
   /** Host-resolved source availability, excluding stale inventory. */
   availableSourceIds?: ReadonlySet<string>;
-  selected?: Set<string>;
-  onSelect?: (ids: string[], value: boolean) => void;
   onDeleteArtist?: (artistId: string) => void;
   onQueueDeletion?: (operation: DeletionOperation) => void;
   onUpdateArtist?: (artist: CatalogArtist) => void;
   genresLoaded?: boolean;
   onLoadGenres?: () => void | Promise<void>;
-} & ApplicationRouteProviderProps) {
+  musicBrainzBaseURL: string;
+};
+
+export function useDemoLibraryArtistModel(
+  request: LibraryArtistRequest,
+  {
+    artists,
+    releases,
+    files,
+    availableSourceIds,
+    onDeleteArtist,
+    onQueueDeletion,
+    onUpdateArtist,
+    genresLoaded = false,
+    onLoadGenres,
+    musicBrainzBaseURL,
+  }: DemoLibraryArtistModelProps,
+): LibraryArtistPageData {
+  const { artistId, query, publication, availability, offset, limit } = request;
   const { locale } = useI18n();
-  const musicBrainzBaseURL = useDemoMusicBrainzBaseURL();
+  const deletionModel = artistDeletionSource({
+    locale,
+    artistId,
+    artists,
+    releases,
+    onQueue: onQueueDeletion,
+  });
   const m = (key: CatalogueMessage, values?: Record<string, string | number>) =>
     catalogueMessage(locale, key, values);
-  const hash = useHashLocation();
-  const parsedRoute = parseLibraryArtistAddress(hash);
-  const route: LibraryArtistAddress =
-    parsedRoute?.artistId === artistId
-      ? parsedRoute
-      : {
-          artistId,
-          view: "artists",
-          query: "",
-          publication: "all",
-          availability: "all",
-          offset: 0,
-        };
-  const [searchInput, setSearchInput] = useState(route.query);
-  const pendingSearch = useRef<number | null>(null);
-  const filter = filterForRoute(route);
+  const filter = libraryFilterFor(request);
   const [genreQuery, setGenreQuery] = useState("");
   const [localGenresLoaded, setLocalGenresLoaded] = useState(false);
   const genreSearchResults = useMemo(
     () => genreOptions(genreQuery),
     [genreQuery],
   );
-  useEffect(() => {
-    if (pendingSearch.current !== null) {
-      window.clearTimeout(pendingSearch.current);
-      pendingSearch.current = null;
-    }
-    setSearchInput(route.query);
-  }, [hash, route.query]);
-  useEffect(
-    () => () => {
-      if (pendingSearch.current !== null)
-        window.clearTimeout(pendingSearch.current);
-    },
-    [],
-  );
-  function currentRoute() {
-    const parsed = parseLibraryArtistAddress(window.location.hash);
-    return parsed?.artistId === artistId ? parsed : route;
-  }
-  function changeQuery(value: string) {
-    setSearchInput(value);
-    if (pendingSearch.current !== null)
-      window.clearTimeout(pendingSearch.current);
-    const capturedHash = window.location.hash;
-    pendingSearch.current = window.setTimeout(() => {
-      pendingSearch.current = null;
-      if (window.location.hash !== capturedHash) return;
-      const current = currentRoute();
-      if (current.query === value) return;
-      navigateHash(
-        libraryArtistAddressHref(artistId, {
-          ...current,
-          query: value,
-          offset: 0,
-        }),
-      );
-    }, SEARCH_DEBOUNCE_MS);
-  }
-  function changeFilter(value: CatalogFilterValue) {
-    if (pendingSearch.current !== null) {
-      window.clearTimeout(pendingSearch.current);
-      pendingSearch.current = null;
-    }
-    const current = currentRoute();
-    navigateHash(
-      libraryArtistAddressHref(artistId, {
-        ...routeWithFilter(current, value),
-        query: searchInput,
-        offset: 0,
-      }),
-    );
-  }
-  /** Clears search and both filter axes in one canonical navigation. */
-  function resetFilters() {
-    if (pendingSearch.current !== null) {
-      window.clearTimeout(pendingSearch.current);
-      pendingSearch.current = null;
-    }
-    setSearchInput("");
-    const current = currentRoute();
-    if (
-      current.query === "" &&
-      current.publication === "all" &&
-      current.availability === "all" &&
-      current.offset === 0
-    )
-      return;
-    navigateHash(
-      libraryArtistAddressHref(artistId, {
-        ...current,
-        query: "",
-        publication: "all",
-        availability: "all",
-        offset: 0,
-      }),
-    );
-  }
-  function changePublication(value: LibraryArtistAddress["publication"]) {
-    if (pendingSearch.current !== null) {
-      window.clearTimeout(pendingSearch.current);
-      pendingSearch.current = null;
-    }
-    const current = currentRoute();
-    navigateHash(
-      libraryArtistAddressHref(artistId, {
-        ...current,
-        publication: value,
-        query: searchInput,
-        offset: 0,
-      }),
-    );
-  }
-  function changeAvailability(value: LibraryArtistAddress["availability"]) {
-    if (pendingSearch.current !== null) {
-      window.clearTimeout(pendingSearch.current);
-      pendingSearch.current = null;
-    }
-    const current = currentRoute();
-    navigateHash(
-      libraryArtistAddressHref(artistId, {
-        ...current,
-        availability: value,
-        query: searchInput,
-        offset: 0,
-      }),
-    );
-  }
   const [localArtistUpdates, setLocalArtistUpdates] = useState<
     Record<string, CatalogArtist>
   >({});
   const artist =
     localArtistUpdates[artistId] ??
     artists.find((item) => item.id === artistId);
-  const [absentEdition, setAbsentEdition] = useState<Record<string, string>>(
-    {},
-  );
-  const artistReleases = useMemo(
-    () =>
-      releases.filter(
-        (release) =>
-          release.artistId === artistId ||
-          (releaseFields(release) &&
-            release.credits?.some((credit) => credit.artistId === artistId)),
-      ),
+  const ownedReleases = useMemo(
+    () => artistReleases(releases, artistId),
     [artistId, releases],
   );
-  const tracks = artistReleases.flatMap((release) => release.tracks);
+  const tracks = ownedReleases.flatMap((release) => release.tracks);
   const allReleases = releases;
-  const ids = tracks.map((track) => track.id);
   const hasAudio = (track: OriginalTrack) =>
     Boolean(track.published) ||
     sourceVariantIds(track).some(
       (id) => files[id]?.available && files[id]?.locations?.length,
     );
-  const selectedCount = ids.filter((id) => selected.has(id)).length;
   const providerFor = (release: OriginalRelease) =>
     originalProviders.find((item) => item.id === release.providerId);
   const providerComplete = (release: OriginalRelease) => {
@@ -351,13 +184,10 @@ export function ArtistScreen({
         provider.tracks.length === release.tracks.length,
     );
   };
-  const filterAxes = {
-    publication: route.publication,
-    availability: route.availability,
-  };
-  const visibleEditions = artistReleases.filter(
+  const filterAxes = { publication, availability };
+  const visibleEditions = ownedReleases.filter(
     (release) =>
-      editionMatchesQuery(release, artists, route.query) &&
+      editionMatchesQuery(release, artists, query) &&
       releaseMatchesFilterAxes(release.tracks, filterAxes, hasAudio),
   );
   const missingGroups = catalogData.absentGroups as MissingGroup[];
@@ -376,15 +206,8 @@ export function ArtistScreen({
     artists,
     "",
     filterAxes,
-  ).filter((group) => missingGroupMatchesQuery(group, artists, route.query));
-  if (!artist)
-    return (
-      <ApplicationLibraryArtistBinder
-        model={{ locale, libraryHref, heading: null }}
-      >
-        {children}
-      </ApplicationLibraryArtistBinder>
-    );
+  ).filter((group) => missingGroupMatchesQuery(group, artists, query));
+  if (!artist) return { locale, heading: null };
   const counts = (predicate: (track: OriginalTrack) => boolean) =>
     tracks.filter(predicate).length;
   const selectedGenres = (artist.genres ?? []).flatMap((genre) => {
@@ -463,87 +286,70 @@ export function ArtistScreen({
       demoMusicBrainzEntityId("artist", artist.id),
     ),
     count: {
-      releases: artistReleases.length + unrepresentedMissingGroups.length,
+      releases: ownedReleases.length + unrepresentedMissingGroups.length,
       positions: tracks.length,
       published: counts((track) => Boolean(track.published)),
       missing: unrepresentedMissingGroups.length,
-      local: artistReleases.length,
+      local: ownedReleases.length,
     },
     discographyComplete: artist.discographyComplete,
-    selection: {
-      total: ids.length,
-      selected: selectedCount,
-      onChange: onSelect && ((value) => onSelect(ids, value)),
-    },
   };
-  const deletion: ArtistDeletionAction = onQueueDeletion
-    ? {
-        kind: "actor",
-        node: (
-          <ArtistDeletionRequest
-            artistId={artist.id}
-            artists={artists}
-            releases={releases}
-            onQueue={onQueueDeletion}
-          />
-        ),
-      }
+  const deletion: ArtistDeletionAction = deletionModel
+    ? { kind: "dialog", control: deletionModel }
     : {
         kind: "button",
-        isDisabled: !onDeleteArtist,
-        onPress: onDeleteArtist ? () => onDeleteArtist(artist.id) : undefined,
+        isDisabled: Boolean(onQueueDeletion) || !onDeleteArtist,
+        onPress:
+          !onQueueDeletion && onDeleteArtist
+            ? () => onDeleteArtist(artist.id)
+            : undefined,
       };
-  const metadataCard = (
-    <ArtistMetadataCard
-      key={artist.id}
-      locale={locale}
-      revision={artist.id}
-      values={metadataValues}
-      readOnly={[
-        { id: "id", label: m("artistID"), value: artist.id },
-        ...(
-          (
-            artist as CatalogArtist & {
-              providerLinks?: {
-                providerCode: string;
-                providerKey: string;
-              }[];
-            }
-          ).providerLinks ?? []
-        ).map((link, index) => ({
-          id: `provider-${link.providerCode}-${index}`,
-          label: `ID ${link.providerCode}`,
-          value: link.providerKey,
-        })),
-      ]}
-      genreCaption={
-        artist.genres
-          ?.map((genre) => genre.name)
-          .filter(Boolean)
-          .join(", ") || artist.genre
-      }
-      genreCatalog={{
-        options: genreSearchResults,
-        query: genreQuery,
-        onQueryChange: setGenreQuery,
-        loading: false,
-        catalogError: "",
-        onClearCatalogError: () => undefined,
-        onRetryCatalog: () => undefined,
-        catalogStatusLoading: false,
-        catalogStatusError: "",
-        bundledCatalogReady: genresLoaded || localGenresLoaded,
-        onLoadBundledCatalog: () => {
-          if (onLoadGenres) void onLoadGenres();
-          else setLocalGenresLoaded(true);
-        },
-        settingsHref: "#/settings",
-        onOpenCatalog: () => undefined,
-        onRetryStatus: () => undefined,
-      }}
-      onSave={saveArtist}
-    />
-  );
+  const metadata: Omit<ArtistMetadataCardProps, "locale"> = {
+    revision: artist.id,
+    values: metadataValues,
+    readOnly: [
+      { id: "id", label: m("artistID"), value: artist.id },
+      ...(
+        (
+          artist as CatalogArtist & {
+            providerLinks?: {
+              providerCode: string;
+              providerKey: string;
+            }[];
+          }
+        ).providerLinks ?? []
+      ).map((link, index) => ({
+        id: `provider-${link.providerCode}-${index}`,
+        label: `ID ${link.providerCode}`,
+        value: link.providerKey,
+      })),
+    ],
+    genreCaption:
+      artist.genres
+        ?.map((genre) => genre.name)
+        .filter(Boolean)
+        .join(", ") || artist.genre,
+    genreCatalog: {
+      options: genreSearchResults,
+      query: genreQuery,
+      onQueryChange: setGenreQuery,
+      loading: false,
+      catalogError: "",
+      onClearCatalogError: () => undefined,
+      onRetryCatalog: () => undefined,
+      catalogStatusLoading: false,
+      catalogStatusError: "",
+      bundledCatalogReady: genresLoaded || localGenresLoaded,
+      onLoadBundledCatalog: () => {
+        if (onLoadGenres) void onLoadGenres();
+        else setLocalGenresLoaded(true);
+      },
+      settingsHref: "#/settings",
+      onOpenCatalog: () => undefined,
+      onRetryStatus: () => undefined,
+    },
+    onSave: saveArtist,
+  };
   const editions: (ArtistEditionModel & { providerHref?: string })[] =
     visibleEditions.map((release) => {
       const durationTotal =
@@ -560,15 +366,7 @@ export function ArtistScreen({
       const changes = release.tracks.filter((track) =>
         metadataChanged(release, track, artists),
       ).length;
-      const trackIds = release.tracks.map((track) => track.id);
-      const everySelected = release.tracks.every((track) =>
-        selected.has(track.id),
-      );
-      const someSelected = release.tracks.some((track) =>
-        selected.has(track.id),
-      );
       const ariaLabel = `${release.title} · ${release.year} · ${release.catalog || "—"}`;
-      const selectTracks = (value: boolean) => onSelect?.(trackIds, value);
       return {
         key: release.id,
         title: release.title,
@@ -600,49 +398,35 @@ export function ArtistScreen({
         providerTrackCount:
           complete && provider ? provider.tracks.length : null,
         metadataChangedCount: changes,
-        selection: {
-          isSelected: release.tracks.length > 0 && everySelected,
-          isIndeterminate: someSelected && !everySelected,
-          isDisabled: !release.tracks.length || !onSelect,
-          onChange: selectTracks,
+        positions: {
+          state: "ready",
+          tracks: release.tracks.map((track) => ({
+            id: track.id,
+            positionNumber: trackNumberFacts(release, track),
+            title: track.title,
+            href: libraryPositionHref(release.id, track.id),
+            durationMs: track.duration == null ? null : track.duration * 1000,
+            ...libraryPositionSourceFacts(track, files, availableSourceIds),
+            publication: track.published
+              ? {
+                  state: "published" as const,
+                  container: track.published.container,
+                  codec: track.published.codec,
+                }
+              : { state: "not-published" as const },
+            isNewRecording: !track.recordingId,
+            fileEvidence: track.observedFile ?? undefined,
+            metadataChanged: track.published
+              ? metadataChanged(release, track, artists)
+              : false,
+            filterClass: availabilityRowClass(track, filter, hasAudio),
+            providerHref: musicBrainzEntityHref(
+              musicBrainzBaseURL,
+              "recording",
+              demoMusicBrainzEntityId("recording", track.recordingId),
+            ),
+          })),
         },
-        trackSelection: {
-          isSelected: everySelected,
-          isIndeterminate: someSelected && !everySelected,
-          isDisabled: !onSelect,
-          onChange: selectTracks,
-        },
-        tracks: release.tracks.map((track) => ({
-          id: track.id,
-          numberLabel: trackNumberLabel(release, track),
-          title: track.title,
-          href: libraryPositionHref(release.id, track.id),
-          durationMs: track.duration == null ? null : track.duration * 1000,
-          ...libraryPositionSourceFacts(track, files, availableSourceIds),
-          publication: track.published
-            ? {
-                state: "published" as const,
-                container: track.published.container,
-                codec: track.published.codec,
-              }
-            : { state: "not-published" as const },
-          isNewRecording: !track.recordingId,
-          fileEvidence: track.observedFile ?? undefined,
-          metadataChanged: track.published
-            ? metadataChanged(release, track, artists)
-            : false,
-          filterClass: availabilityRowClass(track, filter, hasAudio),
-          providerHref: musicBrainzEntityHref(
-            musicBrainzBaseURL,
-            "recording",
-            demoMusicBrainzEntityId("recording", track.recordingId),
-          ),
-          selection: {
-            isSelected: selected.has(track.id),
-            isDisabled: !onSelect,
-            onChange: (value: boolean) => onSelect?.([track.id], value),
-          },
-        })),
       };
     });
   const preparedMissingGroups: ArtistMissingGroupModel[] =
@@ -655,21 +439,10 @@ export function ArtistScreen({
         "release-group",
         demoMusicBrainzEntityId("release-group", group.groupId),
       ),
-      chooser: (
-        <LibraryMissingEditionDemo
-          key={group.id}
-          locale={locale}
-          groupTitle={group.title}
-          editions={group.editions}
-          selectedEditionKey={absentEdition[group.id] ?? ""}
-          onSelectEdition={(editionKey) =>
-            setAbsentEdition((value) => ({
-              ...value,
-              [group.id]: editionKey,
-            }))
-          }
-        />
-      ),
+      chooser: {
+        ...demoMissingEditionSource(group.id, group.editions),
+        inline: true,
+      },
     }));
   const releaseRows: ArtistReleaseRowModel[] = [
     ...editions.map((edition) => ({ kind: "edition" as const, edition })),
@@ -689,73 +462,17 @@ export function ArtistScreen({
     if (aKey === bKey) return 0;
     return aKey < bKey ? -1 : 1;
   });
-  const pageRows = releaseRows.slice(
-    route.offset,
-    route.offset + LIBRARY_PAGE_SIZE,
-  );
-  const pagination =
-    releaseRows.length > LIBRARY_PAGE_SIZE || route.offset > 0
-      ? {
-          label: m("releasePages"),
-          status: pageRows.length
-            ? `${route.offset + 1}–${Math.min(route.offset + LIBRARY_PAGE_SIZE, releaseRows.length)} ${m("of")} ${releaseRows.length}`
-            : `0 ${m("of")} ${releaseRows.length}`,
-          previous: {
-            label: m("previous"),
-            disabled: route.offset === 0,
-            href: libraryArtistAddressHref(artistId, {
-              ...route,
-              offset: Math.max(0, route.offset - LIBRARY_PAGE_SIZE),
-            }),
-          },
-          next: {
-            label: m("next"),
-            disabled: route.offset + LIBRARY_PAGE_SIZE >= releaseRows.length,
-            href: libraryArtistAddressHref(artistId, {
-              ...route,
-              offset: route.offset + LIBRARY_PAGE_SIZE,
-            }),
-          },
-        }
-      : null;
-  const hasFilter =
-    route.query !== "" ||
-    route.publication !== "all" ||
-    route.availability !== "all";
-  const releaseState: ArtistReleasesModel =
-    pageRows.length === 0
-      ? {
-          state: "empty",
-          title: m("noReleasesFound"),
-          description: hasFilter
-            ? m("changeFilters")
-            : m("artistHasNoReleases"),
-          pagination,
-        }
-      : { state: "ready", rows: pageRows, pagination };
-  const model: ApplicationLibraryArtistModel = {
+  return {
     locale,
-    libraryHref,
     heading,
     deletion,
-    metadataCard,
-    query: searchInput,
-    filter,
-    onQueryChange: changeQuery,
-    onFilterChange: changeFilter,
-    publication: route.publication,
-    availability: route.availability,
-    onPublicationChange: changePublication,
-    onAvailabilityChange: changeAvailability,
-    onResetFilters: resetFilters,
-    editionsKey: artistId,
-    releases: releaseState,
+    metadata,
+    releases: {
+      state: "ready",
+      rows: releaseRows.slice(offset, offset + limit),
+      total: releaseRows.length,
+    },
   };
-  return (
-    <ApplicationLibraryArtistBinder model={model}>
-      {children}
-    </ApplicationLibraryArtistBinder>
-  );
 }
 
 type MissingGroup = {

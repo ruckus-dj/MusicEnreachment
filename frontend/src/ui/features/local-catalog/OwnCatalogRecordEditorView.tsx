@@ -16,20 +16,20 @@ type FieldInput = ComponentProps<typeof Field>;
 const checkboxClass =
   "react-aria-Checkbox ui-checkbox inline-flex min-h-8 pointer-coarse:min-h-[40px] cursor-pointer items-center gap-[7px] data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--focus)] data-[focus-visible]:outline-offset-2 [&_.checkbox]:grid [&_.checkbox]:size-4 [&_.checkbox]:place-items-center [&_.checkbox]:border [&_.checkbox]:border-[var(--control)] [&_.checkbox]:bg-[var(--surface)] [&_.checkbox]:text-[var(--button-text)] data-[selected]:[&_.checkbox]:border-[var(--accent)] data-[selected]:[&_.checkbox]:bg-[var(--accent)]";
 
-export type OwnCatalogRecordEditorChoice = {
+type OwnCatalogRecordEditorChoice = {
   label: string;
   value: string;
   onChange: (value: string) => void;
   options: readonly { id: string; label: string }[];
 };
 
-export type OwnCatalogRecordEditorAction = {
+type OwnCatalogRecordEditorAction = {
   label: string;
   disabled?: boolean;
   onPress: () => void;
 };
 
-export type OwnCatalogArtistLink = {
+type OwnCatalogArtistLink = {
   id: string;
   name: string;
   provider: string;
@@ -37,7 +37,7 @@ export type OwnCatalogArtistLink = {
   externalNotice?: string;
 };
 
-export type OwnCatalogArtistLinks = {
+type OwnCatalogArtistLinks = {
   legend: string;
   explanation: string;
   artists: readonly OwnCatalogArtistLink[];

@@ -9,7 +9,7 @@ import {
 } from "../../api/generated/client";
 import type { OperationResponse } from "../../api/generated/client.schemas";
 import { SettingsGenreOutlet } from "../../ui/features/settings/SettingsGenreOutlet";
-import { GenreCatalogPanelProvider } from "./GenreCatalogPanel";
+import { useGenreCatalogModel } from "./GenreCatalogPanel";
 
 vi.mock("../../api/generated/client", () => ({
   getGenreCatalog: vi.fn(),
@@ -49,11 +49,7 @@ const terminal: OperationResponse = {
 };
 
 function GenreCatalogPanel() {
-  return (
-    <SettingsGenreOutlet
-      source={{ Component: GenreCatalogPanelProvider, props: {} }}
-    />
-  );
+  return <SettingsGenreOutlet source={{ useModel: useGenreCatalogModel }} />;
 }
 
 describe("GenreCatalogPanel", () => {

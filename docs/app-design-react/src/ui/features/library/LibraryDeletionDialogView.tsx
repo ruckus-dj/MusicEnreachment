@@ -3,7 +3,7 @@ import { useId } from "react";
 import { Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { libraryRowsMessages } from "./libraryRowsMessages";
 
-export type LibraryDeletionDialogViewProps = {
+type LibraryDeletionDialogViewProps = {
   locale: "ru" | "en";
   kind: keyof (typeof dialogTitles)["en"];
   targetLabel: string;

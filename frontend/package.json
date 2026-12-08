@@ -11,7 +11,7 @@
     "format": "biome format --write .",
     "generate": "orval --config orval.config.ts",
     "doctor": "react-doctor . --no-supply-chain --no-score --blocking error",
-    "unused": "knip --production --no-exit-code --no-progress"
+    "unused": "knip --production --no-progress"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.0",

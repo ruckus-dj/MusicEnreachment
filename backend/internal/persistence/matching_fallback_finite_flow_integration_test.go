@@ -15,7 +15,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/jobfixture"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 	"net/http"
 	"net/http/httptest"
@@ -279,7 +280,7 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 	matchingWorker := jobs.NewMatchingEvaluationWorker(fixture.repository,
 		service.NewMatchingEvaluationService(service.NewIncomingGroups(grouping), grouping, cache,
 			persistence.NewIncomingMatchCandidateRepository(fixture.db), registry), operations).WithAcquisition(acquisition)
-	client, listenerPool, err := jobs.PrepareWithWorkers(ctx, testpostgres.URL(t, fixture.db), fixture.db.DB, func(workers *river.Workers) {
+	client, listenerPool, err := jobfixture.PrepareWithWorkers(ctx, testpostgres.URL(t, fixture.db), fixture.db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, providerWorker)
 		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(fetch))
 		river.AddWorker(workers, matchingWorker)
@@ -817,9 +818,6 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 			WHERE provider_source_id=? AND cache_key IN (?,?,?)`, source.ID, stageZeroKey, *stageOneOperation.ProviderCacheKey, *finalOperation.ProviderCacheKey).Scan(ctx, &searchCacheRows); err != nil || searchCacheRows != 0 || searchRequests.Load() != 3 {
 			t.Fatalf("raw search cache rows=%d HTTP searches=%d err=%v", searchCacheRows, searchRequests.Load(), err)
 		}
-		if len(publishUnique) > 4 && publishUnique[4] {
-			assertCanonicalFallbackReviewRefresh(t, ctx, fixture.db, fixture.repository, grouping, cache, registry, source, groups[0].ID, parentID, final.Revision-1, &searchRequests)
-		}
 		return
 	}
 
@@ -1234,34 +1232,6 @@ func testAutomaticFallbackFiniteFlowWithDatabase(t *testing.T, _, _ bool, _ bool
 		// The publication branch is exercised by the continuation test helper below;
 		// don't let the legacy review-only helper silently stand in for a unique proof.
 		assertFallbackUniquePublication(t, ctx, fixture, inserter, parentID, waitRevision, afterPublication)
-	}
-}
-
-func assertPublishedFallbackReviewRefresh(t *testing.T, ctx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, groupID, runID uuid.UUID) {
-	t.Helper()
-	candidates, err := repository.ListFrozenMatchingReviewRefreshCandidates(ctx, uuid.Nil, 10)
-	if err != nil || len(candidates) != 1 || candidates[0].GroupID != groupID || candidates[0].RunID != runID {
-		t.Fatalf("list current review to refresh: %v, err=%v", candidates, err)
-	}
-	var before, after, reconciled int64
-	if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &before); err != nil {
-		t.Fatal(err)
-	}
-	if changed, err := repository.RefreshFrozenMatchingReview(ctx, candidates[0]); changed || err != nil {
-		t.Fatalf("unchanged review refresh: changed=%t err=%v", changed, err)
-	}
-	if err := persistence.NewSettingsRepository(db).Set(ctx, settings.MatchingPairThresholdKey, "0.80"); err != nil {
-		t.Fatal(err)
-	}
-	if changed, err := repository.RefreshFrozenMatchingReview(ctx, candidates[0]); !changed || err != nil {
-		t.Fatalf("threshold drift refresh: changed=%t err=%v", changed, err)
-	}
-	if changed, err := repository.RefreshFrozenMatchingReview(ctx, candidates[0]); changed || err != nil {
-		t.Fatalf("repeat review refresh: changed=%t err=%v", changed, err)
-	}
-	if err := db.NewRaw(`SELECT requested_generation,reconciled_generation FROM incoming_matching_generation WHERE group_id=?`, groupID).
-		Scan(ctx, &after, &reconciled); err != nil || after != before+1 || reconciled != before {
-		t.Fatalf("review refresh generations: before=%d requested=%d reconciled=%d err=%v", before, after, reconciled, err)
 	}
 }
 

@@ -3,9 +3,9 @@ import type { BrowseDirectory } from "../../components/DirectoryPickerView";
 
 type Locale = "en" | "ru";
 
-export type SetupDirectoryFieldKind = "tools" | "output";
+type SetupDirectoryFieldKind = "tools" | "output";
 
-export type SetupDirectoryField = {
+type SetupDirectoryField = {
   kind: SetupDirectoryFieldKind;
   value: string;
   onSelect: (path: string) => void;
@@ -27,7 +27,7 @@ const ids: Record<SetupDirectoryFieldKind, string> = {
   output: "setup-output-directory",
 };
 
-export type SetupDirectoryFieldsViewProps = {
+type SetupDirectoryFieldsViewProps = {
   fields: readonly SetupDirectoryField[];
   locale: Locale;
   browse: BrowseDirectory;
@@ -37,7 +37,7 @@ export type SetupDirectoryFieldsViewProps = {
   resolveInitialPath?: (value: string) => string;
 };
 
-export function SetupDirectoryFieldsView({
+function SetupDirectoryFieldsView({
   fields,
   locale,
   browse,

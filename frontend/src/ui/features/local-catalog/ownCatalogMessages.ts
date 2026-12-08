@@ -51,6 +51,8 @@ const en = {
   releaseArtists: "Release artists",
   recordingArtists: "Recording artists",
   duration: "Duration",
+  explicit: "Explicit content",
+  isrc: "ISRC",
   disambiguation: "Version note / disambiguation",
   releaseGroup: "Release group",
   releaseTitle: "Release title",
@@ -135,6 +137,8 @@ const ru = {
   releaseArtists: "Артисты релиза",
   recordingArtists: "Исполнители композиции",
   duration: "Длительность",
+  explicit: "Ненормативная лексика",
+  isrc: "ISRC",
   disambiguation: "Уточнение версии",
   releaseGroup: "Группа релизов",
   releaseTitle: "Название издания",
@@ -168,7 +172,7 @@ const ru = {
   recordingUsedIn: "Используется в релизах",
 } as const;
 
-export const ownCatalogMessages = { en, ru } as const;
+const ownCatalogMessages = { en, ru } as const;
 
 export type OwnCatalogMessage = keyof typeof en;
 

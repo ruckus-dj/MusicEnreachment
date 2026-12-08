@@ -36,6 +36,32 @@ export interface LibraryPositionAddress extends LibraryReleaseAddress {
   from?: LibraryPositionFrom;
 }
 
+export type LibraryPrimaryArtistResolution = {
+  positionId?: string;
+};
+
+export function libraryReleasePrimaryArtistHref(
+  releaseId: string,
+  positionId?: string,
+) {
+  const params = new URLSearchParams({ resolve: "primary-artist" });
+  if (positionId !== undefined) params.set("position", positionId);
+  return `${libraryReleaseHref(releaseId)}?${params}`;
+}
+
+/** A publication blocker can open its edition with the artist editor selected. */
+export function parseLibraryPrimaryArtistResolution(
+  route: string,
+  validateId?: LibraryIdValidator,
+): LibraryPrimaryArtistResolution | undefined {
+  const params = new URLSearchParams(route.split("?", 2)[1]);
+  if (params.get("resolve") !== "primary-artist") return undefined;
+  const positionId = params.get("position");
+  return positionId && (!validateId || validateId(positionId))
+    ? { positionId }
+    : {};
+}
+
 /** Host-supplied check for a raw, still-encoded path segment. */
 export type LibraryIdValidator = (rawId: string) => boolean;
 

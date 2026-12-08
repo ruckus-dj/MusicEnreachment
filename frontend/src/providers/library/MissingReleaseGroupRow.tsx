@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import {
   useGetLibraryReleaseGroupEditionTracks,
   useListLibraryReleaseGroupEditions,
@@ -6,21 +5,12 @@ import {
 import type {
   LibraryArtistCreditResponse,
   LibraryReleaseGroupEditionResponse,
-  MissingReleaseGroupSummary,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
 import { catalogueMessage } from "../../ui/features/library/catalogueMessages";
-import type {
-  LibraryEditionPagination,
-  LibraryEditionsStatus,
-  LibraryEditionTracks,
-  LibraryEditionTracksStatus,
-  LibraryMissingEditionViewProps,
-} from "../../ui/features/library/LibraryMissingEditionView";
+import type { LibraryMissingEditionSource } from "../../ui/features/library/useLibraryMissingEdition";
 import { isUuid } from "./libraryRoute";
 import { providerReleaseFrontArtworkURL } from "./providerArtwork";
-
-const EDITION_PAGE_SIZE = 50;
 
 function creditNames(credits: LibraryArtistCreditResponse[]) {
   return credits
@@ -66,193 +56,87 @@ function responseError(query: {
   return query.error instanceof Error ? query.error.message : null;
 }
 
-interface EditionSelectionState {
-  groupKey: string;
-  pickerOpen: boolean;
-  editionOffset: number;
-  selectedEdition: LibraryReleaseGroupEditionResponse | null;
-}
-
-function resetEditionSelection(
-  groupKey: string,
-  pickerOpen: boolean,
-): EditionSelectionState {
-  return { groupKey, pickerOpen, editionOffset: 0, selectedEdition: null };
-}
-
-/**
- * Headless MusicBrainz edition projection for one missing release group.
- * Editions load only while the picker is visible; the read-only track list is
- * fetched for the sole known edition on expansion or after an explicit
- * choice among multiple editions. An explicit choice stays visible when
- * the picker closes.
- */
-export function useMissingReleaseGroupEditions(
-  group: MissingReleaseGroupSummary | null,
-  {
-    enabled = true,
-    initialPickerOpen = false,
-  }: { enabled?: boolean; initialPickerOpen?: boolean } = {},
-) {
+const useEditionPage: LibraryMissingEditionSource["useEditionPage"] = ({
+  groupKey,
+  offset,
+  limit,
+  enabled,
+}) => {
   const { locale } = useI18n();
-  const groupKey = group?.provider_key ?? "";
-  const [state, setState] = useState<EditionSelectionState>(() =>
-    resetEditionSelection(groupKey, initialPickerOpen),
-  );
-  const active =
-    state.groupKey === groupKey
-      ? state
-      : resetEditionSelection(groupKey, initialPickerOpen);
-
-  // A different group starts closed over the previous selection. Collapsing and
-  // re-expanding also reaches the empty key, so a later expansion never reuses
-  // an earlier expanded group's preview.
-  useEffect(() => {
-    if (state.groupKey !== groupKey) {
-      setState(resetEditionSelection(groupKey, initialPickerOpen));
-    }
-  }, [groupKey, initialPickerOpen, state.groupKey]);
-
-  function update(patch: Partial<Omit<EditionSelectionState, "groupKey">>) {
-    setState((current) => {
-      const base =
-        current.groupKey === groupKey
-          ? current
-          : resetEditionSelection(groupKey, initialPickerOpen);
-      return { ...base, ...patch, groupKey };
-    });
-  }
-
-  const editionsQuery = useListLibraryReleaseGroupEditions(
+  const query = useListLibraryReleaseGroupEditions(
     groupKey,
-    { limit: EDITION_PAGE_SIZE, offset: active.editionOffset },
-    { query: { enabled: enabled && group !== null && active.pickerOpen } },
+    { limit, offset },
+    { query: { enabled } },
   );
-  const editions =
-    editionsQuery.data?.status === 200 ? editionsQuery.data.data : undefined;
-  const pageEditions = editions?.editions ?? [];
-  const editionsError = responseError(editionsQuery);
-  const soleEdition =
-    editionsError === null && editions?.total === 1 && pageEditions.length === 1
-      ? pageEditions[0]
-      : undefined;
-  const selectedEditionID =
-    (soleEdition
-      ? active.pickerOpen
-        ? soleEdition.provider_key
-        : undefined
-      : active.selectedEdition?.provider_key) ?? "";
-  const tracksQuery = useGetLibraryReleaseGroupEditionTracks(
+  const page = query.data?.status === 200 ? query.data.data : undefined;
+  const error = responseError(query);
+  return {
+    status: query.isLoading
+      ? "loading"
+      : error !== null
+        ? "error"
+        : page?.total === 0
+          ? "empty"
+          : "ready",
+    error,
+    retry: () => void query.refetch(),
+    total: page?.total,
+    editions: (page?.editions ?? []).map((edition) => ({
+      key: edition.provider_key,
+      label: editionLabel(edition, catalogueMessage(locale, "unnamedEdition")),
+      trackCount: edition.track_count,
+      imageSrc: isUuid(edition.provider_key)
+        ? providerReleaseFrontArtworkURL(edition.provider_key)
+        : null,
+    })),
+  };
+};
+
+const useEditionTracks: LibraryMissingEditionSource["useEditionTracks"] = ({
+  groupKey,
+  editionKey,
+}) => {
+  const query = useGetLibraryReleaseGroupEditionTracks(
     groupKey,
-    selectedEditionID,
+    editionKey ?? "",
     {
       query: {
-        enabled: enabled && group !== null && selectedEditionID !== "",
+        enabled: editionKey !== null,
         queryKey: [
           "/api/library/release-groups",
           groupKey,
           "editions",
-          selectedEditionID,
+          editionKey ?? "",
           "tracks",
         ],
       },
     },
   );
-  const editionOptions =
-    !soleEdition &&
-    active.selectedEdition &&
-    !pageEditions.some(
-      (edition) =>
-        edition.provider_key === active.selectedEdition?.provider_key,
-    )
-      ? [active.selectedEdition, ...pageEditions]
-      : pageEditions;
-  const tracksError = responseError(tracksQuery);
-  const trackList =
-    tracksQuery.data?.status === 200 ? tracksQuery.data.data : undefined;
-
-  const editionsStatus: LibraryEditionsStatus = editionsQuery.isLoading
-    ? "loading"
-    : editionsError !== null
-      ? "error"
-      : editions?.total === 0
-        ? "empty"
-        : "ready";
-  const tracksStatus: LibraryEditionTracksStatus = tracksQuery.isLoading
-    ? "loading"
-    : tracksError !== null
-      ? "error"
-      : "ready";
-  const editionChoices = editionOptions.map((edition) => ({
-    key: edition.provider_key,
-    label: editionLabel(edition, catalogueMessage(locale, "unnamedEdition")),
-    trackCount: edition.track_count,
-    imageSrc: isUuid(edition.provider_key)
-      ? providerReleaseFrontArtworkURL(edition.provider_key)
-      : null,
-  }));
-  const tracks: LibraryEditionTracks | null =
-    selectedEditionID && trackList
-      ? {
-          complete: trackList.complete,
-          trackCount: trackList.track_count,
-          tracks: trackList.tracks.map((track) => ({
-            key: `${track.medium}:${track.position}`,
-            title: track.title,
-            positionLabel: `${track.medium}.${track.number}`,
-            recordingTitle: track.recording_title,
-            durationMs: track.duration_ms,
-          })),
-        }
-      : null;
-  const pagination: LibraryEditionPagination | null =
-    editions && (active.editionOffset > 0 || editions.total > EDITION_PAGE_SIZE)
-      ? {
-          page: Math.floor(active.editionOffset / EDITION_PAGE_SIZE) + 1,
-          hasPrevious: active.editionOffset > 0,
-          hasNext: active.editionOffset + EDITION_PAGE_SIZE < editions.total,
-          onPrevious: () =>
-            update({
-              editionOffset: Math.max(
-                0,
-                active.editionOffset - EDITION_PAGE_SIZE,
-              ),
-            }),
-          onNext: () =>
-            update({ editionOffset: active.editionOffset + EDITION_PAGE_SIZE }),
-        }
-      : null;
-  const viewProps: Omit<LibraryMissingEditionViewProps, "locale"> = {
-    pickerVisible: active.pickerOpen,
-    soleEdition: Boolean(soleEdition),
-    editions: editionChoices,
-    editionsStatus,
-    editionsError,
-    onRetryEditions: () => void editionsQuery.refetch(),
-    selectedEditionKey: selectedEditionID,
-    onSelectEdition: (editionKey) =>
-      update({
-        selectedEdition:
-          editionOptions.find(
-            (edition) => edition.provider_key === editionKey,
-          ) ?? null,
-      }),
-    pagination,
-    tracksStatus,
-    tracksError,
-    onRetryTracks: () => void tracksQuery.refetch(),
-    tracks,
-  };
-
+  const trackList = query.data?.status === 200 ? query.data.data : undefined;
+  const error = responseError(query);
   return {
-    locale,
-    title: group?.title || catalogueMessage(locale, "unnamedReleaseGroup"),
-    credits: creditNames(group?.artists ?? []),
-    originalReleaseDate: group?.original_release_date ?? null,
-    pickerOpen: active.pickerOpen,
-    hasSoleEdition: Boolean(soleEdition),
-    togglePicker: () => update({ pickerOpen: !active.pickerOpen }),
-    showEditionView: active.pickerOpen || selectedEditionID !== "",
-    viewProps,
+    status: query.isLoading ? "loading" : error !== null ? "error" : "ready",
+    error,
+    retry: () => void query.refetch(),
+    tracks:
+      editionKey && trackList
+        ? {
+            complete: trackList.complete,
+            trackCount: trackList.track_count,
+            tracks: trackList.tracks.map((track) => ({
+              key: `${track.medium}:${track.position}`,
+              title: track.title,
+              positionLabel: `${track.medium}.${track.number}`,
+              recordingTitle: track.recording_title,
+              durationMs: track.duration_ms,
+            })),
+          }
+        : null,
   };
+};
+
+export function missingReleaseGroupEditionSource(
+  key: string,
+): LibraryMissingEditionSource {
+  return { key, useEditionPage, useEditionTracks };
 }

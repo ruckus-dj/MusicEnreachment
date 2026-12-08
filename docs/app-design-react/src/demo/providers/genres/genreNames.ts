@@ -16,7 +16,7 @@ const genreWordPattern = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu;
  * inferring genre aliases. This is a readable display form, not a canonical
  * genre taxonomy.
  */
-export function normalizeGenreName(raw: string): string {
+function normalizeGenreName(raw: string): string {
   return raw.replace(genreWordPattern, (word) => {
     const acronym = protectedAcronyms.get(word.toLocaleLowerCase("en"));
     if (acronym) return acronym;
@@ -28,7 +28,7 @@ export function normalizeGenreName(raw: string): string {
   });
 }
 
-export type GenreName = {
+type GenreName = {
   id: string;
   name: string;
 };

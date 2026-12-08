@@ -3,9 +3,7 @@ import type { OriginalRelease } from "./catalogData";
 import type { AbsentCatalogGroup } from "./catalogViewModel";
 import {
   combineLibraryAlbumEntries,
-  libraryPageCount,
-  libraryPageSlice,
-  splitLibraryAlbumEntries,
+  libraryOffsetSlice,
 } from "./libraryCatalogPage";
 
 it("pages a filtered result at 50 items without shifting boundaries", () => {
@@ -16,14 +14,11 @@ it("pages a filtered result at 50 items without shifting boundaries", () => {
     (_, index) => `id-${index}`,
   ).filter((_, index) => index % 2 === 0);
   expect(filtered).toHaveLength(65);
-  expect(libraryPageCount(filtered.length)).toBe(2);
-  expect(libraryPageSlice(filtered, 1)).toEqual(filtered.slice(0, 50));
-  expect(libraryPageSlice(filtered, 2)).toEqual(filtered.slice(50));
-  expect(libraryPageSlice(filtered, 2)).not.toContain(filtered[0]);
-  expect(libraryPageSlice(filtered, 3)).toEqual([]);
-  expect(libraryPageSlice(filtered, 0)).toEqual(filtered.slice(0, 50));
-  expect(libraryPageCount(0)).toBe(1);
-  expect(libraryPageCount(100)).toBe(2);
+  expect(libraryOffsetSlice(filtered, 0)).toEqual(filtered.slice(0, 50));
+  expect(libraryOffsetSlice(filtered, 50)).toEqual(filtered.slice(50));
+  expect(libraryOffsetSlice(filtered, 100)).toEqual([]);
+  expect(libraryOffsetSlice(filtered, -1)).toEqual(filtered.slice(0, 50));
+  expect(libraryOffsetSlice(filtered, 7)).toEqual(filtered.slice(7, 57));
 });
 
 const release = (index: number): OriginalRelease => ({
@@ -52,15 +47,11 @@ it("applies one page boundary after combining releases and missing groups", () =
   const entries = combineLibraryAlbumEntries(releases, groups);
   expect(entries).toHaveLength(65);
 
-  const first = splitLibraryAlbumEntries(libraryPageSlice(entries, 1));
-  expect(first.releases).toHaveLength(50);
-  expect(first.missingGroups).toEqual([]);
-
-  const second = splitLibraryAlbumEntries(libraryPageSlice(entries, 2));
-  expect(second.releases.map(({ id }) => id)).toEqual(
-    releases.slice(50).map(({ id }) => id),
+  expect(libraryOffsetSlice(entries, 0)).toEqual(
+    releases.slice(0, 50).map((release) => ({ kind: "release", release })),
   );
-  expect(second.missingGroups.map(({ id }) => id)).toEqual(
-    groups.map(({ id }) => id),
-  );
+  expect(libraryOffsetSlice(entries, 50)).toEqual([
+    ...releases.slice(50).map((release) => ({ kind: "release", release })),
+    ...groups.map((group) => ({ kind: "missing", group })),
+  ]);
 });

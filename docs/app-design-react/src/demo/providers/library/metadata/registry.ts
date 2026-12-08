@@ -1,26 +1,25 @@
+import { navidromeFields } from "../../../../ui/features/library/libraryTagComparisonFields";
+import type { Locale } from "../../../../ui/i18n/types";
 import {
   type MetadataMessageKey,
-  metadataFieldMessageKey,
   metadataMessage,
   metadataMessageKeyFor,
-} from "../../../../ui/features/library/metadata/metadataFieldMessages";
-import type { Locale } from "../../../../ui/i18n/types";
+} from "./metadataFieldMessages";
 
-export type {
-  MetadataField,
-  MetadataKind,
-  MetadataScope,
-} from "../../../../ui/features/library/libraryTagComparisonFields";
-export {
-  fieldByKey,
-  fieldsForScope,
-  navidromeFields,
-} from "../../../../ui/features/library/libraryTagComparisonFields";
+export { libraryTagComparisonFieldLabel as metadataFieldLabel } from "../../../../ui/features/library/libraryTagComparisonFields";
+export { navidromeFields };
 
-/** Registry labels are presentation only; stable field keys and tag identities never vary by locale. */
-export function metadataFieldLabel(key: string, locale: Locale): string {
-  const messageKey = metadataFieldMessageKey(key);
-  return messageKey ? metadataMessage(locale, messageKey) : key;
+export type MetadataField = (typeof navidromeFields)[number];
+export type MetadataScope = MetadataField["scope"];
+
+const byKey = new Map(navidromeFields.map((field) => [field.key, field]));
+
+export function fieldsForScope(scope: MetadataScope): MetadataField[] {
+  return navidromeFields.filter((field) => field.scope === scope);
+}
+
+export function fieldByKey(key: string): MetadataField | undefined {
+  return byKey.get(key);
 }
 
 const groupMessageKeys = {

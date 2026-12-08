@@ -8,8 +8,7 @@ export interface PublicationPreviewSourceChoice {
 }
 
 /** One source audio stream offered for publication. */
-export interface PublicationPreviewSource
-  extends PublicationPreviewSourceChoice {
+interface PublicationPreviewSource extends PublicationPreviewSourceChoice {
   audio_stream_count: number;
   channels?: number;
   codec: string;
@@ -20,20 +19,20 @@ export interface PublicationPreviewSource
   unsupported_audio_stream_count: number;
 }
 
-export type PublicationPreviewWorkflow =
+type PublicationPreviewWorkflow =
   | "first"
   | "comparison"
   | "matching_receipt"
   | "retained_same_path";
 
-export interface PublicationPreviewTransform {
+interface PublicationPreviewTransform {
   action: string;
   bitrate: number;
   extension: string;
   output_container: string;
 }
 
-export interface PublicationPreviewTagDifference {
+interface PublicationPreviewTagDifference {
   current?: readonly string[] | null;
   current_present: boolean;
   desired?: readonly string[] | null;
@@ -41,11 +40,11 @@ export interface PublicationPreviewTagDifference {
   key: string;
 }
 
-export interface PublicationPreviewAudioEvidence {
+interface PublicationPreviewAudioEvidence {
   source_authority_status: string;
 }
 
-export interface PublicationPreviewCurrentComparison {
+interface PublicationPreviewCurrentComparison {
   audio_evidence?: PublicationPreviewAudioEvidence;
   audio_status: string;
   cover_status: string;
@@ -57,12 +56,12 @@ export interface PublicationPreviewCurrentComparison {
   tag_differences?: readonly PublicationPreviewTagDifference[] | null;
 }
 
-export interface PublicationPreviewCoverFacts {
+interface PublicationPreviewCoverFacts {
   mime: string;
   size: number;
 }
 
-export interface PublicationPreviewCoverPlan {
+interface PublicationPreviewCoverPlan {
   authority_mode: string;
   authority_revision: number;
   derivation: string;
@@ -71,7 +70,7 @@ export interface PublicationPreviewCoverPlan {
   original?: PublicationPreviewCoverFacts;
 }
 
-export interface PublicationPreviewLyricsPlan {
+interface PublicationPreviewLyricsPlan {
   current_comparison_available: boolean;
   current_lyrics?: readonly string[] | null;
   current_lyrics_fields: Readonly<Record<string, readonly string[] | null>>;
@@ -83,13 +82,13 @@ export interface PublicationPreviewLyricsPlan {
   warning_code?: string;
 }
 
-export interface PublicationPreviewConfirmationCapability {
+interface PublicationPreviewConfirmationCapability {
   reason_codes?: readonly string[] | null;
   status: string;
 }
 
 /** Publication plan described by the details view; it embeds no host record. */
-export interface PublicationPreviewPlan {
+interface PublicationPreviewPlan {
   blockers?: readonly string[] | null;
   confirmation_capability?: PublicationPreviewConfirmationCapability;
   cover_plan?: PublicationPreviewCoverPlan;
@@ -130,7 +129,7 @@ export interface PublicationPreviewDetailsState {
   inspection: PublicationPreviewInspection;
 }
 
-export interface PublicationPreviewDetailsViewProps {
+interface PublicationPreviewDetailsViewProps {
   locale: "en" | "ru";
   state: PublicationPreviewDetailsState;
   /** Unique radio-group name owned by the host. */

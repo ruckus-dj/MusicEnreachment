@@ -1,18 +1,21 @@
 import type { ComponentProps } from "react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { GenrePicker as LibraryGenrePicker } from "../../../../ui/features/library/GenrePicker";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  GenrePickerCatalog,
+  GenrePicker as LibraryGenrePicker,
+} from "../../../../ui/features/library/GenrePicker";
 import {
   type GenreMessages,
   genreMessages,
 } from "../../../../ui/features/library/genreMessages";
-import { metadataMessage } from "../../../../ui/features/library/metadata/metadataFieldMessages";
 import { useI18n } from "../../demoPreferences";
 import { genreCatalog, resolveCatalogGenreName } from "../../genres/catalogue";
+import { metadataMessage } from "./metadataFieldMessages";
 
 export type GenreReference = { id?: string; name: string };
-export type GenreOption = { id: string; name: string };
+type GenreOption = { id: string; name: string };
 
-export type GenrePickerProps = {
+type GenrePickerProps = {
   value: GenreReference[];
   onChange: (next: GenreReference[]) => void;
   readOnly?: boolean;
@@ -34,6 +37,46 @@ const manualGenreId = (name: string) =>
 
 const isManualGenreId = (id: string) => id.startsWith(manualGenrePrefix);
 
+export function demoGenreSelection(
+  value: readonly GenreReference[],
+  options: readonly GenreOption[] = genreCatalog,
+) {
+  const catalog = new Map(options.map((item) => [item.id, item]));
+  const originalById = new Map<string, GenreReference>();
+  const display = value.map((item) => {
+    const id =
+      item.id ??
+      options.find(
+        (option) =>
+          resolveCatalogGenreName(option) === resolveCatalogGenreName(item),
+      )?.id ??
+      manualGenreId(item.name);
+    if (!originalById.has(id)) originalById.set(id, item);
+    const name = resolveCatalogGenreName(catalog.get(id) ?? item);
+    // The prototype makes no claim about a real provider origin.
+    return { id, source_name: name, name };
+  });
+  return {
+    display,
+    resolve(next: LibraryGenrePickerProps["value"]): GenreReference[] {
+      return next.map((item) => {
+        const original = originalById.get(item.id);
+        if (original) return original;
+        const catalogEntry = catalog.get(item.id);
+        if (catalogEntry)
+          return {
+            id: catalogEntry.id,
+            name: resolveCatalogGenreName(catalogEntry),
+          };
+        // Never persist a display-only synthetic identity.
+        return isManualGenreId(item.id)
+          ? { name: resolveCatalogGenreName(item) }
+          : { id: item.id, name: resolveCatalogGenreName(item) };
+      });
+    },
+  };
+}
+
 /**
  * Demo genre-picker adapter. It owns the fixture catalog, name resolution,
  * search ranking, selection retention and load state, then supplies the props
@@ -52,6 +95,60 @@ export function useGenrePickerDemoProvider({
   lifetime = "picker",
 }: GenrePickerProps): LibraryGenrePickerProps {
   const { locale } = useI18n();
+  const selection = useMemo(
+    () => demoGenreSelection(value, options),
+    [value, options],
+  );
+  const catalog = useDemoGenrePickerCatalog({
+    loaded,
+    onLoad,
+    options,
+    lifetime,
+  });
+  // Keep the prototype copy while the shared picker owns presentation.
+  const copy: GenreMessages = {
+    ...genreMessages[locale],
+    emptyDisplay: displayValue || "—",
+    available: metadataMessage(locale, "genre.available"),
+    catalogEmpty: metadataMessage(locale, "genre.empty"),
+    catalogError: "",
+    catalogLoading: metadataMessage(locale, "state.loading"),
+    catalogUnloaded: metadataMessage(locale, "genre.notLoaded"),
+    choose: metadataMessage(locale, "genre.choose"),
+    chooseDialog: metadataMessage(locale, "genre.chooseDialog"),
+    done: metadataMessage(locale, "action.done"),
+    loadBundledCatalog: metadataMessage(locale, "action.loadCatalog"),
+    loading: metadataMessage(locale, "state.loading"),
+    more: metadataMessage(locale, "genre.more"),
+    noMatches: metadataMessage(locale, "genre.noMatches"),
+    openSettings: metadataMessage(locale, "action.settings"),
+    remove: metadataMessage(locale, "action.remove"),
+    retry: metadataMessage(locale, "action.retry"),
+    search: metadataMessage(locale, "genre.search"),
+    searchPlaceholder: metadataMessage(locale, "genre.searchPlaceholder"),
+    selected: metadataMessage(locale, "genre.selected"),
+  };
+  return {
+    ...catalog,
+    value: selection.display,
+    onChange: (next) => onChange(selection.resolve(next)),
+    editing: !readOnly,
+    label: label ?? metadataMessage(locale, "genre.label"),
+    copy,
+    disabled: readOnly,
+  };
+}
+
+export function useDemoGenrePickerCatalog({
+  loaded,
+  onLoad,
+  options = genreCatalog,
+  lifetime = "picker",
+}: Pick<
+  GenrePickerProps,
+  "loaded" | "onLoad" | "options" | "lifetime"
+>): GenrePickerCatalog {
+  const { locale } = useI18n();
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -64,48 +161,6 @@ export function useGenrePickerDemoProvider({
       loadGeneration.current++;
     };
   }, [lifetime]);
-
-  const catalog = useMemo(
-    () => new Map(options.map((item) => [item.id, item])),
-    [options],
-  );
-  const catalogId = useCallback(
-    (item: GenreReference): string | undefined =>
-      item.id ??
-      options.find(
-        (option) =>
-          resolveCatalogGenreName(option) === resolveCatalogGenreName(item),
-      )?.id,
-    [options],
-  );
-  const catalogGenreId = useCallback(
-    (item: GenreReference): string =>
-      item.id ?? catalogId(item) ?? manualGenreId(item.name),
-    [catalogId],
-  );
-  const pickerValue = useMemo(
-    () =>
-      value.map((item) => {
-        const id = catalogGenreId(item);
-        const catalogEntry = catalog.get(id);
-        const name = catalogEntry
-          ? resolveCatalogGenreName(catalogEntry)
-          : resolveCatalogGenreName(item);
-        // The shared picker shows its source name as secondary text. Demo
-        // entries use the same resolved name so the prototype makes no claim
-        // about a real provider origin.
-        return { id, source_name: name, name };
-      }),
-    [catalog, catalogGenreId, value],
-  );
-  const originalById = useMemo(() => {
-    const entries = new Map<string, GenreReference>();
-    for (const item of value) {
-      const id = catalogGenreId(item);
-      if (!entries.has(id)) entries.set(id, item);
-    }
-    return entries;
-  }, [catalogGenreId, value]);
 
   const search = query.trim().toLocaleLowerCase("en");
   const filtered = useMemo(() => {
@@ -129,29 +184,6 @@ export function useGenrePickerDemoProvider({
     [filtered],
   );
 
-  const changeSelection = useCallback(
-    (next: LibraryGenrePickerProps["value"]) => {
-      onChange(
-        next.map((item) => {
-          const original = originalById.get(item.id);
-          if (original) return original;
-          const catalogEntry = catalog.get(item.id);
-          if (catalogEntry) {
-            return {
-              id: catalogEntry.id,
-              name: resolveCatalogGenreName(catalogEntry),
-            };
-          }
-          // Never persist a display-only synthetic identity.
-          return isManualGenreId(item.id)
-            ? { name: resolveCatalogGenreName(item) }
-            : { id: item.id, name: resolveCatalogGenreName(item) };
-        }),
-      );
-    },
-    [catalog, onChange, originalById],
-  );
-
   const load = async () => {
     if (!onLoad || loading) return;
     const generation = loadGeneration.current;
@@ -166,39 +198,7 @@ export function useGenrePickerDemoProvider({
     }
   };
 
-  // Keep the prototype copy while the shared picker owns presentation. The
-  // metadata namespace has no wording for provider refresh states, so those
-  // remain the shared picker's fallback copy.
-  const copy: GenreMessages = {
-    ...genreMessages[locale],
-    emptyDisplay: displayValue || "—",
-    available: metadataMessage(locale, "genre.available"),
-    catalogEmpty: metadataMessage(locale, "genre.empty"),
-    catalogError: "",
-    catalogLoading: metadataMessage(locale, "state.loading"),
-    catalogUnloaded: metadataMessage(locale, "genre.notLoaded"),
-    choose: metadataMessage(locale, "genre.choose"),
-    chooseDialog: metadataMessage(locale, "genre.chooseDialog"),
-    done: metadataMessage(locale, "action.done"),
-    loadBundledCatalog: metadataMessage(locale, "action.loadCatalog"),
-    loading: metadataMessage(locale, "state.loading"),
-    more: metadataMessage(locale, "genre.more"),
-    noMatches: metadataMessage(locale, "genre.noMatches"),
-    openSettings: metadataMessage(locale, "action.settings"),
-    remove: metadataMessage(locale, "action.remove"),
-    retry: metadataMessage(locale, "action.retry"),
-    search: metadataMessage(locale, "genre.search"),
-    searchPlaceholder: metadataMessage(locale, "genre.searchPlaceholder"),
-    selected: metadataMessage(locale, "genre.selected"),
-  };
-
   return {
-    value: pickerValue,
-    onChange: changeSelection,
-    editing: !readOnly,
-    label: label ?? metadataMessage(locale, "genre.label"),
-    copy,
-    disabled: readOnly,
     options: pickerOptions,
     query,
     onQueryChange: setQuery,

@@ -3,13 +3,14 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { LocalProviderItem } from "../../api/generated/client.schemas";
-import { I18nProvider } from "../../app/i18n/host";
+import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 
 const api = vi.hoisted(() => ({
@@ -24,6 +25,7 @@ const api = vi.hoisted(() => ({
   readLocalProviderRelease: vi.fn(),
   searchGenreCatalog: vi.fn(),
   startIncomingGroupManualPickerSearch: vi.fn(),
+  updateLocalProviderArtist: vi.fn(),
 }));
 
 vi.mock("../../api/generated/client", async (importOriginal) => ({
@@ -31,15 +33,15 @@ vi.mock("../../api/generated/client", async (importOriginal) => ({
   ...api,
 }));
 
-import { ApplicationRouteOutlet } from "../../ui/app/ApplicationRouteOutlet";
-import { ProductionOwnCatalogBinder } from "./OwnCatalogScreen";
+import { OwnCatalogRoute } from "../../ui/features/local-catalog/OwnCatalogRoute";
+import { useProductionOwnCatalogAdapter } from "./OwnCatalogScreen";
 
 function OwnCatalogScreen() {
+  const { locale } = useI18n();
   return (
-    <ApplicationRouteOutlet
-      route="own-catalog"
-      provider={ProductionOwnCatalogBinder}
-      providerProps={{}}
+    <OwnCatalogRoute
+      locale={locale}
+      useAdapter={useProductionOwnCatalogAdapter}
     />
   );
 }
@@ -300,6 +302,25 @@ it("loads the first Local-only page and keeps independent count badges in access
   expect(screen.queryByText(UNIQUE_TITLE)).toBeNull();
 });
 
+it("localizes a list failure without a server message and retries the Local page", async () => {
+  api.listLocalProviderReleases.mockRejectedValueOnce(null);
+  render(
+    <I18nProvider>
+      <OwnCatalogScreen />
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Could not load the own catalog records.",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Local Release 1")).toBeInTheDocument();
+  expect(releaseParams()).toEqual([
+    { provider: "local", limit: PAGE_SIZE, offset: 0 },
+    { provider: "local", limit: PAGE_SIZE, offset: 0 },
+  ]);
+});
+
 it("pages, filters the whole Local list from offset zero, and restores filter and page after record details", async () => {
   render(
     <I18nProvider>
@@ -445,7 +466,11 @@ it("opens a direct detail link and only edits a successfully loaded record", asy
   expect(
     screen.queryByRole("button", { name: "Edit" }),
   ).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("Loading records…");
   completeDetail?.();
+  expect(await screen.findByText("Exact release group")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Tracklist" })).toBeVisible();
+  expect(screen.getByText(`Detail Track ${DETAIL_POSITION}`)).toBeVisible();
   fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
   expect(field(/^release title$/i)).toHaveValue("Exact release group");
   expect(screen.getByText(`Detail Track ${DETAIL_POSITION}`)).toBeVisible();
@@ -576,4 +601,111 @@ it("creates a Local artist with a catalog genre from the explicit create action"
     "role",
     "status",
   );
+});
+
+it("keeps all-provider lookups separate from Local browsing and retains learned artist credits", async () => {
+  const externalArtist = {
+    ...artists[0],
+    provider_code: "musicbrainz",
+    name: "Saved External Artist",
+  };
+  const externalRecording = { ...recordings[0], provider_code: "musicbrainz" };
+  api.listLocalProviderArtists.mockResolvedValueOnce(page([externalArtist]));
+  api.listLocalProviderRecordings.mockResolvedValueOnce(
+    page([externalRecording]),
+  );
+  api.listLocalProviderArtists.mockResolvedValueOnce(
+    page([artists[1], externalArtist]),
+  );
+  const { result } = renderHook(useProductionOwnCatalogAdapter);
+  const draft = result.current.prepareCreate({ type: "releases" });
+  if (draft.kind !== "releases") throw new Error("Missing release draft");
+  const { signal } = new AbortController();
+  await act(async () => {
+    expect(await result.current.findArtists("External", signal)).toEqual([
+      expect.objectContaining({
+        id: externalArtist.id,
+        provider: "MusicBrainz",
+      }),
+    ]);
+  });
+  expect(result.current.artists).toEqual([
+    expect.objectContaining({
+      id: externalArtist.id,
+      name: externalArtist.name,
+    }),
+  ]);
+  expect(await result.current.findRecordings("Recording", signal)).toEqual([
+    expect.objectContaining({
+      id: externalRecording.id,
+      provider: "MusicBrainz",
+    }),
+  ]);
+  expect(
+    await result.current.list(
+      { type: "artists", query: "", limit: 50, offset: 0 },
+      signal,
+    ),
+  ).toMatchObject({ rows: [expect.objectContaining({ id: artists[1].id })] });
+  expect(api.listLocalProviderArtists).toHaveBeenNthCalledWith(
+    1,
+    { provider: "all", q: "External", limit: 25 },
+    { cache: "no-store", signal },
+  );
+  expect(api.listLocalProviderRecordings).toHaveBeenCalledWith(
+    { provider: "all", q: "Recording", limit: 25 },
+    { cache: "no-store", signal },
+  );
+  const saved = await draft.save({
+    title: "Known credit release",
+    release_group_title: "Known credit release",
+    artistIds: [externalArtist.id],
+    genres: [],
+    tracks: [],
+  });
+  expect(saved).toEqual({ id: releaseId(RELEASE_TOTAL + 1) });
+  expect(api.createLocalProviderRelease).toHaveBeenCalledWith(
+    expect.objectContaining({
+      credits: [
+        {
+          artist_id: externalArtist.id,
+          credit_name: externalArtist.name,
+          join_phrase: "",
+        },
+      ],
+    }),
+  );
+  expect(window.location.hash).toBe("#/own-catalog");
+});
+
+it("surfaces an update conflict and returns the authoritative accepted snapshot after retry", async () => {
+  const original = artists[0];
+  const saved = { ...original, name: "Server-authoritative artist" };
+  api.updateLocalProviderArtist
+    .mockResolvedValueOnce({ status: 409, data: {} })
+    .mockResolvedValueOnce({ status: 200, data: saved });
+  const { result } = renderHook(useProductionOwnCatalogAdapter);
+  const record = await result.current.read(
+    { type: "artists", id: original.id },
+    new AbortController().signal,
+  );
+  const draft = record?.prepareEdit?.();
+  if (draft?.kind !== "artists" || !draft.initialValues)
+    throw new Error("Missing artist draft");
+  const values = { ...draft.initialValues, name: "Edited artist" };
+
+  await expect(draft.save(values)).rejects.toThrow("catalog write rejected");
+  await act(async () => {
+    expect(await draft.save(values)).toMatchObject({
+      id: original.id,
+      detail: { title: saved.name, prepareEdit: expect.any(Function) },
+    });
+  });
+  expect(api.updateLocalProviderArtist).toHaveBeenCalledTimes(2);
+  expect(api.updateLocalProviderArtist).toHaveBeenLastCalledWith(
+    original.id,
+    expect.objectContaining({ name: values.name }),
+  );
+  expect(api.readLocalProviderArtist).toHaveBeenCalledTimes(1);
+  expect(window.location.hash).toBe("#/own-catalog");
 });

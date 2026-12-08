@@ -8,8 +8,6 @@ export type SourcesRoute =
   | { view: "detail"; id: string }
   | { view: "location"; id: string; locationId: string };
 
-export const sourcesListRoute: SourcesRoute = { view: "list" };
-
 export const sourcesHref = "#/sources";
 
 export const sourceDetailHref = (id: string) =>
@@ -20,7 +18,7 @@ export const sourceLocationHref = (id: string, locationId: string) =>
 
 export function parseSourcesRoute(hash: string): SourcesRoute | undefined {
   const path = hash.startsWith("#") ? hash.slice(1) : hash;
-  if (path === "/sources") return sourcesListRoute;
+  if (path === "/sources") return { view: "list" };
   const match = /^\/sources\/([^/]+)(?:\/locations\/([^/]+))?$/.exec(path);
   if (!match) return undefined;
   try {

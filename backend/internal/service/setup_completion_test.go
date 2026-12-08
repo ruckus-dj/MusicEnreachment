@@ -1,13 +1,9 @@
 package service_test
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,11 +16,11 @@ import (
 
 const setupCompletionArtistID = "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
 
-func mockCompletionFixture(t *testing.T, endpoint string, clock func() time.Time) (*service.SetupService, *settings.Registry, *mockSettingsStore) {
+func mockCompletionFixture(t *testing.T, endpoint string) (*service.SetupService, *settings.Registry, *mockSettingsStore) {
 	t.Helper()
 	ctx := t.Context()
 	store := newMockStore()
-	registry := settings.NewRegistryWithClock(store, clock)
+	registry := settings.New(store, nil)
 	platform, err := registry.InitializePlatform(ctx, settings.Platform{GOOS: "linux", GOARCH: "amd64"})
 	if err != nil {
 		t.Fatal(err)
@@ -73,12 +69,12 @@ func TestCompleteHTTPRequiresCurrentMusicBrainzResponse(t *testing.T) {
 				}
 			}))
 			defer upstream.Close()
-			setup, registry, store := mockCompletionFixture(t, upstream.URL, time.Now)
+			setup, registry, store := mockCompletionFixture(t, upstream.URL)
 			config, err := registry.GetMusicBrainzConfig(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
-			handler := api.HandlerWithSetup(setup)
+			handler := api.HandlerWithDependencies(api.Dependencies{Setup: setup})
 			recorder := httptest.NewRecorder()
 			body := `{"configuration_identity":"` + config.Identity + `"}`
 			request := httptest.NewRequest(http.MethodPost, "/setup/complete", strings.NewReader(body))
@@ -110,9 +106,7 @@ func TestCompletePreservesOriginalTimestamp(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	first := time.Date(2026, 9, 28, 12, 0, 0, 123, time.UTC)
-	now := first
-	setup, registry, store := mockCompletionFixture(t, upstream.URL, func() time.Time { return now })
+	setup, registry, store := mockCompletionFixture(t, upstream.URL)
 	config, err := registry.GetMusicBrainzConfig(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -120,113 +114,18 @@ func TestCompletePreservesOriginalTimestamp(t *testing.T) {
 	if err := setup.Complete(t.Context(), config.Identity); err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(time.Hour)
+	first, exists, err := store.Get(t.Context(), settings.SetupCompletedAtKey)
+	if err != nil || !exists {
+		t.Fatalf("first completion did not write a timestamp: exists=%v, err=%v", exists, err)
+	}
+	if timestamp, err := time.Parse(time.RFC3339Nano, first); err != nil || timestamp.IsZero() {
+		t.Fatalf("invalid first completion timestamp %q: %v", first, err)
+	}
 	if err := setup.Complete(t.Context(), config.Identity); err != nil {
 		t.Fatal(err)
 	}
 	value, exists, err := store.Get(t.Context(), settings.SetupCompletedAtKey)
-	if err != nil || !exists || value != first.Format(time.RFC3339Nano) {
-		t.Fatalf("original timestamp replaced: value=%q, exists=%v, err=%v", value, exists, err)
-	}
-}
-
-func TestOutputProbeSerializesConcurrentSetupOperations(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if _, err := w.Write([]byte(`{"id":"` + setupCompletionArtistID + `"}`)); err != nil {
-			t.Error(err)
-		}
-	}))
-	defer server.Close()
-	setup, registry, _ := mockCompletionFixture(t, server.URL, time.Now)
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	output, _, err := registry.GetOutputDirectory(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, area := range []string{"analysis", "publication", "checks", "media"} {
-		if err := os.MkdirAll(filepath.Join(output, area), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	entered, release := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
-	releaseProbe := func() { releaseOnce.Do(func() { close(release) }) }
-	defer releaseProbe()
-	var pause sync.Once
-	registered := make(chan string, 4)
-	restoreRegistration := settings.SetProbeDirectoryRegistrationHook(func(path string) {
-		if path == output {
-			registered <- path
-		}
-	})
-	defer restoreRegistration()
-	restore := settings.SetProbeFilesystemSemanticsHook(func() {
-		pause.Do(func() { close(entered); <-release })
-	})
-	defer restore()
-	stateDone := make(chan error, 1)
-	go func() { _, err := setup.State(ctx); stateDone <- err }()
-	select {
-	case <-registered:
-	case <-ctx.Done():
-		t.Fatal("state did not register for the output guard")
-	}
-	select {
-	case <-entered:
-	case <-ctx.Done():
-		t.Fatal("state did not reach the filesystem probe seam")
-	}
-	entries, err := os.ReadDir(output)
-	if err != nil || len(entries) != 5 {
-		t.Fatalf("semantics probe entries are not present while paused: %v, %v", entries, err)
-	}
-	completeDone := make(chan error, 1)
-	go func() { completeDone <- setup.Complete(ctx, config.Identity) }()
-	select {
-	case <-registered:
-	case <-ctx.Done():
-		t.Fatal("completion did not register for the output guard")
-	}
-	saveDone := make(chan error, 1)
-	go func() {
-		saveDone <- setup.SaveRuntimeUpdate(ctx, service.RuntimeUpdateRequest{OutputDirectory: &output})
-	}()
-	select {
-	case <-registered:
-	case <-ctx.Done():
-		t.Fatal("runtime save did not register for the output guard")
-	}
-	validateDone := make(chan error, 1)
-	go func() { _, err := setup.ValidatePaths(ctx, "", ""); validateDone <- err }()
-	select {
-	case <-registered:
-	case <-ctx.Done():
-		t.Fatal("path validation did not register for the output guard")
-	}
-	restoreRegistration()
-	releaseProbe()
-	for name, result := range map[string]<-chan error{"state": stateDone, "complete": completeDone, "save runtime": saveDone, "validate paths": validateDone} {
-		select {
-		case err := <-result:
-			if err != nil {
-				t.Errorf("%s: %v", name, err)
-			}
-		case <-ctx.Done():
-			t.Errorf("%s remained blocked: %v", name, ctx.Err())
-		}
-	}
-	if _, err := settings.ProbeOutputDirectory(output, false); err != nil {
-		t.Fatalf("probe retry after concurrent setup operations: %v", err)
-	}
-	entries, err = os.ReadDir(output)
-	if err != nil || len(entries) != 4 {
-		t.Fatalf("concurrent probes left artifacts: %v, %v", entries, err)
+	if err != nil || !exists || value != first {
+		t.Fatalf("original timestamp %q replaced: value=%q, exists=%v, err=%v", first, value, exists, err)
 	}
 }

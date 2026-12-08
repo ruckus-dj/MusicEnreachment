@@ -16,7 +16,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestExplicitActivationRequiresSetupCompletionPostgreSQL(t *testing.T) {

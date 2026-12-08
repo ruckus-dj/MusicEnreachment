@@ -12,7 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river/rivertype"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 type scanRetryFailingRiver struct {

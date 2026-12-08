@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
-import { demoMeloTroveProvider } from "../demo/demoMeloTroveProvider";
 import { MeloTroveUI } from "../ui/app/MeloTroveUI";
+import { demoMeloTroveProvider } from "./demoProviderFixture";
 
 afterEach(() => {
   window.sessionStorage.clear();

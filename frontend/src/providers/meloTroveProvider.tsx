@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import packageMetadata from "../../package.json";
 import {
   getGetIncomingGroupsQueryKey,
@@ -11,37 +11,29 @@ import {
 import type { SetupStateBody } from "../api/generated/client.schemas";
 import { useI18n } from "../app/i18n/host";
 import { themePreferenceStore } from "../app/theme/themePreferenceHost";
-import { useMeloTroveHashLocation } from "../ui/app/hashLocation";
-import {
-  bindMeloTroveRoute,
-  bindMeloTroveScreen,
-  MeloTroveHomeBinder,
-  type MeloTroveModel,
-  type MeloTroveProvider,
-  type MeloTroveScreens,
+import type {
+  MeloTroveModel,
+  MeloTroveProvider,
 } from "../ui/app/MeloTroveProvider";
 import type { MeloTroveRoute } from "../ui/app/MeloTroveRoute";
 import type { ShellHomeSourceRead } from "../ui/shell/ShellStartupView";
-import { IncomingGroupReviewScreen } from "./incoming/IncomingGroupReviewScreen";
+import { useProductionIncomingModel } from "./incoming/IncomingGroupReviewScreen";
 import { incomingGroupCountQueryKey } from "./incoming/incomingGroupsQueryKeys";
-import { ProductionLibraryArtistBinder } from "./library/LibraryArtistScreen";
-import { LibraryReleaseScreen } from "./library/LibraryReleaseScreen";
-import { ProductionLibraryCatalogBinder } from "./library/LibraryScreen";
-import {
-  isUuid,
-  libraryReleasePrimaryArtistPosition,
-  libraryReleaseResolvePrimaryArtist,
-} from "./library/libraryRoute";
+import { useProductionLibraryArtistModel } from "./library/LibraryArtistScreen";
+import { useProductionLibraryReleaseModel } from "./library/LibraryReleaseScreen";
+import { useProductionLibraryCatalogModel } from "./library/LibraryScreen";
+import { productionLibrarySelectionData } from "./library/LibrarySelectionPreview";
+import { isUuid } from "./library/libraryRoute";
 import { useLocalDataLiveRefresh } from "./live/dataChanges";
-import { ProductionOwnCatalogBinder } from "./local-catalog/OwnCatalogScreen";
-import { ProductionOperationsBinder } from "./operations/OperationsScreen";
-import { ProductionSettingsBinder } from "./settings/SettingsScreen";
-import { SetupManager } from "./setup/SetupManager";
-import { SourcesScreen } from "./sources/SourcesScreen";
+import { useProductionOwnCatalogAdapter } from "./local-catalog/OwnCatalogScreen";
+import { useOperationsModel } from "./operations/OperationsScreen";
+import { useProductionSettingsModel } from "./settings/SettingsScreen";
+import { useProductionSetupModel } from "./setup/SetupManager";
+import { useProductionSourcesReaders } from "./sources/SourcesScreen";
 
 type ShellError = { message: string } | { fallback: true };
 
-function ProductionHomeBinder({ children }: { children: ReactNode }) {
+function useProductionHomeSources(): ShellHomeSourceRead {
   const sourcesQuery = useListSources({
     fetch: { cache: "no-store" },
     query: { retry: false, refetchOnMount: "always" },
@@ -56,20 +48,21 @@ function ProductionHomeBinder({ children }: { children: ReactNode }) {
         : null;
   const currentFetchSettled =
     sourcesQuery.isFetchedAfterMount && !sourcesQuery.isFetching;
-  const sourceRead: ShellHomeSourceRead =
-    sourcesQuery.isPending || !currentFetchSettled
-      ? { kind: "loading" }
-      : sourcesQuery.isError || sources === null
-        ? {
-            kind: "error",
-            message: errorMessage ?? undefined,
-            retry: () => void sourcesQuery.refetch(),
-          }
-        : { kind: "ready", count: sources.length };
+  return sourcesQuery.isPending || !currentFetchSettled
+    ? { kind: "loading" }
+    : sourcesQuery.isError || sources === null
+      ? {
+          kind: "error",
+          message: errorMessage ?? undefined,
+          retry: () => void sourcesQuery.refetch(),
+        }
+      : { kind: "ready", count: sources.length };
+}
 
-  return (
-    <MeloTroveHomeBinder sources={sourceRead}>{children}</MeloTroveHomeBinder>
-  );
+function useLibraryArtistModel(
+  address: Parameters<MeloTroveModel["useLibraryArtistModel"]>[0],
+) {
+  return { page: useProductionLibraryArtistModel(address) };
 }
 
 function useProductionMeloTroveModel(route: MeloTroveRoute): MeloTroveModel {
@@ -154,51 +147,34 @@ function useProductionMeloTroveModel(route: MeloTroveRoute): MeloTroveModel {
       : incomingGroupCount.data;
 
   const startup = startupState();
-  const screens: MeloTroveScreens = {
-    home: () => bindMeloTroveScreen(ProductionHomeBinder, {}),
-    setup: () =>
-      state
-        ? bindMeloTroveScreen(SetupManager, {
-            initialState: state,
-            onCompleted: reload,
-          })
-        : () => null,
-    sources: (sourcesRoute) =>
-      bindMeloTroveScreen(SourcesScreen, { route: sourcesRoute }),
-    incoming: (incomingRoute) =>
-      bindMeloTroveScreen(IncomingGroupReviewScreen, { route: incomingRoute }),
-    libraryRelease: (address) => {
-      const position =
-        route.kind === "library-release" && "positionId" in route.address
-          ? route.address
-          : undefined;
-      return bindMeloTroveScreen(LibraryReleaseScreen, {
-        ...address,
-        tab: position ? (position.tab ?? "overview") : undefined,
-        resolvePrimaryArtist: libraryReleaseResolvePrimaryArtist(route.hash),
-        resolvePrimaryArtistPositionId: libraryReleasePrimaryArtistPosition(
-          route.hash,
-        ),
-      });
-    },
-    libraryArtist: (address) =>
-      bindMeloTroveRoute(ProductionLibraryArtistBinder, {
-        artistId: address.artistId,
-      }),
-    libraryCatalog: () =>
-      bindMeloTroveRoute(ProductionLibraryCatalogBinder, {}),
-    ownCatalog: () => bindMeloTroveRoute(ProductionOwnCatalogBinder, {}),
-    settings: () => bindMeloTroveRoute(ProductionSettingsBinder, {}),
-    operations: () => bindMeloTroveRoute(ProductionOperationsBinder, {}),
-  };
-
   return {
     locale,
     themeStore: themePreferenceStore,
     footer: { kind: "version", version: packageMetadata.version },
     incomingCount,
     startup,
-    screens,
+    useHomeSources: useProductionHomeSources,
+    useOperationsModel,
+    useSetupModel: state
+      ? useProductionSetupModel.bind(null, {
+          initialState: state,
+          onCompleted: reload,
+        })
+      : () => null,
+    useSourcesReaders: useProductionSourcesReaders,
+    useIncomingModel: useProductionIncomingModel,
+    readLibraryRelease: (address, primaryArtistResolution) => ({
+      useModel: useProductionLibraryReleaseModel.bind(null, {
+        ...address,
+        resolvePrimaryArtist: primaryArtistResolution !== undefined,
+        resolvePrimaryArtistPositionId: primaryArtistResolution?.positionId,
+      }),
+    }),
+    useLibraryArtistModel,
+    useLibraryCatalogModel: useProductionLibraryCatalogModel,
+    librarySelection: productionLibrarySelectionData,
+    useOwnCatalogAdapter: useProductionOwnCatalogAdapter,
+    useSettingsModel: useProductionSettingsModel,
   };
 
   function startupState(): MeloTroveModel["startup"] {
@@ -222,7 +198,6 @@ function useProductionMeloTroveModel(route: MeloTroveRoute): MeloTroveModel {
 }
 
 export const productionMeloTroveProvider = {
-  useLocation: useMeloTroveHashLocation,
   useModel: useProductionMeloTroveModel,
   validateLibraryId: isUuid,
 } satisfies MeloTroveProvider;

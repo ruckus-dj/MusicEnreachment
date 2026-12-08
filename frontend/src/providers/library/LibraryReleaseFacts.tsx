@@ -58,8 +58,11 @@ export function releaseOverviewMedia(
     track: LibraryReleaseTrackResponse,
   ): LibraryArtistReleaseTrackRow => ({
     id: track.id,
-    numberLabel:
-      track.displayed_number.trim() || String(track.position).padStart(2, "0"),
+    positionNumber: {
+      kind: "sequence",
+      position: track.position,
+      displayedNumber: track.displayed_number,
+    },
     title: track.title,
     href: libraryPositionHref(release.id, track.id),
     durationMs: track.duration_ms,

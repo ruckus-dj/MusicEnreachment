@@ -1,13 +1,7 @@
-import {
-  createContext,
-  createElement,
-  type ReactNode,
-  useContext,
-} from "react";
 import original from "../../fixtures/original-fixtures.json";
 import type { DemoSettings } from "../settings/useSettingsScreenDemoProvider";
 
-export type DemoMusicBrainzEntityKind =
+type DemoMusicBrainzEntityKind =
   | "artist"
   | "release"
   | "release-group"
@@ -71,7 +65,7 @@ for (const release of [
  * rewritten, so stored values never masquerade as browser destinations. HTTP(S),
  * host and any path prefix are kept.
  */
-export function normalizeMusicBrainzBaseURL(
+function normalizeMusicBrainzBaseURL(
   value?: string | null,
 ): string | undefined {
   const candidate = value?.trim();
@@ -172,28 +166,4 @@ export function musicBrainzEntityHref(
   const id = mbid?.trim();
   if (!base || !id || !uuidPattern.test(id)) return undefined;
   return `${base}/${kindPaths[kind]}/${id.toLocaleLowerCase("en")}`;
-}
-
-const DemoMusicBrainzBaseURLContext = createContext<string | undefined>(
-  undefined,
-);
-
-/** Bind the accepted demo setting once per library route. */
-export function DemoMusicBrainzBaseURLProvider({
-  value,
-  children,
-}: {
-  value: string;
-  children: ReactNode;
-}) {
-  return createElement(
-    DemoMusicBrainzBaseURLContext.Provider,
-    { value },
-    children,
-  );
-}
-
-/** Bound website base for provider object links; empty outside a demo route. */
-export function useDemoMusicBrainzBaseURL(): string {
-  return useContext(DemoMusicBrainzBaseURLContext) ?? "";
 }

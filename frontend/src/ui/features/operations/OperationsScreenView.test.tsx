@@ -1,0 +1,102 @@
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { pushHashState } from "../../app/hashLocation";
+import {
+  type OperationsModelSource,
+  OperationsScreenView,
+} from "./OperationsScreenView";
+import type { OperationsAbandonPreview } from "./operationsScreenModel";
+
+function renderOperations(
+  readPreview: () => Promise<OperationsAbandonPreview | undefined>,
+) {
+  window.history.replaceState(null, "", "#/operations");
+  const useModel: OperationsModelSource = ({ location }) => ({
+    locale: "en",
+    rows: [
+      {
+        id: "failed",
+        kind: "publish_track_v1",
+        state: "failed",
+        actions: [{ kind: "abandon", readPreview }],
+      },
+    ],
+    page: { offset: location.offset, total: 99, canClamp: true },
+  });
+  render(<OperationsScreenView useModel={useModel} />);
+}
+
+async function abandon() {
+  fireEvent.click(screen.getByRole("button", { name: "Actions: Track" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Abandon…" }));
+}
+
+it("keeps review visibility in the UI and commits only the accepted preview", async () => {
+  const firstCommit = vi.fn(() => ({ kind: "removed" as const }));
+  const secondCommit = vi.fn(() => ({ kind: "removed" as const }));
+  const readPreview = vi
+    .fn()
+    .mockResolvedValueOnce({
+      positions: [
+        { operationId: "first", relativePath: "First.flac", committed: false },
+      ],
+      confirm: firstCommit,
+    })
+    .mockResolvedValueOnce({
+      positions: [
+        {
+          operationId: "second",
+          relativePath: "Second.flac",
+          committed: false,
+        },
+      ],
+      confirm: secondCommit,
+    });
+  renderOperations(readPreview);
+
+  expect(readPreview).not.toHaveBeenCalled();
+  await abandon();
+  const first = await screen.findByRole("dialog");
+  expect(within(first).getByText("First.flac")).toBeVisible();
+  fireEvent.click(within(first).getByRole("button", { name: "Cancel" }));
+  expect(firstCommit).not.toHaveBeenCalled();
+
+  await abandon();
+  const second = await screen.findByRole("dialog");
+  expect(within(second).getByText("Second.flac")).toBeVisible();
+  fireEvent.click(
+    within(second).getByRole("button", { name: "Abandon republications" }),
+  );
+  expect(readPreview).toHaveBeenCalledTimes(2);
+  expect(firstCommit).not.toHaveBeenCalled();
+  expect(secondCommit).toHaveBeenCalledTimes(1);
+});
+
+it("ignores an abandon preview requested on a previous Operations page", async () => {
+  let resolve!: (preview: OperationsAbandonPreview) => void;
+  const preview = new Promise<OperationsAbandonPreview>((done) => {
+    resolve = done;
+  });
+  renderOperations(() => preview);
+
+  await abandon();
+  act(() => pushHashState("#/operations?status=failed"));
+  await act(async () => {
+    resolve({
+      positions: [],
+      confirm: vi.fn(() => ({ kind: "removed" as const })),
+    });
+  });
+
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("reports an unexpected preview read failure without opening a dialog", async () => {
+  renderOperations(() => Promise.reject(new Error("network read failure")));
+  await abandon();
+
+  expect(
+    await screen.findByText("Could not abandon unfinished republications."),
+  ).toBeVisible();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});

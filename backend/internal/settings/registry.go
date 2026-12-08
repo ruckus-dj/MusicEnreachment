@@ -14,32 +14,10 @@ import (
 
 type settingDefinition[T any] struct {
 	name       string
-	kind       string
 	parse      func(string) (T, error)
 	serialize  func(T) string
 	validate   func(T) error
 	defaultVal *T
-	mutable    bool
-	sensitive  bool
-}
-
-type settingMetadata struct {
-	name       string
-	kind       string
-	hasDefault bool
-	mutable    bool
-	sensitive  bool
-}
-
-type registeredSetting interface {
-	metadata() settingMetadata
-}
-
-func (definition settingDefinition[T]) metadata() settingMetadata {
-	return settingMetadata{
-		name: definition.name, kind: definition.kind, hasDefault: definition.defaultVal != nil,
-		mutable: definition.mutable, sensitive: definition.sensitive,
-	}
 }
 
 func readSetting[T any](ctx context.Context, store Store, definition settingDefinition[T]) (T, bool, error) {
@@ -142,49 +120,32 @@ func parseLevel(value string) (string, error) {
 	return value, nil
 }
 
-func parsePlatformOS(value string) (string, error) {
-	if value != "linux" && value != "darwin" && value != "windows" {
-		return "", fmt.Errorf("unsupported instance OS")
-	}
-	return value, nil
-}
-
-func parsePlatformArch(value string) (string, error) {
-	if value != "amd64" && value != "arm64" {
-		return "", fmt.Errorf("unsupported instance architecture")
-	}
-	return value, nil
-}
-
-func textDefinition(name, kind string, parse func(string) (string, error), mutable bool) settingDefinition[string] {
+func textDefinition(name string, parse func(string) (string, error)) settingDefinition[string] {
 	return settingDefinition[string]{
-		name: name, kind: kind, parse: parse, serialize: func(value string) string { return value },
-		mutable: mutable,
+		name: name, parse: parse, serialize: func(value string) string { return value },
 	}
 }
 
 func boolDefinition(name string) settingDefinition[bool] {
 	return settingDefinition[bool]{
-		name: name, kind: "bool", parse: strconv.ParseBool, serialize: strconv.FormatBool,
-		mutable: true,
+		name: name, parse: strconv.ParseBool, serialize: strconv.FormatBool,
 	}
 }
 
 func floatDefinition(name string, defaultValue float64, validate func(float64) error) settingDefinition[float64] {
 	return settingDefinition[float64]{
-		name: name, kind: "float", parse: func(value string) (float64, error) { return strconv.ParseFloat(value, 64) },
+		name: name, parse: func(value string) (float64, error) { return strconv.ParseFloat(value, 64) },
 		serialize: func(value float64) string { return strconv.FormatFloat(value, 'f', -1, 64) },
-		validate:  validate, defaultVal: &defaultValue, mutable: true,
+		validate:  validate, defaultVal: &defaultValue,
 	}
 }
 
-func timeDefinition(name string, mutable bool) settingDefinition[time.Time] {
+func timeDefinition(name string) settingDefinition[time.Time] {
 	return settingDefinition[time.Time]{
-		name: name, kind: "timestamp", parse: func(value string) (time.Time, error) {
+		name: name, parse: func(value string) (time.Time, error) {
 			return time.Parse(time.RFC3339Nano, value)
 		},
 		serialize: func(value time.Time) string { return value.UTC().Format(time.RFC3339Nano) },
-		mutable:   mutable,
 	}
 }
 
@@ -201,44 +162,42 @@ var (
 	defaultPublicationRemoveSources      = false
 	defaultPublicationAutoCompleteAlbums = false
 
-	platformOSSetting              = textDefinition(PlatformGOOSKey, "enum", parsePlatformOS, false)
-	platformArchSetting            = textDefinition(PlatformGOARCHKey, "enum", parsePlatformArch, false)
-	toolsRootSetting               = textDefinition(ToolsDirectoryKey, "path", parseDirectory, true)
-	workRootSetting                = textDefinition(WorkDirectoryKey, "path", parseDirectory, true)
-	outputRootSetting              = textDefinition(OutputDirectoryKey, "path", parseDirectory, true)
+	toolsRootSetting               = textDefinition(ToolsDirectoryKey, parseDirectory)
+	workRootSetting                = textDefinition(WorkDirectoryKey, parseDirectory)
+	outputRootSetting              = textDefinition(OutputDirectoryKey, parseDirectory)
 	outputCaseSetting              = boolDefinition(OutputCaseSensitiveKey)
-	outputUnicodeSetting           = textDefinition(OutputUnicodeNormalizationKey, "enum", parseUnicodeNormalization, true)
-	publicationSetting             = textDefinition(PublicationFormatKey, "enum", parsePublicationFormat, true)
+	outputUnicodeSetting           = textDefinition(OutputUnicodeNormalizationKey, parseUnicodeNormalization)
+	publicationSetting             = textDefinition(PublicationFormatKey, parsePublicationFormat)
 	publicationPathTemplateSetting = settingDefinition[string]{
-		name: PublicationPathTemplateKey, kind: "template", parse: parsePublicationPathTemplate,
-		serialize: func(value string) string { return value }, defaultVal: &defaultPublicationPathTemplate, mutable: true,
+		name: PublicationPathTemplateKey, parse: parsePublicationPathTemplate,
+		serialize: func(value string) string { return value }, defaultVal: &defaultPublicationPathTemplate,
 	}
 	publicationRemoveSourcesSetting = settingDefinition[bool]{
-		name: PublicationRemoveSourcesKey, kind: "bool", parse: strconv.ParseBool,
-		serialize: strconv.FormatBool, defaultVal: &defaultPublicationRemoveSources, mutable: true,
+		name: PublicationRemoveSourcesKey, parse: strconv.ParseBool,
+		serialize: strconv.FormatBool, defaultVal: &defaultPublicationRemoveSources,
 	}
 	publicationAutoCompleteAlbumsSetting = settingDefinition[bool]{
-		name: PublicationAutoCompleteAlbumsKey, kind: "bool", parse: strconv.ParseBool,
-		serialize: strconv.FormatBool, defaultVal: &defaultPublicationAutoCompleteAlbums, mutable: true,
+		name: PublicationAutoCompleteAlbumsKey, parse: strconv.ParseBool,
+		serialize: strconv.FormatBool, defaultVal: &defaultPublicationAutoCompleteAlbums,
 	}
 	musicBrainzModeSetting = settingDefinition[string]{
-		name: MusicBrainzModeKey, kind: "enum", parse: parseMusicBrainzMode,
-		serialize: func(value string) string { return value }, defaultVal: &defaultPublic, mutable: true,
+		name: MusicBrainzModeKey, parse: parseMusicBrainzMode,
+		serialize: func(value string) string { return value }, defaultVal: &defaultPublic,
 	}
-	musicBrainzURLSetting      = textDefinition(MusicBrainzBaseURLKey, "url", parseMusicBrainzURL, true)
-	musicBrainzIdentitySetting = textDefinition(MusicBrainzConfigIdentityKey, "uuid", parseIdentity, true)
-	musicBrainzVerifiedSetting = timeDefinition(MusicBrainzVerifiedAtKey, true)
+	musicBrainzURLSetting      = textDefinition(MusicBrainzBaseURLKey, parseMusicBrainzURL)
+	musicBrainzIdentitySetting = textDefinition(MusicBrainzConfigIdentityKey, parseIdentity)
+	musicBrainzVerifiedSetting = timeDefinition(MusicBrainzVerifiedAtKey)
 	lrclibSetting              = settingDefinition[bool]{
-		name: LRCLIBEnabledKey, kind: "bool", parse: strconv.ParseBool,
-		serialize: strconv.FormatBool, defaultVal: &defaultTrue, mutable: true,
+		name: LRCLIBEnabledKey, parse: strconv.ParseBool,
+		serialize: strconv.FormatBool, defaultVal: &defaultTrue,
 	}
 	sha256Setting = settingDefinition[bool]{
-		name: SHA256EnabledKey, kind: "bool", parse: strconv.ParseBool,
-		serialize: strconv.FormatBool, defaultVal: &defaultTrue, mutable: true,
+		name: SHA256EnabledKey, parse: strconv.ParseBool,
+		serialize: strconv.FormatBool, defaultVal: &defaultTrue,
 	}
 	musicBrainzSelfHostedThrottleSetting = settingDefinition[bool]{
-		name: MusicBrainzSelfHostedThrottleKey, kind: "bool", parse: strconv.ParseBool,
-		serialize: strconv.FormatBool, mutable: true,
+		name: MusicBrainzSelfHostedThrottleKey, parse: strconv.ParseBool,
+		serialize: strconv.FormatBool,
 	}
 	musicBrainzSelfHostedDelaySetting = floatDefinition(MusicBrainzSelfHostedDelayKey, defaultSelfHostedDelay, func(value float64) error {
 		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 60 {
@@ -247,37 +206,34 @@ var (
 		return nil
 	})
 	musicBrainzSelfHostedConcurrencySetting = settingDefinition[int]{
-		name: MusicBrainzSelfHostedConcurrencyKey, kind: "int",
-		parse: strconv.Atoi, serialize: strconv.Itoa,
+		name: MusicBrainzSelfHostedConcurrencyKey, parse: strconv.Atoi, serialize: strconv.Itoa,
 		validate: func(value int) error {
 			if value < 1 || value > 32 {
 				return fmt.Errorf("self-hosted MusicBrainz concurrency must be between 1 and 32")
 			}
 			return nil
 		},
-		defaultVal: &defaultSelfHostedConcurrency, mutable: true,
+		defaultVal: &defaultSelfHostedConcurrency,
 	}
 	musicBrainzMetadataTTLHoursSetting = settingDefinition[int]{
-		name: MusicBrainzMetadataTTLHoursKey, kind: "int",
-		parse: strconv.Atoi, serialize: strconv.Itoa,
+		name: MusicBrainzMetadataTTLHoursKey, parse: strconv.Atoi, serialize: strconv.Itoa,
 		validate: func(value int) error {
 			if value < MinMusicBrainzMetadataTTLHours || value > MaxMusicBrainzMetadataTTLHours {
 				return fmt.Errorf("MusicBrainz metadata TTL must be between %d and %d hours", MinMusicBrainzMetadataTTLHours, MaxMusicBrainzMetadataTTLHours)
 			}
 			return nil
 		},
-		defaultVal: &defaultMusicBrainzMetadataTTLHours, mutable: true,
+		defaultVal: &defaultMusicBrainzMetadataTTLHours,
 	}
 	sourceFileConcurrencySetting = settingDefinition[int]{
-		name: SourceFileConcurrencyKey, kind: "int",
-		parse: strconv.Atoi, serialize: strconv.Itoa,
+		name: SourceFileConcurrencyKey, parse: strconv.Atoi, serialize: strconv.Itoa,
 		validate: func(value int) error {
 			if value < 1 || value > MaxBackgroundWorkers {
 				return fmt.Errorf("source file concurrency must be between 1 and %d", MaxBackgroundWorkers)
 			}
 			return nil
 		},
-		defaultVal: &defaultFileConcurrency, mutable: true,
+		defaultVal: &defaultFileConcurrency,
 	}
 	matchingPairThresholdSetting = floatDefinition(MatchingPairThresholdKey, defaultMatchingPairThreshold, func(value float64) error {
 		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > 1 {
@@ -286,12 +242,12 @@ var (
 		return nil
 	})
 	logSetting = settingDefinition[string]{
-		name: LogLevelKey, kind: "enum", parse: parseLevel,
-		serialize: func(value string) string { return value }, defaultVal: &defaultInfo, mutable: true,
+		name: LogLevelKey, parse: parseLevel,
+		serialize: func(value string) string { return value }, defaultVal: &defaultInfo,
 	}
 	activeFFmpegSetting = settingDefinition[uuid.UUID]{
-		name: ActiveFFmpegInstallationKey, kind: "uuid", parse: uuid.Parse,
-		serialize: uuid.UUID.String, mutable: true,
+		name: ActiveFFmpegInstallationKey, parse: uuid.Parse,
+		serialize: uuid.UUID.String,
 		validate: func(id uuid.UUID) error {
 			if id == uuid.Nil {
 				return fmt.Errorf("active installation ID must not be nil")
@@ -300,8 +256,8 @@ var (
 		},
 	}
 	activeFPCalcSetting = settingDefinition[uuid.UUID]{
-		name: ActiveFPCalcInstallationKey, kind: "uuid", parse: uuid.Parse,
-		serialize: uuid.UUID.String, mutable: true,
+		name: ActiveFPCalcInstallationKey, parse: uuid.Parse,
+		serialize: uuid.UUID.String,
 		validate: func(id uuid.UUID) error {
 			if id == uuid.Nil {
 				return fmt.Errorf("active installation ID must not be nil")
@@ -309,17 +265,5 @@ var (
 			return nil
 		},
 	}
-	setupCompletedSetting = timeDefinition(SetupCompletedAtKey, false)
+	setupCompletedSetting = timeDefinition(SetupCompletedAtKey)
 )
-
-var registeredSettings = []registeredSetting{
-	platformOSSetting, platformArchSetting, toolsRootSetting, workRootSetting, outputRootSetting,
-	outputCaseSetting, outputUnicodeSetting, publicationSetting, publicationPathTemplateSetting, publicationRemoveSourcesSetting,
-	publicationAutoCompleteAlbumsSetting,
-	musicBrainzModeSetting, musicBrainzURLSetting, musicBrainzIdentitySetting,
-	musicBrainzVerifiedSetting, lrclibSetting, sha256Setting, logSetting,
-	activeFFmpegSetting, activeFPCalcSetting, sourceFileConcurrencySetting, musicBrainzMetadataTTLHoursSetting,
-	matchingPairThresholdSetting,
-	musicBrainzSelfHostedThrottleSetting, musicBrainzSelfHostedDelaySetting,
-	musicBrainzSelfHostedConcurrencySetting, backgroundLoadSetting, setupCompletedSetting,
-}

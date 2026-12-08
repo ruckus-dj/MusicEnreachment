@@ -4,13 +4,21 @@ import {
   type AbsentCatalogGroup,
   albumSearchText,
   artistReleases,
-  type CatalogRelease,
-  type CatalogTrack,
-  catalogArtistMatches,
-  missingCatalogGroups,
+  catalogArtistMatchesForAxes,
+  missingCatalogGroupsForAxes,
   normalizeCatalogSearch,
   trackSearchText,
 } from "./catalogViewModel";
+
+type CatalogRelease = Parameters<typeof albumSearchText>[0];
+type CatalogTrack = CatalogRelease["tracks"][number];
+
+const filters = {
+  all: { publication: "all", availability: "all" },
+  missing: { publication: "all", availability: "missing" },
+  available: { publication: "all", availability: "available" },
+  published: { publication: "published", availability: "all" },
+} as const;
 
 const artists: CatalogArtist[] = [
   { id: "lead", name: "Lead Artist", genre: "Ambient" },
@@ -62,42 +70,60 @@ it("uses de-duplicated, credit-aware artist release membership", () => {
   expect(artistReleases([credited], "missing")).toEqual([]);
 });
 
-it("includes missing-only artists for the original filters and excludes represented groups", () => {
-  const visible = missingCatalogGroups(
+it("includes missing-only artists for the catalog filters and excludes represented groups", () => {
+  const visible = missingCatalogGroupsForAxes(
     [missingGroup],
     [],
     artists,
     "Hidden Song",
-    "all",
+    filters.all,
   );
   expect(visible).toEqual([missingGroup]);
   expect(
-    missingCatalogGroups([missingGroup], [], artists, "", "missing"),
+    missingCatalogGroupsForAxes(
+      [missingGroup],
+      [],
+      artists,
+      "",
+      filters.missing,
+    ),
   ).toEqual([missingGroup]);
   expect(
-    catalogArtistMatches(
+    catalogArtistMatchesForAxes(
       artists[2],
       [],
       visible,
       "Hidden Song",
-      "all",
+      filters.all,
       () => false,
     ),
   ).toBe(true);
   expect(
-    missingCatalogGroups(
+    missingCatalogGroupsForAxes(
       [missingGroup],
       [release({ releaseGroupId: "absent-group" })],
       artists,
       "",
-      "all",
+      filters.all,
     ),
   ).toEqual([]);
   expect(
-    missingCatalogGroups([missingGroup], [], artists, "", "available"),
+    missingCatalogGroupsForAxes(
+      [missingGroup],
+      [],
+      artists,
+      "",
+      filters.available,
+    ),
   ).toEqual([]);
   expect(
-    missingCatalogGroups([missingGroup], [], artists, "", "published"),
+    missingCatalogGroupsForAxes(
+      [missingGroup],
+      [],
+      artists,
+      "",
+      filters.published,
+    ),
   ).toEqual([]);
 });
 
@@ -111,19 +137,33 @@ it("matches library artists by unified availability and publication state", () =
   const hasAudio = (item: CatalogTrack) => item.id === "available-published";
   for (const filter of ["all", "available", "published"] as const) {
     expect(
-      catalogArtistMatches(artists[0], [mixed], [], "Lead", filter, hasAudio),
+      catalogArtistMatchesForAxes(
+        artists[0],
+        [mixed],
+        [],
+        "Lead",
+        filters[filter],
+        hasAudio,
+      ),
     ).toBe(true);
   }
   expect(
-    catalogArtistMatches(artists[0], [mixed], [], "Lead", "missing", hasAudio),
-  ).toBe(true);
-  expect(
-    catalogArtistMatches(
+    catalogArtistMatchesForAxes(
       artists[0],
       [mixed],
       [],
       "Lead",
-      "available",
+      filters.missing,
+      hasAudio,
+    ),
+  ).toBe(true);
+  expect(
+    catalogArtistMatchesForAxes(
+      artists[0],
+      [mixed],
+      [],
+      "Lead",
+      filters.available,
       () => false,
     ),
   ).toBe(false);
@@ -137,12 +177,12 @@ it("searches normalized artist, credit, track, and complete absent-edition metad
     credits: [{ artistId: "guest", credit: "Guest Artist" }],
   });
   expect(
-    catalogArtistMatches(
+    catalogArtistMatchesForAxes(
       artists[1],
       [guestRelease],
       [],
       "jazz",
-      "all",
+      filters.all,
       () => false,
     ),
   ).toBe(false);
@@ -170,7 +210,13 @@ it("searches normalized artist, credit, track, and complete absent-edition metad
     "hidden song",
   ]) {
     expect(
-      missingCatalogGroups([missingGroup], [], artists, query, "all"),
+      missingCatalogGroupsForAxes(
+        [missingGroup],
+        [],
+        artists,
+        query,
+        filters.all,
+      ),
     ).toEqual([missingGroup]);
   }
   expect(normalizeCatalogSearch("  Ｇｕｅｓｔ\t Artist ")).toBe("guest artist");

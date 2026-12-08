@@ -3,8 +3,8 @@ import type { MatchingSavedReceiptModel } from "../../ui/features/matching/Match
 import { incomingSourceFileName } from "./apiMatchingSources";
 import type { IncomingConfirmReceipt } from "./confirmReceipts";
 import {
-  IncomingReceiptPublication,
   type IncomingReceiptPublicationPosition,
+  incomingReceiptPublicationSource,
 } from "./IncomingReceiptPublication";
 
 function receiptPresentation(
@@ -141,17 +141,11 @@ export function incomingSavedReceiptModel({
     onContinue,
     publicationDisabled: !model.positions.length,
     publication: releaseId
-      ? {
-          bind: (children) => (
-            <IncomingReceiptPublication
-              locale={locale}
-              releaseId={releaseId}
-              positions={model.positions}
-            >
-              {children}
-            </IncomingReceiptPublication>
-          ),
-        }
+      ? incomingReceiptPublicationSource({
+          locale,
+          releaseId,
+          positions: model.positions,
+        })
       : undefined,
   };
 }

@@ -18,7 +18,7 @@ import {
   ScanEventSource,
   scanFixture,
   startScan,
-} from "./sourceScanRefreshTestSupport";
+} from "../../test/sourceScanRefresh";
 
 afterEach(() => {
   cleanup();
@@ -99,4 +99,35 @@ it("refreshes inventory once per terminal scan, including a same-ID retry", asyn
   expect(await screen.findByText("New/02.flac")).toBeVisible();
   expect(fixture.rootReads).toBe(rootReads + 2);
   expect(fixture.locationReads).toBe(locationReads + 2);
+});
+
+it("rereads the operation on stream loss and releases the follower on completion", async () => {
+  const storage = createMemoryStorage();
+  storage.setItem("melotrove-language", "ru");
+  vi.stubGlobal("localStorage", storage);
+  vi.stubGlobal("EventSource", ScanEventSource);
+  const fixture = scanFixture();
+  await openDetail();
+  const stream = await startScan();
+  const rootReads = fixture.rootReads;
+  const locationReads = fixture.locationReads;
+  fixture.operation = {
+    ...fixture.operation,
+    target_source_root_id: undefined,
+    state: "succeeded",
+    stage: "succeeded",
+    updated_at: "2026-10-01T00:00:02Z",
+  };
+  fixture.locations = [
+    { ...fixture.locations[0], relative_path: "Recovered/02.flac" },
+  ];
+
+  act(() => {
+    stream.dispatchEvent(new Event("error"));
+  });
+  expect(await screen.findByText("Recovered/02.flac")).toBeVisible();
+  expect(screen.getByText("Сканирование завершено.")).toBeVisible();
+  expect(fixture.rootReads).toBe(rootReads + 1);
+  expect(fixture.locationReads).toBe(locationReads + 1);
+  expect(stream.close).toHaveBeenCalledOnce();
 });

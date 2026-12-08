@@ -15,7 +15,7 @@ import { fixturePublicationDestination } from "../providers/publication/publicat
  */
 const recheckReleaseId = "signals";
 
-export const unfinishedMatchingRecheckTrackId = "signals-t6";
+const unfinishedMatchingRecheckTrackId = "signals-t6";
 
 const outputRoot = `${fixturePublicationDestination.outputDirectory.replace(/[\\/]+$/, "")}/`;
 const recheckRelease = originalReleases.find(

@@ -112,7 +112,7 @@ function ShellStartupFrame({
   );
 }
 
-export type ShellStartupState =
+type ShellStartupState =
   | { kind: "loading-server" | "loading-sources" | "opening-incoming" }
   | {
       kind: "setup-error" | "sources-error";

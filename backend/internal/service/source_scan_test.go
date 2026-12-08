@@ -309,7 +309,8 @@ func TestSourceScanFiltersCandidatesCoveredByUnreadableScopes(t *testing.T) {
 		files:   map[string]*sourceWalkFakeFile{"partially-read.flac": {info: fileInfo}},
 		info:    rootInfo,
 	}
-	scan := NewSourceScan(repository, WithSourceScanOpener(sourceEnumerationTestOpener{root: fakeRoot}))
+	scan := NewSourceScan(repository)
+	scan.opener = sourceEnumerationTestOpener{root: fakeRoot}
 	scopes, err := scan.EnumerateObserved(context.Background(), request)
 	if err != nil {
 		t.Fatalf("enumerate partially unreadable root: %v", err)

@@ -29,7 +29,7 @@ const innerHeadCell =
 const innerCell =
   "border-b border-[var(--line)] px-3! py-2.5! align-top! wrap-anywhere";
 
-export type IncomingPublicationViewProps = IncomingPublicationModel & {
+type IncomingPublicationViewProps = IncomingPublicationModel & {
   locale: Locale;
 };
 

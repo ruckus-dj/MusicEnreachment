@@ -28,15 +28,3 @@ func PublicationStagingLeaseFromContext(ctx context.Context) *os.File {
 	lease, _ := ctx.Value(publicationStagingLeaseContextKey{}).(*os.File)
 	return lease
 }
-
-// TryOpenPublicationStagingLease opens or creates the lock file at path and
-// attempts a non-blocking exclusive lease. A nil file with a nil error means
-// another holder owns the lease. Closing the returned file releases it once
-// every inherited duplicate is also closed.
-func TryOpenPublicationStagingLease(path string) (*os.File, error) {
-	lease, acquired, err := TryPublicationStagingLeasePath(path)
-	if err != nil || !acquired {
-		return nil, err
-	}
-	return lease, nil
-}

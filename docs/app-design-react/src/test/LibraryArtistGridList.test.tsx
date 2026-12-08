@@ -6,7 +6,10 @@ import {
   LibraryArtistCards,
 } from "../ui/features/library/LibraryArtistCards";
 
-function artist(overrides: Partial<LibraryArtistCard> = {}): LibraryArtistCard {
+type SelectableArtist = LibraryArtistCard &
+  Required<Pick<LibraryArtistCard, "selection">>;
+
+function artist(overrides: Partial<SelectableArtist> = {}): SelectableArtist {
   return {
     id: "mira",
     name: "Mira Vale",
@@ -50,7 +53,7 @@ function SelectionHarness({
   artists,
   onChange,
 }: {
-  artists: LibraryArtistCard[];
+  artists: SelectableArtist[];
   onChange: (id: string, value: boolean) => void;
 }) {
   const [selected, setSelected] = useState(
@@ -87,7 +90,7 @@ function SelectionHarness({
   );
 }
 
-function PagedHarness({ pages }: { pages: LibraryArtistCard[][] }) {
+function PagedHarness({ pages }: { pages: SelectableArtist[][] }) {
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   return (

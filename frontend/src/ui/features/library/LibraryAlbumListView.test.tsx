@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, it } from "vitest";
 import {
   LibraryAlbumListView,
@@ -82,4 +82,45 @@ it("keeps the title initial when the host has no selected cover", () => {
   expect(container.querySelector("img")).toBeNull();
   expect(container.querySelector("[data-artwork-backdrop]")).toBeNull();
   expect(getAllByText("C", { exact: true })).toHaveLength(2);
+});
+
+it("shares the expanded album's edition choice between desktop and mobile layouts", () => {
+  const missing = album({ id: "absent", missing: true });
+  render(
+    <LibraryAlbumListView
+      locale="en"
+      albums={[missing]}
+      expandedId={missing.id}
+      onToggleExpanded={() => {}}
+      detail={{
+        kind: "missing-edition",
+        chooser: {
+          key: missing.id,
+          useEditionPage: () => ({
+            status: "ready",
+            total: 2,
+            editions: [
+              { key: "cd", label: "CD", trackCount: null },
+              { key: "vinyl", label: "Vinyl", trackCount: null },
+            ],
+          }),
+          useEditionTracks: ({ editionKey }) => ({
+            status: "ready",
+            tracks: editionKey
+              ? {
+                  trackCount: 1,
+                  tracks: [{ key: "song", title: `Song on ${editionKey}` }],
+                }
+              : null,
+          }),
+        },
+      }}
+    />,
+  );
+  const pickers = screen.getAllByRole("combobox");
+  expect(pickers).toHaveLength(2);
+  expect(screen.queryByText("Song on vinyl")).not.toBeInTheDocument();
+  fireEvent.change(pickers[0], { target: { value: "vinyl" } });
+  expect(pickers[1]).toHaveValue("vinyl");
+  expect(screen.getAllByText("Song on vinyl")).toHaveLength(2);
 });

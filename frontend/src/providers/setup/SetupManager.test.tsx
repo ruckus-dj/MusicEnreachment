@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -16,8 +18,16 @@ import type {
 import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
-import { SetupManager } from "./SetupManager";
-import { setupDraftKey, setupDraftVersion } from "./setupDraft";
+import { SetupScreenView } from "../../ui/features/setup/SetupScreenView";
+import { useProductionSetupModel } from "./SetupManager";
+import { setupDraftVersion } from "./setupDraft";
+
+const setupDraftKey = "melotrove.setup.draft";
+
+function SetupManager(props: Parameters<typeof useProductionSetupModel>[0]) {
+  const model = useProductionSetupModel(props);
+  return <SetupScreenView {...model} />;
+}
 
 const settings: SetupStateBody["settings"] = {
   tools_directory: "",
@@ -101,6 +111,7 @@ class TestEventSource extends EventTarget {
   }
 }
 beforeEach(() => {
+  window.history.replaceState(null, "", "/#/setup");
   Object.defineProperty(window.HTMLDialogElement.prototype, "showModal", {
     configurable: true,
     value(this: HTMLDialogElement) {
@@ -181,6 +192,91 @@ function LocaleSwitch() {
 }
 
 describe("SetupManager", () => {
+  it("persists a supplied step without changing the route", () => {
+    const { result } = renderHook(
+      () =>
+        useProductionSetupModel({
+          initialState: state(),
+          onCompleted: vi.fn(),
+        }),
+      { wrapper: I18nProvider },
+    );
+    act(() => result.current.liveWorkflow.onPersistStep(1));
+    expect(localStorage.getItem("melotrove.setup.step")).toBe("tools");
+    expect(window.location.hash).toBe("#/setup");
+  });
+
+  it("reconciles an ambiguous finish without mutating browser history", async () => {
+    let current = state(
+      {
+        ...installed,
+        publication_format: "source",
+        musicbrainz_verified_at: "2026-11-20T12:00:00Z",
+      },
+      true,
+      {
+        genre_catalog: { ready: true, status: "ready", count: 120 },
+        musicbrainz_configuration_identity: "identity-1",
+      },
+    );
+    const post = vi.fn(() => {
+      current = { ...current, completed: true };
+      return new HttpResponse(null, { status: 500 });
+    });
+    server.use(
+      http.get("/api/setup", () => HttpResponse.json(current)),
+      http.post("/api/setup/complete", post),
+    );
+    setSetupHash("summary");
+    const onCompleted = vi.fn();
+    const { result } = renderHook(
+      () => useProductionSetupModel({ initialState: current, onCompleted }),
+      { wrapper: I18nProvider },
+    );
+    await act(async () => {
+      const outcome = await result.current.liveWorkflow.finish({
+        isCurrent: () => true,
+        summaryIdentity: "identity-1",
+      });
+      expect(outcome).toEqual({ kind: "completed" });
+    });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(onCompleted).toHaveBeenCalledTimes(1);
+    expect(window.location.hash).toBe("#/setup?step=summary");
+  });
+
+  it("does not submit completion after the caller invalidates its intent", async () => {
+    const ready = state({ ...installed, publication_format: "source" }, true, {
+      genre_catalog: { ready: true, status: "ready", count: 120 },
+      musicbrainz_configuration_identity: "identity-1",
+    });
+    let active = true;
+    const post = vi.fn(() => new HttpResponse(null, { status: 204 }));
+    server.use(
+      http.get("/api/setup", () => {
+        active = false;
+        return HttpResponse.json(ready);
+      }),
+      http.post("/api/setup/complete", post),
+    );
+    const onCompleted = vi.fn();
+    const { result } = renderHook(
+      () => useProductionSetupModel({ initialState: ready, onCompleted }),
+      { wrapper: I18nProvider },
+    );
+
+    await act(async () => {
+      expect(
+        await result.current.liveWorkflow.finish({
+          isCurrent: () => active,
+          summaryIdentity: "identity-1",
+        }),
+      ).toEqual({ kind: "ignored" });
+    });
+    expect(post).not.toHaveBeenCalled();
+    expect(onCompleted).not.toHaveBeenCalled();
+  });
+
   it("preserves the tools directory across language changes and saves it before output is set", async () => {
     const current = state({
       tools_directory: "/srv/tools",
@@ -319,6 +415,10 @@ describe("SetupManager", () => {
     const conflict = "/srv/tools/ffmpeg/bin/ffmpeg";
     const preflights = vi.fn();
     const starts = vi.fn();
+    let finishStart = () => {};
+    const startResponse = new Promise<void>((resolve) => {
+      finishStart = resolve;
+    });
     server.use(
       http.get("/api/tools/catalog", ({ request }) => {
         const kind = new URL(request.url).searchParams.get("package_kind");
@@ -338,6 +438,7 @@ describe("SetupManager", () => {
       }),
       http.post("/api/tools/installations", async ({ request }) => {
         starts(await request.json());
+        await startResponse;
         return HttpResponse.json(
           { detail: "stale preflight" },
           { status: 409 },
@@ -366,15 +467,29 @@ describe("SetupManager", () => {
     });
     expect(starts).not.toHaveBeenCalled();
     expect(within(dialog).getByText(conflict)).toBeVisible();
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: "Подтвердить перезапись" }),
-    );
+    const confirm = within(dialog).getByRole("button", {
+      name: "Подтвердить перезапись",
+    });
+    const cancel = within(dialog).getByRole("button", { name: "Отмена" });
+    fireEvent.click(confirm);
+    await waitFor(() => {
+      expect(confirm).toBeDisabled();
+      expect(cancel).toBeDisabled();
+      expect(within(dialog).getByRole("status")).toHaveFocus();
+    });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(dialog).toBeVisible();
+    finishStart();
     const problem = await within(dialog).findByRole("alert");
     expect(problem).toBeVisible();
     expect(starts).toHaveBeenCalledExactlyOnceWith({
       preflight_token: "setup-preflight-token",
       confirmed_conflicts: [conflict],
     });
+    fireEvent.click(cancel);
+    await waitFor(() => expect(install).toHaveFocus());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(starts).toHaveBeenCalledTimes(1);
   });
 
   it("requires a catalog proof for the verified provider before continuing", async () => {
@@ -449,8 +564,13 @@ describe("SetupManager", () => {
         HttpResponse.json(readyOperation),
       ),
       http.put("/api/setup/lrclib", async ({ request }) => {
-        lrclib(await request.json());
+        const body = (await request.json()) as { enabled: boolean };
+        lrclib(body);
         await held;
+        current = {
+          ...current,
+          settings: { ...current.settings, lrclib_enabled: body.enabled },
+        };
         return new HttpResponse(null, { status: 204 });
       }),
     );
@@ -509,6 +629,7 @@ describe("SetupManager", () => {
       acceptLrclib();
     }
     await waitFor(() => expect(heading("Итог")).toBeVisible());
+    expect(window.location.hash).toBe("#/setup?step=summary");
   });
 
   it("clears the failed MusicBrainz check after a corrected URL loads genres", async () => {
@@ -862,7 +983,7 @@ describe("SetupManager", () => {
     ).toBeInTheDocument();
   });
 
-  it("completes setup with the identity rendered by the summary", async () => {
+  it("refreshes the summary inventory and completes with its rendered identity", async () => {
     const ready = state(
       {
         ...installed,
@@ -880,10 +1001,15 @@ describe("SetupManager", () => {
     const completed = vi.fn();
     const onCompleted = vi.fn();
     const readSetup = vi.fn();
+    const readInventory = vi.fn();
     server.use(
       http.get("/api/setup", () => {
         readSetup();
         return HttpResponse.json(ready);
+      }),
+      http.get("/api/tools/installations", () => {
+        readInventory();
+        return HttpResponse.json({ installations: [] });
       }),
       http.post("/api/setup/complete", async ({ request }) => {
         completed(await request.json());
@@ -891,11 +1017,13 @@ describe("SetupManager", () => {
       }),
     );
     renderSetup(ready, onCompleted);
+    await waitFor(() => expect(readInventory).toHaveBeenCalledTimes(1));
     const recheck = screen.getByRole("button", { name: "Обновить проверку" });
     const readsBeforeRecheck = readSetup.mock.calls.length;
     await click("Обновить проверку");
     await waitFor(() => {
       expect(readSetup.mock.calls.length).toBeGreaterThan(readsBeforeRecheck);
+      expect(readInventory).toHaveBeenCalledTimes(2);
       const currentRecheck = screen.getByRole("button", {
         name: "Обновить проверку",
       });

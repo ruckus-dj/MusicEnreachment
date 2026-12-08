@@ -1,4 +1,3 @@
-import type { PressEvent } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
 import {
   type SetupToolRelease,
@@ -17,7 +16,7 @@ export type SetupToolReadyVersion = {
 
 export type SetupToolAction = {
   disabled: boolean;
-  onPress: (event: PressEvent) => void;
+  onPress: () => void;
 };
 
 export type SetupToolVerification =
@@ -89,7 +88,10 @@ export function SetupToolCardsView({
   locale,
   tools,
   nextTool,
-}: SetupToolCardsViewProps) {
+  onInstallTrigger,
+}: SetupToolCardsViewProps & {
+  onInstallTrigger?: (target: EventTarget | null) => void;
+}) {
   const copy = messages[locale];
   return (
     <div className={cardsClass}>
@@ -134,7 +136,10 @@ export function SetupToolCardsView({
                   className="justify-self-start"
                   aria-label={`${copy.install} ${copy.toolName[tool.kind]}`}
                   isDisabled={tool.action.disabled}
-                  onPress={tool.action.onPress}
+                  onPress={({ target }) => {
+                    onInstallTrigger?.(target);
+                    tool.action.onPress();
+                  }}
                 >
                   {copy.install}
                 </AppButton>

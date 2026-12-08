@@ -24,40 +24,12 @@ type bootstrapWorker struct {
 
 func (*bootstrapWorker) Work(context.Context, *river.Job[BootstrapArgs]) error { return nil }
 
-func StartWithWorkers(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
-	client, listenerPool, err := PrepareWithWorkers(ctx, databaseURL, database, register, periodicJobs...)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := client.Start(ctx); err != nil {
-		listenerPool.Close()
-		return nil, nil, fmt.Errorf("start River: %w", err)
-	}
-	return client, listenerPool, nil
-}
-
-// PrepareWithWorkers constructs an unstarted client so recovery can enqueue
-// durable work before any worker begins consuming it.
-func PrepareWithWorkers(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
-	return PrepareWithWorkersAndCapacity(ctx, databaseURL, database, register, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 1}, periodicJobs...)
-}
-
 // WorkerCapacity holds the effective limits loaded before River starts.
 type WorkerCapacity struct {
 	SourceAnalysis            int
 	MusicBrainzSelfHosted     int
 	MusicBrainzUsesSelfHosted bool
 	QueueWorkers              map[string]int
-}
-
-func PrepareWithWorkersAndCapacity(ctx context.Context, databaseURL string, database *sql.DB, register func(*river.Workers), capacity WorkerCapacity, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], *pgxpool.Pool, error) {
-	if capacity.SourceAnalysis < 1 {
-		return nil, nil, fmt.Errorf("source file concurrency must be positive")
-	}
-	if capacity.MusicBrainzSelfHosted < 1 {
-		return nil, nil, fmt.Errorf("self-hosted MusicBrainz concurrency must be positive")
-	}
-	return PrepareWithWorkerLimits(ctx, databaseURL, database, register, NewQueueWorkerLimits(capacity), periodicJobs...)
 }
 
 // PrepareWithWorkerLimits uses a single unstarted client with live queue

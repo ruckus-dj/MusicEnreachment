@@ -45,17 +45,6 @@ func (catalog *LibraryCatalog) observedRequestWithSourceVariants(
 	return request, nil
 }
 
-// observeCatalogAudio preserves the position-level observer used by callers
-// that only need audio_available.
-func observeCatalogAudio(
-	ctx context.Context,
-	opener sourcefs.Opener,
-	candidates []persistence.LibraryCatalogAudioCandidate,
-) ([]uuid.UUID, error) {
-	ids, _, err := observeCatalogAudioAvailability(ctx, opener, candidates, false)
-	return ids, err
-}
-
 // observeCatalogAudioAvailability returns the positions with at least one
 // confirmed path. When collectSourceVariants is set, it also returns the unique
 // source variant IDs confirmed present per position. Observation is read-only.

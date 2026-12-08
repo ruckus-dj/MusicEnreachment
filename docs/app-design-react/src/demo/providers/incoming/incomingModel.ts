@@ -38,7 +38,7 @@ export type IncomingNotice = {
   code: "automaticPublished" | "nothingToPublish";
   params?: Record<string, string | number>;
 };
-export type AutomaticMatchingResult = {
+type AutomaticMatchingResult = {
   /** Publication operations applied by this run, including audio upgrades. */
   publications: number;
   /** Newly added source associations; existing links are preserved. */
@@ -338,16 +338,6 @@ export function unassignFile(
   if (!assignment.sourceIds.length) delete assignmentMap[targetId];
 }
 
-export function providerTags(
-  release: OriginalRelease,
-  track: OriginalTrack,
-  artists?: CatalogArtist[],
-  audioSourceId: string | null = track.sourceId,
-  outputContainer?: string,
-): TagMap {
-  return desiredTags(release, track, artists, audioSourceId, outputContainer);
-}
-
 export function findProviderTrack(
   id: string | null,
   providers: IncomingReleases = providerReleases,
@@ -360,7 +350,7 @@ export function findProviderTrack(
   return null;
 }
 
-export type PlanRow = {
+type PlanRow = {
   targetTrack: OriginalTrack;
   assignment?: Assignment;
   track?: OriginalTrack;
@@ -378,7 +368,7 @@ export type PlanRow = {
  * recorded CURRENT path, container, assets and lyrics, so metadata/cover edits
  * are not hidden by the generic source/codec/tag gate.
  */
-export type PositionPlanRow = PlanRow & {
+type PositionPlanRow = PlanRow & {
   /** Path rendered from current settings, independent of retained target. */
   renderedPath?: string;
   renderedContainer?: string;
@@ -401,17 +391,7 @@ export type IncomingPlan = {
   retainCurrentPath?: boolean;
 };
 
-export function makePlan(
-  state: IncomingState,
-  files: IncomingFiles,
-  releases: IncomingReleases,
-  providers: IncomingReleases = providerReleases,
-): IncomingPlan | null {
-  const group = state.groups.find((item) => item.id === state.groupId);
-  return group ? makeGroupPlan(state, group, files, releases, providers) : null;
-}
-
-export function makeGroupPlan(
+function makeGroupPlan(
   state: IncomingState,
   group: IncomingGroup,
   files: IncomingFiles,
@@ -478,7 +458,7 @@ export function makeReleasePlan(
   };
 }
 
-export function planRows(
+function planRows(
   plan: IncomingPlan,
   files: IncomingFiles,
   releases: IncomingReleases,
@@ -516,7 +496,7 @@ export function planRows(
               provider?.track.recordingId || track?.recordingId || null,
           }
         : { ...targetTrack, sourceId: file?.id ?? null };
-    const nextTags = providerTags(
+    const nextTags = desiredTags(
       releaseForTags,
       projected,
       artists,
@@ -1165,38 +1145,27 @@ export function runAutomaticMatching(
   return result;
 }
 
-export function removeRootFromIncomingInventory(
-  rootId: string,
+/** Update Incoming after source inventory removal, without choosing a replacement source. */
+export function pruneIncomingInventory(
   state: IncomingState,
-  files: IncomingFiles,
-  releases: IncomingReleases,
+  orphaned: ReadonlySet<string>,
 ) {
-  for (const file of Object.values(files)) {
-    file.locations = (file.locations ?? []).filter(
-      (location) => location.rootId !== rootId,
-    );
-    if (!file.locations.length) {
-      file.available = false;
-      for (const group of state.groups) {
-        group.fileIds = group.fileIds.filter((id) => id !== file.id);
-        for (const assignments of Object.values(group.drafts))
-          for (const assignment of Object.values(assignments)) {
-            assignment.sourceIds = assignment.sourceIds.filter(
-              (id) => id !== file.id,
-            );
-            if (assignment.selectedSourceId === file.id)
-              assignment.selectedSourceId = null;
-            delete assignment.sourceMeta[file.id];
-          }
+  const updated = structuredClone(state);
+  for (const group of updated.groups) {
+    group.fileIds = group.fileIds.filter((fileId) => !orphaned.has(fileId));
+    for (const assignments of Object.values(group.drafts))
+      for (const assignment of Object.values(assignments)) {
+        assignment.sourceIds = assignment.sourceIds.filter(
+          (fileId) => !orphaned.has(fileId),
+        );
+        if (
+          assignment.selectedSourceId &&
+          orphaned.has(assignment.selectedSourceId)
+        )
+          assignment.selectedSourceId = null;
+        for (const fileId of orphaned) delete assignment.sourceMeta[fileId];
       }
-      for (const release of releases)
-        for (const track of release.tracks) {
-          track.sourceIds = (track.sourceIds ?? []).filter(
-            (id) => id !== file.id,
-          );
-          if (track.sourceId === file.id) track.sourceId = null;
-        }
-    }
   }
-  state.inventoryVersion++;
+  updated.inventoryVersion++;
+  return updated;
 }

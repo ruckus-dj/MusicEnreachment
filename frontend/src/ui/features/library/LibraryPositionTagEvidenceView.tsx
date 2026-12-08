@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ComponentProps, type ReactNode, useState } from "react";
 import { AppButton } from "../../components/AppButton";
 import type { Locale } from "../../i18n/types";
 import {
@@ -45,6 +45,42 @@ export type LibraryPositionTagEvidenceLocation = {
   readonly label: string;
   readonly rootId: string;
 };
+
+export type LibraryPositionTagEvidenceModel = {
+  frame: Omit<
+    ComponentProps<typeof LibraryPositionTagEvidenceFrame>,
+    "locale" | "children" | "onLocationChange"
+  >;
+  evidence: Omit<
+    ComponentProps<typeof LibraryPositionTagEvidenceView>,
+    "locale"
+  >;
+};
+
+export type LibraryPositionTagEvidenceSource = {
+  key: string;
+  useModel: (locationId: string) => LibraryPositionTagEvidenceModel;
+};
+
+export function LibraryPositionTagEvidencePanel({
+  locale,
+  useModel,
+}: {
+  locale: Locale;
+  useModel: LibraryPositionTagEvidenceSource["useModel"];
+}) {
+  const [locationId, setLocationId] = useState("");
+  const { frame, evidence } = useModel(locationId);
+  return (
+    <LibraryPositionTagEvidenceFrame
+      {...frame}
+      locale={locale}
+      onLocationChange={setLocationId}
+    >
+      <LibraryPositionTagEvidenceView {...evidence} locale={locale} />
+    </LibraryPositionTagEvidenceFrame>
+  );
+}
 
 const copy = {
   en: {
@@ -132,10 +168,6 @@ export function LibraryPositionTagEvidenceView({
   source,
   current,
   comparison,
-  showAll,
-  onShowAllChange,
-  differencesOnly,
-  onDifferencesChange,
   onRetry,
 }: {
   locale: Locale;
@@ -144,12 +176,10 @@ export function LibraryPositionTagEvidenceView({
   source?: LibraryPositionTagEvidenceSourceState;
   current?: LibraryPositionTagEvidenceCurrentState;
   comparison: LibraryPositionTagEvidenceComparisonState;
-  showAll: boolean;
-  onShowAllChange: (selected: boolean) => void;
-  differencesOnly: boolean;
-  onDifferencesChange: (selected: boolean) => void;
   onRetry?: () => void;
 }) {
+  const [showAll, onShowAllChange] = useState(false);
+  const [differencesOnly, onDifferencesChange] = useState(false);
   const text = copy[locale];
   const sourceTags = source?.state === "saved" ? source.tags : undefined;
   const currentTags = current?.state === "saved" ? current.tags : undefined;

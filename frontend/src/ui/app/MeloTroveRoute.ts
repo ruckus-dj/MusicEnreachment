@@ -7,9 +7,11 @@ import {
   type LibraryArtistAddress,
   type LibraryIdValidator,
   type LibraryPositionAddress,
+  type LibraryPrimaryArtistResolution,
   type LibraryReleaseAddress,
   parseLibraryArtistAddress,
   parseLibraryPositionAddress,
+  parseLibraryPrimaryArtistResolution,
   parseLibraryReleaseAddress,
 } from "../features/library/libraryDetailRoute";
 import {
@@ -38,6 +40,7 @@ type Destination =
   | {
       kind: "library-release";
       address: LibraryReleaseAddress | LibraryPositionAddress;
+      primaryArtistResolution?: LibraryPrimaryArtistResolution;
     }
   | { kind: "library-artist"; address: LibraryArtistAddress }
   | { kind: "library-catalog" }
@@ -108,6 +111,13 @@ function parseDestination(
     parseLibraryPositionAddress(hash, validateLibraryId) ??
     parseLibraryReleaseAddress(hash, validateLibraryId);
   return release
-    ? { kind: "library-release", address: release }
+    ? {
+        kind: "library-release",
+        address: release,
+        primaryArtistResolution: parseLibraryPrimaryArtistResolution(
+          hash,
+          validateLibraryId,
+        ),
+      }
     : { kind: "home" };
 }

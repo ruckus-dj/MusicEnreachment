@@ -10,11 +10,12 @@ import {
 import { useCallback, useRef, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { LibraryFirstPublicationPreviewResponse } from "../../api/generated/client.schemas";
-import { I18nProvider } from "../../app/i18n/host";
+import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
+import { AggregatePublicationPreviewView } from "../../ui/features/library/AggregatePublicationPreviewView";
 import { ContextPublicationPreviewOutlet } from "../../ui/features/publication/ContextPublicationPreview";
 import {
-  AggregatePublicationPreview,
+  useAggregatePublicationPreviewModel,
   useReleasePublicationPreviewState,
 } from "./AggregatePublicationPreview";
 
@@ -28,10 +29,35 @@ const api = vi.hoisted(() => ({
 vi.mock("../../api/generated/client", () => api);
 
 import {
-  FirstPublicationPreview,
+  firstPublicationPreviewSource,
   type PublicationPreviewController,
   type PublicationPreviewState,
+  useFirstPublicationPreviewModel,
 } from "./FirstPublicationPreview";
+
+function AggregatePublicationPreview(
+  props: Parameters<typeof useAggregatePublicationPreviewModel>[0],
+) {
+  const { locale } = useI18n();
+  const model = useAggregatePublicationPreviewModel(props);
+  return (
+    <AggregatePublicationPreviewView
+      {...model}
+      locale={locale}
+      inlineInspector
+      hideHeading
+    />
+  );
+}
+
+function FirstPublicationPreview(
+  args: Parameters<typeof useFirstPublicationPreviewModel>[0] & {
+    aggregateManaged: true;
+  },
+) {
+  useFirstPublicationPreviewModel(args);
+  return null;
+}
 
 const preview = {
   blockers: [],
@@ -60,26 +86,89 @@ function component(
   refreshToken: number,
   onAdmitted = vi.fn(),
   comparisonOnly = false,
+  positionId = "position-1",
 ) {
   return (
     <I18nProvider>
       <ContextPublicationPreviewOutlet
-        source={{
-          key: "release-1:position-1",
-          Component: FirstPublicationPreview,
-          props: {
-            releaseId: "release-1",
-            positionId: "position-1",
-            refreshToken,
-            comparisonOnly,
-            onAdmitted,
-            onRefresh: vi.fn(),
-          },
-        }}
+        source={firstPublicationPreviewSource("release-1:position-1", {
+          releaseId: "release-1",
+          positionId,
+          refreshToken,
+          comparisonOnly,
+          onAdmitted,
+          onRefresh: vi.fn(),
+        })}
       />
     </I18nProvider>
   );
 }
+
+it("ignores a preview that resolves after dismissing or switching positions", async () => {
+  let resolveDismissed!: (response: {
+    status: number;
+    data: typeof preview;
+  }) => void;
+  let resolveOldPosition!: (response: {
+    status: number;
+    data: typeof preview;
+  }) => void;
+  api.getLibraryFirstPublicationPreview
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDismissed = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOldPosition = resolve;
+        }),
+    )
+    .mockResolvedValueOnce({
+      status: 200,
+      data: { ...preview, context_digest: "new-position-digest" },
+    });
+  api.startLibraryFirstPublication.mockResolvedValue({
+    status: 202,
+    data: { publication: { id: "new-position-operation" } },
+  });
+  const onAdmitted = vi.fn();
+  const view = render(component(0, onAdmitted));
+  const open = () =>
+    fireEvent.click(
+      screen.getByRole("button", { name: "Предпросмотр публикации" }),
+    );
+  open();
+  fireEvent.click(
+    within(screen.getByRole("dialog")).getByRole("button", { name: "Закрыть" }),
+  );
+  // A refresh would issue another request if the discarded result were kept.
+  await act(async () => resolveDismissed({ status: 200, data: preview }));
+  view.rerender(component(1, onAdmitted));
+  expect(api.getLibraryFirstPublicationPreview).toHaveBeenCalledTimes(1);
+
+  open();
+  view.rerender(component(1, onAdmitted, false, "position-2"));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  open();
+  await act(async () => resolveOldPosition({ status: 200, data: preview }));
+  const confirm = within(screen.getByRole("dialog")).getByRole("button", {
+    name: "Опубликовать",
+  });
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+  expect(api.startLibraryFirstPublication).toHaveBeenCalledWith(
+    "release-1",
+    "position-2",
+    expect.objectContaining({ preview_digest: "new-position-digest" }),
+  );
+  await waitFor(() =>
+    expect(onAdmitted).toHaveBeenCalledWith("new-position-operation"),
+  );
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
 
 function AggregatePreviewFixture() {
   const [states, setStates] = useState<
@@ -228,6 +317,64 @@ it("reads the frozen preview without scheduling cover preparation", async () => 
   expect(
     within(dialog).getByText("Новая публикация из выбранного источника"),
   ).toBeVisible();
+});
+
+it("follows preparation only after admission and aborts the read on unmount", async () => {
+  const openStream = vi.fn();
+  const closeStream = vi.fn();
+  class TestEventSource extends EventTarget {
+    constructor() {
+      super();
+      openStream();
+    }
+
+    close = closeStream;
+  }
+  vi.stubGlobal("EventSource", TestEventSource);
+  api.getLibraryFirstPublicationPreview.mockResolvedValue({
+    status: 200,
+    data: preview,
+  });
+  api.startLibraryFirstPublication.mockResolvedValueOnce({
+    status: 202,
+    data: {
+      preparation: {
+        kind: "artwork",
+        state: "pending",
+        operation: { id: "cover-preparation", state: "queued" },
+      },
+    },
+  });
+  api.getOperation.mockReturnValueOnce(new Promise(() => {}));
+
+  const { unmount } = render(component(0));
+  expect(api.getLibraryFirstPublicationPreview).not.toHaveBeenCalled();
+  expect(api.getOperation).not.toHaveBeenCalled();
+  expect(openStream).not.toHaveBeenCalled();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр публикации" }),
+  );
+  const dialog = await screen.findByRole("dialog");
+  const confirm = await within(dialog).findByRole("button", {
+    name: "Опубликовать",
+  });
+  expect(api.getOperation).not.toHaveBeenCalled();
+  expect(openStream).not.toHaveBeenCalled();
+
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+  await waitFor(() =>
+    expect(api.getOperation).toHaveBeenCalledWith(
+      "cover-preparation",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    ),
+  );
+  const signal: AbortSignal = api.getOperation.mock.calls[0][1].signal;
+  expect(openStream).toHaveBeenCalledTimes(1);
+  expect(signal.aborted).toBe(false);
+  unmount();
+  expect(signal.aborted).toBe(true);
+  expect(closeStream).toHaveBeenCalledTimes(1);
 });
 
 it("keeps the preview open when confirmation starts cover preparation, not publication", async () => {
@@ -920,7 +1067,7 @@ it("labels a retained cover preparation and starts it on confirmation", async ()
     name: "Повторная публикация",
   });
   expect(
-    within(dialog).getByText(
+    await within(dialog).findByText(
       "Подготовьте обложку, прежде чем подтверждать замену.",
     ),
   ).toBeVisible();
@@ -1133,7 +1280,7 @@ it("resets an unconfirmed first-publication source choice when the dialog reopen
     name: "Предпросмотр публикации",
   });
   expect(
-    within(dialog).getByRole("radio", { name: "Источник не выбран" }),
+    await within(dialog).findByRole("radio", { name: "Источник не выбран" }),
   ).toBeChecked();
   fireEvent.click(within(dialog).getByRole("radio", { name: /Candidate Two/ }));
   await waitFor(() =>
@@ -1159,7 +1306,7 @@ it("resets an unconfirmed first-publication source choice when the dialog reopen
     name: "Предпросмотр публикации",
   });
   expect(
-    within(dialog).getByRole("radio", { name: "Источник не выбран" }),
+    await within(dialog).findByRole("radio", { name: "Источник не выбран" }),
   ).toBeChecked();
   expect(api.getLibraryFirstPublicationPreview).toHaveBeenLastCalledWith(
     "release-1",

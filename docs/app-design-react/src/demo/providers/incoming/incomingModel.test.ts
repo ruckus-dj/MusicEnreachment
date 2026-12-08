@@ -1,4 +1,6 @@
 import { expect, it } from "vitest";
+import { incomingGroupPlan } from "../../../test/incomingGroupPlan";
+import { removeRootFromInventory } from "../sources/sourceInventory";
 import {
   createSourceScan,
   initialSourceProcessingState,
@@ -12,12 +14,10 @@ import {
   createIncomingState,
   getDraft,
   incomingFixtures,
-  makePlan,
   makeReleasePlan,
-  planRows,
+  planPositionRow,
   providerReleases,
-  providerTags,
-  removeRootFromIncomingInventory,
+  pruneIncomingInventory,
   runAutomaticMatching,
   selectedSourceId,
   sourceIds,
@@ -125,13 +125,13 @@ it("freezes only the current selected source for contextual release publication"
   expect(
     Object.values(plan.assignments).filter((item) => item.included),
   ).toHaveLength(1);
-  expect(planRows(plan, files, releases)[0].file?.id).toBe(selected);
-  expect(planRows(plan, files, releases)[1].assignment?.included).toBe(false);
+  expect(planPositionRow(plan, files, releases)?.file?.id).toBe(selected);
+  expect(plan.assignments[release.tracks[1].id]?.included).toBe(false);
   const manualArtist = { id: "manual-test-artist", name: "New Manual Artist" };
   plan.target.tracks[0].artistId = manualArtist.id;
   release.tracks[0].artistId = manualArtist.id;
   expect(
-    planRows(plan, files, releases, undefined, [manualArtist])[0].nextTags
+    planPositionRow(plan, files, releases, undefined, [manualArtist])?.nextTags
       .ARTIST,
   ).toEqual([manualArtist.name]);
 });
@@ -139,7 +139,7 @@ it("freezes only the current selected source for contextual release publication"
 it("resolves a new manual artist from the supplied registry for tags and path", () => {
   const { state, files, releases } = fresh();
   state.groupId = "north";
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   const localRelease = releases.find((item) => item.id === "north")!;
   const artist = { id: "manual-path-artist", name: "New Manual Artist" };
   plan.target.artistId = artist.id;
@@ -165,7 +165,7 @@ it("projects local publication audio tags from the selected replacement source",
   const { state, files, releases } = fresh();
   state.groupId = "north";
   state.groups.find((group) => group.id === "north")!.mode = "local";
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   const sourceId = "north-extra";
   const track = releases.find((release) => release.id === "north")!.tracks[0];
   track.audioMetadata = {
@@ -180,15 +180,14 @@ it("projects local publication audio tags from the selected replacement source",
       included: true,
     },
   };
-  expect(
-    planRows(plan, files, releases)[0].nextTags.REPLAYGAIN_TRACK_GAIN,
-  ).toEqual(["-8.25"]);
+  expect(applyPlan(plan, files, releases)).toBe(1);
+  expect(track.published?.tags.REPLAYGAIN_TRACK_GAIN).toEqual(["-8.25"]);
 });
 
 it("filters an invalid included row from application while preserving other positions", () => {
   const { state, files, releases } = fresh();
   state.groupId = "north";
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   const local = releases.find((release) => release.id === "north")!;
   const invalid = local.tracks[0];
   const valid = local.tracks[1];
@@ -220,7 +219,7 @@ it("replaces only audio measurement tags on an automatic quality upgrade", () =>
   const { state, files, releases } = fresh();
   state.groupId = "north";
   state.groups.find((group) => group.id === "north")!.mode = "local";
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   const targetTrack = plan.target.tracks[0];
   const track = releases.find((release) => release.id === "north")!.tracks[0];
   if (!track.published?.sourceId)
@@ -462,49 +461,37 @@ it("upgrades strictly better automatic audio without the first-publication setti
 
 it("preserves identical current M4A audio and metadata after source conversion", () => {
   const { state, files, releases } = fresh();
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   const target = plan.target.tracks[0];
   const track = releases.find((release) => release.id === "north")!.tracks[0];
-  if (!track.published) throw new Error("Missing publication baseline");
-  track.published = {
-    ...track.published,
-    tags: providerTags(plan.target, target),
+  plan.assignments = { [target.id]: plan.assignments[target.id] };
+  const destination = { outputDirectory: "/srv/music", format: "m4a" } as const;
+  expect(
+    applyPlan(plan, files, releases, undefined, false, undefined, destination),
+  ).toBe(1);
+  const before = structuredClone(track.published);
+  expect(before).toMatchObject({
     sourceId: "north-f1",
     codec: "ALAC",
     container: "M4A",
-  };
-  plan.assignments = { [target.id]: plan.assignments[target.id] };
-  const before = structuredClone(track.published);
-  const destination = { outputDirectory: "/srv/music", format: "m4a" } as const;
-  expect(
-    planRows(plan, files, releases, undefined, undefined, destination)[0]
-      .action,
-  ).toBe("Без изменений");
+  });
+  expect(before?.tags.TITLE).toEqual([target.title]);
   expect(
     applyPlan(plan, files, releases, undefined, false, undefined, destination),
   ).toBe(0);
   expect(track.published).toEqual(before);
-  expect(track.published.tags.MUSICBRAINZ_TRACKID).toEqual(
-    before.tags.MUSICBRAINZ_TRACKID,
-  );
 });
 
 it("forces an identical current publication through the replacement path", () => {
   const { state, files, releases } = fresh();
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   const target = plan.target.tracks[0];
   const track = releases.find((release) => release.id === "north")!.tracks[0];
-  if (!track.published) throw new Error("Missing publication baseline");
-  track.published = {
-    ...track.published,
-    tags: providerTags(plan.target, target),
-    sourceId: "north-f1",
-    codec: "FLAC",
-  };
   plan.assignments = { [target.id]: plan.assignments[target.id] };
+  expect(applyPlan(plan, files, releases)).toBe(1);
+  expect(applyPlan(plan, files, releases)).toBe(0);
   plan.force = true;
 
-  expect(planRows(plan, files, releases)[0].action).toBe("Заменить");
   expect(
     applyPlan(plan, files, releases, undefined, false, undefined, {
       outputDirectory: "/publish/current",
@@ -521,7 +508,7 @@ it("does not create a providerless release from a stale local plan", () => {
   const { state, files, releases } = fresh();
   state.groupId = "north";
   state.groups.find((group) => group.id === "north")!.mode = "local";
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   plan.localReleaseId = "missing-local-release";
 
   expect(applyPlan(plan, files, releases)).toBe(0);
@@ -538,7 +525,7 @@ it("retains a legacy selected source when saving another association only", () =
   track.sourceIds = [];
   const before = structuredClone(track.published);
   assignFile(group, "p-north-t2", "north-extra", files, releases);
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   for (const assignment of Object.values(plan.assignments))
     assignment.included = false;
   expect(applyPlan(plan, files, releases)).toBe(0);
@@ -585,40 +572,63 @@ it("keeps multiple associated sources and does not auto-select a newly added opt
 it("creates a partial plan, preserves unselected publications, and freezes inventory version", () => {
   const { state, files, releases } = fresh();
   state.groupId = "north";
-  const plan = makePlan(state, files, releases)!;
+  const plan = incomingGroupPlan(state, files, releases);
   plan.assignments["p-north-t1"].included = false;
-  const row = planRows(plan, files, releases).find(
-    (item) => item.targetTrack.id === "p-north-t1",
-  )!;
-  expect(row.action).toBe("Пропустить");
-  expect(row.previous?.codec).toBe("MP3");
+  const [track, selected] = releases.find(
+    (item) => item.id === "north",
+  )!.tracks;
+  selected.published = null;
+  const before = structuredClone(track.published);
+  expect(before?.codec).toBe("MP3");
+  expect(applyPlan(plan, files, releases)).toBeGreaterThan(0);
+  expect(track.published).toEqual(before);
+  expect(selected.published).not.toBeNull();
   expect(plan.inventoryVersion).toBe(0);
-  removeRootFromIncomingInventory("root-inbox", state, files, releases);
-  expect(state.inventoryVersion).toBe(1);
-  expect(plan.inventoryVersion).not.toBe(state.inventoryVersion);
-  expect(row.previous?.codec).toBe("MP3");
+  const inventory = removeRootFromInventory(files, releases, "root-inbox");
+  const updated = pruneIncomingInventory(state, inventory.orphaned);
+  expect(updated.inventoryVersion).toBe(1);
+  expect(plan.inventoryVersion).not.toBe(updated.inventoryVersion);
 });
 
 it("removes only inventory locations and clears selected-source authority without replacement", () => {
   const { state, files, releases } = fresh();
   const group = state.groups.find((item) => item.id === "north")!;
-  const draft = getDraft(group, files, providerReleases, releases);
   const beforePublication = structuredClone(
     releases
       .find((item) => item.id === "north")!
       .tracks.map((track) => track.published),
   );
-  assignFile(group, "p-north-t3", "north-f3", files, releases);
-  removeRootFromIncomingInventory("root-library", state, files, releases);
-  expect(files["north-f3"].available).toBe(false);
+  expect(assignFile(group, "p-north-t3", "north-f3", files, releases)).toBe(
+    true,
+  );
+  expect(assignFile(group, "p-north-t3", "north-extra", files, releases)).toBe(
+    true,
+  );
+  const previousDraft = getDraft(group, files, providerReleases, releases);
+  previousDraft["p-north-t3"].selectedSourceId = "north-f3";
+  const inventory = removeRootFromInventory(files, releases, "root-library");
+  const updated = pruneIncomingInventory(state, inventory.orphaned);
+  const nextGroup = updated.groups.find((item) => item.id === group.id)!;
+  const draft = getDraft(
+    nextGroup,
+    inventory.files,
+    providerReleases,
+    inventory.releases,
+  );
+  expect(inventory.orphaned.has("north-f3")).toBe(true);
+  expect(inventory.files["north-f3"]?.available ?? false).toBe(false);
+  expect(nextGroup.fileIds).not.toContain("north-f3");
   expect(selectedSourceId(draft["p-north-t3"])).toBeNull();
+  expect(draft["p-north-t3"].sourceIds).toEqual(["north-extra"]);
+  expect(draft["p-north-t3"].sourceMeta).not.toHaveProperty("north-f3");
+  expect(previousDraft["p-north-t3"].selectedSourceId).toBe("north-f3");
   expect(
-    releases
+    inventory.releases
       .find((item) => item.id === "north")!
       .tracks.find((track) => track.id === "north-t3")?.sourceId,
   ).toBeNull();
   expect(
-    releases
+    inventory.releases
       .find((item) => item.id === "north")!
       .tracks.map((track) => track.published),
   ).toEqual(beforePublication);

@@ -1,4 +1,4 @@
-import { type RefObject, useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
 import {
@@ -6,9 +6,12 @@ import {
   releaseControlButtonClass,
 } from "./libraryReleaseControlStyles";
 import { releaseCoverEditorCopy } from "./releaseCoverEditorCopy";
+import { useCoverFileURL } from "./useCoverFileURL";
 
 export type ReleaseCoverEditorImage = {
   imageSrc?: string;
+  /** Browser File whose bytes this view previews through an owned object URL. */
+  file?: File;
   checksum?: string;
 };
 
@@ -41,13 +44,11 @@ export type ReleaseCoverEditorViewProps = {
   releaseId: string;
   selected?: ReleaseCoverEditorImage;
   pending?: ReleaseCoverEditorImage;
-  fileInput: RefObject<HTMLInputElement | null>;
   busy: boolean;
-  savePendingDisabled: boolean;
   applyDisabled: boolean;
   retryDisabled: boolean;
-  onFileChange: (file?: File) => void;
-  onSavePending: () => void;
+  /** Stages the chosen browser File as the host-owned immutable draft. */
+  stageUpload: (file: File) => void;
   onApply: () => void;
   onRetry: () => void;
   /** Closing the dialog; never mutates the current cover. */
@@ -231,7 +232,7 @@ function CoverPreview({
   headingId,
 }: {
   heading: string;
-  image?: ReleaseCoverEditorImage;
+  image?: { imageSrc?: string; checksum?: string };
   alt: string;
   locale: Locale;
   headingId: string;
@@ -280,13 +281,10 @@ export function ReleaseCoverEditorView({
   releaseId,
   selected,
   pending,
-  fileInput,
   busy,
-  savePendingDisabled,
   applyDisabled,
   retryDisabled,
-  onFileChange,
-  onSavePending,
+  stageUpload,
   onApply,
   onRetry,
   onCancel,
@@ -299,6 +297,20 @@ export function ReleaseCoverEditorView({
   const descriptionId = useId();
   const availableHeadingId = useId();
   const revealed = useRef(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState<{ releaseId: string; file: File }>();
+  const upload = draft?.releaseId === releaseId ? draft.file : undefined;
+  const uploadReady =
+    upload?.type === "image/png" || upload?.type === "image/jpeg";
+  const selectedFile = useCoverFileURL(selected?.file);
+  const pendingFile = useCoverFileURL(pending?.file);
+  const selectedSrc = selected?.file ? selectedFile : selected?.imageSrc;
+  const pendingSrc = pending?.file ? pendingFile : pending?.imageSrc;
+
+  function clearDraft() {
+    setDraft(undefined);
+    if (fileInput.current) fileInput.current.value = "";
+  }
 
   useEffect(() => {
     if (revealed.current) return;
@@ -330,20 +342,20 @@ export function ReleaseCoverEditorView({
       </header>
       <div className="grid min-w-0 gap-5 lg:grid-cols-[minmax(0,240px)_minmax(0,1fr)]">
         <div
-          className={`grid min-w-0 content-start gap-4 ${pending?.imageSrc ? "grid-cols-2 lg:grid-cols-1" : ""}`}
+          className={`grid min-w-0 content-start gap-4 ${pendingSrc ? "grid-cols-2 lg:grid-cols-1" : ""}`}
         >
           <CoverPreview
             heading={text.selectedCover}
             headingId={`${releaseId}-selected-cover-heading`}
-            image={selected}
+            image={{ imageSrc: selectedSrc, checksum: selected?.checksum }}
             alt={text.selectedCoverAlt}
             locale={locale}
           />
-          {pending?.imageSrc && (
+          {pendingSrc && (
             <CoverPreview
               heading={text.pendingCover}
               headingId={`${releaseId}-pending-cover-heading`}
-              image={pending}
+              image={{ imageSrc: pendingSrc, checksum: pending?.checksum }}
               alt={text.pendingCoverAlt}
               locale={locale}
             />
@@ -372,14 +384,21 @@ export function ReleaseCoverEditorView({
                 className="max-w-full rounded bg-[var(--raised)] text-[var(--ink)] max-[599px]:min-h-10"
                 accept="image/png,image/jpeg"
                 disabled={busy}
-                onChange={(event) => onFileChange(event.target.files?.[0])}
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  setDraft(file ? { releaseId, file } : undefined);
+                }}
               />
             </label>
             <button
               type="button"
               className={secondaryButtonClass}
-              disabled={savePendingDisabled}
-              onClick={onSavePending}
+              disabled={busy || !uploadReady}
+              onClick={() => {
+                if (!upload || !uploadReady || busy) return;
+                stageUpload(upload);
+                clearDraft();
+              }}
             >
               {text.uploadCover}
             </button>

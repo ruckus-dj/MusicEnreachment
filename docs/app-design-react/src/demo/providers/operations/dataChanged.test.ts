@@ -1,4 +1,8 @@
 import { expect, it, vi } from "vitest";
+import {
+  createDemoDataChangedStream,
+  demoDataChanged,
+} from "../../../test/demoDataChanged";
 import { parseMeloTroveRoute } from "../../../ui/app/MeloTroveRoute";
 import {
   createIncomingState,
@@ -6,15 +10,12 @@ import {
 } from "../incoming/incomingModel";
 import { originalArtists, originalReleases } from "../library/catalogData";
 import {
-  createDemoDataChangedStream,
-  demoDataChanged,
   demoDataChangedAppliesToRoute,
   mergeDemoLibraryReleases,
   replaceDemoIncomingGroup,
   replaceDemoIncomingGroups,
   replaceDemoLibraryArtist,
   replaceDemoLibraryRelease,
-  retainDemoSelectedTracks,
 } from "./dataChanged";
 
 function draftGroup(group: IncomingGroup): IncomingGroup {
@@ -68,13 +69,6 @@ it("applies one exact release snapshot and appends a new edition", () => {
   expect(replaceDemoLibraryRelease(current, added).at(-1)?.id).toBe(
     "added-release",
   );
-});
-
-it("retains selected positions that still exist", () => {
-  const selected = new Set(["north-t1", "removed-track"]);
-  const retained = retainDemoSelectedTracks(selected, originalReleases);
-  expect(retained.has("north-t1")).toBe(true);
-  expect(retained.has("removed-track")).toBe(false);
 });
 
 it("keeps local drafts while replacing the incoming list and selection", () => {

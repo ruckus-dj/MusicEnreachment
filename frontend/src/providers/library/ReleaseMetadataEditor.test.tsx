@@ -8,16 +8,17 @@ import {
   within,
 } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { LibraryMetadataGetResponse } from "../../api/generated/client.schemas";
 import { I18nProvider } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
+import { LibraryPositionMetadataEditorOutlet } from "../../ui/features/library/metadata/LibraryPositionMetadataEditorOutlet";
 import { ReleaseMetadataEditorOutlet } from "../../ui/features/library/metadata/ReleaseMetadataEditorOutlet";
 import {
-  ReleaseMetadataEditor,
-  ScopedLibraryMetadataEditor,
+  useReleaseMetadataEditorModel,
+  useScopedLibraryMetadataEditorModel,
 } from "./ReleaseMetadataEditor";
 
 const releaseId = "release-metadata-editor-test";
@@ -122,15 +123,36 @@ function renderMetadataEditor(children: ReactNode) {
   );
 }
 
-function ReleaseMetadataEditorHarness({ releaseId }: { releaseId: string }) {
+function ReleaseMetadataEditorHarness({
+  releaseId,
+  visible,
+}: {
+  releaseId: string;
+  visible?: boolean;
+}) {
   return (
     <ReleaseMetadataEditorOutlet
+      visible={visible}
       source={{
-        bind: (children: ReactNode, visible: boolean) => (
-          <ReleaseMetadataEditor releaseId={releaseId} visible={visible}>
-            {children}
-          </ReleaseMetadataEditor>
-        ),
+        key: releaseId,
+        useModel(editing) {
+          return useReleaseMetadataEditorModel({ releaseId }, editing);
+        },
+      }}
+    />
+  );
+}
+
+function ScopedLibraryMetadataEditor(
+  props: Parameters<typeof useScopedLibraryMetadataEditorModel>[0],
+) {
+  return (
+    <LibraryPositionMetadataEditorOutlet
+      source={{
+        key: `${props.scope}:${props.releaseId ?? ""}:${props.ownerId}`,
+        useModel(editing) {
+          return useScopedLibraryMetadataEditorModel(props, editing);
+        },
       }}
     />
   );
@@ -195,6 +217,79 @@ it("keeps release basics visible and editable outside closed metadata groups", a
   expect(titleField).toHaveFocus();
   fireEvent.click(within(release).getByRole("button", { name: "Отмена" }));
   await waitFor(() => expect(editButton).toHaveFocus());
+});
+
+it("keeps an unsaved release draft when the outlet is hidden and shown", async () => {
+  const storage = createMemoryStorage();
+  storage.setItem("melotrove-language", "ru");
+  vi.stubGlobal("localStorage", storage);
+  server.use(
+    http.get(`*/api/library/releases/${releaseId}/metadata`, () =>
+      HttpResponse.json(metadata(3)),
+    ),
+  );
+  function ToggleEditor() {
+    const [visible, setVisible] = useState(true);
+    return (
+      <>
+        <button type="button" onClick={() => setVisible((value) => !value)}>
+          Toggle editor
+        </button>
+        <ReleaseMetadataEditorHarness releaseId={releaseId} visible={visible} />
+      </>
+    );
+  }
+  renderMetadataEditor(<ToggleEditor />);
+  const edit = screen.getByRole("button", { name: "Изменить" });
+  await waitFor(() => expect(edit).toBeEnabled());
+  fireEvent.click(edit);
+  const title = () => screen.getByRole("textbox", { name: "Название" });
+  fireEvent.change(title(), { target: { value: "Unsaved title" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Дата выпуска" }), {
+    target: { value: "2024-13" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Введите корректную дату",
+  );
+
+  const toggle = screen.getByRole("button", { name: "Toggle editor" });
+  fireEvent.click(toggle);
+  expect(screen.queryByRole("textbox", { name: "Название" })).toBeNull();
+  toggle.focus();
+  fireEvent.click(toggle);
+  expect(title()).toHaveValue("Unsaved title");
+  expect(screen.getByRole("textbox", { name: "Дата выпуска" })).toHaveValue(
+    "2024-13",
+  );
+  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  expect(toggle).toHaveFocus();
+});
+
+it("reads the genre catalog only after opening the draft genre picker", async () => {
+  const storage = createMemoryStorage();
+  storage.setItem("melotrove-language", "ru");
+  vi.stubGlobal("localStorage", storage);
+  const readCatalog = vi.fn();
+  server.use(
+    http.get(`*/api/library/releases/${releaseId}/metadata`, () =>
+      HttpResponse.json(metadata(3)),
+    ),
+    http.get("*/api/genres/catalog", () => {
+      readCatalog();
+      return HttpResponse.json({ count: 0 });
+    }),
+  );
+  renderMetadataEditor(<ReleaseMetadataEditorHarness releaseId={releaseId} />);
+  const edit = screen.getByRole("button", { name: "Изменить" });
+  await waitFor(() => expect(edit).toBeEnabled());
+  expect(readCatalog).not.toHaveBeenCalled();
+
+  fireEvent.click(edit);
+  const genres = screen.getByRole("button", { name: /Жанры релиза/ });
+  expect(readCatalog).not.toHaveBeenCalled();
+  fireEvent.click(genres);
+  await waitFor(() => expect(readCatalog).toHaveBeenCalledTimes(1));
 });
 
 it("saves recording and position title overrides through their own scopes", async () => {
@@ -1082,7 +1177,7 @@ it("requires a name for a newly added contributor before saving that draft", asy
   const edit = within(position).getByRole("button", { name: "Изменить" });
   await waitFor(() => expect(edit).toBeEnabled());
   fireEvent.click(edit);
-  openGroup(position, "Участники");
+  const contributors = openGroup(position, "Участники");
 
   fireEvent.change(
     within(position).getByRole("combobox", { name: "Добавить роль" }),
@@ -1099,8 +1194,13 @@ it("requires a name for a newly added contributor before saving that draft", asy
     within(position).getByText("Укажите имя участника."),
   ).toBeInTheDocument();
 
-  fireEvent.click(within(position).getByRole("button", { name: "Сохранить" }));
+  fireEvent.click(contributors);
+  const save = within(position).getByRole("button", { name: "Сохранить" });
+  save.focus();
+  fireEvent.click(save);
   expect(patchBodies).toHaveLength(0);
+  await waitFor(() => expect(name).toHaveFocus());
+  expect(contributors.parentElement).toHaveAttribute("open");
   expect(
     (await within(position).findAllByRole("alert")).some((alert) =>
       alert.textContent?.includes("Укажите имя участника."),

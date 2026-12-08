@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestConditionalRuntimeUpdateRejectsStaleBaselineAndPreservesOtherSettings(t *testing.T) {

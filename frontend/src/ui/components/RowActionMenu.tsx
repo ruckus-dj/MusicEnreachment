@@ -57,7 +57,7 @@ function EllipsisIcon() {
   );
 }
 
-export type RowActionMenuProps = {
+type RowActionMenuProps = {
   /** Accessible name for the trigger and the menu. */
   label: string;
   actions: readonly RowActionMenuItem[];

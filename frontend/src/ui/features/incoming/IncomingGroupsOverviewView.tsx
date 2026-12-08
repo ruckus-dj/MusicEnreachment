@@ -4,7 +4,7 @@ import {
   type IncomingFileDestination,
 } from "./IncomingFileActions";
 
-export type IncomingGroupViewFile = {
+type IncomingGroupViewFile = {
   id: string;
   trackNumber?: number | string;
   title: string;
@@ -15,12 +15,12 @@ export type IncomingGroupViewFile = {
   canCreateGroup: boolean;
 };
 
-export type IncomingGroupViewPath = {
+type IncomingGroupViewPath = {
   key: string;
   label: string;
 };
 
-export type IncomingGroupViewRow = {
+type IncomingGroupViewRow = {
   id: string;
   name: string;
   secondary: string;
@@ -35,7 +35,7 @@ export type IncomingGroupViewRow = {
   destinations: readonly IncomingFileDestination[];
 };
 
-export type IncomingGroupsOverviewLabels = {
+type IncomingGroupsOverviewLabels = {
   caption: string;
   group: string;
   filesPaths: string;
@@ -54,14 +54,14 @@ export type IncomingGroupsOverviewLabels = {
   openGroupAction: string;
 };
 
-export type IncomingGroupMoveHandler = (
+type IncomingGroupMoveHandler = (
   groupId: string,
   memberId: string,
   targetGroupId: string,
   focus: boolean,
 ) => void;
 
-export type IncomingGroupsOverviewViewProps = {
+type IncomingGroupsOverviewViewProps = {
   labels: IncomingGroupsOverviewLabels;
   rows: readonly IncomingGroupViewRow[];
   onToggle: (groupId: string) => void;

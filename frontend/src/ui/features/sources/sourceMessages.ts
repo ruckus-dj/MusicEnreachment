@@ -153,6 +153,14 @@ const en = {
     "The source is used by an active scan. Path changes and deletion were rejected; retry after the scan completes.",
   deleteConfirmationStale:
     "Deletion confirmation no longer matches the current source. Refresh the page and retry.",
+  rootActive:
+    "Removal blocked: this source has queued or running processing. Wait for it to finish, then try again.",
+  rootChanged:
+    "Confirmation is out of date because the source path or inventory changed. Review the current source and try again.",
+  pathScanActive:
+    "The folder cannot be changed while this source is being scanned.",
+  cleanupSelectionStale:
+    "The selected copies are no longer all eligible. Refresh the selection and choose again.",
   sourcePathRejected:
     "The server rejected this source: the path must be an existing readable server directory, must not overlap MeloTrove directories, and must not duplicate a registered path.",
   requestFailed: "The request failed.",
@@ -352,6 +360,14 @@ const ru: Record<keyof typeof en, string> = {
     "Каталог участвует в активном сканировании. Изменение пути и удаление отклонены сервером: повторите после завершения сканирования.",
   deleteConfirmationStale:
     "Подтверждение удаления не совпало с текущим каталогом: обновите страницу и повторите.",
+  rootActive:
+    "Удаление заблокировано: для этого источника есть записи в очереди или выполняется обработка. Дождитесь завершения и повторите попытку.",
+  rootChanged:
+    "Подтверждение устарело: путь или инвентарь источника изменился. Проверьте текущее состояние и повторите попытку.",
+  pathScanActive:
+    "Каталог нельзя изменить, пока выполняется сканирование источника.",
+  cleanupSelectionStale:
+    "Выбранные копии больше не все доступны для очистки. Обновите подборку и выберите заново.",
   sourcePathRejected:
     "Сервер отклонил каталог: путь должен быть существующим читаемым каталогом на сервере, не пересекаться с каталогами MeloTrove и не повторять уже зарегистрированный путь.",
   requestFailed: "Не удалось выполнить запрос.",

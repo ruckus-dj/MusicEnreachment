@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { common, createNamespace } from "../../ui/i18n/catalog";
+import { createNamespace } from "../../ui/i18n/createNamespace";
 import { createTranslator } from "../../ui/i18n/translator";
+
+const common = createNamespace({
+  en: { language: "Language" },
+  ru: { language: "Язык" },
+});
 
 describe("createTranslator", () => {
   it("translates typed namespace keys for the resolved locale", () => {

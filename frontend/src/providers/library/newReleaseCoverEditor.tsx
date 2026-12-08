@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   applyLibraryReleaseCover,
   getGetLibraryReleaseCoverImageUrl,
@@ -21,10 +21,7 @@ import {
   libraryReleaseText,
   renderLibraryReleaseText,
 } from "../../ui/features/library/libraryReleaseMessages";
-import {
-  ReleaseCoverEditorDataBinder,
-  type ReleaseCoverEditorModel,
-} from "../../ui/features/library/ReleaseCoverEditorOutlet";
+import type { ReleaseCoverEditorModel } from "../../ui/features/library/ReleaseCoverEditorOutlet";
 import type { ReleaseCoverCandidateChoice } from "../../ui/features/library/ReleaseCoverEditorView";
 
 type Props = {
@@ -38,7 +35,6 @@ type Props = {
    */
   onAuthorityConflict?: () => void;
   onCoverSnapshot?: (releaseId: string, selectedGeneration?: string) => void;
-  children: ReactNode;
 };
 
 function errorMessage(data: unknown, status: number): Error {
@@ -78,23 +74,6 @@ type StageResult =
   | { status: "staged"; cover: ReleaseCoverSummary }
   | { status: "failed" };
 
-/** Browser preview of actual File bytes; absent when the runtime has no URLs. */
-function useFilePreview(file: File | undefined): string | undefined {
-  const [preview, setPreview] = useState<{ file: File; url: string }>();
-  useEffect(() => {
-    if (!file || typeof URL.createObjectURL !== "function") {
-      setPreview(undefined);
-      return;
-    }
-    const url = URL.createObjectURL(file);
-    setPreview({ file, url });
-    return () => {
-      URL.revokeObjectURL(url);
-    };
-  }, [file]);
-  return preview && preview.file === file ? preview.url : undefined;
-}
-
 function imageData(bytes: Uint8Array): string {
   let binary = "";
   const chunk = 0x8000;
@@ -108,14 +87,13 @@ function acceptableImage(file: File): boolean {
   return file.type === "image/png" || file.type === "image/jpeg";
 }
 
-export function ReleaseCoverEditor({
+export function useReleaseCoverEditorModel({
   releaseId,
   epoch,
   onOperationsAdmitted,
   onAuthorityConflict,
   onCoverSnapshot,
-  children,
-}: Props) {
+}: Props): ReleaseCoverEditorModel {
   const { locale } = useI18n();
   const displayText = (value: LibraryReleaseText) =>
     renderLibraryReleaseText(locale, value);
@@ -126,7 +104,6 @@ export function ReleaseCoverEditor({
       generation: requestScope.current.generation + 1,
     };
   const [cover, setCover] = useState<ReleaseCoverSummary>();
-  const [file, setFile] = useState<File>();
   const [draft, setDraft] = useState<CoverDraft>();
   /** Pending generation this host intends to promote on Apply. */
   const [applyTarget, setApplyTarget] = useState<string>();
@@ -136,18 +113,12 @@ export function ReleaseCoverEditor({
   });
   const [error, setError] = useState<LibraryReleaseText | "">("");
   const [notice, setNotice] = useState<LibraryReleaseText | "">("");
-  const fileInput = useRef<HTMLInputElement>(null);
   const candidateRequest = useRef(0);
   const mounted = useRef(true);
   const onCoverSnapshotRef = useRef(onCoverSnapshot);
   const onAuthorityConflictRef = useRef(onAuthorityConflict);
   const isActive = (scope: RequestScope) =>
     mounted.current && requestScope.current === scope;
-  const draftPreview = useFilePreview(
-    draft?.releaseId === releaseId && draft.kind === "file"
-      ? draft.file
-      : undefined,
-  );
   useEffect(() => {
     onCoverSnapshotRef.current = onCoverSnapshot;
     onAuthorityConflictRef.current = onAuthorityConflict;
@@ -164,7 +135,6 @@ export function ReleaseCoverEditor({
     let active = true;
     candidateRequest.current += 1;
     setCover(undefined);
-    setFile(undefined);
     setDraft(undefined);
     setApplyTarget(undefined);
     setBusy(false);
@@ -274,25 +244,15 @@ export function ReleaseCoverEditor({
     setNotice("");
   }
 
-  function chooseFile(next?: File) {
-    setFile(next);
-    setError("");
-    setNotice("");
-  }
-
-  function armFile() {
-    if (busy || !file || !acceptableImage(file)) return;
+  function stageUpload(file: File) {
+    if (busy || !acceptableImage(file)) return;
     setDraft({ kind: "file", releaseId, file });
-    setFile(undefined);
-    if (fileInput.current) fileInput.current.value = "";
     setError("");
     setNotice("");
   }
 
   function dismiss() {
     setDraft(undefined);
-    setFile(undefined);
-    if (fileInput.current) fileInput.current.value = "";
     setError("");
     setNotice("");
   }
@@ -381,8 +341,6 @@ export function ReleaseCoverEditor({
         intended = staged.pending_generation;
         setCover(staged);
         setDraft(undefined);
-        setFile(undefined);
-        if (fileInput.current) fileInput.current.value = "";
         failureKey = "applyCoverFailed";
       }
       if (!intended) {
@@ -503,7 +461,7 @@ export function ReleaseCoverEditor({
     activeDraft?.kind === "candidate"
       ? { imageSrc: activeDraft.thumbnailSrc, checksum: undefined }
       : activeDraft?.kind === "file"
-        ? { imageSrc: draftPreview, checksum: undefined }
+        ? { file: activeDraft.file, checksum: undefined }
         : cover?.pending_generation
           ? {
               imageSrc: imageURL(cover.pending_generation),
@@ -511,7 +469,7 @@ export function ReleaseCoverEditor({
             }
           : undefined;
 
-  const model: ReleaseCoverEditorModel = {
+  return {
     releaseId,
     selected: cover?.selected_generation
       ? {
@@ -520,14 +478,11 @@ export function ReleaseCoverEditor({
         }
       : undefined,
     pending,
-    fileInput,
     busy,
-    savePendingDisabled: !file || !acceptableImage(file) || busy,
     applyDisabled:
       busy || !cover || !epoch || (!activeDraft && !applyPendingAvailable),
     retryDisabled: busy || !epoch || !cover?.selected_generation,
-    onFileChange: chooseFile,
-    onSavePending: armFile,
+    stageUpload,
     onApply: () => void applyCover(),
     onRetry: () => void retrySelected(),
     onDismiss: dismiss,
@@ -556,10 +511,4 @@ export function ReleaseCoverEditor({
         ? displayText(error)
         : undefined,
   };
-
-  return (
-    <ReleaseCoverEditorDataBinder model={model}>
-      {children}
-    </ReleaseCoverEditorDataBinder>
-  );
 }

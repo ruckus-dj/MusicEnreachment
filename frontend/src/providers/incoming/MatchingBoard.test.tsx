@@ -1,17 +1,25 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { I18nProvider } from "../../app/i18n/host";
+import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
-import { decodeMatchingFilePayload } from "../../ui/features/matching/MatchingDnD";
 import {
-  MatchingBoard,
-  type MatchingBoardAutomaticAssignments,
-  type MatchingBoardSavedScores,
+  type MatchingBoardProps,
+  MatchingBoard as MatchingBoardView,
+} from "../../ui/features/matching/MatchingBoard";
+import {
   matchingBoardAutomaticForRelease,
   matchingBoardSavedScore,
-  matchingBoardSavedTrack,
-  matchingBoardScoresFromCandidates,
-} from "./MatchingBoard";
+} from "../../ui/features/matching/scoring";
+import type {
+  MatchingWorkspaceAutomaticAssignments,
+  MatchingWorkspaceSavedScores,
+} from "../../ui/features/matching/types";
+import { matchingBoardScoresFromCandidates } from "./MatchingBoard";
+
+function MatchingBoard(props: Omit<MatchingBoardProps, "locale">) {
+  const { locale } = useI18n();
+  return <MatchingBoardView {...props} locale={locale} />;
+}
 
 const release = {
   provider_release_id: "release-1",
@@ -54,14 +62,14 @@ const sources = [
   { id: "member-3", label: "member-3.flac" },
 ];
 
-const automaticAssignments: MatchingBoardAutomaticAssignments = {
+const automaticAssignments: MatchingWorkspaceAutomaticAssignments = {
   "release-1": {
     "member-1": "track-1",
     "member-2": "track-2",
   },
 };
 
-const savedScores: MatchingBoardSavedScores = {
+const savedScores: MatchingWorkspaceSavedScores = {
   "release-1": {
     "member-1": { "track-1": 0.87, "track-9": 0.88 },
     "member-2": { "track-2": 0.42 },
@@ -318,19 +326,9 @@ it("keys saved scores by release, member, and track", () => {
   expect(matchingBoardAutomaticForRelease(scopedAutomatic, release)).toEqual(
     scopedAutomatic,
   );
-  expect(matchingBoardSavedTrack(scopedAutomatic, release, "member-1")).toBe(
-    "track-1",
-  );
   expect(
     matchingBoardSavedScore(scopedScores, release, "member-1", "track-1"),
   ).toBe(0.87);
-});
-
-it("rejects drag payloads from another group", () => {
-  const payload = JSON.stringify({ groupId: "group-1", fileId: "member-2" });
-  expect(decodeMatchingFilePayload(payload, "group-1")).toBe("member-2");
-  expect(decodeMatchingFilePayload(payload, "group-2")).toBeNull();
-  expect(decodeMatchingFilePayload("not json", "group-1")).toBeNull();
 });
 
 it("projects only selected-release candidate scores by member and track", () => {

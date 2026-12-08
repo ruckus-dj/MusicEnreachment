@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"math/big"
 	"path"
 	"sort"
 	"strings"
@@ -16,85 +15,6 @@ const (
 	matchingExperimentMaximumMembers = matchingLayoutMaximumMembers
 	matchingExperimentScoreShift     = 53
 )
-
-// MatchingExperimentStructuralStatus separates a complete raw layout from an
-// incomplete one. "Raw" means every member has an unused position in the
-// containing-folder constraints, without applying the assignment score floor.
-type MatchingExperimentStructuralStatus string
-
-const (
-	MatchingExperimentStructuralFull          MatchingExperimentStructuralStatus = "full"
-	MatchingExperimentStructuralIncomplete    MatchingExperimentStructuralStatus = "incomplete"
-	MatchingExperimentStructuralIndeterminate MatchingExperimentStructuralStatus = "indeterminate"
-)
-
-// MatchingExperimentScoreStatus separates a qualifying full assignment from a
-// structurally complete layout whose combined scores never reach the floor.
-type MatchingExperimentScoreStatus string
-
-const (
-	MatchingExperimentScoreQualified      MatchingExperimentScoreStatus = "qualified"
-	MatchingExperimentScoreBelowThreshold MatchingExperimentScoreStatus = "below_threshold"
-	MatchingExperimentScoreIndeterminate  MatchingExperimentScoreStatus = "indeterminate"
-	MatchingExperimentScoreNotEvaluated   MatchingExperimentScoreStatus = "not_evaluated"
-)
-
-// MatchingExperimentReleaseProfileMember records the current release-profile
-// gate evidence for one explicit member. BestConfidence is the member's best
-// release-profile confidence within the release, matching the existing release
-// selection calculation.
-type MatchingExperimentReleaseProfileMember struct {
-	FileID         string  `json:"file_id"`
-	Present        bool    `json:"present"`
-	BestConfidence float64 `json:"best_confidence"`
-}
-
-// MatchingExperimentLayoutReport is the diagnostic result for one release.
-// Choices are returned only for a uniquely optimal qualifying full assignment;
-// they are nil for a tie. AcrossLayoutTie is an annotation only: no automatic
-// winner or selected release is produced.
-type MatchingExperimentLayoutReport struct {
-	ReleaseID string `json:"release_id"`
-
-	StructuralStatus MatchingExperimentStructuralStatus `json:"structural_status"`
-	StructuralFull   bool                               `json:"structural_full"`
-	StructuralReason string                             `json:"structural_reason,omitempty"`
-
-	ScoreStatus MatchingExperimentScoreStatus `json:"score_status"`
-	ScoreReason string                        `json:"score_reason,omitempty"`
-
-	QualifiedFull bool `json:"qualified_full"`
-	// BestFullScore is the exact optimal full-assignment sum of qualifying
-	// combined scores, scaled by 2^53 and accumulated without floating-point
-	// addition.
-	BestFullScore      uint64  `json:"best_full_score,string"`
-	BestFullScoreFloat float64 `json:"best_full_score_float"`
-	// DistinctOptimalAssignments is 0 when no qualifying full assignment was
-	// proven, 1 for a unique optimum, and 2 for at least two optimal layouts.
-	DistinctOptimalAssignments int  `json:"distinct_optimal_assignments"`
-	WithinLayoutTie            bool `json:"within_layout_tie"`
-	AcrossLayoutTie            bool `json:"across_layout_tie"`
-
-	// Choices maps file member IDs to release position candidate IDs for a
-	// unique qualifying optimum only. A tied layout never exposes a witness.
-	Choices map[string]string `json:"choices,omitempty"`
-
-	// ReleaseProfileGate is the existing per-member best release-profile >= 0.70
-	// gate for all members. It is reported independently of assignment status.
-	ReleaseProfileGate    bool                                     `json:"release_profile_gate"`
-	ReleaseProfileSum     float64                                  `json:"release_profile_sum"`
-	ReleaseProfileMembers []MatchingExperimentReleaseProfileMember `json:"release_profile_members"`
-
-	IndeterminateReason string `json:"indeterminate_reason,omitempty"`
-}
-
-// MatchingExperimentLayoutComparison is the complete deterministic comparison.
-// Layouts are ordered by release ID; scores are compared by the caller and no
-// layout is chosen automatically.
-type MatchingExperimentLayoutComparison struct {
-	Members int                              `json:"members"`
-	Layouts []MatchingExperimentLayoutReport `json:"layouts"`
-}
 
 type matchingExperimentPosition = matchingLayoutPosition
 type matchingExperimentEdge = matchingLayoutEdge
@@ -118,74 +38,8 @@ type matchingExperimentComponentResult struct {
 	bestScore          uint64
 	withinTie          bool
 	uniquenessUnknown  bool
-	// witness is a deterministic optimum even when withinTie is set. The
-	// experiment report only exposes choices for a unique optimum.
+	// witness is a deterministic optimum even when withinTie is set.
 	witness map[string]int
-	choices map[string]int
-}
-
-// CompareMatchingExperimentLayouts compares complete release layouts for the
-// explicit group members. Every member receives exactly one position; members
-// that share a canonical containing folder cannot reuse a position, while
-// members in disjoint folders may reuse the same release position. The result
-// reports raw structural feasibility separately from the combined-score floor,
-// reports the existing release-profile gate separately, annotates both tie
-// scopes, and never returns an automatic release winner.
-//
-// The calculation is deterministic and offline. A deterministic search bound
-// reports indeterminate instead of substituting a partial or guessed layout.
-func CompareMatchingExperimentLayouts(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingExperimentLayoutComparison, error) {
-	if err := ctx.Err(); err != nil {
-		return MatchingExperimentLayoutComparison{}, err
-	}
-	layouts, memberCount, err := matchingExperimentBuildLayouts(input)
-	if err != nil {
-		return MatchingExperimentLayoutComparison{}, err
-	}
-	comparison := MatchingExperimentLayoutComparison{
-		Members: memberCount,
-		Layouts: make([]MatchingExperimentLayoutReport, 0, len(layouts)),
-	}
-	for _, layout := range layouts {
-		report, err := layout.report(ctx)
-		if err != nil {
-			return MatchingExperimentLayoutComparison{}, err
-		}
-		comparison.Layouts = append(comparison.Layouts, report)
-	}
-
-	bestKnown := false
-	unresolved := false
-	var bestScore uint64
-	bestCount := 0
-	for _, report := range comparison.Layouts {
-		if report.StructuralStatus == MatchingExperimentStructuralIndeterminate ||
-			(report.ScoreStatus == MatchingExperimentScoreIndeterminate && !report.QualifiedFull) {
-			unresolved = true
-		}
-		if !report.QualifiedFull {
-			continue
-		}
-		if !bestKnown || report.BestFullScore > bestScore {
-			bestKnown = true
-			bestScore = report.BestFullScore
-			bestCount = 1
-		} else if report.BestFullScore == bestScore {
-			bestCount++
-		}
-	}
-	if bestKnown && bestCount > 1 && !unresolved {
-		for i := range comparison.Layouts {
-			if comparison.Layouts[i].QualifiedFull && comparison.Layouts[i].BestFullScore == bestScore {
-				comparison.Layouts[i].AcrossLayoutTie = true
-			}
-		}
-	}
-	return comparison, nil
-}
-
-func matchingExperimentBuildLayouts(input MatchingGroupEvaluationInput) ([]*matchingExperimentLayout, int, error) {
-	return matchingBuildLayouts(input, minimumReleaseCandidateConfidence, nil)
 }
 
 // matchingBuildLayouts validates and builds one layout per release. shifts
@@ -328,10 +182,6 @@ func matchingBuildLayouts(
 		}
 		row.edges = append(row.edges, edge)
 		row.edgeByPosition[position] = edge
-		if !row.releasePresent || edge.releaseConfidence > row.releaseBest {
-			row.releasePresent = true
-			row.releaseBest = edge.releaseConfidence
-		}
 	}
 
 	releaseIDs := make([]string, 0, len(releases))
@@ -378,134 +228,6 @@ func matchingExperimentCanonicalLocations(file IncomingFile) ([]string, error) {
 	}
 	sort.Strings(result)
 	return result, nil
-}
-
-func (layout *matchingExperimentLayout) report(ctx context.Context) (MatchingExperimentLayoutReport, error) {
-	report := MatchingExperimentLayoutReport{
-		ReleaseID:        layout.releaseID,
-		ScoreStatus:      MatchingExperimentScoreNotEvaluated,
-		StructuralReason: "",
-	}
-	report.ReleaseProfileGate, report.ReleaseProfileSum, report.ReleaseProfileMembers = matchingExperimentReleaseProfile(layout.rows)
-
-	structuralIncomplete := false
-	structuralIndeterminate := false
-	scoreNoFull := false
-	scoreIndeterminate := false
-	withinTie := false
-	uniquenessUnknown := false
-	var structuralReason string
-	var scoreReason string
-	var bestScore uint64
-	choices := make(map[string]string)
-
-	for _, component := range layout.components {
-		result, err := layout.evaluateComponent(ctx, component)
-		if err != nil {
-			return MatchingExperimentLayoutReport{}, err
-		}
-		if result.structuralIndeterminate {
-			structuralIndeterminate = true
-			if structuralReason == "" {
-				structuralReason = result.structuralReason
-			}
-		} else if !result.structuralFull {
-			structuralIncomplete = true
-		}
-		if result.scoreIndeterminate {
-			scoreIndeterminate = true
-			if scoreReason == "" {
-				scoreReason = result.scoreReason
-			}
-			if result.scoreFull {
-				bestScore += result.bestScore
-			}
-			continue
-		}
-		if !result.scoreFull {
-			scoreNoFull = true
-			continue
-		}
-		bestScore += result.bestScore
-		uniquenessUnknown = uniquenessUnknown || result.uniquenessUnknown
-		if result.withinTie {
-			withinTie = true
-		}
-		for fileID, position := range result.choices {
-			for _, row := range layout.rows {
-				if row.id != fileID {
-					continue
-				}
-				edge, exists := row.edgeByPosition[position]
-				if exists {
-					choices[fileID] = edge.candidateID
-				}
-				break
-			}
-		}
-	}
-
-	switch {
-	case structuralIncomplete:
-		report.StructuralStatus = MatchingExperimentStructuralIncomplete
-		report.ScoreStatus = MatchingExperimentScoreNotEvaluated
-		report.ScoreReason = "layout is structurally incomplete"
-	case structuralIndeterminate:
-		report.StructuralStatus = MatchingExperimentStructuralIndeterminate
-		report.StructuralReason = structuralReason
-		report.ScoreStatus = MatchingExperimentScoreNotEvaluated
-		report.ScoreReason = "structural feasibility is indeterminate"
-	default:
-		report.StructuralStatus = MatchingExperimentStructuralFull
-		report.StructuralFull = true
-		switch {
-		case scoreNoFull:
-			report.ScoreStatus = MatchingExperimentScoreBelowThreshold
-			report.ScoreReason = "no full assignment meets the combined-score floor"
-		case scoreIndeterminate:
-			report.ScoreStatus = MatchingExperimentScoreIndeterminate
-			report.ScoreReason = scoreReason
-			report.IndeterminateReason = scoreReason
-		default:
-			report.ScoreStatus = MatchingExperimentScoreQualified
-			report.QualifiedFull = true
-			report.BestFullScore = bestScore
-			report.BestFullScoreFloat = float64(bestScore) / float64(uint64(1)<<matchingExperimentScoreShift)
-			report.WithinLayoutTie = withinTie
-			if withinTie {
-				report.DistinctOptimalAssignments = 2
-			} else if uniquenessUnknown {
-				report.IndeterminateReason = "assignment uniqueness exceeds the deterministic clique cap"
-			} else {
-				report.DistinctOptimalAssignments = 1
-				report.Choices = choices
-			}
-		}
-	}
-	if report.StructuralStatus == MatchingExperimentStructuralIndeterminate && report.IndeterminateReason == "" {
-		report.IndeterminateReason = report.StructuralReason
-	}
-	return report, nil
-}
-
-func matchingExperimentReleaseProfile(rows []*matchingExperimentRow) (bool, float64, []MatchingExperimentReleaseProfileMember) {
-	gate := true
-	sum := new(big.Rat)
-	members := make([]MatchingExperimentReleaseProfileMember, 0, len(rows))
-	for _, row := range rows {
-		member := MatchingExperimentReleaseProfileMember{FileID: row.id, Present: row.releasePresent, BestConfidence: row.releaseBest}
-		members = append(members, member)
-		if !row.releasePresent {
-			gate = false
-			continue
-		}
-		if row.releaseBest < minimumReleaseCandidateConfidence {
-			gate = false
-		}
-		sum.Add(sum, new(big.Rat).SetFloat64(row.releaseBest))
-	}
-	value, _ := sum.Float64()
-	return gate, value, members
 }
 
 func (layout *matchingExperimentLayout) evaluateComponent(ctx context.Context, indexes []int) (matchingExperimentComponentResult, error) {
@@ -569,9 +291,6 @@ func (layout *matchingExperimentLayout) evaluateComponent(ctx context.Context, i
 				break
 			}
 		}
-		if !result.withinTie {
-			result.choices = result.witness
-		}
 		return result, nil
 	}
 
@@ -596,9 +315,6 @@ func (layout *matchingExperimentLayout) evaluateComponent(ctx context.Context, i
 	result.witness = make(map[string]int, len(rows))
 	for i, row := range rows {
 		result.witness[row.id] = outcome.choices[i]
-	}
-	if !result.withinTie {
-		result.choices = result.witness
 	}
 	return result, nil
 }

@@ -1,4 +1,3 @@
-import { createContext, type ReactNode, useContext, useState } from "react";
 import {
   getGetLibraryReleaseCoverThumbnailUrl,
   useGetLibraryRelease,
@@ -14,36 +13,18 @@ import type {
   LibraryAlbumCredit,
   LibraryAlbumDetail,
   LibraryAlbumRow,
-  LibraryAlbumSelectionControl,
 } from "../../ui/features/library/LibraryAlbumListView";
 import type { LibraryAlbumPosition } from "../../ui/features/library/LibraryAlbumPositionsView";
-import {
-  LibraryAlbumDataBinder,
-  type LibraryCatalogAlbumModel,
-} from "../../ui/features/library/LibraryCatalogResults";
+import type { LibraryCatalogAlbumModel } from "../../ui/features/library/LibraryCatalogResults";
 import {
   libraryPositionHref,
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
 import { libraryPositionSourceFacts } from "./libraryPositionSourceFacts";
 import { libraryArtistRouteHref } from "./libraryRoute";
-import { useMissingReleaseGroupEditions } from "./MissingReleaseGroupRow";
-import {
-  musicBrainzProviderHref,
-  useMusicBrainzBaseURL,
-} from "./musicBrainzLinks";
+import { missingReleaseGroupEditionSource } from "./MissingReleaseGroupRow";
+import { musicBrainzProviderHref } from "./musicBrainzLinks";
 import { exactMusicBrainzReleaseArtworkURL } from "./providerArtwork";
-import type { LibrarySelectionScope } from "./useLibrarySelection";
-
-type SelectionControl = (
-  scope: LibrarySelectionScope,
-) => LibraryAlbumSelectionControl;
-
-/** Private page data supplied by the library route binder. */
-export interface LibraryAlbumRowsData {
-  items: LibraryReleaseItem[];
-  selectionControl: SelectionControl;
-}
 
 function creditsText(credits: LibraryArtistCreditResponse[]) {
   const names = credits
@@ -85,7 +66,6 @@ function editionNote(release: LibraryReleaseSummary) {
 
 function albumEntry(
   item: LibraryReleaseItem,
-  selectionControl: SelectionControl,
   musicBrainzBaseURL: string,
 ): AlbumEntry | null {
   const release = item.library_release;
@@ -135,9 +115,7 @@ function albumEntry(
           : release
             ? exactMusicBrainzReleaseArtworkURL(release.provider_links)
             : null,
-      selection: release
-        ? selectionControl({ kind: "release", id: release.id })
-        : null,
+      selectionReleaseId: release?.id,
     },
     release,
     group,
@@ -147,7 +125,6 @@ function albumEntry(
 function releasePositions(
   release: LibraryReleaseSummary,
   detail: LibraryReleaseDetailResponse,
-  selectionControl: SelectionControl,
 ): LibraryAlbumPosition[] {
   const tracks = [...(detail.tracks ?? [])].sort(
     (a, b) => a.medium - b.medium || a.position - b.position,
@@ -165,7 +142,12 @@ function releasePositions(
     const href = libraryPositionHref(release.id, track.id);
     return {
       id: track.id,
-      numberLabel: `${track.medium}.${track.displayed_number || track.position}`,
+      positionNumber: {
+        kind: "medium-index",
+        medium: track.medium,
+        position: track.position,
+        displayedNumber: track.displayed_number,
+      },
       title: track.title,
       recordingHref: href,
       tagsHref: href,
@@ -181,68 +163,28 @@ function releasePositions(
             matchingConfidence: track.publication.matching_confidence,
           }
         : { state: "not-published" as const },
-      selection: selectionControl({
-        kind: "position",
-        position: {
-          release_id: release.id,
-          position_id: track.id,
-          title: track.title,
-          release_title: release.title,
-        },
-      }),
     };
   });
 }
 
-const AlbumRowsDataContext = createContext<LibraryAlbumRowsData | null>(null);
-
 /**
- * Route adapter: publishes the current page's raw album items and selection
- * resolver while the results branch owns the album provider's lifetime.
+ * The UI names the expanded row; the adapter fetches detail for that row only.
  */
-export function ProductionLibraryAlbumRowsDataProvider({
-  value,
-  children,
-}: {
-  value: LibraryAlbumRowsData | null;
-  children: ReactNode;
-}) {
-  return (
-    <AlbumRowsDataContext.Provider value={value}>
-      {children}
-    </AlbumRowsDataContext.Provider>
-  );
-}
-
-/**
- * Owns the album expansion state and release/edition reads for as long as the
- * portable album results leaf is mounted, then binds the typed model above the
- * fixed list view.
- */
-export function ProductionLibraryAlbumRowsProvider({
-  children,
-}: {
-  children: ReactNode;
-}) {
-  const data = useContext(AlbumRowsDataContext);
-  const musicBrainzBaseURL = useMusicBrainzBaseURL();
-  if (!data) throw new Error("missing library album rows data");
-  const { items, selectionControl } = data;
-  const [expanded, setExpanded] = useState<string | null>(null);
+export function useLibraryAlbumRowsModel(
+  items: LibraryReleaseItem[],
+  musicBrainzBaseURL: string,
+  expandedId: string | null,
+): LibraryCatalogAlbumModel {
   const entries = items.flatMap((item) => {
-    const entry = albumEntry(item, selectionControl, musicBrainzBaseURL);
+    const entry = albumEntry(item, musicBrainzBaseURL);
     return entry ? [entry] : [];
   });
   const expandedEntry =
-    entries.find((entry) => entry.row.id === expanded) ?? null;
+    entries.find((entry) => entry.row.id === expandedId) ?? null;
   const activeRelease = expandedEntry?.release;
   const activeGroup = expandedEntry?.group ?? null;
   const releaseQuery = useGetLibraryRelease(activeRelease?.id ?? "", {
     query: { enabled: Boolean(activeRelease) },
-  });
-  const missingProjection = useMissingReleaseGroupEditions(activeGroup, {
-    enabled: Boolean(activeGroup),
-    initialPickerOpen: true,
   });
 
   let detail: LibraryAlbumDetail | null = null;
@@ -258,11 +200,7 @@ export function ProductionLibraryAlbumRowsProvider({
       detail = {
         kind: "positions",
         releaseTitle: activeRelease.title,
-        positions: releasePositions(
-          activeRelease,
-          releaseQuery.data.data,
-          selectionControl,
-        ),
+        positions: releasePositions(activeRelease, releaseQuery.data.data),
       };
     }
   } else if (activeGroup) {
@@ -270,20 +208,12 @@ export function ProductionLibraryAlbumRowsProvider({
       kind: "missing-edition",
       originalReleaseDate: activeGroup.original_release_date,
       credits: creditLinks(activeGroup.artists),
-      ...missingProjection.viewProps,
+      chooser: missingReleaseGroupEditionSource(activeGroup.provider_key),
     };
   }
 
-  const model: LibraryCatalogAlbumModel = {
+  return {
     albums: entries.map((entry) => entry.row),
-    expandedId: expanded,
-    onToggleExpanded: (id) =>
-      setExpanded((current) => (current === id ? null : id)),
-    pageSelection: selectionControl({ kind: "page" }),
     detail,
   };
-
-  return (
-    <LibraryAlbumDataBinder model={model}>{children}</LibraryAlbumDataBinder>
-  );
 }

@@ -1,7 +1,5 @@
-import type {
-  MetadataChange,
-  MetadataChangeGroup,
-} from "../../../ui/features/publication/PublicationInspector";
+import type { ComponentProps } from "react";
+import type { PublicationMetadataChanges } from "../../../ui/features/publication/PublicationInspector";
 import {
   type CatalogArtist,
   effectivePublicationTags,
@@ -10,7 +8,10 @@ import {
 } from "../library/catalogData";
 import { navidromeFields } from "../library/metadata/registry";
 
-export type { MetadataChange, MetadataChangeGroup };
+type MetadataChangeGroup = ComponentProps<
+  typeof PublicationMetadataChanges
+>["groups"][number];
+type MetadataChange = MetadataChangeGroup["changes"][number];
 
 const groupLabels: Record<string, string> = {
   "recording artists": "Исполнители композиции",
@@ -24,7 +25,7 @@ const groupLabels: Record<string, string> = {
   audio: "Аудио",
 };
 
-export function metadataTagDiff(
+function metadataTagDiff(
   before: Record<string, string[]>,
   after: Record<string, string[]>,
 ): MetadataChangeGroup[] {
@@ -75,7 +76,7 @@ export function publicationMetadataDiff(
   });
 }
 
-export function metadataSnapshotDiff(
+function metadataSnapshotDiff(
   beforeTags: Record<string, string[]>,
   afterTags: Record<string, string[]>,
   beforeExtras: { coverHash: string | null; lyrics: string | null },

@@ -2,7 +2,7 @@ import sourceGenres from "../../fixtures/genres/musicbrainzCatalog.json";
 import type { NormalizedGenre } from "./genreNames";
 import { normalizeGenre } from "./genreNames";
 
-export type Genre = NormalizedGenre;
+type Genre = NormalizedGenre;
 
 /** The bundled MusicBrainz snapshot with conservative English display names. */
 export const genreCatalog: Genre[] = sourceGenres.map(normalizeGenre);

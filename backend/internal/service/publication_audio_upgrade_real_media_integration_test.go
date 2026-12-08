@@ -8,7 +8,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"image/color"
 	"os"
@@ -29,7 +28,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/pgdialect"
 	"github.com/uptrace/bun/driver/pgdriver"
@@ -37,21 +36,6 @@ import (
 )
 
 const audioUpgradeCrashChildExitCode = 73
-
-var errReceiptUpgradeResultInterrupted = errors.New("receipt upgrade result commit interrupted")
-
-type interruptedReceiptUpgradeResultRepository struct {
-	*persistence.SetupManagerRepository
-	interrupt bool
-}
-
-func (repository *interruptedReceiptUpgradeResultRepository) CommitPublicationResult(ctx context.Context, guard persistence.PublicationDeliveryGuard, result persistence.PublicationResult) (bool, error) {
-	if repository.interrupt {
-		repository.interrupt = false
-		return false, errReceiptUpgradeResultInterrupted
-	}
-	return repository.SetupManagerRepository.CommitPublicationResult(ctx, guard, result)
-}
 
 type publicationRecoveryCallbackCounts struct {
 	AudioTranscodes int `json:"audio_transcodes"`

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ComponentProps, useState } from "react";
 import {
   Dialog,
   DialogTrigger,
@@ -8,6 +8,53 @@ import {
 } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
 import type { Locale } from "../../i18n/types";
+import {
+  type AggregateInspectorPresentation,
+  AggregatePublicationPreviewView,
+  type AggregatePublicationPreviewViewProps,
+} from "./AggregatePublicationPreviewView";
+
+export type ReleasePublicationPreviewModel = Omit<
+  AggregatePublicationPreviewViewProps,
+  | "locale"
+  | "inlineInspector"
+  | "hideHeading"
+  | "title"
+  | "headingRef"
+  | "inspectPosition"
+> & {
+  inspectPosition: (
+    positionId: string,
+  ) => Exclude<AggregateInspectorPresentation, { kind: "summary" }>;
+};
+
+export type ReleasePublicationPreviewSource = {
+  key: string;
+  useModel: () => ReleasePublicationPreviewModel;
+};
+
+function ReleasePublicationPreviewContent({
+  locale,
+  useModel,
+  inspection,
+}: {
+  locale: Locale;
+  useModel: ReleasePublicationPreviewSource["useModel"];
+  inspection: ComponentProps<
+    typeof AggregatePublicationPreviewView
+  >["inspection"];
+}) {
+  const model = useModel();
+  return (
+    <AggregatePublicationPreviewView
+      {...model}
+      locale={locale}
+      inspection={inspection}
+      inlineInspector
+      hideHeading
+    />
+  );
+}
 
 const copy = {
   en: {
@@ -25,13 +72,21 @@ const copy = {
 export function ReleasePublicationPreviewDialog({
   locale,
   count,
-  children,
+  source,
 }: {
   locale: Locale;
   count: number;
-  children: ReactNode;
+  source?: ReleasePublicationPreviewSource;
 }) {
-  if (!count) return null;
+  // Keep the inspected row when closing the dialog, clearing the selection,
+  // or visiting a position of this edition without mounting the preview model.
+  const [inspection, setInspection] = useState({
+    key: source?.key,
+    positionId: "",
+  });
+  if (source && source.key !== inspection.key)
+    setInspection({ key: source.key, positionId: "" });
+  if (!source || !count) return null;
   const text = copy[locale];
   const selected = new Intl.NumberFormat(locale).format(count);
 
@@ -71,7 +126,18 @@ export function ReleasePublicationPreviewDialog({
                 {text.close}
               </AppButton>
             </header>
-            <div className="min-w-0 p-4 sm:p-6">{children}</div>
+            <div className="min-w-0 p-4 sm:p-6">
+              <ReleasePublicationPreviewContent
+                key={source.key}
+                locale={locale}
+                useModel={source.useModel}
+                inspection={{
+                  positionId: inspection.positionId,
+                  onSelect: (positionId) =>
+                    setInspection({ key: source.key, positionId }),
+                }}
+              />
+            </div>
           </Dialog>
         </Modal>
       </ModalOverlay>

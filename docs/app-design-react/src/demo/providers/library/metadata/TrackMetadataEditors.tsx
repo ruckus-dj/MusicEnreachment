@@ -1,36 +1,28 @@
-import type { ReactNode } from "react";
-import {
-  TrackMetadataEditorsDataBinder,
-  type TrackMetadataEditorsModel,
-} from "../../../../ui/features/library/metadata/TrackMetadataEditorsOutlet";
-import { MetadataEditor } from "./MetadataEditor";
+import type { TrackMetadataEditorsModel } from "../../../../ui/features/library/metadata/TrackMetadataEditorsOutlet";
+import { useMetadataEditorProvider } from "./useMetadataEditorProvider";
 import {
   type TrackMetadataEditorsProps,
   useTrackMetadataEditorsDemoProvider,
 } from "./useTrackMetadataEditorsDemoProvider";
 
-export function TrackMetadataEditors({
-  children,
-  ...props
-}: TrackMetadataEditorsProps & { children: ReactNode }) {
+export function useDemoTrackMetadataEditorsModel(
+  props: TrackMetadataEditorsProps,
+): TrackMetadataEditorsModel {
   const { recording, position, ...view } =
     useTrackMetadataEditorsDemoProvider(props);
-  const model: TrackMetadataEditorsModel = {
+  return {
     ...view,
     recording: {
-      bind: (children: ReactNode) => (
-        <MetadataEditor {...recording}>{children}</MetadataEditor>
-      ),
+      key: `${props.track.id}:recording`,
+      useModel(editing) {
+        return useMetadataEditorProvider(recording, editing);
+      },
     },
     position: {
-      bind: (children: ReactNode) => (
-        <MetadataEditor {...position}>{children}</MetadataEditor>
-      ),
+      key: `${props.track.id}:position`,
+      useModel(editing) {
+        return useMetadataEditorProvider(position, editing);
+      },
     },
   };
-  return (
-    <TrackMetadataEditorsDataBinder model={model}>
-      {children}
-    </TrackMetadataEditorsDataBinder>
-  );
 }

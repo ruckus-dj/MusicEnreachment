@@ -14,7 +14,7 @@ const messages = {
   },
 } as const;
 
-export type SourceDetailFeedbackViewProps = {
+type SourceDetailFeedbackViewProps = {
   locale: "en" | "ru";
   requestRunning?: boolean;
   loading?: boolean;

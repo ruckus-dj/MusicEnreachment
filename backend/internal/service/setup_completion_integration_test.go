@@ -19,7 +19,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -29,7 +29,7 @@ func completionFixture(t *testing.T, database *bun.DB, server *httptest.Server, 
 	ctx := t.Context()
 	clock := time.Now
 	store := persistence.NewSettingsRepository(database)
-	registry := settings.NewRegistryWithClock(store, clock)
+	registry := settings.New(store, nil)
 	platform, err := registry.InitializePlatform(ctx, settings.Platform{GOOS: "linux", GOARCH: "amd64"})
 	if err != nil {
 		t.Fatal(err)

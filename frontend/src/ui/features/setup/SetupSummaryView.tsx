@@ -1,42 +1,47 @@
 import { useId } from "react";
+import { setupMessages } from "./setupMessages";
 
-export type SetupSummaryLocale = "en" | "ru";
+type SetupSummaryLocale = "en" | "ru";
 
-export interface SetupSummaryStatus {
+interface SetupSummaryStatus {
   healthy: boolean;
   problems: readonly string[];
 }
 
-export interface SetupSummaryPublicationValues {
+interface SetupSummaryPublicationValues {
   directory: string;
-  format?: "source" | "mka" | "m4a" | "unselected";
-  explanation?: string;
+  format: string;
   autoCompleteAlbums?: boolean;
   removeSources?: boolean;
 }
 
-export interface SetupSummaryToolsValues {
-  ffmpeg: string;
-  fpcalc: string;
+export type SetupSummaryTool =
+  | { state: "loading" | "unknown" }
+  | { state: "ready"; version: string }
+  | { state: "notReady"; installationState: string };
+
+interface SetupSummaryToolsValues {
+  ffmpeg: SetupSummaryTool;
+  fpcalc: SetupSummaryTool;
   notice?: string;
 }
 
-export interface SetupSummaryMetadataValues {
-  musicbrainz: string;
+interface SetupSummaryMetadataValues {
+  musicbrainz: { verified: boolean; endpoint?: string };
   lrclibEnabled?: boolean;
   hasAcoustIdKey?: boolean;
-  genres?: string;
+  genreCatalogReady?: boolean;
 }
 
-export interface SetupSummaryTechnicalValues {
-  platform: string;
+interface SetupSummaryTechnicalValues {
+  platform?: string;
   toolsDirectory: string;
-  musicbrainzCheckedAt: string;
-  ffmpegCheckedAt: string;
-  fpcalcCheckedAt: string;
+  musicbrainzCheckedAt?: string;
+  ffmpegCheckedAt?: string;
+  fpcalcCheckedAt?: string;
 }
 
-export interface SetupSummaryValues {
+interface SetupSummaryValues {
   publication: SetupSummaryPublicationValues;
   tools?: SetupSummaryToolsValues;
   metadata?: SetupSummaryMetadataValues;
@@ -44,7 +49,7 @@ export interface SetupSummaryValues {
   showNextStep?: boolean;
 }
 
-export interface SetupSummaryViewProps {
+interface SetupSummaryViewProps {
   locale: SetupSummaryLocale;
   status: SetupSummaryStatus;
   values: SetupSummaryValues;
@@ -163,17 +168,49 @@ function formatCheckTime(value: string, locale: SetupSummaryLocale) {
     : date.toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" });
 }
 
+function formatToolStatus(
+  tool: SetupSummaryTool,
+  copy: (typeof setupMessages)[SetupSummaryLocale],
+) {
+  switch (tool.state) {
+    case "ready":
+      return `${copy.ready}${tool.version}`;
+    case "notReady":
+      return `${copy.toolNotReady}${tool.installationState})`;
+    case "loading":
+      return copy.loading;
+    case "unknown":
+      return copy.unknownToolState;
+  }
+}
+
 export function SetupSummaryView({
   locale,
   status,
   values,
 }: SetupSummaryViewProps) {
   const copy = copyByLocale[locale];
+  const setupCopy = setupMessages[locale];
   const baseId = useId();
   const publicationId = `${baseId}-publication`;
   const toolsId = `${baseId}-tools`;
   const metadataId = `${baseId}-metadata`;
   const { publication, tools, metadata, technical } = values;
+  const selectedFormat = publication.format;
+  const format =
+    selectedFormat === "source" ||
+    selectedFormat === "mka" ||
+    selectedFormat === "m4a"
+      ? selectedFormat
+      : "unselected";
+  const explanation =
+    format === "source"
+      ? setupCopy.sourceFormatExplanation
+      : format === "mka"
+        ? setupCopy.mkaExplanation
+        : format === "m4a"
+          ? setupCopy.m4aExplanation
+          : "";
   return (
     <div className="grid min-w-0 gap-3 text-sm text-[var(--ink)]">
       <h3 className="m-0 text-base font-semibold">
@@ -203,20 +240,10 @@ export function SetupSummaryView({
         <dl className={listClassName}>
           <SummaryRow
             label={copy.serverDirectory}
-            value={publication.directory}
+            value={publication.directory || setupCopy.notSpecified}
           />
-          {publication.format !== undefined && (
-            <SummaryRow
-              label={copy.format}
-              value={copy.formats[publication.format]}
-            />
-          )}
-          {publication.explanation !== undefined && (
-            <SummaryRow
-              label={copy.whatWillHappen}
-              value={publication.explanation}
-            />
-          )}
+          <SummaryRow label={copy.format} value={copy.formats[format]} />
+          <SummaryRow label={copy.whatWillHappen} value={explanation} />
           {publication.removeSources !== undefined && (
             <SummaryRow
               label={copy.sourceFilesAfterPublication}
@@ -246,8 +273,14 @@ export function SetupSummaryView({
             </p>
           )}
           <dl className={listClassName}>
-            <SummaryRow label={copy.ffmpeg} value={tools.ffmpeg} />
-            <SummaryRow label={copy.fpcalc} value={tools.fpcalc} />
+            <SummaryRow
+              label={copy.ffmpeg}
+              value={formatToolStatus(tools.ffmpeg, setupCopy)}
+            />
+            <SummaryRow
+              label={copy.fpcalc}
+              value={formatToolStatus(tools.fpcalc, setupCopy)}
+            />
           </dl>
         </section>
       )}
@@ -257,7 +290,14 @@ export function SetupSummaryView({
             {copy.metadataAndLyrics}
           </h4>
           <dl className={listClassName}>
-            <SummaryRow label={copy.musicBrainz} value={metadata.musicbrainz} />
+            <SummaryRow
+              label={copy.musicBrainz}
+              value={
+                metadata.musicbrainz.verified
+                  ? `${setupCopy.connectionChecked}${metadata.musicbrainz.endpoint ?? setupCopy.publicService}`
+                  : setupCopy.connectionNotChecked
+              }
+            />
             {metadata.lrclibEnabled !== undefined && (
               <SummaryRow
                 label={copy.lrclibLyrics}
@@ -274,8 +314,15 @@ export function SetupSummaryView({
                 value={metadata.hasAcoustIdKey ? copy.keySet : copy.keyNotSet}
               />
             )}
-            {metadata.genres !== undefined && (
-              <SummaryRow label={copy.genres} value={metadata.genres} />
+            {metadata.genreCatalogReady !== undefined && (
+              <SummaryRow
+                label={copy.genres}
+                value={
+                  metadata.genreCatalogReady
+                    ? setupCopy.genreCatalogLoaded
+                    : setupCopy.genreCatalogMissing
+                }
+              />
             )}
           </dl>
         </section>
@@ -286,22 +333,34 @@ export function SetupSummaryView({
             {copy.technicalDetails}
           </summary>
           <dl className={`${listClassName} mt-2`}>
-            <SummaryRow label={copy.platform} value={technical.platform} />
+            <SummaryRow
+              label={copy.platform}
+              value={technical.platform ?? setupCopy.noData}
+            />
             <SummaryRow
               label={copy.toolsDirectory}
-              value={technical.toolsDirectory}
+              value={technical.toolsDirectory || setupCopy.notSpecified}
             />
             <SummaryRow
               label={copy.lastMusicBrainzCheck}
-              value={formatCheckTime(technical.musicbrainzCheckedAt, locale)}
+              value={formatCheckTime(
+                technical.musicbrainzCheckedAt || setupCopy.noData,
+                locale,
+              )}
             />
             <SummaryRow
               label={copy.lastFfmpegCheck}
-              value={formatCheckTime(technical.ffmpegCheckedAt, locale)}
+              value={formatCheckTime(
+                technical.ffmpegCheckedAt || setupCopy.noData,
+                locale,
+              )}
             />
             <SummaryRow
               label={copy.lastFpcalcCheck}
-              value={formatCheckTime(technical.fpcalcCheckedAt, locale)}
+              value={formatCheckTime(
+                technical.fpcalcCheckedAt || setupCopy.noData,
+                locale,
+              )}
             />
           </dl>
         </details>

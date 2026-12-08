@@ -1,5 +1,7 @@
-import { type ReactElement, useId, useState } from "react";
+import { useId, useState } from "react";
 import { Checkbox } from "react-aria-components";
+import { navigateHash } from "../../app/hashLocation";
+import { meloTrovePaths } from "../../app/MeloTroveRoute";
 import { AppButton } from "../../components/AppButton";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
@@ -9,6 +11,10 @@ import {
   type LibraryArtistReleaseTrackRow,
   LibraryArtistReleaseTracksView,
 } from "./LibraryArtistReleaseTracksView";
+import {
+  LibraryDeletionControlOutlet,
+  type LibraryReleaseDeletionSource,
+} from "./LibraryDeletionControlOutlet";
 import { LibraryEditionArtwork } from "./LibraryEditionArtwork";
 import {
   LibraryPrimaryArtistControl,
@@ -25,7 +31,14 @@ import {
   type ReleaseCoverEditorSource,
   ReleaseCoverEditorTrigger,
 } from "./ReleaseCoverEditorOutlet";
-import { ReleasePublicationPreviewDialog } from "./ReleasePublicationPreviewDialog";
+import {
+  ReleasePublicationPreviewDialog,
+  type ReleasePublicationPreviewSource,
+} from "./ReleasePublicationPreviewDialog";
+import {
+  type TrackProviderRefreshModel,
+  TrackProviderRefreshView,
+} from "./TrackScreenView";
 
 export type ReleaseOverviewSelection = {
   isSelected: boolean;
@@ -48,6 +61,7 @@ export type ReleaseOverviewHeading = {
   palette?: string;
   artwork: {
     imageSrc?: string;
+    imageFile?: File;
     imageAlt?: string;
   };
   counts: {
@@ -89,12 +103,12 @@ type ReleaseOverviewContent = {
   unassignedTracks?: readonly LibraryArtistReleaseTrackRow[];
   /** Narrow slots for the existing management actors. */
   metadataEditor?: ReleaseMetadataEditorSource;
-  publication?: ReactElement;
-  deletion?: ReactElement;
+  publication?: ReleasePublicationPreviewSource;
+  deletion?: LibraryReleaseDeletionSource;
   /** Release cover management; the shell binds the trigger and dialog. */
   cover?: ReleaseCoverEditorSource;
   /** Provider refresh and extra management, inside the collapsed details. */
-  providerRefresh?: ReactElement;
+  providerRefresh?: TrackProviderRefreshModel;
   primaryArtist?: LibraryPrimaryArtistModel;
   primaryArtistResolution?: {
     ready: boolean;
@@ -117,7 +131,7 @@ export type ReleaseOverviewViewProps = {
             status: "error";
             title: string;
             message: string;
-            action: { label: string; onPress: () => void };
+            incomingLabel: string;
           };
     }
   | ReleaseOverviewContent
@@ -250,8 +264,8 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
           <p role="alert" className="text-[var(--error)]">
             {unavailable.message}
           </p>
-          <AppButton onPress={unavailable.action.onPress}>
-            {unavailable.action.label}
+          <AppButton onPress={() => navigateHash(meloTrovePaths.incoming)}>
+            {unavailable.incomingLabel}
           </AppButton>
         </section>
       );
@@ -292,7 +306,9 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
   const selected = Boolean(selection?.isSelected);
   const mixed = Boolean(selection?.isIndeterminate);
   const duration = totalDuration(heading.durationSeconds, m("durationUnknown"));
-  const hasArtwork = Boolean(heading.artwork.imageSrc);
+  const hasArtwork = Boolean(
+    heading.artwork.imageSrc || heading.artwork.imageFile,
+  );
   const hasDetails = Boolean(metadataEditor || providerRefresh || deletion);
   const publicationCount = publication
     ? new Set(
@@ -342,6 +358,7 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
               title={heading.title}
               palette={heading.palette}
               imageSrc={heading.artwork.imageSrc}
+              imageFile={heading.artwork.imageFile}
               imageAlt={heading.artwork.imageAlt}
               size="feature"
               fit="contain"
@@ -472,14 +489,24 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
             hidden={!detailsOpen}
             className={detailsPanelClass}
           >
-            {providerRefresh}
+            {providerRefresh && (
+              <TrackProviderRefreshView {...providerRefresh} />
+            )}
             {metadataEditor && (
               <ReleaseMetadataEditorOutlet
                 source={metadataEditor}
                 visible={metadataEditorVisible !== false && detailsOpen}
               />
             )}
-            {deletion && <div className="justify-self-start">{deletion}</div>}
+            {deletion && (
+              <div className="justify-self-start">
+                <LibraryDeletionControlOutlet
+                  locale={locale}
+                  kind="release"
+                  source={deletion}
+                />
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -554,14 +581,11 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
           </div>
         ) : null}
       </section>
-      {publication && (
-        <ReleasePublicationPreviewDialog
-          locale={locale}
-          count={publicationCount}
-        >
-          {publication}
-        </ReleasePublicationPreviewDialog>
-      )}
+      <ReleasePublicationPreviewDialog
+        locale={locale}
+        count={publicationCount}
+        source={publication}
+      />
       {cover && (
         <ReleaseCoverEditorDialog
           locale={locale}

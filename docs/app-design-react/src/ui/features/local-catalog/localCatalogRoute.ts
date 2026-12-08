@@ -8,7 +8,7 @@ export const localCatalogTypes = ["releases", "recordings", "artists"] as const;
 
 export type LocalCatalogType = (typeof localCatalogTypes)[number];
 
-export type LocalCatalogRoute = { type: LocalCatalogType; id?: string };
+type LocalCatalogRoute = { type: LocalCatalogType; id?: string };
 
 export const defaultLocalCatalogRoute: LocalCatalogRoute = {
   type: "releases",

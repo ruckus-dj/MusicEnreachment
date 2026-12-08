@@ -49,26 +49,6 @@ type MatchingProviderLayoutEvidence struct {
 	AcceptedProjectionRevision   string                         `json:"accepted_projection_revision"`
 }
 
-// ValidateMatchingProviderLayoutEvidenceTx re-reads the exact accepted provider
-// evidence under the writer's lock order: the MusicBrainz configuration
-// advisory lock, then provider_source FOR SHARE. ApplySuccessfulResponse takes
-// that source row FOR UPDATE before changing response cache or provider graph
-// rows, so holding the shared source lock freezes accepted payloads and
-// projections for this transaction.
-//
-// Materialization is not wired yet. A future transaction that also validates
-// Local evidence must call this helper before
-// ValidateMatchingLocalLayoutEvidenceTx: Local validation takes SHARE locks on
-// provider graph tables. Reversing the order could deadlock a provider writer
-// that already holds provider_source FOR UPDATE while waiting for those tables.
-func ValidateMatchingProviderLayoutEvidenceTx(ctx context.Context, tx bun.Tx, evidence MatchingProviderLayoutEvidence) error {
-	return validateMatchingProviderLayoutEvidenceTx(ctx, tx, evidence, false)
-}
-
-func validateMatchingLocalRecheckProviderEvidenceTx(ctx context.Context, tx bun.Tx, evidence MatchingProviderLayoutEvidence) error {
-	return validateMatchingProviderLayoutEvidenceTx(ctx, tx, evidence, true)
-}
-
 // MatchingLocalRecheckProviderRevision binds the accepted payloads and
 // normalized layout values without binding observation order. Another lookup
 // in the same recheck can re-observe a shared recording without changing it.
@@ -89,7 +69,9 @@ func MatchingLocalRecheckProviderRevision(snapshot ProviderMatchingSnapshot) (st
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func validateMatchingProviderLayoutEvidenceTx(ctx context.Context, tx bun.Tx, evidence MatchingProviderLayoutEvidence, localRecheck bool) error {
+// Lock provider configuration and source before local graph evidence to match
+// provider writers' lock order and freeze the accepted snapshot.
+func validateMatchingLocalRecheckProviderEvidenceTx(ctx context.Context, tx bun.Tx, evidence MatchingProviderLayoutEvidence) error {
 	if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
 		return err
 	}
@@ -122,15 +104,15 @@ func validateMatchingProviderLayoutEvidenceTx(ctx context.Context, tx bun.Tx, ev
 		source.Endpoint != evidence.Endpoint || source.ConfigurationIdentity != evidence.ConfigurationIdentity {
 		return ErrIncomingMatchConflict
 	}
-	return validateMatchingProviderLayoutSnapshotTx(ctx, tx, evidence, cacheKeys, localRecheck)
+	return validateMatchingProviderLayoutSnapshotTx(ctx, tx, evidence, cacheKeys)
 }
 
 // validateMatchingProviderLayoutSnapshotTx compares evidence while the caller
 // holds the provider configuration and source row locks.
-func validateMatchingProviderLayoutSnapshotTx(ctx context.Context, tx bun.Tx, evidence MatchingProviderLayoutEvidence, cacheKeys []string, localRecheck bool) error {
+func validateMatchingProviderLayoutSnapshotTx(ctx context.Context, tx bun.Tx, evidence MatchingProviderLayoutEvidence, cacheKeys []string) error {
 	var snapshot ProviderMatchingSnapshot
 	var err error
-	if localRecheck && evidence.CanonicalScoringDependencies != nil {
+	if evidence.CanonicalScoringDependencies != nil {
 		snapshot, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, evidence.Endpoint, evidence.ConfigurationIdentity, evidence.ReleaseKeys, cacheKeys, false)
 	} else {
 		snapshot, err = readMusicBrainzMatchingSnapshot(ctx, tx, evidence.Endpoint, evidence.ConfigurationIdentity, evidence.ReleaseKeys, cacheKeys, false)
@@ -149,12 +131,9 @@ func validateMatchingProviderLayoutSnapshotTx(ctx context.Context, tx bun.Tx, ev
 			return fmt.Errorf("validate matching provider layout evidence: accepted cache response %q is missing: %w", key, ErrIncomingMatchConflict)
 		}
 	}
-	revision := snapshot.AcceptedProjectionRevision
-	if localRecheck {
-		revision, err = MatchingLocalRecheckProviderRevision(snapshot)
-		if err != nil {
-			return err
-		}
+	revision, err := MatchingLocalRecheckProviderRevision(snapshot)
+	if err != nil {
+		return err
 	}
 	if revision != evidence.AcceptedProjectionRevision {
 		return fmt.Errorf("validate matching provider layout evidence: accepted projection changed: %w", ErrIncomingMatchConflict)

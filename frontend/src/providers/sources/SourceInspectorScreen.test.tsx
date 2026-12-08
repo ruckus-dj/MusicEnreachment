@@ -6,7 +6,19 @@ import type { SourceLocationDetailResponse } from "../../api/generated/client.sc
 import { I18nProvider } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
-import { SourceInspectorScreen } from "./SourceInspectorScreen";
+import { SourceInspectorView } from "../../ui/features/sources/SourceInspectorView";
+import { useSourceInspectorModel } from "./SourceInspectorScreen";
+
+function SourceInspectorScreen({
+  sourceId,
+  locationId,
+}: {
+  readonly sourceId: string;
+  readonly locationId: string;
+}) {
+  const page = useSourceInspectorModel(sourceId, locationId);
+  return <SourceInspectorView {...page} />;
+}
 
 afterEach(() => {
   cleanup();

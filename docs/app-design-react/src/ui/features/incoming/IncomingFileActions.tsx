@@ -19,7 +19,7 @@ export type IncomingFileDestination = {
   paths: readonly string[];
 };
 
-export type IncomingFileActionsProps = {
+type IncomingFileActionsProps = {
   fileId: string;
   fileTitle: string;
   destinations: readonly IncomingFileDestination[];

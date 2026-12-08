@@ -8,12 +8,9 @@ import {
   type DemoSettings,
   initialDemoSettings,
 } from "../settings/SettingsScreen";
-import { demoGenreCatalogLoadDelayMs } from "./useSetupGenreCatalogDemoProvider";
-import {
-  demoMusicBrainzCheckDelayMs,
-  type SetupScreenProps,
-  useSetupScreenDemoProvider,
-} from "./useSetupScreenDemoProvider";
+import { useSetupScreenDemoProvider } from "./useSetupScreenDemoProvider";
+
+type SetupScreenProps = Parameters<typeof useSetupScreenDemoProvider>[0];
 
 function renderSetup(
   initial: Partial<DemoSettings> = {},
@@ -32,7 +29,6 @@ function renderSetup(
           onSettings(next);
           setSettings(next);
         },
-        step: 2,
         ...props,
       });
     },
@@ -52,16 +48,13 @@ function metadata(view: ReturnType<typeof renderSetup>["view"]) {
 }
 
 function acoustID(view: ReturnType<typeof renderSetup>["view"]) {
-  const source = metadata(view).acoustID;
-  if (!source || "Component" in source)
-    throw new Error("Missing AcoustID form");
-  return source;
+  const commands = metadata(view).acoustIDCommands;
+  if (!commands) throw new Error("Missing AcoustID commands");
+  return commands;
 }
 
 function summary(view: ReturnType<typeof renderSetup>["view"]) {
-  const source = view.result.current.summary;
-  if (!source || "Component" in source) throw new Error("Missing summary");
-  return source;
+  return view.result.current.summaryValues;
 }
 
 it("keeps a restored catalog unready without the separate connection proof", () => {
@@ -90,7 +83,9 @@ it("checks Public automatically and only then loads the genre catalog", () => {
   expect(metadata(view).providers.verificationPending).toBe(true);
   expect(view.result.current.publication.genres.disabled).toBe(true);
 
-  act(() => vi.advanceTimersByTime(demoMusicBrainzCheckDelayMs));
+  act(() => {
+    vi.runOnlyPendingTimers();
+  });
   expect(metadata(view).providers.verification).toBe("verified");
   expect(metadata(view).providers.verificationPending).toBe(false);
   expect(view.result.current.publication.genres.disabled).toBe(false);
@@ -100,7 +95,9 @@ it("checks Public automatically and only then loads the genre catalog", () => {
 
   act(() => view.result.current.publication.genres.onLoad());
   expect(view.result.current.publication.genres.state).toBe("loading");
-  act(() => vi.advanceTimersByTime(demoGenreCatalogLoadDelayMs));
+  act(() => {
+    vi.runOnlyPendingTimers();
+  });
   expect(view.result.current.publication.genres.state).toBe("ready");
 });
 
@@ -121,15 +118,17 @@ it("checks an edited self-hosted URL on blur and reports invalid input", () => {
   act(() => providers().onBaseURLBlur?.());
   expect(providers().verificationPending).toBe(true);
 
-  act(() => vi.advanceTimersByTime(demoMusicBrainzCheckDelayMs));
+  act(() => {
+    vi.runOnlyPendingTimers();
+  });
   expect(providers().verification).toBe("verified");
-  expect(providers().verificationError).toBeUndefined();
+  expect(metadata(view).invalidConfiguration).toBe(false);
 
   act(() => providers().onBaseURLChange("not-a-url"));
   expect(providers().verification).toBe("changed");
   expect(view.result.current.publication.genres.disabled).toBe(true);
   act(() => providers().onBaseURLBlur?.());
-  expect(providers().verificationError).toBeTruthy();
+  expect(metadata(view).invalidConfiguration).toBe(true);
   expect(providers().verificationPending).toBe(false);
 });
 
@@ -140,8 +139,8 @@ it("does not earn connection proof by continuing the wizard", () => {
     outputChecked: true,
   });
 
-  act(() => view.result.current.wizard.onNext());
-  expect(view.result.current.wizard.notice).toMatch(/Could not verify/);
+  expect(view.result.current.workflow.savePublication()).toBe(false);
+  expect(view.result.current.workflow.finish()).toBe(false);
   expect(metadata(view).providers.verification).toBe("untested");
   expect(onSettings).not.toHaveBeenCalled();
 });
@@ -194,23 +193,19 @@ it("shows no AcoustID tick for a saved key that was never checked", () => {
   expect(acoustID(view).verified).toBe(false);
 });
 
-it("mocks a successful AcoustID check on save and clears it afterwards", () => {
+it("mocks a successful AcoustID check without returning the credential", () => {
   const { view, onSettings } = renderSetup({
     hasAcoustIDApplicationKey: true,
     acoustIDVerified: true,
   });
 
-  act(() => acoustID(view).onDraftChange("write-only-key"));
-  expect(acoustID(view).draft).toBe("write-only-key");
-
-  act(() => acoustID(view).onSave());
+  act(() => expect(acoustID(view).save("write-only-key")).toBe(true));
   expect(onSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({
       hasAcoustIDApplicationKey: true,
       acoustIDVerified: true,
     }),
   );
-  expect(acoustID(view).draft).toBe("");
   expect(acoustID(view).verified).toBe(true);
 
   // An unrelated settings edit keeps the already proven key.
@@ -223,7 +218,7 @@ it("mocks a successful AcoustID check on save and clears it afterwards", () => {
     }),
   );
 
-  act(() => acoustID(view).onDelete());
+  act(() => acoustID(view).remove());
   expect(onSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({
       hasAcoustIDApplicationKey: false,
@@ -255,7 +250,7 @@ it("keeps the auto-complete albums draft tab-local until Continue commits it", (
   expect(view.result.current.publication.options.autoCompleteAlbums).toBe(
     false,
   );
-  expect(summary(view).values.publication.autoCompleteAlbums).toBe(false);
+  expect(summary(view).publication.autoCompleteAlbums).toBe(false);
 
   act(() => view.result.current.publication.options.onAutoCompleteAlbums(true));
   expect(onDraftChange).toHaveBeenLastCalledWith({
@@ -263,15 +258,14 @@ it("keeps the auto-complete albums draft tab-local until Continue commits it", (
   });
   expect(onSettings).not.toHaveBeenCalled();
   expect(view.result.current.publication.options.autoCompleteAlbums).toBe(true);
-  expect(summary(view).values.publication.autoCompleteAlbums).toBe(false);
+  expect(summary(view).publication.autoCompleteAlbums).toBe(false);
 
-  act(() => view.result.current.wizard.onNext());
+  act(() => expect(view.result.current.workflow.savePublication()).toBe(true));
   expect(onSettings).toHaveBeenCalledTimes(1);
   expect(onSettings).toHaveBeenLastCalledWith(
     expect.objectContaining({ publicationAutoCompleteAlbums: true }),
   );
-  expect(view.result.current.wizard.step).toBe(3);
-  expect(summary(view).values.publication.autoCompleteAlbums).toBe(true);
+  expect(summary(view).publication.autoCompleteAlbums).toBe(true);
 });
 
 it("restores an explicit false auto-complete draft over the committed setting", () => {
@@ -283,10 +277,10 @@ it("restores an explicit false auto-complete draft over the committed setting", 
   expect(view.result.current.publication.options.autoCompleteAlbums).toBe(
     false,
   );
-  expect(summary(view).values.publication.autoCompleteAlbums).toBe(true);
+  expect(summary(view).publication.autoCompleteAlbums).toBe(true);
 });
 
-it("blocks a direct Summary route while the publication choice is uncommitted", () => {
+it("reports whether the publication choice is uncommitted", () => {
   const ready = {
     pathChecked: true,
     selectedRelease: { ffmpeg: "8.0", fpcalc: "1.5.1" },
@@ -301,18 +295,18 @@ it("blocks a direct Summary route while the publication choice is uncommitted", 
     }),
   };
   const clean = renderSetup(ready, {
-    step: 3,
-    stepSync: true,
     initialGenreCatalogEndpoint: "public",
   });
-  expect(clean.view.result.current.wizard.step).toBe(3);
+  expect(clean.view.result.current.workflow.readiness.publicationDirty).toBe(
+    false,
+  );
   clean.view.unmount();
 
   const dirty = renderSetup(ready, {
-    step: 3,
-    stepSync: true,
     initialGenreCatalogEndpoint: "public",
     initialDraft: { publicationAutoCompleteAlbums: true },
   });
-  expect(dirty.view.result.current.wizard.step).toBe(2);
+  expect(dirty.view.result.current.workflow.readiness.publicationDirty).toBe(
+    true,
+  );
 });

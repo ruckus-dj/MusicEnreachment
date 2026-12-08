@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { MetadataEditorHarness } from "../../../../test/MetadataEditorHarness";
 import { I18nProvider } from "../../demoPreferences";
-import { MetadataEditor } from "./MetadataEditor";
 import type { MetadataValues } from "./projection";
 
 it("requires a new contributor name without turning a removed draft into a tag clear", async () => {
@@ -9,7 +9,7 @@ it("requires a new contributor name without turning a removed draft into a tag c
   const onSave = vi.fn<(values: MetadataValues) => void>();
   render(
     <I18nProvider>
-      <MetadataEditor
+      <MetadataEditorHarness
         label="Recording metadata"
         scope="recording"
         values={{ title: ["Original"] }}
@@ -37,8 +37,12 @@ it("requires a new contributor name without turning a removed draft into a tag c
   );
   const title = screen.getByRole("textbox", { name: "Title" });
   fireEvent.change(title, { target: { value: "Updated" } });
+  roles.open = false;
+  title.focus();
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(onSave).not.toHaveBeenCalled();
+  await waitFor(() => expect(name).toHaveFocus());
+  expect(roles).toHaveAttribute("open");
 
   fireEvent.click(screen.getByRole("button", { name: "Remove Composer 1" }));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));

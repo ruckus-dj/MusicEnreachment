@@ -1,6 +1,11 @@
-import type { ReactNode } from "react";
 import { AppButton } from "../../components/AppButton";
 import type { Locale } from "../../i18n/types";
+import { LibraryMissingEditionView } from "./LibraryMissingEditionView";
+import {
+  type LibraryMissingEditionSource,
+  useLibraryMissingEdition,
+  useLibraryMissingEditionControls,
+} from "./useLibraryMissingEdition";
 
 const chooserToggleCopy = {
   en: {
@@ -17,38 +22,69 @@ const chooserToggleCopy = {
   },
 } as const;
 
-/**
- * Toggle and wrapper for one absent provider group's edition chooser. The host
- * owns the open state and fetch eligibility and supplies the chooser content,
- * so this presentation stays independent from provider cache reads.
- */
-export function ArtistMissingGroupChooser({
+export type ArtistMissingGroupChooserSource = LibraryMissingEditionSource & {
+  /** Show the chooser inline instead of behind the browse button. */
+  inline?: boolean;
+};
+
+function ArtistMissingGroupChooser({
   locale,
-  isExpanded,
-  hasSoleEdition,
-  onToggle,
-  children,
+  groupTitle,
+  source,
 }: {
   locale: Locale;
-  isExpanded: boolean;
-  hasSoleEdition: boolean;
-  onToggle: () => void;
-  children?: ReactNode;
+  groupTitle: string;
+  source: ArtistMissingGroupChooserSource;
 }) {
+  const controls = useLibraryMissingEditionControls(
+    source.key,
+    !!source.inline,
+  );
+  const edition = useLibraryMissingEdition(source, controls);
+  const { pickerOpen, togglePicker } = controls;
+  const content =
+    pickerOpen || edition.selectedEditionKey ? (
+      <LibraryMissingEditionView
+        {...edition}
+        locale={locale}
+        groupTitle={groupTitle}
+      />
+    ) : null;
+  if (source.inline) return content;
+
   const copy = chooserToggleCopy[locale];
-  const label = hasSoleEdition
-    ? isExpanded
+  const label = edition.soleEdition
+    ? pickerOpen
       ? copy.hideTracks
       : copy.showTracks
-    : isExpanded
+    : pickerOpen
       ? copy.open
       : copy.closed;
   return (
     <div className="grid min-w-0 gap-2">
-      <AppButton aria-expanded={isExpanded} onPress={onToggle}>
+      <AppButton aria-expanded={pickerOpen} onPress={togglePicker}>
         {label}
       </AppButton>
-      {children}
+      {content}
     </div>
+  );
+}
+
+export function ArtistMissingGroupChooserOutlet({
+  locale,
+  groupTitle,
+  source,
+}: {
+  locale: Locale;
+  groupTitle: string;
+  source: ArtistMissingGroupChooserSource;
+}) {
+  return (
+    <ArtistMissingGroupChooser
+      key={source.key}
+      source={source}
+      locale={locale}
+      groupTitle={groupTitle}
+    />
   );
 }

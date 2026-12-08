@@ -15,7 +15,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/jobfixture"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestLibraryRecordingReplayRejectsRotatedConfiguration(t *testing.T) {
@@ -35,7 +36,7 @@ func TestLibraryRecordingReplayRejectsRotatedConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-	client, pool, err := jobs.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+	client, pool, err := jobfixture.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, jobs.NewProviderFetchWorker(fetch, nil))
 	})
 	if err != nil {

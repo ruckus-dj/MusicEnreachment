@@ -1,11 +1,9 @@
-import type { ComponentType } from "react";
 import type { Locale } from "../../i18n/types";
-import type { GenrePickerCatalog } from "../library/GenrePicker";
 import { LocalReleaseCancelDialog } from "../local-release/LocalReleaseCancelDialog";
 import { LocalReleaseForm } from "../local-release/LocalReleaseForm";
-import type {
-  LocalReleaseGenreCatalogProviderProps,
-  LocalReleaseGenreSelectionAdapter,
+import {
+  LocalReleaseGenreCatalogContent,
+  type LocalReleaseGenreCatalogModel,
 } from "../local-release/LocalReleaseGenreCatalogOutlet";
 import type {
   FindLocalArtists,
@@ -40,9 +38,7 @@ export function OwnCatalogReleaseEditor({
   findArtists,
   saveRecording,
   saveArtist,
-  genreCatalogProvider,
-  genreCatalogModel,
-  genreCatalogSelection,
+  useGenreCatalog,
   onSave,
   onBack,
 }: {
@@ -60,21 +56,12 @@ export function OwnCatalogReleaseEditor({
     data: LocalRecordingDraft,
   ) => LocalReleaseRecording | Promise<LocalReleaseRecording>;
   saveArtist: SaveLocalArtist;
-  /**
-   * Stable host provider mounted with this editor opening. Live hosts keep the
-   * original catalog hook inside it so a new opening starts with fresh state.
-   */
-  genreCatalogProvider: ComponentType<LocalReleaseGenreCatalogProviderProps>;
-  /** Demo hosts may bind an already-built catalog model instead of a hook. */
-  genreCatalogModel?: GenrePickerCatalog;
-  /** Demo-only projection for stored draft rows; live leaves this unset. */
-  genreCatalogSelection?: LocalReleaseGenreSelectionAdapter;
+  useGenreCatalog: () => LocalReleaseGenreCatalogModel;
   onSave: (draft: LocalReleaseDraft) => void | Promise<void>;
   onBack: () => void;
 }) {
   const m = (key: OwnCatalogMessage) => ownCatalogMessage(locale, key);
   const copy = localReleaseMessages[locale];
-  const GenreCatalogProvider = genreCatalogProvider;
   const form = useLocalReleaseForm({ initialValues, onSave });
   const requestBack = () => {
     if (
@@ -95,10 +82,7 @@ export function OwnCatalogReleaseEditor({
         backDisabled={form.savingRelease || form.writingCatalogRecord}
         onBack={requestBack}
       >
-        <GenreCatalogProvider
-          model={genreCatalogModel}
-          selection={genreCatalogSelection}
-        >
+        <LocalReleaseGenreCatalogContent useModel={useGenreCatalog}>
           <LocalReleaseForm
             locale={locale}
             form={form}
@@ -112,7 +96,7 @@ export function OwnCatalogReleaseEditor({
             saveArtist={saveArtist}
             saveLabel={m("save")}
           />
-        </GenreCatalogProvider>
+        </LocalReleaseGenreCatalogContent>
       </OwnCatalogEditorShell>
       <LocalReleaseCancelDialog
         copy={copy}

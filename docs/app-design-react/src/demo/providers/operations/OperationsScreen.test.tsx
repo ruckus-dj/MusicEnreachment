@@ -1,20 +1,23 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ApplicationRouteOutlet } from "../../../ui/app/ApplicationRouteOutlet";
 import { libraryPositionHref } from "../../../ui/features/library/libraryDetailRoute";
+import {
+  type OperationsReadRequest,
+  OperationsScreenView,
+} from "../../../ui/features/operations/OperationsScreenView";
 import { queuedOperationFixtures } from "../../fixtures/operationsQueueFixtures";
 import { I18nProvider } from "../demoPreferences";
 import { originalReleases } from "../library/catalogData";
 import type { DeletionOperation } from "../library/DeletionRequest";
-import { DemoOperationsBinder } from "./OperationsScreen";
-import {
-  demoOperationSettleDelayMs,
-  demoOperationStartDelayMs,
-  demoPipelineLoadingDelayMs,
-  demoPipelineStepDelayMs,
-  type OperationsDemoProviderOptions,
-  useOperationsDemoProvider,
-} from "./useOperationsDemoProvider";
+import type { SetupToolMove } from "../setup/useSetupToolDownloadsDemoProvider";
+import { useDemoOperationsModel } from "./OperationsScreen";
+import { useOperationsDemoProvider } from "./useOperationsDemoProvider";
+
+// Fixture clock intervals: test each visible stage, not a provider export.
+const demoOperationStartDelayMs = 400;
+const demoOperationSettleDelayMs = 800;
+const demoPipelineLoadingDelayMs = 250;
+const demoPipelineStepDelayMs = 1200;
 
 beforeEach(() => {
   window.localStorage.setItem("music-design-v2-language", "en");
@@ -36,25 +39,28 @@ function fixturePositionHref(positionId: string) {
 
 function OperationsHarness({
   queue,
+  toolMoves,
   positionHrefForTrack = fixturePositionHref,
   ...props
-}: OperationsDemoProviderOptions & {
+}: Parameters<typeof useOperationsDemoProvider>[0] & {
   queue?: typeof queuedOperationFixtures;
+  toolMoves?: SetupToolMove[];
   positionHrefForTrack?: (positionId: string) => string | undefined;
 }) {
   const provider = useOperationsDemoProvider(props);
-  return (
-    <ApplicationRouteOutlet
-      route="operations"
-      provider={DemoOperationsBinder}
-      providerProps={{
+  function useModel(request: OperationsReadRequest) {
+    return useDemoOperationsModel(
+      {
         deletions: props.deletions,
         positionHrefForTrack,
         provider,
         queue,
-      }}
-    />
-  );
+        toolMoves,
+      },
+      request,
+    );
+  }
+  return <OperationsScreenView useModel={useModel} />;
 }
 
 function advance(delay: number) {
@@ -224,6 +230,181 @@ it("sorts the whole filtered queue before pagination and returns to page one", (
   expect(first).toHaveTextContent(
     new Date(oldest.createdAt).toLocaleString("en"),
   );
+});
+
+it("sorts by the translated operation name before selecting a page", () => {
+  window.localStorage.setItem("music-design-v2-language", "ru");
+  window.history.replaceState(
+    null,
+    "",
+    "#/operations?status=queued&sort=operation&direction=asc",
+  );
+  const queue = [
+    ...Array.from({ length: 50 }, (_, index) => ({
+      id: `removed-${index}`,
+      kind: "removal" as const,
+      operation: "removeLibrary" as const,
+      target: `Удаление ${index}`,
+      createdAt: index + 1,
+    })),
+    {
+      id: "publication",
+      kind: "publication" as const,
+      operation: "publishTrack" as const,
+      target: "Дальний трек",
+      createdAt: 0,
+    },
+  ];
+  render(
+    <I18nProvider>
+      <OperationsHarness
+        deletions={[]}
+        queue={queue}
+        settleDeletion={() => "completed"}
+        recover={() => false}
+        initialState={{ signals: "succeeded", recovery: "succeeded" }}
+      />
+    </I18nProvider>,
+  );
+  const grid = screen.getByRole("grid", { name: "Текущие операции" });
+  const first = within(grid).getAllByRole("row")[1];
+  // «Публикация трека» sorts before «Удаление медиатеки», even though the
+  // publication is outside the first page by date and input order.
+  expect(first).toHaveTextContent("Дальний трек");
+  expect(first).toHaveTextContent("Публикация трека");
+});
+
+it("searches the localized fallback target even when it is off the current page", () => {
+  window.localStorage.setItem("music-design-v2-language", "ru");
+  window.history.replaceState(null, "", "#/operations?status=queued");
+  render(
+    <I18nProvider>
+      <OperationsHarness
+        deletions={[]}
+        queue={queuedOperationFixtures.slice(0, 51)}
+        toolMoves={[
+          {
+            id: "move",
+            status: "queued",
+            createdAt: 0,
+            plan: {
+              sourceDirectory: "/tools",
+              path: "/new-tools",
+              removeOld: false,
+              token: "move",
+            },
+          },
+        ]}
+        settleDeletion={() => "completed"}
+        recover={() => false}
+        initialState={{ signals: "succeeded", recovery: "succeeded" }}
+      />
+    </I18nProvider>,
+  );
+
+  expect(screen.queryByText("Папка инструментов")).not.toBeInTheDocument();
+  fireEvent.change(screen.getByRole("searchbox", { name: "Поиск операций" }), {
+    target: { value: " ПАПКА ИНСТРУМЕНТОВ " },
+  });
+  expect(screen.getByText("Папка инструментов")).toBeVisible();
+  expect(screen.getByText("1–1 из 1")).toBeVisible();
+});
+
+it("clamps an out-of-range hash and resets search and filters without changing sort", () => {
+  window.history.replaceState(
+    null,
+    "",
+    "#/operations?status=queued&kind=publication&sort=target&direction=asc&offset=100",
+  );
+  const fixture = queuedOperationFixtures.find(
+    (row) => row.kind === "publication",
+  );
+  if (!fixture) throw new Error("Missing publication fixture");
+  render(
+    <I18nProvider>
+      <OperationsHarness
+        deletions={[]}
+        queue={[fixture]}
+        settleDeletion={() => "completed"}
+        recover={() => false}
+        initialState={{ signals: "succeeded", recovery: "succeeded" }}
+      />
+    </I18nProvider>,
+  );
+
+  expect(screen.getByText("1–1 of 1")).toBeVisible();
+  const filtered =
+    "#/operations?status=queued&kind=publication&sort=target&direction=asc";
+  expect(window.location.hash).toBe(filtered);
+  syncLocation();
+
+  const query = screen.getByRole("searchbox", { name: "Search operations" });
+  fireEvent.change(query, {
+    target: { value: ` ${fixture.target.toUpperCase()} ` },
+  });
+  expect(screen.getByText("1–1 of 1")).toBeVisible();
+  expect(window.location.hash).toBe(filtered);
+  fireEvent.click(screen.getByRole("button", { name: "Reset all" }));
+  syncLocation();
+  expect(query).toHaveValue("");
+  expect(window.location.hash).toBe("#/operations?sort=target&direction=asc");
+});
+
+it("keeps a requested page until the host can report an authoritative total", () => {
+  const requested = "#/operations?offset=100";
+  window.history.replaceState(null, "", requested);
+
+  const read = ({ location }: OperationsReadRequest, canClamp: boolean) => ({
+    locale: "en" as const,
+    rows: [],
+    page: { offset: location.offset, total: canClamp ? 72 : 0, canClamp },
+  });
+  const { rerender } = render(
+    <OperationsScreenView useModel={(request) => read(request, false)} />,
+  );
+  expect(window.location.hash).toBe(requested);
+
+  rerender(
+    <OperationsScreenView useModel={(request) => read(request, true)} />,
+  );
+  expect(window.location.hash).toBe("#/operations?offset=50");
+});
+
+it("keeps a committed dismissal's focus result through the semantic screen model", async () => {
+  let settle!: (result: "removed") => void;
+  const dismiss = vi.fn(
+    () =>
+      new Promise<"removed">((resolve) => {
+        settle = resolve;
+      }),
+  );
+  render(
+    <OperationsScreenView
+      useModel={() => ({
+        locale: "en",
+        rows: [
+          {
+            id: "move",
+            kind: "move_tools_root",
+            state: "failed",
+            actions: [{ kind: "dismiss", onPress: dismiss }],
+          },
+        ],
+        page: { offset: 0, total: 1, canClamp: true },
+      })}
+    />,
+  );
+
+  const trigger = screen.getByRole("button", { name: "Actions: Tools folder" });
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Dismiss" }));
+  expect(dismiss).toHaveBeenCalledOnce();
+  expect(trigger).toHaveFocus();
+
+  await act(async () => settle("removed"));
+  expect(
+    screen.getByRole("heading", { name: "Current operations", level: 1 }),
+  ).toHaveFocus();
 });
 
 it("shows the background pipeline loading and advancing through live queue and run states", () => {

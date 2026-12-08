@@ -5,8 +5,6 @@ import { AppButton } from "./AppButton";
 import { AppIcon } from "./AppIcon";
 import type { ThemePreference, ThemePreferenceStore } from "./themePreference";
 
-export type { ThemePreference } from "./themePreference";
-
 const themes: ThemePreference[] = ["system", "light", "dark"];
 
 const messages = {

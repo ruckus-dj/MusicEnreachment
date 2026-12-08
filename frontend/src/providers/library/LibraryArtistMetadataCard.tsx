@@ -11,12 +11,11 @@ import type {
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
 import {
-  ArtistMetadataCard,
   type ArtistMetadataValues,
   artistMetadataCardMessages,
 } from "../../ui/features/library/ArtistMetadataCard";
 import type { GenreReference } from "../../ui/features/library/GenrePicker";
-import { ArtistMetadataCardLoaderView } from "../../ui/features/library/metadata/ArtistMetadataCardLoaderView";
+import type { ArtistMetadataCardReadModel } from "../../ui/features/library/metadata/ArtistMetadataCardLoaderView";
 import { useProviderGenreCatalog } from "../local-release/ProviderCatalogGenreField";
 
 type Baseline = {
@@ -53,13 +52,13 @@ function desired(metadata: LibraryMetadataResponse) {
   };
 }
 
-export function LibraryArtistMetadataCard({
+export function useLibraryArtistMetadataCardModel({
   artistId,
   onSaved,
 }: {
   artistId: string;
   onSaved: () => void;
-}) {
+}): ArtistMetadataCardReadModel {
   const { locale } = useI18n();
   const text = artistMetadataCardMessages[locale];
   const genreCatalog = useProviderGenreCatalog(locale);
@@ -152,25 +151,19 @@ export function LibraryArtistMetadataCard({
     onSaved();
   }
 
-  return (
-    <ArtistMetadataCardLoaderView
-      locale={locale}
-      card={
-        baseline ? (
-          <ArtistMetadataCard
-            locale={locale}
-            values={baseline.values}
-            revision={baseline.revision}
-            providerGenres={baseline.providerGenres}
-            genreCatalog={genreCatalog}
-            onSave={save}
-            disabled={query.isFetching || query.isError}
-          />
-        ) : undefined
-      }
-      loading={query.isFetching}
-      readError={query.isError ? errorMessage(query.error, "") : undefined}
-      onRetry={() => void query.refetch()}
-    />
-  );
+  return {
+    card: baseline
+      ? {
+          values: baseline.values,
+          revision: baseline.revision,
+          providerGenres: baseline.providerGenres,
+          genreCatalog,
+          onSave: save,
+          disabled: query.isFetching || query.isError,
+        }
+      : undefined,
+    loading: query.isFetching,
+    readError: query.isError ? errorMessage(query.error, "") : undefined,
+    onRetry: () => void query.refetch(),
+  };
 }

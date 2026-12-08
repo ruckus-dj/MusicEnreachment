@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
 	Input,
 	Label,
@@ -9,10 +9,12 @@ import {
 import { AppButton } from "../../components/AppButton";
 import { DirectoryPathFieldView } from "../../components/DirectoryPathFieldView";
 import type { BrowseDirectory } from "../../components/DirectoryPickerView";
+import { renderSourceError, type SourceError } from "./sourceError";
+import type { SourceWriteNotice } from "./sourceRootCommands";
 
-export type SourceRegistrationMode = "in_place" | "staged";
+type SourceRegistrationMode = "in_place" | "staged";
 
-export type SourceRegistrationErrorKey =
+type SourceRegistrationErrorKey =
 	| "nameRequired"
 	| "directoryRequired"
 	| "modeRequired"
@@ -69,13 +71,6 @@ export const sourceRegistrationMessages = {
 	},
 } as const;
 
-export function sourceRegistrationMessage(
-	locale: "en" | "ru",
-	key: SourceRegistrationErrorKey,
-) {
-	return sourceRegistrationMessages[locale][key];
-}
-
 export function useSourceRegistrationFocus(open: boolean) {
 	const triggerId = useId();
 	const returning = useRef(false);
@@ -92,19 +87,34 @@ export function useSourceRegistrationFocus(open: boolean) {
 	};
 }
 
-export type SourceRegistrationViewProps = {
-	locale: "en" | "ru";
+export type SourceRegistrationInput = {
 	name: string;
 	path: string;
-	mode: SourceRegistrationMode | "";
-	saving?: boolean;
-	error?: string;
-	browse: BrowseDirectory;
-	resolveInitialPath?: (value: string) => string;
-	onNameChange: (value: string) => void;
-	onPathChange: (value: string) => void;
-	onModeChange: (value: SourceRegistrationMode) => void;
-	onSubmit: () => void;
+	mode: SourceRegistrationMode;
+};
+
+export type SourceRegistrationResult =
+	| { ok: true; id: string; notice?: SourceWriteNotice }
+	| { ok: false; error: "pathOverlap" | SourceError };
+
+export type SourceRegistrationCommands = {
+	/** Persist a directory registration only; do not scan or navigate. */
+	register: (
+		input: SourceRegistrationInput,
+	) => Promise<SourceRegistrationResult>;
+} & (
+	| {
+			browse: BrowseDirectory;
+			initialPath?: string;
+			resolveInitialPath?: (value: string) => string;
+	  }
+	| { browse?: never; initialPath: string; resolveInitialPath?: never }
+);
+
+type SourceRegistrationViewProps = {
+	locale: "en" | "ru";
+	commands: SourceRegistrationCommands;
+	onRegistered: (id: string, notice?: SourceWriteNotice) => void;
 	onCancel: () => void;
 };
 
@@ -116,33 +126,68 @@ const radioIndicator =
 
 export function SourceRegistrationView({
 	locale,
-	name,
-	path,
-	mode,
-	saving = false,
-	error,
-	browse,
-	resolveInitialPath,
-	onNameChange,
-	onPathChange,
-	onModeChange,
-	onSubmit,
+	commands,
+	onRegistered,
 	onCancel,
 }: SourceRegistrationViewProps) {
 	const copy = sourceRegistrationMessages[locale];
+	const [name, setName] = useState("");
+	const [path, setPath] = useState(commands.initialPath ?? "");
+	const [mode, setMode] = useState<SourceRegistrationMode | "">("");
+	const [saving, setSaving] = useState(false);
+	const [failure, setFailure] = useState<
+		SourceRegistrationErrorKey | SourceError
+	>();
+	const error =
+		typeof failure === "string"
+			? copy[failure]
+			: failure && renderSourceError(failure, locale);
 	const titleId = useId();
 	const nameId = useId();
 	const pathId = useId();
 	const nameField = useRef<HTMLInputElement>(null);
 	const alert = useRef<HTMLParagraphElement>(null);
+	const inFlight = useRef(false);
+	const mounted = useRef(false);
 
 	useLayoutEffect(() => {
+		mounted.current = true;
 		nameField.current?.focus();
+		return () => {
+			mounted.current = false;
+		};
 	}, []);
 
 	useEffect(() => {
 		if (error) alert.current?.focus();
 	}, [error]);
+
+	async function submit() {
+		if (inFlight.current) return;
+		const trimmedName = name.trim();
+		if (!trimmedName) return setFailure("nameRequired");
+		if (!path.trim()) return setFailure("directoryRequired");
+		if (!mode) return setFailure("modeRequired");
+
+		inFlight.current = true;
+		setSaving(true);
+		setFailure(undefined);
+		const startingHash = window.location.hash;
+		try {
+			const result = await commands.register({ name: trimmedName, path, mode });
+			if (!mounted.current) return;
+			if (!result.ok) setFailure(result.error);
+			// A completed write must not pull the user back from another page.
+			else if (window.location.hash === startingHash)
+				onRegistered(result.id, result.notice);
+		} catch {
+			if (mounted.current)
+				setFailure({ type: "message", key: "requestFailed" });
+		} finally {
+			inFlight.current = false;
+			if (mounted.current) setSaving(false);
+		}
+	}
 
 	return (
 		<form
@@ -150,7 +195,7 @@ export function SourceRegistrationView({
 			className="grid min-w-0 gap-4 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
 			onSubmit={(event) => {
 				event.preventDefault();
-				onSubmit();
+				void submit();
 			}}
 		>
 			<h2 id={titleId} className="m-0 text-base font-semibold">
@@ -158,7 +203,7 @@ export function SourceRegistrationView({
 			</h2>
 			<TextField
 				value={name}
-				onChange={onNameChange}
+				onChange={setName}
 				isDisabled={saving}
 				validationBehavior="aria"
 				className="grid min-w-0 gap-1.5"
@@ -173,23 +218,37 @@ export function SourceRegistrationView({
 					className="h-9 w-full min-w-0 rounded-lg border border-[var(--control)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] placeholder:text-[var(--muted)] hover:border-[var(--control)] focus-visible:border-[var(--accent)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-0 disabled:bg-[var(--raised)] disabled:text-[var(--muted)] pointer-coarse:h-10"
 				/>
 			</TextField>
-			<DirectoryPathFieldView
-				id={pathId}
-				label={copy.serverDirectory}
-				value={path}
-				onSelect={onPathChange}
-				disabled={saving}
-				description={copy.onlyDirectory}
-				browse={browse}
-				locale={locale}
-				resolveInitialPath={resolveInitialPath}
-			/>
+			{commands.browse ? (
+				<DirectoryPathFieldView
+					id={pathId}
+					label={copy.serverDirectory}
+					value={path}
+					onSelect={setPath}
+					disabled={saving}
+					description={copy.onlyDirectory}
+					browse={commands.browse}
+					locale={locale}
+					resolveInitialPath={commands.resolveInitialPath}
+				/>
+			) : (
+				<div className="grid min-w-0 gap-1.5">
+					<label htmlFor={pathId} className="text-sm font-medium">
+						{copy.serverDirectory}
+					</label>
+					<input
+						id={pathId}
+						readOnly
+						value={path}
+						className="h-9 min-w-0 rounded-lg border border-[var(--control)] bg-[var(--surface)] px-3 font-mono text-xs"
+					/>
+				</div>
+			)}
 			<RadioGroup
 				className="grid gap-1"
 				aria-label={copy.processingMode}
 				value={mode}
 				isDisabled={saving}
-				onChange={(value) => onModeChange(value as SourceRegistrationMode)}
+				onChange={(value) => setMode(value as SourceRegistrationMode)}
 			>
 				<Radio className={modeChoice} value="in_place">
 					<span aria-hidden="true" className={radioIndicator} />

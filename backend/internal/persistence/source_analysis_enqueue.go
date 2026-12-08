@@ -1,12 +1,6 @@
 package persistence
 
-import (
-	"context"
-	"errors"
-
-	"github.com/google/uuid"
-	"github.com/uptrace/bun"
-)
+import "errors"
 
 var (
 	// ErrSourceRootActiveAnalysis reports an analysis start refused because
@@ -34,22 +28,3 @@ var (
 	// not a ready FFmpeg package, or built for another platform.
 	ErrSourceAnalysisInstallationUnusable = errors.New("the selected managed ffmpeg installation is not usable for this instance")
 )
-
-// SourceAnalysisStartStore combines the source inventory and setup manager
-// repositories behind the read and enqueue contract an analysis start needs,
-// without making either repository depend on the other.
-type SourceAnalysisStartStore struct {
-	*SourceInventoryRepository
-	*SetupManagerRepository
-}
-
-func NewSourceAnalysisStartStore(database *bun.DB) *SourceAnalysisStartStore {
-	return &SourceAnalysisStartStore{
-		SourceInventoryRepository: NewSourceInventoryRepository(database),
-		SetupManagerRepository:    NewSetupManagerRepository(database),
-	}
-}
-
-func (store *SourceAnalysisStartStore) GetInstallation(ctx context.Context, id uuid.UUID) (*ToolInstallation, error) {
-	return store.SetupManagerRepository.GetInstallation(ctx, id)
-}

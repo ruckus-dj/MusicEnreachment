@@ -9,10 +9,7 @@ import {
 import { AppIcon } from "./AppIcon";
 import { ui } from "./uiStyles";
 
-export type AppSearchFieldProps = Omit<
-  SearchFieldProps,
-  "children" | "className"
-> & {
+type AppSearchFieldProps = Omit<SearchFieldProps, "children" | "className"> & {
   label?: string;
   placeholder?: string;
   className?: string;

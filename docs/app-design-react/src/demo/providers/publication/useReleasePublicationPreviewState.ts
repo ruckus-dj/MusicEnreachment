@@ -11,11 +11,9 @@ export type ReleasePublicationPreparedFor = {
 
 export type ReleasePublicationPreviewState = {
   mode: DemoPublicationMode;
-  selectedPositionId: string;
   prepared: ReadonlyMap<string, DemoPublicationRow>;
   preparedFor: ReleasePublicationPreparedFor | null;
   onModeChange: (mode: DemoPublicationMode) => void;
-  onSelectPosition: (positionId: string) => void;
   onPrepared: (
     rows: readonly DemoPublicationRow[],
     mode: DemoPublicationMode,
@@ -27,12 +25,11 @@ const emptyPrepared = new Map<string, DemoPublicationRow>();
 
 type PreviewState = Pick<
   ReleasePublicationPreviewState,
-  "mode" | "selectedPositionId" | "prepared" | "preparedFor"
+  "mode" | "prepared" | "preparedFor"
 >;
 
 const initialPreviewState = (): PreviewState => ({
   mode: "ordinary",
-  selectedPositionId: "",
   prepared: emptyPrepared,
   preparedFor: null,
 });
@@ -61,8 +58,6 @@ export function useReleasePublicationPreviewState(
         prepared: emptyPrepared,
         preparedFor: null,
       })),
-    onSelectPosition: (selectedPositionId) =>
-      setState((current) => ({ ...current, selectedPositionId })),
     onPrepared: (rows, mode, signature) =>
       setState((current) => ({
         ...current,

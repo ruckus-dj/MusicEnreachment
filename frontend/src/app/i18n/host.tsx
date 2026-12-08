@@ -8,5 +8,3 @@ export const { I18nProvider, useI18n } = createI18n({
   defaultPreference,
   languageStorageKey,
 });
-
-export type I18nValue = ReturnType<typeof useI18n>;

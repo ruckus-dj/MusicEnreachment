@@ -61,15 +61,6 @@ func NewOutputReset(repository outputResetRepository, filesystem *settings.Reset
 	}
 }
 
-// WithOutputDirectoryProbe replaces the semantics probe, primarily for testing
-// that rejected stale writes do not reach filesystem work.
-func (s *OutputReset) WithOutputDirectoryProbe(probe func(string, bool) (settings.FilesystemSemantics, error)) *OutputReset {
-	if probe != nil {
-		s.probeOutput = probe
-	}
-	return s
-}
-
 // ResetRuntime atomically changes the output root and all supplied runtime
 // values through the durable output journal. Candidate creation and filesystem
 // semantics probing happen only after the preparing journal is persisted.

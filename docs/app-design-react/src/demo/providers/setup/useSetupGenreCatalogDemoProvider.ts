@@ -2,20 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { genreCatalog } from "../genres/catalogue";
 
 /** Demo scheduling: the in-memory load must remain visibly busy before settling. */
-export const demoGenreCatalogLoadDelayMs = 600;
+const demoGenreCatalogLoadDelayMs = 600;
 
-export type SetupGenreCatalogDemoState =
-  | "idle"
-  | "loading"
-  | "ready"
-  | "failed";
+type SetupGenreCatalogDemoState = "idle" | "loading" | "ready" | "failed";
 
 type GenreCatalogAttempt = {
   endpoint: string;
   state: SetupGenreCatalogDemoState;
 };
 
-export type SetupGenreCatalogDemoProvider = {
+type SetupGenreCatalogDemoProvider = {
   /** State for the endpoint currently selected in Setup. */
   state: SetupGenreCatalogDemoState;
   /** Complete fixture size after a successful load. */

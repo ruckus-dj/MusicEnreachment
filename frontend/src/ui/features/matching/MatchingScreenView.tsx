@@ -1,7 +1,8 @@
-import { type Ref, useMemo, useState } from "react";
+import { type Ref, useEffect, useMemo, useRef, useState } from "react";
 import { Input, Label, TextField } from "react-aria-components";
 import { AppBreadcrumbs } from "../../components/AppBreadcrumbs";
 import { AppButton } from "../../components/AppButton";
+import { focusView } from "../../components/useViewFocus";
 import {
   IncomingTagEncodingReviewOutlet,
   type IncomingTagEncodingReviewSource,
@@ -57,7 +58,7 @@ export type MatchingScreenViewHeading = {
   headingRef?: Ref<HTMLHeadingElement>;
 };
 
-export type MatchingScreenViewOption = {
+type MatchingScreenViewOption = {
   value: string;
   label: string;
 };
@@ -69,15 +70,9 @@ export type MatchingScreenViewCandidateRow = {
   evidence: string;
 };
 
-export type MatchingScreenViewBoard = MatchingBoardProps & {
-  recordingSearch?: {
-    label: string;
-    trackIds: readonly string[];
-    onOpen: (trackId: string) => void;
-  } | null;
-};
+export type MatchingScreenViewBoard = MatchingBoardProps;
 
-export type MatchingScreenViewRecordingResult = {
+type MatchingScreenViewRecordingResult = {
   key: string;
   title: string;
   releaseTitle: string;
@@ -86,7 +81,7 @@ export type MatchingScreenViewRecordingResult = {
   onLink: () => void;
 };
 
-export type MatchingScreenViewRecording = {
+type MatchingScreenViewRecording = {
   title: string;
   queryLabel: string;
   ariaSearchLabel: string;
@@ -100,7 +95,7 @@ export type MatchingScreenViewRecording = {
   results: readonly MatchingScreenViewRecordingResult[];
 };
 
-export type MatchingScreenViewFooter = {
+type MatchingScreenViewFooter = {
   assignedLabel: string;
   summary: string;
   previewLabel: string;
@@ -115,7 +110,7 @@ export type MatchingScreenViewPreviewDetail = {
 };
 
 export type MatchingScreenViewPreview = {
-  headingRef?: Ref<HTMLHeadingElement>;
+  revision?: string;
   heading: string;
   releaseTitle?: string;
   summary: string;
@@ -129,7 +124,7 @@ export type MatchingScreenViewPreview = {
   };
 };
 
-export type MatchingScreenViewEvidence = {
+type MatchingScreenViewEvidence = {
   fileName?: string;
   position: MatchingWorkspacePosition;
   rawTags?: Record<string, string[] | null>;
@@ -137,7 +132,7 @@ export type MatchingScreenViewEvidence = {
   candidate?: MatchingWorkspaceCandidate;
 };
 
-export type MatchingScreenViewInspectorActions = {
+type MatchingScreenViewInspectorActions = {
   ariaLabel?: string;
   error?: string;
   notice?: string;
@@ -145,7 +140,7 @@ export type MatchingScreenViewInspectorActions = {
   buttons: readonly MatchingScreenViewAction[];
 };
 
-export type MatchingScreenViewInspector = {
+type MatchingScreenViewInspector = {
   ariaLabel: string;
   title: string;
   context?: string;
@@ -154,7 +149,7 @@ export type MatchingScreenViewInspector = {
   actions?: MatchingScreenViewInspectorActions;
 };
 
-export type MatchingScreenViewEmptyBoard = {
+type MatchingScreenViewEmptyBoard = {
   positions: {
     heading: string;
     loading?: string;
@@ -169,7 +164,7 @@ export type MatchingScreenViewEmptyBoard = {
   };
 };
 
-export type MatchingScreenViewSummaryTable = {
+type MatchingScreenViewSummaryTable = {
   label: string;
   heading: string;
   columns: readonly [string, string, string, string];
@@ -177,7 +172,7 @@ export type MatchingScreenViewSummaryTable = {
   note: string;
 };
 
-export type MatchingScreenViewReview = {
+type MatchingScreenViewReview = {
   releaseSelection: {
     heading: string;
     label: string;
@@ -642,6 +637,24 @@ export function MatchingScreenView({
 
 function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
   const [sourceSort, setSourceSort] = useState<SourceFileSort>("track");
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const lastRevision = useRef<string | undefined>(undefined);
+  const previewRevision =
+    model.kind === "workspace" ? model.preview?.revision : undefined;
+  const visible = !model.hidden;
+  useEffect(() => {
+    if (lastRevision.current === previewRevision) return;
+    lastRevision.current = previewRevision;
+    if (!previewRevision || !visible) return;
+    const reduced = window.matchMedia?.(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+    focusView(previewHeading.current, {
+      scroll: { block: "start", behavior: reduced ? "auto" : "smooth" },
+      scrollFirst: true,
+      preventScroll: true,
+    });
+  }, [previewRevision, visible]);
   if (model.kind === "loading" || model.kind === "error") {
     return (
       <>
@@ -670,7 +683,6 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
 
   const { inspector, recording, footer, preview } = model;
   const board = model.board;
-  const recordingSearch = board?.recordingSearch;
 
   return (
     <>
@@ -813,24 +825,6 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
             hidden={model.hidden}
             sourceSort={sourceSort}
             onSourceSortChange={setSourceSort}
-            renderPositionMeta={(context) => (
-              <>
-                {board.renderPositionMeta?.(context)}
-                {recordingSearch?.trackIds.includes(
-                  context.position.track_id,
-                ) ? (
-                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
-                    <AppButton
-                      onPress={() =>
-                        recordingSearch.onOpen(context.position.track_id)
-                      }
-                    >
-                      {recordingSearch.label}
-                    </AppButton>
-                  </div>
-                ) : null}
-              </>
-            )}
           />
         ) : model.emptyBoard ? (
           <EmptyBoard
@@ -907,7 +901,7 @@ function MatchingScreenContent({ model }: { model: MatchingScreenViewModel }) {
       {preview && (
         <MatchingPreview
           locale={model.locale}
-          headingRef={preview.headingRef}
+          headingRef={previewHeading}
           heading={preview.heading}
           releaseTitle={preview.releaseTitle}
           summary={preview.summary}

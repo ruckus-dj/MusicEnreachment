@@ -13,8 +13,8 @@ import { getListCurrentOperationsQueryKey } from "../../api/generated/client";
 import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
-import { ApplicationRouteOutlet } from "../../ui/app/ApplicationRouteOutlet";
-import { ProductionOperationsBinder } from "./OperationsScreen";
+import { OperationsScreenView } from "../../ui/features/operations/OperationsScreenView";
+import { useOperationsModel } from "./OperationsScreen";
 
 const releaseId = "123e4567-e89b-42d3-a456-426614174000";
 const positionId = "223e4567-e89b-42d3-a456-426614174000";
@@ -52,11 +52,7 @@ function renderScreen(
     <QueryClientProvider client={client}>
       <I18nProvider>
         {withLocaleSwitcher && <LocaleSwitcher />}
-        <ApplicationRouteOutlet
-          route="operations"
-          provider={ProductionOperationsBinder}
-          providerProps={{}}
-        />
+        <OperationsScreenView useModel={useOperationsModel} />
       </I18nProvider>
     </QueryClientProvider>,
   );
@@ -515,6 +511,68 @@ it("delegates the sort across pages and keeps the server order", async () => {
   ).toBe("target");
 });
 
+it("localizes a pending action and its HTTP fallback without disturbing other rows", async () => {
+  const finish = deferred();
+  server.use(
+    http.get("/api/operations/current", () =>
+      HttpResponse.json({
+        operations: [
+          {
+            id: "failed-tool",
+            kind: "install",
+            state: "failed",
+            stage: "failed",
+            bytes_completed: 0,
+            target_identity: "ffmpeg:platform:7.1:archive:flavor",
+          },
+          {
+            id: "failed-source",
+            kind: "scan_source",
+            state: "failed",
+            stage: "failed",
+            bytes_completed: 0,
+            target_label: "Music library",
+          },
+        ],
+        total: 2,
+      }),
+    ),
+    http.post("/api/operations/failed-tool/retry", async () => {
+      await finish.promise;
+      return HttpResponse.json({}, { status: 409 });
+    }),
+  );
+  renderScreen(true);
+  try {
+    const tool = await screen.findByRole("row", {
+      name: /FFmpeg, version 7\.1/,
+    });
+    fireEvent.click(within(tool).getByRole("button", { name: "Retry" }));
+    expect(
+      await within(tool).findByRole("button", { name: "Retrying…" }),
+    ).toBeDisabled();
+    const source = screen.getByRole("row", { name: /Music library/ });
+    expect(
+      within(source).getByRole("button", { name: "Retry" }),
+    ).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
+    expect(await within(tool).findByText("FFmpeg, версия 7.1")).toBeVisible();
+    expect(
+      within(tool).getByRole("button", { name: "Повтор…" }),
+    ).toBeDisabled();
+    finish.resolve();
+    expect(
+      await screen.findByText("Не удалось повторить операцию (HTTP 409)."),
+    ).toBeInTheDocument();
+    expect(
+      within(source).getByRole("button", { name: "Повторить" }),
+    ).toBeEnabled();
+  } finally {
+    finish.resolve();
+  }
+});
+
 it("shows a measured copy percentage only in operation details", async () => {
   server.use(
     http.get("/api/operations/current", () =>
@@ -689,6 +747,108 @@ it.each([
       screen.getByRole("heading", { level: 1, name: "Current operations" }),
     ),
   );
+});
+
+it.each([
+  204, 409,
+])("confirms the exact abandonment preview and preserves focus semantics on HTTP %i", async (status) => {
+  const preview = deferred();
+  const refresh = deferred();
+  const finishConfirmation = deferred();
+  const path = "/api/operations/recheck/matching-recheck-abandonment";
+  const confirmationBodies: unknown[] = [];
+  let confirmed = false;
+  server.use(
+    http.get("/api/operations/current", async () => {
+      if (confirmed) await refresh.promise;
+      const operations =
+        confirmed && status === 204
+          ? []
+          : [
+              {
+                id: "recheck",
+                kind: "publish_track_v1",
+                state: "failed",
+                stage: "failed",
+                bytes_completed: 0,
+                target_label: "Failed recheck",
+                matching_recheck_member: true,
+              },
+            ];
+      return HttpResponse.json({ operations, total: operations.length });
+    }),
+    http.get(path, async () => {
+      await preview.promise;
+      return HttpResponse.json({
+        revision: "preview-revision",
+        positions: [
+          {
+            operation_id: "member",
+            relative_path: "Artist/Album/track.flac",
+            committed: false,
+          },
+        ],
+      });
+    }),
+    http.post(path, async ({ request }) => {
+      confirmationBodies.push(await request.json());
+      await finishConfirmation.promise;
+      confirmed = true;
+      return status === 204
+        ? new HttpResponse(null, { status })
+        : HttpResponse.json({ detail: "Preview changed" }, { status });
+    }),
+  );
+
+  renderScreen();
+  try {
+    const overflow = await screen.findByRole("button", {
+      name: "Actions: Failed recheck",
+    });
+    fireEvent.click(overflow);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Abandon…" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    preview.resolve();
+    const dialog = await screen.findByRole("dialog", {
+      name: "Abandon unfinished republications?",
+    });
+    expect(dialog).toHaveTextContent("Artist/Album/track.flac");
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Abandon republications" }),
+    );
+    await waitFor(() =>
+      expect(confirmationBodies).toEqual([{ revision: "preview-revision" }]),
+    );
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toBeDisabled();
+    finishConfirmation.resolve();
+
+    if (status === 204) {
+      expect(
+        await screen.findByText("Unfinished republications abandoned."),
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("heading", { name: "Current operations", level: 1 }),
+        ).toHaveFocus(),
+      );
+    } else {
+      expect(await screen.findByText("Preview changed")).toBeInTheDocument();
+      expect(screen.getByText("Failed recheck")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(overflow.closest("tr")?.contains(document.activeElement)).toBe(
+          true,
+        ),
+      );
+    }
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  } finally {
+    preview.resolve();
+    finishConfirmation.resolve();
+    refresh.resolve();
+  }
 });
 
 it("keeps the current rows and language while a running operation is pending", async () => {

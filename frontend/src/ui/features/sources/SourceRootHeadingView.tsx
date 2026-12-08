@@ -1,4 +1,5 @@
-import type { Ref } from "react";
+import { useRef } from "react";
+import { useViewFocus } from "../../components/useViewFocus";
 
 const messages = {
   en: {
@@ -18,7 +19,6 @@ export function SourceRootHeadingView({
   locale,
   title,
   headingId,
-  headingRef,
   sourcesHref,
   incomingHref,
   path,
@@ -26,19 +26,20 @@ export function SourceRootHeadingView({
   locale: "en" | "ru";
   title: string;
   headingId?: string;
-  headingRef?: Ref<HTMLHeadingElement>;
   sourcesHref: string;
   incomingHref?: string;
   path?: string;
 }) {
   const copy = messages[locale];
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  useViewFocus(headingRef, true);
   return (
     <header className="flex flex-wrap items-end justify-between gap-3 pb-2">
       <div className="grid min-w-0 gap-1">
         <h1
           ref={headingRef}
           id={headingId}
-          tabIndex={headingRef ? -1 : undefined}
+          tabIndex={-1}
           className="m-0 text-[26px]/[1.2] font-semibold tracking-[-.02em] wrap-anywhere"
         >
           {title}

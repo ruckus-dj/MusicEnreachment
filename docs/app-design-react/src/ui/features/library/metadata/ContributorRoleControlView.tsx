@@ -11,8 +11,7 @@ export type ContributorRoleControlViewProps = {
 };
 
 /**
- * Per-contributor role picker. The provider owns the draft row and focus
- * transition; the view owns the labelled select and its role catalog.
+ * Per-contributor role picker with a labelled select and role catalog.
  */
 export function ContributorRoleControlView({
   locale,

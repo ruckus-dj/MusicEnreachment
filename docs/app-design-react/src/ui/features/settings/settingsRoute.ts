@@ -8,7 +8,7 @@ export const settingsTabIDs = [
 
 export type SettingsTabID = (typeof settingsTabIDs)[number];
 
-export const defaultSettingsTab: SettingsTabID = "general";
+const defaultSettingsTab: SettingsTabID = "general";
 
 const settingsPath = "/settings";
 

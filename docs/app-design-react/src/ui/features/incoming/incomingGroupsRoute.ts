@@ -1,17 +1,14 @@
 export type IncomingGroupsRoute =
   | { view: "list"; expandedGroupIds: string[] }
-  | {
-      view: "matching";
-      groupId: string;
-      releaseId?: string;
-      localReleaseId?: string;
-      prepareReleaseId?: string;
-      creatingLocalRelease?: boolean;
-    };
+  | IncomingMatchingRoute;
 
-export const incomingGroupsListRoute: IncomingGroupsRoute = {
-  view: "list",
-  expandedGroupIds: [],
+export type IncomingMatchingRoute = {
+  view: "matching";
+  groupId: string;
+  releaseId?: string;
+  localReleaseId?: string;
+  prepareReleaseId?: string;
+  creatingLocalRelease?: boolean;
 };
 
 export function parseIncomingGroupsRoute(
@@ -57,6 +54,34 @@ export function incomingGroupsListHref(
 ) {
   const params = new URLSearchParams();
   for (const groupId of expandedGroupIds) params.append("group", groupId);
+  const query = params.toString();
+  return query ? `#/incoming-groups?${query}` : "#/incoming-groups";
+}
+
+export type IncomingListSection = "matching" | "publication";
+
+/** Also usable by hosts to gate data requests without owning a second tab state. */
+export function readIncomingListLocation(hash: string) {
+  const route = parseIncomingGroupsRoute(hash);
+  const params = new URLSearchParams(hash.split("?", 2)[1]);
+  return {
+    isList: route?.view === "list",
+    expanded: route?.view === "list" ? route.expandedGroupIds : [],
+    section: params.get("tab") === "publication" ? "publication" : "matching",
+    publicationStatus: params.get("status") === "ready" ? "ready" : undefined,
+  } as const;
+}
+
+export function incomingListSectionHref(
+  hash: string,
+  section: IncomingListSection,
+) {
+  const params = new URLSearchParams(hash.split("?", 2)[1]);
+  if (section === "publication") params.set("tab", "publication");
+  else {
+    params.delete("tab");
+    params.delete("status");
+  }
   const query = params.toString();
   return query ? `#/incoming-groups?${query}` : "#/incoming-groups";
 }

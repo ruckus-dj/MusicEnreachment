@@ -1,15 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useOperationFollower } from "../../api/client/useOperationFollower";
 import {
   type AggregateDisposition,
-  type AggregateInspectorPresentation,
   type AggregatePositionDiagnostic,
   type AggregatePositionStatus,
   type AggregatePositionView,
@@ -18,20 +11,20 @@ import {
 import { firstPublicationPreviewMessages } from "../../ui/features/library/firstPublicationPreviewMessages";
 import type { PublicationPreviewDetailsState } from "../../ui/features/library/PublicationPreviewDetailsView";
 import type { MatchingReceiptPublicationIssue } from "../../ui/features/matching/MatchingReceiptPublicationOutcomeView";
-import {
-  MatchingReceiptPublicationDataBinder,
-  type MatchingReceiptPublicationModel,
+import type {
+  MatchingReceiptPublicationModel,
+  MatchingReceiptPublicationRequest,
+  MatchingReceiptPublicationSource,
 } from "../../ui/features/matching/MatchingReceiptPublicationOutlet";
-import { matchingReceiptFileChoiceLabels } from "../../ui/features/matching/matchingReceiptPublicationModel";
 import {
-  FirstPublicationPreview,
   type PublicationMatchingReceipt,
   type PublicationPreviewController,
   type PublicationPreviewIdentity,
   type PublicationPreviewState,
   type SubmitMatchingReceiptPublication,
+  useFirstPublicationPreviewModel,
 } from "../library/FirstPublicationPreview";
-import { operationStateLabel } from "../operations/operationPresentation";
+import { bindIncomingHook } from "./bindIncomingHook";
 import {
   type ReceiptPublicationAdmission,
   receiptAdmissionKey,
@@ -58,11 +51,10 @@ export type IncomingReceiptPublicationPosition = {
   sources: readonly IncomingReceiptPublicationSource[];
 };
 
-export type IncomingReceiptPublicationProps = {
+type IncomingReceiptPublicationProps = {
   locale: "en" | "ru";
   releaseId: string;
   positions: readonly IncomingReceiptPublicationPosition[];
-  children: ReactNode;
 };
 
 /**
@@ -84,22 +76,13 @@ const emptyPreviewDetails: PublicationPreviewDetailsState = {
   },
 };
 
-/**
- * A sole linked file is selected implicitly. A position with several files
- * stays unresolved until the operator chooses one, so the server never falls
- * back to a saved assignment or a quality-derived pick.
- */
 function selectedSource(
   position: IncomingReceiptPublicationPosition,
-  chosen: Readonly<Record<string, string | null>>,
+  sourceIds: MatchingReceiptPublicationRequest["sourceIds"],
 ) {
-  const requested = chosen[position.id];
-  if (requested !== undefined) {
-    if (requested === null) return undefined;
-    const found = position.sources.find((source) => source.id === requested);
-    if (found) return found;
-  }
-  return position.sources.length === 1 ? position.sources[0] : undefined;
+  return position.sources.find(
+    (source) => source.id === sourceIds[position.id],
+  );
 }
 
 function matchingReceiptKey(receipt: PublicationMatchingReceipt | undefined) {
@@ -159,13 +142,13 @@ function readyAdmissions(
   included: ReadonlySet<string>,
   controllers: ReadonlyMap<string, PublicationPreviewController>,
   states: Readonly<Record<string, PublicationPreviewState>>,
-  chosen: Readonly<Record<string, string | null>>,
+  sourceIds: MatchingReceiptPublicationRequest["sourceIds"],
 ): ReceiptAdmission[] {
   const admissions: ReceiptAdmission[] = [];
   for (const position of positions) {
     if (!included.has(position.id)) continue;
     const controller = controllers.get(position.id);
-    const source = selectedSource(position, chosen);
+    const source = selectedSource(position, sourceIds);
     const state = states[position.id];
     if (!controller || !source || !state) continue;
     if (!stateIsReceipt(state, source.receipt) || !stateReady(state)) continue;
@@ -269,7 +252,7 @@ function rowStatus(
  * choice changes, so an admitted or uncertain request is never discarded by a
  * choice-driven remount.
  */
-function ReceiptPositionPreview({
+function useReceiptPositionPreview({
   releaseId,
   position,
   receipt,
@@ -313,18 +296,16 @@ function ReceiptPositionPreview({
     });
   }, [controller, receiptKey, releaseId]);
 
-  return (
-    <FirstPublicationPreview
-      releaseId={releaseId}
-      positionId={position.id}
-      aggregateManaged
-      onAdmitted={ignoreAdmission}
-      onSubmitReceipt={onSubmitReceipt}
-      onRefresh={onRefresh}
-      onController={handleController}
-      onStateChange={onStateChange}
-    />
-  );
+  useFirstPublicationPreviewModel({
+    releaseId,
+    positionId: position.id,
+    aggregateManaged: true,
+    onAdmitted: ignoreAdmission,
+    onSubmitReceipt,
+    onRefresh,
+    onController: handleController,
+    onStateChange,
+  });
 }
 
 const ignoreAdmission = () => {};
@@ -378,7 +359,7 @@ function operationPending(state: string) {
 
 type ReceiptRefresh = () => Promise<void>;
 
-function ReceiptPublicationFollower({
+function useReceiptPublicationFollower({
   admissionKey,
   attempt,
   registerRefresh,
@@ -409,15 +390,27 @@ function ReceiptPublicationFollower({
   useEffect(() => {
     if (enabled) return registerRefresh(admissionKey, refresh);
   }, [admissionKey, enabled, refresh, registerRefresh]);
-  return null;
 }
 
-export function IncomingReceiptPublication({
-  locale,
-  releaseId,
-  positions,
-  children,
-}: IncomingReceiptPublicationProps) {
+export function incomingReceiptPublicationSource(
+  props: IncomingReceiptPublicationProps,
+): MatchingReceiptPublicationSource {
+  const receipt = props.positions.find(
+    (position) => position.sources.length > 0,
+  )?.sources[0]?.receipt;
+  return {
+    key: `${receipt?.kind}:${receipt?.requestId}:${props.releaseId}`,
+    positions: props.positions,
+    useData(request) {
+      return useIncomingReceiptPublication(props, request);
+    },
+  };
+}
+
+function useIncomingReceiptPublication(
+  { locale, releaseId, positions }: IncomingReceiptPublicationProps,
+  { included, sourceIds }: MatchingReceiptPublicationRequest,
+): MatchingReceiptPublicationModel {
   const queryClient = useQueryClient();
   const attemptStates = useReceiptPublicationAdmissions();
   const receipt = positions.find((position) => position.sources.length > 0)
@@ -441,13 +434,6 @@ export function IncomingReceiptPublication({
   const [states, setStates] = useState<
     Readonly<Record<string, PublicationPreviewState>>
   >({});
-  const [chosen, setChosen] = useState<Readonly<Record<string, string | null>>>(
-    {},
-  );
-  const [excluded, setExcluded] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const [selectedPositionID, setSelectedPositionID] = useState("");
   const operationRefreshes = useRef(new Map<string, ReceiptRefresh>());
   const registerRefresh = useCallback(
     (key: string, refresh: ReceiptRefresh) => {
@@ -469,16 +455,7 @@ export function IncomingReceiptPublication({
     >(),
   );
 
-  const included = new Set(
-    positions
-      .filter((position) => !excluded.has(position.id))
-      .map((position) => position.id),
-  );
-  const selectedPosition =
-    positions.find((position) => position.id === selectedPositionID) ??
-    positions[0];
   const copy = firstPublicationPreviewMessages[locale];
-  const fileChoiceLabels = matchingReceiptFileChoiceLabels(locale);
   const keys = new Map(
     positions.flatMap((position) => {
       const receipt = position.sources[0]?.receipt;
@@ -493,6 +470,9 @@ export function IncomingReceiptPublication({
     }),
   );
   const admissionFor = (id: string) => attemptStates[keys.get(id) ?? ""];
+  const frozenReceipts = new Map(
+    batch?.rows.map(({ key, receipt }) => [key, receipt]),
+  );
   const submittingBatch = batch?.rows.some(
     (row) => attemptStates[row.key]?.kind === "pending",
   );
@@ -527,7 +507,7 @@ export function IncomingReceiptPublication({
 
   function preparePosition(position: IncomingReceiptPublicationPosition) {
     const controller = controllers.get(position.id);
-    const source = selectedSource(position, chosen);
+    const source = selectedSource(position, sourceIds);
     if (!controller || !source || admissionFor(position.id)) return;
     controller.prepare({
       workflow: "matching_receipt",
@@ -541,23 +521,6 @@ export function IncomingReceiptPublication({
       if (included.has(position.id)) preparePosition(position);
   }
 
-  function toggleInclude(positionID: string) {
-    const state = states[positionID];
-    if (
-      admissionFor(positionID) ||
-      state?.confirming ||
-      state?.admittedOperationID ||
-      state?.admissionUncertain
-    )
-      return;
-    setExcluded((current) => {
-      const next = new Set(current);
-      if (next.has(positionID)) next.delete(positionID);
-      else next.add(positionID);
-      return next;
-    });
-  }
-
   const counts = aggregateDispositions.reduce(
     (result, disposition) => {
       result[disposition] = 0;
@@ -567,7 +530,7 @@ export function IncomingReceiptPublication({
   );
   const positionViews: AggregatePositionView[] = positions.map((position) => {
     const isIncluded = included.has(position.id);
-    const source = selectedSource(position, chosen);
+    const source = selectedSource(position, sourceIds);
     const controller = controllers.get(position.id);
     const state = states[position.id];
     const current = stateIsReceipt(state, source?.receipt);
@@ -579,14 +542,15 @@ export function IncomingReceiptPublication({
         attempt.kind === "admitted" &&
         (!operationState || operationState === "queued")
           ? { kind: "queued" }
-          : {
-              kind: "operation",
-              label: operationState
-                ? operationStateLabel(operationState, locale)
-                : attempt.kind === "pending"
-                  ? copy.admissionPending
-                  : copy.receiptAdmissionUncertain,
-            };
+          : operationState
+            ? { kind: "operation", state: operationState }
+            : {
+                kind: "operation",
+                label:
+                  attempt.kind === "pending"
+                    ? copy.admissionPending
+                    : copy.receiptAdmissionUncertain,
+              };
       return { id: position.id, label: position.label, status };
     }
     const { status, counted } = rowStatus(
@@ -613,7 +577,7 @@ export function IncomingReceiptPublication({
   });
   const preparing = positions.some((position) => {
     if (!included.has(position.id)) return false;
-    const source = selectedSource(position, chosen);
+    const source = selectedSource(position, sourceIds);
     const state = states[position.id];
     return Boolean(
       source && stateIsReceipt(state, source.receipt) && state?.loading,
@@ -627,7 +591,7 @@ export function IncomingReceiptPublication({
         controllers.has(position.id) &&
         !admissionFor(position.id) &&
         !states[position.id]?.inspection.sourceChoiceDisabled &&
-        Boolean(selectedSource(position, chosen)),
+        Boolean(selectedSource(position, sourceIds)),
     );
   // Capture the exact identities rendered as ready; a click must not re-derive
   // them after the controller has already started or lost a preview.
@@ -636,57 +600,26 @@ export function IncomingReceiptPublication({
     new Set([...included].filter((id) => !admissionFor(id))),
     controllers,
     states,
-    chosen,
+    sourceIds,
   );
 
-  const selectedState = selectedPosition
-    ? states[selectedPosition.id]
-    : undefined;
-  const selectedController = selectedPosition
-    ? controllers.get(selectedPosition.id)
-    : undefined;
-  const chosenSource = selectedPosition
-    ? selectedSource(selectedPosition, chosen)
-    : undefined;
-  const selectedCurrent = stateIsReceipt(selectedState, chosenSource?.receipt);
-  const selectedAdmission =
-    selectedPosition && admissionFor(selectedPosition.id);
-  const fileChoice =
-    selectedPosition &&
-    selectedController &&
-    selectedPosition.sources.length > 1
-      ? {
-          ...fileChoiceLabels,
-          options: selectedPosition.sources.map((source) => ({
-            id: source.id,
-            label: source.label,
-          })),
-          selectedId: chosenSource?.id ?? null,
-          disabled: Boolean(
-            selectedAdmission || selectedState?.inspection.sourceChoiceDisabled,
-          ),
-          onSelect: (sourceID: string | null) => {
-            setChosen((current) => ({
-              ...current,
-              [selectedPosition.id]: sourceID,
-            }));
-          },
-        }
-      : undefined;
-
-  let inspector: AggregateInspectorPresentation;
-  if (!selectedPosition) {
-    inspector = { kind: "empty" };
-  } else if (!selectedController) {
-    inspector = { kind: "not-prepared" };
-  } else {
+  function inspectPosition(
+    positionId: string,
+  ): ReturnType<MatchingReceiptPublicationModel["inspectPosition"]> {
+    const selectedPosition = positions.find(({ id }) => id === positionId);
+    if (!selectedPosition) return { kind: "empty" };
+    const selectedController = controllers.get(positionId);
+    if (!selectedController) return { kind: "not-prepared" };
+    const selectedState = states[positionId];
+    const chosenSource = selectedSource(selectedPosition, sourceIds);
+    const selectedCurrent = stateIsReceipt(
+      selectedState,
+      chosenSource?.receipt,
+    );
+    const selectedAdmission = admissionFor(positionId);
     const details =
       selectedCurrent && selectedState ? selectedState : emptyPreviewDetails;
-    const fileLabel =
-      chosenSource && !fileChoice
-        ? { caption: fileChoiceLabels.legend, value: chosenSource.label }
-        : undefined;
-    inspector = {
+    return {
       kind: "publication",
       details: selectedAdmission
         ? {
@@ -703,18 +636,15 @@ export function IncomingReceiptPublication({
               selectedAdmission.kind === "admitted"
                 ? selectedAdmission.operationId
                 : "",
-            admittedOperationStatus:
-              selectedAdmission.kind === "admitted" &&
-              selectedAdmission.snapshot.state &&
-              selectedAdmission.snapshot.state !== "queued"
-                ? operationStateLabel(selectedAdmission.snapshot.state, locale)
-                : undefined,
             loading: false,
             inspection: { ...details.inspection, sourceChoiceDisabled: true },
           }
         : details,
-      fileChoice,
-      fileLabel,
+      operationState:
+        selectedAdmission?.kind === "admitted" &&
+        selectedAdmission.snapshot.state !== "queued"
+          ? selectedAdmission.snapshot.state
+          : undefined,
       onSourceChoice: (choice) => {
         if (selectedCurrent && !selectedAdmission)
           selectedController.selectSource(choice);
@@ -823,56 +753,73 @@ export function IncomingReceiptPublication({
   }
 
   const outcome = completedBatch(batch ?? null, attemptStates);
-  const model: MatchingReceiptPublicationModel = {
+  return {
     counts,
     positions: positionViews,
-    included,
-    selectedPositionId: selectedPosition?.id ?? "",
+    locks: Object.fromEntries(
+      positions.map(({ id, sources }) => {
+        const state = states[id];
+        const locked = Boolean(admissionFor(id));
+        const key = keys.get(id);
+        const frozen = locked && key ? frozenReceipts.get(key) : undefined;
+        return [
+          id,
+          {
+            inclusion:
+              locked ||
+              Boolean(
+                state?.confirming ||
+                  state?.admittedOperationID ||
+                  state?.admissionUncertain,
+              ),
+            source: locked || Boolean(state?.inspection.sourceChoiceDisabled),
+            sourceId: frozen
+              ? sources.find((source) => sameReceipt(source.receipt, frozen))
+                  ?.id
+              : undefined,
+          },
+        ];
+      }),
+    ),
     canPrepare,
     canConfirm: admissions.length > 0 && !submittingBatch,
     preparing,
-    inspector,
+    inspectPosition,
     outcome: outcome ?? null,
-    onToggleInclude: toggleInclude,
-    onSelectPosition: (positionID) => setSelectedPositionID(positionID),
     onPrepare: prepareScope,
     onConfirm: confirm,
-  };
-  return (
-    <>
-      {positions.map((position) => {
+    observers: [
+      ...positions.map((position) => {
         const callbacks = callbacksFor(position.id);
-        return (
-          <ReceiptPositionPreview
-            key={position.id}
-            releaseId={releaseId}
-            position={position}
-            receipt={
-              admissionFor(position.id)
-                ? undefined
-                : selectedSource(position, chosen)?.receipt
-            }
-            onController={callbacks.onController}
-            onStateChange={callbacks.onStateChange}
-            onSubmitReceipt={submit(position.id)}
-            onRefresh={() => preparePosition(position)}
-          />
-        );
-      })}
-      {[...keys.values()].map((key) => {
+        const receipt = admissionFor(position.id)
+          ? undefined
+          : selectedSource(position, sourceIds)?.receipt;
+        return {
+          key: `preview:${position.id}`,
+          useObserver: bindIncomingHook(useReceiptPositionPreview, {
+            releaseId,
+            position,
+            receipt,
+            ...callbacks,
+            onSubmitReceipt: submit(position.id),
+            onRefresh: () => preparePosition(position),
+          }),
+        };
+      }),
+      ...[...keys.values()].flatMap((key) => {
         const attempt = attemptStates[key];
-        return attempt?.kind === "admitted" ? (
-          <ReceiptPublicationFollower
-            key={`${key}:${attempt.operationId}`}
-            admissionKey={key}
-            attempt={attempt}
-            registerRefresh={registerRefresh}
-          />
-        ) : null;
-      })}
-      <MatchingReceiptPublicationDataBinder model={model}>
-        {children}
-      </MatchingReceiptPublicationDataBinder>
-    </>
-  );
+        if (attempt?.kind !== "admitted") return [];
+        return [
+          {
+            key: `operation:${key}:${attempt.operationId}`,
+            useObserver: bindIncomingHook(useReceiptPublicationFollower, {
+              admissionKey: key,
+              attempt,
+              registerRefresh,
+            }),
+          },
+        ];
+      }),
+    ],
+  };
 }

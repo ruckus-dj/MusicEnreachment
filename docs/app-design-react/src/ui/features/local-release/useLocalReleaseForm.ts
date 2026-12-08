@@ -12,7 +12,7 @@ import {
 	validLocalReleaseDate,
 } from "./localReleaseFormModel";
 
-export type LocalReleaseTrackInput = LocalReleaseTrack & {
+type LocalReleaseTrackInput = LocalReleaseTrack & {
 	durationInput: string;
 };
 

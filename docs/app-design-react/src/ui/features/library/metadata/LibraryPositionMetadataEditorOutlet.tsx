@@ -1,44 +1,30 @@
-import { createContext, type ReactNode, useContext } from "react";
+import { useState } from "react";
+import type {
+  LibraryModelReader,
+  LibraryModelSource,
+} from "../libraryModelSource";
 import {
+  type MetadataEditorModel,
   MetadataEditorView,
-  type MetadataEditorViewProps,
 } from "../MetadataEditorView";
 
-/** Recording or position metadata editor presentation data. */
-export type LibraryPositionMetadataEditorModel = MetadataEditorViewProps;
+export type LibraryPositionMetadataEditorSource = LibraryModelSource<
+  MetadataEditorModel,
+  [editing: boolean]
+>;
 
-/**
- * Editor data, or a host binder that mounts its controller around the portable
- * view. The controller publishes the model and owns draft authority; this
- * outlet owns the view, so a host cannot substitute its own presentation.
- */
-export type LibraryPositionMetadataEditorSource =
-  | LibraryPositionMetadataEditorModel
-  | { bind: (children: ReactNode) => ReactNode; key?: string };
-
-const LibraryPositionMetadataEditorModelContext =
-  createContext<LibraryPositionMetadataEditorModel | null>(null);
-
-/** Host adapter: binds editor data without rendering the portable view. */
-export function LibraryPositionMetadataEditorDataBinder({
-  model,
-  children,
-}: {
-  model: LibraryPositionMetadataEditorModel;
-  children: ReactNode;
-}) {
-  return (
-    <LibraryPositionMetadataEditorModelContext.Provider value={model}>
-      {children}
-    </LibraryPositionMetadataEditorModelContext.Provider>
-  );
-}
-
-function BoundLibraryPositionMetadataEditorView() {
-  const model = useContext(LibraryPositionMetadataEditorModelContext);
-  if (!model)
-    throw new Error("missing library position metadata editor view model");
-  return <MetadataEditorView {...model} />;
+function ReadPositionMetadataEditor({
+  useModel,
+}: Pick<LibraryModelReader<MetadataEditorModel, [boolean]>, "useModel">) {
+  const [editing, setEditing] = useState(false);
+  const model = useModel(editing);
+  return model ? (
+    <MetadataEditorView
+      {...model}
+      editing={editing}
+      onEditingChange={setEditing}
+    />
+  ) : null;
 }
 
 export function LibraryPositionMetadataEditorOutlet({
@@ -46,11 +32,9 @@ export function LibraryPositionMetadataEditorOutlet({
 }: {
   source: LibraryPositionMetadataEditorSource;
 }) {
-  const view = <BoundLibraryPositionMetadataEditorView />;
-  if ("bind" in source) return <>{source.bind(view)}</>;
-  return (
-    <LibraryPositionMetadataEditorDataBinder model={source}>
-      {view}
-    </LibraryPositionMetadataEditorDataBinder>
+  return "useModel" in source ? (
+    <ReadPositionMetadataEditor key={source.key} useModel={source.useModel} />
+  ) : (
+    <ReadPositionMetadataEditor useModel={() => source} />
   );
 }

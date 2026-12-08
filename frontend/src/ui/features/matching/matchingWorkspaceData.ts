@@ -1,0 +1,103 @@
+import type { MatchingReceiptPublicationSource } from "./MatchingReceiptPublicationOutlet";
+import type {
+  ManualSearchSelection,
+  ManualSearchViewResults,
+} from "./manualSearchContract";
+import type {
+  MatchingWorkspaceLocale,
+  MatchingWorkspaceRelease,
+  MatchingWorkspaceSource,
+} from "./types";
+
+export type MatchingTarget = {
+  id: string;
+  mode: "local" | "provider";
+  hasTrackList: boolean;
+  detail: readonly (string | undefined)[];
+};
+
+export type MatchingDraftEdit = {
+  trackId: string;
+  sourceId: string;
+  action: "add" | "remove";
+};
+
+export type MatchingSaveRequest = {
+  groupId: string;
+  target: MatchingTarget;
+  revision: number | string;
+  trackIds: readonly string[];
+  edits: readonly MatchingDraftEdit[];
+  /** Exact links shown in the confirmation; later base changes cannot add links. */
+  associations: Readonly<Record<string, readonly string[]>>;
+};
+
+export type MatchingGroupData = {
+  id: string;
+  title: string;
+  sourcePath: string;
+  sources: readonly (MatchingWorkspaceSource & {
+    rawTags?: Record<string, string[]>;
+  })[];
+  defaultTarget: MatchingTarget | null;
+};
+
+export type MatchingBoardData = {
+  release: MatchingWorkspaceRelease;
+  associations: Readonly<Record<string, readonly string[]>>;
+  evidenceSourceIds: Readonly<Record<string, string | null>>;
+  positionLabels: Readonly<Record<string, string>>;
+};
+
+export type MatchingReceiptData = {
+  id: string;
+  groupTitle: string;
+  releaseTitle: string;
+  links: {
+    key: string;
+    source: string;
+    positionId: string;
+    position: string;
+  }[];
+  remaining: { key: string; name: string }[];
+  publication?: MatchingReceiptPublicationSource;
+};
+
+export type MatchingSearchRequest = {
+  query: string;
+  limit: number;
+  offset: number;
+};
+
+export type MatchingSearchResult = ManualSearchViewResults & { offset: number };
+
+export type MatchingPreparationRequest = {
+  value: string;
+  /** Exact identity supplied by an earlier release lookup, if any. */
+  selectedId?: string;
+};
+
+export type MatchingWorkspaceData = {
+  locale: MatchingWorkspaceLocale;
+  group: MatchingGroupData | null;
+  targets: readonly MatchingTarget[];
+  revision: MatchingSaveRequest["revision"];
+  initialSearchLimit: number;
+  search: (request: MatchingSearchRequest) => MatchingSearchResult;
+  prepare: (request: MatchingPreparationRequest) => Promise<string | undefined>;
+  readBoard: (target: MatchingTarget) => MatchingBoardData | null;
+  /** Omit the target for the latest receipt; pass null for no matching target. */
+  readReceipt: (
+    target?: MatchingTarget | null,
+  ) => MatchingReceiptData | undefined;
+  saveLinks: (
+    request: MatchingSaveRequest,
+  ) => { receiptId: string } | undefined;
+};
+
+export type MatchingWorkspaceRequest = { groupId?: string };
+export type ReadMatchingWorkspace = (
+  request: MatchingWorkspaceRequest,
+) => MatchingWorkspaceData;
+
+export type MatchingSelection = (selection: ManualSearchSelection) => void;

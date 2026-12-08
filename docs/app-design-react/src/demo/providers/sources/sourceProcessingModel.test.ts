@@ -3,7 +3,6 @@ import { originalFiles } from "../library/catalogData";
 import { retainedCopyLabel } from "./retainedCopyPath";
 import {
   blockStagedSourceQueue,
-  canRemoveOriginalFile,
   canRemoveSourceRoot,
   createSourceScan,
   eligibleSourceCopies,
@@ -218,31 +217,4 @@ it("blocks root removal for queued work, but drops failed tasks and staged copie
   expect(removed).toEqual({ files: [], copies: [] });
   // Removing app state cannot mutate the host-original inventory fixture.
   expect(Object.keys(originalFiles)).toContain("north-f1");
-});
-
-it("allows original cleanup only after opt-in, all assigned publications, and consumers/holds", () => {
-  const evidence = {
-    optedIn: true,
-    assignedSegments: [
-      { id: "segment-a", published: true },
-      { id: "segment-not-queued-yet", published: false },
-    ],
-    activeConsumers: 0,
-    activeHolds: 0,
-  };
-  expect(canRemoveOriginalFile(evidence)).toBe(false);
-  expect(
-    canRemoveOriginalFile({
-      ...evidence,
-      assignedSegments: evidence.assignedSegments.map((segment) => ({
-        ...segment,
-        published: true,
-      })),
-    }),
-  ).toBe(true);
-  expect(canRemoveOriginalFile({ ...evidence, activeConsumers: 1 })).toBe(
-    false,
-  );
-  expect(canRemoveOriginalFile({ ...evidence, activeHolds: 1 })).toBe(false);
-  expect(canRemoveOriginalFile({ ...evidence, optedIn: false })).toBe(false);
 });

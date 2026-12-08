@@ -13,13 +13,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
-// BuildPublicationProviderCanonicalTagPatch converts only nonempty accepted
-// canonical fields with field-level evidence into normalized tag values. It
-// intentionally does not decide protection or apply the patch to current tags.
-func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagContext) (map[string][]string, error) {
-	return buildPublicationProviderCanonicalTagPatch(context, nil)
-}
-
 func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagContext, notices *[]string) (map[string][]string, error) {
 	values := publication.ProviderCanonicalTagValues{OutputContainer: context.OutputContainer}
 	releaseFields, err := decodeFrozenObject(context.Release.Fields)

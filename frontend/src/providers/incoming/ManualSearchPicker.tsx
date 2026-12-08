@@ -1,5 +1,5 @@
 import { useQueries } from "@tanstack/react-query";
-import { type ReactNode, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import {
   getGetIncomingGroupManualPickerSearchQueryKey,
   getIncomingGroupManualPickerSearch,
@@ -11,7 +11,7 @@ import type {
   OperationResponse,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import { ManualSearchDataBinder } from "../../ui/features/matching/ManualSearchOutlet";
+import type { ManualSearchModel } from "../../ui/features/matching/ManualSearchOutlet";
 import {
   type ManualSearchMessageKey,
   type ManualSearchSelection,
@@ -20,13 +20,14 @@ import {
   type ManualSearchViewResults,
   manualSearchMessage,
 } from "../../ui/features/matching/manualSearchContract";
+import { bindIncomingHook } from "./bindIncomingHook";
 import {
   errorAfterSnapshotRead,
   type IncomingOperationError,
-  IncomingOperationFollower,
+  useIncomingOperationFollower,
 } from "./IncomingOperationFollower";
 
-export type ManualSearchPickerProps = {
+type ManualSearchPickerProps = {
   groupId: string;
   groupRevision: string;
   disabled?: boolean;
@@ -297,7 +298,7 @@ function parseLocalPage(
   return { total: total as number, items };
 }
 
-export function ManualSearchPicker({
+export function useManualSearchPicker({
   groupId,
   groupRevision,
   disabled = false,
@@ -305,8 +306,7 @@ export function ManualSearchPicker({
   selectedLocalReleaseId,
   onSelectRelease,
   onSelectLocalRelease,
-  children,
-}: ManualSearchPickerProps & { children: ReactNode }) {
+}: ManualSearchPickerProps): ManualSearchModel {
   const { locale } = useI18n();
   const [states, setStates] = useState<Record<string, GroupState>>({});
   const [snapshots, setSnapshots] = useState<Record<string, OperationResponse>>(
@@ -673,94 +673,82 @@ export function ManualSearchPicker({
     }
   }
 
-  return (
-    <>
-      {operations.map(([, item]) => (
-        <IncomingOperationFollower
-          key={item.operationId}
-          operationId={item.operationId as string}
-          enabled={
-            snapshots[item.operationId as string]?.state !== "succeeded" &&
-            snapshots[item.operationId as string]?.state !== "failed"
-          }
-          refreshers={refreshers}
-          onSnapshot={(snapshot) => {
-            setSnapshots((current) => ({
-              ...current,
-              [snapshot.id]: snapshot,
-            }));
-            if (snapshot.state === "succeeded" || snapshot.state === "failed")
-              setOperationErrors((current) => {
-                if (current[snapshot.id]?.kind !== "stream") return current;
-                const next = { ...current };
-                delete next[snapshot.id];
-                return next;
-              });
-          }}
-          onSnapshotRead={(_snapshot, source) =>
+  return {
+    observers: operations.map(([, item]) => ({
+      key: item.operationId as string,
+      useObserver: bindIncomingHook(useIncomingOperationFollower, {
+        operationId: item.operationId as string,
+        enabled:
+          snapshots[item.operationId as string]?.state !== "succeeded" &&
+          snapshots[item.operationId as string]?.state !== "failed",
+        refreshers,
+        onSnapshot: (snapshot) => {
+          setSnapshots((current) => ({
+            ...current,
+            [snapshot.id]: snapshot,
+          }));
+          if (snapshot.state === "succeeded" || snapshot.state === "failed")
             setOperationErrors((current) => {
-              const error = errorAfterSnapshotRead(
-                current[item.operationId as string],
-                source,
-              );
-              if (error === current[item.operationId as string]) return current;
+              if (current[snapshot.id]?.kind !== "stream") return current;
               const next = { ...current };
-              if (error) next[item.operationId as string] = error;
-              else delete next[item.operationId as string];
+              delete next[snapshot.id];
               return next;
-            })
-          }
-          onError={(error) =>
-            setOperationErrors((current) =>
-              current[item.operationId as string]?.kind === "stream"
-                ? current
-                : {
-                    ...current,
-                    [item.operationId as string]: {
-                      message: error.message,
-                      kind: "rest",
-                    },
+            });
+        },
+        onSnapshotRead: (_snapshot, source) =>
+          setOperationErrors((current) => {
+            const error = errorAfterSnapshotRead(
+              current[item.operationId as string],
+              source,
+            );
+            if (error === current[item.operationId as string]) return current;
+            const next = { ...current };
+            if (error) next[item.operationId as string] = error;
+            else delete next[item.operationId as string];
+            return next;
+          }),
+        onError: (error) =>
+          setOperationErrors((current) =>
+            current[item.operationId as string]?.kind === "stream"
+              ? current
+              : {
+                  ...current,
+                  [item.operationId as string]: {
+                    message: error.message,
+                    kind: "rest",
                   },
-            )
-          }
-          onStreamError={(error) =>
-            setOperationErrors((current) => ({
-              ...current,
-              [item.operationId as string]: {
-                message: error.message,
-                kind: "stream",
-              },
-            }))
-          }
-        />
-      ))}
-      <ManualSearchDataBinder
-        model={{
-          variant: localEnabled ? "editions" : "musicbrainz",
-          query: state.query,
-          limit: state.limit,
-          offset: state.offset,
-          disabled,
-          pending,
-          results,
-          errors,
-          selectedItem,
-          onQueryChange: changeQuery,
-          onLimitChange: changeLimit,
-          onSearch: () => void submit(0),
-          onSelectItem: (item) => {
-            if (item.provider === "Local") {
-              onSelectLocalRelease?.(item.id);
-              return;
-            }
-            onSelectRelease(item.id);
-          },
-          onPrevious: () => void submit(Math.max(0, state.offset - pageLimit)),
-          onNext: () => void submit(state.offset + pageLimit),
-        }}
-      >
-        {children}
-      </ManualSearchDataBinder>
-    </>
-  );
+                },
+          ),
+        onStreamError: (error) =>
+          setOperationErrors((current) => ({
+            ...current,
+            [item.operationId as string]: {
+              message: error.message,
+              kind: "stream",
+            },
+          })),
+      }),
+    })),
+    variant: localEnabled ? "editions" : "musicbrainz",
+    query: state.query,
+    limit: state.limit,
+    offset: state.offset,
+    disabled,
+    pending,
+    results,
+    errors,
+    selectedItem,
+    onQueryChange: changeQuery,
+    onLimitChange: changeLimit,
+    onSearch: () => void submit(0),
+    onSelectItem: (item) => {
+      if (item.provider === "Local") {
+        onSelectLocalRelease?.(item.id);
+        return;
+      }
+      onSelectRelease(item.id);
+    },
+    onPrevious: () => void submit(Math.max(0, state.offset - pageLimit)),
+    onNext: () => void submit(state.offset + pageLimit),
+  };
 }

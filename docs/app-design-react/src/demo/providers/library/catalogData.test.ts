@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
-import { metadataSnapshotDiff } from "../publication/publicationMetadataDiff";
+import { applyMetadataPreview } from "../../../test/applyMetadataPreview";
+import { publicationMetadataDiff } from "../publication/publicationMetadataDiff";
 import {
-  applyMetadataPreview,
   type CatalogArtist,
   catalogData,
   desiredTags,
@@ -439,15 +439,12 @@ it("omits only the colliding credit group's sort tags and clears prior values", 
   expect(tags.ALBUMARTISTSORT).toEqual(["A & B"]);
   expect(tags.ALBUMARTISTSSORT).toEqual(["A", "B"]);
 
-  const diff = metadataSnapshotDiff(
-    {
-      ARTISTSORT: ["Old ordered sort"],
-      ARTISTSSORT: ["Old A", "Old B"],
-    },
-    tags,
-    { coverHash: null, lyrics: null },
-    { coverHash: null, lyrics: null },
-  );
+  if (!track.published) throw new Error("Missing published baseline fixture");
+  track.metadataBaseline = {
+    ARTISTSORT: ["Old ordered sort"],
+    ARTISTSSORT: ["Old A", "Old B"],
+  };
+  const diff = publicationMetadataDiff(release, track, artists);
   expect(diff.flatMap((group) => group.changes)).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
@@ -486,15 +483,11 @@ it("omits only the colliding credit group's sort tags and clears prior values", 
   expect(inverseTags.ALBUMARTISTSORT).toEqual([]);
   expect(inverseTags.ALBUMARTISTSSORT).toEqual([]);
   expect(inverseTags.ALBUMARTISTS).toEqual(["Release A", "Release B"]);
-  const inverseDiff = metadataSnapshotDiff(
-    {
-      ALBUMARTISTSORT: ["Old release sort"],
-      ALBUMARTISTSSORT: ["Old release A", "Old release B"],
-    },
-    inverseTags,
-    { coverHash: null, lyrics: null },
-    { coverHash: null, lyrics: null },
-  );
+  track.metadataBaseline = {
+    ALBUMARTISTSORT: ["Old release sort"],
+    ALBUMARTISTSSORT: ["Old release A", "Old release B"],
+  };
+  const inverseDiff = publicationMetadataDiff(release, track, artists);
   expect(inverseDiff.flatMap((group) => group.changes)).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ key: "ALBUMARTISTSORT", after: [] }),

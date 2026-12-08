@@ -1,20 +1,11 @@
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listSourceLocations } from "../../api/generated/client";
 import type {
   SourceLocationResponse,
   SourceRootResponse,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import {
-  SourceInventoryDataBinder,
-  type SourceInventoryModel,
-} from "../../ui/features/sources/SourceInventoryOutlet";
+import type { SourceInventoryModel } from "../../ui/features/sources/SourceInventoryOutlet";
 import type { SourceInventoryStatus } from "../../ui/features/sources/SourceInventoryView";
 import { sourceMessage } from "../../ui/features/sources/sourceMessages";
 import { sourceLocationHref } from "../../ui/features/sources/sourcesRoute";
@@ -31,7 +22,7 @@ import {
 const MAX_PAGE_LIMIT = 200;
 const DEFAULT_PAGE_LIMIT = 50;
 
-export type SourceLocationsProps = {
+type SourceLocationsProps = {
   sourceId: string;
   root: SourceRootResponse;
   refreshToken?: string | number;
@@ -57,13 +48,12 @@ function inventoryStatus(
   }
 }
 
-export function SourceLocations({
+export function useSourceLocationsModel({
   sourceId,
   root,
   refreshToken,
   limit,
-  children,
-}: SourceLocationsProps & { children: ReactNode }) {
+}: SourceLocationsProps): SourceInventoryModel {
   const { locale } = useI18n();
   const size = pageLimit(limit);
   const generation = root.scan_generation;
@@ -160,7 +150,7 @@ export function SourceLocations({
     inventoryScopeNote(root, locale),
   ].filter(Boolean);
 
-  const model: SourceInventoryModel = {
+  return {
     path: root.inventory_path ?? root.configured_path,
     unpublished: generation === 0,
     notes,
@@ -187,10 +177,4 @@ export function SourceLocations({
     loadingMore: busy,
     onLoadMore: nextCursor ? () => void loadMore() : undefined,
   };
-
-  return (
-    <SourceInventoryDataBinder model={model}>
-      {children}
-    </SourceInventoryDataBinder>
-  );
 }

@@ -20,8 +20,25 @@ import (
 )
 
 func main() {
-	healthcheck := flag.Bool("healthcheck", false, "check whether the local server is ready")
-	flag.Parse()
+	command, err := parseCommand(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		_, _ = fmt.Fprintln(os.Stdout, commandUsage)
+		return
+	}
+	if err != nil {
+		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("invalid command", "error", err)
+		fmt.Fprintln(os.Stderr, commandUsage)
+		os.Exit(2)
+	}
+	if command == commandRollback {
+		// Keep the default signal handling for this one-shot maintenance command:
+		// cancelling a context may not interrupt an in-flight database read.
+		if err := rollback(context.Background(), os.Getenv("DATABASE_URL")); err != nil {
+			slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("migration rollback failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 	config, err := runtimeConfigFromEnv(os.Getenv)
 	if err != nil {
 		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("invalid bootstrap configuration", "error", err)
@@ -31,7 +48,7 @@ func main() {
 	logLevel.Set(slog.LevelInfo)
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	slog.SetDefault(logger)
-	if *healthcheck {
+	if command == commandHealthcheck {
 		if err := checkHealth(context.Background(), config.healthURL()); err != nil {
 			logger.Error("healthcheck failed", "error", err)
 			os.Exit(1)
@@ -50,6 +67,35 @@ func main() {
 		logger.Error("application stopped with an error", "error", err)
 		os.Exit(1)
 	}
+}
+
+type command int
+
+const commandUsage = "Usage: melotrove [-healthcheck] | melotrove migrate rollback"
+
+const (
+	commandServe command = iota
+	commandHealthcheck
+	commandRollback
+)
+
+func parseCommand(args []string) (command, error) {
+	if len(args) == 2 && args[0] == "migrate" && args[1] == "rollback" {
+		return commandRollback, nil
+	}
+	flags := flag.NewFlagSet("melotrove", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	healthcheck := flags.Bool("healthcheck", false, "check whether the local server is ready")
+	if err := flags.Parse(args); err != nil {
+		return commandServe, err
+	}
+	if flags.NArg() != 0 {
+		return commandServe, errors.New("unexpected positional arguments")
+	}
+	if *healthcheck {
+		return commandHealthcheck, nil
+	}
+	return commandServe, nil
 }
 
 type runtimeConfig struct {

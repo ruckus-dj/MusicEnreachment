@@ -71,9 +71,9 @@ const emptyEditorState = (): EditorState => ({
 
 const noMembers: readonly string[] = [];
 
-export type LocalMatchingStatus = "idle" | "loading" | "ready" | "error";
+type LocalMatchingStatus = "idle" | "loading" | "ready" | "error";
 
-export interface LocalMatchingProps {
+interface LocalMatchingProps {
   group: IncomingGroupResponse | undefined;
   files: IncomingFileResponse[];
   authorityRevision: number | undefined;
@@ -86,7 +86,7 @@ export interface LocalMatchingProps {
   ) => void | Promise<void>;
 }
 
-export interface LocalMatchingController {
+interface LocalMatchingController {
   /** The exact Local catalog release loaded for `preferredReleaseId`. */
   release: LocalProviderItem | undefined;
   /** Pure neutral adapter for `MatchingBoard` and other workspace UI. */

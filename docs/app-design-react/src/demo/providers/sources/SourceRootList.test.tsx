@@ -4,26 +4,24 @@ import { SourceRootList } from "../../../ui/features/sources/SourceRootList";
 
 it("shows saved inventory independently from directory availability", () => {
   const onScan = vi.fn();
+  const lastSuccessfulScanAt = "2026-09-26T10:20:00Z";
   render(
     <SourceRootList
       locale="en"
       onScan={onScan}
       rows={[
         {
-          id: "archive",
+          id: "old/archive",
           name: "Archive",
           path: "/mnt/archive",
           mode: "staged",
           availability: "unavailable",
-          lastSuccessfulScan: {
-            label: "10:20",
-            dateTime: "2026-09-26T10:20:00Z",
-          },
+          lastSuccessfulScanAt,
           inventory: {
-            label: "12 files",
-            notes: ["From the last successful scan"],
+            count: 12,
+            path: "/previous/archive",
+            stale: true,
           },
-          href: "#/sources/archive",
         },
       ]}
     />,
@@ -33,13 +31,20 @@ it("shows saved inventory independently from directory availability", () => {
   );
   expect(grid.getByRole("link", { name: "Archive" })).toHaveAttribute(
     "href",
-    "#/sources/archive",
+    "#/sources/old%2Farchive",
   );
   expect(grid.getByText("Unavailable")).toBeInTheDocument();
   expect(grid.getByText("12 files")).toBeInTheDocument();
-  expect(grid.getByText("10:20")).toHaveAttribute(
+  expect(
+    grid.getByText(/inventory belongs to the previous path/i),
+  ).toHaveTextContent("/previous/archive");
+  const formatted = new Intl.DateTimeFormat("en-US", {
+    dateStyle: "short",
+    timeStyle: "short",
+  }).format(new Date(lastSuccessfulScanAt));
+  expect(grid.getByText(formatted)).toHaveAttribute(
     "datetime",
-    "2026-09-26T10:20:00Z",
+    lastSuccessfulScanAt,
   );
   const scan = grid.getByRole("button", { name: "Scan: Archive" });
   expect(scan).toBeDisabled();

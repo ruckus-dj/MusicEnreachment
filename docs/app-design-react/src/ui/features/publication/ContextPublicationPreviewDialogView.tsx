@@ -4,6 +4,7 @@ import {
   useId,
   useLayoutEffect,
   useRef,
+  useState,
 } from "react";
 import { AppButton } from "../../components/AppButton";
 import { firstPublicationPreviewMessages } from "../library/firstPublicationPreviewMessages";
@@ -17,15 +18,16 @@ import type {
 } from "./ContextPublicationPreviewView";
 import { contextPublicationPreviewMessages } from "./contextPublicationPreviewMessages";
 
+type DialogWorkflow = Extract<
+  ContextPublicationPreviewWorkflow,
+  "comparison" | "retained_same_path" | "first"
+>;
+
 export type ContextPublicationPreviewDialogControl = {
-  open: boolean;
-  onOpen: (
-    workflow: Extract<
-      ContextPublicationPreviewWorkflow,
-      "comparison" | "retained_same_path" | "first"
-    >,
-  ) => void;
-  onDismiss: () => void;
+  requestPreview: (workflow: DialogWorkflow) => void;
+  discardPreview: () => void;
+  /** Changes only when publication is admitted, not when preparation starts. */
+  admissionRevision?: string | number;
 };
 
 type DialogViewProps = Omit<
@@ -515,14 +517,33 @@ export function ContextPublicationPreviewDialogView({
   dialogControl,
   ...props
 }: DialogViewProps) {
+  const [action, setAction] = useState<DialogWorkflow>();
   const dialogCopy = contextPublicationPreviewMessages[props.locale];
   const hasCurrent = Boolean(props.workflowControl);
 
-  const open = (
-    workflow: Parameters<ContextPublicationPreviewDialogControl["onOpen"]>[0],
-  ) => {
-    dialogControl.onOpen(workflow);
+  const open = (workflow: DialogWorkflow) => {
+    setAction(workflow);
+    dialogControl.requestPreview(workflow);
   };
+  const dismiss = () => {
+    setAction(undefined);
+    dialogControl.discardPreview();
+  };
+  // The chosen action controls presentation even when the provider must retain
+  // the frozen workflow and evidence of an in-flight or uncertain admission.
+  const readOnly = action === "comparison";
+  const details =
+    readOnly &&
+    props.details &&
+    props.details.inspection.workflow !== "comparison"
+      ? {
+          ...props.details,
+          inspection: {
+            ...props.details.inspection,
+            workflow: "comparison" as const,
+          },
+        }
+      : props.details;
 
   return (
     <section className="min-w-0 space-y-3" aria-label={dialogCopy.actions}>
@@ -561,8 +582,13 @@ export function ContextPublicationPreviewDialogView({
           </AppButton>
         )}
       </div>
-      {dialogControl.open && (
-        <PreviewDialog {...props} onDismiss={dialogControl.onDismiss} />
+      {action && (
+        <PreviewDialog
+          {...props}
+          readOnly={readOnly}
+          details={details}
+          onDismiss={dismiss}
+        />
       )}
     </section>
   );

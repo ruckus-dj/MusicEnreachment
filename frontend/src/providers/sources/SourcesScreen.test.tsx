@@ -12,6 +12,7 @@ import {
 import { HttpResponse, http } from "msw";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getGetSourceQueryKey } from "../../api/generated/client";
 import type {
   SourceLocationResponse,
   SourceRootResponse,
@@ -20,7 +21,7 @@ import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { selectDirectoryPath } from "../../test/selectDirectoryPath";
 import { server } from "../../test/server";
-import { SourcesScreen } from "./SourcesScreen";
+import { SourcesScreen } from "../../test/sourcesScreen";
 
 function LocaleFixture({ children }: { children: ReactNode }) {
   const { setPreference } = useI18n();
@@ -260,6 +261,62 @@ it("distinguishes audio checks and preserves inventory while retrying a page", a
   expect(cursors).toEqual(["next", "next"]);
 });
 
+it("reads inventory only after its root resolves and cleanup only after the list resolves", async () => {
+  let releaseRoot = () => {};
+  const rootPending = new Promise<void>((resolve) => {
+    releaseRoot = resolve;
+  });
+  let releaseList = () => {};
+  const listPending = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
+  const inventoryRead = vi.fn();
+  const cleanupRead = vi.fn();
+  server.use(
+    http.get("/api/sources", async () => {
+      await listPending;
+      return json([root()]);
+    }),
+    http.get("/api/sources/root-1", async () => {
+      await rootPending;
+      return HttpResponse.json(root());
+    }),
+    http.get("/api/sources/root-1/locations", () => {
+      inventoryRead();
+      return HttpResponse.json({ locations: [] });
+    }),
+    http.get("/api/source-analysis/artifacts/cleanup", () => {
+      cleanupRead();
+      return HttpResponse.json({ candidates: [], count: 0 });
+    }),
+  );
+  window.location.hash = "/sources/root-1";
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <I18nProvider>
+        <SourcesScreen />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+
+  await screen.findByRole("heading", { level: 1 });
+  expect(inventoryRead).not.toHaveBeenCalled();
+  expect(cleanupRead).not.toHaveBeenCalled();
+  releaseRoot();
+  await waitFor(() => expect(inventoryRead).toHaveBeenCalledOnce());
+  expect(cleanupRead).not.toHaveBeenCalled();
+
+  act(() => {
+    window.history.pushState(null, "", "/#/sources");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  });
+  await screen.findByText("Подключённые каталоги");
+  expect(cleanupRead).not.toHaveBeenCalled();
+  releaseList();
+  await waitFor(() => expect(cleanupRead).toHaveBeenCalledOnce());
+  expect(inventoryRead).toHaveBeenCalledOnce();
+});
+
 it("confirms a batch of source paths and shows per-copy cleanup results", async () => {
   vi.stubGlobal(
     "EventSource",
@@ -358,6 +415,7 @@ it("confirms a batch of source paths and shows per-copy cleanup results", async 
 
 it("confirms the path and inventory count shown in the source removal dialog", async () => {
   const deletes: unknown[] = [];
+  const queryClient = new QueryClient();
   server.use(
     http.get("/api/sources/root-1", () =>
       HttpResponse.json(root({ location_count: 1 })),
@@ -375,14 +433,17 @@ it("confirms the path and inventory count shown in the source removal dialog", a
     http.delete("/api/sources/root-1", async ({ request }) => {
       deletes.push(await request.json());
       return HttpResponse.json(
-        { status: 409, detail: "source scope changed" },
-        { status: 409 },
+        {
+          status: 400,
+          detail: "deletion confirmation does not match the source root",
+        },
+        { status: 400 },
       );
     }),
   );
   window.location.hash = "/sources/root-1";
   render(
-    <QueryClientProvider client={new QueryClient()}>
+    <QueryClientProvider client={queryClient}>
       <I18nProvider>
         <SourcesScreen />
       </I18nProvider>
@@ -399,11 +460,19 @@ it("confirms the path and inventory count shown in the source removal dialog", a
   });
   expect(dialog).toHaveTextContent("/srv/inbox");
   expect(dialog).toHaveTextContent("Записей о файлах в инвентаре: 1.");
+  act(() => {
+    queryClient.setQueryData(
+      getGetSourceQueryKey("root-1"),
+      root({ configured_path: "/srv/new-inbox", location_count: 7 }),
+    );
+  });
+  expect(dialog).not.toHaveTextContent("/srv/new-inbox");
   expect(deletes).toHaveLength(0);
   fireEvent.click(
     within(dialog).getByRole("button", { name: "Подтвердить удаление" }),
   );
   const error = await within(dialog).findByRole("alert");
+  expect(error).toHaveTextContent("Подтверждение удаления не совпало");
   expect(error).toHaveFocus();
   expect(deletes).toEqual([
     { confirmed_path: "/srv/inbox", confirmed_location_count: 1 },
@@ -411,6 +480,98 @@ it("confirms the path and inventory count shown in the source removal dialog", a
   fireEvent.click(within(dialog).getByRole("button", { name: "Отмена" }));
   await waitFor(() => expect(dialog).not.toBeInTheDocument());
   await waitFor(() => expect(trigger).toHaveFocus());
+});
+
+it.each([
+  false,
+  true,
+])("evicts the removed root once accepted (leave before acceptance: %s)", async (leave) => {
+  const queryClient = new QueryClient();
+  let accept = () => {};
+  const pending = new Promise<void>((resolve) => {
+    accept = resolve;
+  });
+  const remove = vi.fn();
+  server.use(
+    http.get("/api/sources", () => json([])),
+    http.get("/api/source-analysis/artifacts/cleanup", () =>
+      HttpResponse.json({ candidates: [], count: 0 }),
+    ),
+    http.get("/api/sources/root-1", () => HttpResponse.json(root())),
+    http.get("/api/sources/root-2", () =>
+      HttpResponse.json(root({ id: "root-2", display_name: "Архив" })),
+    ),
+    locationsHandler([]),
+    http.delete("/api/sources/root-1", async () => {
+      remove();
+      await pending;
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  window.location.hash = "/sources/root-1";
+  render(
+    <QueryClientProvider client={queryClient}>
+      <I18nProvider>
+        <SourcesScreen />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Удалить источник Входящие" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Подтвердить удаление" }));
+  await waitFor(() => expect(remove).toHaveBeenCalledOnce());
+  expect(window.location.hash).toBe("#/sources/root-1");
+
+  if (leave) {
+    act(() => {
+      window.history.pushState(null, "", "/#/sources/root-2");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await screen.findByRole("heading", { name: "Архив", level: 1 });
+  }
+
+  await act(async () => accept());
+  await waitFor(() => {
+    expect(
+      queryClient.getQueryData(getGetSourceQueryKey("root-1")),
+    ).toBeUndefined();
+    expect(window.location.hash).toBe(leave ? "#/sources/root-2" : "#/sources");
+  });
+});
+
+it("discards a root's pending removal when switching to another detail reader", async () => {
+  server.use(
+    http.get("/api/sources/root-1", () => HttpResponse.json(root())),
+    http.get("/api/sources/root-2", () =>
+      HttpResponse.json(root({ id: "root-2", display_name: "Архив" })),
+    ),
+    locationsHandler([]),
+  );
+  window.location.hash = "/sources/root-1";
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <I18nProvider>
+        <SourcesScreen />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Удалить источник Входящие" }),
+  );
+  const removal = await screen.findByRole("dialog", {
+    name: "Подтверждение удаления источника",
+  });
+
+  act(() => {
+    window.history.pushState(null, "", "/#/sources/root-2");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  });
+  expect(
+    await screen.findByRole("heading", { name: "Архив", level: 1 }),
+  ).toBeInTheDocument();
+  expect(removal).not.toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
 describe("source root creation", () => {
@@ -428,6 +589,7 @@ describe("source root creation", () => {
     });
     const created: SourceRootResponse[] = [];
     let sourceListRequests = 0;
+    let createRequests = 0;
     let scanRequests = 0;
     server.use(
       http.get("/api/sources", () => {
@@ -449,6 +611,12 @@ describe("source root creation", () => {
           configured_path: "/srv/disk ",
           processing_mode: "staged",
         });
+        createRequests += 1;
+        if (createRequests === 1)
+          return HttpResponse.json(
+            { detail: "Server path validation failed" },
+            { status: 400 },
+          );
         created.push(registered);
         return HttpResponse.json(registered);
       }),
@@ -470,7 +638,7 @@ describe("source root creation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Добавить источник" }));
     expect(screen.getByLabelText("Имя источника")).toHaveFocus();
     fireEvent.change(screen.getByLabelText("Имя источника"), {
-      target: { value: "Диск" },
+      target: { value: "  Диск  " },
     });
     await selectDirectoryPath("Каталог на сервере", "/srv/disk ");
     const staged = screen.getByRole("radio", { name: "Через рабочую копию" });
@@ -481,12 +649,24 @@ describe("source root creation", () => {
       "Явно выберите режим обработки",
     );
     expect(created).toHaveLength(0);
+    expect(createRequests).toBe(0);
     fireEvent.click(staged);
+    fireEvent.click(screen.getByRole("button", { name: "Добавить источник" }));
+    const rejection = await screen.findByText(/Сервер отклонил каталог/);
+    expect(rejection).toHaveFocus();
+    expect(window.location.hash).toBe("#/sources");
+    expect(screen.getByLabelText("Имя источника")).toHaveValue("  Диск  ");
+    expect(screen.getByLabelText("Каталог на сервере")).toHaveValue(
+      "/srv/disk ",
+    );
+    expect(staged).toBeChecked();
+    expect(created).toHaveLength(0);
+
     fireEvent.click(screen.getByRole("button", { name: "Добавить источник" }));
 
     expect(
       await screen.findByRole("heading", { level: 1, name: "Диск" }),
-    ).toBeVisible();
+    ).toHaveFocus();
     expect(
       screen.getByRole("button", { name: "Сканировать каталог" }),
     ).toBeVisible();
@@ -607,4 +787,35 @@ it("shares a pending row scan with the detail card without starting it twice", a
   ).toBeVisible();
   expect(scans).toBe(1);
   expect(discoveries).toBe(1);
+});
+
+it("keeps scans idle outside the Sources family and rediscovers on reentry", async () => {
+  const discover = vi.fn();
+  server.use(
+    http.get("/api/operations", () => {
+      discover();
+      return HttpResponse.json({ operations: [] });
+    }),
+    http.get("/api/sources", () => json([])),
+  );
+  const client = new QueryClient();
+  const scope = (active: boolean) => (
+    <QueryClientProvider client={client}>
+      <I18nProvider>
+        <button type="button">Application</button>
+        {active && <SourcesScreen />}
+      </I18nProvider>
+    </QueryClientProvider>
+  );
+  const { rerender } = render(scope(false));
+  const application = screen.getByRole("button", { name: "Application" });
+  expect(discover).not.toHaveBeenCalled();
+
+  rerender(scope(true));
+  await waitFor(() => expect(discover).toHaveBeenCalledOnce());
+  rerender(scope(false));
+  expect(screen.getByRole("button", { name: "Application" })).toBe(application);
+  rerender(scope(true));
+  await waitFor(() => expect(discover).toHaveBeenCalledTimes(2));
+  expect(screen.getByRole("button", { name: "Application" })).toBe(application);
 });

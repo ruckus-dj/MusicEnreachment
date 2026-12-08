@@ -8,7 +8,7 @@ import type {
   MatchingWorkspacePosition,
 } from "./types";
 
-export type MatchingEvidenceInspectorProps = {
+type MatchingEvidenceInspectorProps = {
   candidate?: MatchingWorkspaceCandidate;
   position: MatchingWorkspacePosition;
   rawTags?: Record<string, string[] | null>;

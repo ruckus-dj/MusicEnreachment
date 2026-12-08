@@ -1,11 +1,4 @@
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useOperationFollower } from "../../api/client/useOperationFollower";
 import {
   getLibraryFirstPublicationPreview,
@@ -19,12 +12,12 @@ import type {
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
 import { firstPublicationPreviewMessages } from "../../ui/features/library/firstPublicationPreviewMessages";
-import {
-  ContextPublicationPreviewDataBinder,
-  type ContextPublicationPreviewDialogControl,
-  type ContextPublicationPreviewMode,
-  type ContextPublicationPreviewModel,
-  type ContextPublicationPreviewWorkflow,
+import type {
+  ContextPublicationPreviewDialogControl,
+  ContextPublicationPreviewMode,
+  ContextPublicationPreviewModel,
+  ContextPublicationPreviewSource,
+  ContextPublicationPreviewWorkflow,
 } from "../../ui/features/publication/ContextPublicationPreview";
 import { publicationMessage } from "../../ui/features/publication/publicationMessages";
 
@@ -35,10 +28,6 @@ export type SourceChoice = Pick<
 
 type PreviewWorkflow = ContextPublicationPreviewWorkflow;
 type PublicationMode = ContextPublicationPreviewMode;
-type DialogWorkflow = Parameters<
-  ContextPublicationPreviewDialogControl["onOpen"]
->[0];
-
 /**
  * Exact confirmation receipt and association that scope a publication.
  * `mediaVariantId` is never sent to the preview; it is the local proof that the
@@ -225,7 +214,7 @@ function responseError(
   return data?.detail || fallback(status);
 }
 
-export type FirstPublicationPreviewProps = {
+type FirstPublicationPreviewArgs = {
   releaseId: string;
   positionId: string;
   refreshToken?: number | string;
@@ -236,16 +225,21 @@ export type FirstPublicationPreviewProps = {
   onController?: (controller: PublicationPreviewController | null) => void;
   onStateChange?: (state: PublicationPreviewState) => void;
   onSubmitReceipt?: SubmitMatchingReceiptPublication;
-  children?: ReactNode;
 };
 
-/** Props a host binds; the outlet supplies the mounted view as children. */
-export type FirstPublicationPreviewBinderProps = Omit<
-  FirstPublicationPreviewProps,
-  "children"
->;
+export function firstPublicationPreviewSource(
+  key: string,
+  args: FirstPublicationPreviewArgs,
+): ContextPublicationPreviewSource {
+  return {
+    key,
+    useModel() {
+      return useFirstPublicationPreviewModel(args);
+    },
+  };
+}
 
-export function FirstPublicationPreview({
+export function useFirstPublicationPreviewModel({
   releaseId,
   positionId,
   refreshToken,
@@ -256,8 +250,7 @@ export function FirstPublicationPreview({
   onController,
   onStateChange,
   onSubmitReceipt,
-  children,
-}: FirstPublicationPreviewProps) {
+}: FirstPublicationPreviewArgs): ContextPublicationPreviewModel | null {
   const { locale } = useI18n();
   const copy = firstPublicationPreviewMessages[locale];
   const [preview, setPreview] =
@@ -271,8 +264,6 @@ export function FirstPublicationPreview({
   const [workflow, setWorkflow] = useState<PreviewWorkflow>(
     comparisonOnly ? "comparison" : "first",
   );
-  const [dialogOpen, setDialogOpen] = useState(false);
-  const [dialogWorkflow, setDialogWorkflow] = useState<DialogWorkflow>();
   const [sourceCandidates, setSourceCandidates] = useState<
     FirstPublicationPreviewSource[]
   >([]);
@@ -355,8 +346,6 @@ export function FirstPublicationPreview({
     setPreviewChoiceKey("");
     setPreviewWorkflow(undefined);
     setLoading(false);
-    setDialogOpen(false);
-    setDialogWorkflow(undefined);
     setConfirming(false);
     setError("");
     setPreparationStatus("");
@@ -733,64 +722,52 @@ export function FirstPublicationPreview({
     void loadPreview(nextChoice, mode, nextWorkflow, nextReceipt, true);
   }
 
-  function openDialog(
-    nextWorkflow: Parameters<
-      ContextPublicationPreviewDialogControl["onOpen"]
-    >[0],
-  ) {
-    // The requested action is presentation state, separate from the frozen
-    // workflow of an in-flight admission. This lets Compare reopen an already
-    // submitted republish as read-only without disturbing its request identity.
-    setDialogWorkflow(nextWorkflow);
-    // An in-flight or uncertain admission keeps its frozen preview and error.
-    // Reopening only reveals that state; it never starts another request.
-    if (
-      confirmationPending.current ||
-      admissionLocked.current ||
-      confirming ||
-      admissionUncertain ||
-      admittedOperationID
-    ) {
-      setDialogOpen(true);
-      return;
-    }
-    // A CURRENT comparison is always read-only and ordinary. A forced intent
-    // belongs to retained republish and must not change the comparison plan.
-    const nextMode: PublicationMode =
-      nextWorkflow === "retained_same_path" ? mode : "ordinary";
-    // A dismissed dialog never carries an unconfirmed source choice into the
-    // next preview. The server resolves its default again, and a multi-source
-    // position asks for an explicit choice from the fresh plan.
-    const nextChoice = null;
-    ++requestSequence.current;
-    currentIdentity.current = {
-      releaseId,
-      positionId,
-      choiceKey: choiceKey(nextChoice),
-      mode: nextMode,
-      workflow: nextWorkflow,
-      receiptKey: "",
-      refreshToken,
+  const requestPreview: ContextPublicationPreviewDialogControl["requestPreview"] =
+    (nextWorkflow) => {
+      // View actions can reveal an in-flight or uncertain admission's frozen
+      // evidence, but must never start another request or change its identity.
+      if (
+        confirmationPending.current ||
+        admissionLocked.current ||
+        confirming ||
+        admissionUncertain ||
+        admittedOperationID
+      )
+        return;
+      // A CURRENT comparison is always read-only and ordinary. A forced intent
+      // belongs to retained republish and must not change the comparison plan.
+      const nextMode: PublicationMode =
+        nextWorkflow === "retained_same_path" ? mode : "ordinary";
+      // A dismissed dialog never carries an unconfirmed source choice into the
+      // next preview. The server resolves its default again, and a multi-source
+      // position asks for an explicit choice from the fresh plan.
+      const nextChoice = null;
+      ++requestSequence.current;
+      currentIdentity.current = {
+        releaseId,
+        positionId,
+        choiceKey: choiceKey(nextChoice),
+        mode: nextMode,
+        workflow: nextWorkflow,
+        receiptKey: "",
+        refreshToken,
+      };
+      setMatchingReceipt(null);
+      setMode(nextMode);
+      setWorkflow(nextWorkflow);
+      setSelectedChoice(nextChoice);
+      setPreview(undefined);
+      setSourceCandidates([]);
+      setPreviewChoiceKey("");
+      setPreviewWorkflow(undefined);
+      setLoading(false);
+      setError("");
+      void loadPreview(nextChoice, nextMode, nextWorkflow, null);
     };
-    setMatchingReceipt(null);
-    setMode(nextMode);
-    setWorkflow(nextWorkflow);
-    setSelectedChoice(nextChoice);
-    setPreview(undefined);
-    setSourceCandidates([]);
-    setPreviewChoiceKey("");
-    setPreviewWorkflow(undefined);
-    setLoading(false);
-    setError("");
-    setDialogOpen(true);
-    void loadPreview(nextChoice, nextMode, nextWorkflow, null);
-  }
 
-  function dismissDialog() {
-    setDialogOpen(false);
-    setDialogWorkflow(undefined);
-    // Never invalidate an admission that is already being submitted. Its
-    // completion closes the dialog and keeps its terminal state visible.
+  function discardPreview() {
+    // Never invalidate an admission that is already being submitted or
+    // discard the evidence explaining an uncertain outcome.
     if (
       confirmationPending.current ||
       admissionLocked.current ||
@@ -930,7 +907,6 @@ export function FirstPublicationPreview({
       if (response.status === 202 && response.data.publication?.id) {
         const operationId = response.data.publication.id;
         admissionLocked.current = true;
-        setDialogOpen(false);
         setAdmittedOperationID(operationId);
         setPreview(undefined);
         setSourceCandidates([]);
@@ -1194,33 +1170,16 @@ export function FirstPublicationPreview({
         : publicationMessage(locale, "selectedMetadataAndAudio")
     : undefined;
 
-  const presentedWorkflow =
-    dialogOpen && dialogWorkflow ? dialogWorkflow : workflow;
-  // A frozen admission keeps its own workflow for request identity, but the
-  // Compare action must still present a read-only CURRENT comparison.
-  const presentedDetails =
-    dialogOpen &&
-    presentedWorkflow === "comparison" &&
-    aggregateState.inspection.workflow !== "comparison"
-      ? {
-          ...aggregateState,
-          inspection: {
-            ...aggregateState.inspection,
-            workflow: "comparison" as const,
-          },
-        }
-      : aggregateState;
   const dialogControl: ContextPublicationPreviewDialogControl = {
-    open: dialogOpen,
-    onOpen: openDialog,
-    onDismiss: dismissDialog,
+    admissionRevision: admittedOperationID,
+    requestPreview,
+    discardPreview,
   };
-  const model: ContextPublicationPreviewModel = {
+  return {
     locale,
     error,
-    readOnly: presentedWorkflow === "comparison",
     reason,
-    details: presentedDetails,
+    details: aggregateState,
     dialogControl,
     sourceGroupName: `publication-source-${releaseId}-${positionId}`,
     onSourceChoice:
@@ -1239,7 +1198,7 @@ export function FirstPublicationPreview({
           namePrefix: `${releaseId}-${positionId}`,
           onChange: changeWorkflow,
           onModeChange: changeMode,
-          workflow: presentedWorkflow,
+          workflow,
         }
       : undefined,
     planControl: {
@@ -1275,10 +1234,4 @@ export function FirstPublicationPreview({
           }
         : undefined,
   };
-
-  return (
-    <ContextPublicationPreviewDataBinder model={model}>
-      {children}
-    </ContextPublicationPreviewDataBinder>
-  );
 }

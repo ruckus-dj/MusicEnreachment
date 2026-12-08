@@ -4,16 +4,13 @@ import type {
   SourceProcessingState,
 } from "./sourceProcessingModel";
 
-export interface RetainedCopyRoot {
+interface RetainedCopyRoot {
   id: string;
   path: string;
 }
 
 /** Strips the owning source root from a location path when it is actually below it. */
-export function sourceRelativePath(
-  rootPath: string,
-  filePath: string,
-): string | null {
+function sourceRelativePath(rootPath: string, filePath: string): string | null {
   if (!rootPath) return null;
   const prefix = rootPath.endsWith("/") ? rootPath : `${rootPath}/`;
   if (!filePath.startsWith(prefix)) return null;

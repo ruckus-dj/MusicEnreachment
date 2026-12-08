@@ -1,6 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
-import { createRef } from "react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { LibraryArtistReleaseTrackRow } from "./LibraryArtistReleaseTracksView";
 import type { ReleaseCoverEditorModel } from "./ReleaseCoverEditorOutlet";
@@ -11,7 +10,7 @@ import {
 
 const track: LibraryArtistReleaseTrackRow = {
   id: "room-1",
-  numberLabel: "01",
+  positionNumber: { kind: "sequence", position: 1 },
   title: "First Room",
   href: "#/library/releases/rooms/positions/room-1",
   durationMs: 155_000,
@@ -31,13 +30,10 @@ function cover(
   return {
     releaseId: "rooms",
     selected: { imageSrc: "/rooms.webp" },
-    fileInput: createRef<HTMLInputElement>(),
     busy: false,
-    savePendingDisabled: true,
     applyDisabled: true,
     retryDisabled: false,
-    onFileChange: vi.fn(),
-    onSavePending: vi.fn(),
+    stageUpload: vi.fn(),
     onApply: vi.fn(),
     onRetry: vi.fn(),
     candidates: {
@@ -98,23 +94,66 @@ function content(
 
 describe("ReleaseOverviewView", () => {
   it("keeps publication out of the overview until tracks are selected", () => {
-    render(
-      <ReleaseOverviewView
-        {...content({ publication: <button type="button">Prepare</button> })}
-      />,
-    );
-    expect(screen.queryByRole("button", { name: "Prepare" })).toBeNull();
+    const onPrepare = vi.fn();
+    const publication: NonNullable<ContentProps["publication"]> = {
+      key: "rooms",
+      useModel: () => ({
+        positions: [
+          {
+            id: track.id,
+            label: track.title,
+            status: { kind: "not-prepared" },
+          },
+        ],
+        inspectPosition: () => ({ kind: "not-prepared" }),
+        canPrepare: true,
+        onPrepare,
+      }),
+    };
+    const props = content({ publication });
+    const { rerender } = render(<ReleaseOverviewView {...props} />);
     expect(
       screen.queryByRole("button", { name: /publication preview/i }),
     ).toBeNull();
     expect(screen.queryByRole("dialog")).toBeNull();
+
+    rerender(
+      <ReleaseOverviewView
+        {...content({
+          publication,
+          media: [
+            {
+              key: "rooms:medium:1",
+              number: 1,
+              title: "Disc",
+              format: "CD",
+              tracks: [
+                {
+                  ...track,
+                  selection: { isSelected: true, onChange: vi.fn() },
+                },
+              ],
+            },
+          ],
+        })}
+      />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /publication preview/i }),
+    );
+    fireEvent.click(
+      within(
+        screen.getByRole("dialog", { name: "Publication preview" }),
+      ).getByRole("button", { name: "Prepare preview" }),
+    );
+    expect(onPrepare).toHaveBeenCalledOnce();
   });
 
   it("keeps tracks immediately available and reveals metadata details on demand", () => {
     render(
       <ReleaseOverviewView
         {...content({
-          providerRefresh: <p>Provider refresh</p>,
+          providerRefresh: { issue: "Provider refresh" },
         })}
       />,
     );

@@ -4,6 +4,7 @@ import { OwnCatalogDetailsView } from "./OwnCatalogDetailsView";
 import { OwnCatalogList, type OwnCatalogListProps } from "./OwnCatalogList";
 import { OwnCatalogRecordingEditor } from "./OwnCatalogRecordingEditor";
 import { OwnCatalogReleaseEditor } from "./OwnCatalogReleaseEditor";
+import { ownCatalogMessage } from "./ownCatalogMessages";
 
 /**
  * Host-ready data for the portable release actor: roster, initial projection,
@@ -33,8 +34,7 @@ export type LocalCatalogRecordingEditorActor = Omit<
 >;
 
 /**
- * An independent editor actor, already composed by the facade. The view keeps
- * the screen shell.
+ * Model and commands for one independent editor.
  */
 export type LocalCatalogEditorSlot =
   | { kind: "releases"; actor: LocalCatalogReleaseEditorActor }
@@ -43,17 +43,18 @@ export type LocalCatalogEditorSlot =
 
 export type LocalCatalogScreenViewProps = {
   list: OwnCatalogListProps;
-  /** Localized commit notice; an empty value leaves the status region hidden. */
-  notice: string;
-  details: ComponentProps<typeof OwnCatalogDetailsView> | null;
+  notice?: {
+    kind: "created" | "updated";
+    /** Optional host-specific context about where the changes are kept. */
+    description?: string;
+  } | null;
+  details: Omit<ComponentProps<typeof OwnCatalogDetailsView>, "locale"> | null;
   editor: LocalCatalogEditorSlot | null;
 };
 
 /**
- * Copy-ready Local catalog composition. The provider owns state, lookups,
- * commits, routing, the details projection and the list model; independent
- * editor actors are supplied as narrow slots. This module owns the screen
- * shell and the list/details/edit branch markup.
+ * Presentational composition for the route controller's list, details and
+ * editor branches. The host supplies data and commands through the adapter.
  */
 export function LocalCatalogScreenView({
   list,
@@ -61,18 +62,19 @@ export function LocalCatalogScreenView({
   details,
   editor,
 }: LocalCatalogScreenViewProps) {
-  const shell = (content: ReactNode, inset = false) => (
-    <section className={inset ? "min-w-0" : "min-w-0"}>
+  const shell = (content: ReactNode) => (
+    <section className="min-w-0">
       {content}
       {notice ? (
         <p className="mt-3 text-sm text-[var(--ink)]" role="status">
-          {notice}
+          {ownCatalogMessage(list.locale, notice.kind)}
+          {notice.description ? ` ${notice.description}` : null}
         </p>
       ) : null}
     </section>
   );
   if (details) {
-    return shell(<OwnCatalogDetailsView {...details} />);
+    return shell(<OwnCatalogDetailsView locale={list.locale} {...details} />);
   }
   if (editor?.kind === "releases") {
     return shell(
@@ -89,5 +91,5 @@ export function LocalCatalogScreenView({
       <OwnCatalogArtistEditor locale={list.locale} {...editor.actor} />,
     );
   }
-  return shell(<OwnCatalogList {...list} />, true);
+  return shell(<OwnCatalogList {...list} />);
 }

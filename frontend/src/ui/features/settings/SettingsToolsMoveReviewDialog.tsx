@@ -10,11 +10,10 @@ import {
 // handling scoped to this dialog.
 const controlsSelector = "button:not(:disabled), input:not(:disabled)";
 
-export type SettingsToolsMoveReviewDialogProps =
-  SettingsToolsMoveReviewProps & {
-    /** Element that opened the dialog; focused again when the dialog unmounts. */
-    returnFocusTo?: HTMLElement | null;
-  };
+type SettingsToolsMoveReviewDialogProps = SettingsToolsMoveReviewProps & {
+  /** Element that opened the dialog; focused again when the dialog unmounts. */
+  returnFocusTo?: HTMLElement | null;
+};
 
 export function SettingsToolsMoveReviewDialog({
   returnFocusTo,

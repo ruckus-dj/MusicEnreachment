@@ -1,22 +1,13 @@
-import { type ReactNode, useState } from "react";
-import {
-  MeloTroveReleaseBinder,
-  MeloTroveReleaseContent,
-} from "../../../ui/app/MeloTroveProvider";
-import type { LibraryReleaseWorkspaceViewProps } from "../../../ui/features/library/LibraryReleaseWorkspaceView";
 import type {
-  TrackProviderRefreshModel,
-  TrackScreenNotFoundView,
-} from "../../../ui/features/library/TrackScreenView";
+  LibraryReleaseSelection,
+  LibraryReleaseWorkspaceViewProps,
+} from "../../../ui/features/library/LibraryReleaseWorkspaceView";
+import type { TrackProviderRefreshModel } from "../../../ui/features/library/TrackScreenView";
 import { useI18n } from "../demoPreferences";
-import type {
-  DemoPositionPublicationBinderProps,
-  DemoPositionPublicationSource,
-} from "../publication/ContextPublicationPreview";
+import type { DemoPositionPublicationSource } from "../publication/ContextPublicationPreview";
 import {
   demoMusicBrainzEntityId,
   musicBrainzEntityHref,
-  useDemoMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
 import {
   type ReleaseOverviewScreenProps,
@@ -27,50 +18,32 @@ import {
   useTrackScreenDemoProvider,
 } from "./useTrackScreenDemoProvider";
 
-export type DemoLibraryReleaseWorkspaceProps = {
+type DemoLibraryReleaseWorkspaceModelProps = {
   /** Release facts, selection and actors for the retained overview. */
   overview: ReleaseOverviewScreenProps;
   /** Active position actors; `null` (or omitted) selects the edition. */
   position?: TrackScreenProps | null;
-  /** Requested position absent from the selected release; keeps its overview. */
-  notFound?: TrackScreenNotFoundView;
   contextualPublications?: ReadonlyMap<string, DemoPositionPublicationSource>;
   providerRefresh?: TrackProviderRefreshModel;
+  musicBrainzBaseURL: string;
+  selection: LibraryReleaseSelection;
 };
 
-/**
- * One release workspace keyed by release id. The overview starts unmounted on a
- * cold direct position and mounts on the first edition visit; afterwards it
- * stays retained while that release's positions are selected. The retained
- * overview keeps its metadata draft provider alive but hides its DOM and
- * portals behind a position. Viewed positions retain their exact publication
- * binder; other position panels only render for the active route.
- */
-function useDemoLibraryReleaseWorkspaceModel({
+export function useDemoLibraryReleaseWorkspaceModel({
   overview,
   position = null,
-  notFound,
   contextualPublications,
   providerRefresh,
-}: DemoLibraryReleaseWorkspaceProps): LibraryReleaseWorkspaceViewProps<DemoPositionPublicationBinderProps> {
+  musicBrainzBaseURL,
+  selection,
+}: DemoLibraryReleaseWorkspaceModelProps): LibraryReleaseWorkspaceViewProps {
   const { locale } = useI18n();
-  const showPosition = position !== null;
-  const [visitedEdition, setVisitedEdition] = useState(!showPosition);
-  if (!showPosition && !visitedEdition) setVisitedEdition(true);
-  const positionKey = position ? position.track.id : null;
-  const [visitedPositions, setVisitedPositions] = useState<readonly string[]>(
-    [],
-  );
-  const positionKeys =
-    positionKey && !visitedPositions.includes(positionKey)
-      ? [...visitedPositions, positionKey]
-      : visitedPositions;
-  if (positionKeys !== visitedPositions) setVisitedPositions(positionKeys);
+  const positionKey = position?.track.id;
   const overviewModel = useReleaseOverviewDemoModel({
     ...overview,
-    editionControls: !showPosition && notFound === undefined,
+    ...selection,
+    musicBrainzBaseURL,
   });
-  const musicBrainzBaseURL = useDemoMusicBrainzBaseURL();
   const recordingHrefs = new Map(
     overview.release.tracks.map((track) => [
       track.id,
@@ -100,18 +73,15 @@ function useDemoLibraryReleaseWorkspaceModel({
           unassignedTracks: withProviderLinks(overviewModel.unassignedTracks),
         }
       : overviewModel;
-  const positionModel = useTrackScreenDemoProvider(position);
+  const positionModel = useTrackScreenDemoProvider(
+    position,
+    musicBrainzBaseURL,
+  );
   return {
     locale,
-    selection: notFound
-      ? { kind: "missing", notFound }
-      : positionKey
-        ? { kind: "position", positionId: positionKey }
-        : { kind: "edition" },
-    overview: visitedEdition ? linkedOverview : null,
-    overviewProviderRefresh:
-      !showPosition && !notFound ? providerRefresh : undefined,
-    positions: positionKeys.map((id) => ({
+    overview: linkedOverview,
+    overviewProviderRefresh: providerRefresh,
+    positions: overview.release.tracks.map(({ id }) => ({
       id,
       screen: {
         ...(id === positionKey ? { ...positionModel, providerRefresh } : {}),
@@ -123,48 +93,4 @@ function useDemoLibraryReleaseWorkspaceModel({
       },
     })),
   };
-}
-
-function DemoMeloTroveReleaseBinderForRelease({
-  children,
-  ...props
-}: DemoLibraryReleaseWorkspaceProps & { children: ReactNode }) {
-  const model = useDemoLibraryReleaseWorkspaceModel(props);
-  return (
-    <MeloTroveReleaseBinder model={model}>{children}</MeloTroveReleaseBinder>
-  );
-}
-
-/**
- * The key prevents retention state and the metadata actor from following
- * navigation into a different release; same-release edition/position changes
- * keep one instance.
- */
-export function DemoMeloTroveReleaseBinder({
-  children,
-  ...props
-}: DemoLibraryReleaseWorkspaceProps & { children: ReactNode }) {
-  return (
-    <DemoMeloTroveReleaseBinderForRelease
-      key={props.overview.release.id}
-      {...props}
-    >
-      {children}
-    </DemoMeloTroveReleaseBinderForRelease>
-  );
-}
-
-/**
- * Module-level release workspace for the prototype host. The demo provider
- * supplies data and the portable UI owns the composition; this facade
- * preserves existing imports and prop shape.
- */
-export function DemoLibraryReleaseWorkspace(
-  props: DemoLibraryReleaseWorkspaceProps,
-) {
-  return (
-    <DemoMeloTroveReleaseBinder {...props}>
-      <MeloTroveReleaseContent />
-    </DemoMeloTroveReleaseBinder>
-  );
 }

@@ -11,6 +11,10 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
+func BuildPublicationProviderCanonicalTagPatch(context PublicationProviderTagContext) (map[string][]string, error) {
+	return buildPublicationProviderCanonicalTagPatch(context, nil)
+}
+
 func TestBuildPublicationProviderCanonicalTagPatchUsesAcceptedFieldsAndTrackOverride(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Name = "stale source-name fallback"

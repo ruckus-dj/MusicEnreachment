@@ -1,18 +1,24 @@
 import { expect, it } from "vitest";
 import {
-  libraryArtistRouteHref,
   libraryReleasePrimaryArtistHref,
-  libraryReleasePrimaryArtistPosition,
-  libraryReleaseResolvePrimaryArtist,
-  libraryRouteHref,
-  parseLibraryArtistRoute,
-  parseLibraryPositionRoute,
-  parseLibraryReleaseRoute,
-  parseLibraryRoute,
-} from "./libraryRoute";
+  parseLibraryArtistAddress as parseLibraryArtistRoute,
+  parseLibraryPositionAddress,
+  parseLibraryPrimaryArtistResolution,
+  parseLibraryReleaseAddress,
+} from "../../ui/features/library/libraryDetailRoute";
+import {
+  libraryListRouteHref as libraryRouteHref,
+  parseLibraryListRoute as parseLibraryRoute,
+} from "../../ui/features/library/libraryListRoute";
+import { isUuid, libraryArtistRouteHref } from "./libraryRoute";
 
 const releaseId = "3f1c8e59-2a4b-4c7d-9e0f-1a2b3c4d5e6f";
 const positionId = "4f1c8e59-2a4b-4c7d-9e0f-1a2b3c4d5e6f";
+
+const parseLibraryReleaseRoute = (hash: string) =>
+  parseLibraryReleaseAddress(hash, isUuid);
+const parseLibraryPositionRoute = (hash: string) =>
+  parseLibraryPositionAddress(hash, isUuid);
 
 it("parses exact UUID release and position routes", () => {
   expect(parseLibraryReleaseRoute(`#/library/releases/${releaseId}`)).toEqual({
@@ -42,28 +48,30 @@ it("parses exact UUID release and position routes", () => {
 
 it("recognizes the release primary-artist resolution marker", () => {
   expect(
-    libraryReleaseResolvePrimaryArtist(
+    parseLibraryPrimaryArtistResolution(
       `#/library/releases/${releaseId}?resolve=primary-artist`,
     ),
-  ).toBe(true);
+  ).toEqual({});
   expect(
-    libraryReleaseResolvePrimaryArtist(`#/library/releases/${releaseId}`),
-  ).toBe(false);
+    parseLibraryPrimaryArtistResolution(`#/library/releases/${releaseId}`),
+  ).toBeUndefined();
   expect(
-    libraryReleaseResolvePrimaryArtist(
+    parseLibraryPrimaryArtistResolution(
       `#/library/releases/${releaseId}?resolve=other`,
     ),
-  ).toBe(false);
-  expect(
-    libraryReleasePrimaryArtistPosition(
-      libraryReleasePrimaryArtistHref(releaseId, positionId),
-    ),
-  ).toBe(positionId);
-  expect(
-    libraryReleasePrimaryArtistPosition(
-      `#/library/releases/${releaseId}?resolve=primary-artist&position=invalid`,
-    ),
   ).toBeUndefined();
+  expect(
+    parseLibraryPrimaryArtistResolution(
+      libraryReleasePrimaryArtistHref(releaseId, positionId),
+      isUuid,
+    ),
+  ).toEqual({ positionId });
+  expect(
+    parseLibraryPrimaryArtistResolution(
+      `#/library/releases/${releaseId}?resolve=primary-artist&position=invalid`,
+      isUuid,
+    ),
+  ).toEqual({});
 });
 
 it("does not accept malformed UUIDs or extra path segments", () => {

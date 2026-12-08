@@ -80,16 +80,13 @@ export function LibraryPositionSourcesView({
   position,
   sources,
   choice,
-  inspection,
+  onInspect,
 }: {
   locale: "en" | "ru";
   position: string;
   sources: readonly LibraryPositionSource[];
   choice?: { value: string; onChange: (id: string) => void };
-  inspection?: {
-    value?: string;
-    onChange: (id: string, trigger?: HTMLElement | null) => void;
-  };
+  onInspect?: (id: string, trigger: HTMLElement | null) => void;
 }) {
   const text = copy[locale];
   const authority = sources.some((source) => source.authority);
@@ -112,7 +109,7 @@ export function LibraryPositionSourcesView({
                   {label}
                 </th>
               ))}
-            {inspection && (
+            {onInspect && (
               <th scope="col" className={cell}>
                 {text.inspect}
               </th>
@@ -192,13 +189,13 @@ export function LibraryPositionSourcesView({
                     </td>
                   </>
                 )}
-                {inspection && (
+                {onInspect && (
                   <td className={cell}>
                     <AppButton
                       type="button"
                       aria-haspopup="dialog"
                       onPress={(event) =>
-                        inspection.onChange(
+                        onInspect(
                           row.id,
                           event.target instanceof HTMLElement
                             ? event.target

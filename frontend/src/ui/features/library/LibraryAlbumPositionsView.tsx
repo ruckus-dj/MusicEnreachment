@@ -4,6 +4,12 @@ import {
   FileFormatBadge,
   MetadataBadge,
 } from "../../components/FileFormatBadge";
+import {
+  formatLibraryPositionNumber,
+  formatLibraryRowAudio,
+  type LibraryPositionNumber,
+  type LibraryRowAudio,
+} from "./libraryRowFacts";
 import { formatSourceAvailability } from "./sourceAvailability";
 
 /**
@@ -18,7 +24,7 @@ export interface LibraryPositionSelectionControl {
   onChange: (selected: boolean) => void;
 }
 
-export interface LibraryPublishedAlbumPosition {
+interface LibraryPublishedAlbumPosition {
   state: "published";
   container: string;
   codec: string;
@@ -35,8 +41,7 @@ export type LibraryAlbumPositionPublication =
 
 export interface LibraryAlbumPosition {
   id: string;
-  /** Medium and position number already formatted by the host, e.g. "1.03". */
-  numberLabel: string;
+  positionNumber: LibraryPositionNumber;
   title: string;
   /** Position/recording detail route. */
   recordingHref: string;
@@ -54,13 +59,13 @@ export interface LibraryAlbumPosition {
   sourceSelection?: "unselected" | "missing";
   /** Source paths from inventory; an empty list is displayed as an em dash. */
   paths?: readonly string[];
-  /** Optional audio properties; absent values keep the em dash. */
-  properties?: string | null;
+  /** Selected-source measurements; absent values keep the em dash. */
+  audio?: LibraryRowAudio | null;
   publication?: LibraryAlbumPositionPublication;
   isNewRecording?: boolean;
   /** Presentation of a position relative to the active filter. */
   filterState?: "match" | "muted";
-  selection: LibraryPositionSelectionControl;
+  selection?: LibraryPositionSelectionControl;
 }
 
 /**
@@ -193,9 +198,10 @@ function SelectionCheckbox({
   control,
   label,
 }: {
-  control: LibraryPositionSelectionControl;
+  control?: LibraryPositionSelectionControl;
   label: string;
 }) {
+  if (!control) return null;
   return (
     <Checkbox
       slot={null}
@@ -391,7 +397,9 @@ function MobileCards({
                 control={position.selection}
                 label={selectionLabel(position, text)}
               />
-              <span className={styles.number}>{position.numberLabel}</span>
+              <span className={styles.number}>
+                {formatLibraryPositionNumber(position.positionNumber)}
+              </span>
               <div className="min-w-0">
                 <PositionTitle position={position} text={text} />
               </div>
@@ -404,7 +412,7 @@ function MobileCards({
                 <SourcePrimary position={position} text={text} />
               </MobileField>
               <MobileField label={text.properties}>
-                <MetadataBadge value={position.properties} />
+                <MetadataBadge value={formatLibraryRowAudio(position.audio)} />
               </MobileField>
               <MobileField label={text.filePath}>
                 <PositionPaths position={position} />
@@ -487,7 +495,9 @@ function DesktopTable({
                       label={selectionLabel(position, text)}
                     />
                   </td>
-                  <td>{position.numberLabel}</td>
+                  <td>
+                    {formatLibraryPositionNumber(position.positionNumber)}
+                  </td>
                   <td>
                     <PositionTitle position={position} text={text} />
                   </td>
@@ -496,7 +506,9 @@ function DesktopTable({
                     <SourcePrimary position={position} text={text} />
                   </td>
                   <td>
-                    <MetadataBadge value={position.properties} />
+                    <MetadataBadge
+                      value={formatLibraryRowAudio(position.audio)}
+                    />
                   </td>
                   <td>
                     <PositionPaths position={position} />

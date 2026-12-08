@@ -330,10 +330,6 @@ func New(store Store, level *slog.LevelVar) *Registry {
 	return &Registry{store: store, level: level, now: time.Now}
 }
 
-func NewRegistryWithClock(store Store, clock func() time.Time) *Registry {
-	return &Registry{store: store, level: new(slog.LevelVar), now: clock}
-}
-
 func (r *Registry) InitializePlatform(ctx context.Context, current Platform) (PlatformState, error) {
 	if !current.Supported() {
 		return PlatformState{Platform: current, Diagnostic: true, Reason: "unsupported platform"}, nil

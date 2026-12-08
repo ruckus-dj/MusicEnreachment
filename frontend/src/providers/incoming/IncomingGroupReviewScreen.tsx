@@ -1,9 +1,8 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  type ComponentProps,
-  type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -31,22 +30,15 @@ import type {
   MatchingReviewRelease,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import {
-  pushHashState,
-  useHashLocation,
-} from "../../app/navigation/hashLocation";
-import type { ApplicationIncomingListModel } from "../../ui/app/ApplicationRouteOutlet";
-import {
-  MeloTroveIncomingBinder,
-  MeloTroveIncomingContent,
-} from "../../ui/app/MeloTroveProvider";
-import { focusView } from "../../ui/components/useViewFocus";
-import type { IncomingCreationSource } from "../../ui/features/incoming/IncomingCreationOutlet";
-import {
-  type IncomingGroupsRoute,
-  incomingGroupMatchingHref,
-  incomingGroupsListHref,
-} from "../../ui/features/incoming/incomingGroupsRoute";
+import type { IncomingCreationResult } from "../../ui/features/incoming/IncomingCreationOutlet";
+import type { IncomingListModel } from "../../ui/features/incoming/IncomingListModel";
+import type {
+  IncomingReviewData,
+  IncomingReviewModel,
+  IncomingReviewRequest,
+} from "../../ui/features/incoming/IncomingMatchingOutlet";
+import type { IncomingWorkspaceData } from "../../ui/features/incoming/IncomingWorkspaceView";
+import { incomingGroupsListHref } from "../../ui/features/incoming/incomingGroupsRoute";
 import {
   type IncomingFeedback,
   type IncomingMessageKey,
@@ -59,21 +51,16 @@ import type {
   MatchingScreenViewAction,
   MatchingScreenViewBoard,
   MatchingScreenViewCandidateRow,
-  MatchingScreenViewModel,
   MatchingScreenViewPreview,
 } from "../../ui/features/matching/MatchingScreenView";
 import { matchingLinksCopy } from "../../ui/features/matching/matchingLinksCopy";
 import {
   emptyTrackTagOverride,
   type TrackTagOverrideDraft,
-  TrackTagOverrides,
 } from "../../ui/features/matching/TrackTagOverrides";
-import type {
-  MatchingWorkspacePosition,
-  MatchingWorkspacePositionContext,
-} from "../../ui/features/matching/types";
-import { IncomingLocalReleaseCreation } from "../local-release/IncomingLocalReleaseCreation";
+import type { MatchingWorkspacePosition } from "../../ui/features/matching/types";
 import { apiMatchingSources } from "./apiMatchingSources";
+import { bindIncomingHook } from "./bindIncomingHook";
 import {
   findIncomingConfirmReceipt,
   nextIncomingConfirmOrder,
@@ -81,15 +68,16 @@ import {
   useIncomingConfirmReceipts,
 } from "./confirmReceipts";
 import { incomingSavedReceiptModel } from "./IncomingSavedMatchingResult";
-import { IncomingTagEncodingReview } from "./IncomingTagEncodingReview";
+import { useIncomingTagEncodingReview } from "./IncomingTagEncodingReview";
+import { useIncomingCreationEditorData } from "./incomingCreationData";
 import {
   incomingGroupNames,
   incomingGroupNameText,
 } from "./incomingGroupNames";
 import { incomingGroupCountQueryKey } from "./incomingGroupsQueryKeys";
 import { useLocalMatching } from "./LocalReleaseEditor";
-import { ManualReleasePicker } from "./ManualReleasePicker";
-import { ManualSearchPicker } from "./ManualSearchPicker";
+import { useManualReleasePicker } from "./ManualReleasePicker";
+import { useManualSearchPicker } from "./ManualSearchPicker";
 import { matchingBoardScoresFromCandidates } from "./MatchingBoard";
 import { useIncomingPublicationQueue } from "./publicationQueue";
 import { savedAutomaticAssignments } from "./savedAutomaticAssignments";
@@ -124,11 +112,6 @@ type AuthorityIntent = {
   action: "automatic";
   body: MatchingReturnAutomaticBody;
 };
-
-type IncomingCreationEditorProps = Omit<
-  ComponentProps<typeof IncomingLocalReleaseCreation>,
-  "children"
->;
 
 type IncomingError = Error & {
   incomingMessageKey?: IncomingMessageKey;
@@ -277,88 +260,8 @@ function candidateRows(
   return rows;
 }
 
-function incomingListSection(hash: string): "matching" | "publication" {
-  const path = hash.startsWith("#") ? hash.slice(1) : hash;
-  const [, search = ""] = path.split("?", 2);
-  return new URLSearchParams(search).get("tab") === "publication"
-    ? "publication"
-    : "matching";
-}
-
-function incomingPublicationInitialStatus(hash: string) {
-  const path = hash.startsWith("#") ? hash.slice(1) : hash;
-  const [, search = ""] = path.split("?", 2);
-  return new URLSearchParams(search).get("status") === "ready"
-    ? ("ready" as const)
-    : undefined;
-}
-
-function incomingSectionHref(
-  hash: string,
-  section: "matching" | "publication",
-) {
-  const path = hash.startsWith("#") ? hash.slice(1) : hash;
-  const [pathname = "/incoming-groups", search = ""] = path.split("?", 2);
-  const params = new URLSearchParams(search);
-  if (section === "publication") params.set("tab", "publication");
-  else {
-    params.delete("tab");
-    params.delete("status");
-  }
-  const query = params.toString();
-  return `#${pathname}${query ? `?${query}` : ""}`;
-}
-
-export function IncomingGroupReviewScreen({
-  route,
-  children,
-}: {
-  route: IncomingGroupsRoute;
-  children?: ReactNode;
-}) {
-  return (
-    <IncomingGroupReviewContent route={route}>
-      {children}
-    </IncomingGroupReviewContent>
-  );
-}
-
-function IncomingGroupReviewContent({
-  route,
-  children,
-}: {
-  route: IncomingGroupsRoute;
-  children?: ReactNode;
-}) {
-  const queryClient = useQueryClient();
-  const receipts = useIncomingConfirmReceipts();
-  const { locale } = useI18n();
-  const hash = useHashLocation();
-  const listSection = incomingListSection(hash);
-  const publicationInitialStatus = incomingPublicationInitialStatus(hash);
-  const publicationQueue = useIncomingPublicationQueue(
-    route.view === "list" && listSection === "publication",
-  );
-  const copy = incomingMessages[locale];
-  const linkCopy = matchingLinksCopy[locale];
-  const localMatchingCopy = localMatchingMessages[locale];
-  const routeGroupId = route.view === "matching" ? route.groupId : "";
-  const routeReleaseId =
-    route.view === "matching" ? (route.releaseId ?? "") : "";
-  const creatingLocalRelease =
-    route.view === "matching" && route.creatingLocalRelease === true;
-  const matchingActive = route.view === "matching" && !creatingLocalRelease;
-  const preferredLocalReleaseId =
-    route.view === "matching" ? route.localReleaseId : undefined;
-  const localMode = Boolean(preferredLocalReleaseId);
-  const activeLocalReleaseRef = useRef(preferredLocalReleaseId);
-  activeLocalReleaseRef.current = preferredLocalReleaseId;
-  const prepareReleaseId =
-    route.view === "matching" ? route.prepareReleaseId : undefined;
-  const [retainedGroupId, setRetainedGroupId] = useState("");
-  const [dismissedReceiptId, setDismissedReceiptId] = useState("");
-  const groupId = routeGroupId || retainedGroupId;
-  const groupsQuery = useQuery({
+function useIncomingGroupsSnapshot() {
+  return useQuery({
     queryKey: getGetIncomingGroupsQueryKey(),
     queryFn: async ({ signal }) => {
       const result = await getIncomingGroups({ signal, cache: "no-store" });
@@ -366,8 +269,14 @@ function IncomingGroupReviewContent({
       return result.data;
     },
   });
+}
+
+export function useProductionIncomingModel(): IncomingWorkspaceData {
+  const { locale } = useI18n();
+  const copy = incomingMessages[locale];
+  const groupsQuery = useIncomingGroupsSnapshot();
   const groups = groupsQuery.data?.groups ?? [];
-  const group = groups.find((candidate) => candidate.id === groupId);
+  const files = groupsQuery.data?.files ?? [];
   const groupNames = useMemo(
     () =>
       incomingGroupNames(
@@ -379,12 +288,159 @@ function IncomingGroupReviewContent({
   const groupsPanel = useIncomingGroupsPanel({
     snapshot: groupsQuery.data,
     groupNames,
-    expandedGroupIds:
-      route.view === "list" ? route.expandedGroupIds : undefined,
   });
-  const [selectedReleaseId, setSelectedReleaseId] = useState("");
-  const [inspectedMemberId, setInspectedMemberId] = useState("");
-  const [inspectedTrackId, setInspectedTrackId] = useState("");
+  const list: IncomingListModel = {
+    locale,
+    refresh: () => void groupsQuery.refetch(),
+    loading: groupsQuery.isLoading,
+    error: groupsQuery.isError
+      ? incomingFeedbackText(
+          locale,
+          errorText(groupsQuery.error, "groupsLoadError"),
+        )
+      : undefined,
+    matchingCount: groups.length,
+    groups: groupsPanel,
+  };
+  return {
+    list,
+    usePublicationData: useIncomingPublicationQueue,
+    useReviewModel: useLiveReviewData.bind(null, {
+      groupsQuery,
+      groupNames,
+      locale,
+    }),
+    creationData: {
+      locale,
+      useCreationData({ groupId }): IncomingCreationResult {
+        const group = groups.find(({ id }) => id === groupId);
+        if (group && groupsQuery.data) {
+          const members = new Set([
+            ...(group.members ?? []),
+            ...(group.unready_members ?? []),
+          ]);
+          return {
+            kind: "mountedEditor",
+            useEditorData: bindIncomingHook(useIncomingCreationEditorData, {
+              group,
+              files: files.filter(({ variant_id }) => members.has(variant_id)),
+              label: incomingGroupNameText(groupNames.get(groupId), locale),
+            }),
+          };
+        }
+        return groupsQuery.isLoading
+          ? {
+              kind: "loading",
+              message: copy.loadingGroups,
+              backLabel: copy.tabMatching,
+            }
+          : {
+              kind: "error",
+              backLabel: copy.tabMatching,
+              message: groupsQuery.isError
+                ? incomingFeedbackText(
+                    locale,
+                    errorText(groupsQuery.error, "groupsLoadError"),
+                  )
+                : copy.groupNotFound,
+            };
+      },
+    },
+  };
+}
+
+type ReviewInputs = {
+  groupsQuery: ReturnType<typeof useIncomingGroupsSnapshot>;
+  groupNames: ReturnType<typeof incomingGroupNames>;
+  locale: Parameters<typeof incomingFeedbackText>[0];
+};
+
+function useReviewQuery(groupId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: getGetIncomingGroupMatchingQueryKey(groupId),
+    queryFn: async ({ signal }) => {
+      const result = await getIncomingGroupMatching(groupId, {
+        signal,
+        cache: "no-store",
+      });
+      if (result.status !== 200) throw responseError(result, "loadReviewError");
+      return result.data;
+    },
+    enabled,
+  });
+}
+
+function useLiveReviewData(
+  inputs: ReviewInputs,
+  {
+    groupId,
+    readEvaluation,
+  }: Pick<IncomingReviewRequest, "groupId" | "readEvaluation">,
+): IncomingReviewData {
+  const group = inputs.groupsQuery.data?.groups?.find(
+    (candidate) => candidate.id === groupId,
+  );
+  // Closed reviews retain their cached layout, but not a live reader.
+  const reviewQuery = useReviewQuery(groupId, readEvaluation && Boolean(group));
+  const review =
+    group && reviewQuery.data?.group_id === groupId
+      ? reviewQuery.data
+      : undefined;
+  return {
+    releaseSelection: review
+      ? {
+          savedReleaseId:
+            parsedProposal(review).selected_release?.provider_release_id ?? "",
+          availableReleaseIds: (review.releases ?? []).map(
+            ({ provider_release_id }) => provider_release_id,
+          ),
+        }
+      : undefined,
+    useModel: useLiveMatchingReview.bind(null, {
+      ...inputs,
+      reviewQuery,
+      review,
+    }),
+  };
+}
+
+function useLiveMatchingReview(
+  {
+    groupsQuery,
+    groupNames,
+    locale,
+    reviewQuery,
+    review,
+  }: ReviewInputs & {
+    reviewQuery: ReturnType<typeof useReviewQuery>;
+    review?: MatchingReview;
+  },
+  {
+    groupId,
+    routeReleaseId,
+    selectedReleaseId,
+    localReleaseId: preferredLocalReleaseId,
+    prepareReleaseId,
+    visible: matchingActive,
+    readEvaluation,
+    creationHref,
+    inspection: { memberId: inspectedMemberId, trackId: inspectedTrackId },
+    onSelectGroup,
+    onSelectEdition,
+  }: IncomingReviewRequest,
+): IncomingReviewModel {
+  const queryClient = useQueryClient();
+  const receipts = useIncomingConfirmReceipts();
+  const copy = incomingMessages[locale];
+  const linkCopy = matchingLinksCopy[locale];
+  const localMatchingCopy = localMatchingMessages[locale];
+  const localMode = Boolean(preferredLocalReleaseId);
+  const activeLocalReleaseRef = useRef(preferredLocalReleaseId);
+  activeLocalReleaseRef.current = readEvaluation
+    ? preferredLocalReleaseId
+    : undefined;
+  const groups = groupsQuery.data?.groups ?? [];
+  const group = groups.find((candidate) => candidate.id === groupId);
   const [preparedReleaseMBID, setPreparedReleaseMBID] = useState("");
   const [requestedRelease, setRequestedRelease] = useState<{
     groupId: string;
@@ -418,13 +474,8 @@ function IncomingGroupReviewContent({
   const scopeRef = useRef({ groupId: "", releaseId: "", generation: 0 });
   const evaluationRevisionRef = useRef("");
   const requestId = useRef(0);
-  const seededGroup = useRef("");
-  const appliedRouteGroup = useRef("");
   const observedEvaluation = useRef<MatchingReview | undefined>(undefined);
   const authorityRevisionByGroup = useRef(new Map<string, number>());
-  const matchingHeadingRef = useRef<HTMLHeadingElement>(null);
-  const previewHeadingRef = useRef<HTMLHeadingElement>(null);
-  const focusedPreview = useRef<MatchingManualPreview | undefined>(undefined);
 
   function scopeIdentity() {
     const scope = scopeRef.current;
@@ -441,7 +492,7 @@ function IncomingGroupReviewContent({
     setPendingRequest(undefined);
   }
 
-  const applyReleaseSelection = useCallback(
+  const invalidateReleaseIntent = useCallback(
     (nextReleaseId: string) => {
       generation.current += 1;
       scopeRef.current = {
@@ -449,7 +500,6 @@ function IncomingGroupReviewContent({
         releaseId: nextReleaseId,
         generation: generation.current,
       };
-      setSelectedReleaseId(nextReleaseId);
       setPreview(undefined);
       setConfirmIntent(undefined);
       setNotice(null);
@@ -458,18 +508,18 @@ function IncomingGroupReviewContent({
     [groupId],
   );
 
-  useEffect(() => {
-    if (!routeGroupId) return;
-    setRetainedGroupId(routeGroupId);
-    if (appliedRouteGroup.current === routeGroupId) return;
-    appliedRouteGroup.current = routeGroupId;
+  useLayoutEffect(() => {
+    if (scopeRef.current.groupId === groupId) {
+      if (scopeRef.current.releaseId !== selectedReleaseId)
+        invalidateReleaseIntent(selectedReleaseId);
+      return;
+    }
     generation.current += 1;
     scopeRef.current = {
-      groupId: routeGroupId,
-      releaseId: "",
+      groupId,
+      releaseId: selectedReleaseId,
       generation: generation.current,
     };
-    setSelectedReleaseId("");
     setPreparedReleaseMBID("");
     setRequestedRelease(undefined);
     setPreparingRelease(false);
@@ -477,38 +527,7 @@ function IncomingGroupReviewContent({
     setConfirmIntent(undefined);
     setAuthorityIntent(undefined);
     setAuthorityNotice(null);
-  }, [routeGroupId]);
-
-  useEffect(() => {
-    if (!matchingActive || !routeGroupId) return;
-    focusView(matchingHeadingRef.current, {
-      scroll: { block: "start", inline: "nearest" },
-      scrollFirst: true,
-      preventScroll: true,
-    });
-  }, [matchingActive, routeGroupId]);
-
-  const reviewQuery = useQuery({
-    queryKey: getGetIncomingGroupMatchingQueryKey(groupId),
-    queryFn: async ({ signal }) => {
-      const result = await getIncomingGroupMatching(groupId, {
-        signal,
-        cache: "no-store",
-      });
-      if (result.status !== 200) throw responseError(result, "loadReviewError");
-      return result.data;
-    },
-    // Only an open matching or local-release route reads the saved evaluation.
-    // The list keeps a retained group identity for navigation, but a committed
-    // `incoming-group` signal must not fetch a closed group's review.
-    enabled:
-      Boolean(routeGroupId) &&
-      groups.some((candidate) => candidate.id === groupId),
-    // The committed `incoming-group` data signal re-reads the saved evaluation
-    // when provider data changes. There is no scheduled fallback: every other
-    // screen stays idle and focus refetch keeps its default behavior.
-  });
-  const review = group ? reviewQuery.data : undefined;
+  }, [groupId, invalidateReleaseIntent, selectedReleaseId]);
   evaluationRevisionRef.current = review?.evaluation_revision ?? "";
   const proposal = parsedProposal(review);
   const releases = review?.releases ?? [];
@@ -577,66 +596,10 @@ function IncomingGroupReviewContent({
       setNotice({ key: "draftTargetsChanged" });
   }, [drafts, groupId, review, selectedReleaseId, tagOverrideDrafts]);
 
-  useEffect(() => {
-    if (
-      !matchingActive ||
-      !preparedReleaseMBID ||
-      !groupId ||
-      preparationRoute.current !== window.location.hash
-    )
-      return;
-    const chosen = releases.find(
-      (item) => item.release_id === preparedReleaseMBID,
-    );
-    if (!chosen) return;
-    setSelectedReleaseId(chosen.provider_release_id);
-    scopeRef.current = {
-      groupId,
-      releaseId: chosen.provider_release_id,
-      generation: ++generation.current,
-    };
-    setPreview(undefined);
-    setConfirmIntent(undefined);
-    setPreparedReleaseMBID("");
-    window.location.hash = incomingGroupMatchingHref(
-      groupId,
-      chosen.provider_release_id,
-    );
-  }, [groupId, matchingActive, preparedReleaseMBID, releases]);
-
-  useEffect(() => {
-    if (!groupId || !review || seededGroup.current === groupId) return;
-    seededGroup.current = groupId;
-    setSelectedReleaseId(savedSelectedId);
-    scopeRef.current = {
-      groupId,
-      releaseId: savedSelectedId,
-      generation: generation.current,
-    };
-  }, [groupId, review, savedSelectedId]);
-
-  // The release is an explicit URL state. A valid persisted proposal seeds the
-  // selection only when the URL carries no release of its own. Abandoning the
-  // query (for example by returning to the list) keeps the in-memory draft.
-  useEffect(() => {
-    if (!matchingActive || !routeReleaseId) return;
-    if (routeReleaseId === selectedReleaseId) return;
-    if (!review || review.group_id !== groupId) return;
-    if (
-      !(review.releases ?? []).some(
-        (item) => item.provider_release_id === routeReleaseId,
-      )
-    )
-      return;
-    applyReleaseSelection(routeReleaseId);
-  }, [
-    applyReleaseSelection,
-    groupId,
-    matchingActive,
-    review,
-    routeReleaseId,
-    selectedReleaseId,
-  ]);
+  const preparedEdition =
+    preparedReleaseMBID && groupId
+      ? releases.find((item) => item.release_id === preparedReleaseMBID)
+      : undefined;
 
   const release = releases.find(
     (candidate) => candidate.provider_release_id === selectedReleaseId,
@@ -693,7 +656,9 @@ function IncomingGroupReviewContent({
     group,
     files,
     authorityRevision: review?.authority_revision,
-    preferredReleaseId: preferredLocalReleaseId,
+    // The outlet retains the selector while hidden, but that is not another
+    // request to load catalog data for a closed review.
+    preferredReleaseId: readEvaluation ? preferredLocalReleaseId : undefined,
     onConfirmed: async (result, order, requestId, assignments) => {
       saveIncomingConfirmReceipt(queryClient, {
         kind: "local",
@@ -744,7 +709,7 @@ function IncomingGroupReviewContent({
     ? local.assignments
     : assignmentsByMember;
   function assignWorkspaceFile(memberId: string, trackId: string) {
-    if (!localMode) return assign(memberId, trackId);
+    if (!localMode) return false;
     if (
       workspaceBusy ||
       !workspaceMembers.includes(memberId) ||
@@ -759,8 +724,6 @@ function IncomingGroupReviewContent({
     if (trackId) next[memberId] = trackId;
     else delete next[memberId];
     local.setAssignments(next);
-    setInspectedMemberId(memberId);
-    setInspectedTrackId(trackId);
     return true;
   }
   const savedScores = release
@@ -833,17 +796,6 @@ function IncomingGroupReviewContent({
     !reviewQuery.isFetching &&
     groupMembers.length > 0 &&
     groupMembers.every((id) => !confirmedMemberIds.has(id));
-
-  useEffect(() => {
-    if (!currentPreview || focusedPreview.current === currentPreview) return;
-    focusedPreview.current = currentPreview;
-    if (!matchingActive) return;
-    focusView(previewHeadingRef.current, {
-      scroll: { block: "start", inline: "nearest" },
-      scrollFirst: true,
-      preventScroll: true,
-    });
-  }, [currentPreview, matchingActive]);
 
   const currentRetryIntent =
     confirmIntent?.groupId === groupId &&
@@ -951,14 +903,10 @@ function IncomingGroupReviewContent({
     }
   }
 
-  function changeGroup(nextGroupId: string) {
-    window.location.hash = incomingGroupMatchingHref(nextGroupId);
-  }
-
   function changeRelease(nextReleaseId: string) {
     if (releaseSelectionLocked) return;
-    applyReleaseSelection(nextReleaseId);
-    window.location.hash = incomingGroupMatchingHref(groupId, nextReleaseId);
+    invalidateReleaseIntent(nextReleaseId);
+    onSelectEdition({ kind: "provider", id: nextReleaseId });
   }
 
   function assign(memberId: string, trackId: string) {
@@ -1135,12 +1083,6 @@ function IncomingGroupReviewContent({
       )
     : undefined;
 
-  const matchingHref = incomingGroupMatchingHref(groupId, routeReleaseId, {
-    localReleaseId: preferredLocalReleaseId,
-    prepareReleaseId,
-  });
-  const creationHash = creatingLocalRelease ? window.location.hash : "";
-
   const matchingTitle = `${copy.tabMatching}${
     group ? ` · ${incomingGroupNameText(groupNames.get(group.id), locale)}` : ""
   }`;
@@ -1151,7 +1093,6 @@ function IncomingGroupReviewContent({
     backLabel: copy.backToGroups,
     title: matchingTitle,
     id: "incoming-matching-title",
-    headingRef: matchingHeadingRef,
   };
 
   const matchingBoardModel: MatchingScreenViewBoard | null = workspaceRelease
@@ -1166,44 +1107,23 @@ function IncomingGroupReviewContent({
         disabled: workspaceBusy,
         inspectedTrackId: inspectedPosition?.track_id,
         locale,
-        onAssign: assignWorkspaceFile,
-        onUnassign: (memberId: string) => assignWorkspaceFile(memberId, ""),
-        onInspectPosition: (trackId: string) => {
-          setInspectedTrackId(trackId);
-          const assigned = workspaceMembers.filter(
-            (id) => workspaceAssignments[id] === trackId,
-          );
-          setInspectedMemberId((current) =>
-            assigned.includes(current)
-              ? current
-              : assigned.length === 1
-                ? assigned[0]
-                : "",
-          );
-        },
-        onInspectSource: (memberId: string) => {
-          setInspectedMemberId(memberId);
-          setInspectedTrackId(workspaceAssignments[memberId] ?? "");
-        },
-        onInspectPair: (memberId: string, trackId: string) => {
-          setInspectedMemberId(memberId);
-          setInspectedTrackId(trackId);
-        },
-        renderPositionMeta: localMode
+        onAssign: assign,
+        onUnassign: (memberId: string) => assign(memberId, ""),
+        positionTagOverrides: localMode
           ? undefined
-          : ({ position }: MatchingWorkspacePositionContext) => (
-              <TrackTagOverrides
-                title={positionLabel(position, copy)}
-                locale={locale}
-                override={
-                  tagOverridesByTrack[position.track_id] ??
-                  emptyTrackTagOverride()
-                }
-                disabled={busy || authorityBusy || sameGroupInFlight}
-                onChange={(override) =>
-                  updateTrackTagOverride(position.track_id, override)
-                }
-              />
+          : Object.fromEntries(
+              (workspaceRelease.positions ?? []).map((position) => [
+                position.track_id,
+                {
+                  title: positionLabel(position, copy),
+                  override:
+                    tagOverridesByTrack[position.track_id] ??
+                    emptyTrackTagOverride(),
+                  disabled: busy || authorityBusy || sameGroupInFlight,
+                  onChange: (override: TrackTagOverrideDraft) =>
+                    updateTrackTagOverride(position.track_id, override),
+                },
+              ]),
             ),
       }
     : null;
@@ -1528,7 +1448,7 @@ function IncomingGroupReviewContent({
     !localMode && currentPreview
       ? {
           heading: linkCopy.preview,
-          headingRef: previewHeadingRef,
+          revision: currentPreview.preview_digest,
           releaseTitle: currentPreview.selected_release.title,
           summary: [
             linkCopy.assignedFiles(
@@ -1554,26 +1474,8 @@ function IncomingGroupReviewContent({
         }
       : null;
 
-  let matchingModel: MatchingScreenViewModel;
-  if (
-    matchingActive &&
-    savedReceipt &&
-    dismissedReceiptId !== savedReceipt.requestId
-  ) {
-    matchingModel = {
-      kind: "receipt",
-      locale,
-      hidden: !matchingActive,
-      heading: matchingHeading,
-      body: incomingSavedReceiptModel({
-        receipt: savedReceipt,
-        locale,
-        onContinue: canContinueMatching
-          ? () => setDismissedReceiptId(savedReceipt.requestId)
-          : undefined,
-      }),
-    };
-  } else if (!group) {
+  let matchingModel: IncomingReviewModel["workspace"];
+  if (!group) {
     matchingModel = groupsQuery.isLoading
       ? {
           kind: "loading",
@@ -1629,88 +1531,67 @@ function IncomingGroupReviewContent({
                   item.manual,
                 ),
               })),
-              onChange: (value: string) => changeGroup(value),
+              onChange: onSelectGroup,
             }
           : undefined,
       encoding: {
-        bind: (children: ReactNode) => (
-          <IncomingTagEncodingReview
-            key={group.id}
-            groupId={group.id}
-            disabled={sameGroupInFlight}
-          >
-            {children}
-          </IncomingTagEncodingReview>
-        ),
+        key: group.id,
+        useModel: useIncomingTagEncodingReview.bind(null, {
+          groupId: group.id,
+          disabled: sameGroupInFlight,
+        }),
       },
       evaluation: evaluationModel,
       authority: authorityModel,
       search: {
-        bind: (children: ReactNode) => (
-          <ManualSearchPicker
-            groupId={groupId}
-            groupRevision={group.revision}
-            disabled={!review || releaseSelectionLocked}
-            selectedReleaseId={localMode ? undefined : release?.release_id}
-            selectedLocalReleaseId={preferredLocalReleaseId}
-            onSelectLocalRelease={(id) => {
-              if (releaseSelectionLocked || id === preferredLocalReleaseId)
-                return;
-              applyReleaseSelection("");
-              window.location.hash = incomingGroupMatchingHref(groupId, "", {
-                localReleaseId: id,
-              });
-            }}
-            onSelectRelease={(id) => {
-              if (releaseSelectionLocked) return;
-              const existing = releases.find((item) => item.release_id === id);
-              if (existing) {
-                changeRelease(existing.provider_release_id);
-                return;
-              }
-              preparationRoute.current = window.location.hash;
-              setRequestedRelease({
-                groupId,
-                id,
-                sequence: ++preparationSequence.current,
-              });
-            }}
-          >
-            {children}
-          </ManualSearchPicker>
-        ),
+        useModel: bindIncomingHook(useManualSearchPicker, {
+          groupId,
+          groupRevision: group.revision,
+          disabled: !review || releaseSelectionLocked,
+          selectedReleaseId: localMode ? undefined : release?.release_id,
+          selectedLocalReleaseId: preferredLocalReleaseId,
+          onSelectLocalRelease: (id) => {
+            if (releaseSelectionLocked || id === preferredLocalReleaseId)
+              return;
+            invalidateReleaseIntent("");
+            onSelectEdition({ kind: "local", id });
+          },
+          onSelectRelease: (id) => {
+            if (releaseSelectionLocked) return;
+            const existing = releases.find((item) => item.release_id === id);
+            if (existing) {
+              changeRelease(existing.provider_release_id);
+              return;
+            }
+            preparationRoute.current = window.location.hash;
+            setRequestedRelease({
+              groupId,
+              id,
+              sequence: ++preparationSequence.current,
+            });
+          },
+        }),
       },
       preparation: {
-        bind: (children: ReactNode) => (
-          <ManualReleasePicker
-            groupId={groupId}
-            groupRevision={group.revision}
-            evaluationRevision={review?.evaluation_revision || undefined}
-            disabled={!review || releaseSelectionLocked}
-            searchRelease={prepareReleaseId}
-            requestedRelease={
-              requestedRelease?.groupId === groupId
-                ? requestedRelease
-                : undefined
+        useModel: bindIncomingHook(useManualReleasePicker, {
+          groupId,
+          groupRevision: group.revision,
+          evaluationRevision: review?.evaluation_revision || undefined,
+          disabled: !review || releaseSelectionLocked,
+          searchRelease: prepareReleaseId,
+          requestedRelease:
+            requestedRelease?.groupId === groupId
+              ? requestedRelease
+              : undefined,
+          onPendingChange: onPreparationPendingChange,
+          onPrepared: (id) => {
+            if (preparationRoute.current === window.location.hash) {
+              setPreparedReleaseMBID(id);
             }
-            onPendingChange={onPreparationPendingChange}
-            onPrepared={(id) => {
-              if (preparationRoute.current === window.location.hash) {
-                setPreparedReleaseMBID(id);
-              }
-            }}
-          >
-            {children}
-          </ManualReleasePicker>
-        ),
+          },
+        }),
       },
-      createLocalReleaseHref: releaseSelectionLocked
-        ? undefined
-        : incomingGroupMatchingHref(group.id, routeReleaseId, {
-            localReleaseId: preferredLocalReleaseId,
-            prepareReleaseId,
-            creatingLocalRelease: true,
-          }),
+      createLocalReleaseHref: releaseSelectionLocked ? undefined : creationHref,
       review: reviewSelectionModel,
       board: matchingBoardModel,
       emptyBoard: emptyBoardModel,
@@ -1720,92 +1601,31 @@ function IncomingGroupReviewContent({
     };
   }
 
-  const listModel: ApplicationIncomingListModel = {
-    locale,
-    hidden: matchingActive || creatingLocalRelease,
-    headingAction: {
-      label: copy.refreshGroups,
-      onPress: () => void groupsQuery.refetch(),
-    },
-    loading: groupsQuery.isLoading ? copy.loadingGroups : undefined,
-    error: groupsQuery.isError
-      ? incomingFeedbackText(
-          locale,
-          errorText(groupsQuery.error, "groupsLoadError"),
-        )
+  return {
+    workspace: matchingModel,
+    assignLocal: localMode ? assignWorkspaceFile : undefined,
+    preparedEdition: preparedEdition
+      ? {
+          id: preparedEdition.provider_release_id,
+          originHash: preparationRoute.current,
+          acknowledge: () => {
+            scopeRef.current = {
+              groupId,
+              releaseId: preparedEdition.provider_release_id,
+              generation: ++generation.current,
+            };
+            setPreview(undefined);
+            setConfirmIntent(undefined);
+            setPreparedReleaseMBID("");
+          },
+        }
       : undefined,
-    matchingCount: groups.length,
-    publication: {
-      editions: publicationQueue.editions,
-      initialStatus: publicationInitialStatus,
-      status: publicationQueue.status,
-    },
-    selectedSection: listSection,
-    onSectionChange: (section) =>
-      pushHashState(incomingSectionHref(window.location.hash, section)),
-    panel: groupsPanel,
+    receipt: savedReceipt
+      ? {
+          id: savedReceipt.requestId,
+          body: incomingSavedReceiptModel({ receipt: savedReceipt, locale }),
+          canContinue: canContinueMatching,
+        }
+      : undefined,
   };
-
-  const creation: IncomingCreationSource<IncomingCreationEditorProps> | null =
-    creatingLocalRelease
-      ? group && groupsQuery.data
-        ? {
-            kind: "editor",
-            key: group.id,
-            Component: IncomingLocalReleaseCreation,
-            props: {
-              group,
-              files: files.filter((file) =>
-                [
-                  ...(group.members ?? []),
-                  ...(group.unready_members ?? []),
-                ].includes(file.variant_id),
-              ),
-              label: incomingGroupNameText(groupNames.get(group.id), locale),
-              onCancel: () => window.location.replace(matchingHref),
-              onSelect: (id, kind) => {
-                if (window.location.hash !== creationHash) return;
-                const next = incomingGroupMatchingHref(
-                  group.id,
-                  kind === "local" ? "" : routeReleaseId,
-                  {
-                    localReleaseId: kind === "local" ? id : undefined,
-                    prepareReleaseId: kind === "musicbrainz" ? id : undefined,
-                  },
-                );
-                window.location.replace(next);
-              },
-            },
-          }
-        : {
-            kind: "fallback",
-            fallback: {
-              backHref: matchingHref,
-              backLabel: copy.tabMatching,
-              feedback: groupsQuery.isLoading
-                ? { kind: "loading", message: copy.loadingGroups }
-                : {
-                    kind: "error",
-                    message: groupsQuery.isError
-                      ? incomingFeedbackText(
-                          locale,
-                          errorText(groupsQuery.error, "groupsLoadError"),
-                        )
-                      : copy.groupNotFound,
-                  },
-            },
-          }
-      : null;
-
-  return (
-    <MeloTroveIncomingBinder
-      model={{
-        creation,
-        list: listModel,
-        matching: groupId ? matchingModel : null,
-      }}
-    >
-      {children ?? <MeloTroveIncomingContent />}
-    </MeloTroveIncomingBinder>
-  );
 }

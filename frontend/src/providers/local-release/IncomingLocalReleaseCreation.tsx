@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { useState } from "react";
 import {
   createLocalProviderArtist,
   createLocalProviderRecording,
@@ -11,12 +11,8 @@ import type {
   LocalProviderWrite,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import { IncomingCreationDataBinder } from "../../ui/features/incoming/IncomingCreationOutlet";
-import type { LocalReleaseEditorProps } from "../../ui/features/local-release/LocalReleaseEditor";
-import {
-  LocalReleaseGenreCatalogBinder,
-  type LocalReleaseGenreCatalogProviderProps,
-} from "../../ui/features/local-release/LocalReleaseGenreCatalogOutlet";
+import type { IncomingCreationEditorModel } from "../../ui/features/incoming/IncomingCreationOutlet";
+import type { LocalReleaseGenreCatalogModel } from "../../ui/features/local-release/LocalReleaseGenreCatalogOutlet";
 import {
   checkLocalReleaseEditions,
   findLocalReleaseArtists,
@@ -48,33 +44,25 @@ const options = (signal?: AbortSignal): RequestInit => ({
   signal,
 });
 
-function LiveLocalReleaseGenreCatalogProvider({
-  children,
-}: LocalReleaseGenreCatalogProviderProps) {
+function useLiveLocalReleaseGenreCatalog(): LocalReleaseGenreCatalogModel {
   const { locale } = useI18n();
   const catalog = useProviderGenreCatalog(locale);
-  return (
-    <LocalReleaseGenreCatalogBinder catalog={catalog}>
-      {children}
-    </LocalReleaseGenreCatalogBinder>
-  );
+  return { catalog };
 }
 
-export function IncomingLocalReleaseCreation({
+export function useIncomingLocalReleaseCreation({
   group,
   files,
   label,
   onCancel,
   onSelect,
-  children,
 }: {
   group: IncomingGroupResponse;
   files: readonly IncomingFileResponse[];
   label: string;
   onCancel: () => void;
   onSelect: (id: string, kind: "local" | "musicbrainz") => void;
-  children: ReactNode;
-}) {
+}): IncomingCreationEditorModel {
   const { locale } = useI18n();
   const [artists, setArtists] = useState<
     ReturnType<typeof formProviderRecord>[]
@@ -84,7 +72,7 @@ export function IncomingLocalReleaseCreation({
   );
   const suggestedArtist = uniqueTag(files, "ALBUMARTIST");
 
-  const model: LocalReleaseEditorProps = {
+  return {
     locale,
     incomingLabel: label,
     suggestedArtist,
@@ -126,7 +114,7 @@ export function IncomingLocalReleaseCreation({
     },
     findRecordings: findLocalReleaseRecordings,
     findArtists: findLocalReleaseArtists,
-    genreCatalogProvider: LiveLocalReleaseGenreCatalogProvider,
+    useGenreCatalog: useLiveLocalReleaseGenreCatalog,
     saveArtist: async (data) => {
       const artist = formProviderRecord(
         await writeCatalogRecord(
@@ -193,10 +181,4 @@ export function IncomingLocalReleaseCreation({
     },
     onCancel,
   };
-
-  return (
-    <IncomingCreationDataBinder model={model}>
-      {children}
-    </IncomingCreationDataBinder>
-  );
 }

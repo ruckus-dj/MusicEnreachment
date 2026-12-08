@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, expect, it } from "vitest";
+import { demoMeloTroveProvider } from "../../../test/demoProviderFixture";
 import { MeloTroveUI } from "../../../ui/app/MeloTroveUI";
-import { demoMeloTroveProvider } from "../../demoMeloTroveProvider";
 import { I18nProvider } from "../demoPreferences";
 import {
   demoPrimaryArtistPublication,
@@ -43,6 +43,18 @@ it("adds matching and both publication queues into the Incoming count", () => {
   fireEvent.click(screen.getByRole("tab", { name: "Готовы к публикации: 1" }));
   expect(screen.getByText("Small Hours")).toBeVisible();
   expect(within(nav).getByText("5")).toBeVisible();
+});
+
+it("returns from the ready deep link to its expanded matching group", () => {
+  renderDemo(`${incomingPublicationReadyHref}&group=north`);
+  expect(
+    screen.getByRole("tab", { name: "Готовы к публикации: 1" }),
+  ).toHaveAttribute("aria-selected", "true");
+  fireEvent.click(screen.getByRole("tab", { name: "Сопоставление: 3" }));
+  expect(window.location.hash).toBe("#/incoming-groups?group=north");
+  expect(
+    screen.getByRole("button", { name: "Файлы группы «Northern lines»" }),
+  ).toHaveAttribute("aria-expanded", "true");
 });
 
 it("takes the real primary-artist blocker from the queue to a ready track", async () => {

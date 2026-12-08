@@ -13,6 +13,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/analysisstore"
 )
 
 const analysisSafeProbe = "managed ffprobe is unavailable"
@@ -79,7 +80,7 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	// A failed automatic single-work batch retries only the step that this
 	// operation left failed. The successful SHA-256 identity keeps its result.
 	analysis := service.NewSourceAnalysisOperations(
-		persistence.NewSourceAnalysisStartStore(fixture.database), fixture.registry, fixture.registry, fixture.platform, fixture.client,
+		analysisstore.NewSourceAnalysisStartStore(fixture.database), fixture.registry, fixture.registry, fixture.platform, fixture.client,
 	)
 	retried, err := analysis.RetryOperation(ctx, failed.ID)
 	if err != nil {

@@ -6,7 +6,7 @@ import { useI18n } from "../../app/i18n/host";
 import type { SourceScanModel } from "../../ui/features/sources/SourceRootDetailView";
 import type { SourceScanState } from "../../ui/features/sources/SourceScanPanel";
 import { sourceMessage } from "../../ui/features/sources/sourceMessages";
-import { useSourceScans } from "./sourceScans";
+import type { SourceScansModel } from "./sourceScans";
 import { renderSourceError } from "./sourcesApi";
 
 // A scan shows its server stage instead of a file count: bytes_completed is a
@@ -32,11 +32,10 @@ function operationState(
 }
 
 /**
- * Projects the shared source-scan context into the portable scan panel model.
- * It owns no state or effects; admission and operation following stay in
- * SourceScansProvider.
+ * Projects the family scan model into the portable scan panel.
  */
 export function useSourceScanPanel(
+  scans: SourceScansModel,
   root: SourceRootResponse | undefined,
   admissionDisabled?: boolean,
 ): SourceScanModel | undefined {
@@ -51,7 +50,7 @@ export function useSourceScanPanel(
     start,
     retry,
     discover,
-  } = useSourceScans();
+  } = scans;
   if (!root) return undefined;
   const scan = operation(root.id);
   const rejected = error(root.id);

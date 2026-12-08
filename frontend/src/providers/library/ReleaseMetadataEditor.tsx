@@ -1,11 +1,4 @@
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiResponseError, errorMessage } from "../../api/client/errors";
 import {
   getLibraryPositionMetadata,
@@ -24,42 +17,32 @@ import type {
   ProviderGenreBaseline,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import { focusViewById } from "../../ui/components/useViewFocus";
+import { genreMessages } from "../../ui/features/library/genreMessages";
 import {
   libraryTagComparisonFieldLabel,
   navidromeFields,
 } from "../../ui/features/library/libraryTagComparisonFields";
-import {
-  type MetadataEditorLabels,
-  type MetadataEditorRolesView,
-  type MetadataEditorRoleView,
-  MetadataEditorView,
-  type MetadataEditorViewProps,
-  type MetadataEditorWorksMovementView,
+import type {
+  MetadataEditorContributorView,
+  MetadataEditorLabels,
+  MetadataEditorModel,
+  MetadataEditorRolesView,
+  MetadataEditorRoleView,
+  MetadataEditorSaveResult,
+  MetadataEditorWorksMovementView,
 } from "../../ui/features/library/MetadataEditorView";
 import {
   type MetadataFieldDescriptor,
   metadataFilledSummary,
   metadataListActions,
 } from "../../ui/features/library/MetadataFieldPresentation";
-import { ArtistCreditRowsEditorView } from "../../ui/features/library/metadata/ArtistCreditRowsEditorView";
 import type {
   ArtistCreditDraft,
   ArtistCreditResolutionStatus,
   ArtistCreditRow,
 } from "../../ui/features/library/metadata/artistCreditDraft";
 import { artistCreditMessages } from "../../ui/features/library/metadata/artistCreditMessages";
-import { ContributorArtistLinkNotice } from "../../ui/features/library/metadata/ContributorArtistLinkNotice";
-import { ContributorModeControlView } from "../../ui/features/library/metadata/ContributorModeControlView";
-import { ContributorRoleControlView } from "../../ui/features/library/metadata/ContributorRoleControlView";
-import { LibraryPositionMetadataEditorDataBinder } from "../../ui/features/library/metadata/LibraryPositionMetadataEditorOutlet";
-import { MetadataEditorNoticesView } from "../../ui/features/library/metadata/MetadataEditorNoticesView";
-import { MetadataGenreSectionView } from "../../ui/features/library/metadata/MetadataGenreSectionView";
-import {
-  focusMetadataAction,
-  focusMetadataKey,
-} from "../../ui/features/library/metadata/metadataEditorFocus";
-import { ReleaseMetadataEditorDataBinder } from "../../ui/features/library/metadata/ReleaseMetadataEditorOutlet";
+import type { ReleaseMetadataEditorModel } from "../../ui/features/library/metadata/ReleaseMetadataEditorView";
 import {
   libraryMetadataScalarChoices,
   type ReleaseFieldKey,
@@ -72,22 +55,25 @@ import {
   validLibraryMetadataPartialDate,
   validLibraryMetadataPositiveNumber,
 } from "../../ui/features/library/metadata/releaseMetadataEditorMessages";
-import { ProviderCatalogGenreField } from "../local-release/ProviderCatalogGenreField";
-import {
-  adaptArtistCreditMetadata,
-  serializeArtistCreditChange,
-} from "./artistCreditDraft";
-import type { GenreReference } from "./GenreMetadataEditor";
 import {
   createMetadataDraftRowKey,
   type MetadataMovementDraft,
   type MetadataWorkDraft,
   readMetadataMovementDraft,
   readMetadataWorkDrafts,
-  StructuredMetadataField,
-} from "./StructuredMetadataFields";
+} from "../../ui/features/library/metadata/structuredMetadataDraft";
+import { useProviderGenreCatalog } from "../local-release/ProviderCatalogGenreField";
+import {
+  adaptArtistCreditMetadata,
+  serializeArtistCreditChange,
+} from "./artistCreditDraft";
+import type { GenreReference } from "./GenreMetadataEditor";
 
 type FieldState = "absent" | "value" | "explicit_empty";
+type StructuredFieldValues = {
+  works: MetadataWorkDraft[];
+  movement: MetadataMovementDraft;
+};
 type ContributorDraft = {
   uiKey: string;
   name: string;
@@ -317,110 +303,73 @@ function positiveIntegerDraft(value: string): number | undefined {
     : undefined;
 }
 
-export function ReleaseMetadataEditor({
-  releaseId,
-  refreshToken,
-  onSaved,
-  visible = true,
-  children,
-}: {
-  releaseId: string;
-  refreshToken?: number | string;
-  onSaved?: (metadata: LibraryMetadataResponse) => void | Promise<void>;
-  visible?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <LibraryScopedMetadataEditorSession
-      key={releaseId}
-      scope="release"
-      fields={releaseFields}
-      ownerId={releaseId}
-      refreshToken={refreshToken}
-      onSaved={onSaved}
-      visible={visible}
-    >
-      {children}
-    </LibraryScopedMetadataEditorSession>
-  );
+export function useReleaseMetadataEditorModel(
+  {
+    releaseId,
+    refreshToken,
+    onSaved,
+  }: {
+    releaseId: string;
+    refreshToken?: number | string;
+    onSaved?: (metadata: LibraryMetadataResponse) => void | Promise<void>;
+  },
+  editing: boolean,
+): ReleaseMetadataEditorModel {
+  return useLibraryScopedMetadataEditorModel({
+    scope: "release",
+    fields: releaseFields,
+    ownerId: releaseId,
+    refreshToken,
+    onSaved,
+    editing,
+  });
 }
 
 type ScopedLibraryMetadataEditorProps = {
   refreshToken?: number | string;
   onSaved?: (metadata: LibraryMetadataResponse) => void | Promise<void>;
-  children?: ReactNode;
 } & (
   | { scope: "recording"; ownerId: string; releaseId?: never }
   | { scope: "position"; ownerId: string; releaseId: string }
 );
 
-export function ScopedLibraryMetadataEditor(
+export function useScopedLibraryMetadataEditorModel(
   props: ScopedLibraryMetadataEditorProps,
-) {
-  const ownerId = props.ownerId;
-  const refreshToken = props.refreshToken;
-  const onSaved = props.onSaved;
-  if (props.scope === "position") {
-    return (
-      <LibraryScopedMetadataEditorSession
-        key={`position:${props.releaseId}:${ownerId}`}
-        scope="position"
-        fields={positionFields}
-        ownerId={ownerId}
-        releaseId={props.releaseId}
-        refreshToken={refreshToken}
-        onSaved={onSaved}
-      >
-        {props.children}
-      </LibraryScopedMetadataEditorSession>
-    );
-  }
-  return (
-    <LibraryScopedMetadataEditorSession
-      key={`recording::${ownerId}`}
-      scope="recording"
-      fields={recordingFields}
-      ownerId={ownerId}
-      refreshToken={refreshToken}
-      onSaved={onSaved}
-    >
-      {props.children}
-    </LibraryScopedMetadataEditorSession>
-  );
+  editing: boolean,
+): MetadataEditorModel {
+  const model = useLibraryScopedMetadataEditorModel({
+    ...props,
+    fields: props.scope === "position" ? positionFields : recordingFields,
+    editing,
+  });
+  return model.editor;
 }
 
 type LibraryScopedMetadataEditorSessionProps = {
   fields: ReleaseField[];
   ownerId: string;
+  editing: boolean;
   refreshToken?: number | string;
   onSaved?: (metadata: LibraryMetadataResponse) => void | Promise<void>;
-  visible?: boolean;
-  children?: ReactNode;
 } & (
   | { scope: "release"; releaseId?: never }
   | { scope: "recording"; releaseId?: never }
   | { scope: "position"; releaseId: string }
 );
 
-function LibraryScopedMetadataEditorSession({
+function useLibraryScopedMetadataEditorModel({
   scope,
   fields,
   ownerId,
   releaseId,
   refreshToken,
   onSaved,
-  visible = true,
-  children,
-}: LibraryScopedMetadataEditorSessionProps) {
+  editing,
+}: LibraryScopedMetadataEditorSessionProps): ReleaseMetadataEditorModel {
   const { locale } = useI18n();
-  const contributorControlPrefix = useId();
   const [newContributorKeys, setNewContributorKeys] = useState<Set<string>>(
     () => new Set(),
   );
-  const [contributorFocus, setContributorFocus] = useState<{
-    uiKey: string;
-    field: "name" | "role";
-  } | null>(null);
   const contributorAddBaseline = useRef<{
     state: FieldState;
     value: ContributorDraft[];
@@ -448,8 +397,6 @@ function LibraryScopedMetadataEditorSession({
     sessionGeneration.current += 1;
   }
   const writePending = useRef(false);
-  const actionsRef = useRef<HTMLDivElement>(null);
-  const editorRef = useRef<HTMLElement>(null);
   const onSavedRef = useRef(onSaved);
   onSavedRef.current = onSaved;
   const dirtyRef = useRef(false);
@@ -479,7 +426,6 @@ function LibraryScopedMetadataEditorSession({
     LibraryReleaseMetadataGetResponse["provider_links"]
   >([]);
   const [artistSearchQuery, setArtistSearchQuery] = useState("");
-  const [editing, setEditing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [readError, setReadError] = useState("");
@@ -605,36 +551,38 @@ function LibraryScopedMetadataEditorSession({
     void loadMetadata();
   }, [loadMetadata, refreshToken]);
 
+  const canBeginDraft = !loading && !readError && !refreshConflict;
+  const canSaveDraft = canBeginDraft && dirtyFields.size > 0;
+
   function beginEdit() {
+    if (!canBeginDraft || writePending.current) return false;
     setDraft(saved);
     setArtistCreditDraft(savedArtistCredit);
     setArtistSearchQuery("");
     dirtyRef.current = false;
     setDirtyFields(new Set());
     setNewContributorKeys(new Set());
-    setContributorFocus(null);
     contributorAddBaseline.current = null;
     contributorModeTouched.current = false;
     setSaveError("");
     setRefreshConflict(false);
-    setEditing(true);
+    return true;
   }
 
   function cancelEdit() {
+    if (writePending.current) return false;
     dirtyRef.current = false;
     setDirtyFields(new Set());
     setNewContributorKeys(new Set());
-    setContributorFocus(null);
     contributorAddBaseline.current = null;
     contributorModeTouched.current = false;
     setDraft(saved);
     setArtistCreditDraft(savedArtistCredit);
     setArtistSearchQuery("");
-    setEditing(false);
     setSaveError("");
     if (refreshConflict) void loadMetadata();
     setRefreshConflict(false);
-    focusMetadataAction(actionsRef, editorRef);
+    return true;
   }
 
   function updateField(
@@ -665,8 +613,9 @@ function LibraryScopedMetadataEditorSession({
     }
   }
 
-  async function saveDraft() {
-    if (!metadata || !dirtyFields.size || writePending.current) return;
+  async function saveDraft(): Promise<MetadataEditorSaveResult> {
+    if (!metadata || !canSaveDraft || writePending.current)
+      return { kind: "blocked" };
     const nameless = activeContributorRoles
       .flatMap(({ indices }) => indices)
       .map((index) => contributors[index])
@@ -676,11 +625,7 @@ function LibraryScopedMetadataEditorSession({
       );
     if (nameless) {
       setSaveError("");
-      focusMetadataKey(
-        editorRef,
-        `${contributorControlPrefix}-${nameless.uiKey}-name`,
-      );
-      return;
+      return { kind: "invalid-contributor", rowKey: nameless.uiKey };
     }
     const generation = sessionGeneration.current;
     let invalidKey: string | undefined;
@@ -774,14 +719,12 @@ function LibraryScopedMetadataEditorSession({
         dirtyRef.current = false;
         setDirtyFields(new Set());
         setNewContributorKeys(new Set());
-        setContributorFocus(null);
         contributorAddBaseline.current = null;
         contributorModeTouched.current = false;
         setDraft(saved);
         setArtistCreditDraft(savedArtistCredit);
         setArtistSearchQuery("");
-        setEditing(false);
-        return;
+        return { kind: "unchanged" };
       }
       const body = {
         expected_revision: metadata.revision,
@@ -798,7 +741,7 @@ function LibraryScopedMetadataEditorSession({
         // the parent so it can invalidate previews only if this release is
         // still active; never update the stale editor or start another read.
         if (response.status === 200) notifySaved(response.data);
-        return;
+        return { kind: "blocked" };
       }
       if (response.status !== 200) {
         if (response.status === 409) setRefreshConflict(true);
@@ -817,22 +760,22 @@ function LibraryScopedMetadataEditorSession({
       dirtyRef.current = false;
       setDirtyFields(new Set());
       setNewContributorKeys(new Set());
-      setContributorFocus(null);
       contributorAddBaseline.current = null;
       contributorModeTouched.current = false;
       setRefreshConflict(false);
-      setEditing(false);
       setArtistSearchQuery("");
       notifySaved(response.data);
       // The mutation is committed. A follow-up read must not turn it into a
       // reported save failure, and must not overwrite the committed revision.
       void loadMetadata();
+      return { kind: "saved" };
     } catch (reason) {
       if (isCurrentSession()) {
         setSaveError(errorMessage(reason, ""));
         if (invalidKey && invalidKey !== "contributors")
-          focusMetadataKey(editorRef, invalidKey);
+          return { kind: "invalid-field", key: invalidKey };
       }
+      return { kind: "failed" };
     } finally {
       if (isCurrentSession()) {
         writePending.current = false;
@@ -1014,7 +957,6 @@ function LibraryScopedMetadataEditorSession({
     contributorAddBaseline.current = null;
     contributorModeTouched.current = false;
     setNewContributorKeys(new Set());
-    setContributorFocus(null);
     setDraft((current) => ({
       ...current,
       [contributorsField.key]: {
@@ -1064,8 +1006,8 @@ function LibraryScopedMetadataEditorSession({
     }
     const uiKey = createMetadataDraftRowKey();
     setNewContributorKeys((current) => new Set(current).add(uiKey));
-    setContributorFocus({ uiKey, field: "name" });
     updateContributors([...contributors, { uiKey, name: "", role }]);
+    return uiKey;
   };
   const removeContributor = (index: number) => {
     if (writePending.current || !contributorsField) return;
@@ -1092,19 +1034,12 @@ function LibraryScopedMetadataEditorSession({
   const contributorRoleControl = (
     contributor: ContributorDraft,
     index: number,
-  ) => (
-    <ContributorRoleControlView
-      locale={locale}
-      inputId={`${contributorControlPrefix}-${contributor.uiKey}-role`}
-      value={contributor.role}
-      index={index}
-      disabled={saving}
-      onChange={(role) => {
-        replaceContributor(index, { role });
-        setContributorFocus({ uiKey: contributor.uiKey, field: "role" });
-      }}
-    />
-  );
+  ): NonNullable<MetadataEditorContributorView["roleControl"]> => ({
+    value: contributor.role,
+    index,
+    disabled: saving,
+    onChange: (role) => replaceContributor(index, { role }),
+  });
   const rolesView: MetadataEditorRolesView | undefined = contributorsField
     ? {
         label: text.groups.contributors,
@@ -1122,7 +1057,6 @@ function LibraryScopedMetadataEditorSession({
             contributors: indices.map((index) => {
               const contributor = contributors[index];
               const required = newContributorKeys.has(contributor.uiKey);
-              const nameInputId = `${contributorControlPrefix}-${contributor.uiKey}-name`;
               const nameError =
                 required && !contributor.name.trim()
                   ? text.contributorNameRequired
@@ -1137,7 +1071,6 @@ function LibraryScopedMetadataEditorSession({
                   ? { instrument: contributor.instrument }
                   : {}),
                 nameKey: contributorsField.key,
-                nameInputId,
                 ...(required ? { nameRequired: true } : {}),
                 ...(nameError ? { nameError } : {}),
                 mbidKey: contributorsField.key,
@@ -1148,9 +1081,7 @@ function LibraryScopedMetadataEditorSession({
                 roleControl: editing
                   ? contributorRoleControl(contributor, index)
                   : undefined,
-                artistLink: contributor.artist_id ? (
-                  <ContributorArtistLinkNotice locale={locale} />
-                ) : undefined,
+                artistLink: Boolean(contributor.artist_id),
               };
             }),
             onChange: (roleIndex, patch) =>
@@ -1168,21 +1099,19 @@ function LibraryScopedMetadataEditorSession({
         selectRoleLabel: text.selectRole,
         editing,
         onAddRole: (role) => addContributor(role),
-        modeControl: editing ? (
-          <ContributorModeControlView
-            locale={locale}
-            inputId={`${contributorControlPrefix}-${contributorsField.key}-state`}
-            value={contributorsState?.state ?? "absent"}
-            disabled={saving}
-            onChange={(state) => {
-              contributorModeTouched.current = true;
-              updateField(contributorsField.key, {
-                state,
-                value: contributorsState?.value ?? [],
-              });
-            }}
-          />
-        ) : undefined,
+        modeControl: editing
+          ? {
+              value: contributorsState?.state ?? "absent",
+              disabled: saving,
+              onChange: (state) => {
+                contributorModeTouched.current = true;
+                updateField(contributorsField.key, {
+                  state,
+                  value: contributorsState?.value ?? [],
+                });
+              },
+            }
+          : undefined,
       }
     : undefined;
   const rolesViewWithEmpty = rolesView
@@ -1197,38 +1126,23 @@ function LibraryScopedMetadataEditorSession({
       }
     : undefined;
 
-  const renderWorksMovementField = (key: "works" | "movement") => {
-    const field = editing ? draft[key] : saved[key];
-    return key === "works" ? (
-      <StructuredMetadataField
-        locale={locale}
-        field="works"
-        state={field.state}
-        editing={editing}
-        saving={saving}
-        value={field.value as MetadataWorkDraft[]}
-        onStateChange={(state) =>
-          updateField(key, { state, value: field.value })
-        }
-        onValueChange={(value) => updateField(key, { state: "value", value })}
-      />
-    ) : (
-      <StructuredMetadataField
-        locale={locale}
-        field="movement"
-        state={field.state}
-        editing={editing}
-        saving={saving}
-        value={field.value as MetadataMovementDraft}
-        onStateChange={(state) =>
-          updateField(key, { state, value: field.value })
-        }
-        onValueChange={(value) => updateField(key, { state: "value", value })}
-      />
-    );
-  };
+  const activeValues = editing ? draft : saved;
+  function structuredField<Key extends keyof StructuredFieldValues>(key: Key) {
+    const { state, value } = activeValues[key];
+    const storedValue = value as StructuredFieldValues[Key];
+    return {
+      state,
+      editing,
+      saving,
+      value: storedValue,
+      onStateChange: (state: FieldState) =>
+        updateField(key, { state, value: storedValue }),
+      onValueChange: (value: StructuredFieldValues[Key]) =>
+        updateField(key, { state: "value", value }),
+    };
+  }
 
-  const genres = scope === "release" ? (editing ? draft : saved).genre : null;
+  const genres = scope === "release" ? activeValues.genre : null;
   const genreValue = genres?.value as GenreReference[] | undefined;
   const genreFields = fields.filter(({ key }) => key !== "genre");
   const scalarDescriptors = (items: ReleaseField[]) =>
@@ -1244,15 +1158,14 @@ function LibraryScopedMetadataEditorSession({
     ),
   ];
   function worksMovementSummary() {
-    const values = editing ? draft : saved;
     let populated = 0;
-    if (values.works?.state === "value") {
-      const works = values.works.value as MetadataWorkDraft[];
+    if (activeValues.works?.state === "value") {
+      const works = activeValues.works.value as MetadataWorkDraft[];
       if (works.some((work) => Boolean(work.name))) populated += 1;
       if (works.some((work) => Boolean(work.mbid))) populated += 1;
     }
-    if (values.movement?.state === "value") {
-      const movement = values.movement.value as MetadataMovementDraft;
+    if (activeValues.movement?.state === "value") {
+      const movement = activeValues.movement.value as MetadataMovementDraft;
       if (movement.name) populated += 1;
       if (movement.count) populated += 1;
       if (movement.number) populated += 1;
@@ -1277,13 +1190,15 @@ function LibraryScopedMetadataEditorSession({
           )
             ? ["movementname", "movementtotal", "movement"]
             : [],
-          worksContent: worksMovementFields.some(({ key }) => key === "works")
-            ? renderWorksMovementField("works")
+          structuredWorks: worksMovementFields.some(
+            ({ key }) => key === "works",
+          )
+            ? structuredField("works")
             : undefined,
-          movementContent: worksMovementFields.some(
+          structuredMovement: worksMovementFields.some(
             ({ key }) => key === "movement",
           )
-            ? renderWorksMovementField("movement")
+            ? structuredField("movement")
             : undefined,
         }
       : undefined;
@@ -1329,21 +1244,6 @@ function LibraryScopedMetadataEditorSession({
     nameRequired: text.contributorNameRequired,
   };
 
-  useEffect(() => {
-    if (!visible || !contributorFocus) return;
-    if (
-      focusViewById(
-        `${contributorControlPrefix}-${contributorFocus.uiKey}-${contributorFocus.field}`,
-      )
-    ) {
-      setContributorFocus(null);
-    }
-  }, [contributorControlPrefix, contributorFocus, visible]);
-
-  // Keep revisions and drafts route-scoped, but detach portaled pickers when
-  // this editor is not on the active surface.
-  if (!visible) return null;
-
   const providerLinkViews = providerLinks.map(
     ({ provider_code, provider_key }) => ({
       provider:
@@ -1355,127 +1255,96 @@ function LibraryScopedMetadataEditorSession({
       id: provider_key,
     }),
   );
-  const editorView: MetadataEditorViewProps = {
+  const editorView: MetadataEditorModel = {
     locale,
     labels: editorLabels,
     label: title,
-    editing,
     saving,
-    readOnly: false,
-    editOrSaveDisabled:
-      loading ||
-      !!readError ||
-      refreshConflict ||
-      (editing && !dirtyFields.size),
+    canBeginDraft,
+    canSaveDraft,
     hideActions: false,
-    editorRef,
-    actionsRef,
-    onEditOrSave: () => (editing ? void saveDraft() : beginEdit()),
-    onCancel: cancelEdit,
-    onKeyDown: (event) => {
-      if (event.key !== "Escape" || !editing || saving) return;
-      event.preventDefault();
-      event.stopPropagation();
-      cancelEdit();
-    },
+    beginDraft: beginEdit,
+    saveDraft,
+    discardDraft: cancelEdit,
+    cancelOnEscape: true,
     showForeignFieldsNotice: false,
     basics: {
       fields: scalarDescriptors(basicFields),
       genreKey: "genre",
       genreControl:
-        genres && genreValue ? (
-          <MetadataGenreSectionView
-            locale={locale}
-            owner="release"
-            value={genreValue}
-            state={genres.state}
-            editing={editing}
-            disabled={saving}
-            genreControl={
-              editing ? (
-                <ProviderCatalogGenreField
-                  locale={locale}
-                  owner="release"
-                  value={genreValue}
-                  onChange={(value) =>
-                    updateField("genre", {
-                      state: value.length ? "value" : "explicit_empty",
-                      value,
-                    })
-                  }
-                  disabled={saving}
-                />
-              ) : undefined
+        genres && genreValue
+          ? {
+              kind: "section",
+              model: {
+                owner: "release",
+                value: genreValue,
+                state: genres.state,
+                editing,
+                disabled: saving,
+                genreControl: editing
+                  ? {
+                      key: sessionIdentity,
+                      useModel() {
+                        const catalog = useProviderGenreCatalog(locale);
+                        const copy = genreMessages[locale];
+                        return {
+                          ...catalog,
+                          value: [...genreValue],
+                          onChange: (value) =>
+                            updateField("genre", {
+                              state: value.length ? "value" : "explicit_empty",
+                              value,
+                            }),
+                          editing,
+                          label: copy.label.release,
+                          copy,
+                          disabled: saving,
+                        };
+                      },
+                    }
+                  : undefined,
+                onClear: () =>
+                  updateField("genre", { state: "explicit_empty", value: [] }),
+                onInherit: () =>
+                  updateField("genre", { state: "absent", value: [] }),
+              },
             }
-            onClear={() =>
-              updateField("genre", { state: "explicit_empty", value: [] })
-            }
-            onInherit={() =>
-              updateField("genre", { state: "absent", value: [] })
-            }
-          />
-        ) : undefined,
+          : undefined,
     },
     providerGenreBaseline:
       scope === "release" ? (providerGenreBaseline ?? null) : undefined,
     providerLinks: scope !== "release" ? providerLinkViews : undefined,
     artistCredits: {
       label: text.groups.artistCredits,
-      content: (
-        <ArtistCreditRowsEditorView
-          locale={locale}
-          draft={editing ? artistCreditDraft : savedArtistCredit}
-          savedHasDesiredOverride={savedArtistCredit.hasDesiredOverride}
-          baseline={artistCreditBaseline}
-          effective={effectiveArtistCredit}
-          searchQuery={artistSearchQuery}
-          searchResults={artistCreditSearchResults}
-          searchLoading={artistSearch.isFetching}
-          searchError={artistSearchError}
-          editing={editing}
-          disabled={!editing || saving}
-          onDraftChange={updateArtistCreditDraft}
-          onSearchQueryChange={setArtistSearchQuery}
-          onRetrySearch={() => void artistSearch.refetch()}
-        />
-      ),
+      editor: {
+        draft: editing ? artistCreditDraft : savedArtistCredit,
+        savedHasDesiredOverride: savedArtistCredit.hasDesiredOverride,
+        baseline: artistCreditBaseline,
+        effective: effectiveArtistCredit,
+        searchQuery: artistSearchQuery,
+        searchResults: artistCreditSearchResults,
+        searchLoading: artistSearch.isFetching,
+        searchError: artistSearchError,
+        editing,
+        disabled: !editing || saving,
+        onDraftChange: updateArtistCreditDraft,
+        onSearchQueryChange: setArtistSearchQuery,
+        onRetrySearch: () => void artistSearch.refetch(),
+      },
     },
     roles: rolesViewWithEmpty,
     worksMovement: worksMovementView,
     sections,
     lyrics: [],
-    notices: (
-      <MetadataEditorNoticesView
-        locale={locale}
-        loading={loading}
-        saving={saving}
-        readError={readError}
-        saveError={saveError}
-        refreshConflict={refreshConflict}
-        onRetry={() => void loadMetadata()}
-      />
-    ),
+    notices: {
+      loading,
+      saving,
+      readError,
+      saveError,
+      refreshConflict,
+      onRetry: () => void loadMetadata(),
+    },
   };
 
-  if (children !== undefined && scope === "release") {
-    return (
-      <ReleaseMetadataEditorDataBinder
-        model={{
-          editor: editorView,
-          providerLinks: providerLinkViews,
-        }}
-      >
-        {children}
-      </ReleaseMetadataEditorDataBinder>
-    );
-  }
-  if (children !== undefined) {
-    return (
-      <LibraryPositionMetadataEditorDataBinder model={editorView}>
-        {children}
-      </LibraryPositionMetadataEditorDataBinder>
-    );
-  }
-
-  return <MetadataEditorView {...editorView} />;
+  return { editor: editorView, providerLinks: providerLinkViews };
 }

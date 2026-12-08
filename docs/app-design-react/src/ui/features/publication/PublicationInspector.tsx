@@ -1,41 +1,21 @@
-import { useState } from "react";
 import type { Locale } from "../../i18n/types";
-import { AggregatePublicationPreviewView } from "../library/AggregatePublicationPreviewView";
-import {
-  type PublicationPreviewDetailsState,
-  PublicationPreviewDetailsView,
-} from "../library/PublicationPreviewDetailsView";
 import {
   publicationFieldLabel as publicationInspectorFieldLabel,
   publicationGroupLabel as publicationInspectorGroupLabel,
   publicationMessage as publicationInspectorMessage,
 } from "./publicationMessages";
 
-export type MetadataChange = {
+type MetadataChange = {
   key: string;
   label: string;
   before: string[];
   after: string[];
 };
 
-export type MetadataChangeGroup = {
+type MetadataChangeGroup = {
   key: string;
   label: string;
   changes: MetadataChange[];
-};
-
-export type PublicationInspection = {
-  id: string;
-  position: string;
-  title: string;
-  context?: string;
-  action?: string;
-  reason?: string;
-  source?: string;
-  outputPath?: string;
-  container?: string;
-  groups: MetadataChangeGroup[];
-  details?: PublicationPreviewDetailsState;
 };
 
 function shownValue(values: string[], locale: Locale) {
@@ -228,101 +208,5 @@ export function PublicationMetadataChanges({
         </section>
       ))}
     </section>
-  );
-}
-
-function InspectorBody({
-  item,
-  locale,
-}: {
-  item: PublicationInspection;
-  locale: Locale;
-}) {
-  const willBeWritten = [item.outputPath, item.container]
-    .filter((value): value is string => Boolean(value))
-    .join(" · ");
-  return (
-    <>
-      <div className="mb-3 border-b border-[var(--line)] pb-2">
-        <p className="m-0 text-xs text-[var(--muted)]">
-          {publicationInspectorMessage(locale, "changedFields")}:{" "}
-          {item.groups.reduce((n, group) => n + group.changes.length, 0)}
-        </p>
-        {item.context && (
-          <p
-            className="mb-0 mt-1 truncate text-xs text-[var(--muted)]"
-            title={item.context}
-          >
-            {item.context}
-          </p>
-        )}
-        <p className="mb-1 mt-2 text-xs font-semibold">{item.action}</p>
-        <p className="m-0 break-words text-xs text-[var(--muted)]">
-          {item.reason ?? ""}
-        </p>
-        <dl className="mb-0 mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-1 text-xs">
-          <dt className="text-[var(--muted)]">
-            {publicationInspectorMessage(locale, "source")}
-          </dt>
-          <dd className="m-0 min-w-0 break-words">{item.source ?? ""}</dd>
-          {willBeWritten && (
-            <>
-              <dt className="text-[var(--muted)]">
-                {publicationInspectorMessage(locale, "willBeWritten")}
-              </dt>
-              <dd className="m-0 min-w-0 break-words">{willBeWritten}</dd>
-            </>
-          )}
-        </dl>
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-        {item.details ? (
-          <PublicationPreviewDetailsView
-            locale={locale}
-            state={item.details}
-            sourceGroupName={item.id}
-          />
-        ) : (
-          <PublicationMetadataChanges groups={item.groups} locale={locale} />
-        )}
-      </div>
-    </>
-  );
-}
-
-export function PublicationInspector({
-  items,
-  locale,
-}: {
-  items: PublicationInspection[];
-  locale: Locale;
-}) {
-  const [selectedID, setSelectedID] = useState(items[0]?.id ?? "");
-  const selected = items.find((item) => item.id === selectedID) ?? items[0];
-  if (!selected) return null;
-
-  return (
-    <AggregatePublicationPreviewView
-      locale={locale}
-      title={publicationInspectorMessage(locale, "inspect")}
-      positions={items.map((item) => ({
-        id: item.id,
-        label: `${item.position}. ${item.title}`,
-        status: {
-          kind: "label",
-          label: [item.context, item.action].filter(Boolean).join(" · "),
-        },
-        diagnostic: {
-          kind: "text",
-          text: `${publicationInspectorMessage(locale, "changedFields")}: ${item.groups.reduce((count, group) => count + group.changes.length, 0)}`,
-        },
-      }))}
-      selectedPositionId={selected.id}
-      onSelectPosition={setSelectedID}
-      inspector={{
-        kind: "summary",
-        content: <InspectorBody locale={locale} item={selected} />,
-      }}
-    />
   );
 }

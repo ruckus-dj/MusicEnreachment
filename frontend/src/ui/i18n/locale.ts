@@ -1,7 +1,6 @@
 import type { LanguagePreference, Locale } from "./types";
 
-export type { LanguagePreference, Locale } from "./types";
-export { supportedLocales } from "./types";
+export type { Locale } from "./types";
 
 function localeFromLanguageTag(language: string): Locale | undefined {
   const normalized = language.trim().replaceAll("_", "-").toLowerCase();

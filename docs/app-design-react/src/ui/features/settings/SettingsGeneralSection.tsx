@@ -199,9 +199,9 @@ const sectionStyles = {
 
 export type SettingsGeneralLocale = "en" | "ru";
 
-export type SettingsGeneralFormat = "source" | "mka" | "m4a";
+type SettingsGeneralFormat = "source" | "mka" | "m4a";
 
-export type SettingsGeneralFailureSetting =
+type SettingsGeneralFailureSetting =
   | "publicationFormat"
   | "sha256"
   | "logLevel";

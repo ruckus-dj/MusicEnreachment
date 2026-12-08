@@ -5,7 +5,7 @@
  * ancestors stay available through the full path on the control. Paths are
  * parsed by their own separators, so a POSIX and a Windows path both work.
  */
-export type MatchingSourcePathParts = {
+type MatchingSourcePathParts = {
 	/** Final path segment, the file name. */
 	fileName: string;
 	/** At most the nearest parents, ordered from the oldest shown to nearest. */
@@ -14,7 +14,7 @@ export type MatchingSourcePathParts = {
 	truncated: boolean;
 };
 
-export const matchingSourcePathParentLimit = 2;
+const matchingSourcePathParentLimit = 2;
 
 export function readMatchingSourcePath(
 	path: string | null | undefined,

@@ -32,17 +32,9 @@ export const sourcesMessages = createNamespace({
     fingerprintFailed:
       "Could not calculate this file’s audio fingerprint. Retry this step.",
     copyPathUnavailable: "Source path unavailable",
-    cleanupSelectionStale:
-      "The selected copies are no longer all eligible. Refresh the selection and choose again.",
     cleanupCopyFailed: "The temporary copy could not be cleaned up.",
     cleanupBatchFailed: "One or more temporary copies could not be cleaned up.",
     rootRemoved: "Source removed from the prototype inventory.",
-    rootActive:
-      "Removal blocked: this source has queued or running processing. Wait for it to finish, then try again.",
-    pathScanActive:
-      "The folder cannot be changed while this source is being scanned.",
-    rootChanged:
-      "Confirmation is out of date because this source inventory changed. Review the current source and try again.",
     backToSources: "Back to sources",
     sourceNotFound: "Source not found",
     lastSuccessfulScan: "Last successful scan",
@@ -82,18 +74,10 @@ export const sourcesMessages = createNamespace({
     fingerprintFailed:
       "Не удалось рассчитать аудиоотпечаток файла. Повторите этот шаг.",
     copyPathUnavailable: "Путь в источнике недоступен",
-    cleanupSelectionStale:
-      "Выбранные копии больше не все доступны для очистки. Обновите подборку и выберите заново.",
     cleanupCopyFailed: "Не удалось очистить временную копию.",
     cleanupBatchFailed:
       "Не удалось очистить одну или несколько временных копий.",
     rootRemoved: "Источник удалён из инвентаря макета.",
-    rootActive:
-      "Удаление заблокировано: для этого источника есть записи в очереди или выполняется обработка. Дождитесь завершения и повторите попытку.",
-    pathScanActive:
-      "Каталог нельзя изменить, пока выполняется сканирование источника.",
-    rootChanged:
-      "Подтверждение устарело: инвентарь источника изменился. Проверьте текущее состояние и повторите попытку.",
     backToSources: "К списку источников",
     sourceNotFound: "Источник не найден",
     lastSuccessfulScan: "Последнее успешное сканирование",

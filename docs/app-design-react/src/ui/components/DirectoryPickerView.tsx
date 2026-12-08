@@ -25,17 +25,13 @@ export type DirectoryPage = {
   nextOffset?: number;
 };
 
+type DirectoryBrowseFailure = "notFound" | "unreadable";
+
 export type BrowseDirectory = (
   path: string,
   offset: number,
   signal: AbortSignal,
-) => Promise<DirectoryPage>;
-
-export class DirectoryBrowseError extends Error {
-  constructor(readonly kind: "notFound" | "unreadable") {
-    super(kind);
-  }
-}
+) => Promise<DirectoryPage | { failure: DirectoryBrowseFailure }>;
 
 function isWindowsPath(path: string) {
   return (
@@ -95,7 +91,7 @@ export function DirectoryPickerView({
   const [editingPath, setEditingPath] = useState(false);
   const [listing, setListing] = useState<DirectoryPage>();
   const [directories, setDirectories] = useState<string[]>([]);
-  const [error, setError] = useState<DirectoryBrowseError["kind"] | "error">();
+  const [error, setError] = useState<DirectoryBrowseFailure | "error">();
   const [loading, setLoading] = useState(false);
   const copy = directoryPickerMessages[locale];
   const revision = useRef(0);
@@ -131,10 +127,15 @@ export function DirectoryPickerView({
       }
       let offset = startOffset;
       let responsePath = append ? target : undefined;
+      let failure: DirectoryBrowseFailure | "error" | undefined;
       try {
         while (true) {
           const page = await browse(target, offset, requestController.signal);
           if (revision.current !== id) return;
+          if ("failure" in page) {
+            failure = page.failure;
+            break;
+          }
           if (page.offset !== offset)
             throw new Error("Unexpected directory offset");
           if (responsePath && page.currentPath !== responsePath) {
@@ -158,20 +159,19 @@ export function DirectoryPickerView({
           }
           offset = nextOffset;
         }
-      } catch (reason) {
-        if (revision.current === id) {
-          const resume = append || offset !== startOffset;
-          retryRequest.current = {
-            path: resume ? (responsePath ?? target) : target,
-            offset,
-            append: resume,
-          };
-          setError(
-            reason instanceof DirectoryBrowseError ? reason.kind : "error",
-          );
-        }
+      } catch {
+        failure = "error";
       } finally {
         if (revision.current === id) {
+          if (failure) {
+            const resume = append || offset !== startOffset;
+            retryRequest.current = {
+              path: resume ? (responsePath ?? target) : target,
+              offset,
+              append: resume,
+            };
+            setError(failure);
+          }
           controller.current = undefined;
           setLoading(false);
         }

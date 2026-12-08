@@ -74,10 +74,6 @@ func TestPrepareFirstCoverReportsPendingPrimaryArtwork(t *testing.T) {
 	if !errors.Is(err, ErrPublicationArtwork) || !errors.Is(err, ErrProviderArtworkPending) {
 		t.Fatalf("error = %v, want pending artwork classification", err)
 	}
-	status := PublicationArtworkStatusFromError(err)
-	if status.State != LibraryPublicationArtworkStatePending || !status.Retryable {
-		t.Fatalf("status = %#v, want retryable pending", status)
-	}
 }
 
 func TestPrepareFirstCoverSkipsCurrentAndActiveAttempt(t *testing.T) {
@@ -392,27 +388,5 @@ func TestManualCoverPreparationUsesInteractiveArtworkBudget(t *testing.T) {
 	}
 	if artwork.automaticCalls != 0 || artwork.calls != 1 {
 		t.Fatalf("automatic/interactive artwork calls = %d/%d, want 0/1", artwork.automaticCalls, artwork.calls)
-	}
-}
-
-func TestPublicationArtworkStatusContract(t *testing.T) {
-	tests := []struct {
-		name      string
-		err       error
-		state     string
-		retryable bool
-	}{
-		{name: "ready", err: nil, state: LibraryPublicationArtworkStateReady},
-		{name: "pending", err: errors.Join(ErrPublicationArtwork, ErrProviderArtworkPending), state: LibraryPublicationArtworkStatePending, retryable: true},
-		{name: "unavailable", err: ErrPublicationArtwork, state: LibraryPublicationArtworkStateUnavailable, retryable: true},
-		{name: "failure", err: errors.New("boom"), state: LibraryPublicationArtworkStateUnavailable, retryable: true},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			status := PublicationArtworkStatusFromError(test.err)
-			if status.State != test.state || status.Retryable != test.retryable {
-				t.Fatalf("status = %#v, want state=%s retryable=%t", status, test.state, test.retryable)
-			}
-		})
 	}
 }

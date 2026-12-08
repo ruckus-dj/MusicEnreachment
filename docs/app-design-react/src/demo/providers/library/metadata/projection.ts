@@ -1,5 +1,5 @@
-import { metadataMessage } from "../../../../ui/features/library/metadata/metadataFieldMessages";
 import type { Locale } from "../../../../ui/i18n/types";
+import { metadataMessage } from "./metadataFieldMessages";
 import {
   fieldByKey,
   type MetadataScope,
@@ -14,14 +14,14 @@ export interface MetadataGenre {
   name?: string;
 }
 
-export interface MetadataIssue {
+interface MetadataIssue {
   key: string;
   message: string;
   code?: MetadataIssueCode;
   values?: Record<string, string>;
 }
 
-export type MetadataIssueCode =
+type MetadataIssueCode =
   | "projectionUnknown"
   | "projectionScope"
   | "projectionList"
@@ -247,10 +247,6 @@ export function projectMetadataValues(
     tags[field.tag] = entries.some(Boolean) ? [...entries] : [];
   }
   return { tags, issues };
-}
-
-export function metadataKeyToTag(key: string): string | undefined {
-  return fieldByKey(key)?.tag;
 }
 
 export function metadataTagKeys(values: MetadataValues): string[] {

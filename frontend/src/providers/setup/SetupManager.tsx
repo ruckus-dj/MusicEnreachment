@@ -1,10 +1,4 @@
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   checkSetupPaths,
   completeSetup,
@@ -17,36 +11,27 @@ import type {
   UpdateMusicBrainzBodyMode,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import { useHashObservation } from "../../app/navigation/hashLocation";
-import { pushHashState, replaceHashState } from "../../ui/app/hashLocation";
-import {
-  MeloTroveSetupBinder,
-  MeloTroveSetupContent,
-} from "../../ui/app/MeloTroveProvider";
-import { SetupScreenView } from "../../ui/features/setup/SetupScreenView";
+import type { SetupLiveViewProps } from "../../ui/features/setup/SetupScreenView";
 import {
   type SetupFeedback,
   setupFeedback,
-  setupFeedbackText,
   setupHttpError,
   setupMessage,
-  setupMessages,
 } from "../../ui/features/setup/setupMessages";
-import {
-  isSetupHash,
-  setupStepHref,
-  setupStepIndex,
-  setupSteps,
-} from "../../ui/features/setup/setupStepRoute";
+import { setupSteps } from "../../ui/features/setup/setupStepRoute";
+import type {
+  SetupLiveCommandContext,
+  SetupLiveOutcome,
+} from "../../ui/features/setup/setupWorkflow";
 import { browseServerDirectory } from "../components/DirectoryPicker";
 import {
   type SetupMetadataAction,
-  SetupMetadataBinder,
   type SetupMetadataDraft,
   type SetupMusicBrainzFailure,
+  useSetupMetadataModel,
 } from "./SetupMetadata";
-import { SetupSummaryBinder } from "./SetupSummary";
-import { SetupToolsBinder } from "./SetupTools";
+import { useSetupSummaryModel } from "./SetupSummary";
+import { useSetupToolsModel } from "./SetupTools";
 import {
   clearSetupDraft,
   readSetupDraft,
@@ -62,39 +47,18 @@ import {
 import { useSetupGenreCatalogProvider } from "./useSetupGenreCatalogProvider";
 
 const stepKey = "melotrove.setup.step";
-function earliest(state: SetupStateBody) {
-  const s = state.settings;
-  if (!s.tools_directory) return 0;
-  if (!s.active_ffmpeg_installation_id || !s.active_fpcalc_installation_id)
-    return 1;
-  if (
-    !s.output_directory ||
-    !knownFormat(s.publication_format) ||
-    !s.musicbrainz_verified_at
-  )
-    return 2;
-  if (!state.genre_catalog.ready || !state.musicbrainz_configuration_identity)
-    return 2;
-  return 3;
-}
 function storedStep() {
   try {
-    const stored = window.localStorage.getItem(stepKey);
+    const stored = localStorage.getItem(stepKey);
     const step = (setupSteps as readonly string[]).indexOf(stored ?? "");
     return step >= 0 ? step : undefined;
   } catch {
     return undefined;
   }
 }
-function fallbackStep(state: SetupStateBody) {
-  const readyStep = earliest(state);
-  // Verified MusicBrainz plus saved output does not prove that the later
-  // LRCLIB write succeeded. Without a hint, revisit Publication.
-  return Math.min(storedStep() ?? Math.min(readyStep, 2), readyStep);
-}
 function rememberStep(step: number) {
   try {
-    window.localStorage.setItem(stepKey, setupSteps[step]);
+    localStorage.setItem(stepKey, setupSteps[step]);
   } catch {
     // The current step is still available for this page session.
   }
@@ -174,32 +138,6 @@ function hasPendingPublicationDraft(
     removeSources !== state.settings.publication_remove_sources
   );
 }
-/**
- * Resolves a step request against saved readiness and unsaved form drafts.
- * A direct Summary URL works only when the server proof and any applicable
- * drafts are settled; otherwise it canonicalises to Publication.
- */
-function routeTarget(
-  state: SetupStateBody,
-  requested: number | undefined,
-  draft: SetupDraft,
-  providerDirty: boolean,
-) {
-  const readyStep = earliest(state);
-  const candidate = requested ?? fallbackStep(state);
-  const summaryBlocked =
-    providerDirty ||
-    hasPendingMetadataDraft(state, draft) ||
-    hasPendingPublicationDraft(state, draft);
-  const bounded =
-    candidate === 3 && summaryBlocked ? Math.min(readyStep, 2) : candidate;
-  return Math.max(0, Math.min(bounded, readyStep));
-}
-function currentSetupHashStep() {
-  if (typeof window === "undefined") return undefined;
-  const hash = window.location.hash;
-  return isSetupHash(hash) ? setupStepIndex(hash) : undefined;
-}
 function knownFormat(
   value: string,
 ): SaveRuntimeBodyPublicationFormat | undefined {
@@ -207,20 +145,28 @@ function knownFormat(
     ? value
     : undefined;
 }
+function toolsInstalled({ settings }: SetupStateBody) {
+  return Boolean(
+    settings.active_ffmpeg_installation_id &&
+      settings.active_fpcalc_installation_id,
+  );
+}
 
-export function SetupManager({
-  onCompleted,
-  initialState,
-  children,
-}: {
+type SetupManagerProps = {
   onCompleted: () => void;
   initialState: SetupStateBody;
-  children?: ReactNode;
-}) {
+};
+
+export function useProductionSetupModel({
+  onCompleted,
+  initialState,
+}: SetupManagerProps): SetupLiveViewProps {
   const { locale } = useI18n();
-  const messages = setupMessages[locale];
-  const observation = useHashObservation();
-  const hash = observation.hash;
+  const [persistedStep, setPersistedStep] = useState(storedStep);
+  const onPersistStep = useCallback((step: number) => {
+    setPersistedStep(step);
+    rememberStep(step);
+  }, []);
   const [restoredDraft] = useState(() => readSetupDraft());
   const draftRef = useRef<SetupDraft>(
     restoredDraft ?? { version: setupDraftVersion },
@@ -233,21 +179,13 @@ export function SetupManager({
     if (!state.completed || notifiedCompletion.current) return;
     notifiedCompletion.current = true;
     try {
-      window.localStorage.removeItem(stepKey);
+      localStorage.removeItem(stepKey);
     } catch {
       // Setup completed on the server even if storage is unavailable.
     }
     clearSetupDraft();
     onCompleted();
   }, [onCompleted, state.completed]);
-  const [step, setStep] = useState(() =>
-    routeTarget(
-      initialState,
-      isSetupHash(hash) ? setupStepIndex(hash) : undefined,
-      draftRef.current,
-      false,
-    ),
-  );
   const [toolsDirectory, setToolsDirectory] = useState(
     () =>
       setupDraftValue(
@@ -291,30 +229,19 @@ export function SetupManager({
   >(() => restoredDraft?.tools ?? {});
   const [pending, setPending] = useState(false);
   const [toolsBlocked, setToolsBlocked] = useState(false);
-  const [error, setError] = useState<SetupFeedback | null>(null);
-  const catalogError = useRef<SetupFeedback | null>(null);
-  const [notice, setNotice] = useState<SetupFeedback | null>(null);
-  const [summaryRefreshToken, setSummaryRefreshToken] = useState(0);
+  const [catalogError, setCatalogError] = useState<SetupFeedback>();
+  const [catalogObserved, setCatalogObserved] = useState(false);
   const actionInFlight = useRef(false);
   const metadataAction = useRef<SetupMetadataAction | null>(null);
   const [metadataBusy, setMetadataBusy] = useState(false);
   const [providerDirty, setProviderDirty] = useState(false);
-  const summaryIdentity = useRef<string | undefined>(
-    initialState.genre_catalog.ready
-      ? initialState.musicbrainz_configuration_identity
-      : undefined,
-  );
   const stateRef = useRef(state);
   stateRef.current = state;
   const refreshSequence = useRef(0);
   const appliedRefresh = useRef(0);
-  const stepRef = useRef(step);
-  stepRef.current = step;
-  const providerDirtyRef = useRef(providerDirty);
-  providerDirtyRef.current =
-    providerDirty ||
-    (verificationFailure?.mode === setupMode(state.settings.musicbrainz_mode) &&
-      verificationFailure.baseURL === state.settings.musicbrainz_base_url);
+  const providerFailed =
+    verificationFailure?.mode === setupMode(state.settings.musicbrainz_mode) &&
+    verificationFailure.baseURL === state.settings.musicbrainz_base_url;
   function updateDraft(mutate: (draft: SetupDraft) => SetupDraft) {
     const next = mutate(draftRef.current);
     draftRef.current = next;
@@ -427,228 +354,201 @@ export function SetupManager({
   const updateToolsBlocked = useCallback((blocked: boolean) => {
     setToolsBlocked(blocked);
   }, []);
-  function navigate(
-    next: number,
-    identity?: string,
-    options?: { from?: number; replace?: boolean },
-  ) {
-    if (options?.from !== undefined) {
-      const hashStep = currentSetupHashStep();
-      if (
-        stepRef.current !== options.from ||
-        (hashStep !== undefined && hashStep !== options.from)
-      )
-        return false;
-    }
-    const target = Math.max(0, Math.min(next, setupSteps.length - 1));
-    setError(null);
-    setNotice(null);
-    if (target === 3)
-      summaryIdentity.current =
-        identity ?? stateRef.current.musicbrainz_configuration_identity;
-    setStep(target);
-    stepRef.current = target;
-    rememberStep(target);
-    const href = setupStepHref(target);
-    if (
-      typeof window !== "undefined" &&
-      isSetupHash(window.location.hash) &&
-      window.location.hash !== href
-    ) {
-      if (options?.replace) replaceHashState(href);
-      else pushHashState(href);
-    }
-    return true;
-  }
-  function stillOnStep(step: number) {
-    const hashStep = currentSetupHashStep();
-    return (
-      stepRef.current === step && (hashStep === undefined || hashStep === step)
-    );
-  }
-  // Adopt Back/Forward or a copied Setup URL. Server refreshes do not re-run
-  // this effect, so an in-progress Summary proof keeps its existing handling.
-  useEffect(() => {
-    const currentHash = observation.hash;
-    if (!isSetupHash(currentHash)) return;
-    const target = routeTarget(
-      stateRef.current,
-      setupStepIndex(currentHash),
-      draftRef.current,
-      providerDirtyRef.current,
-    );
-    if (target === 3 && stepRef.current !== 3) {
-      summaryIdentity.current =
-        stateRef.current.musicbrainz_configuration_identity;
-    }
-    setStep(target);
-    stepRef.current = target;
-    rememberStep(target);
-    const canonical = setupStepHref(target);
-    if (currentHash !== canonical) replaceHashState(canonical);
-  }, [observation]);
   const refresh = useCallback(
     async (shouldApply: () => boolean = () => true) => {
       const sequence = ++refreshSequence.current;
       const response = await getSetupState({ cache: "no-store" });
       if (sequence < appliedRefresh.current) return stateRef.current;
       if (response.status !== 200) throw setupHttpError(response);
+      // An older read can settle after a successful completion request.
+      const current =
+        stateRef.current.completed && !response.data.completed
+          ? { ...response.data, completed: true }
+          : response.data;
       if (shouldApply()) {
         appliedRefresh.current = sequence;
-        stateRef.current = response.data;
-        setState(response.data);
+        stateRef.current = current;
+        setState(current);
       }
-      return response.data;
+      return current;
     },
     [],
   );
   const reportCatalogError = useCallback((reason: unknown) => {
-    const feedback = setupFeedback(reason, "unknownError");
-    catalogError.current = feedback;
-    setError(feedback);
+    setCatalogError(setupFeedback(reason, "unknownError"));
   }, []);
   const clearCatalogError = useCallback(() => {
-    const feedback = catalogError.current;
-    catalogError.current = null;
-    if (feedback)
-      setError((current) => (current === feedback ? null : current));
+    setCatalogError(undefined);
   }, []);
   const verifiedIdentity = useCallback(
     () => metadataAction.current?.verifiedIdentity(),
     [],
   );
+  // The Publication outlet acquires the observer. Keep the admitted operation
+  // ID in the adapter so remounting can resume it without a second POST.
   const genreCatalog = useSetupGenreCatalogProvider({
     state,
-    enabled: step === 2,
+    enabled: catalogObserved,
     verifiedIdentity,
     refresh,
     onError: reportCatalogError,
     onClearError: clearCatalogError,
   });
-  async function advance() {
+  const catalogLoading = genreCatalog.state === "loading";
+  const platformBlocked =
+    !state.platform.supported || state.platform.diagnostic;
+  async function runCommand(
+    { isCurrent }: SetupLiveCommandContext,
+    action: () => Promise<SetupLiveOutcome>,
+  ): Promise<SetupLiveOutcome> {
     if (
+      !isCurrent() ||
+      platformBlocked ||
+      stateRef.current.completed ||
       actionInFlight.current ||
-      (step === 2 &&
-        (!metadataAction.current || metadataAction.current.isBusy()))
+      metadataAction.current?.isBusy()
     )
-      return;
+      return { kind: "ignored" };
     actionInFlight.current = true;
     setPending(true);
-    setError(null);
-    setNotice(null);
-    const from = step;
+    clearCatalogError();
     try {
-      if (step === 0) {
-        if (!toolsDirectory) throw setupMessage("toolsDirectoryRequired");
-        const saved = await saveSetupRuntime({
-          tools_directory: toolsDirectory,
-        });
-        if (saved.status !== 204) throw setupHttpError(saved);
-        const fresh = await refresh(() => stillOnStep(from));
-        if (!stillOnStep(from)) return;
-        setToolsDirectory(fresh.settings.tools_directory);
-      }
-      if (step === 1) {
-        const fresh = await refresh(() => stillOnStep(from));
-        if (!stillOnStep(from)) return;
-        if (
-          !fresh.settings.active_ffmpeg_installation_id ||
-          !fresh.settings.active_fpcalc_installation_id
-        )
-          throw setupMessage("activateTools");
-      }
-      if (step === 2) {
-        if (!outputDirectory) throw setupMessage("outputDirectoryRequired");
-        if (!format) throw setupMessage("chooseFormat");
-        const expectedIdentity = state.musicbrainz_configuration_identity;
-        if (providerDirty || !state.genre_catalog.ready || !expectedIdentity)
-          throw setupMessage("genreCatalogRequired");
-        const checked = await checkSetupPaths({
-          tools_directory: state.settings.tools_directory,
-          output_directory: outputDirectory,
-        });
-        if (checked.status !== 200) throw setupHttpError(checked);
-        if (!stillOnStep(from)) return;
-        const autoCompleteAlbumsDraft = setupDraftValue(
-          draftRef.current.publication?.autoCompleteAlbums,
-          stateRef.current.settings.publication_auto_complete_albums,
-        );
-        const saved = await saveSetupRuntime({
-          output_directory: outputDirectory,
-          publication_format: format,
-          ...(autoCompleteAlbumsDraft !== undefined
-            ? { publication_auto_complete_albums: autoCompleteAlbumsDraft }
-            : {}),
-          publication_remove_sources: removeSources,
-        });
-        if (saved.status !== 204) throw setupHttpError(saved);
-        if (!stillOnStep(from)) return;
-        const fresh = await refresh(() => stillOnStep(from));
-        if (!stillOnStep(from)) return;
-        setOutputDirectory(fresh.settings.output_directory);
-        const action = metadataAction.current;
-        if (!stillOnStep(from) || !action || !(await action.continue())) return;
-        if (!stillOnStep(from)) return;
-        const live = await refresh(() => stillOnStep(from));
-        if (!stillOnStep(from)) return;
-        if (
-          !live.genre_catalog.ready ||
-          !live.musicbrainz_configuration_identity
-        )
-          throw setupMessage("genreCatalogRequired");
-        if (live.musicbrainz_configuration_identity !== expectedIdentity)
-          throw setupMessage("genreCatalogOutdated");
-        navigate(3, live.musicbrainz_configuration_identity, { from });
-        return;
-      }
-      if (step === 3) {
-        const expectedIdentity = summaryIdentity.current;
-        const fresh = await refresh(() => stillOnStep(from));
-        if (!stillOnStep(from)) return;
-        if (fresh.completed) return;
-        if (
-          !expectedIdentity ||
-          !fresh.genre_catalog.ready ||
-          fresh.musicbrainz_configuration_identity !== expectedIdentity
-        ) {
-          navigate(2, undefined, { from, replace: true });
-          throw setupMessage("genreCatalogOutdated");
-        }
-        if (!fresh.configuration_health.healthy) {
-          const problems = fresh.configuration_health.problems;
-          if (problems?.length) throw new Error(problems.join(", "));
-          throw setupMessage("setupNotReady");
-        }
-        try {
-          const completed = await completeSetup({
-            configuration_identity: expectedIdentity,
-          });
-          if (completed.status !== 204) throw setupHttpError(completed);
-          if (stillOnStep(from)) setState({ ...fresh, completed: true });
-        } catch (reason) {
-          // Another tab or an ambiguous POST may already have finished Setup.
-          if (!stillOnStep(from)) return;
-          const current = await refresh(() => stillOnStep(from)).catch(
-            () => undefined,
-          );
-          if (!current?.completed) throw reason;
-        }
-        return;
-      }
-      navigate(from + 1, undefined, { from });
+      return await action();
     } catch (reason) {
-      setError(setupFeedback(reason, "unknownError"));
+      return isCurrent()
+        ? { kind: "rejected", feedback: setupFeedback(reason, "unknownError") }
+        : { kind: "ignored" };
     } finally {
       actionInFlight.current = false;
       setPending(false);
     }
   }
-  const stepHelp = [
-    messages.toolsDirectoryHelp,
-    messages.toolsHelp,
-    `${messages.publicationHelp} ${messages.metadataHelp}`,
-    messages.summaryHelp,
-  ][step];
+  function saveToolsDirectory(context: SetupLiveCommandContext) {
+    return runCommand(context, async () => {
+      if (!toolsDirectory) throw setupMessage("toolsDirectoryRequired");
+      const saved = await saveSetupRuntime({ tools_directory: toolsDirectory });
+      if (saved.status !== 204) throw setupHttpError(saved);
+      const fresh = await refresh(context.isCurrent);
+      if (!context.isCurrent()) return { kind: "ignored" };
+      setToolsDirectory(fresh.settings.tools_directory);
+      return { kind: "accepted" };
+    });
+  }
+  function verifyTools(context: SetupLiveCommandContext) {
+    return runCommand(context, async () => {
+      if (toolsBlocked) return { kind: "ignored" };
+      const fresh = await refresh(context.isCurrent);
+      if (!context.isCurrent()) return { kind: "ignored" };
+      if (!toolsInstalled(fresh)) throw setupMessage("activateTools");
+      return { kind: "accepted" };
+    });
+  }
+  function savePublication(context: SetupLiveCommandContext) {
+    return runCommand(context, async () => {
+      if (!metadataAction.current) return { kind: "ignored" };
+      if (!outputDirectory) throw setupMessage("outputDirectoryRequired");
+      if (!format) throw setupMessage("chooseFormat");
+      const expectedIdentity = state.musicbrainz_configuration_identity;
+      if (
+        providerDirty ||
+        catalogLoading ||
+        !state.genre_catalog.ready ||
+        !expectedIdentity
+      )
+        throw setupMessage("genreCatalogRequired");
+      const checked = await checkSetupPaths({
+        tools_directory: state.settings.tools_directory,
+        output_directory: outputDirectory,
+      });
+      if (checked.status !== 200) throw setupHttpError(checked);
+      if (!context.isCurrent()) return { kind: "ignored" };
+      const autoCompleteAlbumsDraft = setupDraftValue(
+        draftRef.current.publication?.autoCompleteAlbums,
+        stateRef.current.settings.publication_auto_complete_albums,
+      );
+      const saved = await saveSetupRuntime({
+        output_directory: outputDirectory,
+        publication_format: format,
+        ...(autoCompleteAlbumsDraft !== undefined
+          ? { publication_auto_complete_albums: autoCompleteAlbumsDraft }
+          : {}),
+        publication_remove_sources: removeSources,
+      });
+      if (saved.status !== 204) throw setupHttpError(saved);
+      if (!context.isCurrent()) return { kind: "ignored" };
+      const fresh = await refresh(context.isCurrent);
+      if (!context.isCurrent()) return { kind: "ignored" };
+      setOutputDirectory(fresh.settings.output_directory);
+      const action = metadataAction.current;
+      if (!action || !(await action.continue()) || !context.isCurrent())
+        return { kind: "ignored" };
+      const live = await refresh(context.isCurrent);
+      if (!context.isCurrent()) return { kind: "ignored" };
+      if (!live.genre_catalog.ready || !live.musicbrainz_configuration_identity)
+        throw setupMessage("genreCatalogRequired");
+      if (live.musicbrainz_configuration_identity !== expectedIdentity)
+        throw setupMessage("genreCatalogOutdated");
+      return {
+        kind: "accepted",
+        configurationIdentity: live.musicbrainz_configuration_identity,
+      };
+    });
+  }
+  async function readSummary({
+    isCurrent,
+    summaryIdentity,
+  }: SetupLiveCommandContext) {
+    const fresh = await refresh(isCurrent);
+    if (!isCurrent()) return { kind: "ignored" } as const;
+    if (fresh.completed) return { kind: "completed" } as const;
+    if (
+      !summaryIdentity ||
+      !fresh.genre_catalog.ready ||
+      fresh.musicbrainz_configuration_identity !== summaryIdentity
+    ) {
+      return {
+        kind: "catalog-outdated",
+        feedback: setupMessage("genreCatalogOutdated"),
+      } as const;
+    }
+    return { kind: "ready", fresh, summaryIdentity } as const;
+  }
+  function finish(context: SetupLiveCommandContext) {
+    return runCommand(context, async () => {
+      const summary = await readSummary(context);
+      if (summary.kind !== "ready") return summary;
+      if (!context.isCurrent()) return { kind: "ignored" };
+      const { fresh, summaryIdentity } = summary;
+      if (!fresh.platform.supported || fresh.platform.diagnostic)
+        throw setupMessage("setupNotReady");
+      if (!fresh.configuration_health.healthy) {
+        const problems = fresh.configuration_health.problems;
+        if (problems?.length) throw new Error(problems.join(", "));
+        throw setupMessage("setupNotReady");
+      }
+      try {
+        const completed = await completeSetup({
+          configuration_identity: summaryIdentity,
+        });
+        if (completed.status !== 204) throw setupHttpError(completed);
+        // This is a server fact, even if the wizard has since changed steps.
+        const completedState = { ...stateRef.current, completed: true };
+        stateRef.current = completedState;
+        setState(completedState);
+      } catch (reason) {
+        // Another client or an ambiguous POST may already have finished Setup.
+        const current = await refresh().catch(() => undefined);
+        if (!current?.completed) throw reason;
+      }
+      return { kind: "completed" };
+    });
+  }
+  function recheck(context: SetupLiveCommandContext) {
+    return runCommand(context, async () => {
+      const summary = await readSummary(context);
+      return summary.kind === "ready" ? { kind: "checked" } : summary;
+    });
+  }
   const storedProvider = draftRef.current.metadata?.provider;
   const providerDraft =
     storedProvider && providerDraftMatches(storedProvider, state)
@@ -667,65 +567,71 @@ export function SetupManager({
     providerDirty ||
     !state.settings.musicbrainz_verified_at ||
     !state.musicbrainz_configuration_identity;
-  const catalogViewState =
-    genreCatalog.state === "loading"
-      ? "loading"
-      : catalogRequiresVerification
-        ? "idle"
-        : genreCatalog.state;
-  const model = (
-    <SetupScreenView
-      locale={locale}
-      wizard={{
-        step,
-        help: stepHelp,
-        error: error ? setupFeedbackText(error, locale) : undefined,
-        notice: notice ? setupFeedbackText(notice, locale) : undefined,
-        pending,
-        onBack: () => {
-          if (pending || (step === 2 && metadataAction.current?.isBusy()))
-            return;
-          navigate(step - 1);
+  return {
+    locale,
+    liveWorkflow: {
+      persistedStep,
+      onPersistStep,
+      configurationIdentity:
+        state.musicbrainz_configuration_identity || undefined,
+      catalogError,
+      readiness: {
+        toolsDirectorySaved: Boolean(state.settings.tools_directory),
+        toolsInstalled: toolsInstalled(state),
+        publicationSaved: Boolean(
+          state.settings.output_directory &&
+            knownFormat(state.settings.publication_format) &&
+            state.settings.musicbrainz_verified_at &&
+            state.genre_catalog.ready &&
+            state.musicbrainz_configuration_identity,
+        ),
+        publicationDirty:
+          providerDirty ||
+          providerFailed ||
+          hasPendingMetadataDraft(state, draftRef.current) ||
+          hasPendingPublicationDraft(state, draftRef.current),
+        platformBlocked,
+        toolsBlocked,
+        metadataBusy,
+        catalogReady:
+          !catalogRequiresVerification &&
+          !catalogLoading &&
+          state.genre_catalog.ready,
+        commandPending: pending,
+      },
+      saveToolsDirectory,
+      verifyTools,
+      savePublication,
+      finish,
+      recheck,
+    },
+    platform: {
+      locale,
+      goos: state.platform.goos,
+      goarch: state.platform.goarch,
+      supported: state.platform.supported,
+      reason: state.platform.reason,
+    },
+    directories: {
+      kind: "tools",
+      selected:
+        toolsDirectory !== "" &&
+        toolsDirectory === state.settings.tools_directory,
+      fields: [
+        {
+          kind: "tools",
+          value: toolsDirectory,
+          onSelect: selectToolsDirectory,
         },
-        onNext: () => {
-          void advance();
-        },
-        nextDisabled:
-          !state.platform.supported ||
-          state.platform.diagnostic ||
-          pending ||
-          metadataBusy ||
-          (step === 1 && toolsBlocked) ||
-          (step === 2 && (providerDirty || catalogViewState !== "ready")) ||
-          (step === 3 && catalogViewState !== "ready"),
-        backDisabled: pending || metadataBusy,
-      }}
-      platform={{
-        locale,
-        goos: state.platform.goos,
-        goarch: state.platform.goarch,
-        supported: state.platform.supported,
-        reason: state.platform.reason,
-      }}
-      directories={{
-        kind: "tools",
-        selected:
-          toolsDirectory !== "" &&
-          toolsDirectory === state.settings.tools_directory,
-        fields: [
-          {
-            kind: "tools",
-            value: toolsDirectory,
-            onSelect: selectToolsDirectory,
-          },
-        ],
-        locale,
-        browse: browseServerDirectory,
-        disabled: pending,
-      }}
-      tools={{
-        Component: SetupToolsBinder,
-        props: {
+      ],
+      locale,
+      browse: browseServerDirectory,
+      disabled: pending,
+    },
+    tools: {
+      useModel() {
+        return useSetupToolsModel({
+          toolsDirectory: state.settings.tools_directory,
           onBlockedChange: updateToolsBlocked,
           hasGitHubToken: state.settings.has_github_token,
           onGitHubTokenChanged: async () => {
@@ -733,35 +639,36 @@ export function SetupManager({
           },
           initialSelected: toolSelection,
           onSelectedChange: rememberToolSelection,
-        },
-      }}
-      publication={{
-        directory: {
-          kind: "output",
-          fields: [
-            {
-              kind: "output",
-              value: outputDirectory,
-              onSelect: selectOutputDirectory,
-            },
-          ],
-          locale,
-          browse: browseServerDirectory,
-          disabled: pending,
-        },
-        options: {
-          locale,
-          format,
-          autoCompleteAlbums,
-          removeSources,
-          disabled: pending,
-          onFormat: selectFormat,
-          onAutoCompleteAlbums: selectAutoCompleteAlbums,
-          onRemoveSources: selectRemoveSources,
-        },
-        metadata: {
-          Component: SetupMetadataBinder,
-          props: {
+        });
+      },
+    },
+    publication: {
+      directory: {
+        kind: "output",
+        fields: [
+          {
+            kind: "output",
+            value: outputDirectory,
+            onSelect: selectOutputDirectory,
+          },
+        ],
+        locale,
+        browse: browseServerDirectory,
+        disabled: pending,
+      },
+      options: {
+        locale,
+        format,
+        autoCompleteAlbums,
+        removeSources,
+        disabled: pending,
+        onFormat: selectFormat,
+        onAutoCompleteAlbums: selectAutoCompleteAlbums,
+        onRemoveSources: selectRemoveSources,
+      },
+      metadata: {
+        useModel() {
+          return useSetupMetadataModel({
             state,
             refresh,
             initialDraft: metadataDraft,
@@ -772,61 +679,38 @@ export function SetupManager({
             onBusyChange: setMetadataBusy,
             onConfigurationDirtyChange: setProviderDirty,
             actionRef: metadataAction,
-          },
+          });
         },
-        genres: {
-          locale,
-          state: catalogViewState,
-          count: catalogRequiresVerification ? undefined : genreCatalog.count,
-          requiresVerification: catalogRequiresVerification,
-          disabled:
-            pending ||
-            metadataBusy ||
-            catalogRequiresVerification ||
-            !state.platform.supported ||
-            state.platform.diagnostic,
-          onLoad: genreCatalog.load,
+      },
+      genres: {
+        useModel() {
+          useEffect(() => {
+            setCatalogObserved(true);
+            return () => setCatalogObserved(false);
+          }, []);
+          return {
+            locale,
+            state: catalogLoading
+              ? "loading"
+              : catalogRequiresVerification
+                ? "idle"
+                : genreCatalog.state,
+            count: catalogRequiresVerification ? undefined : genreCatalog.count,
+            requiresVerification: catalogRequiresVerification,
+            disabled:
+              pending ||
+              metadataBusy ||
+              platformBlocked ||
+              catalogRequiresVerification,
+            onLoad: genreCatalog.load,
+          };
         },
-      }}
-      summary={{
-        Component: SetupSummaryBinder,
-        props: { state },
-        key: summaryRefreshToken,
-      }}
-      summaryRecheck={{
-        label: messages.updateCheck,
-        disabled: pending,
-        onPress: () => void verifySummary(),
-      }}
-    />
-  ).props;
-  return (
-    <MeloTroveSetupBinder model={model}>
-      {children ?? <MeloTroveSetupContent />}
-    </MeloTroveSetupBinder>
-  );
-  async function verifySummary() {
-    setPending(true);
-    setError(null);
-    try {
-      const expectedIdentity = summaryIdentity.current;
-      const fresh = await refresh(() => stillOnStep(3));
-      if (!stillOnStep(3)) return;
-      if (fresh.completed) return;
-      if (
-        !expectedIdentity ||
-        !fresh.genre_catalog.ready ||
-        fresh.musicbrainz_configuration_identity !== expectedIdentity
-      ) {
-        navigate(2, undefined, { from: 3, replace: true });
-        throw setupMessage("genreCatalogOutdated");
-      }
-      setSummaryRefreshToken((token) => token + 1);
-      setNotice(setupMessage("serverStateUpdated"));
-    } catch (reason) {
-      setError(setupFeedback(reason, "unknownError"));
-    } finally {
-      setPending(false);
-    }
-  }
+      },
+    },
+    summary: {
+      useModel() {
+        return useSetupSummaryModel(state);
+      },
+    },
+  };
 }

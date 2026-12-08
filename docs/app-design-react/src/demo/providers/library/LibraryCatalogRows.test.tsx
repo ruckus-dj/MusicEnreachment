@@ -1,37 +1,96 @@
 import { render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { LibraryCatalogResultView } from "../../../ui/features/library/LibraryCatalogResults";
+import {
+  LibrarySelectionControlContext,
+  LibrarySelectionWorkspace,
+  useLibrarySelectionScreen,
+} from "../../../ui/features/library/LibrarySelectionWorkspace";
 import {
   originalArtists,
   originalFiles,
   originalReleases,
 } from "./catalogData";
-import { LibraryCatalogRows } from "./LibraryCatalogRows";
-import { audioProperties } from "./metadata/audioProperties";
+import {
+  libraryCatalogAlbumResults,
+  libraryCatalogTrackResults,
+} from "./LibraryCatalogRows";
+import {
+  demoCatalogSelection,
+  demoLibrarySelectionData,
+} from "./SelectionDock";
 
 const release = originalReleases[0];
+function Results({
+  view,
+  files,
+  releases,
+  expanded,
+}: {
+  view: "albums" | "tracks";
+  files: typeof originalFiles;
+  releases: typeof originalReleases;
+  expanded: string | null;
+}) {
+  const selection = useLibrarySelectionScreen(
+    demoCatalogSelection(
+      new Set(
+        releases.flatMap((release) => release.tracks.map(({ id }) => id)),
+      ),
+      releases,
+    ),
+    "ru",
+    view,
+    true,
+  );
+  const data = {
+    locale: "ru" as const,
+    artists: originalArtists,
+    releases,
+    hasAudio: () => true,
+    files,
+  };
+  return (
+    <LibrarySelectionControlContext.Provider value={selection?.control}>
+      <LibraryCatalogResultView
+        locale="ru"
+        results={
+          view === "albums"
+            ? {
+                kind: "albums",
+                model: libraryCatalogAlbumResults({ ...data, expanded }),
+              }
+            : { kind: "tracks", ...libraryCatalogTrackResults(data) }
+        }
+        albumExpansion={{
+          expandedId: expanded,
+          onToggleExpanded: () => undefined,
+        }}
+      />
+    </LibrarySelectionControlContext.Provider>
+  );
+}
+
 const rows = (
   view: "albums" | "tracks",
   files = originalFiles,
   releases = originalReleases,
   expanded: string | null = release.id,
 ) => (
-  <LibraryCatalogRows
-    view={view}
-    artists={originalArtists}
-    releases={releases.map((item) => ({
-      ...item,
-      tracks: item.tracks.map((track) => ({
-        ...track,
-        published: Boolean(track.published),
-      })),
-    }))}
-    missingCounts={new Map()}
-    hasAudio={() => true}
-    files={files}
-    expanded={expanded}
-    onToggleAlbum={() => undefined}
-    pageSelection={{ selectedIds: new Set(), onChange: () => undefined }}
-  />
+  <LibrarySelectionWorkspace
+    data={demoLibrarySelectionData({
+      locale: "ru",
+      releases,
+      preview: () => ({ status: "ready", rows: [] }),
+    })}
+  >
+    <Results
+      view={view}
+      files={files}
+      releases={releases}
+      expanded={expanded}
+    />
+  </LibrarySelectionWorkspace>
 );
 
 const mobileRow = (title: string) =>
@@ -195,14 +254,6 @@ it("renders mobile album credits, fallback artist links, and unknown artists", (
 });
 
 it("uses only recorded technical source properties and shows unknown otherwise", () => {
-  expect(audioProperties(originalFiles["north-f1"])).toBe("24 bit · 48 kHz");
-  expect(
-    audioProperties({
-      ...originalFiles["north-f1"],
-      bits: null,
-      sampleRate: undefined,
-    }),
-  ).toBe("—");
   const files = structuredClone(originalFiles);
   files["north-f1"].bits = null;
   files["north-f1"].sampleRate = undefined;

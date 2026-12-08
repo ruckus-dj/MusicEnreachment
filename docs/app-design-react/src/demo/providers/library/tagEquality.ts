@@ -1,5 +1,5 @@
 /** Exact tag values: presence and value order matter, key insertion order does not. */
-export function sameTagKeyValues(
+function sameTagKeyValues(
   left: readonly string[] | null | undefined,
   right: readonly string[] | null | undefined,
 ) {

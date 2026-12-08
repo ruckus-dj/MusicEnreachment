@@ -1,11 +1,11 @@
 import { expect, it } from "vitest";
+import { applyMetadataPreview } from "../../../test/applyMetadataPreview";
 import {
   applyPlan,
   createIncomingState,
   makeReleasePlan,
 } from "../incoming/incomingModel";
 import {
-  applyMetadataPreview,
   originalArtists,
   originalFiles,
   originalReleases,

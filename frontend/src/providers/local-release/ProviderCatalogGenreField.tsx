@@ -8,46 +8,8 @@ import type {
   GenreCatalogItem,
   GenreCatalogStatus,
 } from "../../api/generated/client.schemas";
-import {
-  GenrePicker,
-  type GenrePickerCatalog,
-} from "../../ui/features/library/GenrePicker";
+import type { GenrePickerCatalog } from "../../ui/features/library/GenrePicker";
 import { genreMessages } from "../../ui/features/library/genreMessages";
-import type {
-  GenreOwner,
-  GenreReference,
-} from "../library/GenreMetadataEditor";
-
-/**
- * Unavailable genre search does not block saving with the current selection.
- */
-export function ProviderCatalogGenreField({
-  locale,
-  owner,
-  value,
-  onChange,
-  disabled,
-}: {
-  locale: "ru" | "en";
-  owner: GenreOwner;
-  value: readonly GenreReference[];
-  onChange: (next: GenreReference[]) => void;
-  disabled?: boolean;
-}) {
-  const catalog = useProviderGenreCatalog(locale);
-  const copy = genreMessages[locale];
-  return (
-    <GenrePicker
-      {...catalog}
-      value={[...value]}
-      onChange={onChange}
-      editing
-      label={copy.label[owner]}
-      copy={copy}
-      disabled={Boolean(disabled)}
-    />
-  );
-}
 
 export function useProviderGenreCatalog(
   locale: "ru" | "en",

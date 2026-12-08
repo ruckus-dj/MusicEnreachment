@@ -1,10 +1,4 @@
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { apiResponseError, errorMessage } from "../../api/client/errors";
 import {
   getGenreCatalog,
@@ -23,20 +17,19 @@ import type {
   ProviderGenreBaseline,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import {
-  GenreMetadataEditorDataBinder,
-  type GenreMetadataEditorModel,
+import type {
+  GenreMetadataEditorContext,
+  GenreMetadataEditorModel,
 } from "../../ui/features/library/GenreMetadataEditorOutlet";
-import {
-  GenreMetadataEditorView,
-  type GenreMetadataOwner,
-  type GenreMetadataState,
+import type {
+  GenreMetadataOwner,
+  GenreMetadataState,
 } from "../../ui/features/library/GenreMetadataEditorView";
 import type { GenreReference } from "../../ui/features/library/GenrePicker";
 
 export type { GenreReference } from "../../ui/features/library/GenrePicker";
 
-export type GenreOwner = GenreMetadataOwner;
+type GenreOwner = GenreMetadataOwner;
 type GenreState = GenreMetadataState;
 
 function savedGenres(metadata: LibraryMetadataResponse): {
@@ -66,60 +59,29 @@ function catalogGenre(item: GenreCatalogItem): GenreReference {
   return { id: item.id, source_name: item.source_name, name: item.name };
 }
 
-export function GenreMetadataEditor({
-  owner,
-  ownerId,
-  refreshToken,
-  onSaved,
-  children,
-}: {
-  owner: GenreOwner;
-  ownerId: string;
-  refreshToken?: number | string;
-  onSaved?: (
-    owner: GenreOwner,
-    ownerId: string,
-    metadata: LibraryMetadataResponse,
-  ) => void | Promise<void>;
-  children?: ReactNode;
-}) {
-  return (
-    <GenreMetadataEditorSession
-      key={`${owner}:${ownerId}`}
-      owner={owner}
-      ownerId={ownerId}
-      refreshToken={refreshToken}
-      onSaved={onSaved}
-    >
-      {children}
-    </GenreMetadataEditorSession>
-  );
-}
-
-function GenreMetadataEditorSession({
-  owner,
-  ownerId,
-  refreshToken,
-  onSaved,
-  children,
-}: {
-  owner: GenreOwner;
-  ownerId: string;
-  refreshToken?: number | string;
-  onSaved?: (
-    owner: GenreOwner,
-    ownerId: string,
-    metadata: LibraryMetadataResponse,
-  ) => void | Promise<void>;
-  children?: ReactNode;
-}) {
+export function useGenreMetadataEditorModel(
+  {
+    owner,
+    ownerId,
+    refreshToken,
+    onSaved,
+  }: {
+    owner: GenreOwner;
+    ownerId: string;
+    refreshToken?: number | string;
+    onSaved?: (
+      owner: GenreOwner,
+      ownerId: string,
+      metadata: LibraryMetadataResponse,
+    ) => void | Promise<void>;
+  },
+  { isDraftDirty }: GenreMetadataEditorContext,
+): GenreMetadataEditorModel {
   const { locale } = useI18n();
   const identity = `${owner}:${ownerId}`;
   const identityRef = useRef(identity);
   identityRef.current = identity;
   const mounted = useRef(false);
-  const writePending = useRef(false);
-  const dirtyRef = useRef(false);
   const metadataReadGeneration = useRef(0);
   const searchGeneration = useRef(0);
   const searchAttemptRef = useRef(0);
@@ -137,19 +99,13 @@ function GenreMetadataEditorSession({
   const [catalogStatusError, setCatalogStatusError] = useState("");
   const [selected, setSelected] = useState<GenreReference[]>([]);
   const [savedState, setSavedState] = useState<GenreState>("absent");
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState<GenreReference[]>([]);
-  const [draftState, setDraftState] = useState<GenreState>("absent");
-  const [draftDirty, setDraftDirty] = useState(false);
   const [query, setQuery] = useState("");
   const [retrySearch, setRetrySearch] = useState(0);
   const [options, setOptions] = useState<GenreReference[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadingSaved, setLoadingSaved] = useState(true);
-  const [saving, setSaving] = useState(false);
   const [readError, setReadError] = useState("");
   const [catalogError, setCatalogError] = useState("");
-  const [saveError, setSaveError] = useState("");
   const [refreshConflict, setRefreshConflict] = useState(false);
 
   const isCurrent = useCallback(
@@ -191,7 +147,7 @@ function GenreMetadataEditorSession({
         setProviderGenreBaseline(response.data.provider_genre_baseline);
         if (baselineOnly) return;
         if (
-          dirtyRef.current &&
+          isDraftDirty() &&
           metadataRevision.current !== response.data.revision
         ) {
           setRefreshConflict(true);
@@ -202,10 +158,6 @@ function GenreMetadataEditorSession({
         setMetadata(response.data);
         setSelected(genres.value);
         setSavedState(genres.state);
-        if (!dirtyRef.current) {
-          setDraft(genres.value);
-          setDraftState(genres.state);
-        }
         setReadError("");
       } catch (reason) {
         if (
@@ -223,7 +175,7 @@ function GenreMetadataEditorSession({
           setLoadingSaved(false);
       }
     },
-    [identity, isCurrent, owner, ownerId],
+    [identity, isCurrent, isDraftDirty, owner, ownerId],
   );
 
   useEffect(() => {
@@ -329,41 +281,19 @@ function GenreMetadataEditorSession({
     }
   }
 
-  function markDraftDirty() {
-    dirtyRef.current = true;
-    setDraftDirty(true);
-  }
-
-  function beginEdit() {
-    setDraft(selected.map((item) => ({ ...item })));
-    setDraftState(savedState);
-    dirtyRef.current = false;
-    setDraftDirty(false);
-    setRefreshConflict(false);
-    setSaveError("");
-    setEditing(true);
-  }
-
-  function cancelEdit() {
-    dirtyRef.current = false;
-    setDraftDirty(false);
-    setEditing(false);
-    setDraft(selected.map((item) => ({ ...item })));
-    setDraftState(savedState);
-    setSaveError("");
+  function discardDraft() {
     if (refreshConflict) {
       setRefreshConflict(false);
       void loadMetadata();
     }
   }
 
-  async function saveDraft() {
-    if (!metadata || !draftDirty || writePending.current) return;
-    if (draftState === "value" && draft.length === 0) return;
-    writePending.current = true;
-    setSaving(true);
+  const saveDraft: GenreMetadataEditorModel["onSave"] = async ({
+    draft,
+    draftState,
+  }) => {
+    if (!metadata || refreshConflict) return { saved: false };
     const capturedIdentity = identity;
-    setSaveError("");
     const field: { state: GenreState; value?: GenreReference[] } =
       draftState === "value"
         ? { state: "value", value: draft }
@@ -379,7 +309,7 @@ function GenreMetadataEditorSession({
           : owner === "release"
             ? await patchLibraryReleaseMetadata(ownerId, body)
             : await patchLibraryRecordingMetadata(ownerId, body);
-      if (!isCurrent(capturedIdentity)) return;
+      if (!isCurrent(capturedIdentity)) return { saved: false };
       if (response.status !== 200) throw apiResponseError(response);
       // A read captured before this commit may still resolve after it. Abort it
       // and advance the generation before installing the committed revision so
@@ -392,12 +322,7 @@ function GenreMetadataEditorSession({
       setMetadata(response.data);
       setSelected(genres.value);
       setSavedState(genres.state);
-      setDraft(genres.value);
-      setDraftState(genres.state);
-      dirtyRef.current = false;
-      setDraftDirty(false);
       setRefreshConflict(false);
-      setEditing(false);
       if (onSaved) {
         skipNextRefresh.current = true;
         try {
@@ -413,50 +338,22 @@ function GenreMetadataEditorSession({
       // a full read; generation/abort keeps the latest read authoritative, and
       // neither follow-up can turn the committed save into a reported failure.
       void loadMetadata(true);
+      return { saved: true };
     } catch (reason) {
-      if (isCurrent(capturedIdentity)) setSaveError(errorMessage(reason, ""));
-    } finally {
-      if (isCurrent(capturedIdentity)) {
-        writePending.current = false;
-        setSaving(false);
-      }
+      return {
+        saved: false,
+        error: isCurrent(capturedIdentity) ? errorMessage(reason, "") : "",
+      };
     }
-  }
+  };
 
-  function changeDraft(next: GenreReference[]) {
-    if (writePending.current) return;
-    setDraft(next);
-    setDraftState(next.length ? "value" : "explicit_empty");
-    markDraftDirty();
-  }
-
-  function setExplicitEmpty() {
-    if (writePending.current) return;
-    setDraft([]);
-    setDraftState("explicit_empty");
-    markDraftDirty();
-  }
-
-  function setAbsent() {
-    if (writePending.current) return;
-    setDraft([]);
-    setDraftState("absent");
-    markDraftDirty();
-  }
-
-  const editorView: GenreMetadataEditorModel = {
+  return {
     owner,
     locale,
-    editing,
-    draftDirty,
-    draft,
     selected,
-    draftState,
     savedState,
     loadingSaved,
-    saving,
     readError,
-    saveError,
     refreshConflict,
     providerGenreBaseline: providerGenreBaseline
       ? { genres: providerGenreBaseline.genres ?? [] }
@@ -478,17 +375,7 @@ function GenreMetadataEditorSession({
       onOpenCatalog: () => void loadCatalogStatus(),
       onRetryStatus: () => void loadCatalogStatus(),
     },
-    onChange: changeDraft,
-    onEditOrSave: () => (editing ? void saveDraft() : beginEdit()),
-    onCancel: cancelEdit,
-    onClear: setExplicitEmpty,
-    onInherit: setAbsent,
+    onSave: saveDraft,
+    onDiscardDraft: discardDraft,
   };
-  if (children)
-    return (
-      <GenreMetadataEditorDataBinder model={editorView}>
-        {children}
-      </GenreMetadataEditorDataBinder>
-    );
-  return <GenreMetadataEditorView {...editorView} />;
 }

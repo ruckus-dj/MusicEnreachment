@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import {
   deleteSource,
   getGetSourceQueryKey,
@@ -12,39 +12,36 @@ import {
   updateSource,
 } from "../../api/generated/client";
 import { useI18n } from "../../app/i18n/host";
-import {
-  MeloTroveSourcesBinder,
-  MeloTroveSourcesContent,
-} from "../../ui/app/MeloTroveProvider";
-import { useViewFocus } from "../../ui/components/useViewFocus";
-import type { SourceRootChange } from "../../ui/features/sources/SourceRootSettingsView";
+import type { SourcesPage } from "../../ui/features/sources/SourcesRouteOutlet";
 import { sourceMessage } from "../../ui/features/sources/sourceMessages";
+import type {
+  SourceRemovalSnapshot,
+  SourceRootChange,
+  SourceRootRemovalModel,
+  SourceRootUpdate,
+} from "../../ui/features/sources/sourceRootCommands";
 import { browseServerDirectory } from "../components/DirectoryPicker";
 import { incomingGroupCountQueryKey } from "../incoming/incomingGroupsQueryKeys";
-import { SourceLocations } from "./SourceLocations";
+import { useSourceLocationsModel } from "./SourceLocations";
 import { useSourceScanPanel } from "./SourceScanControl";
-import { useSourceScans } from "./sourceScans";
+import type { SourceScansModel } from "./sourceScans";
 import {
-  inventoryLabel,
-  lastScanLabel,
   message,
   renderSourceError,
   sourceError,
   sourceFailure,
+  sourceInventoryFacts,
   sourceResponseError,
   sourceSettingsMutationKey,
 } from "./sourcesApi";
 
-export function SourceDetailScreen({
-  sourceId,
-  children,
-}: {
-  sourceId: string;
-  children?: ReactNode;
-}) {
+export function useSourceDetailModel(
+  scans: SourceScansModel,
+  sourceId: string,
+): Extract<SourcesPage, { view: "detail" }> {
   const { locale } = useI18n();
   const queryClient = useQueryClient();
-  const scanRevision = useSourceScans().rootRevision(sourceId);
+  const scanRevision = scans.rootRevision(sourceId);
   const previousScanRevision = useRef(scanRevision);
   const queryKey = getGetSourceQueryKey(sourceId);
   const mutationFilter = {
@@ -52,21 +49,15 @@ export function SourceDetailScreen({
     exact: true,
   };
   const saving = useIsMutating(mutationFilter) !== 0;
+  const removalFilter = {
+    mutationKey: ["source-removal", sourceId],
+    exact: true,
+  };
+  const deleting = useIsMutating(removalFilter) !== 0;
   const t = (
     key: Parameters<typeof sourceMessage>[1],
     values?: Record<string, string | number>,
   ) => sourceMessage(locale, key, values);
-  const [removal, setRemoval] = useState<{
-    sourceId: string;
-    path: string;
-    locationCount: number;
-  } | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<ReturnType<
-    typeof message
-  > | null>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
-
   function refreshIncomingGroupCount() {
     void queryClient.invalidateQueries({
       queryKey: incomingGroupCountQueryKey(),
@@ -94,7 +85,7 @@ export function SourceDetailScreen({
   const root = rootQuery.data;
   const { error, isFetching: reading } = rootQuery;
   const busy = reading || saving || deleting;
-  const scanModel = useSourceScanPanel(root, saving);
+  const scanModel = useSourceScanPanel(scans, root, saving);
 
   const settings = useMutation({
     mutationKey: mutationFilter.mutationKey,
@@ -131,7 +122,24 @@ export function SourceDetailScreen({
     },
   });
 
-  useViewFocus(heading, true);
+  const deletion = useMutation({
+    mutationKey: removalFilter.mutationKey,
+    networkMode: "always",
+    retry: false,
+    mutationFn: async (confirmed: SourceRemovalSnapshot) => {
+      // The server checks the frozen scope and any active work atomically.
+      const response = await deleteSource(sourceId, {
+        confirmed_path: confirmed.path,
+        confirmed_location_count: confirmed.locationCount,
+      });
+      if (response.status !== 204) throw sourceFailure("delete", response);
+    },
+    onSuccess: () => {
+      refreshIncomingGroupCount();
+      queryClient.removeQueries({ queryKey, exact: true });
+    },
+  });
+
   useEffect(() => {
     if (scanRevision === previousScanRevision.current) return;
     previousScanRevision.current = scanRevision;
@@ -140,136 +148,100 @@ export function SourceDetailScreen({
       exact: true,
     });
   }, [queryClient, scanRevision, sourceId]);
-  function backToList() {
-    window.location.hash = "/sources";
-  }
-
-  async function save(change: SourceRootChange): Promise<boolean> {
-    if (removal || queryClient.isMutating(mutationFilter)) return false;
+  const mutating = () =>
+    queryClient.isMutating(mutationFilter) !== 0 ||
+    queryClient.isMutating(removalFilter) !== 0;
+  const update: SourceRootUpdate = async (change) => {
+    if (mutating())
+      return { ok: false, error: sourceError("sourceEditConflict") };
     try {
       await settings.mutateAsync(change);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function closeDelete() {
-    setDeleteError(null);
-    setRemoval(null);
-  }
-
-  async function confirmDelete() {
-    if (!removal || busy || queryClient.isMutating(mutationFilter)) return;
-    setDeleting(true);
-    setDeleteError(null);
-    try {
-      const response = await deleteSource(removal.sourceId, {
-        confirmed_path: removal.path,
-        confirmed_location_count: removal.locationCount,
-      });
-      if (response.status !== 204) throw sourceFailure("delete", response);
-      refreshIncomingGroupCount();
-      queryClient.removeQueries({ queryKey, exact: true });
-      setRemoval(null);
-      backToList();
+      return { ok: true };
     } catch (reason) {
-      setDeleteError(message(reason));
-    } finally {
-      setDeleting(false);
+      return { ok: false, error: message(reason) };
     }
-  }
+  };
 
-  return (
-    <MeloTroveSourcesBinder
-      model={{
-        view: "detail",
-        detail: "root",
-        locale,
-        headingId: "source-title",
-        heading: {
-          title: root ? root.display_name : t("sourceTitle"),
-          path: root?.configured_path,
-          headingRef: heading,
-          headingId: "source-title",
-          sourcesHref: "#/sources",
-          incomingHref:
-            root?.status === "available" ? "#/incoming-groups" : undefined,
-        },
-        feedback: {
-          requestRunning: Boolean(root) && (reading || deleting),
-          loading: !root && !error,
-          error: error ? renderSourceError(message(error), locale) : undefined,
-          retryDisabled: saving,
-          onRetry: () => void rootQuery.refetch(),
-        },
-        scan: scanModel,
-        inventory: root
-          ? {
-              Component: SourceLocations,
-              props: {
-                sourceId,
-                root,
-                refreshToken: rootQuery.dataUpdatedAt,
-              },
-            }
-          : undefined,
-        overview: root
-          ? {
-              titleId: "source-summary-title",
-              name: root.display_name,
-              path: root.configured_path,
-              mode: root.processing_mode,
-              availability: root.status,
-              availabilityNote:
-                root.status === "unavailable" ? root.safe_error : undefined,
-              lastScan: {
-                label: lastScanLabel(root, locale),
-                dateTime: root.last_successful_scan_at,
-              },
-              inventory: {
-                label: inventoryLabel(root, locale),
-                path: root.inventory_path,
-                stale: root.stale,
-              },
-              onRemove: () => {
-                setDeleteError(null);
-                setRemoval({
-                  sourceId,
-                  path: root.configured_path,
-                  locationCount: root.location_count,
-                });
-              },
-            }
-          : undefined,
-        settings: root
-          ? {
-              name: root.display_name,
-              path: root.configured_path,
-              mode: root.processing_mode,
-              browse: browseServerDirectory,
-              disabled: removal !== null || (saving && !settings.isPending),
-              error: settings.error
-                ? renderSourceError(message(settings.error), locale)
-                : undefined,
-              onSave: save,
-            }
-          : undefined,
-        removal: removal
-          ? {
-              path: removal.path,
-              count: removal.locationCount,
-              busy,
-              error: deleteError
-                ? renderSourceError(deleteError, locale)
-                : undefined,
-              onCancel: closeDelete,
-              onConfirm: () => void confirmDelete(),
-            }
-          : undefined,
-      }}
-    >
-      {children ?? <MeloTroveSourcesContent />}
-    </MeloTroveSourcesBinder>
-  );
+  const remove: SourceRootRemovalModel["remove"] = async (confirmed) => {
+    if (confirmed.id !== sourceId) return { ok: false, reason: "changed" };
+    if (busy || mutating())
+      return {
+        ok: false,
+        reason: "rejected",
+        error: sourceError("requestRunning"),
+      };
+    try {
+      await deletion.mutateAsync(confirmed);
+      return { ok: true };
+    } catch (reason) {
+      return { ok: false, reason: "rejected", error: message(reason) };
+    }
+  };
+
+  return {
+    view: "detail",
+    detail: "root",
+    locale,
+    headingId: "source-title",
+    heading: {
+      title: root ? root.display_name : t("sourceTitle"),
+      path: root?.configured_path,
+      headingId: "source-title",
+      sourcesHref: "#/sources",
+      incomingHref:
+        root?.status === "available" ? "#/incoming-groups" : undefined,
+    },
+    feedback: {
+      requestRunning: Boolean(root) && (reading || deleting),
+      loading: !root && !error,
+      error: error ? renderSourceError(message(error), locale) : undefined,
+      retryDisabled: saving,
+      onRetry: () => void rootQuery.refetch(),
+    },
+    scan: scanModel,
+    inventory: root
+      ? {
+          useModel: useSourceLocationsModel.bind(null, {
+            sourceId,
+            root,
+            refreshToken: rootQuery.dataUpdatedAt,
+          }),
+          props: {},
+        }
+      : undefined,
+    overview: root
+      ? {
+          titleId: "source-summary-title",
+          name: root.display_name,
+          path: root.configured_path,
+          mode: root.processing_mode,
+          availability: root.status,
+          availabilityNote:
+            root.status === "unavailable" ? root.safe_error : undefined,
+          lastSuccessfulScanAt: root.last_successful_scan_at,
+          inventory: sourceInventoryFacts(root),
+        }
+      : undefined,
+    settings: root
+      ? {
+          name: root.display_name,
+          path: root.configured_path,
+          mode: root.processing_mode,
+          browse: browseServerDirectory,
+          disabled: deleting || (saving && !settings.isPending),
+          update,
+        }
+      : undefined,
+    removal: root
+      ? {
+          snapshot: {
+            id: sourceId,
+            path: root.configured_path,
+            locationCount: root.location_count,
+          },
+          busy,
+          remove,
+        }
+      : undefined,
+  };
 }

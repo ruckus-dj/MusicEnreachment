@@ -435,20 +435,8 @@ func fallbackProviderKind(stage string) (string, string, bool) {
 	}
 }
 
-// fallbackSearchReleaseIDs validates the MusicBrainz search envelope and returns
-// every distinct release identity, not merely the number of recording hits.
-func fallbackSearchManifest(kind string, payload json.RawMessage) ([]string, json.RawMessage, error) {
-	ids, err := fallbackSearchReleaseKeys(kind, payload)
-	if err != nil {
-		return nil, nil, err
-	}
-	manifest, err := json.Marshal(map[string]any{"kind": kind, "accepted_hits": json.RawMessage(payload), "release_ids": ids})
-	if err != nil {
-		return nil, nil, err
-	}
-	return ids, manifest, nil
-}
-
+// fallbackSearchReleaseKeys validates the search envelope and returns every
+// distinct release identity, not merely the number of recording hits.
 func fallbackSearchReleaseKeys(kind string, payload json.RawMessage) ([]string, error) {
 	if len(payload) == 0 {
 		return nil, fmt.Errorf("payload is missing")

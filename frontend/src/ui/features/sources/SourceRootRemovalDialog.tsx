@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from "react";
 import { Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
 
-export type SourceRootRemovalDialogProps = {
+type SourceRootRemovalDialogProps = {
   locale: "en" | "ru";
   path: string;
   count: number;

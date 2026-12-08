@@ -22,7 +22,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/analysisstore"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 // TestSourceAnalysisHTTPAgainstPostgreSQL drives the inspector and the analysis
@@ -71,7 +72,7 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 		SourceRoots:           service.NewSourceRoots(inventory, registry),
 		SourceLocations:       service.NewSourceLocations(inventory),
 		SourceLocationDetails: service.NewSourceLocationDetails(inventory),
-		SourceAnalysis:        service.NewSourceAnalysisOperations(persistence.NewSourceAnalysisStartStore(database), registry, registry, platform, riverClient),
+		SourceAnalysis:        service.NewSourceAnalysisOperations(analysisstore.NewSourceAnalysisStartStore(database), registry, registry, platform, riverClient),
 		Operations:            service.NewOperations(setupManager),
 	})
 
@@ -628,7 +629,7 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	readOnly := api.HandlerWithDependencies(api.Dependencies{
 		Setup:                 service.NewSetup(store, registry, diagnostic, setupManager, nil),
 		SourceLocationDetails: service.NewSourceLocationDetails(inventory),
-		SourceAnalysis:        service.NewSourceAnalysisOperations(persistence.NewSourceAnalysisStartStore(database), registry, registry, diagnostic, nil),
+		SourceAnalysis:        service.NewSourceAnalysisOperations(analysisstore.NewSourceAnalysisStartStore(database), registry, registry, diagnostic, nil),
 		Operations:            service.NewOperations(setupManager),
 	})
 	if response := sourceRequest(t, readOnly, http.MethodGet, detailPath, ""); response.Code != http.StatusOK {

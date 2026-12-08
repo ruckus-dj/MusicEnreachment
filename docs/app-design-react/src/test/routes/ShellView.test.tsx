@@ -5,10 +5,7 @@ import type {
   ThemePreference,
   ThemePreferenceStore,
 } from "../../ui/components/themePreference";
-import { ProductShell, ShellView } from "../../ui/shell/ShellView";
-
-const brand = { href: "#incoming", label: "MeloTrove", mark: "mt" };
-const controls = { language: <span>EN</span>, theme: <span>System</span> };
+import { ProductShell, type ProductShellProps } from "../../ui/shell/ShellView";
 
 const sectionLinks = {
   review: "#/incoming-groups",
@@ -18,40 +15,6 @@ const sectionLinks = {
   operations: "#/operations",
   settings: "#/settings",
 } as const;
-
-function multiSectionShell(active: "review" | "library" | "settings") {
-  return (
-    <ShellView
-      brand={brand}
-      skipLabel="Skip to content"
-      navigationLabel="Main navigation"
-      navigation={[
-        {
-          id: "review",
-          label: "Incoming",
-          href: sectionLinks.review,
-          current: active === "review",
-        },
-        {
-          id: "library",
-          label: "Library",
-          href: sectionLinks.library,
-          current: active === "library",
-        },
-        {
-          id: "settings",
-          label: "Settings",
-          href: sectionLinks.settings,
-          current: active === "settings",
-        },
-      ]}
-      controls={controls}
-      footerText="Prototype"
-    >
-      <h1>Content</h1>
-    </ShellView>
-  );
-}
 
 function memoryThemeStore(initial: ThemePreference) {
   let current = initial;
@@ -80,33 +43,35 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function shell(incomingCount: number, withSetupLink: boolean) {
+function shell({
+  activeSection,
+  incomingCount,
+  setupHref,
+}: Partial<
+  Pick<ProductShellProps, "activeSection" | "incomingCount" | "setupHref">
+>) {
   return (
-    <ShellView
-      brand={brand}
-      skipLabel="Skip to content"
-      navigationLabel="Main navigation"
-      navigation={[
-        {
-          id: "review",
-          label: "Incoming",
-          href: "#/incoming-groups",
-          count: incomingCount,
-        },
-      ]}
-      controls={controls}
-      footerText="Prototype"
-      setupLink={
-        withSetupLink ? { href: "#/setup", label: "First run" } : undefined
-      }
-    >
-      <p>Content</p>
-    </ShellView>
+    <I18nProvider>
+      <ProductShell
+        locale="en"
+        brandHref={sectionLinks.review}
+        activeSection={activeSection}
+        sectionLinks={sectionLinks}
+        incomingCount={incomingCount}
+        footer={{ kind: "label", label: "Prototype" }}
+        themeStore={memoryThemeStore("system").store}
+        setupHref={setupHref}
+      >
+        <h1>Content</h1>
+      </ProductShell>
+    </I18nProvider>
   );
 }
 
 it("keeps the footer slot and skip focus while the provider count and setup link change", () => {
-  const { rerender } = render(shell(0, true));
+  const { rerender } = render(
+    shell({ incomingCount: 0, setupHref: "#/setup" }),
+  );
 
   const footer = screen.getByText("Prototype");
   const footerSlot = footer.parentElement;
@@ -126,11 +91,11 @@ it("keeps the footer slot and skip focus while the provider count and setup link
   const mobileBrand = within(screen.getByRole("banner")).getByRole("link", {
     name: "MeloTrove",
   });
-  expect(mobileBrand).toHaveAttribute("href", brand.href);
+  expect(mobileBrand).toHaveAttribute("href", sectionLinks.review);
   fireEvent.click(screen.getByRole("button", { name: "Skip to content" }));
   expect(content).toHaveFocus();
 
-  rerender(shell(3, false));
+  rerender(shell({ incomingCount: 3 }));
   fireEvent.click(screen.getByRole("button", { name: "Skip to content" }));
   expect(content).toHaveFocus();
 
@@ -147,7 +112,7 @@ it("keeps the footer slot and skip focus while the provider count and setup link
 });
 
 it("keeps exactly one main, navigation and banner landmark", () => {
-  render(multiSectionShell("review"));
+  render(shell({ activeSection: "review" }));
 
   expect(screen.getAllByRole("main")).toHaveLength(1);
   expect(screen.getAllByRole("navigation")).toHaveLength(1);
@@ -159,7 +124,7 @@ it("keeps exactly one main, navigation and banner landmark", () => {
 });
 
 it("marks only the active navigation item as the current page", () => {
-  const view = render(multiSectionShell("review"));
+  const view = render(shell({ activeSection: "review" }));
   let navigation = screen.getByRole("navigation", {
     name: "Main navigation",
   });
@@ -174,7 +139,7 @@ it("marks only the active navigation item as the current page", () => {
     within(navigation).getByRole("link", { name: "Library" }),
   ).not.toHaveAttribute("aria-current");
 
-  view.rerender(multiSectionShell("settings"));
+  view.rerender(shell({ activeSection: "settings" }));
   navigation = screen.getByRole("navigation", { name: "Main navigation" });
 
   expect(
@@ -189,7 +154,7 @@ it("marks only the active navigation item as the current page", () => {
 });
 
 it("keeps the skip control keyboard-focusable and moves focus to the main landmark", () => {
-  render(multiSectionShell("review"));
+  render(shell({ activeSection: "review" }));
   const skip = screen.getByRole("button", { name: "Skip to content" });
 
   skip.focus();

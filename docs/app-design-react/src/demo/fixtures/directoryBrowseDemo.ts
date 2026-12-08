@@ -1,7 +1,4 @@
-import {
-  type BrowseDirectory,
-  DirectoryBrowseError,
-} from "../../ui/components/DirectoryPickerView";
+import type { BrowseDirectory } from "../../ui/components/DirectoryPickerView";
 
 const directoryTree: Record<string, readonly string[]> = {
   "/": ["mnt", "srv", "var"],
@@ -46,10 +43,10 @@ export const browseDemoDirectory: BrowseDirectory = async (
   signal.throwIfAborted();
   const currentPath = path.trim().replace(/\/+$/, "") || "/";
   if (!Object.hasOwn(directoryTree, currentPath)) {
-    throw new DirectoryBrowseError("notFound");
+    return { failure: "notFound" };
   }
   if (currentPath === "/mnt/archive") {
-    throw new DirectoryBrowseError("unreadable");
+    return { failure: "unreadable" };
   }
   const entries = directoryTree[currentPath];
   const nextOffset = offset + 200;

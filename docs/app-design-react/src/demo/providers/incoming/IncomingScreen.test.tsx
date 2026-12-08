@@ -1,33 +1,31 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { incomingGroupPlan } from "../../../test/incomingGroupPlan";
+import { MatchingScreenHarness as MatchingRoute } from "../../../test/MatchingScreenHarness";
 import { IncomingWorkspaceView } from "../../../ui/features/incoming/IncomingWorkspaceView";
 import { I18nProvider } from "../demoPreferences";
-import {
-  type MatchingScreenProps,
-  useMatchingScreenDemoProvider,
-} from "../matching/useMatchingScreenDemoProvider";
 import { initialSourceRoots } from "../sources/SourcesScreen";
-import { IncomingScreen } from "./IncomingScreen";
+import {
+  type IncomingScreenProps,
+  useIncomingScreenDemoProvider,
+} from "./IncomingScreen";
 import {
   createIncomingState,
   type IncomingFiles,
   type IncomingState,
   incomingFixtures,
-  makeGroupPlan,
 } from "./incomingModel";
 import { splitFileIntoNewGroup } from "./incomingSplitModel";
 
-function MatchingRoute(props: MatchingScreenProps) {
-  return (
-    <IncomingWorkspaceView matching={useMatchingScreenDemoProvider(props)} />
-  );
+function IncomingScreenHarness(props: IncomingScreenProps) {
+  return <IncomingWorkspaceView list={useIncomingScreenDemoProvider(props)} />;
 }
 
 function renderOverview(state = createIncomingState()) {
   return render(
     <I18nProvider>
-      <IncomingScreen
+      <IncomingScreenHarness
         files={structuredClone(incomingFixtures.files)}
         roots={initialSourceRoots}
         state={state}
@@ -113,7 +111,7 @@ it("orders expanded source files by tag position rather than filename", () => {
   window.history.replaceState(null, "", "#/incoming-groups?group=hours");
   render(
     <I18nProvider>
-      <IncomingScreen
+      <IncomingScreenHarness
         files={files}
         roots={initialSourceRoots}
         state={createIncomingState()}
@@ -184,7 +182,7 @@ function SplitHarness({
 }) {
   const [state, setState] = useState(initialState);
   return (
-    <IncomingScreen
+    <IncomingScreenHarness
       files={files}
       roots={initialSourceRoots}
       state={state}
@@ -231,12 +229,11 @@ it("splits one exact file only on a menu action, preserving unrelated drafts", a
     "p-hours": { "p-hours-t1": draftAssignment(["hours-f1"], "hours-f1") },
   };
   const hoursDrafts = structuredClone(hours.drafts);
-  initial.plan = makeGroupPlan(
+  initial.plan = incomingGroupPlan(
     initial,
-    north,
     files,
     incomingFixtures.releases,
-    incomingFixtures.providerReleases,
+    north.id,
   );
   expect(initial.plan?.groupId).toBe("north");
   const beforeSelection = structuredClone(initial);
@@ -333,7 +330,11 @@ it("offers a new group only for a ready file when another ready file remains", a
 
   const rendered = render(
     <I18nProvider>
-      <IncomingScreen files={files} roots={initialSourceRoots} state={state} />
+      <IncomingScreenHarness
+        files={files}
+        roots={initialSourceRoots}
+        state={state}
+      />
     </I18nProvider>,
   );
 
@@ -359,7 +360,11 @@ it("offers a new group only for a ready file when another ready file remains", a
   // With only one ready file remaining, neither row can split.
   rendered.rerender(
     <I18nProvider>
-      <IncomingScreen files={files} roots={initialSourceRoots} state={next} />
+      <IncomingScreenHarness
+        files={files}
+        roots={initialSourceRoots}
+        state={next}
+      />
     </I18nProvider>,
   );
   await openActions("First Light");

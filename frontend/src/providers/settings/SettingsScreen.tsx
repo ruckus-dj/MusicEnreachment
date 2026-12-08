@@ -1,12 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import { useOperationFollower } from "../../api/client/useOperationFollower";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   activateToolInstallation,
   checkSettingsMusicbrainz,
@@ -44,23 +36,11 @@ import type {
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
 import {
-  type HashAttempt,
-  registerHashNavigationGuard,
-  resolveHashNavigation,
-  useHashLocation,
-} from "../../app/navigation/hashLocation";
-import {
-  type ApplicationRouteProviderProps,
-  ApplicationSettingsBinder,
-  type ApplicationSettingsModel,
-} from "../../ui/app/ApplicationRouteOutlet";
-import {
   type BackgroundLoadFieldID,
   type BackgroundLoadNumbers,
   type BackgroundLoadQueueID,
   type BackgroundLoadValues,
   backgroundLoadFieldIDs,
-  backgroundLoadFieldInputID,
   backgroundLoadInvalidFields,
   backgroundLoadMaxWorkers,
   backgroundLoadNumbers,
@@ -73,14 +53,22 @@ import {
 } from "../../ui/features/settings/backgroundLoadSettings";
 import type { SettingsGeneralFailureModel } from "../../ui/features/settings/SettingsGeneralSection";
 import type {
-  ManagedPackageCardModel,
   ManagedPackageCatalog,
   ManagedPackageLifeState,
 } from "../../ui/features/settings/SettingsManagedPackageCards";
 import type {
-  SettingsConflictNoticeView,
+  SettingsScreenTabsViewProps,
   SettingsScreenViewProps,
 } from "../../ui/features/settings/SettingsScreenView";
+import type { SettingsTokenSource } from "../../ui/features/settings/SettingsTokenOutlet";
+import type { SettingsFocusField } from "../../ui/features/settings/settingsFocus";
+import type {
+  SettingsDraftConflict,
+  SettingsGuardedSaveEvent,
+  SettingsGuardedSaveOutcome,
+  SettingsReview,
+  SettingsReviewEvent,
+} from "../../ui/features/settings/settingsInteractions";
 import {
   SettingsMessageError,
   type SettingsMessageKey,
@@ -88,22 +76,15 @@ import {
   settingsHttpError,
   settingsMessage,
 } from "../../ui/features/settings/settingsMessages";
-import {
-  isSettingsTabID,
-  parseSettingsRoute,
-  type SettingsTabID,
-  settingsTabFromHash,
-  settingsTabHash,
-} from "../../ui/features/settings/settingsRoute";
 import { browseServerDirectory } from "../components/DirectoryPicker";
 import { normalizeMusicBrainzBaseURL } from "../musicBrainzWebsite";
-import { GitHubTokenFormProvider } from "../tools/GitHubTokenForm";
+import { useGitHubTokenFormModel } from "../tools/GitHubTokenForm";
 import {
   loadManagedToolCatalogs,
   preflightManagedToolInstall,
   startManagedToolInstall,
 } from "../tools/toolWorkflow";
-import { GenreCatalogPanelProvider } from "./GenreCatalogPanel";
+import { useGenreCatalogModel } from "./GenreCatalogPanel";
 import {
   getSettingsDraftStorage,
   readSettingsDraft,
@@ -113,13 +94,28 @@ import {
   settingsDraftIsDirty,
   writeSettingsDraft,
 } from "./settingsDraft";
+import { useSettingsToolOperations } from "./useSettingsToolOperations";
 
 const catalogCheckedKey = "melotrove.catalog-checked-at";
 const cooldownMs = 24 * 60 * 60 * 1000;
+const backgroundFocusFields = {
+  "queue:source-scan": "backgroundQueueSourceScan",
+  "queue:matching-local": "backgroundQueueMatchingLocal",
+  "queue:publication-preparation": "backgroundQueuePublicationPreparation",
+  subprocess_limit: "backgroundSubprocessLimit",
+  musicbrainz_self_hosted_concurrency: "backgroundSelfHostedConcurrency",
+} as const satisfies Record<BackgroundLoadFieldID, SettingsFocusField>;
 let generalSettingsQueue: Promise<void> = Promise.resolve();
 type Kind = InstallationActionInputBodyPackageKind;
-type InstallPlan = { kind: Kind; release: string; plan: InstallPreflightBody };
+type SettingsPackage =
+  SettingsScreenTabsViewProps["tools"]["packages"]["packages"][number];
+type InstallPlan = {
+  plan: InstallPreflightBody;
+  sessionRevision: number;
+  requestRevision: number;
+};
 type MovePlan = {
+  attemptId?: number;
   directory: string;
   removeOld: boolean;
   sourceDirectory: string;
@@ -143,6 +139,11 @@ type ConflictConfirmation = {
   currentValue: unknown;
   onConfirm: () => void;
 };
+type ReviewApproval =
+  | { kind: "install"; preflight: InstallPlan }
+  | { kind: "move"; preflight: MovePlan }
+  | { kind: "outputReset"; revision: number; value: string }
+  | { kind: "conflict"; confirmation: ConflictConfirmation };
 type GeneralFailurePhase = "write" | "confirm";
 type GeneralSettingFailure = {
   revision: number;
@@ -297,14 +298,7 @@ function isBackgroundLoadSettings(
   );
 }
 
-type SettingsSaveOutcome = {
-  status:
-    | "saved"
-    | "invalid"
-    | "confirmation_pending"
-    | "conflict"
-    | "uncertain"
-    | "failed";
+type SettingsSaveOutcome = SettingsGuardedSaveOutcome & {
   group:
     | "concurrency"
     | "matchingThreshold"
@@ -317,7 +311,6 @@ type SettingsSaveOutcome = {
     | "all";
   validSavedTarget?: boolean;
   confirmationRead?: boolean;
-  message?: SettingsFeedback;
 };
 class SettingsLocalizedError extends SettingsMessageError {}
 class SettingsConflictError extends SettingsLocalizedError {}
@@ -330,27 +323,6 @@ class SettingsValidationError extends Error {
       reason instanceof SettingsMessageError
         ? reason.descriptor
         : reason.message;
-  }
-}
-
-function conflictLabel(group: ConflictGroup, locale: "en" | "ru"): string {
-  switch (group) {
-    case "concurrency":
-      return settingsMessage(locale, "conflictConcurrency");
-    case "matchingThreshold":
-      return settingsMessage(locale, "conflictMatchingThreshold");
-    case "publicationTemplate":
-      return settingsMessage(locale, "conflictTemplate");
-    case "musicBrainz":
-      return settingsMessage(locale, "conflictMusicBrainz");
-    case "backgroundLoad":
-      return settingsMessage(locale, "conflictBackgroundLoad");
-    case "workDirectory":
-      return settingsMessage(locale, "conflictWorkDirectory");
-    case "toolsDirectory":
-      return settingsMessage(locale, "conflictToolsDirectory");
-    case "outputDirectory":
-      return settingsMessage(locale, "conflictOutputDirectory");
   }
 }
 
@@ -635,36 +607,19 @@ function activeOperation(operation: OperationResponse) {
   );
 }
 
-type SettingsScreenData = {
-  model: ApplicationSettingsModel;
-  operations: OperationResponse[];
-  onOperation: (snapshot: OperationResponse) => void | Promise<void>;
-};
-
-export function ProductionSettingsBinder({
-  children,
-}: ApplicationRouteProviderProps) {
-  const { model, operations, onOperation } = useSettingsModel();
-  return (
-    <ApplicationSettingsBinder model={model}>
-      {model.ready &&
-        operations.map((operation) =>
-          operation.state === "queued" || operation.state === "running" ? (
-            <ToolOperationFollower
-              key={operation.id}
-              operation={operation}
-              onSnapshot={onOperation}
-            />
-          ) : null,
-        )}
-      {children}
-    </ApplicationSettingsBinder>
-  );
+function tokenSource(
+  hasToken: boolean,
+  onChanged: () => void | Promise<void>,
+): SettingsTokenSource {
+  return {
+    useModel: function useModel() {
+      return useGitHubTokenFormModel({ hasToken, onChanged });
+    },
+  };
 }
 
-function useSettingsModel(): SettingsScreenData {
+export function useProductionSettingsModel(): SettingsScreenViewProps {
   const { locale } = useI18n();
-  const hash = useHashLocation();
   const t = (
     key: Parameters<typeof settingsMessage>[1],
     values?: Parameters<typeof settingsMessage>[2],
@@ -683,18 +638,33 @@ function useSettingsModel(): SettingsScreenData {
     undefined,
   );
   const backgroundLoadErrorRef = useRef<SettingsFeedback | "">("");
-  const [activeSettingsTab, setActiveSettingsTab] = useState<SettingsTabID>(
-    () => settingsTabFromHash(hash),
+  const [conflictGeneration, refreshConflictNotices] = useState(0);
+  const [reviewApprovals] = useState(
+    () => new WeakMap<object, ReviewApproval>(),
   );
-  const [conflictConfirmation, setConflictConfirmation] =
-    useState<ConflictConfirmation>();
-  const [navigationAttempt, setNavigationAttempt] = useState<HashAttempt>();
-  const [navigationError, setNavigationError] = useState<SettingsFeedback | "">(
-    "",
+  const reviewListener =
+    useRef<(event: SettingsReviewEvent) => void>(undefined);
+  const subscribeReviews = useCallback(
+    (listener: (event: SettingsReviewEvent) => void) => {
+      reviewListener.current = listener;
+      return () => {
+        if (reviewListener.current === listener)
+          reviewListener.current = undefined;
+      };
+    },
+    [],
   );
-  const [activeConflicts, setActiveConflicts] = useState<
-    Partial<Record<ConflictGroup, boolean>>
-  >({});
+  const publishReviewEvent = useCallback((event: SettingsReviewEvent) => {
+    reviewListener.current?.(event);
+  }, []);
+  const issueReview = (
+    approval: ReviewApproval,
+    describe: (receipt: object) => SettingsReview,
+  ) => {
+    const receipt = {};
+    reviewApprovals.set(receipt, approval);
+    publishReviewEvent({ type: "review", review: describe(receipt) });
+  };
   const authorizedConflictExpected = useRef<
     Partial<Record<ConflictGroup, unknown>>
   >({});
@@ -712,7 +682,6 @@ function useSettingsModel(): SettingsScreenData {
   const [initialLoadComplete, setInitialLoadComplete] = useState(false);
   const [draftStorageWarning, setDraftStorageWarning] = useState(false);
   const [operations, setOperations] = useState<OperationResponse[]>([]);
-  const [acoustIDApplicationKey, setAcoustIDApplicationKey] = useState("");
   const [authEnabledDraft, setAuthEnabledDraft] = useState<
     boolean | undefined
   >();
@@ -799,13 +768,10 @@ function useSettingsModel(): SettingsScreenData {
   const [selectedRelease, setSelectedRelease] = useState<
     Partial<Record<Kind, string>>
   >({});
-  const [installDialog, setInstallDialog] = useState<InstallPlan>();
-  const [outputDialog, setOutputDialog] = useState(false);
   const [moveDirectory, setMoveDirectory] = useState(
     () => restoredSettingsDraft?.toolsDirectoryCandidate?.value ?? "",
   );
   const [removeOld, setRemoveOld] = useState(false);
-  const [movePlan, setMovePlan] = useState<MovePlan>();
   const [busy, setBusy] = useState(false);
   const [generalPendingCount, setGeneralPendingCount] = useState(0);
   const generalPending = useRef(0);
@@ -814,36 +780,31 @@ function useSettingsModel(): SettingsScreenData {
   >({});
   const [error, setError] = useState<SettingsFeedback | "">("");
   const [loadError, setLoadError] = useState<SettingsFeedback | "">("");
-  const [installDialogError, setInstallDialogError] = useState<
-    SettingsFeedback | ""
-  >("");
-  const [moveDialogError, setMoveDialogError] = useState<SettingsFeedback | "">(
-    "",
-  );
-  const [outputDialogError, setOutputDialogError] = useState<
-    SettingsFeedback | ""
-  >("");
+  const [moveFailure, setMoveFailure] = useState<SettingsFeedback | "">("");
   const [notice, setNotice] = useState<SettingsNotice | null>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
-  const latestNavigationAttempt = useRef<HashAttempt | undefined>(undefined);
-  const capturedNavigationAnchor = useRef<HTMLAnchorElement | null>(null);
-  const navigationReturnFocus = useRef<HTMLElement | null>(null);
-  const navigationEditedControl = useRef<HTMLElement | null>(null);
-  const navigationFocusRestorePending = useRef(false);
-  const alert = useRef<HTMLParagraphElement>(null);
-  const loadErrorAlert = useRef<HTMLParagraphElement>(null);
-  const moveDialogAlert = useRef<HTMLParagraphElement>(null);
-  const navigationDialogRef = useRef<HTMLDialogElement>(null);
-  const catalogAlert = useRef<HTMLParagraphElement>(null);
+  const latestNavigationAttempt = useRef<number>(undefined);
+  const guardedSaveListener =
+    useRef<(event: SettingsGuardedSaveEvent) => void>(undefined);
+  const subscribeGuardedSaves = useCallback(
+    (listener: (event: SettingsGuardedSaveEvent) => void) => {
+      guardedSaveListener.current = listener;
+      return () => {
+        if (guardedSaveListener.current === listener)
+          guardedSaveListener.current = undefined;
+      };
+    },
+    [],
+  );
+  const publishGuardedSave = (
+    attemptId: number,
+    outcome: SettingsGuardedSaveOutcome,
+  ) => guardedSaveListener.current?.({ attemptId, outcome });
   const automaticCatalogRequested = useRef(false);
   const catalogRequestInFlight = useRef(false);
   const screenLoadInFlight = useRef(false);
   const mountedRef = useRef(true);
   const mountGeneration = useRef(0);
   const screenLoadGeneration = useRef(0);
-  const dialogReturnFocusRef = useRef<HTMLElement | null>(null);
-  const pendingTabFocusTarget = useRef<HTMLElement | null>(null);
-  const dialogFocusRestorePending = useRef(false);
   const moveDirectoryRef = useRef(
     restoredSettingsDraft?.toolsDirectoryCandidate?.value ?? "",
   );
@@ -869,54 +830,13 @@ function useSettingsModel(): SettingsScreenData {
   const effectiveBusy = busy || generalPendingCount > 0;
   const isEffectivelyBusy = () => busy || generalPending.current > 0;
 
-  const showSettingsTab = useCallback((tab: SettingsTabID) => {
-    setActiveSettingsTab(tab);
-    if (typeof window === "undefined") return;
-    const nextHash = settingsTabHash(tab);
-    if (window.location.hash === nextHash) return;
-    window.location.hash = nextHash;
-  }, []);
-
-  const selectSettingsTab = (value: string) => {
-    if (!isSettingsTabID(value)) return;
-    setActiveSettingsTab(value);
-    if (typeof window === "undefined") return;
-    const nextHash = settingsTabHash(value);
-    if (window.location.hash !== nextHash) window.location.hash = nextHash;
-  };
-
-  useEffect(() => {
-    setActiveSettingsTab(settingsTabFromHash(hash));
-  }, [hash]);
-
-  const focusSettingsTarget = useCallback(
-    (target: HTMLElement | null) => {
-      if (!target) return;
-      const targetTab = settingsTargetTab(target);
-      if (isSettingsTabID(targetTab) && targetTab !== activeSettingsTab) {
-        pendingTabFocusTarget.current = target;
-        showSettingsTab(targetTab);
-        return;
-      }
-      pendingTabFocusTarget.current = null;
-      requestSettingsFocus(target);
-    },
-    [activeSettingsTab, showSettingsTab],
-  );
-
-  const restoreDialogFocus = useCallback(() => {
-    const trigger = dialogReturnFocusRef.current;
-    dialogReturnFocusRef.current = null;
-    focusSettingsTarget(trigger);
-  }, [focusSettingsTarget]);
-
   const invalidateMovePlan = useCallback(() => {
     moveRequestRevision.current += 1;
     const hadPendingRequest = movePendingRequest.current !== 0;
     movePendingRequest.current = 0;
-    setMovePlan(undefined);
+    publishReviewEvent({ type: "invalidate", kind: "move" });
     if (hadPendingRequest) setBusy(false);
-  }, []);
+  }, [publishReviewEvent]);
   const setMoveDirectoryValue = useCallback(
     (directory: string) => {
       moveDirectoryRef.current = directory;
@@ -1124,13 +1044,6 @@ function useSettingsModel(): SettingsScreenData {
     ],
   );
 
-  const shouldBlockNavigation = useCallback(
-    (destination: string) =>
-      parseSettingsRoute(destination) === undefined &&
-      hasUnsavedSettingsTextDrafts(),
-    [hasUnsavedSettingsTextDrafts],
-  );
-
   const refreshState = useCallback(
     async (
       ack?: (fresh: SetupStateBody) => void,
@@ -1209,8 +1122,19 @@ function useSettingsModel(): SettingsScreenData {
       onConfirm();
       return false;
     }
-    setConflictConfirmation({ group, currentValue, onConfirm });
+    requestConflictApproval({ group, currentValue, onConfirm });
     return true;
+  }
+
+  function requestConflictApproval(confirmation: ConflictConfirmation) {
+    issueReview({ kind: "conflict", confirmation }, (receipt) => ({
+      kind: "conflict",
+      receipt,
+      replacement: {
+        group: confirmation.group,
+        value: displaySettingValue(confirmation.currentValue),
+      },
+    }));
   }
 
   function expectedForSave<T>(group: ConflictGroup, fallback: T): T {
@@ -1221,10 +1145,6 @@ function useSettingsModel(): SettingsScreenData {
     return expected;
   }
 
-  function continueEditingConflict(group: ConflictGroup) {
-    setActiveConflicts((previous) => ({ ...previous, [group]: false }));
-  }
-
   async function acceptSettingsWrite<
     T extends { status: number },
     S extends T["status"],
@@ -1232,12 +1152,7 @@ function useSettingsModel(): SettingsScreenData {
     if (response.status === 409) {
       try {
         await refreshState();
-        setActiveConflicts((previous) => {
-          const next = { ...previous };
-          for (const group of Object.keys(next) as ConflictGroup[])
-            if (group in conflictValues) next[group] = true;
-          return next;
-        });
+        refreshConflictNotices((generation) => generation + 1);
       } catch (reason) {
         throw new SettingsConflictError(
           settingsNotice("settingsConflictRefreshFailed", {
@@ -1349,63 +1264,8 @@ function useSettingsModel(): SettingsScreenData {
     };
   }, []);
   useEffect(() => {
-    requestSettingsFocus(heading.current);
     void loadScreen();
   }, [loadScreen]);
-  useEffect(() => {
-    if (error && !installDialog && !movePlan)
-      requestSettingsFocus(alert.current);
-  }, [error, installDialog, movePlan]);
-  useLayoutEffect(() => {
-    if (moveDialogError && activeSettingsTab === "tools" && !navigationAttempt)
-      requestSettingsFocus(moveDialogAlert.current);
-  }, [activeSettingsTab, moveDialogError, navigationAttempt]);
-  useLayoutEffect(() => {
-    const target = pendingTabFocusTarget.current;
-    if (!target) return;
-    const targetTab = settingsTargetTab(target);
-    if (targetTab && targetTab === activeSettingsTab) {
-      pendingTabFocusTarget.current = null;
-      requestSettingsFocus(target);
-    }
-  }, [activeSettingsTab]);
-  useLayoutEffect(() => {
-    if (
-      dialogFocusRestorePending.current &&
-      !installDialog &&
-      !movePlan &&
-      !outputDialog &&
-      !effectiveBusy
-    ) {
-      dialogFocusRestorePending.current = false;
-      restoreDialogFocus();
-    }
-  }, [
-    effectiveBusy,
-    installDialog,
-    movePlan,
-    outputDialog,
-    restoreDialogFocus,
-  ]);
-  useLayoutEffect(() => {
-    if (navigationAttempt || !navigationFocusRestorePending.current) return;
-    navigationFocusRestorePending.current = false;
-    if (settingsDialogIsOpen()) return;
-    const target = [
-      navigationReturnFocus.current,
-      navigationEditedControl.current,
-    ].find((candidate) => candidate?.isConnected);
-    navigationReturnFocus.current = null;
-    navigationEditedControl.current = null;
-    focusSettingsTarget(target ?? null);
-  }, [focusSettingsTarget, navigationAttempt]);
-  useEffect(() => {
-    if (catalogError) requestSettingsFocus(catalogAlert.current);
-  }, [catalogError]);
-  useEffect(() => {
-    if (loadError) requestSettingsFocus(loadErrorAlert.current);
-  }, [loadError]);
-
   const requestCatalog = useCallback(async () => {
     if (!mountedRef.current || catalogRequestInFlight.current) return;
     const generation = mountGeneration.current;
@@ -1552,86 +1412,6 @@ function useSettingsModel(): SettingsScreenData {
     );
     setDraftStorageWarning(!stored && dirty);
   }, [initialLoadComplete, persistedSettingsDraftSnapshot, state]);
-  useLayoutEffect(() => {
-    const captureNavigationAnchor = (event: MouseEvent) => {
-      capturedNavigationAnchor.current = null;
-      if (
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.shiftKey ||
-        event.altKey
-      )
-        return;
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const anchor = target.closest<HTMLAnchorElement>("a[href]");
-      if (
-        !anchor ||
-        anchor.hasAttribute("download") ||
-        (anchor.target && anchor.target.toLowerCase() !== "_self")
-      )
-        return;
-      const destination = new URL(anchor.href, window.location.href);
-      const current = new URL(window.location.href);
-      if (
-        destination.origin === current.origin &&
-        destination.pathname === current.pathname &&
-        destination.search === current.search &&
-        destination.hash &&
-        destination.hash !== window.location.hash
-      ) {
-        capturedNavigationAnchor.current = anchor;
-        queueMicrotask(() => {
-          if (capturedNavigationAnchor.current === anchor)
-            capturedNavigationAnchor.current = null;
-        });
-      }
-    };
-    window.addEventListener("click", captureNavigationAnchor, true);
-    const unregister = registerHashNavigationGuard({
-      shouldBlock: shouldBlockNavigation,
-      onBlocked: (attempt) => {
-        const anchor = capturedNavigationAnchor.current;
-        capturedNavigationAnchor.current = null;
-        navigationReturnFocus.current =
-          anchor?.isConnected &&
-          new URL(anchor.href, window.location.href).hash === attempt.to
-            ? anchor
-            : null;
-        const activeControl = settingsFocusedControl(
-          navigationDialogRef.current,
-        );
-        const templateDraft = publicationPathTemplate.snapshot();
-        const templateDirty =
-          templateDraft.value !== undefined &&
-          templateDraft.baseline !== undefined &&
-          templateDraft.value !== templateDraft.baseline;
-        navigationEditedControl.current =
-          activeControl ??
-          (templateDirty
-            ? resolveSettingsFocusTarget("publicationTemplate")
-            : null);
-        latestNavigationAttempt.current = attempt;
-        setNavigationAttempt(attempt);
-        setNavigationError("");
-      },
-    });
-    return () => {
-      window.removeEventListener("click", captureNavigationAnchor, true);
-      unregister();
-    };
-  }, [publicationPathTemplate.snapshot, shouldBlockNavigation]);
-  useEffect(() => {
-    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!hasUnsavedSettingsTextDrafts()) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    window.addEventListener("beforeunload", handleBeforeUnload);
-    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [hasUnsavedSettingsTextDrafts]);
 
   async function mutate<
     T extends { status: number },
@@ -1684,14 +1464,7 @@ function useSettingsModel(): SettingsScreenData {
       return { status: "saved", group: "all" };
     } catch (reason) {
       const conflict = reason instanceof SettingsConflictError;
-      if (conflict) {
-        setActiveConflicts((previous) => {
-          const next = { ...previous };
-          for (const group of Object.keys(next) as ConflictGroup[])
-            if (group in conflictValues) next[group] = true;
-          return next;
-        });
-      }
+      if (conflict) refreshConflictNotices((generation) => generation + 1);
       const report = isCurrent()
         ? conflict
           ? true
@@ -1862,7 +1635,9 @@ function useSettingsModel(): SettingsScreenData {
     return (await attempt) ?? { status: "failed", group: "concurrency" };
   }
 
-  async function saveBackgroundLoad(): Promise<SettingsSaveOutcome> {
+  async function saveBackgroundLoad(
+    attemptId?: number,
+  ): Promise<SettingsSaveOutcome> {
     if (isEffectivelyBusy())
       return { status: "failed", group: "backgroundLoad" };
     const draft = backgroundLoadDraft.capture();
@@ -1876,20 +1651,14 @@ function useSettingsModel(): SettingsScreenData {
     if (!submitted || !expectedBase) {
       const invalid = backgroundLoadInvalidFields(draft.value);
       const first = backgroundLoadFieldIDs.find((field) => invalid[field]);
-      if (first) {
-        const input = document.getElementById(
-          backgroundLoadFieldInputID(first),
-        );
-        if (input) {
-          if (latestNavigationAttempt.current)
-            navigationEditedControl.current = input;
-          else requestSettingsFocus(input);
-        }
-      }
+      const field = first && backgroundFocusFields[first];
+      if (field && attemptId === undefined)
+        publishReviewEvent({ type: "invalid", field });
       return {
         status: "invalid",
         group: "backgroundLoad",
         message: settingsNotice("backgroundLoadMustBeInRange"),
+        field,
       };
     }
     let attempt: Promise<SettingsSaveOutcome> | undefined;
@@ -1903,13 +1672,6 @@ function useSettingsModel(): SettingsScreenData {
             detail: message(backgroundLoadErrorRef.current),
           }),
         };
-      }
-      if (result.status === "saved") {
-        const pendingNavigation = latestNavigationAttempt.current;
-        if (pendingNavigation && !hasUnsavedSettingsTextDrafts())
-          resolveNavigation(pendingNavigation, "leave");
-      } else if (latestNavigationAttempt.current) {
-        setNavigationError(result.message ?? settingsNotice("saveLeaveFailed"));
       }
       return result;
     };
@@ -1948,18 +1710,18 @@ function useSettingsModel(): SettingsScreenData {
           backgroundLoadDraft.beginSave,
           backgroundLoadDraft.endSave,
           draft,
-        ).then((result) => finalize({ ...result, group: "backgroundLoad" }));
+        ).then((result) => {
+          const outcome = finalize({ ...result, group: "backgroundLoad" });
+          // A replacement may be approved after the original save returned.
+          if (confirmationPending && attemptId !== undefined)
+            publishGuardedSave(attemptId, outcome);
+          return outcome;
+        });
       },
     );
     if (confirmationPending)
       return { status: "confirmation_pending", group: "backgroundLoad" };
-    const result = finalize(
-      (await attempt) ?? {
-        status: "failed",
-        group: "backgroundLoad",
-      },
-    );
-    return result;
+    return (await attempt) ?? { status: "failed", group: "backgroundLoad" };
   }
 
   async function saveMatchingThreshold(): Promise<SettingsSaveOutcome> {
@@ -2417,14 +2179,30 @@ function useSettingsModel(): SettingsScreenData {
     );
   }
 
-  function closeOutputDialog(force = false) {
-    if (isEffectivelyBusy() && !force) return;
-    dialogFocusRestorePending.current = true;
-    setOutputDialogError("");
-    setOutputDialog(false);
+  function requestOutputApproval() {
+    const draft = outputDirectory.capture();
+    if (draft.value === undefined) return;
+    setError("");
+    issueReview(
+      { kind: "outputReset", revision: draft.revision, value: draft.value },
+      (receipt) => ({ kind: "outputReset", receipt }),
+    );
   }
 
-  async function confirmOutputDirectory() {
+  async function confirmOutputDirectory(
+    approval: Extract<ReviewApproval, { kind: "outputReset" }>,
+    receipt: object,
+  ) {
+    if (isEffectivelyBusy() || !reviewApprovals.has(receipt)) return;
+    const savedDraft = outputDirectory.capture();
+    if (
+      savedDraft.revision !== approval.revision ||
+      savedDraft.value !== approval.value
+    ) {
+      reviewApprovals.delete(receipt);
+      publishReviewEvent({ type: "invalidate", kind: "outputReset" });
+      return;
+    }
     if (
       "outputDirectory" in conflictValues &&
       !Object.hasOwn(authorizedConflictExpected.current, "outputDirectory")
@@ -2432,14 +2210,11 @@ function useSettingsModel(): SettingsScreenData {
       const current = state?.settings.output_directory;
       if (current !== undefined)
         confirmConflictingSave("outputDirectory", current, () => {
-          void confirmOutputDirectory();
+          void confirmOutputDirectory(approval, receipt);
         });
       return;
     }
-    if (isEffectivelyBusy()) return;
-    const savedDraft = outputDirectory.capture();
-    const output = savedDraft.value;
-    if (output === undefined) return;
+    const output = approval.value;
     // This approval belongs to this attempt, even if the running-work check blocks it.
     const expectedOutput = expectedForSave(
       "outputDirectory",
@@ -2447,11 +2222,15 @@ function useSettingsModel(): SettingsScreenData {
     );
     outputDirectory.beginSave(savedDraft.revision);
     setBusy(true);
-    setOutputDialogError("");
+    publishReviewEvent({ type: "feedback", receipt });
     setNotice(null);
     try {
       if (await readRunningOperations()) {
-        setOutputDialogError(settingsNotice("waitForRunningOperations"));
+        publishReviewEvent({
+          type: "feedback",
+          receipt,
+          feedback: { kind: "running" },
+        });
         return;
       }
       await acceptSettingsWrite(
@@ -2478,50 +2257,55 @@ function useSettingsModel(): SettingsScreenData {
         );
       }
       setNotice(settingsNotice("outputDirectoryChanged"));
-      closeOutputDialog(true);
+      reviewApprovals.delete(receipt);
+      publishReviewEvent({ type: "invalidate", kind: "outputReset" });
     } catch (reason) {
-      setOutputDialogError(message(reason));
+      publishReviewEvent({
+        type: "feedback",
+        receipt,
+        feedback: message(reason),
+      });
     } finally {
       outputDirectory.endSave(savedDraft.revision);
       setBusy(false);
     }
   }
 
-  async function saveAcoustIDApplicationKey() {
-    if (isEffectivelyBusy() || acoustIDApplicationKey.length === 0) return;
+  async function writeAcoustIDApplicationKey(
+    write: () => Promise<void>,
+    success: "acoustIdSaved" | "acoustIdDeleted",
+  ) {
+    if (isEffectivelyBusy()) return false;
     setBusy(true);
     setError("");
     setNotice(null);
     try {
-      settingsSuccessful(
-        await setAcoustidApplicationKey({ key: acoustIDApplicationKey }),
-        204,
-      );
-      setAcoustIDApplicationKey("");
-      await refreshState();
-      setNotice(settingsNotice("acoustIdSaved"));
+      await write();
     } catch (reason) {
       setError(message(reason));
-    } finally {
       setBusy(false);
+      return false;
     }
+    // The key has been accepted even if refreshing the saved status fails.
+    // Keep controls busy through that refresh, but let the UI clear the draft.
+    void refreshState()
+      .then(() => setNotice(settingsNotice(success)))
+      .catch((reason) => setError(message(reason)))
+      .finally(() => setBusy(false));
+    return true;
   }
 
-  async function deleteAcoustIDApplicationKey() {
-    if (isEffectivelyBusy()) return;
-    setBusy(true);
-    setError("");
-    setNotice(null);
-    try {
+  function saveAcoustIDApplicationKey(key: string) {
+    if (key.length === 0) return false;
+    return writeAcoustIDApplicationKey(async () => {
+      settingsSuccessful(await setAcoustidApplicationKey({ key }), 204);
+    }, "acoustIdSaved");
+  }
+
+  function deleteAcoustIDApplicationKey() {
+    return writeAcoustIDApplicationKey(async () => {
       settingsSuccessful(await deleteAcoustidApplicationKey(), 204);
-      setAcoustIDApplicationKey("");
-      await refreshState();
-      setNotice(settingsNotice("acoustIdDeleted"));
-    } catch (reason) {
-      setError(message(reason));
-    } finally {
-      setBusy(false);
-    }
+    }, "acoustIdDeleted");
   }
 
   function validConcurrency(value: string) {
@@ -2790,7 +2574,7 @@ function useSettingsModel(): SettingsScreenData {
           void checkMusicBrainz();
         };
         if (identityConflict)
-          setConflictConfirmation({
+          requestConflictApproval({
             group: "musicBrainz",
             currentValue,
             onConfirm,
@@ -3060,7 +2844,7 @@ function useSettingsModel(): SettingsScreenData {
   }
 
   async function saveEligibleTextDrafts(
-    attempt: HashAttempt,
+    attemptId: number,
   ): Promise<SettingsSaveOutcome> {
     if (isEffectivelyBusy())
       return {
@@ -3069,27 +2853,19 @@ function useSettingsModel(): SettingsScreenData {
         message: settingsNotice("waitForRequest"),
       };
     if (outputDirectory.dirty) {
-      dialogReturnFocusRef.current =
-        settingsNavigationSaveControl(navigationDialogRef.current) ??
-        heading.current;
-      setError("");
-      setOutputDialogError("");
-      setOutputDialog(true);
+      requestOutputApproval();
       return { status: "confirmation_pending", group: "outputDirectory" };
     }
     if (
       moveDirectoryBaseline.current !== undefined &&
       moveDirectoryRef.current !== moveDirectoryBaseline.current
     ) {
-      const opener =
-        settingsNavigationSaveControl(navigationDialogRef.current) ??
-        heading.current;
-      return preflightMove(opener, attempt);
+      return preflightMove(attemptId);
     }
 
     const textSaves: Array<[boolean, () => Promise<SettingsSaveOutcome>]> = [
       [sourceFileConcurrency.dirty, saveConcurrency],
-      [backgroundLoadDraft.dirty, saveBackgroundLoad],
+      [backgroundLoadDraft.dirty, () => saveBackgroundLoad(attemptId)],
       [matchingThreshold.dirty, saveMatchingThreshold],
       [publicationPathTemplate.dirty, savePublicationTemplate],
       [workDirectory.dirty, saveWorkDirectory],
@@ -3101,17 +2877,20 @@ function useSettingsModel(): SettingsScreenData {
       const currentDraft =
         outcome.group === "concurrency"
           ? sourceFileConcurrency.capture()
-          : outcome.group === "backgroundLoad"
-            ? backgroundLoadDraft.capture()
-            : outcome.group === "matchingThreshold"
-              ? matchingThreshold.capture()
-              : outcome.group === "publicationTemplate"
-                ? publicationPathTemplate.capture()
-                : workDirectory.capture();
+          : outcome.group === "matchingThreshold"
+            ? matchingThreshold.capture()
+            : outcome.group === "publicationTemplate"
+              ? publicationPathTemplate.capture()
+              : workDirectory.capture();
+      const currentLoad = backgroundLoadDraft.capture();
       const draftStillDirty =
-        currentDraft.value !== undefined &&
-        currentDraft.baseline !== undefined &&
-        currentDraft.value !== currentDraft.baseline;
+        outcome.group === "backgroundLoad"
+          ? currentLoad.value !== undefined &&
+            currentLoad.baseline !== undefined &&
+            !backgroundLoadValuesEqual(currentLoad.value, currentLoad.baseline)
+          : currentDraft.value !== undefined &&
+            currentDraft.baseline !== undefined &&
+            currentDraft.value !== currentDraft.baseline;
       if (draftStillDirty)
         return {
           status: "failed",
@@ -3126,87 +2905,37 @@ function useSettingsModel(): SettingsScreenData {
     return { status: "saved", group: "all" };
   }
 
-  function resolveNavigation(
-    attempt: HashAttempt,
-    resolution: "stay" | "leave",
-  ) {
-    if (latestNavigationAttempt.current?.id !== attempt.id) return false;
-    const resolved = resolveHashNavigation(attempt.id, resolution);
-    if (
-      !resolved &&
-      (resolution !== "stay" ||
-        latestNavigationAttempt.current?.id !== attempt.id ||
-        window.location.hash !== attempt.from)
-    )
-      return false;
-    navigationFocusRestorePending.current = resolution === "stay";
-    latestNavigationAttempt.current = undefined;
-    setNavigationAttempt(undefined);
-    setNavigationError("");
-    return true;
-  }
-
-  function keepDraftAndLeave(attempt: HashAttempt) {
+  function keepNavigationDraft() {
     const storage = getSettingsDraftStorage();
     const persisted = writeSettingsDraft(
       storage,
       currentSettingsDraftSnapshot(),
     );
-    if (!persisted) {
-      setDraftStorageWarning(true);
-      setNavigationError(settingsNotice("errorSavingDraft"));
-      return;
-    }
-    resolveNavigation(attempt, "leave");
+    if (!persisted) setDraftStorageWarning(true);
+    return persisted;
   }
 
-  function discardDraftAndLeave(attempt: HashAttempt) {
+  function discardNavigationDraft() {
     const storage = getSettingsDraftStorage();
-    if (!writeSettingsDraft(storage, null)) {
-      writeSettingsDraft(storage, currentSettingsDraftSnapshot());
-      setDraftStorageWarning(true);
-      setNavigationError(settingsNotice("errorDiscardingDraft"));
-      return;
-    }
-    if (!resolveNavigation(attempt, "leave"))
-      writeSettingsDraft(storage, currentSettingsDraftSnapshot());
+    if (writeSettingsDraft(storage, null)) return true;
+    writeSettingsDraft(storage, currentSettingsDraftSnapshot());
+    setDraftStorageWarning(true);
+    return false;
   }
 
-  async function saveDraftAndLeave(attempt: HashAttempt) {
-    setNavigationError("");
-    const outcome = await saveEligibleTextDrafts(attempt);
-    if (latestNavigationAttempt.current?.id !== attempt.id) return;
-    if (outcome.status === "saved" && !hasUnsavedSettingsTextDrafts()) {
-      resolveNavigation(attempt, "leave");
-      return;
-    }
-    const messages: Record<SettingsSaveOutcome["status"], SettingsNotice> = {
-      saved: settingsNotice("saveLeaveNewChanges"),
-      invalid: settingsNotice("saveLeaveInvalid"),
-      confirmation_pending: settingsNotice("saveLeaveConfirmation"),
-      conflict: settingsNotice("saveLeaveConflict"),
-      uncertain: settingsNotice("saveLeaveUncertain"),
-      failed: settingsNotice("saveLeaveFailed"),
-    };
-    setNavigationError(outcome.message || messages[outcome.status]);
-  }
-
-  function closeInstallDialog() {
-    dialogFocusRestorePending.current = true;
+  function endInstallReview() {
     installSessionRevision.current += 1;
     installRequestRevision.current += 1;
     installPendingRequest.current = 0;
     installStartRevision.current += 1;
-    setInstallDialogError("");
     setBusy(false);
-    setInstallDialog(undefined);
+    publishReviewEvent({ type: "invalidate", kind: "install" });
   }
-  function closeMoveDialog() {
-    dialogFocusRestorePending.current = true;
+  function endMoveReview() {
     moveSessionRevision.current += 1;
     invalidateMovePlan();
     moveStartRevision.current += 1;
-    setMoveDialogError("");
+    setMoveFailure("");
     setBusy(false);
   }
   const loadCatalogNow = () => {
@@ -3221,7 +2950,6 @@ function useSettingsModel(): SettingsScreenData {
     const sessionRevision = ++installSessionRevision.current;
     const requestRevision = ++installRequestRevision.current;
     installPendingRequest.current = requestRevision;
-    setInstallDialogError("");
     setError("");
     setBusy(true);
     try {
@@ -3235,7 +2963,22 @@ function useSettingsModel(): SettingsScreenData {
         requestRevision !== installRequestRevision.current
       )
         return;
-      if (plan.conflicts?.length) setInstallDialog({ kind, release, plan });
+      if (plan.conflicts?.length)
+        issueReview(
+          {
+            kind: "install",
+            preflight: { plan, sessionRevision, requestRevision },
+          },
+          (receipt) => ({
+            kind: "install",
+            receipt,
+            preflight: {
+              release,
+              targets: [...(plan.targets || [])],
+              conflicts: [...(plan.conflicts || [])],
+            },
+          }),
+        );
       else await startInstall(plan, [], sessionRevision);
     } catch (reason) {
       if (
@@ -3271,18 +3014,23 @@ function useSettingsModel(): SettingsScreenData {
         startRevision !== installStartRevision.current)
     )
       return;
-    closeInstallDialog();
+    endInstallReview();
   }
-  async function confirmInstall() {
-    if (!installDialog) return;
-    const sessionRevision = installSessionRevision.current;
+  async function confirmInstall(approval: InstallPlan, receipt: object) {
+    const { plan, sessionRevision, requestRevision } = approval;
+    if (
+      isEffectivelyBusy() ||
+      sessionRevision !== installSessionRevision.current ||
+      requestRevision !== installRequestRevision.current
+    )
+      return;
     const startRevision = ++installStartRevision.current;
     setBusy(true);
-    setInstallDialogError("");
+    publishReviewEvent({ type: "feedback", receipt });
     try {
       const started = await startManagedToolInstall(
-        installDialog.plan,
-        [...(installDialog.plan.conflicts || [])],
+        plan,
+        [...(plan.conflicts || [])],
         settingsHttpError,
       );
       setOperations((previous) => [
@@ -3294,13 +3042,18 @@ function useSettingsModel(): SettingsScreenData {
         startRevision !== installStartRevision.current
       )
         return;
-      closeInstallDialog();
+      reviewApprovals.delete(receipt);
+      endInstallReview();
     } catch (reason) {
       if (
         sessionRevision === installSessionRevision.current &&
         startRevision === installStartRevision.current
       )
-        setInstallDialogError(message(reason));
+        publishReviewEvent({
+          type: "feedback",
+          receipt,
+          feedback: message(reason),
+        });
     } finally {
       if (
         sessionRevision === installSessionRevision.current &&
@@ -3359,8 +3112,7 @@ function useSettingsModel(): SettingsScreenData {
     }
   }
   async function preflightMove(
-    opener: HTMLElement | null,
-    attempt?: HashAttempt,
+    attemptId?: number,
   ): Promise<SettingsSaveOutcome> {
     const group = "toolsDirectory";
     if (!platformReady || isEffectivelyBusy()) {
@@ -3377,11 +3129,8 @@ function useSettingsModel(): SettingsScreenData {
       const current = state?.settings.tools_directory;
       if (current !== undefined)
         confirmConflictingSave("toolsDirectory", current, () => {
-          void preflightMove(opener, attempt).then((outcome) => {
-            if (attempt && latestNavigationAttempt.current?.id === attempt.id)
-              setNavigationError(
-                outcome.message || settingsNotice("saveLeaveConfirmation"),
-              );
+          void preflightMove(attemptId).then((outcome) => {
+            if (attemptId !== undefined) publishGuardedSave(attemptId, outcome);
           });
         });
       return { status: "confirmation_pending", group };
@@ -3397,15 +3146,15 @@ function useSettingsModel(): SettingsScreenData {
       requestRevision === moveRequestRevision.current &&
       inputRevision === moveInputRevision.current &&
       sessionRevision === moveSessionRevision.current &&
-      (attempt
-        ? latestNavigationAttempt.current?.id === attempt.id
-        : !latestNavigationAttempt.current &&
+      (attemptId !== undefined
+        ? latestNavigationAttempt.current === attemptId
+        : latestNavigationAttempt.current === undefined &&
           window.location.hash === originHash);
     movePendingRequest.current = requestRevision;
     const sourceDirectory = state?.settings.tools_directory || "";
     setBusy(true);
     setError("");
-    setMoveDialogError("");
+    setMoveFailure("");
     try {
       const preflight = await preflightToolsRootMove({
         expected_tools_directory: expectedForSave(
@@ -3418,8 +3167,8 @@ function useSettingsModel(): SettingsScreenData {
       if (!ownsReview()) return { status: "failed", group };
       const response = await acceptSettingsWrite(preflight, 200);
       if (!ownsReview()) return { status: "failed", group };
-      dialogReturnFocusRef.current = opener;
-      setMovePlan({
+      const plan: MovePlan = {
+        attemptId,
         directory,
         removeOld: removeOldFiles,
         sourceDirectory,
@@ -3430,13 +3179,24 @@ function useSettingsModel(): SettingsScreenData {
           ...response.data,
           conflicts: [...(response.data.conflicts || [])],
         },
-      });
+      };
+      issueReview({ kind: "move", preflight: plan }, (receipt) => ({
+        kind: "move",
+        receipt,
+        preflight: {
+          sourceDirectory: plan.sourceDirectory,
+          destinationDirectory: plan.directory,
+          removeOld: plan.removeOld,
+          managedCount: plan.plan.managed_file_count,
+          conflicts: [...(plan.plan.conflicts || [])],
+        },
+      }));
       return { status: "confirmation_pending", group };
     } catch (reason) {
       if (!ownsReview()) return { status: "failed", group };
       const detail = message(reason);
       if (reason instanceof SettingsConflictError) invalidateMovePlan();
-      if (!attempt) setMoveDialogError(detail);
+      if (attemptId === undefined) setMoveFailure(detail);
       return {
         status: reason instanceof SettingsConflictError ? "conflict" : "failed",
         group,
@@ -3449,10 +3209,10 @@ function useSettingsModel(): SettingsScreenData {
       }
     }
   }
-  async function confirmMove() {
+  async function confirmMove(movePlan: MovePlan, receipt: object) {
     if (!platformReady || isEffectivelyBusy()) return;
+    reviewApprovals.delete(receipt);
     if (
-      !movePlan ||
       movePlan.sourceDirectory !== state?.settings.tools_directory ||
       movePlan.inputRevision !== moveInputRevision.current ||
       movePlan.sessionRevision !== moveSessionRevision.current ||
@@ -3467,7 +3227,7 @@ function useSettingsModel(): SettingsScreenData {
     const sessionRevision = moveSessionRevision.current;
     const startRevision = ++moveStartRevision.current;
     setBusy(true);
-    setMoveDialogError("");
+    setMoveFailure("");
     try {
       const response = settingsSuccessful(
         await startToolsRootMove({
@@ -3490,8 +3250,7 @@ function useSettingsModel(): SettingsScreenData {
         startRevision !== moveStartRevision.current
       )
         return;
-      setMovePlan(undefined);
-      closeMoveDialog();
+      endMoveReview();
     } catch (reason) {
       if (
         sessionRevision === moveSessionRevision.current &&
@@ -3499,11 +3258,13 @@ function useSettingsModel(): SettingsScreenData {
       ) {
         invalidateMovePlan();
         const detail = message(reason);
-        if (latestNavigationAttempt.current) {
-          setNavigationError(detail);
-          dialogFocusRestorePending.current = true;
+        if (confirmedPlan.attemptId !== undefined) {
+          publishGuardedSave(confirmedPlan.attemptId, {
+            status: "failed",
+            message: detail,
+          });
         } else {
-          setMoveDialogError(detail);
+          setMoveFailure(detail);
         }
       }
     } finally {
@@ -3681,23 +3442,6 @@ function useSettingsModel(): SettingsScreenData {
     moveDirectory,
     moveDirectoryBaselineValue,
   ]);
-  useEffect(() => {
-    setActiveConflicts((previous) => {
-      const next = { ...previous };
-      let changed = false;
-      for (const group of Object.keys(previous) as ConflictGroup[])
-        if (!Object.hasOwn(conflictValues, group)) {
-          delete next[group];
-          changed = true;
-        }
-      for (const group of Object.keys(conflictValues) as ConflictGroup[])
-        if (!Object.hasOwn(previous, group)) {
-          next[group] = true;
-          changed = true;
-        }
-      return changed ? next : previous;
-    });
-  }, [conflictValues]);
   function takeSavedConflict(group: ConflictGroup) {
     const current = state?.settings;
     if (!current) return;
@@ -3779,7 +3523,6 @@ function useSettingsModel(): SettingsScreenData {
         setMoveDirectoryValue(current.tools_directory);
         break;
     }
-    setActiveConflicts((previous) => ({ ...previous, [group]: false }));
   }
   const backgroundValues =
     backgroundLoadDraft.value ??
@@ -3813,16 +3556,26 @@ function useSettingsModel(): SettingsScreenData {
   }
   const view: SettingsScreenViewProps = {
     locale,
-    headingRef: heading,
-    notices: [
+    reviewBusy: effectiveBusy,
+    activity: [
       ...(effectiveBusy
-        ? [{ key: "request-in-progress", text: t("requestInProgress") }]
+        ? [
+            {
+              key: "request-in-progress",
+              message: settingsNotice("requestInProgress"),
+            },
+          ]
         : []),
       ...(draftStorageWarning
-        ? [{ key: "draft-storage", text: t("draftMemoryWarning") }]
+        ? [
+            {
+              key: "draft-storage",
+              message: settingsNotice("draftMemoryWarning"),
+            },
+          ]
         : []),
       ...(!initialLoadComplete && !loadError
-        ? [{ key: "loading", text: t("loadingSettings") }]
+        ? [{ key: "loading", message: settingsNotice("loadingSettings") }]
         : []),
     ],
     loadError: loadError
@@ -3830,37 +3583,23 @@ function useSettingsModel(): SettingsScreenData {
           message: `${t("loadSettingsError")} ${feedbackText(loadError, locale)}`,
           retryLabel: t("retryLoading"),
           retryDisabled: effectiveBusy,
-          alertRef: loadErrorAlert,
           onRetry: () => void loadScreen(),
         }
       : undefined,
-    conflicts: Object.entries(conflictValues).flatMap(
-      ([rawGroup, currentValue]): SettingsConflictNoticeView[] => {
+    draftConflicts: Object.entries(conflictValues).map(
+      ([rawGroup, currentValue]): SettingsDraftConflict => {
         const group = rawGroup as ConflictGroup;
-        if (!activeConflicts[group]) return [];
-        const label = conflictLabel(group, locale);
-        return [
-          {
-            key: group,
-            label: t("settingsConflict", { label }),
-            announcement: "status",
-            summary: `${t("changedSavedValue", { label })} ${
-              group === "backgroundLoad" &&
-              isBackgroundLoadSettings(currentValue)
-                ? backgroundLoadConflictText(currentValue)
-                : displaySettingValue(currentValue)
-            }.`,
-            disabled: effectiveBusy,
-            takeSaved: {
-              label: t("takeSavedValue", { label }),
-              onPress: () => takeSavedConflict(group),
-            },
-            continueEditing: {
-              label: t("continueEditing", { label }),
-              onPress: () => continueEditingConflict(group),
-            },
-          },
-        ];
+        return {
+          group,
+          savedRevision: JSON.stringify(currentValue),
+          savedValue:
+            group === "backgroundLoad" && isBackgroundLoadSettings(currentValue)
+              ? backgroundLoadConflictText(currentValue)
+              : displaySettingValue(currentValue),
+          generation: conflictGeneration,
+          disabled: effectiveBusy,
+          takeSaved: () => takeSavedConflict(group),
+        };
       },
     ),
     ready:
@@ -3877,8 +3616,6 @@ function useSettingsModel(): SettingsScreenData {
                 : t("platformUnavailable"),
             },
             tabs: {
-              selectedKey: activeSettingsTab,
-              onSelectionChange: (key) => selectSettingsTab(String(key)),
               general: {
                 locale,
                 format: {
@@ -3977,12 +3714,7 @@ function useSettingsModel(): SettingsScreenData {
                   matchesSaved:
                     outputDirectory.value === state.settings.output_directory,
                   onChange: outputDirectory.update,
-                  onReset: (trigger) => {
-                    dialogReturnFocusRef.current = trigger as HTMLElement;
-                    setError("");
-                    setOutputDialogError("");
-                    setOutputDialog(true);
-                  },
+                  onReset: requestOutputApproval,
                 },
                 template: {
                   value:
@@ -4007,31 +3739,25 @@ function useSettingsModel(): SettingsScreenData {
                     ? "#/operations"
                     : undefined,
                 },
-                token: {
-                  Component: GitHubTokenFormProvider,
-                  props: {
-                    hasToken: state.settings.has_github_token,
-                    onChanged: async () => {
-                      await refreshState();
-                    },
+                token: tokenSource(
+                  state.settings.has_github_token,
+                  async () => {
+                    await refreshState();
                   },
-                },
+                ),
                 catalog: {
                   locale,
                   refresh: {
                     checkedAt,
                     busy: catalogBusy,
                     onRefresh: loadCatalogNow,
-                    error: catalogError
-                      ? feedbackText(catalogError, locale)
-                      : undefined,
-                    errorRef: catalogAlert,
+                    failure: catalogError || undefined,
                   },
                 },
                 packages: {
                   locale,
                   packages: (["ffmpeg", "fpcalc"] as const).map(
-                    (kind): ManagedPackageCardModel => {
+                    (kind): SettingsPackage => {
                       const installed = installations.filter(
                         (item) => item.package_kind === kind,
                       );
@@ -4107,9 +3833,7 @@ function useSettingsModel(): SettingsScreenData {
                             !platformReady ||
                             effectiveBusy ||
                             !selectedRelease[kind],
-                          onPress: (trigger) => {
-                            dialogReturnFocusRef.current =
-                              trigger as HTMLElement;
+                          onPress: () => {
                             setError("");
                             void preflightInstall(kind);
                           },
@@ -4123,7 +3847,7 @@ function useSettingsModel(): SettingsScreenData {
                   destination: {
                     value: moveDirectory,
                     onChange: (directory) => {
-                      setMoveDialogError("");
+                      setMoveFailure("");
                       setMoveDirectoryValue(directory);
                     },
                     browse: browseServerDirectory,
@@ -4132,17 +3856,10 @@ function useSettingsModel(): SettingsScreenData {
                     checked: removeOld,
                     onChange: setRemoveOldValue,
                   },
-                  error: moveDialogError
-                    ? feedbackText(moveDialogError, locale)
-                    : undefined,
-                  errorRef: moveDialogAlert,
+                  failure: moveFailure || undefined,
                   preflight: {
                     disabled: !platformReady || effectiveBusy,
-                    onPress: (opener) => {
-                      void preflightMove(
-                        opener instanceof HTMLElement ? opener : null,
-                      );
-                    },
+                    onPress: () => void preflightMove(),
                   },
                 },
               },
@@ -4151,7 +3868,6 @@ function useSettingsModel(): SettingsScreenData {
                 snapshot: {
                   busy: effectiveBusy,
                   acoustID: {
-                    applicationKey: acoustIDApplicationKey,
                     hasKey: state.settings.has_acoustid_application_key,
                   },
                   musicBrainz: {
@@ -4211,11 +3927,8 @@ function useSettingsModel(): SettingsScreenData {
                   },
                 },
                 actions: {
-                  onAcoustIDApplicationKeyChange: setAcoustIDApplicationKey,
-                  onSaveAcoustIDApplicationKey: () =>
-                    void saveAcoustIDApplicationKey(),
-                  onDeleteAcoustIDApplicationKey: () =>
-                    void deleteAcoustIDApplicationKey(),
+                  onSaveAcoustIDApplicationKey: saveAcoustIDApplicationKey,
+                  onDeleteAcoustIDApplicationKey: deleteAcoustIDApplicationKey,
                   onMusicBrainzModeChange: saveMusicBrainzMode,
                   onMusicBrainzBaseURLChange: (baseURL) => {
                     setAuthEnabledDraft(undefined);
@@ -4252,16 +3965,13 @@ function useSettingsModel(): SettingsScreenData {
                 },
               },
               genres: {
-                Component: GenreCatalogPanelProvider,
-                props: {},
+                useModel: useGenreCatalogModel,
               },
             },
           }
         : undefined,
-    feedback: error
-      ? { message: feedbackText(error, locale), alertRef: alert }
-      : undefined,
-    notice: notice ? t(notice.key, notice.values) : undefined,
+    actionError: error || undefined,
+    actionNotice: notice ?? undefined,
     refresh: state
       ? {
           label: t("refreshState"),
@@ -4269,132 +3979,54 @@ function useSettingsModel(): SettingsScreenData {
           onPress: () => void loadScreen(),
         }
       : undefined,
-    dialogs: {
-      leave: navigationAttempt
-        ? {
-            locale,
-            dialogRef: navigationDialogRef,
-            error: navigationError
-              ? feedbackText(navigationError, locale)
-              : undefined,
-            actions: {
-              stay: {
-                onPress: () => resolveNavigation(navigationAttempt, "stay"),
-              },
-              keepDraft: {
-                onPress: () => keepDraftAndLeave(navigationAttempt),
-              },
-              discardDraft: {
-                onPress: () => discardDraftAndLeave(navigationAttempt),
-              },
-              save: {
-                onPress: () => void saveDraftAndLeave(navigationAttempt),
-              },
-            },
-          }
+    guardedNavigation: {
+      dirty: hasUnsavedSettingsTextDrafts,
+      fallbackField: publicationPathTemplate.dirty
+        ? "publicationTemplate"
         : undefined,
-      conflict: conflictConfirmation
-        ? {
-            title: t("replaceSavedTitle"),
-            message: t("replaceSavedDescription", {
-              label: conflictLabel(conflictConfirmation.group, locale),
-              value: displaySettingValue(conflictConfirmation.currentValue),
-            }),
-            onDismiss: () => setConflictConfirmation(undefined),
-            actions: {
-              confirm: {
-                label: t("replaceSaved"),
-                onPress: () => {
-                  authorizedConflictExpected.current[
-                    conflictConfirmation.group
-                  ] = conflictConfirmation.currentValue;
-                  const confirm = conflictConfirmation.onConfirm;
-                  setConflictConfirmation(undefined);
-                  confirm();
-                },
-              },
-              cancel: {
-                label: t("cancel"),
-                onPress: () => setConflictConfirmation(undefined),
-              },
-            },
+      onAttemptChange: (attemptId) => {
+        latestNavigationAttempt.current = attemptId;
+      },
+      keepDraft: keepNavigationDraft,
+      discardDraft: discardNavigationDraft,
+      save: saveEligibleTextDrafts,
+      subscribe: subscribeGuardedSaves,
+    },
+    toolReviewDisabled: !platformReady,
+    reviewSource: {
+      subscribe: subscribeReviews,
+      confirm: (receipt) => {
+        const approval = reviewApprovals.get(receipt);
+        if (!approval) return;
+        switch (approval.kind) {
+          case "conflict": {
+            const { group, currentValue, onConfirm } = approval.confirmation;
+            reviewApprovals.delete(receipt);
+            authorizedConflictExpected.current[group] = currentValue;
+            publishReviewEvent({ type: "invalidate", kind: "conflict" });
+            onConfirm();
+            break;
           }
-        : undefined,
-      outputReset: outputDialog
-        ? {
-            locale,
-            busy: effectiveBusy,
-            feedback: !outputDialogError
-              ? undefined
-              : typeof outputDialogError !== "string" &&
-                  outputDialogError.key === "waitForRunningOperations"
-                ? { kind: "running" }
-                : {
-                    kind: "error",
-                    detail: feedbackText(outputDialogError, locale),
-                  },
-            onConfirm: () => void confirmOutputDirectory(),
-            onDismiss: closeOutputDialog,
-          }
-        : undefined,
-      install: installDialog
-        ? {
-            locale,
-            release: installDialog.release,
-            targets: installDialog.plan.targets || [],
-            conflicts: installDialog.plan.conflicts || [],
-            busy: effectiveBusy,
-            ...(installDialogError
-              ? { error: feedbackText(installDialogError, locale) }
-              : {}),
-            onConfirm: () => void confirmInstall(),
-            onDismiss: closeInstallDialog,
-          }
-        : undefined,
-      move: movePlan
-        ? {
-            locale,
-            sourceDirectory: movePlan.sourceDirectory,
-            destinationDirectory: movePlan.directory,
-            removeOld: movePlan.removeOld,
-            managedCount: movePlan.plan.managed_file_count,
-            conflicts: movePlan.plan.conflicts || [],
-            busy: effectiveBusy,
-            confirmDisabled: !platformReady,
-            onConfirm: () => void confirmMove(),
-            onDismiss: closeMoveDialog,
-          }
-        : undefined,
+          case "outputReset":
+            void confirmOutputDirectory(approval, receipt);
+            break;
+          case "move":
+            void confirmMove(approval.preflight, receipt);
+            break;
+          case "install":
+            void confirmInstall(approval.preflight, receipt);
+            break;
+        }
+      },
+      abandon: (receipt) => {
+        const approval = reviewApprovals.get(receipt);
+        if (!approval) return;
+        reviewApprovals.delete(receipt);
+        if (approval.kind === "install") endInstallReview();
+        if (approval.kind === "move") endMoveReview();
+      },
     },
   };
-  return { model: view, operations, onOperation };
+  useSettingsToolOperations(Boolean(view.ready), operations, onOperation);
+  return view;
 }
-
-// Follows only tool operations for automatic settings refresh; progress,
-// retry, and dismissal stay on the dedicated Operations screen.
-function ToolOperationFollower({
-  operation,
-  onSnapshot,
-}: {
-  operation: OperationResponse;
-  onSnapshot: (snapshot: OperationResponse) => void | Promise<void>;
-}) {
-  useOperationFollower(operation.id, {
-    enabled: operation.state === "queued" || operation.state === "running",
-    initialSnapshot: operation,
-    onSnapshot: (snapshot) => {
-      void onSnapshot(snapshot);
-    },
-    refreshOnStreamError: true,
-  });
-  return null;
-}
-
-import {
-  requestSettingsFocus,
-  resolveSettingsFocusTarget,
-  settingsDialogIsOpen,
-  settingsFocusedControl,
-  settingsNavigationSaveControl,
-  settingsTargetTab,
-} from "../../ui/features/settings/settingsFocus";

@@ -9,7 +9,6 @@ import {
   writeMetadataWorks,
 } from "./model";
 import {
-  metadataKeyToTag,
   metadataValidationMessage,
   projectMetadataValues,
   validateMetadataIssues,
@@ -177,8 +176,7 @@ it("uses file aliases and preserves explicit empty-list clears", () => {
     RELEASEDATE: ["2026-11"],
     COMMENT: [],
   });
-  expect(metadataKeyToTag("recordlabel")).toBe("LABEL");
-  expect(metadataKeyToTag("missing")).toBeUndefined();
+  expect(projectMetadataValues({ missing: ["ignored"] }).tags).toEqual({});
 });
 
 it("rejects unknown and wrong-scope values and accepts empty clear values", () => {

@@ -16,12 +16,11 @@ import type {
   OperationResponse,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import {
-  LibraryDeletionControlView,
-  type LibraryDeletionDialogModel,
-  type LibraryDeletionOperationModel,
-  type LibraryDeletionPreviewModel,
-  type LibraryDeletionViewAction,
+import type { LibraryMountedDeletionModel } from "../../ui/features/library/LibraryDeletionControlOutlet";
+import type {
+  LibraryDeletionOperationModel,
+  LibraryDeletionPreviewModel,
+  LibraryDeletionViewAction,
 } from "../../ui/features/library/LibraryDeletionControlView";
 
 type DeletionTarget =
@@ -29,7 +28,7 @@ type DeletionTarget =
   | { type: "release"; releaseId: string }
   | { type: "publication"; releaseId: string; positionId: string };
 
-type Props = {
+type LibraryDeletionControlProps = {
   target: DeletionTarget;
   releaseTitle: string;
   showButton?: boolean;
@@ -133,7 +132,7 @@ function deletionStageLabel(stage: string, locale: string) {
   );
 }
 
-export function LibraryDeletionControl({
+export function useLibraryDeletionControlModel({
   target,
   releaseTitle,
   showButton = true,
@@ -141,7 +140,7 @@ export function LibraryDeletionControl({
   positionLabel,
   positionLabels,
   onSnapshot,
-}: Props) {
+}: LibraryDeletionControlProps): LibraryMountedDeletionModel {
   const { locale } = useI18n();
   const targetKey =
     target.type === "artist"
@@ -158,10 +157,6 @@ export function LibraryDeletionControl({
   }
   const requestScope = targetScope.current;
   const mounted = useRef(false);
-  const [openScope, setOpenScope] = useState<TargetScope>();
-  const open = openScope === requestScope;
-  const setOpen = (nextOpen: boolean) =>
-    setOpenScope(nextOpen ? requestScope : undefined);
   const [storedState, setStoredState] = useState(() =>
     initialState(requestScope.generation),
   );
@@ -434,7 +429,6 @@ export function LibraryDeletionControl({
         confirmationUncertain: false,
         operation: response.data,
       }));
-      setOpen(false);
       onSnapshot?.(response.data);
     } catch (error) {
       updateState(actionScope, (current) => ({
@@ -503,14 +497,7 @@ export function LibraryDeletionControl({
         ? text.deleteRelease
         : text.deletePublication;
 
-  const dialogActions: LibraryDeletionViewAction[] = [
-    {
-      id: "cancel",
-      label: text.cancel,
-      isDisabled: state.confirmationPending || state.confirmationUncertain,
-      onPress: () => setOpen(false),
-    },
-  ];
+  const dialogActions: LibraryDeletionViewAction[] = [];
   if (!preview) {
     dialogActions.push({
       id: "prepare",
@@ -676,16 +663,9 @@ export function LibraryDeletionControl({
         }
       : undefined;
 
-  const dialog: LibraryDeletionDialogModel = {
+  const dialog: LibraryMountedDeletionModel["dialog"] = {
     targetLabel: text.target,
-    open,
-    onOpenChange: (nextOpen) => {
-      if (
-        !state.confirmationPending &&
-        !(state.confirmationUncertain && nextOpen === false)
-      )
-        setOpen(nextOpen);
-    },
+    cancelLabel: text.cancel,
     dismissable: !state.confirmationPending && !state.confirmationUncertain,
     actions: dialogActions,
     scope:
@@ -704,17 +684,11 @@ export function LibraryDeletionControl({
     blockedNotice: isBlocked ? text.blocked : undefined,
   };
 
-  return (
-    <LibraryDeletionControlView
-      locale={locale}
-      kind={target.type}
-      trigger={
-        !state.operation && showButton
-          ? { label: buttonLabel, onPress: () => setOpen(true) }
-          : undefined
-      }
-      operation={operationModel}
-      dialog={dialog}
-    />
-  );
+  return {
+    targetKey,
+    trigger:
+      !state.operation && showButton ? { label: buttonLabel } : undefined,
+    operation: operationModel,
+    dialog,
+  };
 }

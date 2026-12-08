@@ -2,7 +2,6 @@ import { metadataEditorMessages } from "../../../../ui/features/library/metadata
 import {
   recordingScalarFields,
   releaseMetadataEditorMessages,
-  releaseScalarFieldHint,
 } from "../../../../ui/features/library/metadata/releaseMetadataEditorMessages";
 import type { TrackMetadataEditorsViewProps } from "../../../../ui/features/library/metadata/TrackMetadataEditorsView";
 import { useI18n } from "../../demoPreferences";
@@ -20,7 +19,6 @@ import {
   libraryPositionEditorFields,
   libraryRecordingEditorFields,
 } from "./editorLayout";
-import type { MetadataEditorProps } from "./MetadataEditor";
 import type { MetadataValues } from "./projection";
 import {
   knownArtistCredit,
@@ -34,6 +32,7 @@ import {
   compositionStates,
   updateComposition,
 } from "./scopedComposition";
+import type { MetadataEditorProps } from "./useMetadataEditorProvider";
 
 function recordingValues(track: OriginalTrack): MetadataValues {
   const values = { ...(track.recordingMetadata ?? {}) };
@@ -161,10 +160,9 @@ export function useTrackMetadataEditorsDemoProvider({
         ]),
       ),
       fieldHints: Object.fromEntries(
-        recordingScalarFields.flatMap((field) => {
-          const hint = releaseScalarFieldHint(locale, field);
-          return hint ? [[field.metadataKey, hint]] : [];
-        }),
+        recordingScalarFields.flatMap((field) =>
+          "hint" in field ? [[field.metadataKey, releaseText[field.hint]]] : [],
+        ),
       ),
       fieldStateMode,
       fieldStateDisplay,

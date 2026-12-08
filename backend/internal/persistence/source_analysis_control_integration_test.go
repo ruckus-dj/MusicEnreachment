@@ -12,7 +12,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/analysisstore"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -43,7 +44,7 @@ func runSourceAnalysisRetryServiceNormalizedAdmission(t *testing.T, database *bu
 
 	platform := settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}
 	operations := service.NewSourceAnalysisOperations(
-		persistence.NewSourceAnalysisStartStore(database), sourceAnalysisControlSetup(true), sourceAnalysisControlRuntime{},
+		analysisstore.NewSourceAnalysisStartStore(database), sourceAnalysisControlSetup(true), sourceAnalysisControlRuntime{},
 		platform, openScanEnqueueRiver(t, database),
 	)
 	operation, err := operations.RetryStep(ctx, service.SourceAnalysisStepRequest{
@@ -97,7 +98,7 @@ func TestSourceAnalysisSameIDRetryWithPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			operations := service.NewSourceAnalysisOperations(
-				persistence.NewSourceAnalysisStartStore(database), sourceAnalysisControlSetup(true), sourceAnalysisControlRuntime{},
+				analysisstore.NewSourceAnalysisStartStore(database), sourceAnalysisControlSetup(true), sourceAnalysisControlRuntime{},
 				settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, fixture.client,
 			)
 			if _, err := operations.RetryOperation(ctx, original.ID); !errors.Is(err, persistence.ErrSourceAnalysisStale) {

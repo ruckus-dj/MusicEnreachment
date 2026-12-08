@@ -168,17 +168,8 @@ type RegularFileSync interface {
 	Sync(ctx context.Context) error
 }
 
-type unsupportedOpener struct{}
-
 // NewOpener returns the platform opener.
 func NewOpener() Opener { return newPlatformOpener() }
-
-func (unsupportedOpener) OpenRoot(_ context.Context, absolute string) (Directory, error) {
-	if !filepath.IsAbs(absolute) || absolute == "" {
-		return nil, ErrInvalidPath
-	}
-	return nil, ErrUnsupported
-}
 
 // OpenRegularAt validates the complete relative path before making any adapter
 // calls, then resolves each component from the current directory handle. The

@@ -9,7 +9,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestPublicationCoverDerivativeRoundTripAndVersionBindingPostgreSQL(t *testing.T) {

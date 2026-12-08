@@ -1,9 +1,10 @@
-import { useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { LibrarySelectionDeletionView } from "../../../ui/features/library/LibrarySelectionDeletionView";
-import { LibrarySelectionDockView } from "../../../ui/features/library/LibrarySelectionDockView";
-import { LibrarySelectionReviewView } from "../../../ui/features/library/LibrarySelectionReviewView";
-import { useI18n } from "../demoPreferences";
+import type {
+  LibrarySelectedPublication,
+  LibrarySelectionData,
+  LibrarySelectionMember,
+  LibrarySelectionMembership,
+} from "../../../ui/features/library/LibrarySelectionWorkspace";
+import type { Locale } from "../../../ui/i18n/types";
 import type { OriginalRelease, OriginalTrack } from "./catalogData";
 import {
   type DeletionOperation,
@@ -11,130 +12,109 @@ import {
 } from "./DeletionRequest";
 import { libraryDeletionDemoNotice } from "./libraryDeletionDemoMessages";
 
-type FrozenPublication = {
-  releaseId: string;
-  track: OriginalTrack;
-  path: string;
-};
-
-export function SelectionDock({
-  selected,
-  visiblePositionIds,
-  releases,
-  onSelect,
-  onPreview,
-  onQueueDeletion,
-}: {
-  selected: Set<string>;
-  visiblePositionIds?: ReadonlySet<string>;
-  releases: OriginalRelease[];
-  onSelect: (ids: string[], value: boolean) => void;
-  onPreview: (ids: string[]) => void;
-  onQueueDeletion: (operation: DeletionOperation) => void;
-}) {
-  const { locale } = useI18n();
-  const [open, setOpen] = useState(false);
-  const [reviewOpen, setReviewOpen] = useState(false);
-  const reviewTrigger = useRef<HTMLButtonElement>(null);
-  const [frozen, setFrozen] = useState<FrozenPublication[]>([]);
-  const [frozenSelectionCount, setFrozenSelectionCount] = useState(0);
-  const selectedTracks = releases.flatMap((release) =>
-    release.tracks
-      .filter((track) => selected.has(track.id))
-      .map((track) => ({
-        releaseId: release.id,
-        releaseTitle: release.title,
-        track,
-      })),
-  );
-  const hiddenCount = visiblePositionIds
-    ? [...selected].filter((id) => !visiblePositionIds.has(id)).length
-    : 0;
-  const currentPublications = useMemo(
-    () =>
-      frozen.flatMap(({ releaseId, track, path }) => {
-        const current = releases
-          .find((release) => release.id === releaseId)
-          ?.tracks.find((candidate) => candidate.id === track.id);
-        return current?.published?.path === path
-          ? [{ releaseId, track: current, path }]
-          : [];
-      }),
-    [frozen, releases],
-  );
-
-  if (typeof document === "undefined") return null;
-  const openDeleteConfirmation = () => {
-    setFrozenSelectionCount(selectedTracks.length);
-    setFrozen(
-      selectedTracks.flatMap(({ releaseId, track }) =>
-        track.published
-          ? [{ releaseId, track, path: track.published.path }]
-          : [],
-      ),
-    );
-    setOpen(true);
+function positionFor(release: OriginalRelease, track: OriginalTrack) {
+  return {
+    release_id: release.id,
+    position_id: track.id,
+    release_title: release.title,
+    title: track.title,
   };
-  return createPortal(
-    <>
-      {selected.size > 0 && (
-        <LibrarySelectionDockView
-          locale={locale}
-          count={selected.size}
-          hiddenCount={hiddenCount}
-          review={
-            visiblePositionIds
-              ? {
-                  triggerRef: reviewTrigger,
-                  onOpen: () => setReviewOpen(true),
-                }
-              : undefined
-          }
-          onPreview={() => onPreview([...selected])}
-          onDelete={openDeleteConfirmation}
-          onClear={() => onSelect([...selected], false)}
-        />
-      )}
-      <LibrarySelectionReviewView
-        isOpen={reviewOpen}
-        triggerRef={reviewTrigger}
-        rows={selectedTracks.map(({ releaseId, releaseTitle, track }) => ({
-          id: `${releaseId}:${track.id}`,
-          title: track.title,
-          releaseTitle,
-        }))}
-        onClose={() => setReviewOpen(false)}
-        onDeselect={(row) => {
-          const selection = selectedTracks.find(
-            ({ releaseId, track }) => `${releaseId}:${track.id}` === row.id,
-          );
-          if (selection) onSelect([selection.track.id], false);
-        }}
-      />
-      <LibrarySelectionDeletionView
-        locale={locale}
-        open={open}
-        onOpenChange={setOpen}
-        selected={frozenSelectionCount}
-        published={frozen.length}
-        rows={currentPublications.map(({ releaseId, track, path }) => ({
-          id: `${releaseId}:${track.id}`,
-          release: releases.find((release) => release.id === releaseId)?.title,
-          position: track.position,
-          title: track.title,
-          path,
-        }))}
-        notice={libraryDeletionDemoNotice(locale)}
-        onConfirm={() => {
-          const confirmed = currentPublications.flatMap(({ track, path }) =>
-            track.published?.path === path ? [track] : [],
-          );
-          if (!confirmed.length) return;
-          onQueueDeletion(publicationSelectionPlan(confirmed, releases));
-          setOpen(false);
-        }}
-      />
-    </>,
-    document.body,
+}
+
+function releaseArtistIds(release: OriginalRelease) {
+  return [
+    release.artistId,
+    ...(release.credits ?? []).map((credit) => credit.artistId),
+  ].filter((id): id is string => Boolean(id));
+}
+
+function members(
+  releases: readonly OriginalRelease[],
+  includesPosition: (track: OriginalTrack) => boolean,
+): LibrarySelectionMember[] {
+  return releases.flatMap((release) => {
+    const artist_ids = releaseArtistIds(release);
+    return release.tracks.filter(includesPosition).map((track) => ({
+      ...positionFor(release, track),
+      artist_ids,
+    }));
+  });
+}
+
+export function demoCatalogSelection(
+  visiblePositionIds: ReadonlySet<string>,
+  releases: readonly OriginalRelease[],
+): LibrarySelectionMembership {
+  return {
+    kind: "ready",
+    positions: members(releases, (track) => visiblePositionIds.has(track.id)),
+  };
+}
+
+export function demoArtistSelection(
+  artistId: string,
+  releases: readonly OriginalRelease[],
+): LibrarySelectionMembership {
+  return {
+    kind: "ready",
+    positions: members(
+      releases.filter((release) =>
+        releaseArtistIds(release).includes(artistId),
+      ),
+      () => true,
+    ),
+  };
+}
+
+export function demoLibrarySelectionData({
+  releases,
+  locale,
+  preview,
+  queueDeletion,
+}: {
+  releases: OriginalRelease[];
+  locale: Locale;
+  preview: LibrarySelectionData["preview"];
+  queueDeletion?: (operation: DeletionOperation) => void;
+}): LibrarySelectionData {
+  const inventory = releases.flatMap((release) =>
+    release.tracks.map((track) => positionFor(release, track)),
   );
+  const publications = releases.flatMap((release) =>
+    release.tracks.flatMap((track) =>
+      track.published
+        ? [
+            {
+              ...positionFor(release, track),
+              position: track.position,
+              path: track.published.path,
+            },
+          ]
+        : [],
+    ),
+  );
+  return {
+    inventory,
+    preview,
+    deletion: queueDeletion
+      ? {
+          publications,
+          notice: libraryDeletionDemoNotice(locale),
+          execute: (confirmed: readonly LibrarySelectedPublication[]) => {
+            const tracks = confirmed.flatMap((target) => {
+              const release = releases.find(
+                ({ id }) => id === target.release_id,
+              );
+              const track = release?.tracks.find(
+                ({ id }) => id === target.position_id,
+              );
+              return track?.published?.path === target.path ? [track] : [];
+            });
+            if (!tracks.length) return;
+            queueDeletion(publicationSelectionPlan(tracks, releases));
+            return "queued";
+          },
+        }
+      : undefined,
+  };
 }

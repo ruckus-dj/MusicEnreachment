@@ -8,9 +8,11 @@ export const demoMeloTroveMessages = createNamespace({
   en: {
     footer: "Prototype",
     documentTitleSuffix: "MeloTrove · React prototype",
+    localCatalog: "Local catalogue",
   },
   ru: {
     footer: "Прототип",
     documentTitleSuffix: "MeloTrove · React-макет",
+    localCatalog: "Локальный каталог",
   },
 });

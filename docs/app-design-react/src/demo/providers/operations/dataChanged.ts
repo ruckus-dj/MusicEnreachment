@@ -6,8 +6,8 @@ import type { CatalogArtist, OriginalRelease } from "../library/catalogData";
  * Named data-change signals carried by the existing operations stream.
  *
  * The real application reads the affected snapshot over HTTP after one of
- * these signals. The demo source exposes the same split: `publish` is the
- * signal, `read` is the snapshot the demo provider applies.
+ * these signals. The demo source exposes the same split: `subscribe` listens
+ * for signals, and `read` returns the snapshot the demo provider applies.
  */
 export type DemoDataChangedScope =
   | "library-list"
@@ -67,97 +67,10 @@ export type DemoDataChangedEvent =
     } & DemoLibrarySnapshot &
       DemoIncomingSnapshot);
 
-/** Constructors keep event names and payloads in one place for demo checks. */
-export const demoDataChanged = {
-  libraryList(
-    artists: CatalogArtist[],
-    releases: OriginalRelease[],
-  ): DemoDataChangedEvent {
-    return { kind: "library-list", scope: "library-list", artists, releases };
-  },
-  libraryArtist(
-    id: string,
-    artist: CatalogArtist,
-    releases: OriginalRelease[],
-  ): DemoDataChangedEvent {
-    return {
-      kind: "library-artist",
-      scope: `library-artist/${id}`,
-      id,
-      artist,
-      releases,
-    };
-  },
-  libraryRelease(id: string, release: OriginalRelease): DemoDataChangedEvent {
-    return {
-      kind: "library-release",
-      scope: `library-release/${id}`,
-      id,
-      release,
-    };
-  },
-  incomingList(groups: IncomingGroup[]): DemoDataChangedEvent {
-    return { kind: "incoming-list", scope: "incoming-list", groups };
-  },
-  incomingGroup(id: string, group: IncomingGroup): DemoDataChangedEvent {
-    return {
-      kind: "incoming-group",
-      scope: `incoming-group/${id}`,
-      id,
-      group,
-    };
-  },
-  incomingCount(count: number): DemoDataChangedEvent {
-    return { kind: "incoming-count", scope: "incoming-count", count };
-  },
-  all(input: {
-    artists: CatalogArtist[];
-    releases: OriginalRelease[];
-    groups: IncomingGroup[];
-    count: number;
-  }): DemoDataChangedEvent {
-    return { kind: "all", scope: "all", ...input };
-  },
-} as const;
-
 export interface DemoDataChangedSource {
   subscribe(listener: (scope: DemoDataChangedScope) => void): () => void;
   /** Returns the snapshot a client would read after this signal. */
   read(scope: DemoDataChangedScope): DemoDataChangedEvent | undefined;
-}
-
-export interface DemoDataChangedStream extends DemoDataChangedSource {
-  publish(scope: DemoDataChangedScope): void;
-  disconnect(): void;
-  /** A reconnect re-reads the active snapshot, like the shared SSE transport. */
-  reconnect(): void;
-}
-
-export function createDemoDataChangedStream(
-  read: (scope: DemoDataChangedScope) => DemoDataChangedEvent | undefined,
-): DemoDataChangedStream {
-  const listeners = new Set<(scope: DemoDataChangedScope) => void>();
-  let connected = true;
-  const notify = (scope: DemoDataChangedScope) => {
-    for (const listener of [...listeners]) listener(scope);
-  };
-  return {
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    read,
-    publish(scope) {
-      if (connected) notify(scope);
-    },
-    disconnect() {
-      connected = false;
-    },
-    reconnect() {
-      connected = true;
-      notify("all");
-    },
-  };
 }
 
 function scopedId(scope: DemoDataChangedScope, prefix: string) {
@@ -251,20 +164,6 @@ export function replaceDemoLibraryRelease(
   release: OriginalRelease,
 ): OriginalRelease[] {
   return mergeDemoLibraryReleases(current, [release]);
-}
-
-/** Drop selected positions that no longer exist without disturbing the rest. */
-export function retainDemoSelectedTracks(
-  selected: ReadonlySet<string>,
-  releases: readonly OriginalRelease[],
-): Set<string> {
-  const present = new Set(
-    releases.flatMap((release) => release.tracks.map((track) => track.id)),
-  );
-  const retained = new Set(
-    [...selected].filter((trackId) => present.has(trackId)),
-  );
-  return retained.size === selected.size ? new Set(selected) : retained;
 }
 
 /**

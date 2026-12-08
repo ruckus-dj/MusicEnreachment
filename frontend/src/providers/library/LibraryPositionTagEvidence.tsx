@@ -9,17 +9,16 @@ import type {
   LibraryTrackSourceResponse,
   SourceMetadataResponse,
 } from "../../api/generated/client.schemas";
-import {
-  type LibraryPositionTagEvidenceComparisonState,
-  type LibraryPositionTagEvidenceCurrentState,
-  LibraryPositionTagEvidenceFrame,
-  type LibraryPositionTagEvidenceLocation,
-  type LibraryPositionTagEvidenceSourceState,
-  LibraryPositionTagEvidenceView,
+import type { LibraryPositionSourceInspectionModel } from "../../ui/features/library/LibraryPositionSourceTagsDrawer";
+import type {
+  LibraryPositionTagEvidenceComparisonState,
+  LibraryPositionTagEvidenceCurrentState,
+  LibraryPositionTagEvidenceLocation,
+  LibraryPositionTagEvidenceModel,
+  LibraryPositionTagEvidenceSourceState,
 } from "../../ui/features/library/LibraryPositionTagEvidenceView";
 
 type Tags = Readonly<Record<string, readonly string[] | null>>;
-type Locale = "en" | "ru";
 type ReadOutcome =
   | { state: "failed" | "missing" }
   | { state: "saved"; metadata: SourceMetadataResponse };
@@ -31,41 +30,36 @@ type PositionEvidence =
   | { state: "loading" | "unavailable" }
   | { state: "saved"; data: LibraryTagComparisonResponse };
 
-function PositionTagComparison({
-  locale,
-  variantId,
-  location,
-  current,
-  evidence,
-  showAll,
-  onShowAllChange,
-  differencesOnly,
-  onDifferencesChange,
-}: {
-  locale: Locale;
-  variantId?: string;
-  location?: LibrarySourceLocationResponse;
-  current: CurrentTags;
-  evidence: PositionEvidence;
-  showAll: boolean;
-  onShowAllChange: (selected: boolean) => void;
-  differencesOnly: boolean;
-  onDifferencesChange: (selected: boolean) => void;
-}) {
+function useSourceTags(
+  variantId: string | undefined,
+  location: LibrarySourceLocationResponse | undefined,
+) {
   const rootId = location?.root_id;
   const readLocationId = location?.location_id;
-  const [retry, setRetry] = useState(0);
-  const [settled, setSettled] = useState<{
-    attempt: number;
-    result: ReadOutcome;
-  }>();
-  const read =
-    settled?.attempt === retry ? settled.result : { state: "loading" as const };
+  const key = JSON.stringify([
+    variantId,
+    rootId,
+    readLocationId,
+    location?.mtime,
+  ]);
+  const [stored, setRead] = useState<{
+    key: string;
+    retry: number;
+    result?: ReadOutcome;
+  }>({ key, retry: 0 });
+  const scope = stored.key === key ? stored : { key, retry: 0 };
+  if (scope !== stored) setRead(scope);
+  const { retry, result } = scope;
   useEffect(() => {
     if (!rootId || !readLocationId || !variantId) return;
     const controller = new AbortController();
     const finish = (result: ReadOutcome) => {
-      if (!controller.signal.aborted) setSettled({ attempt: retry, result });
+      if (controller.signal.aborted) return;
+      setRead((current) =>
+        current.key === key && current.retry === retry
+          ? { ...current, result }
+          : current,
+      );
     };
     void getSourceLocation(rootId, readLocationId, {
       signal: controller.signal,
@@ -94,66 +88,73 @@ function PositionTagComparison({
       })
       .catch(() => finish({ state: "failed" }));
     return () => controller.abort();
-  }, [rootId, readLocationId, variantId, retry]);
+  }, [rootId, readLocationId, variantId, key, retry]);
 
   const source: LibraryPositionTagEvidenceSourceState | undefined = !location
     ? undefined
-    : read.state === "saved"
+    : result?.state === "saved"
       ? {
           state: "saved",
-          tags: read.metadata.tags,
-          reader: read.metadata.provenance,
+          tags: result.metadata.tags,
+          reader: result.metadata.provenance,
         }
-      : { state: read.state };
-  const currentState: LibraryPositionTagEvidenceCurrentState =
-    current.state === "saved"
-      ? { state: "saved", tags: current.tags }
-      : { state: current.state };
-  const comparison: LibraryPositionTagEvidenceComparisonState =
-    evidence.state === "saved"
-      ? {
-          state: "saved",
-          provider: evidence.data.provider,
-          overrides: evidence.data.overrides,
-        }
-      : { state: evidence.state };
-
-  return (
-    <LibraryPositionTagEvidenceView
-      locale={locale}
-      locationPath={location?.relative_path}
-      source={source}
-      current={currentState}
-      comparison={comparison}
-      showAll={showAll}
-      onShowAllChange={onShowAllChange}
-      differencesOnly={differencesOnly}
-      onDifferencesChange={onDifferencesChange}
-      onRetry={() => setRetry((value) => value + 1)}
-    />
-  );
+      : { state: result?.state ?? "loading" };
+  return {
+    source,
+    onRetry: () =>
+      setRead((current) => ({ key: current.key, retry: current.retry + 1 })),
+  };
 }
 
-type LibraryPositionTagEvidenceProps = {
-  locale: Locale;
-  open: boolean;
+type LibraryPositionTagEvidenceModelProps = {
   releaseId: string;
   positionId: string;
   refreshToken?: string;
   source?: Pick<LibraryTrackSourceResponse, "media_variant_id" | "locations">;
   current: CurrentTags;
+  primaryRead?: {
+    location: LibrarySourceLocationResponse;
+    snapshot: ReturnType<typeof useSourceTags>;
+  };
 };
 
-function PositionEvidenceContent({
-  locale,
-  releaseId,
-  positionId,
-  refreshToken,
-  source,
-  current,
-}: Omit<LibraryPositionTagEvidenceProps, "open">) {
-  const [differencesOnly, setDifferencesOnly] = useState(false);
-  const [showAll, setShowAll] = useState(false);
+export function useLibraryPositionSourceInspection(
+  {
+    sources,
+    ...proof
+  }: Omit<LibraryPositionTagEvidenceModelProps, "source" | "primaryRead"> & {
+    sources: readonly LibraryTrackSourceResponse[];
+  },
+  variantId: string,
+): LibraryPositionSourceInspectionModel {
+  const source = sources.find((item) => item.media_variant_id === variantId);
+  const location = source?.locations?.[0];
+  const snapshot = useSourceTags(source?.media_variant_id, location);
+  return {
+    tags: snapshot.source?.state === "saved" ? snapshot.source.tags : undefined,
+    comparison: {
+      key: JSON.stringify([proof.releaseId, proof.positionId, variantId]),
+      useModel: useLibraryPositionTagEvidenceModel.bind(null, {
+        ...proof,
+        source,
+        primaryRead: location ? { location, snapshot } : undefined,
+      }),
+    },
+  };
+}
+
+/** Mount within the keyed evidence panel while its drawer is open. */
+function useLibraryPositionTagEvidenceModel(
+  {
+    releaseId,
+    positionId,
+    refreshToken,
+    source,
+    current,
+    primaryRead,
+  }: LibraryPositionTagEvidenceModelProps,
+  locationId: string,
+): LibraryPositionTagEvidenceModel {
   const requestKey = JSON.stringify([releaseId, positionId, refreshToken]);
   const [settled, setSettled] = useState<{
     key: string;
@@ -182,27 +183,8 @@ function PositionEvidenceContent({
       .catch(() => finish({ state: "unavailable" }));
     return () => controller.abort();
   }, [releaseId, positionId, requestKey]);
-  return (
-    <PositionSourceEvidence
-      key={source?.media_variant_id}
-      source={source}
-      locale={locale}
-      current={current}
-      evidence={evidence}
-      showAll={showAll}
-      onShowAllChange={setShowAll}
-      differencesOnly={differencesOnly}
-      onDifferencesChange={setDifferencesOnly}
-    />
-  );
-}
 
-function PositionSourceEvidence({
-  source,
-  ...comparison
-}: Omit<Parameters<typeof PositionTagComparison>[0], "variantId" | "location"> &
-  Pick<LibraryPositionTagEvidenceProps, "source">) {
-  const [locationId, setLocationId] = useState("");
+  const variantId = source?.media_variant_id;
   const locations = source?.locations ?? [];
   const location =
     locations.length === 1
@@ -215,31 +197,38 @@ function PositionSourceEvidence({
       rootId: item.root_id,
     }),
   );
-  return (
-    <LibraryPositionTagEvidenceFrame
-      locale={comparison.locale}
-      hasSource={Boolean(source)}
-      locations={locationOptions}
-      locationId={location?.location_id}
-      onLocationChange={setLocationId}
-    >
-      <PositionTagComparison
-        key={
-          location
-            ? `${source?.media_variant_id}:${location.root_id}:${location.location_id}:${location.mtime}`
-            : "no-location"
+  const shared =
+    location &&
+    primaryRead?.location.root_id === location.root_id &&
+    primaryRead.location.location_id === location.location_id
+      ? primaryRead.snapshot
+      : undefined;
+  const separateRead = useSourceTags(variantId, shared ? undefined : location);
+  const sourceTags = shared ?? separateRead;
+  const currentState: LibraryPositionTagEvidenceCurrentState =
+    current.state === "saved"
+      ? { state: "saved", tags: current.tags }
+      : { state: current.state };
+  const comparison: LibraryPositionTagEvidenceComparisonState =
+    evidence.state === "saved"
+      ? {
+          state: "saved",
+          provider: evidence.data.provider,
+          overrides: evidence.data.overrides,
         }
-        {...comparison}
-        variantId={source?.media_variant_id}
-        location={location}
-      />
-    </LibraryPositionTagEvidenceFrame>
-  );
-}
+      : { state: evidence.state };
 
-export function LibraryPositionTagEvidence({
-  open,
-  ...props
-}: LibraryPositionTagEvidenceProps) {
-  return open ? <PositionEvidenceContent {...props} /> : null;
+  return {
+    frame: {
+      hasSource: Boolean(source),
+      locations: locationOptions,
+      locationId: location?.location_id,
+    },
+    evidence: {
+      ...sourceTags,
+      locationPath: location?.relative_path,
+      current: currentState,
+      comparison,
+    },
+  };
 }

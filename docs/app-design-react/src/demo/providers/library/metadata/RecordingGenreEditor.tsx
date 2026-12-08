@@ -1,16 +1,15 @@
-import { type ReactNode, useState } from "react";
-import {
-  GenreMetadataEditorDataBinder,
-  type GenreMetadataEditorModel,
+import type {
+  GenreMetadataEditorContext,
+  GenreMetadataEditorModel,
 } from "../../../../ui/features/library/GenreMetadataEditorOutlet";
 import type { GenreMetadataState } from "../../../../ui/features/library/GenreMetadataEditorView";
-import { genreMessages } from "../../../../ui/features/library/genreMessages";
 import { useI18n } from "../../demoPreferences";
 import type { OriginalTrack } from "../catalogData";
 import type { MetadataGenre } from "./projection";
 import {
   type GenreReference as DemoGenreReference,
-  useGenrePickerDemoProvider,
+  demoGenreSelection,
+  useDemoGenrePickerCatalog,
 } from "./useGenrePickerDemoProvider";
 
 type SavedRecordingGenre = {
@@ -103,111 +102,40 @@ type RecordingGenreEditorProps = {
   ) => void;
 };
 
-function useRecordingGenreEditorDemoProvider({
-  track,
-  genresLoaded,
-  onLoadGenres,
-  onRecordingChange,
-}: RecordingGenreEditorProps): GenreMetadataEditorModel {
+export function useRecordingGenreEditorDemoProvider(
+  {
+    track,
+    genresLoaded,
+    onLoadGenres,
+    onRecordingChange,
+  }: RecordingGenreEditorProps,
+  { editing }: GenreMetadataEditorContext,
+): GenreMetadataEditorModel {
   const { locale } = useI18n();
   const saved = savedRecordingGenre(track);
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState<DemoGenreReference[]>(saved.value);
-  const [draftState, setDraftState] = useState<GenreMetadataState>(saved.state);
-  const [draftDirty, setDraftDirty] = useState(false);
-
-  const displayed = editing ? draft : saved.value;
-  const {
-    value: selection,
-    onChange,
-    editing: _editing,
-    label: _label,
-    copy: _copy,
-    disabled: _disabled,
-    ...picker
-  } = useGenrePickerDemoProvider({
-    value: displayed,
-    onChange: changeDraft,
-    readOnly: !editing,
+  const selection = demoGenreSelection(saved.value);
+  const picker = useDemoGenrePickerCatalog({
     loaded: genresLoaded,
     onLoad: onLoadGenres,
-    label: genreMessages[locale].label.recording,
     lifetime: editing ? "editing" : "saved",
   });
-  function changeDraft(next: DemoGenreReference[]) {
-    setDraft(next);
-    setDraftState(next.length ? "value" : "explicit_empty");
-    setDraftDirty(true);
-  }
-
-  function beginEdit() {
-    setDraft(saved.value);
-    setDraftState(saved.state);
-    setDraftDirty(false);
-    setEditing(true);
-  }
-
-  function cancelEdit() {
-    setDraft(saved.value);
-    setDraftState(saved.state);
-    setDraftDirty(false);
-    setEditing(false);
-  }
-
-  function saveDraft() {
-    if (!draftDirty || (draftState === "value" && draft.length === 0)) return;
-    onRecordingChange((current) =>
-      withRecordingGenre(current, draftState, draft),
-    );
-    setDraftDirty(false);
-    setEditing(false);
-  }
 
   return {
     owner: "recording",
     locale,
-    editing,
-    draftDirty,
-    draft: selection,
-    selected: selection,
-    draftState: editing ? draftState : saved.state,
+    selected: selection.display,
     savedState: saved.state,
     loadingSaved: false,
-    saving: false,
     readError: "",
-    saveError: "",
     refreshConflict: false,
     providerGenreBaseline: null,
     picker,
-    onChange,
-    onEditOrSave: () => (editing ? saveDraft() : beginEdit()),
-    onCancel: cancelEdit,
-    onClear: () => {
-      setDraft([]);
-      setDraftState("explicit_empty");
-      setDraftDirty(true);
-    },
-    onInherit: () => {
-      setDraft([]);
-      setDraftState("absent");
-      setDraftDirty(true);
+    onSave: ({ draft, draftState }) => {
+      const value = selection.resolve(draft);
+      onRecordingChange((current) =>
+        withRecordingGenre(current, draftState, value),
+      );
+      return { saved: true };
     },
   };
-}
-
-/**
- * Demo controller for the independent recording genre card. It owns the local
- * draft and uses the exact recording mutation supplied by the host, so one
- * recording's genre edit reaches every position that shares its identity.
- */
-export function RecordingGenreEditor({
-  children,
-  ...props
-}: RecordingGenreEditorProps & { children: ReactNode }) {
-  const model = useRecordingGenreEditorDemoProvider(props);
-  return (
-    <GenreMetadataEditorDataBinder model={model}>
-      {children}
-    </GenreMetadataEditorDataBinder>
-  );
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isValidMusicBrainzBaseURL } from "../settings/providerValidation";
+import { isValidMusicBrainzConfiguration } from "../settings/providerValidation";
 import {
   processSourceQueue,
   resetSourceProcessingQueue,
@@ -75,12 +75,12 @@ describe("workflow recovery", () => {
   });
 
   it("accepts only HTTP(S) base URLs with a hostname", () => {
-    expect(isValidMusicBrainzBaseURL("https://music.example.test/api")).toBe(
-      true,
-    );
-    expect(isValidMusicBrainzBaseURL("http://localhost:5000")).toBe(true);
-    expect(isValidMusicBrainzBaseURL("ftp://music.example.test")).toBe(false);
-    expect(isValidMusicBrainzBaseURL("http://")).toBe(false);
-    expect(isValidMusicBrainzBaseURL("garbage")).toBe(false);
+    const valid = (url: string) =>
+      isValidMusicBrainzConfiguration({ mode: "self-hosted", url });
+    expect(valid("https://music.example.test/api")).toBe(true);
+    expect(valid("http://localhost:5000")).toBe(true);
+    expect(valid("ftp://music.example.test")).toBe(false);
+    expect(valid("http://")).toBe(false);
+    expect(valid("garbage")).toBe(false);
   });
 });

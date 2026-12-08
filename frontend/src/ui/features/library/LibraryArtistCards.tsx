@@ -64,8 +64,8 @@ export interface LibraryArtistCard {
   id: string;
   name: string;
   href: string;
-  monogram: string;
-  palette: string;
+  monogram?: string;
+  palette?: string;
   genres: string[];
   releaseCount: number;
   /** Undefined when the provider does not expose missing-edition data; never inferred as 0. */
@@ -75,8 +75,8 @@ export interface LibraryArtistCard {
   publishedCount: number;
   /**
    * Optional artist photo supplied by the host. The monogram remains the
-   * fallback when this is absent or the image fails to load. Bind it in
-   * `ProductionLibraryArtistCards`; the portable view never fetches.
+   * fallback when this is absent or the image fails to load. The portable
+   * view never fetches.
    */
   photo?: LibraryArtistPhoto | null;
   /**
@@ -84,16 +84,10 @@ export interface LibraryArtistCard {
    * The view does not render this; the production photo actor reads it.
    */
   photoEligible?: boolean;
-  /** Plain per-card selection state and action, derived by the host. */
-  selection: ArtistCardSelectionControl;
+  /** Resolved by the selection workspace when an artist is selectable. */
+  selection?: ArtistCardSelectionControl;
   /** Provider artist page supplied by the host; absent keeps the link hidden. */
   providerHref?: string | null;
-}
-
-/** Raw page-scoped selection supplied by hosts that allow selecting card positions. */
-export interface ArtistSelectionState {
-  selectedIds: ReadonlySet<string>;
-  onChange: (ids: string[], selected: boolean) => void;
 }
 
 /** Per-card or page-wide selection state and action; the card view owns the markup. */
@@ -102,6 +96,15 @@ export interface ArtistCardSelectionControl {
   isIndeterminate: boolean;
   isDisabled: boolean;
   onChange: (selected: boolean) => void;
+}
+
+const artistPalettes = ["clay", "forest", "dusk", "sand", "slate"] as const;
+
+function artistPalette(id: string) {
+  let hash = 0;
+  for (const character of id)
+    hash = (hash * 31 + (character.codePointAt(0) ?? 0)) | 0;
+  return artistPalettes[Math.abs(hash) % artistPalettes.length];
 }
 
 function ArtistArt({
@@ -116,7 +119,7 @@ function ArtistArt({
   return (
     <span
       className={catalogueStyles.artistArt}
-      data-palette={artist.palette}
+      data-palette={artist.palette ?? artistPalette(artist.id)}
       aria-hidden="true"
     >
       {photo ? (
@@ -130,7 +133,8 @@ function ArtistArt({
           className={catalogueStyles.artistArtImage}
         />
       ) : (
-        artist.monogram
+        (artist.monogram ??
+        (artist.name.trim().charAt(0).toLocaleUpperCase() || "?"))
       )}
       <span className={catalogueStyles.artistArtScrim} />
     </span>
@@ -172,32 +176,36 @@ function ArtistCardContent({
 
   return (
     <>
-      <span
-        title={copy.selectArtistHint}
-        className="absolute right-3 top-3 z-[2]"
-      >
-        <Checkbox
-          slot="selection"
-          aria-label={copy.selectArtist}
-          aria-describedby={selectionHelpId}
-          isIndeterminate={artist.selection.isIndeterminate}
-          className="group/check grid size-9 cursor-pointer place-items-center rounded-lg bg-[var(--surface)] text-[var(--surface)] shadow-[0_1px_2px_rgb(0_0_0/0.16)] data-[focus-visible]:ring-2 data-[focus-visible]:ring-[var(--surface)] data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--accent)] data-[focus-visible]:outline-offset-2"
+      {artist.selection && (
+        <span
+          title={copy.selectArtistHint}
+          className="absolute right-3 top-3 z-[2]"
         >
-          <span
-            aria-hidden="true"
-            className="grid size-5 place-items-center rounded border border-[var(--control)] bg-[var(--surface)] text-[var(--surface)] group-data-[indeterminate]/check:border-[var(--accent)] group-data-[indeterminate]/check:bg-[var(--accent)] group-data-[selected]/check:border-[var(--accent)] group-data-[selected]/check:bg-[var(--accent)]"
+          <Checkbox
+            slot="selection"
+            aria-label={copy.selectArtist}
+            aria-describedby={selectionHelpId}
+            isIndeterminate={artist.selection.isIndeterminate}
+            className="group/check grid size-9 cursor-pointer place-items-center rounded-lg bg-[var(--surface)] text-[var(--surface)] shadow-[0_1px_2px_rgb(0_0_0/0.16)] data-[focus-visible]:ring-2 data-[focus-visible]:ring-[var(--surface)] data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--accent)] data-[focus-visible]:outline-offset-2"
           >
-            {artist.selection.isIndeterminate ? (
-              <span className="h-0.5 w-2 rounded bg-current" />
-            ) : artist.selection.isSelected ? (
-              selectionGlyph
-            ) : null}
-          </span>
-        </Checkbox>
-      </span>
-      <span id={selectionHelpId} className="sr-only">
-        {copy.selectArtistHint}
-      </span>
+            <span
+              aria-hidden="true"
+              className="grid size-5 place-items-center rounded border border-[var(--control)] bg-[var(--surface)] text-[var(--surface)] group-data-[indeterminate]/check:border-[var(--accent)] group-data-[indeterminate]/check:bg-[var(--accent)] group-data-[selected]/check:border-[var(--accent)] group-data-[selected]/check:bg-[var(--accent)]"
+            >
+              {artist.selection.isIndeterminate ? (
+                <span className="h-0.5 w-2 rounded bg-current" />
+              ) : artist.selection.isSelected ? (
+                selectionGlyph
+              ) : null}
+            </span>
+          </Checkbox>
+        </span>
+      )}
+      {artist.selection && (
+        <span id={selectionHelpId} className="sr-only">
+          {copy.selectArtistHint}
+        </span>
+      )}
       <div
         ref={setPhotoTarget}
         data-library-artist-id={artist.id}
@@ -283,16 +291,16 @@ export function LibraryArtistCards({
   const copy = copyByLocale[locale];
   const selectedKeys = new Set<Key>(
     artists
-      .filter((artist) => artist.selection.isSelected)
+      .filter((artist) => artist.selection?.isSelected)
       .map((artist) => artist.id),
   );
   const disabledKeys = artists
-    .filter((artist) => artist.selection.isDisabled)
+    .filter((artist) => !artist.selection || artist.selection.isDisabled)
     .map((artist) => artist.id);
 
   function changeSelection(keys: Selection) {
     for (const artist of artists) {
-      if (artist.selection.isDisabled) continue;
+      if (!artist.selection || artist.selection.isDisabled) continue;
       const next =
         keys === "all" ? true : keys instanceof Set && keys.has(artist.id);
       if (next !== artist.selection.isSelected) artist.selection.onChange(next);

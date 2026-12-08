@@ -60,7 +60,7 @@ export function IncomingPageHeading({
   );
 }
 
-export function incomingGroupsCount(locale: Locale, count: number) {
+function incomingGroupsCount(locale: Locale, count: number) {
   const category = new Intl.PluralRules(locale).select(count);
   if (locale === "en") {
     return `${count} ${category === "one" ? "group" : "groups"} · source queue`;

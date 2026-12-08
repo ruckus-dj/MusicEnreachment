@@ -34,35 +34,31 @@ import (
 // This drives a real version-2 automatic run through durable provider and
 // matching deliveries against a local MusicBrainz-compatible HTTP server.
 func TestMatchingAcquisitionV2SealedWorkerPublishesPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, false, true, false, false)
-}
-
-func TestMatchingArtistReviewRefreshUsesOwnedDiscoveryPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, true, true, false, false)
+	runMatchingAcquisitionV2SealedWorker(t, true, false, false)
 }
 
 func TestMatchingCanonicalArtistWorkerPublishesPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, false, true, false, false)
+	runMatchingAcquisitionV2SealedWorker(t, true, false, false)
 }
 
 func TestMatchingCanonicalArtistCardNotFitReviewPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, false, true, false, false, true)
+	runMatchingAcquisitionV2SealedWorker(t, true, false, false, true)
 }
 
 func TestMatchingCanonicalArtistEmptyCatalogReviewPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, false, true, false, false, false, true)
+	runMatchingAcquisitionV2SealedWorker(t, true, false, false, false, true)
 }
 
 func TestMatchingCanonicalArtistWireOnlyRefreshPreviewApplyPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, false, true, true, false)
+	runMatchingAcquisitionV2SealedWorker(t, true, true, false)
 }
 
 func TestMatchingIndependentPendingAnalysisPublicationPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, false, true, true, false, false, false, true)
+	runMatchingAcquisitionV2SealedWorker(t, true, true, false, false, false, true)
 }
 
 func TestMatchingLegacyArtistPendingDeliveryRequiresReplanPostgreSQL(t *testing.T) {
-	runMatchingAcquisitionV2SealedWorker(t, false, false, false, true)
+	runMatchingAcquisitionV2SealedWorker(t, false, false, true)
 }
 
 // Historical flow tests exercise legacy persistence independently of the worker cutover.
@@ -103,7 +99,7 @@ func markLegacyArtistAdmission(t *testing.T, ctx context.Context, db *bun.DB, ru
 	}
 }
 
-func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly, canonical, wireOnly, refuseLegacy bool, cardNotFit ...bool) {
+func runMatchingAcquisitionV2SealedWorker(t *testing.T, canonical, wireOnly, refuseLegacy bool, cardNotFit ...bool) {
 	t.Parallel()
 	notFit := len(cardNotFit) > 0 && cardNotFit[0]
 	emptyCatalog := len(cardNotFit) > 1 && cardNotFit[1]
@@ -890,7 +886,7 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly, canonical, 
 			t.Fatalf("losing contender=%s dependency=%v indexed=%d err=%v", losing, found, indexed, err)
 		}
 		if wireOnly {
-			verifyCanonicalWireOnlyPreviewApply(t, ctx, database, repository, client, evaluator, fetch, applyWorker, group.ID,
+			verifyCanonicalWireOnlyPreviewApply(t, ctx, database, repository, client, applyWorker, group.ID,
 				parentID, sourceID, editionMBID, header.EvaluationRevision, lookupIDs, &providerRequests, !independentAnalysis)
 			if independentAnalysis {
 				assertPendingAnalysis()
@@ -921,182 +917,10 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly, canonical, 
 				assertPendingAnalysis()
 				assertOptionalReleaseEnrichmentPending(t, ctx, database, sourceID, editionMBID)
 			}
-		} else {
-			verifyCanonicalArtistExactDrift(t, ctx, database, cache, repository, evaluator, fetch, group.ID, sourceID, configuration.Identity, losing, &providerRequests)
 		}
 		return
 	}
-	if refreshOnly {
-		detector := service.NewArtistMatchingReviewRefreshDetector(repository, evaluator, repository).WithArtistRetrieval(fetch)
-		settingsStore := persistence.NewSettingsRepository(database)
-		for i, threshold := range []string{"0.41", "0.42", "0.42"} {
-			if i == 1 {
-				for _, key := range sealed.CatalogCacheKeys {
-					if _, err := database.NewRaw(`INSERT INTO provider_response_cache
-						(provider_source_id,provider_id,cache_key,payload,fetched_at,revision)
-						VALUES (?,?,?,?::jsonb,now(),'foreign') ON CONFLICT (provider_source_id,cache_key)
-						DO UPDATE SET payload=EXCLUDED.payload,fetched_at=EXCLUDED.fetched_at,revision=EXCLUDED.revision`,
-						sourceID, providerID, key, `{"artists":[],"releases":[]}`).Exec(ctx); err != nil {
-						t.Fatalf("seed conflicting discovery: %v", err)
-					}
-				}
-			}
-			if i == 2 {
-				if _, err := database.NewRaw(`UPDATE provider_response_cache SET revision='new-lookup'
-					WHERE provider_source_id=? AND cache_key=?`, sourceID, sealed.ReleaseLookupCacheKeys[0]).Exec(ctx); err != nil {
-					t.Fatal(err)
-				}
-			}
-			var discoveryRows int
-			if err := database.NewRaw(`SELECT count(*) FROM provider_response_cache
-				WHERE provider_source_id=? AND cache_key IN (?)`, sourceID, bun.List(sealed.CatalogCacheKeys)).Scan(ctx, &discoveryRows); err != nil {
-				t.Fatal(err)
-			}
-			if (i == 0 && discoveryRows != 0) || (i == 1 && discoveryRows != len(sealed.CatalogCacheKeys)) {
-				t.Fatalf("refresh %d discovery rows = %d", i, discoveryRows)
-			}
-			if err := settingsStore.Set(ctx, settings.MatchingPairThresholdKey, threshold); err != nil {
-				t.Fatal(err)
-			}
-			var before string
-			var beforeWrites int
-			var beforeCacheGeneration int64
-			if err := database.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=?`, group.ID).Scan(ctx, &before); err != nil {
-				t.Fatal(err)
-			}
-			if err := database.NewRaw(`SELECT count(*) FROM incoming_matching_reconcile_event`).Scan(ctx, &beforeWrites); err != nil {
-				t.Fatal(err)
-			}
-			if err := database.NewRaw(`SELECT COALESCE(sum(generation),0) FROM provider_response_cache WHERE provider_source_id=?`, sourceID).Scan(ctx, &beforeCacheGeneration); err != nil {
-				t.Fatal(err)
-			}
-			requests := providerRequests.Load()
-			if err := detector.Refresh(ctx); err != nil {
-				t.Fatalf("refresh %d: %v", i, err)
-			}
-			var after struct {
-				Revision string `bun:"evaluation_revision"`
-				Fences   []byte `bun:"provider_fences"`
-			}
-			if err := database.NewRaw(`SELECT evaluation_revision,provider_fences FROM incoming_match_evaluation WHERE group_id=?`, group.ID).Scan(ctx, &after); err != nil {
-				t.Fatal(err)
-			}
-			if after.Revision == before {
-				t.Fatalf("refresh %d did not publish a new review", i)
-			}
-			var fence persistence.IncomingMatchProviderFence
-			if err := json.Unmarshal(after.Fences, &fence); err != nil {
-				t.Fatal(err)
-			}
-			if len(fence.CacheRevisions) != len(sealed.ReleaseLookupCacheKeys) {
-				t.Fatalf("refresh %d fenced discovery: %+v", i, fence.CacheRevisions)
-			}
-			for _, key := range sealed.ReleaseLookupCacheKeys {
-				if _, ok := fence.CacheRevisions[key]; !ok {
-					t.Fatalf("refresh %d missing lookup %s", i, key)
-				}
-			}
-			var afterWrites int
-			var afterCacheGeneration int64
-			if err := database.NewRaw(`SELECT count(*) FROM incoming_matching_reconcile_event`).Scan(ctx, &afterWrites); err != nil {
-				t.Fatal(err)
-			}
-			if err := database.NewRaw(`SELECT COALESCE(sum(generation),0) FROM provider_response_cache WHERE provider_source_id=?`, sourceID).Scan(ctx, &afterCacheGeneration); err != nil {
-				t.Fatal(err)
-			}
-			if providerRequests.Load() != requests || afterWrites != beforeWrites || afterCacheGeneration != beforeCacheGeneration {
-				t.Fatalf("refresh %d performed provider requests or reconciliation writes", i)
-			}
-		}
-		// Model an already-published legacy refresh with a different shortlist
-		// whose own live dependencies are unchanged. Detection must still
-		// restore the immutable sealed scope rather than skipping it.
-		legacyIDs := sealed.ReleaseIDs[:1]
-		legacyKeys := sealed.ReleaseLookupCacheKeys[:1]
-		legacySnapshot, err := cache.GetMusicBrainzMatchingSnapshot(ctx, server.URL+"/ws/2", configuration.Identity, legacyIDs, legacyKeys)
-		if err != nil || legacySnapshot.Responses[legacyKeys[0]] == nil {
-			t.Fatalf("read legacy lookup snapshot: %v", err)
-		}
-		var legacy struct {
-			Revision string `bun:"evaluation_revision"`
-			Fences   []byte `bun:"provider_fences"`
-		}
-		if err := database.NewRaw(`SELECT evaluation_revision,provider_fences FROM incoming_match_evaluation WHERE group_id=?`, group.ID).Scan(ctx, &legacy); err != nil {
-			t.Fatal(err)
-		}
-		var oldFence persistence.IncomingMatchProviderFence
-		if err := json.Unmarshal(legacy.Fences, &oldFence); err != nil {
-			t.Fatal(err)
-		}
-		oldFence.ReleaseKeys = legacyIDs
-		oldFence.CacheKey = legacyKeys[0]
-		oldFence.CacheRevision = legacySnapshot.Responses[legacyKeys[0]].Revision
-		oldFence.CacheRevisions = map[string]*string{legacyKeys[0]: oldFence.CacheRevision}
-		oldFence.AcceptedProjectionRevision = legacySnapshot.AcceptedProjectionRevision
-		fenceBytes, err := json.Marshal(oldFence)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := database.NewRaw(`UPDATE incoming_match_evaluation SET provider_fences=?::jsonb WHERE group_id=?`, string(fenceBytes), group.ID).Exec(ctx); err != nil {
-			t.Fatal(err)
-		}
-		requests := providerRequests.Load()
-		staleRevision := uuid.NewString()
-		var intercepted bool
-		staleStore := reviewRefreshPublisherInterceptor{SetupManagerRepository: repository, beforePublish: func() {
-			intercepted = true
-			if _, err := database.NewRaw(`UPDATE incoming_match_evaluation SET evaluation_revision=? WHERE group_id=?`, staleRevision, group.ID).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-		}}
-		staleDetector := service.NewArtistMatchingReviewRefreshDetector(staleStore, evaluator, repository)
-		if err := staleDetector.Refresh(ctx); err != nil {
-			t.Fatalf("stale refresh should be ignored: %v", err)
-		}
-		var stale struct {
-			Revision string `bun:"evaluation_revision"`
-			Fences   []byte `bun:"provider_fences"`
-		}
-		if err := database.NewRaw(`SELECT evaluation_revision,provider_fences FROM incoming_match_evaluation WHERE group_id=?`, group.ID).Scan(ctx, &stale); err != nil {
-			t.Fatal(err)
-		}
-		var staleFence persistence.IncomingMatchProviderFence
-		if err := json.Unmarshal(stale.Fences, &staleFence); err != nil {
-			t.Fatal(err)
-		}
-		if !intercepted || stale.Revision != staleRevision || !slices.Equal(staleFence.ReleaseKeys, legacyIDs) {
-			t.Fatalf("stale repair replaced the current review: intercepted=%v revision=%s fence=%+v", intercepted, stale.Revision, staleFence)
-		}
-		legacy.Revision = staleRevision
-		if err := detector.Refresh(ctx); err != nil {
-			t.Fatalf("repair legacy review: %v", err)
-		}
-		var repaired struct {
-			Revision string `bun:"evaluation_revision"`
-			Fences   []byte `bun:"provider_fences"`
-		}
-		if err := database.NewRaw(`SELECT evaluation_revision,provider_fences FROM incoming_match_evaluation WHERE group_id=?`, group.ID).Scan(ctx, &repaired); err != nil {
-			t.Fatal(err)
-		}
-		var repairedFence persistence.IncomingMatchProviderFence
-		if err := json.Unmarshal(repaired.Fences, &repairedFence); err != nil {
-			t.Fatal(err)
-		}
-		if repaired.Revision == legacy.Revision || !slices.Equal(repairedFence.ReleaseKeys, sealed.ReleaseIDs) || providerRequests.Load() != requests {
-			t.Fatalf("legacy review not repaired to sealed shortlist: revision=%s fence=%+v", repaired.Revision, repairedFence)
-		}
-		if err := detector.Refresh(ctx); err != nil {
-			t.Fatalf("refresh repaired review: %v", err)
-		}
-		var stableRevision string
-		if err := database.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=?`, group.ID).Scan(ctx, &stableRevision); err != nil {
-			t.Fatal(err)
-		}
-		if stableRevision != repaired.Revision || providerRequests.Load() != requests {
-			t.Fatalf("repaired review was not stable: revision=%s want=%s", stableRevision, repaired.Revision)
-		}
-		return
-	}
+
 	var currentGroupingEpoch int64
 	if err := database.NewRaw(`SELECT revision FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &currentGroupingEpoch); err != nil || currentGroupingEpoch == groupingEpoch {
 		t.Fatalf("unrelated grouping epoch=%d err=%v; expected advance from %d", currentGroupingEpoch, err, groupingEpoch)
@@ -1187,16 +1011,6 @@ func runMatchingAcquisitionV2SealedWorker(t *testing.T, refreshOnly, canonical, 
 type observingMatchingPublisher struct {
 	*persistence.SetupManagerRepository
 	beforePublish func(persistence.IncomingMatchEvaluation)
-}
-
-type reviewRefreshPublisherInterceptor struct {
-	*persistence.SetupManagerRepository
-	beforePublish func()
-}
-
-func (publisher reviewRefreshPublisherInterceptor) PublishArtistMatchingReviewRefresh(ctx context.Context, candidate persistence.ArtistMatchingReviewRefreshCandidate, evaluation persistence.IncomingMatchEvaluation) (bool, error) {
-	publisher.beforePublish()
-	return publisher.SetupManagerRepository.PublishArtistMatchingReviewRefresh(ctx, candidate, evaluation)
 }
 
 func (publisher observingMatchingPublisher) PublishMatchingEvaluationForDelivery(ctx context.Context, id uuid.UUID, attempt int, jobID, epoch int64, evaluation persistence.IncomingMatchEvaluation, expected map[uuid.UUID]*string) (bool, error) {

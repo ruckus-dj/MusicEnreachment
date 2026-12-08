@@ -12,7 +12,7 @@ import (
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestPublicationCoverDerivativeEnsureUsesLockedConnectionUnderSinglePoolSlot(t *testing.T) {

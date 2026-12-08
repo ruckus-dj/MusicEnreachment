@@ -22,7 +22,7 @@ const english = {
   choose: "Choose folder",
 } as const;
 
-export type DirectoryPickerCopy = {
+type DirectoryPickerCopy = {
   [Key in keyof typeof english]: string;
 };
 

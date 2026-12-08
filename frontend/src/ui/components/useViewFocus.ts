@@ -1,4 +1,4 @@
-import { type RefObject, useEffect, useLayoutEffect } from "react";
+import { type RefObject, useEffect } from "react";
 
 export function focusView(
   target: HTMLElement | null | undefined,
@@ -32,23 +32,4 @@ export function useViewFocus(
       preventScroll: scrollToStart ? true : undefined,
     });
   }, [key, ref, scrollToStart]);
-}
-
-export function focusViewById(id: string) {
-  return focusView(document.getElementById(id));
-}
-
-export function usePreviewHeadingFocus(
-  ref: RefObject<HTMLElement | null>,
-  sequence: number,
-) {
-  useLayoutEffect(() => {
-    if (!sequence) return;
-    const reduced = window.matchMedia?.(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-    focusView(ref.current, {
-      scroll: { behavior: reduced ? "auto" : "smooth", block: "start" },
-    });
-  }, [ref, sequence]);
 }

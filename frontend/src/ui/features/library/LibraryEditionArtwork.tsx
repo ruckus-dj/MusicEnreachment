@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useCoverFileURL } from "./useCoverFileURL";
 
 const paletteClass =
   "data-[palette=forest]:bg-[color-mix(in_srgb,#486d59_14%,var(--raised))] data-[palette=dusk]:bg-[color-mix(in_srgb,#676e95_14%,var(--raised))] data-[palette=sand]:bg-[color-mix(in_srgb,#aa905f_16%,var(--raised))] data-[palette=slate]:bg-[color-mix(in_srgb,#4c717e_14%,var(--raised))]";
@@ -30,6 +31,7 @@ export function LibraryEditionArtwork({
   title,
   palette = "clay",
   imageSrc,
+  imageFile,
   imageAlt,
   size = "compact",
   fit = "cover",
@@ -38,6 +40,7 @@ export function LibraryEditionArtwork({
   title: string;
   palette?: string;
   imageSrc?: string;
+  imageFile?: File;
   imageAlt?: string;
   /** Keeps every existing caller on the original compact tile. */
   size?: ArtworkSize;
@@ -51,8 +54,10 @@ export function LibraryEditionArtwork({
   backdrop?: boolean;
 }) {
   const [failedImage, setFailedImage] = useState<string>();
+  const fileSrc = useCoverFileURL(imageFile);
+  const candidate = imageFile ? fileSrc : imageSrc;
   const visibleImage =
-    imageSrc && imageSrc !== failedImage ? imageSrc : undefined;
+    candidate && candidate !== failedImage ? candidate : undefined;
 
   return (
     <>

@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { incomingGroupPlan } from "../../../test/incomingGroupPlan";
 import {
   appendDemoLocalRecord,
   findDemoRecordings,
@@ -10,7 +11,6 @@ import {
   getDraft,
   type IncomingState,
   incomingFixtures,
-  makeGroupPlan,
 } from "../incoming/incomingModel";
 import { createLocalProviderState } from "../local-catalog/localProviderModel";
 
@@ -27,7 +27,12 @@ it("selects a freshly saved release only on the named group and keeps publicatio
   const hours = groupById(state, "hours");
   getDraft(north, files);
   getDraft(hours, files);
-  state.plan = makeGroupPlan(state, north, files, incomingFixtures.releases);
+  state.plan = incomingGroupPlan(
+    state,
+    files,
+    incomingFixtures.releases,
+    north.id,
+  );
   state.inventoryVersion = 7;
   state.selectedTarget = "north-f1";
   state.notice = "previous";

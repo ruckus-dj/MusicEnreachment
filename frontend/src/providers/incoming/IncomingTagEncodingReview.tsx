@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
 import {
   confirmIncomingGroupTagEncoding,
   getGetIncomingGroupsQueryKey,
@@ -10,13 +9,13 @@ import type {
   IncomingTagEncodingBody,
   IncomingTagEncodingCorrectionBody,
 } from "../../api/generated/client.schemas";
-import { IncomingTagEncodingReviewDataBinder } from "../../ui/features/incoming/IncomingTagEncodingReviewOutlet";
+import type { IncomingTagEncodingReviewModel } from "../../ui/features/incoming/IncomingTagEncodingReviewOutlet";
 import type {
   IncomingTagEncodingReviewEntry,
   IncomingTagEncodingReviewFailure,
 } from "../../ui/features/incoming/IncomingTagEncodingReviewView";
 
-export interface IncomingTagEncodingReviewProps {
+interface IncomingTagEncodingReviewProps {
   groupId: string;
   disabled?: boolean;
 }
@@ -83,16 +82,14 @@ function tagEncodingEntries(
   );
 }
 
-export function IncomingTagEncodingReview({
-  groupId,
-  disabled,
-  children,
-}: IncomingTagEncodingReviewProps & { children: ReactNode }) {
+export function useIncomingTagEncodingReview(
+  { groupId, disabled }: IncomingTagEncodingReviewProps,
+  readRequested: boolean,
+): IncomingTagEncodingReviewModel {
   const queryClient = useQueryClient();
   const queryKey = getGetIncomingGroupTagEncodingQueryKey(groupId);
-  const [open, setOpen] = useState(false);
   const preview = useQuery({
-    enabled: open,
+    enabled: readRequested,
     queryKey,
     queryFn: async ({ signal }) => {
       const response = await getIncomingGroupTagEncoding(groupId, {
@@ -127,34 +124,21 @@ export function IncomingTagEncodingReview({
           reloading: preview.isFetching,
         }
       : undefined;
-  return (
-    <IncomingTagEncodingReviewDataBinder
-      model={{
-        open,
-        loading: preview.isPending,
-        failure,
-        done: correction.isSuccess,
-        available: Boolean(data),
-        entries: tagEncodingEntries(data),
-        canApply: data
-          ? groupCorrection(data, "apply").members.length > 0
-          : false,
-        canUndo: data
-          ? groupCorrection(data, "undo").members.length > 0
-          : false,
-        blocked:
-          disabled || correction.isPending || preview.isFetching || stale,
-        onToggle: setOpen,
-        onReload: () => {
-          void preview.refetch().then((result) => {
-            if (result.isSuccess) correction.reset();
-          });
-        },
-        onApply: () => correction.mutate("apply"),
-        onUndo: () => correction.mutate("undo"),
-      }}
-    >
-      {children}
-    </IncomingTagEncodingReviewDataBinder>
-  );
+  return {
+    loading: preview.isPending,
+    failure,
+    done: correction.isSuccess,
+    available: Boolean(data),
+    entries: tagEncodingEntries(data),
+    canApply: data ? groupCorrection(data, "apply").members.length > 0 : false,
+    canUndo: data ? groupCorrection(data, "undo").members.length > 0 : false,
+    blocked: disabled || correction.isPending || preview.isFetching || stale,
+    onReload: () => {
+      void preview.refetch().then((result) => {
+        if (result.isSuccess) correction.reset();
+      });
+    },
+    onApply: () => correction.mutate("apply"),
+    onUndo: () => correction.mutate("undo"),
+  };
 }

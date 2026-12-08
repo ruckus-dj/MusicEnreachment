@@ -1,13 +1,12 @@
 import { metadataFilledSummary } from "../../../../ui/features/library/MetadataFieldPresentation";
 import {
-  type ReleaseScalarField,
   recordingScalarFields,
   releaseAdditionalFields,
   releaseBasicsFields,
   releaseDetailFields,
 } from "../../../../ui/features/library/metadata/releaseMetadataEditorMessages";
 import type { Locale } from "../../../../ui/i18n/types";
-import { positionScalarFields } from "../catalogData";
+import { positionScalarFields, type releaseScalarFields } from "../catalogData";
 import {
   fieldByKey,
   fieldsForScope,
@@ -16,7 +15,7 @@ import {
 } from "./registry";
 
 function releaseEditorFields(
-  fields: readonly ReleaseScalarField[],
+  fields: readonly (typeof releaseScalarFields)[number][],
   group: string,
 ): MetadataField[] {
   return fields.map(({ metadataKey, kind }) => ({

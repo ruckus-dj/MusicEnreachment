@@ -4,7 +4,6 @@ import {
   createIncomingState,
   incomingFixtures,
   makeReleasePlan,
-  planRows,
 } from "../incoming/incomingModel";
 import { matchingEditionDetails } from "../matching/matchingSearch";
 import {
@@ -116,25 +115,16 @@ it("adapts Local records into provider candidates and publishes with Local ident
   candidate.tracks[0].sourceId = "north-f1";
   candidate.tracks[0].sourceIds = ["north-f1"];
   const plan = makeReleasePlan(state, candidate, files);
-  const rows = planRows(
-    plan,
-    files,
-    [...existing, candidate],
-    undefined,
-    artists,
-  );
-  expect(rows[0].nextTags.MUSICBRAINZ_ALBUMID).toEqual([]);
-  expect(rows[0].nextTags.MUSICBRAINZ_ARTISTID).toEqual([]);
-  expect(rows[0].nextTags.ARTIST).toEqual(["First Artist", "Second Artist"]);
-  expect(rows[0].nextTags.ALBUM).toEqual([candidate.title]);
   expect(
     applyPlan(plan, files, [...existing, candidate], undefined, false, artists),
   ).toBe(1);
   expect(candidate.providerId).toBe(release.key);
-  expect(candidate.tracks[0].published?.tags.ARTIST).toEqual([
-    "First Artist",
-    "Second Artist",
-  ]);
+  expect(candidate.tracks[0].published?.tags).toMatchObject({
+    MUSICBRAINZ_ALBUMID: [],
+    MUSICBRAINZ_ARTISTID: [],
+    ARTIST: ["First Artist", "Second Artist"],
+    ALBUM: [candidate.title],
+  });
 });
 
 it("adapts the Road Notes Local compilation with identities for unresolved tracks", () => {

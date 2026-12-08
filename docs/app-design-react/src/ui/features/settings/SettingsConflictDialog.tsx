@@ -2,13 +2,13 @@ import type { RefObject } from "react";
 import { useCallback, useId, useLayoutEffect, useRef } from "react";
 import { AppButton } from "../../components/AppButton";
 
-export type SettingsConflictAction = {
+type SettingsConflictAction = {
   label: string;
   onPress: () => void;
   isDisabled?: boolean;
 };
 
-export type SettingsConflictDialogProps = {
+type SettingsConflictDialogProps = {
   title: string;
   message: string;
   details?: {

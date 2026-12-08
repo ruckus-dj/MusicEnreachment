@@ -4,35 +4,11 @@ package service
 
 import (
 	"bytes"
-	"context"
 	"image"
 	"image/color"
 	"image/png"
 	"testing"
-
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
-	integrationtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
-
-type simpleCoverDeliveryCommands struct{ audioDeliveryTestCommands }
-
-func (simpleCoverDeliveryCommands) RunFile(ctx context.Context, request integrationtools.FileCommandRequest) (PublicationCommandResult, error) {
-	capture, err := (metadata.Reader{}).Read(ctx, request.Input.Name(), metadata.ReadRequest{CoverInspection: true})
-	if err != nil {
-		return PublicationCommandResult{QuiescenceEstablished: true}, err
-	}
-	assets, err := ObservePublicationAssets(capture)
-	if err != nil {
-		return PublicationCommandResult{QuiescenceEstablished: true}, err
-	}
-	// Keep the base delivery fixture's audio facts; only artwork topology differs.
-	streams := `{"index":0,"codec_type":"audio","codec_name":"flac","channels":2,"channel_layout":"stereo","sample_rate":"48000","bits_per_raw_sample":"24"}`
-	if assets.Cover.State == persistence.PublicationAssetEmbedded {
-		streams += `,{"index":1,"codec_type":"video","codec_name":"png","disposition":{"attached_pic":1}}`
-	}
-	return PublicationCommandResult{QuiescenceEstablished: true, Output: []byte(`{"format":{"format_name":"flac"},"streams":[` + streams + `]}`)}, nil
-}
 
 func simpleCoverPNG(t *testing.T, pixel color.RGBA) []byte {
 	t.Helper()

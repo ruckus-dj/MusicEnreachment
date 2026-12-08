@@ -1,11 +1,14 @@
-import { useRef } from "react";
+import { type RefObject, useRef } from "react";
 
 /**
  * Keeps operations heading focus restoration in the portable UI tree, matching
  * the list's previous action timing and its focus-ownership check.
  */
-export function useOperationsHeadingFocus() {
-  const headingRef = useRef<HTMLHeadingElement>(null);
+export function useOperationsHeadingFocus(
+  sharedRef?: RefObject<HTMLHeadingElement | null>,
+) {
+  const localRef = useRef<HTMLHeadingElement>(null);
+  const headingRef = sharedRef ?? localRef;
 
   function focusHeading() {
     headingRef.current?.focus({ preventScroll: true });

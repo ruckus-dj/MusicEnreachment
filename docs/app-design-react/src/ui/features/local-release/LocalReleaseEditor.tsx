@@ -1,8 +1,11 @@
-import { type ComponentType, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "react-aria-components";
 import { LocalReleaseCancelDialog } from "./LocalReleaseCancelDialog";
 import { LocalReleaseForm } from "./LocalReleaseForm";
-import type { LocalReleaseGenreCatalogProviderProps } from "./LocalReleaseGenreCatalogOutlet";
+import {
+	LocalReleaseGenreCatalogContent,
+	type LocalReleaseGenreCatalogModel,
+} from "./LocalReleaseGenreCatalogOutlet";
 import type {
 	FindLocalArtists,
 	LocalRecordingDraft,
@@ -54,8 +57,8 @@ export type LocalReleaseEditorProps = {
 	) => LocalReleaseRecording | Promise<LocalReleaseRecording>;
 	findArtists: FindLocalArtists;
 	saveArtist: SaveLocalArtist;
-	/** Stable host provider mounted with the edit form. */
-	genreCatalogProvider: ComponentType<LocalReleaseGenreCatalogProviderProps>;
+	/** Read only while the edit form is mounted. */
+	useGenreCatalog: () => LocalReleaseGenreCatalogModel;
 	onUseRelease: (id: string) => void;
 	onSave: (data: LocalReleaseDraft) => void | Promise<void>;
 	onCancel: () => void;
@@ -64,7 +67,6 @@ export type LocalReleaseEditorProps = {
 export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 	const { locale, incomingLabel, onCancel } = props;
 	const copy = localReleaseMessages[locale];
-	const GenreCatalogProvider = props.genreCatalogProvider;
 	const lookup = useLookup<ReleaseCheckHit>();
 	const [step, setStep] = useState<"check" | "edit">("check");
 	const [returningToCheck, setReturningToCheck] = useState(false);
@@ -205,7 +207,7 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 						</Button>
 					</section>
 				) : (
-					<GenreCatalogProvider>
+					<LocalReleaseGenreCatalogContent useModel={props.useGenreCatalog}>
 						<LocalReleaseForm
 							locale={locale}
 							form={form}
@@ -223,7 +225,7 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 							findArtists={props.findArtists}
 							saveArtist={props.saveArtist}
 						/>
-					</GenreCatalogProvider>
+					</LocalReleaseGenreCatalogContent>
 				)}
 			</section>
 			<LocalReleaseCancelDialog

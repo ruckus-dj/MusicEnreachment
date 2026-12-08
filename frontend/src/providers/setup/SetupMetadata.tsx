@@ -1,5 +1,4 @@
 import {
-  type ReactNode,
   type RefObject,
   useEffect,
   useImperativeHandle,
@@ -16,10 +15,7 @@ import type {
   UpdateMusicBrainzBodyMode,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import {
-  SetupMetadataDataBinder,
-  type SetupScreenMetadataStepView,
-} from "../../ui/features/setup/SetupScreenView";
+import type { SetupScreenMetadataStepView } from "../../ui/features/setup/SetupScreenView";
 import {
   type SetupFeedback,
   setupFeedback,
@@ -27,8 +23,7 @@ import {
   setupHttpError,
   setupMessage,
 } from "../../ui/features/setup/setupMessages";
-import { useSetupAlertFocus } from "../../ui/features/setup/useSetupAlertFocus";
-import { SetupAcoustIDBinder } from "./AcoustIDKeyForm";
+import { useSetupAcoustIDModel } from "./AcoustIDKeyForm";
 
 export interface SetupMetadataAction {
   continue: () => Promise<boolean>;
@@ -60,9 +55,8 @@ type Props = {
   onConfigurationDirtyChange?: (dirty: boolean) => void;
   actionRef?: RefObject<SetupMetadataAction | null>;
   disabled?: boolean;
-  children: ReactNode;
 };
-export function SetupMetadataBinder({
+export function useSetupMetadataModel({
   state,
   refresh,
   initialDraft,
@@ -73,8 +67,7 @@ export function SetupMetadataBinder({
   onConfigurationDirtyChange,
   actionRef,
   disabled,
-  children,
-}: Props) {
+}: Props): SetupScreenMetadataStepView {
   const { locale } = useI18n();
   const [mode, setMode] = useState<UpdateMusicBrainzBodyMode>(
     initialDraft?.mode ??
@@ -105,7 +98,6 @@ export function SetupMetadataBinder({
       draftIdentity.current = state.musicbrainz_configuration_identity;
   }
   const urlEdited = useRef(false);
-  const alert = useRef<HTMLParagraphElement>(null);
   const changed =
     mode !== state.settings.musicbrainz_mode ||
     (mode === "self-hosted" ? baseURL : "") !==
@@ -126,7 +118,6 @@ export function SetupMetadataBinder({
       ? verificationFailure.feedback
       : null;
   const providerBlocked = changed || authChanged || verificationError !== null;
-  useSetupAlertFocus(alert, error);
   useEffect(() => {
     onConfigurationDirtyChange?.(providerBlocked);
   }, [providerBlocked, onConfigurationDirtyChange]);
@@ -296,7 +287,7 @@ export function SetupMetadataBinder({
     setLrclib(next);
     onDraftChange?.({ mode, baseURL, lrclib: next });
   }
-  const model: SetupScreenMetadataStepView = {
+  return {
     providers: {
       locale,
       mode,
@@ -353,21 +344,19 @@ export function SetupMetadataBinder({
     acoustID:
       state.platform.supported && !state.platform.diagnostic
         ? {
-            Component: SetupAcoustIDBinder,
-            props: {
-              hasKey: state.settings.has_acoustid_application_key,
-              verified: state.settings.acoustid_application_key_verified,
-              onChanged: refresh,
-              onBusyChange: setKeyPending,
-              disabled: disabled || pending,
+            useModel() {
+              return useSetupAcoustIDModel({
+                hasKey: state.settings.has_acoustid_application_key,
+                verified: state.settings.acoustid_application_key_verified,
+                onChanged: refresh,
+                onBusyChange: setKeyPending,
+                disabled: disabled || pending,
+              });
             },
           }
         : undefined,
     error: error
-      ? { text: setupFeedbackText(error, locale), errorRef: alert }
+      ? { text: setupFeedbackText(error, locale), focusKey: error }
       : undefined,
   };
-  return (
-    <SetupMetadataDataBinder model={model}>{children}</SetupMetadataDataBinder>
-  );
 }

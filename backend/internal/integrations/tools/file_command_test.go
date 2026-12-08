@@ -1,8 +1,6 @@
 package tools
 
 import (
-	"context"
-	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -77,54 +75,5 @@ func TestBuildPublicationFileCommandRequestUsesClosedDemuxerAllowlist(t *testing
 		if request, err := BuildPublicationFileCommandRequest("/managed/ffprobe", demuxer, input); err == nil || request.Executable != "" || request.Args != nil {
 			t.Errorf("unsupported demuxer %q returned request %#v, error %v", demuxer, request, err)
 		}
-	}
-}
-
-func TestDuplicateCommandInputLifetimeAndCancellation(t *testing.T) {
-	if _, err := DuplicateCommandInput(context.Background(), nil); err == nil {
-		t.Fatal("nil input accepted")
-	}
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	input, err := os.CreateTemp(t.TempDir(), "input")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := input.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
-			t.Errorf("close input: %v", err)
-		}
-	})
-	if duplicate, err := DuplicateCommandInput(canceled, input); duplicate != nil || !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled duplicate = %v, %v", duplicate, err)
-	}
-	if duplicate, err := DuplicateCommandInput(context.Background(), input); err != nil {
-		t.Fatal(err)
-	} else {
-		if err := duplicate.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := input.Stat(); err != nil {
-			t.Fatalf("closing duplicate closed original: %v", err)
-		}
-	}
-	duplicate, err := DuplicateCommandInput(context.Background(), input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := input.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := duplicate.Stat(); err != nil {
-		t.Fatalf("duplicate unusable after original close: %v", err)
-	}
-	if err := duplicate.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := duplicate.Stat(); err == nil {
-		t.Fatal("closed duplicate remained usable")
-	}
-	if _, err := input.Stat(); err == nil {
-		t.Fatal("closed original remained usable")
 	}
 }

@@ -10,7 +10,7 @@ import {
 } from "./ManualSearchOutlet";
 import { matchingCandidatesPanel } from "./MatchingWorkspaceLayout";
 
-export type MatchingReviewSearchViewProps = {
+type MatchingReviewSearchViewProps = {
   locale: "en" | "ru";
   search: ManualSearchSource;
   preparation: ManualReleasePreparationSource;

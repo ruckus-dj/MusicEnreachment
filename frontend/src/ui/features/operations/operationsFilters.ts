@@ -23,15 +23,13 @@ const sortColumns: readonly OperationsListSortColumn[] = [
 ];
 
 export type OperationsStatusFilter = (typeof operationsStatusFilters)[number];
-export type OperationsKindFilter = (typeof operationsKindFilters)[number];
-export type OperationsKindSelection = OperationsKindFilter | "all";
+export type OperationsKindSelection =
+  | (typeof operationsKindFilters)[number]
+  | "all";
 export type OperationsSortColumn = OperationsListSortColumn;
 export type OperationsSortDirection = "asc" | "desc";
 
-/**
- * Portable operations list state: filters, sort and page offset. URL grammar
- * and the server offset bound stay in the host.
- */
+/** Portable operations list state: filters, sort and page offset. */
 export interface OperationsListQuery {
   status: OperationsStatusFilter;
   kind: OperationsKindSelection;
@@ -47,6 +45,16 @@ export const defaultOperationsListQuery: OperationsListQuery = {
   direction: "desc",
   offset: 0,
 };
+
+export const operationsPageSize = 50;
+export const operationsSearchLimit = 200;
+
+export function operationsLastPageOffset(total: number) {
+  return Math.max(
+    0,
+    Math.floor((total - 1) / operationsPageSize) * operationsPageSize,
+  );
+}
 
 export function isOperationsStatusFilter(
   value: string,

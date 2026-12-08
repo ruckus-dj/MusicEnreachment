@@ -9,10 +9,7 @@ import {
   type MetadataWorkDraft,
 } from "./structuredMetadataDraft";
 
-export type StructuredMetadataFieldState =
-  | "absent"
-  | "value"
-  | "explicit_empty";
+type StructuredMetadataFieldState = "absent" | "value" | "explicit_empty";
 
 type StructuredMetadataFieldBaseProps = {
   locale: Locale;

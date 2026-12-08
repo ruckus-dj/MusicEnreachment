@@ -24,12 +24,13 @@ const row: LibraryTrackRow = {
   href: "#/library/positions/track-1",
   releaseTitle: "North",
   releaseHref: "#/library/releases/north",
-  positionLabel: "1 · 01",
+  positionNumber: { kind: "sequence", position: 1 },
+  medium: { number: 1 },
   hasAudio: true,
   variantCount: 2,
   published: true,
   sourceCodec: "FLAC",
-  properties: "24 bit · 48 kHz",
+  audio: { bitsPerSample: 24, sampleRateHz: 48000 },
   publicationContainer: "MKA",
   publicationCodec: "FLAC",
   selection,
@@ -58,12 +59,34 @@ it("uses the same format and metadata chips in mobile and desktop track views", 
   const desktop = screen.getByRole("grid", { name: "Library tracks" });
 
   for (const surface of [mobile, desktop]) {
+    expect(within(surface).getByText("1 · 01")).toBeInTheDocument();
     expect(within(surface).getByText("FLAC")).toHaveClass("rounded-full");
     expect(within(surface).getByText("MKA · FLAC")).toHaveClass("rounded-full");
     expect(within(surface).getByText("24 bit · 48 kHz")).toHaveClass(
       "rounded-full",
     );
   }
+});
+
+it("keeps the catalog properties field optional, distinct from an unknown measurement", () => {
+  const { rerender } = render(
+    <LibraryTrackListView locale="en" rows={[{ ...row, audio: undefined }]} />,
+  );
+  const desktop = screen.getByRole("grid", { name: "Library tracks" });
+  expect(
+    within(desktop).queryByRole("columnheader", { name: "Properties" }),
+  ).toBeNull();
+  rerender(
+    <LibraryTrackListView locale="en" rows={[{ ...row, audio: null }]} />,
+  );
+  expect(
+    within(desktop).getByRole("columnheader", { name: "Properties" }),
+  ).toBeInTheDocument();
+  const mobile = screen.getByRole("list", { name: "Library tracks" });
+  const properties = within(mobile).getByText("Properties", {
+    selector: "dt",
+  });
+  expect(properties.nextElementSibling).toHaveTextContent(/^—$/);
 });
 
 it("keeps matching confidence beside a publication format chip", () => {
@@ -75,13 +98,13 @@ it("keeps matching confidence beside a publication format chip", () => {
       positions={[
         {
           id: "position-1",
-          numberLabel: "01",
+          positionNumber: { kind: "sequence", position: 1 },
           title: "First Light",
           recordingHref: "#/library/positions/position-1",
           tagsHref: "#/library/positions/position-1",
           sourceCount: 1,
           sourceLabel: "FLAC",
-          properties: "24 bit · 48 kHz",
+          audio: { bitsPerSample: 24, sampleRateHz: 48000 },
           publication: {
             state: "published",
             container: "MKA",

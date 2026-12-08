@@ -1,7 +1,20 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it } from "vitest";
+import { LibraryPositionTagEvidencePanel } from "../../../ui/features/library/LibraryPositionTagEvidenceView";
+import { useI18n } from "../demoPreferences";
 import { originalReleases } from "./catalogData";
-import { TagsComparison } from "./TagsComparison";
+import { tagsComparisonModel } from "./TagsComparison";
+
+function TagsComparison(props: Parameters<typeof tagsComparisonModel>[0]) {
+  const { locale } = useI18n();
+  return (
+    <LibraryPositionTagEvidencePanel
+      key={props.fileId}
+      locale={locale}
+      useModel={(locationId) => tagsComparisonModel(props, locationId)}
+    />
+  );
+}
 
 it("hides empty fields until show all and keeps an explicit clear visible", () => {
   const release = structuredClone(originalReleases[0]);

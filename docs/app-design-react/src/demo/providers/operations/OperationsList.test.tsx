@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { expect, it, vi } from "vitest";
 import {
@@ -73,8 +73,58 @@ it("renders an operation row and forwards row actions and refresh", async () => 
   );
   fireEvent.click(await screen.findByRole("menuitem", { name: "Dismiss" }));
   expect(row.actions?.[0]?.onPress).toHaveBeenCalledTimes(1);
+  expect(row.actions?.[0]?.onPress).toHaveBeenCalledWith();
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   expect(onRefresh).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { outcome: "removed", moveFocus: false, expectHeading: true },
+  { outcome: "removed", moveFocus: true, expectHeading: false },
+  { outcome: undefined, moveFocus: false, expectHeading: false },
+] as const)("restores heading focus only for a removal that still owns focus ($outcome, moved: $moveFocus)", async ({
+  outcome,
+  moveFocus,
+  expectHeading,
+}) => {
+  let finish!: (result: "removed" | undefined) => void;
+  const dismiss = vi.fn(
+    () =>
+      new Promise<"removed" | undefined>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  render(
+    <OperationsList
+      copy={copy}
+      rows={[
+        {
+          ...row,
+          actions: [{ id: "dismiss", label: "Dismiss", onPress: dismiss }],
+        },
+      ]}
+      onRefresh={() => undefined}
+    />,
+  );
+
+  const heading = screen.getByRole("heading", {
+    name: "Current operations",
+    level: 1,
+  });
+  const overflow = screen.getByRole("button", {
+    name: /Actions: Northern Lines/,
+  });
+  fireEvent.click(overflow);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Dismiss" }));
+  expect(dismiss).toHaveBeenCalledWith();
+  expect(overflow).toHaveFocus();
+  const refresh = screen.getByRole("button", { name: "Refresh" });
+  if (moveFocus) refresh.focus();
+
+  await act(async () => finish(outcome));
+  expect(
+    expectHeading ? heading : moveFocus ? refresh : overflow,
+  ).toHaveFocus();
 });
 
 it("shows only nondefault filters and restores the canonical defaults", () => {

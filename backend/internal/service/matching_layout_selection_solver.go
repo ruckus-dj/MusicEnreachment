@@ -38,16 +38,12 @@ type matchingLayoutEdge struct {
 	releaseConfidence float64
 }
 
-// matchingLayoutRow is one file member and its candidate positions. release
-// annotations are optional diagnostics used by the experiment report; the
-// solver itself never reads them.
+// matchingLayoutRow is one file member and its candidate positions.
 type matchingLayoutRow struct {
 	id             string
 	locations      []string
 	edges          []matchingLayoutEdge
 	edgeByPosition map[int]matchingLayoutEdge
-	releasePresent bool
-	releaseBest    float64
 }
 
 // matchingLayoutComponents groups rows that share a canonical containing

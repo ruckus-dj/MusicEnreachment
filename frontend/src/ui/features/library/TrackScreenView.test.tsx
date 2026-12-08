@@ -1,10 +1,9 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { type ReactNode, useEffect, useState } from "react";
-import { describe, expect, it } from "vitest";
-import {
-  ContextPublicationPreviewDataBinder,
-  type ContextPublicationPreviewModel,
-} from "../publication/ContextPublicationPreview";
+import { useEffect, useState } from "react";
+import { describe, expect, it, vi } from "vitest";
+import type { ContextPublicationPreviewModel } from "../publication/ContextPublicationPreview";
+import type { LibraryDeletionControlModel } from "./LibraryDeletionControlOutlet";
+import type { MetadataEditorModel } from "./MetadataEditorView";
 import { TrackScreenView, type TrackScreenViewProps } from "./TrackScreenView";
 
 it("shows a recording notice separately from the release refresh notice", () => {
@@ -34,47 +33,91 @@ const publicationPreviewModel: ContextPublicationPreviewModel = {
 
 let controllerMounts = 0;
 
-function PreviewController({ children }: { children: ReactNode }) {
+function usePreviewModel() {
   useEffect(() => {
     controllerMounts += 1;
   }, []);
-  return (
-    <ContextPublicationPreviewDataBinder model={publicationPreviewModel}>
-      {children}
-    </ContextPublicationPreviewDataBinder>
-  );
+  return publicationPreviewModel;
 }
 
-function DeletionProbe() {
+function useDeletionProbe(): LibraryDeletionControlModel {
   const [count, setCount] = useState(0);
-  return (
-    <button type="button" onClick={() => setCount((value) => value + 1)}>
-      Deletion draft {count}
-    </button>
-  );
+  return {
+    trigger: {
+      label: `Deletion draft ${count}`,
+      onPress: () => setCount((value) => value + 1),
+    },
+    dialog: {
+      targetLabel: "Static",
+      scope: "",
+      open: false,
+      dismissable: true,
+      onOpenChange: () => {},
+      actions: [],
+    },
+  };
 }
 
-function DraftEditor({ label }: { label: string }) {
+function useDraftEditor(label: string): MetadataEditorModel {
   const [value, setValue] = useState(0);
-  return (
-    <button type="button" onClick={() => setValue((current) => current + 1)}>
-      {label} draft {value}
-    </button>
-  );
+  return {
+    locale: "en",
+    label: `${label} draft ${value}`,
+    labels: {
+      foreignFields: "",
+      noCredits: "",
+      linkedArtist: "",
+      unlinked: "",
+      creditName: "",
+      artistMusicBrainz: "",
+      joinPhrase: "",
+      artistSort: "",
+      moveUp: "",
+      moveDown: "",
+      remove: "",
+      addArtist: "",
+      contributorName: "",
+      contributorMusicBrainz: "",
+      instrument: "",
+      addContributor: "",
+      addRole: "",
+      selectRole: "",
+      nameRequired: "",
+    },
+    saving: false,
+    canBeginDraft: true,
+    canSaveDraft: true,
+    hideActions: false,
+    beginDraft: () => {
+      setValue((current) => current + 1);
+      return true;
+    },
+    saveDraft: () => ({ kind: "saved" }),
+    discardDraft: () => true,
+    showForeignFieldsNotice: false,
+    sections: [],
+    lyrics: [],
+  };
 }
 
 function TagDrawerHarness({
+  active,
   current = true,
-  onOpenChange,
+  tab,
+  onRead,
+  onDispose,
 }: {
+  active?: boolean;
   current?: boolean;
-  onOpenChange?: (open: boolean) => void;
+  tab?: TrackScreenViewProps["tab"];
+  onRead?: (id: string) => void;
+  onDispose?: (id: string) => void;
 }) {
-  const [sourceId, setSourceId] = useState<string>();
-  const [open, setOpen] = useState(false);
   return (
     <TrackScreenView
       locale="en"
+      active={active}
+      tab={tab}
       initialTab="publication"
       heading={{
         displayNumber: "05",
@@ -98,14 +141,42 @@ function TagDrawerHarness({
             label: "05 - Static alternate.flac",
             summary: "FLAC · available",
             selected: false,
-            tags: { TITLE: ["Alternate"], COMMENT: ["second"] },
+            tags: { TITLE: ["Stale saved snapshot"] },
           },
         ],
-        inspection: {
-          value: sourceId,
-          onChange: (id) => {
-            setSourceId(id);
-            setOpen(true);
+        tagInspection: {
+          key: "position",
+          useModel(sourceId) {
+            useEffect(() => {
+              onRead?.(sourceId);
+              return () => onDispose?.(sourceId);
+            }, [onDispose, onRead, sourceId]);
+            return {
+              ...(sourceId === "source-b"
+                ? { tags: { TITLE: ["Alternate"], COMMENT: ["second"] } }
+                : {}),
+              comparison: {
+                key: sourceId,
+                useModel: () => ({
+                  frame: {
+                    hasSource: true,
+                    locations: [],
+                    onLocationChange: () => {},
+                  },
+                  evidence: {
+                    locationPath: `Comparison for ${sourceId}`,
+                    comparison: {
+                      state: "saved",
+                      provider: { status: "unlinked" },
+                    },
+                    showAll: false,
+                    onShowAllChange: () => {},
+                    differencesOnly: false,
+                    onDifferencesChange: () => {},
+                  },
+                }),
+              },
+            };
           },
         },
       }}
@@ -121,29 +192,28 @@ function TagDrawerHarness({
             }
           : {}),
       }}
-      tags={{
-        open,
-        onOpenChange: (next) => {
-          setOpen(next);
-          onOpenChange?.(next);
-        },
-        sourceId,
-        comparison: <p>Comparison for {sourceId}</p>,
-      }}
     />
   );
 }
 
 const editors: TrackScreenViewProps["editors"] = {
   metadata: {
-    position: { bind: () => <DraftEditor label="Position" /> },
-    recording: { bind: () => <DraftEditor label="Recording" /> },
+    position: {
+      key: "position",
+      useModel() {
+        return useDraftEditor("Position");
+      },
+    },
+    recording: {
+      key: "recording",
+      useModel() {
+        return useDraftEditor("Recording");
+      },
+    },
   },
 };
 
-function renderTrack(
-  props: Partial<TrackScreenViewProps<Record<never, never>>> = {},
-) {
+function renderTrack(props: Partial<TrackScreenViewProps> = {}) {
   return render(
     <TrackScreenView
       locale="en"
@@ -182,11 +252,10 @@ function renderTrack(
         recordingTitle: "Static",
       }}
       editors={editors}
-      deletion={<DeletionProbe />}
+      deletion={{ key: "position-05", useModel: useDeletionProbe }}
       contextualPublication={{
         key: "position-05",
-        Component: PreviewController,
-        props: {},
+        useModel: usePreviewModel,
       }}
       {...props}
     />,
@@ -280,54 +349,62 @@ describe("TrackScreenView tabs", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Metadata" }));
 
     expect(
-      screen.getByRole("button", { name: "Position draft 0" }),
+      screen.getByRole("region", { name: "Position draft 0" }),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Position draft 0" }));
+    fireEvent.click(
+      within(
+        screen.getByRole("region", { name: "Position draft 0" }),
+      ).getByRole("button", { name: "Edit" }),
+    );
     expect(
-      screen.getByRole("button", { name: "Position draft 1" }),
+      screen.getByRole("region", { name: "Position draft 1" }),
     ).toBeVisible();
     expect(
-      screen.queryByRole("button", { name: "Recording draft 0" }),
+      screen.queryByRole("region", { name: "Recording draft 0" }),
     ).toBeNull();
 
     fireEvent.click(
       screen.getByRole("radio", { name: "Recording across linked editions" }),
     );
     expect(
-      screen.queryByRole("button", { name: "Position draft 1" }),
+      screen.queryByRole("region", { name: "Position draft 1" }),
     ).toBeNull();
     expect(
-      screen.getByRole("button", { name: "Recording draft 0" }),
+      screen.getByRole("region", { name: "Recording draft 0" }),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Recording draft 0" }));
+    fireEvent.click(
+      within(
+        screen.getByRole("region", { name: "Recording draft 0" }),
+      ).getByRole("button", { name: "Edit" }),
+    );
     expect(
-      screen.getByRole("button", { name: "Recording draft 1" }),
+      screen.getByRole("region", { name: "Recording draft 1" }),
     ).toBeVisible();
 
     fireEvent.click(
       screen.getByRole("radio", { name: "Only this position in the edition" }),
     );
     expect(
-      screen.getByRole("button", { name: "Position draft 1" }),
+      screen.getByRole("region", { name: "Position draft 1" }),
     ).toBeVisible();
 
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     fireEvent.click(screen.getByRole("tab", { name: "Metadata" }));
     expect(
-      screen.getByRole("button", { name: "Position draft 1" }),
+      screen.getByRole("region", { name: "Position draft 1" }),
     ).toBeVisible();
     fireEvent.click(
       screen.getByRole("radio", { name: "Recording across linked editions" }),
     );
     expect(
-      screen.getByRole("button", { name: "Recording draft 1" }),
+      screen.getByRole("region", { name: "Recording draft 1" }),
     ).toBeVisible();
   });
 
   it("does not mount metadata editors before the tab is opened", () => {
     renderTrack();
     expect(
-      screen.queryByRole("button", { name: "Position draft 0" }),
+      screen.queryByRole("region", { name: "Position draft 0" }),
     ).toBeNull();
   });
 });
@@ -354,6 +431,7 @@ describe("TrackScreenView source tag drawer", () => {
     ).toBeVisible();
     expect(within(dialog).getByText("Alternate")).toBeVisible();
     expect(within(dialog).getByText("second")).toBeVisible();
+    expect(within(dialog).queryByText("Stale saved snapshot")).toBeNull();
     expect(within(dialog).queryByText("Signals")).toBeNull();
   });
 
@@ -407,6 +485,48 @@ describe("TrackScreenView source tag drawer", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "Metadata" }));
 
+    expect(screen.queryByRole("dialog", { name: "Source tags" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Files and publication" }));
+    expect(screen.queryByRole("dialog", { name: "Source tags" })).toBeNull();
+  });
+
+  it("only reads the inspected source and disposes it when the position is retained inactive", () => {
+    const onRead = vi.fn();
+    const onDispose = vi.fn();
+    const { rerender } = render(
+      <TagDrawerHarness onRead={onRead} onDispose={onDispose} />,
+    );
+    expect(onRead).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Inspect tags" })[1]);
+    expect(onRead).toHaveBeenCalledExactlyOnceWith("source-b");
+
+    rerender(
+      <TagDrawerHarness active={false} onRead={onRead} onDispose={onDispose} />,
+    );
+    expect(onDispose).toHaveBeenCalledExactlyOnceWith("source-b");
+    expect(screen.queryByRole("dialog", { name: "Source tags" })).toBeNull();
+
+    rerender(<TagDrawerHarness onRead={onRead} onDispose={onDispose} />);
+    expect(screen.queryByRole("dialog", { name: "Source tags" })).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Inspect tags" })[0]);
+    expect(onRead.mock.calls).toEqual([["source-b"], ["source-a"]]);
+    const drawer = screen.getByRole("dialog", { name: "Source tags" });
+    expect(within(drawer).getByText("Signals")).toBeVisible();
+    expect(within(drawer).queryByText("second")).toBeNull();
+  });
+
+  it("disposes the reader on a controlled tab change without refocusing the hidden trigger", () => {
+    const onDispose = vi.fn();
+    const { rerender } = render(
+      <TagDrawerHarness tab="publication" onDispose={onDispose} />,
+    );
+    const trigger = screen.getAllByRole("button", { name: "Inspect tags" })[0];
+    fireEvent.click(trigger);
+    rerender(<TagDrawerHarness tab="metadata" onDispose={onDispose} />);
+
+    expect(onDispose).toHaveBeenCalledExactlyOnceWith("source-a");
+    expect(trigger).not.toHaveFocus();
     expect(screen.queryByRole("dialog", { name: "Source tags" })).toBeNull();
   });
 });

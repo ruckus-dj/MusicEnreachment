@@ -397,26 +397,3 @@ func TestEnumerateSourceTreeClassifiesUnknownEntryStatOutcomes(t *testing.T) {
 		t.Fatalf("unknown-entry handle close counts are not exactly one: file=%d special=%d failed-file=%d child=%d failed-dir=%d root=%d", regular.closed, special.closed, statFailedFile.closed, child.closed, statFailedDirectory.closed, root.closed)
 	}
 }
-
-func TestValidEnumerationScopeRequiresContainedRelativePath(t *testing.T) {
-	for _, scope := range []SourceEnumerationScope{
-		{Kind: "root"},
-		{Kind: "subtree", RelativePath: "album/disc"},
-		{Kind: "file", RelativePath: "album/track.flac"},
-	} {
-		if !validEnumerationScope(scope) {
-			t.Errorf("valid scope rejected: %+v", scope)
-		}
-	}
-	for _, scope := range []SourceEnumerationScope{
-		{Kind: "other"},
-		{Kind: "root", RelativePath: "album"},
-		{Kind: "subtree", RelativePath: "../outside"},
-		{Kind: "file", RelativePath: "/outside.flac"},
-		{Kind: "file", RelativePath: `album\\track.flac`},
-	} {
-		if validEnumerationScope(scope) {
-			t.Errorf("invalid scope accepted: %+v", scope)
-		}
-	}
-}

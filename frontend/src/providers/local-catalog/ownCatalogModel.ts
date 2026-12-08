@@ -4,9 +4,10 @@ import type {
   LocalProviderItem,
   LocalProviderWrite,
 } from "../../api/generated/client.schemas";
+import type { LocalCatalogType } from "../../ui/features/local-catalog/localCatalogRoute";
 import type { OwnCatalogArtistDraft } from "../../ui/features/local-catalog/OwnCatalogArtistEditor";
+import type { OwnCatalogListRow } from "../../ui/features/local-catalog/OwnCatalogList";
 import type { OwnCatalogRecordingDraft } from "../../ui/features/local-catalog/OwnCatalogRecordingEditor";
-import type { OwnCatalogMessage } from "../../ui/features/local-catalog/ownCatalogMessages";
 import {
   formatLocalDuration,
   type LocalRecordingCreditSelection,
@@ -18,12 +19,7 @@ import type { LocalReleaseFormInitialValues } from "../../ui/features/local-rele
 
 export const OWN_CATALOG_PAGE_SIZE = 50;
 
-export const ownCatalogTypes = ["releases", "recordings", "artists"] as const;
-
-export type OwnCatalogType = (typeof ownCatalogTypes)[number];
-
-export const ownCatalogPageCount = (total: number) =>
-  Math.max(1, Math.ceil(total / OWN_CATALOG_PAGE_SIZE));
+export type OwnCatalogType = LocalCatalogType;
 
 function ownCatalogProviderCodeLabel(code: string) {
   if (code === "local") return "Local";
@@ -64,41 +60,35 @@ export function ownCatalogArtistCredit(item: LocalProviderItem) {
 export function ownCatalogRowDetails(
   type: OwnCatalogType,
   item: LocalProviderItem,
-  m: (
-    key: OwnCatalogMessage,
-    values?: Record<string, string | number>,
-  ) => string,
-) {
+): OwnCatalogListRow["detail"] {
   if (type === "artists") {
-    return [ownCatalogGenreNames(item).join(", "), item.sort_name]
-      .filter(Boolean)
-      .join(" · ");
+    return {
+      kind: type,
+      genres: ownCatalogGenreNames(item),
+      sortName: item.sort_name,
+    };
   }
   const artistCredit = ownCatalogArtistCredit(item);
   if (type === "recordings") {
-    return [
-      artistCredit ? m("artistCredit", { artists: artistCredit }) : "",
-      formatLocalDuration(item.duration_ms),
-      ownCatalogGenreNames(item).join(", "),
-    ]
-      .filter(Boolean)
-      .join(" · ");
+    return {
+      kind: type,
+      artistCredit,
+      durationMs: item.duration_ms,
+      genres: ownCatalogGenreNames(item),
+    };
   }
   const edition = item.edition;
-  const label = edition
-    ? [edition.label, edition.catalog_number].filter(Boolean).join(" / ")
-    : "";
-  return [
-    artistCredit ? m("artistCredit", { artists: artistCredit }) : "",
-    edition ? m("trackCount", { count: edition.track_count }) : "",
-    edition?.disambiguation,
-    edition?.release_date,
-    edition?.country,
-    edition?.format,
-    label,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  return {
+    kind: type,
+    artistCredit,
+    trackCount: edition?.track_count,
+    disambiguation: edition?.disambiguation,
+    releaseDate: edition?.release_date,
+    country: edition?.country,
+    format: edition?.format,
+    label: edition?.label,
+    catalogNumber: edition?.catalog_number,
+  };
 }
 
 export function releaseRecordToFormValues(
@@ -278,7 +268,7 @@ export function releaseDraftToWrite(
   };
 }
 
-export type ArtistFormDraft = OwnCatalogArtistDraft;
+type ArtistFormDraft = OwnCatalogArtistDraft;
 
 export function artistRecordToDraft(item: LocalProviderItem): ArtistFormDraft {
   return {
@@ -302,7 +292,7 @@ export function artistDraftToWrite(draft: ArtistFormDraft): LocalProviderWrite {
   };
 }
 
-export type RecordingFormDraft = OwnCatalogRecordingDraft;
+type RecordingFormDraft = OwnCatalogRecordingDraft;
 
 export function recordingRecordToDraft(
   item: LocalProviderItem,

@@ -12,7 +12,7 @@ import type {
 import type { DeletionOperation } from "./DeletionRequest";
 
 /** The demo applies only the identities and publication paths confirmed by the operator. */
-export function completeLibraryDeletion(
+function completeLibraryDeletion(
   operation: DeletionOperation,
   releases: OriginalRelease[],
   artists: CatalogArtist[],
@@ -99,7 +99,7 @@ export function completeLibraryDeletion(
 }
 
 /** Explicit demo evidence for one confirmed managed path; no filesystem access. */
-export interface ManagedPathDeletionEvidence {
+interface ManagedPathDeletionEvidence {
   state: ManagedPathObservation;
   deleteSucceeded: boolean;
   metadataCommitSucceeded?: boolean;
@@ -121,12 +121,12 @@ export function managedDeletionObservation(
 }
 
 /** A missing path entry is unknown and can never justify removing rows. */
-export interface ManagedDeletionEvidence {
+interface ManagedDeletionEvidence {
   paths: Partial<Record<string, ManagedPathDeletionEvidence>>;
   metadataCommitSucceeded: boolean;
 }
 
-export type ManagedLibraryDeletionOutcome =
+type ManagedLibraryDeletionOutcome =
   | {
       status: "completed";
       releases: OriginalRelease[];

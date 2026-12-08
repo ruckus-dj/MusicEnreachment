@@ -1,0 +1,511 @@
+import { useLayoutEffect, useRef, useState } from "react";
+import { incomingGroupsListHref } from "../incoming/incomingGroupsRoute";
+import { incomingMessages } from "../incoming/incomingReviewMessages";
+import type { MatchingPreviewRow } from "./MatchingPreview";
+import type { MatchingScreenViewModel } from "./MatchingScreenView";
+import type { ManualSearchSelection } from "./manualSearchContract";
+import { matchingBoardMessages } from "./matchingBoardMessages";
+import { matchingLinksCopy } from "./matchingLinksCopy";
+import type {
+  MatchingBoardData,
+  MatchingDraftEdit,
+  MatchingSaveRequest,
+  MatchingSelection,
+  MatchingWorkspaceData,
+} from "./matchingWorkspaceData";
+import {
+  type MatchingMessage,
+  matchingMessage,
+} from "./matchingWorkspaceMessages";
+
+type Props = {
+  data: MatchingWorkspaceData;
+  releaseId?: string;
+  localReleaseId?: string;
+  prepareReleaseId?: string;
+  createLocalReleaseHref?: string;
+  hidden?: boolean;
+  onSelect: MatchingSelection;
+};
+
+type Preview = {
+  key: string;
+  request: MatchingSaveRequest;
+  assignedRows: MatchingPreviewRow[];
+};
+
+type Feedback = {
+  id: MatchingMessage;
+  file?: string;
+};
+
+const noEdits: readonly MatchingDraftEdit[] = [];
+
+function editedAssociations(
+  board: MatchingBoardData,
+  edits: readonly MatchingDraftEdit[],
+  memberIds: ReadonlySet<string>,
+) {
+  const associations = { ...board.associations };
+  const tracks = new Set(
+    board.release.positions?.map(({ track_id }) => track_id),
+  );
+  for (const { trackId, sourceId, action } of edits) {
+    if (!memberIds.has(sourceId) || !tracks.has(trackId)) continue;
+    const sources = associations[trackId] ?? [];
+    if (action === "add") {
+      if (!sources.includes(sourceId))
+        associations[trackId] = [...sources, sourceId];
+    } else {
+      const remaining = sources.filter((id) => id !== sourceId);
+      if (remaining.length) associations[trackId] = remaining;
+      else delete associations[trackId];
+    }
+  }
+  return associations;
+}
+
+export function useMatchingWorkspace({
+  data,
+  releaseId,
+  localReleaseId,
+  prepareReleaseId,
+  createLocalReleaseHref,
+  hidden = false,
+  onSelect,
+}: Props): MatchingScreenViewModel {
+  const { locale, group, targets } = data;
+  const [selectedSourceId, selectSource] = useState<string | null>(null);
+  const [inspectedId, inspectPosition] = useState<string>();
+  const [inspectedSourceId, inspectSource] = useState<string>();
+  const [editsByTarget, setEditsByTarget] = useState<
+    ReadonlyMap<string, readonly MatchingDraftEdit[]>
+  >(() => new Map());
+  const [feedback, setFeedback] = useState<Feedback>();
+  const [pendingPreview, setPreview] = useState<Preview>();
+  const [previewOpenSequence, setPreviewOpenSequence] = useState(0);
+  const [dismissedReceiptId, dismissReceipt] = useState("");
+  const [focusReceiptId, focusReceipt] = useState("");
+  const rememberedTargets = useRef(new Map<string, string>());
+  const lastActiveTarget = useRef<string>(undefined);
+  const localMode = Boolean(localReleaseId);
+  const providerTarget = (id?: string) =>
+    targets.find(
+      (target) =>
+        target.mode === "provider" && target.hasTrackList && target.id === id,
+    );
+  const routeTarget = localMode ? undefined : providerTarget(releaseId);
+  const rememberedTarget =
+    !localMode && group
+      ? providerTarget(rememberedTargets.current.get(group.id))
+      : undefined;
+  const target = localMode
+    ? targets.find(
+        (target) => target.mode === "local" && target.id === localReleaseId,
+      )
+    : (routeTarget ?? rememberedTarget ?? group?.defaultTarget);
+  const groupId = group?.id;
+  const targetKey = JSON.stringify([groupId, target?.mode, target?.id]);
+
+  useLayoutEffect(() => {
+    if (!hidden && groupId && routeTarget)
+      rememberedTargets.current.set(groupId, routeTarget.id);
+  }, [groupId, hidden, routeTarget]);
+
+  useLayoutEffect(() => {
+    if (hidden || lastActiveTarget.current === targetKey) return;
+    lastActiveTarget.current = targetKey;
+    selectSource(null);
+    inspectPosition(undefined);
+    inspectSource(undefined);
+    setPreview(undefined);
+    focusReceipt("");
+    dismissReceipt("");
+  }, [hidden, targetKey]);
+
+  const backHref = incomingGroupsListHref(group ? [group.id] : []);
+  const backLabel = matchingMessage(locale, "backToIncoming");
+  const matchingTitle = (name: string) =>
+    `${incomingMessages[locale].tabMatching} · ${name}`;
+  const receipt =
+    hidden || prepareReleaseId
+      ? undefined
+      : data.readReceipt(
+          localMode || releaseId || rememberedTarget
+            ? (target ?? null)
+            : undefined,
+        );
+  if (receipt && dismissedReceiptId !== receipt.id) {
+    return {
+      kind: "receipt",
+      locale,
+      heading: {
+        backHref,
+        backLabel,
+        title: matchingTitle(receipt.groupTitle),
+      },
+      body: {
+        ...receipt,
+        key: `${targetKey}:${receipt.id}`,
+        locale,
+        focusIntent: focusReceiptId === receipt.id ? focusReceiptId : "",
+        publicationDisabled: !receipt.links.length,
+        onContinue: group?.sources.length
+          ? () => dismissReceipt(receipt.id)
+          : undefined,
+      },
+    };
+  }
+  if (!group || (!target && !localMode)) {
+    return {
+      kind: "missing",
+      locale,
+      hidden,
+      heading: {
+        backHref,
+        backLabel,
+        title: matchingMessage(
+          locale,
+          group ? "targetNotFound" : "groupNotFound",
+        ),
+      },
+    };
+  }
+
+  function choose(selection: ManualSearchSelection, force = false) {
+    const mode = selection.provider === "Local" ? "local" : "provider";
+    const candidate = targets.find(
+      (item) =>
+        mode === item.mode &&
+        selection.id === item.id &&
+        (item.hasTrackList || force),
+    );
+    if (!candidate) return false;
+    if (
+      !force &&
+      !prepareReleaseId &&
+      candidate.id === target?.id &&
+      candidate.mode === target.mode &&
+      (mode === "local"
+        ? !releaseId && (!localReleaseId || localReleaseId === candidate.id)
+        : !localMode && (!releaseId || releaseId === candidate.id))
+    )
+      return true;
+    selectSource(null);
+    inspectPosition(undefined);
+    inspectSource(undefined);
+    setPreview(undefined);
+    setFeedback({ id: "candidateChanged" });
+    if (groupId && mode === "provider")
+      rememberedTargets.current.set(groupId, candidate.id);
+    onSelect(selection);
+    return true;
+  }
+
+  const boardCopy = matchingBoardMessages[locale];
+  const common = {
+    kind: "workspace" as const,
+    locale,
+    hidden,
+    heading: {
+      backHref,
+      backLabel: matchingMessage(locale, "incomingLink"),
+      sourceDirectoryLabel: matchingMessage(locale, "sourceDirectory"),
+      sourcePath: group.sourcePath,
+      title: matchingTitle(group.title),
+      hint: matchingMessage(
+        locale,
+        localMode || target?.mode === "local"
+          ? "localTrackListHint"
+          : "providerTrackListHint",
+      ),
+    },
+    feedback: {
+      text: feedback
+        ? matchingMessage(
+            locale,
+            feedback.id,
+            feedback.file ? { file: feedback.file } : {},
+          )
+        : "",
+      visible: Boolean(feedback),
+    },
+    createLocalReleaseHref,
+    search: {
+      searchData: data,
+      selectedItem: target
+        ? {
+            id: target.id,
+            provider:
+              target.mode === "local"
+                ? ("Local" as const)
+                : ("MusicBrainz" as const),
+          }
+        : null,
+      onSelect: choose,
+    },
+    preparation: {
+      key: group.id,
+      releaseId: prepareReleaseId,
+      selectionKey: targetKey,
+      disabled: hidden,
+      prepare: data.prepare,
+      onPrepared: (id: string) => choose({ id, provider: "MusicBrainz" }, true),
+    },
+  };
+  const inspector = {
+    ariaLabel: matchingMessage(locale, "ariaTrackInspector"),
+    title: matchingMessage(locale, "inspectorTitle", { track: group.title }),
+    evidence: null,
+    emptyText: matchingMessage(locale, "noEvidenceFile"),
+  };
+  const board = target ? data.readBoard(target) : null;
+  if (!target || !board) {
+    return {
+      ...common,
+      status: { error: matchingMessage(locale, "targetNotFound") },
+      board: null,
+      emptyBoard: {
+        positions: {
+          heading: boardCopy.positionsHeading(group.title),
+          instruction: matchingMessage(locale, "targetNotFound"),
+        },
+        sources: {
+          heading: boardCopy.sourcesHeading(group.sources.length),
+          instruction: boardCopy.sourcesInstructions,
+          members: group.sources,
+          emptyText: boardCopy.allAssigned,
+        },
+      },
+      inspector,
+      footer: null,
+      preview: null,
+    };
+  }
+
+  const edits = editsByTarget.get(targetKey) ?? noEdits;
+  const allSources = new Map(group.sources.map((file) => [file.id, file]));
+  const activeFileIds = new Set(
+    group.sources.filter((file) => file.available).map((file) => file.id),
+  );
+  const associations = editedAssociations(
+    board,
+    edits,
+    new Set(allSources.keys()),
+  );
+  const positions = board.release.positions ?? [];
+  const inspected =
+    positions.find(({ track_id }) => track_id === inspectedId) ?? positions[0];
+  const inspectedSources = associations[inspected?.track_id] ?? [];
+  const originalEvidenceSource = board.evidenceSourceIds[inspected?.track_id];
+  const removedEvidence = edits.some(
+    ({ trackId, sourceId, action }) =>
+      trackId === inspected?.track_id &&
+      sourceId === originalEvidenceSource &&
+      action === "remove",
+  );
+  const selectedEvidenceSource = removedEvidence
+    ? null
+    : originalEvidenceSource;
+  const evidenceFile = allSources.get(
+    (inspectedSourceId && inspectedSources.includes(inspectedSourceId)
+      ? inspectedSourceId
+      : selectedEvidenceSource &&
+          inspectedSources.includes(selectedEvidenceSource)
+        ? selectedEvidenceSource
+        : "") ?? "",
+  );
+  const assignedTracks = Object.keys(associations).length;
+  const used = new Set(Object.values(associations).flat());
+  const free = [...activeFileIds].filter((id) => !used.has(id)).length;
+  const assignedRows = positions.flatMap(({ track_id }) =>
+    (associations[track_id] ?? []).flatMap((id) => {
+      const file = allSources.get(id);
+      return file?.available
+        ? [
+            {
+              key: id,
+              source: file.label,
+              position: board.positionLabels[track_id],
+            },
+          ]
+        : [];
+    }),
+  );
+  const preview =
+    pendingPreview?.key === targetKey ? pendingPreview : undefined;
+  const previewAssignedRows =
+    preview?.assignedRows.filter((row) => activeFileIds.has(row.key)) ?? [];
+  const previewAssignedIds = new Set(previewAssignedRows.map((row) => row.key));
+  const previewRows = [
+    ...previewAssignedRows,
+    ...group.sources
+      .filter(({ id }) => !previewAssignedIds.has(id))
+      .map(({ id, label }) => ({ key: id, source: label })),
+  ];
+  const stale = preview?.request.revision !== data.revision;
+  const linkCopy = matchingLinksCopy[locale];
+
+  function edit(change: MatchingDraftEdit) {
+    setEditsByTarget((previous) =>
+      new Map(previous).set(targetKey, [
+        ...(previous.get(targetKey) ?? noEdits),
+        change,
+      ]),
+    );
+    setPreview(undefined);
+  }
+
+  return {
+    ...common,
+    summary: {
+      assigned: matchingMessage(locale, "assignedCount", {
+        assigned: assignedTracks,
+        total: positions.length,
+      }),
+      free: matchingMessage(locale, "freeCount", { count: free }),
+      detail:
+        target.mode === "local"
+          ? matchingMessage(locale, "localOrder")
+          : target.detail.filter(Boolean).join(" · "),
+    },
+    board: {
+      locale,
+      groupId: group.id,
+      release: board.release,
+      members: group.sources.map(({ id }) => id),
+      sources: group.sources,
+      associations,
+      selectedSourceId,
+      inspectedTrackId: inspected?.track_id,
+      onSelectedSourceChange: selectSource,
+      onAssign: (sourceId, trackId) => {
+        const file = allSources.get(sourceId);
+        if (!file?.available) {
+          setFeedback({ id: "unavailable" });
+          return;
+        }
+        if (associations[trackId]?.includes(sourceId)) {
+          setFeedback({ id: "alreadyAssigned", file: file.label });
+          return;
+        }
+        const valid = positions.some(({ track_id }) => track_id === trackId);
+        if (valid) edit({ trackId, sourceId, action: "add" });
+        else setPreview(undefined);
+        selectSource(null);
+        if (inspectedId !== trackId) inspectSource(undefined);
+        inspectPosition(trackId);
+        setFeedback({ id: valid ? "assigned" : "addFailed", file: file.label });
+      },
+      onUnassign: (sourceId, trackId) => {
+        edit({ trackId, sourceId, action: "remove" });
+        if (inspectedId === trackId && inspectedSourceId === sourceId)
+          inspectSource(undefined);
+      },
+      onInspectPosition: (trackId) => {
+        inspectPosition(trackId);
+        inspectSource(undefined);
+      },
+      onInspectPair: (sourceId, trackId) => {
+        inspectPosition(trackId);
+        inspectSource(sourceId);
+      },
+    },
+    inspector: {
+      ...inspector,
+      title: matchingMessage(locale, "inspectorTitle", {
+        track: inspected?.title ?? group.title,
+      }),
+      evidence:
+        inspected && evidenceFile?.rawTags
+          ? {
+              fileName: evidenceFile.label,
+              position: inspected,
+              rawTags: evidenceFile.rawTags,
+            }
+          : null,
+    },
+    footer: preview
+      ? null
+      : {
+          assignedLabel: linkCopy.assignedFiles(
+            new Set(assignedRows.map(({ key }) => key)).size,
+          ),
+          summary: matchingMessage(locale, "unassignedSummary", {
+            empty: positions.length - assignedTracks,
+            files: free,
+          }),
+          previewLabel: linkCopy.preview,
+          previewDisabled: !assignedRows.length,
+          onPreview: () => {
+            setPreview({
+              key: targetKey,
+              assignedRows,
+              request: {
+                groupId: group.id,
+                target,
+                revision: data.revision,
+                trackIds: positions.map(({ track_id }) => track_id),
+                edits,
+                associations: Object.fromEntries(
+                  Object.entries(associations).map(([id, sources]) => [
+                    id,
+                    sources.filter((source) => activeFileIds.has(source)),
+                  ]),
+                ),
+              },
+            });
+            setPreviewOpenSequence((sequence) => sequence + 1);
+          },
+        },
+    preview: preview
+      ? {
+          revision: String(previewOpenSequence),
+          heading: linkCopy.preview,
+          releaseTitle: board.release.title,
+          summary: [
+            linkCopy.assignedFiles(previewAssignedIds.size),
+            linkCopy.remainingFiles(
+              group.sources.length - previewAssignedIds.size,
+            ),
+          ].join(" · "),
+          rows: previewRows,
+          notice: stale ? matchingMessage(locale, "stalePreview") : undefined,
+          primary: {
+            label: linkCopy.save,
+            disabled: stale || !previewAssignedIds.size,
+            onPress: () => {
+              if (stale) return;
+              const result = data.saveLinks(preview.request);
+              if (!result) return;
+              setPreview(undefined);
+              focusReceipt(result.receiptId);
+              setEditsByTarget((previous) => {
+                const next = new Map(previous);
+                for (const candidate of [...targets, target]) {
+                  const key = JSON.stringify([
+                    group.id,
+                    candidate.mode,
+                    candidate.id,
+                  ]);
+                  const edits = next.get(key);
+                  if (!edits) continue;
+                  const remaining = edits.filter(
+                    ({ sourceId }) => !previewAssignedIds.has(sourceId),
+                  );
+                  if (remaining.length) next.set(key, remaining);
+                  else next.delete(key);
+                }
+                return next;
+              });
+            },
+          },
+          secondary: {
+            label: matchingMessage(locale, "returnToObject"),
+            onPress: () => setPreview(undefined),
+          },
+        }
+      : null,
+    onEscape: () => selectSource(null),
+  };
+}

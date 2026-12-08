@@ -8,6 +8,24 @@ const english = {
     "These paths belong to the server, not this computer. The output directory must be empty.",
   toolsDirectoryRequired: "Choose the tools directory.",
   outputDirectoryRequired: "Choose the output directory.",
+  conflicts: "The check found conflicts. Resolve them before continuing.",
+  missingPath: "Choose an absolute tools directory before continuing.",
+  missingTools: "Choose and install a version for each tool before continuing.",
+  missingPublication:
+    "Choose a publication directory and configure MusicBrainz before continuing.",
+  missingGenres:
+    "Load the complete genre catalog for the current MusicBrainz configuration before continuing.",
+  invalidProvider:
+    "Choose a provider and enter a valid HTTP(S) URL with a hostname for a self-hosted server.",
+  staleMove: "Move settings changed. Check again.",
+  staleInstall: "Install settings changed. Check this version again.",
+  toolDescription:
+    "Choose a release for each package, then install and verify it.",
+  downloadWaiting: "Waiting",
+  downloadDownloading: "Downloading files",
+  downloadExtracting: "Unpacking files",
+  downloadFailed: "Failed",
+  downloadInstalled: "installed.",
   whatWillHappen: "What will happen",
   updateCheck: "Refresh check",
   toolsDirectoryHelp:
@@ -135,6 +153,26 @@ const russian: SetupMessages = {
     "Пути относятся к серверу, а не к этому компьютеру. Каталог публикации должен быть пустым.",
   toolsDirectoryRequired: "Выберите каталог инструментов.",
   outputDirectoryRequired: "Выберите каталог публикации.",
+  conflicts:
+    "При проверке обнаружены конфликты. Разрешите их перед продолжением.",
+  missingPath: "Перед продолжением выберите абсолютный каталог инструментов.",
+  missingTools:
+    "Перед продолжением выберите и установите версию каждого инструмента.",
+  missingPublication:
+    "Выберите каталог публикации и настройте MusicBrainz перед продолжением.",
+  missingGenres:
+    "Перед продолжением загрузите полный каталог жанров для текущей конфигурации MusicBrainz.",
+  invalidProvider:
+    "Выберите провайдера и укажите корректный URL HTTP(S) с именем узла для собственного сервера.",
+  staleMove: "Параметры переноса изменились. Повторите проверку.",
+  staleInstall: "Параметры установки изменились. Проверьте эту версию ещё раз.",
+  toolDescription:
+    "Выберите версию каждого пакета, затем установите и проверьте её.",
+  downloadWaiting: "Ожидание",
+  downloadDownloading: "Загрузка файлов",
+  downloadExtracting: "Распаковка файлов",
+  downloadFailed: "Ошибка",
+  downloadInstalled: "установлен.",
   whatWillHappen: "Что будет происходить",
   updateCheck: "Обновить проверку",
   toolsDirectoryHelp:

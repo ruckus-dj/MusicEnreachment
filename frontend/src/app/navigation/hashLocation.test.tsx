@@ -5,7 +5,7 @@ import {
   registerHashNavigationGuard,
   resolveHashNavigation,
   useHashLocation,
-} from "./hashLocation";
+} from "../../ui/app/hashLocation";
 
 const guardCleanups: Array<() => void> = [];
 

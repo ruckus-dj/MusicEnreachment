@@ -1,17 +1,14 @@
-import { useState } from "react";
 import {
   type CatalogueMessage,
   catalogueMessage,
 } from "../../../ui/features/library/catalogueMessages";
+import type { LibraryPreparedDeletionSource } from "../../../ui/features/library/LibraryDeletionControlOutlet";
 import {
   type LibraryDeletionCoartistWarningView,
-  LibraryDeletionControlView,
-  type LibraryDeletionDialogModel,
   type LibraryDeletionOutputRowView,
   type LibraryDeletionPreviewModel,
 } from "../../../ui/features/library/LibraryDeletionControlView";
 import type { Locale } from "../../../ui/i18n/types";
-import { useI18n } from "../demoPreferences";
 import type { OriginalRelease, OriginalTrack } from "./catalogData";
 
 const frozenDemoPreview = {
@@ -86,48 +83,6 @@ export function buildDeletionPreview({
     ],
     outputs,
     frozen: frozenDemoPreview[locale],
-  };
-}
-
-/** Shared demo dialog actions; confirmation dispatches the frozen operation. */
-export function buildDeletionDialog({
-  locale,
-  targetLabel,
-  scope,
-  open,
-  onOpenChange,
-  onConfirm,
-  preview,
-}: {
-  locale: Locale;
-  targetLabel: string;
-  scope: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onConfirm: () => void;
-  preview?: LibraryDeletionPreviewModel;
-}): LibraryDeletionDialogModel {
-  const m = (key: CatalogueMessage) => catalogueMessage(locale, key);
-  return {
-    targetLabel,
-    open,
-    onOpenChange,
-    dismissable: true,
-    actions: [
-      {
-        id: "cancel",
-        label: m("cancel"),
-        onPress: () => onOpenChange(false),
-      },
-      {
-        id: "confirm",
-        label: m("confirm"),
-        danger: true,
-        onPress: onConfirm,
-      },
-    ],
-    scope,
-    preview,
   };
 }
 
@@ -214,7 +169,7 @@ export function publicationSelectionPlan(
   };
 }
 
-export function deletionPlan(
+function deletionPlan(
   release: OriginalRelease,
   track?: OriginalTrack,
 ): DeletionOperation {
@@ -236,88 +191,57 @@ export function deletionPlan(
   };
 }
 
-type FrozenDeletion = {
-  plan: DeletionOperation;
-  release: OriginalRelease;
-  track?: OriginalTrack;
-};
-
-export function DeletionRequest({
+export function deletionRequestSource({
+  locale,
   release,
   track,
   onQueue,
   iconOnly,
   triggerLabel,
 }: {
+  locale: Locale;
   release: OriginalRelease;
   track?: OriginalTrack;
   onQueue: (operation: DeletionOperation) => void;
   iconOnly?: boolean;
   triggerLabel?: string;
-}) {
-  const { locale } = useI18n();
+}): LibraryPreparedDeletionSource {
   const m = (key: CatalogueMessage, values?: Record<string, string | number>) =>
     catalogueMessage(locale, key, values);
-  const [frozen, setFrozen] = useState<FrozenDeletion | null>(null);
-  const open = frozen !== null;
-  const shownRelease = frozen?.release ?? release;
-  const shownTrack = frozen?.track ?? track;
-  const displayedTarget = shownTrack
-    ? `${shownRelease.title} · ${String(shownTrack.position).padStart(2, "0")} · ${shownTrack.title}`
-    : shownRelease.title || m("unnamedRelease");
-  const displayedScope = shownTrack
-    ? m("deletePublicationScope")
-    : m("deleteReleaseScope", { count: shownRelease.tracks.length });
-  const outputs =
-    frozen === null
-      ? []
-      : publicationOutputs([shownRelease], frozen.plan.paths, shownTrack?.id);
-  const preview =
-    frozen === null
-      ? undefined
-      : buildDeletionPreview({
+  return {
+    key: JSON.stringify([release.id, track?.id]),
+    trigger: {
+      label: m(track ? "deletePublication" : "deleteAlbum"),
+      iconLabel: iconOnly ? (triggerLabel ?? m("deleteAlbum")) : undefined,
+    },
+    prepare: () => {
+      const plan = deletionPlan(release, track);
+      const outputs = publicationOutputs([release], plan.paths, track?.id);
+      return {
+        targetLabel: track
+          ? trackLabel(release, track)
+          : release.title || m("unnamedRelease"),
+        scope: track
+          ? m("deletePublicationScope")
+          : m("deleteReleaseScope", { count: release.tracks.length }),
+        preview: buildDeletionPreview({
           locale,
-          title: frozen.plan.target,
-          positions: shownTrack ? 1 : shownRelease.tracks.length,
+          title: plan.target,
+          positions: track ? 1 : release.tracks.length,
           files: outputs.length,
           outputs,
-          positionRows: shownTrack
+          positionRows: track
             ? undefined
-            : shownRelease.tracks.map((item) => ({
+            : release.tracks.map((item) => ({
                 id: item.id,
-                label: trackLabel(shownRelease, item),
+                label: trackLabel(release, item),
               })),
-        });
-  const dialog = buildDeletionDialog({
-    locale,
-    targetLabel: displayedTarget,
-    scope: displayedScope,
-    open,
-    onOpenChange: (nextOpen) => {
-      if (!nextOpen) setFrozen(null);
+        }),
+        confirm: () => {
+          onQueue(plan);
+          return "queued";
+        },
+      };
     },
-    onConfirm: () => {
-      const confirmed = frozen;
-      setFrozen(null);
-      if (confirmed) onQueue(confirmed.plan);
-    },
-    preview,
-  });
-  return (
-    <LibraryDeletionControlView
-      locale={locale}
-      kind={track ? "publication" : "release"}
-      trigger={{
-        label: m(track ? "deletePublication" : "deleteAlbum"),
-        iconLabel: iconOnly ? (triggerLabel ?? m("deleteAlbum")) : undefined,
-        onPress: () =>
-          setFrozen({
-            plan: deletionPlan(release, track),
-            release,
-            track,
-          }),
-      }}
-      dialog={dialog}
-    />
-  );
+  };
 }

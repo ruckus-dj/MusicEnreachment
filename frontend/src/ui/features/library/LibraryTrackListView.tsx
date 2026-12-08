@@ -12,6 +12,12 @@ import {
   FileFormatBadge,
   MetadataBadge,
 } from "../../components/FileFormatBadge";
+import {
+  formatLibraryCatalogPosition,
+  formatLibraryRowAudio,
+  type LibraryPositionNumber,
+  type LibraryRowAudio,
+} from "./libraryRowFacts";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 
 /**
@@ -41,6 +47,8 @@ export interface LibraryTrackCredit {
  * corresponding fact instead of inventing a value.
  */
 export interface LibraryTrackRow {
+  /** Exact local release identity for a position-selectable catalog row. */
+  selectionReleaseId?: string;
   /** Track-position identity, also the React key. */
   id: string;
   title: string;
@@ -54,8 +62,9 @@ export interface LibraryTrackRow {
   recordingTitle?: string;
   /** Credits in display order. */
   credits?: readonly LibraryTrackCredit[] | null;
-  /** Medium and number already formatted by the host, for example "1 · 03". */
-  positionLabel: string;
+  positionNumber: LibraryPositionNumber;
+  /** Medium title and number, when known. */
+  medium?: { number?: number; title?: string | null };
   /** Independent audio hint; never derived from sources or publication. */
   hasAudio: boolean;
   /** Source variant count, independent of `hasAudio`. */
@@ -66,8 +75,8 @@ export interface LibraryTrackRow {
   sourceCodec?: string | null;
   /** Host-known source state used only when no codec is available. */
   sourceSelection?: "unselected" | "missing" | null;
-  /** Recorded audio properties, already formatted by the host. */
-  properties?: string | null;
+  /** Selected-source measurements. `null` shows an em dash; omit if not offered. */
+  audio?: LibraryRowAudio | null;
   /** Known source paths; an empty list is displayed as an em dash. */
   paths?: readonly string[] | null;
   /** Published container and codec, displayed only when `published` is true. */
@@ -80,10 +89,10 @@ export interface LibraryTrackRow {
   providerHref?: string | null;
   filterState?: "match" | "muted";
   /** Per-row controlled selection state and action. */
-  selection: LibraryTrackSelectionControl;
+  selection?: LibraryTrackSelectionControl;
 }
 
-export interface LibraryTrackListViewProps {
+interface LibraryTrackListViewProps {
   locale: "en" | "ru";
   /** Positions in display order. */
   rows: readonly LibraryTrackRow[];
@@ -221,9 +230,10 @@ function SelectionCheckbox({
   control,
   label,
 }: {
-  control: LibraryTrackSelectionControl;
+  control?: LibraryTrackSelectionControl;
   label: string;
 }) {
+  if (!control) return null;
   return (
     <Checkbox
       slot={null}
@@ -413,7 +423,7 @@ export function LibraryTrackListView({
   const text = copy[locale];
   const tableLabel = label?.trim() || text.tracksTable;
   const showRelease = rows.some((row) => row.releaseTitle != null);
-  const showProperties = rows.some((row) => row.properties !== undefined);
+  const showProperties = rows.some((row) => row.audio !== undefined);
   const showPaths = rows.some((row) => row.paths !== undefined);
   const showTags = rows.some(
     (row) => row.tagsHref != null || row.tagsTitle != null,
@@ -458,7 +468,7 @@ export function LibraryTrackListView({
                 <Credits row={row} text={text} />
               </MobileField>
               <MobileField label={text.position}>
-                {row.positionLabel.trim() || "—"}
+                {formatLibraryCatalogPosition(row.positionNumber, row.medium)}
               </MobileField>
               <MobileField label={text.audio}>
                 {row.hasAudio ? text.available : text.missing}
@@ -468,7 +478,7 @@ export function LibraryTrackListView({
               </MobileField>
               {showProperties && (
                 <MobileField label={text.properties}>
-                  <MetadataBadge value={row.properties} />
+                  <MetadataBadge value={formatLibraryRowAudio(row.audio)} />
                 </MobileField>
               )}
               {showPaths && (
@@ -600,7 +610,9 @@ export function LibraryTrackListView({
                 <Cell key="artist">
                   <Credits row={row} text={text} />
                 </Cell>
-                <Cell key="position">{row.positionLabel.trim() || "—"}</Cell>
+                <Cell key="position">
+                  {formatLibraryCatalogPosition(row.positionNumber, row.medium)}
+                </Cell>
                 <Cell key="audio">
                   {row.hasAudio ? text.available : text.missing}
                 </Cell>
@@ -609,7 +621,7 @@ export function LibraryTrackListView({
                 </Cell>
                 {showProperties && (
                   <Cell key="properties">
-                    <MetadataBadge value={row.properties} />
+                    <MetadataBadge value={formatLibraryRowAudio(row.audio)} />
                   </Cell>
                 )}
                 {showPaths && (

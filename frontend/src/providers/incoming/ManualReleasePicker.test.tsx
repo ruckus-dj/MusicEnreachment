@@ -8,10 +8,7 @@ import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
 import { ManualReleasePreparationOutlet } from "../../ui/features/matching/ManualReleasePreparationOutlet";
-import {
-  ManualReleasePicker,
-  type ManualReleasePickerProps,
-} from "./ManualReleasePicker";
+import { useManualReleasePicker } from "./ManualReleasePicker";
 
 const { unsubscribe } = vi.hoisted(() => ({ unsubscribe: vi.fn() }));
 
@@ -36,18 +33,10 @@ function LocaleToggle() {
   );
 }
 
-function PreparationMount(props: ManualReleasePickerProps) {
+function PreparationMount(props: Parameters<typeof useManualReleasePicker>[0]) {
   const { locale } = useI18n();
-  return (
-    <ManualReleasePreparationOutlet
-      locale={locale}
-      source={{
-        bind: (children) => (
-          <ManualReleasePicker {...props}>{children}</ManualReleasePicker>
-        ),
-      }}
-    />
-  );
+  const model = useManualReleasePicker(props);
+  return <ManualReleasePreparationOutlet locale={locale} source={model} />;
 }
 
 function renderPicker(onPrepared = vi.fn()) {

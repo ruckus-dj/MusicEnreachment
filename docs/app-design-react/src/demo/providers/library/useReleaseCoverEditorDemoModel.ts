@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   libraryReleaseText,
   renderLibraryReleaseText,
@@ -34,6 +34,7 @@ export type DemoReleaseCoverState = {
 export type DemoReleaseCoverEditorModel = {
   source: ReleaseCoverEditorModel;
   selectedImageSrc?: string;
+  selectedImageFile?: File;
   selectedImageAlt: string;
 };
 
@@ -71,23 +72,6 @@ function noticeText(locale: Locale, notice: DemoCoverNotice): string {
   }
 }
 
-/** Browser preview of actual File bytes; absent when the runtime has no URLs. */
-function useFilePreview(file: File | undefined): string | undefined {
-  const [preview, setPreview] = useState<{ file: File; url: string }>();
-  useEffect(() => {
-    if (!file || typeof URL.createObjectURL !== "function") {
-      setPreview(undefined);
-      return;
-    }
-    const url = URL.createObjectURL(file);
-    setPreview({ file, url });
-    return () => {
-      URL.revokeObjectURL(url);
-    };
-  }, [file]);
-  return preview?.file === file ? preview?.url : undefined;
-}
-
 /**
  * Demo host controller for the portable release cover dialog. Choosing a
  * browser File only arms Upload; Upload previews the File in this dialog.
@@ -105,27 +89,16 @@ export function useReleaseCoverEditorDemoModel({
   const { locale } = useI18n();
   const [localState, setLocalState] =
     useState<DemoReleaseCoverState>(emptyState);
-  const [fileChoice, setFileChoice] = useState<{
-    releaseId: string;
-    file: File;
-  }>();
   const [draft, setDraft] = useState<{
     releaseId: string;
     asset: DemoReleaseCoverAsset;
   }>();
   const [notice, setNotice] = useState<DemoCoverNotice>();
-  const fileInput = useRef<HTMLInputElement>(null);
   const current = onChange ? (state ?? emptyState) : localState;
-  const file =
-    fileChoice?.releaseId === releaseId ? fileChoice.file : undefined;
   const pending = draft?.releaseId === releaseId ? draft.asset : undefined;
-  const selectedPreview = useFilePreview(current.selected?.file);
-  const pendingPreview = useFilePreview(pending?.file);
   const sampleSrc = albumCoverSample(releaseId);
   const selectedSrc =
-    current.selected?.src ??
-    (current.selected?.file ? selectedPreview : sampleSrc);
-  const pendingSrc = pending?.src ?? pendingPreview;
+    current.selected?.src ?? (current.selected?.file ? undefined : sampleSrc);
   const candidateId = `demo-cover:${releaseId}:front`;
   const candidateItems: ReleaseCoverCandidateChoice[] = sampleSrc
     ? [
@@ -171,17 +144,9 @@ export function useReleaseCoverEditorDemoModel({
     },
   };
 
-  const chooseFile = (next?: File) => {
-    setFileChoice(next ? { releaseId, file: next } : undefined);
-    setNotice(undefined);
-  };
-
-  const savePending = () => {
-    if (!file) return;
+  const stageUpload = (file: File) => {
     if (file.type !== "image/png" && file.type !== "image/jpeg") return;
     setDraft({ releaseId, asset: { file } });
-    setFileChoice(undefined);
-    if (fileInput.current) fileInput.current.value = "";
     setNotice("saved");
   };
 
@@ -199,25 +164,30 @@ export function useReleaseCoverEditorDemoModel({
 
   const dismiss = () => {
     setDraft(undefined);
-    setFileChoice(undefined);
     setNotice(undefined);
   };
 
   const model: ReleaseCoverEditorModel = {
     releaseId,
-    selected: selectedSrc
-      ? { imageSrc: selectedSrc, checksum: current.selected?.checksum }
+    selected:
+      selectedSrc || current.selected?.file
+        ? {
+            imageSrc: selectedSrc,
+            file: current.selected?.file,
+            checksum: current.selected?.checksum,
+          }
+        : undefined,
+    pending: pending
+      ? {
+          imageSrc: pending.src,
+          file: pending.file,
+          checksum: pending.checksum,
+        }
       : undefined,
-    pending: pendingSrc
-      ? { imageSrc: pendingSrc, checksum: pending?.checksum }
-      : undefined,
-    fileInput,
     busy: false,
-    savePendingDisabled: !file,
     applyDisabled: !pending,
     retryDisabled: !current.selected,
-    onFileChange: chooseFile,
-    onSavePending: savePending,
+    stageUpload,
     onApply: apply,
     onRetry: retry,
     onDismiss: dismiss,
@@ -228,6 +198,7 @@ export function useReleaseCoverEditorDemoModel({
   return {
     source: model,
     selectedImageSrc: selectedSrc,
+    selectedImageFile: current.selected?.file,
     selectedImageAlt: releaseCoverEditorCopy[locale].selectedCoverAlt,
   };
 }

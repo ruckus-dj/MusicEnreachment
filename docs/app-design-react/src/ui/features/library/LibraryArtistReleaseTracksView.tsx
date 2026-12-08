@@ -3,6 +3,12 @@ import {
   FileFormatBadge,
   MetadataBadge,
 } from "../../components/FileFormatBadge";
+import {
+  formatLibraryPositionNumber,
+  formatLibraryRowAudio,
+  type LibraryPositionNumber,
+  type LibraryRowAudio,
+} from "./libraryRowFacts";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 import { formatSourceAvailability } from "./sourceAvailability";
 
@@ -59,11 +65,11 @@ type Publication =
 
 export type LibraryArtistReleaseTrackRow = {
   id: string;
-  numberLabel: string;
+  positionNumber: LibraryPositionNumber;
   title: string;
   href: string;
   durationMs?: number | null;
-  properties?: string;
+  audio?: LibraryRowAudio | null;
   /** Number of linked source variants, regardless of their number of copies. */
   sourceCount: number;
   /** Linked variants with an available copy, when the host knows it. */
@@ -194,7 +200,9 @@ export function LibraryArtistReleaseTracksView({
                     />
                   </td>
                 )}
-                <td className="align-middle!">{track.numberLabel}</td>
+                <td className="align-middle!">
+                  {formatLibraryPositionNumber(track.positionNumber)}
+                </td>
                 <td>
                   <a
                     className="text-[var(--accent)]! underline-offset-2 hover:underline"
@@ -223,7 +231,7 @@ export function LibraryArtistReleaseTracksView({
                   )}
                 </td>
                 <td>
-                  <MetadataBadge value={track.properties} />
+                  <MetadataBadge value={formatLibraryRowAudio(track.audio)} />
                 </td>
                 <td>
                   <span title={text.sourceAvailabilityHint}>

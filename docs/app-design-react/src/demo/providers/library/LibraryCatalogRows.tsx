@@ -1,26 +1,18 @@
-import { createContext, type ReactNode, useContext } from "react";
-import {
-  type LibraryAlbumCredit,
-  type LibraryAlbumDetail,
-  LibraryAlbumListView,
-  type LibraryAlbumRow,
+import type {
+  LibraryAlbumCredit,
+  LibraryAlbumDetail,
+  LibraryAlbumRow,
 } from "../../../ui/features/library/LibraryAlbumListView";
 import type { LibraryAlbumPosition } from "../../../ui/features/library/LibraryAlbumPositionsView";
-import {
-  type ArtistSelectionState,
-  type LibraryArtistCard,
-  LibraryArtistCards,
-} from "../../../ui/features/library/LibraryArtistCards";
-import {
-  LibraryAlbumDataBinder,
-  type LibraryCatalogAlbumModel,
-  type LibraryCatalogArtistResults,
-  type LibraryCatalogTrackResults,
+import type { LibraryArtistCard } from "../../../ui/features/library/LibraryArtistCards";
+import type {
+  LibraryCatalogAlbumModel,
+  LibraryCatalogArtistModel,
+  LibraryCatalogTrackResults,
 } from "../../../ui/features/library/LibraryCatalogResults";
-import {
-  type LibraryTrackCredit,
-  LibraryTrackListView,
-  type LibraryTrackRow,
+import type {
+  LibraryTrackCredit,
+  LibraryTrackRow,
 } from "../../../ui/features/library/LibraryTrackListView";
 import {
   libraryArtistAddressHref,
@@ -30,7 +22,6 @@ import {
   type LibraryRowsMessage,
   libraryRowsMessage,
 } from "../../../ui/features/library/libraryRowsMessages";
-import { useI18n } from "../demoPreferences";
 import { albumCoverSample } from "./albumCoverSamples";
 import { artistPhotoSample } from "./artistPhotoSamples";
 import { releaseHref } from "./artistReleaseRoute";
@@ -45,23 +36,21 @@ import {
   effectiveRecordingTitle,
   originalArtistName,
   originalProviders,
-  trackNumberLabel,
+  trackNumberFacts,
 } from "./catalogData";
 import type { AbsentCatalogGroup } from "./catalogViewModel";
-import { missingEditionChooserProps } from "./LibraryMissingEditionDemo";
+import { demoMissingEditionSource } from "./LibraryMissingEditionDemo";
 import type { LibraryAlbumEntry } from "./libraryCatalogPage";
 import {
   libraryPositionSourceFacts,
+  selectedSourceAudio,
   sourceVariantIds,
 } from "./libraryPositionSourceFacts";
-import { audioProperties } from "./metadata/audioProperties";
 import {
   demoMusicBrainzEntityId,
   musicBrainzEntityHref,
-  useDemoMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
 
-type View = "artists" | "albums" | "tracks";
 type CatalogTrack = Omit<OriginalTrack, "published"> & {
   published: boolean | OriginalTrack["published"];
 };
@@ -69,8 +58,7 @@ type Release = Omit<OriginalRelease, "tracks"> & { tracks: CatalogTrack[] };
 type AlbumEntry =
   | { kind: "release"; release: Release }
   | { kind: "missing"; group: AbsentCatalogGroup };
-export interface LibraryCatalogRowsProps {
-  view: View;
+interface LibraryCatalogRowsProps {
   artists: CatalogArtist[];
   releases: Release[];
   missingCounts: Map<string, number>;
@@ -81,27 +69,10 @@ export interface LibraryCatalogRowsProps {
   filter?: CatalogFilter;
   /** Ordered, page-sliced album entries; local releases and absent groups. */
   albumEntries?: readonly LibraryAlbumEntry[];
-  /** Explicit edition selection per absent group, owned by the host. */
-  selectedEditions?: Readonly<Record<string, string>>;
-  onSelectEdition?: (groupId: string, editionKey: string) => void;
   expanded: string | null;
-  onToggleAlbum: (id: string) => void;
-  /** Raw page-scoped selection used to derive artist cards and row controls. */
-  pageSelection?: ArtistSelectionState;
   /** Accepted demo setting, resolved to the website base for source links. */
   musicBrainzBaseURL?: string;
 }
-const selectionControl = (ids: string[], selection?: ArtistSelectionState) => {
-  const selectedCount = ids.filter((id) =>
-    selection?.selectedIds.has(id),
-  ).length;
-  return {
-    isSelected: ids.length > 0 && selectedCount === ids.length,
-    isIndeterminate: selectedCount > 0 && selectedCount < ids.length,
-    isDisabled: !selection || ids.length === 0,
-    onChange: (selected: boolean) => selection?.onChange(ids, selected),
-  };
-};
 function artistCardModels(
   locale: "en" | "ru",
   musicBrainzBaseURL: string,
@@ -109,9 +80,7 @@ function artistCardModels(
   releases: Release[],
   missingCounts: Map<string, number>,
   hasAudio: (track: Release["tracks"][number]) => boolean,
-  selection?: ArtistSelectionState,
 ) {
-  const pageIds = new Set<string>();
   const rows: LibraryArtistCard[] = artists.map((artist) => {
     const own = releases.filter(
       (release) =>
@@ -119,8 +88,6 @@ function artistCardModels(
         release.credits?.some((credit) => credit.artistId === artist.id),
     );
     const ownTracks = own.flatMap((release) => release.tracks);
-    const trackIds = ownTracks.map((track) => track.id);
-    for (const id of trackIds) pageIds.add(id);
     const missingEditionCount = missingCounts.get(artist.id);
     return {
       id: artist.id,
@@ -141,15 +108,9 @@ function artistCardModels(
         "artist",
         demoMusicBrainzEntityId("artist", artist.id),
       ),
-      selection: selectionControl(trackIds, selection),
     };
   });
-  return {
-    rows,
-    pageSelectionControl: selection
-      ? selectionControl([...pageIds], selection)
-      : undefined,
-  };
+  return rows;
 }
 
 export function libraryCatalogArtistResults({
@@ -159,24 +120,22 @@ export function libraryCatalogArtistResults({
   releases,
   missingCounts,
   hasAudio,
-  pageSelection,
 }: Pick<
   LibraryCatalogRowsProps,
-  "artists" | "releases" | "missingCounts" | "hasAudio" | "pageSelection"
+  "artists" | "releases" | "missingCounts" | "hasAudio"
 > & {
   locale: "en" | "ru";
   musicBrainzBaseURL?: string;
-}): LibraryCatalogArtistResults {
-  const { rows, pageSelectionControl } = artistCardModels(
+}): LibraryCatalogArtistModel {
+  const rows = artistCardModels(
     locale,
     musicBrainzBaseURL,
     artists,
     releases,
     missingCounts,
     hasAudio,
-    pageSelection,
   );
-  return { artists: rows, pageSelectionControl };
+  return { artists: rows };
 }
 
 export function libraryCatalogTrackResults({
@@ -187,10 +146,9 @@ export function libraryCatalogTrackResults({
   hasAudio,
   files,
   filter = "all",
-  pageSelection,
 }: Pick<
   LibraryCatalogRowsProps,
-  "artists" | "releases" | "hasAudio" | "files" | "filter" | "pageSelection"
+  "artists" | "releases" | "hasAudio" | "files" | "filter"
 > & {
   locale: "en" | "ru";
   musicBrainzBaseURL?: string;
@@ -198,7 +156,6 @@ export function libraryCatalogTrackResults({
   const tracks = releases.flatMap((release) =>
     release.tracks.map((track) => ({ release, track })),
   );
-  const tableTrackIds = tracks.map(({ track }) => track.id);
   const rows: LibraryTrackRow[] = tracks.map(({ release, track }) => {
     const ids = sourceVariantIds(track);
     const selectedFile = track.sourceId ? files[track.sourceId] : undefined;
@@ -254,15 +211,17 @@ export function libraryCatalogTrackResults({
         ? effectiveRecordingTitle(track)
         : track.recordingTitle,
       credits,
-      positionLabel: `${
-        release.media?.[(track.medium || 1) - 1]?.title || track.medium || "—"
-      } · ${trackNumberLabel(release, track)}`,
+      positionNumber: trackNumberFacts(release, track),
+      medium: {
+        title: release.media?.[(track.medium || 1) - 1]?.title,
+        number: track.medium || undefined,
+      },
       hasAudio: hasAudio(track),
       variantCount: ids.length,
       published: Boolean(track.published),
       sourceCodec,
       ...(sourceSelection ? { sourceSelection } : {}),
-      properties: audioProperties(selectedFile),
+      audio: selectedSourceAudio(selectedFile),
       paths: ids
         .map((id) => files[id]?.path || files[id]?.name)
         .filter((path): path is string => Boolean(path)),
@@ -280,17 +239,16 @@ export function libraryCatalogTrackResults({
         demoMusicBrainzEntityId("recording", track.recordingId),
       ),
       ...(filterState ? { filterState } : {}),
-      selection: selectionControl([track.id], pageSelection),
+      selectionReleaseId: release.id,
     };
   });
   return {
     rows,
-    pageSelection: selectionControl(tableTrackIds, pageSelection),
     label: libraryRowsMessage(locale, "tracksTable"),
   };
 }
 
-export type LibraryCatalogAlbumRowsData = Pick<
+type LibraryCatalogAlbumRowsData = Pick<
   LibraryCatalogRowsProps,
   | "artists"
   | "releases"
@@ -299,17 +257,12 @@ export type LibraryCatalogAlbumRowsData = Pick<
   | "availableSourceIds"
   | "filter"
   | "albumEntries"
-  | "selectedEditions"
-  | "onSelectEdition"
   | "expanded"
-  | "onToggleAlbum"
-  | "pageSelection"
   | "musicBrainzBaseURL"
 > & { locale: "en" | "ru" };
 
 /**
- * Pure album projection for the portable album outlet. The demo controller owns
- * expansion and edition selection; the provider only binds the resulting model.
+ * Project one requested expanded album into the portable album outlet.
  */
 export function libraryCatalogAlbumResults({
   locale,
@@ -321,11 +274,7 @@ export function libraryCatalogAlbumResults({
   availableSourceIds,
   filter = "all",
   albumEntries,
-  selectedEditions,
-  onSelectEdition,
   expanded,
-  onToggleAlbum,
-  pageSelection,
 }: LibraryCatalogAlbumRowsData): LibraryCatalogAlbumModel {
   const m = (
     key: LibraryRowsMessage,
@@ -363,7 +312,7 @@ export function libraryCatalogAlbumResults({
         track.sourceId ? undefined : ids.length > 0 ? "unselected" : "missing";
       return {
         id: track.id,
-        numberLabel: trackNumberLabel(release, track),
+        positionNumber: trackNumberFacts(release, track),
         title: track.title,
         recordingHref: libraryPositionHref(release.id, track.id),
         tagsHref: libraryPositionHref(release.id, track.id),
@@ -382,7 +331,6 @@ export function libraryCatalogAlbumResults({
         publication,
         isNewRecording: !track.recordingId,
         ...(filterState ? { filterState } : {}),
-        selection: selectionControl([track.id], pageSelection),
       };
     });
   const albumListEntries: AlbumEntry[] =
@@ -392,12 +340,6 @@ export function libraryCatalogAlbumResults({
           ? { kind: "release", release: entry.release }
           : { kind: "missing", group: entry.group },
     ) ?? releases.map((release): AlbumEntry => ({ kind: "release", release }));
-  const albumTrackIds = albumListEntries.flatMap((entry) =>
-    entry.kind === "release"
-      ? entry.release.tracks.map((track) => track.id)
-      : [],
-  );
-  const albumPageSelection = selectionControl(albumTrackIds, pageSelection);
   const artistName = (id: string | null | undefined) => {
     if (!id) return null;
     return artists.find((artist) => artist.id === id)?.name ?? null;
@@ -477,10 +419,7 @@ export function libraryCatalogAlbumResults({
               release.providerId ?? release.id,
             ),
           ),
-          selection: selectionControl(
-            release.tracks.map((track) => track.id),
-            pageSelection,
-          ),
+          selectionReleaseId: release.id,
         };
       }
       const group = entry.group;
@@ -513,10 +452,6 @@ export function libraryCatalogAlbumResults({
     if (entry.kind === "release") return entry.release.id === expanded;
     return `provider:${entry.group.groupId || entry.group.id}` === expanded;
   });
-  const expandedPositionIds =
-    expandedEntry?.kind === "release"
-      ? expandedEntry.release.tracks.map((track) => track.id)
-      : [];
   const detail: LibraryAlbumDetail | null = !expandedEntry
     ? null
     : expandedEntry.kind === "release"
@@ -524,152 +459,24 @@ export function libraryCatalogAlbumResults({
           kind: "positions" as const,
           releaseTitle: expandedEntry.release.title,
           positions: positionsFor(expandedEntry.release),
-          releaseSelection: selectionControl(
-            expandedPositionIds,
-            pageSelection,
-          ),
+          releaseSelectionScope: {
+            kind: "release",
+            id: expandedEntry.release.id,
+          },
         }
       : (() => {
           const group = expandedEntry.group;
           const credit = artistCredit(group.artistId);
-          const chooser = missingEditionChooserProps({
-            locale,
-            groupTitle: group.title,
-            editions: group.editions,
-            selectedEditionKey: selectedEditions?.[group.id] ?? "",
-            onSelectEdition: (editionKey) =>
-              onSelectEdition?.(group.id, editionKey),
-          });
           return {
             kind: "missing-edition" as const,
-            groupTitle: chooser.groupTitle,
-            editions: chooser.editions,
-            editionsStatus: chooser.editionsStatus,
-            soleEdition: chooser.soleEdition,
-            selectedEditionKey: chooser.selectedEditionKey,
-            onSelectEdition: chooser.onSelectEdition,
-            tracksStatus: chooser.tracksStatus,
-            tracks: chooser.tracks,
+            chooser: demoMissingEditionSource(group.id, group.editions),
+            groupTitle: group.title,
             originalReleaseDate: null,
             credits: credit ? [credit] : undefined,
           };
         })();
   return {
     albums,
-    expandedId: expanded,
-    onToggleExpanded: onToggleAlbum,
-    pageSelection: albumPageSelection,
     detail,
   };
-}
-
-const AlbumRowsDataContext = createContext<LibraryCatalogAlbumRowsData | null>(
-  null,
-);
-
-/** Binds the demo controller's raw album data for the portable album outlet. */
-export function DemoLibraryAlbumRowsDataProvider({
-  value,
-  children,
-}: {
-  value: LibraryCatalogAlbumRowsData | null;
-  children: ReactNode;
-}) {
-  return (
-    <AlbumRowsDataContext.Provider value={value}>
-      {children}
-    </AlbumRowsDataContext.Provider>
-  );
-}
-
-/** Stable provider mounted by the demo album results leaf. */
-export function DemoLibraryAlbumRowsProvider({
-  children,
-}: {
-  children: ReactNode;
-}) {
-  const data = useContext(AlbumRowsDataContext);
-  if (!data) throw new Error("missing demo library album rows data");
-  return (
-    <LibraryAlbumDataBinder model={libraryCatalogAlbumResults(data)}>
-      {children}
-    </LibraryAlbumDataBinder>
-  );
-}
-
-export function LibraryCatalogRows({
-  view,
-  artists,
-  releases,
-  missingCounts,
-  hasAudio,
-  files,
-  availableSourceIds,
-  filter = "all",
-  albumEntries,
-  selectedEditions,
-  onSelectEdition,
-  expanded,
-  onToggleAlbum,
-  pageSelection,
-  musicBrainzBaseURL,
-}: LibraryCatalogRowsProps) {
-  const { locale } = useI18n();
-  const contextMusicBrainzBaseURL = useDemoMusicBrainzBaseURL();
-  const activeMusicBrainzBaseURL =
-    musicBrainzBaseURL ?? contextMusicBrainzBaseURL;
-  if (view === "artists") {
-    return (
-      <LibraryArtistCards
-        locale={locale}
-        {...libraryCatalogArtistResults({
-          locale,
-          musicBrainzBaseURL: activeMusicBrainzBaseURL,
-          artists,
-          releases,
-          missingCounts,
-          hasAudio,
-          pageSelection,
-        })}
-      />
-    );
-  }
-  if (view === "tracks") {
-    return (
-      <LibraryTrackListView
-        locale={locale}
-        {...libraryCatalogTrackResults({
-          locale,
-          musicBrainzBaseURL: activeMusicBrainzBaseURL,
-          artists,
-          releases,
-          hasAudio,
-          files,
-          filter,
-          pageSelection,
-        })}
-      />
-    );
-  }
-  return (
-    <LibraryAlbumListView
-      locale={locale}
-      {...libraryCatalogAlbumResults({
-        locale,
-        musicBrainzBaseURL: activeMusicBrainzBaseURL,
-        artists,
-        releases,
-        hasAudio,
-        files,
-        availableSourceIds,
-        filter,
-        albumEntries,
-        selectedEditions,
-        onSelectEdition,
-        expanded,
-        onToggleAlbum,
-        pageSelection,
-      })}
-    />
-  );
 }

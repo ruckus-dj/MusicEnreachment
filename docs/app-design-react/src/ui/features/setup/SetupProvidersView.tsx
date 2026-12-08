@@ -68,9 +68,9 @@ const copy: Record<SetupMusicBrainzLocale, Copy> = {
   },
 };
 
-export type SetupProvidersVerification = SetupMusicBrainzVerification;
+type SetupProvidersVerification = SetupMusicBrainzVerification;
 
-export interface SetupProvidersViewProps {
+interface SetupProvidersViewProps {
   locale: SetupMusicBrainzLocale;
   mode: SetupMusicBrainzMode;
   /** Raw draft text; the parent owns persistence and verification. */

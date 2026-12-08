@@ -1,14 +1,12 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { listInstallations } from "../../api/generated/client";
 import type {
   InstallationResponse,
   SetupStateBody,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import {
-  type SetupScreenSummaryStepView,
-  SetupSummaryDataBinder,
-} from "../../ui/features/setup/SetupScreenView";
+import type { SetupScreenSummaryStepView } from "../../ui/features/setup/SetupScreenView";
+import type { SetupSummaryTool } from "../../ui/features/setup/SetupSummaryView";
 import {
   type SetupFeedback,
   setupFeedback,
@@ -17,55 +15,18 @@ import {
   setupMessages,
 } from "../../ui/features/setup/setupMessages";
 
-function knownFormat(format: string) {
-  return format === "source" || format === "mka" || format === "m4a"
-    ? format
-    : "unselected";
-}
-
-function formatExplanation(
-  format: string,
-  messages: (typeof setupMessages)["en"],
-) {
-  if (format === "source") return messages.sourceFormatExplanation;
-  if (format === "mka") return messages.mkaExplanation;
-  if (format === "m4a") return messages.m4aExplanation;
-  return "";
-}
-
 function toolStatus(
-  id: string,
-  installations: InstallationResponse[],
+  tool: InstallationResponse | undefined,
   loading: boolean,
-  messages: (typeof setupMessages)["en"],
-) {
-  const tool = installations.find((item) => item.id === id);
-  const version = tool?.version;
-  const ready =
-    tool?.active === true &&
-    tool.state === "ready" &&
-    Boolean(tool.verified_at) &&
-    Boolean(version);
-  if (loading) return messages.loading;
-  if (!tool) return messages.unknownToolState;
-  if (!ready) return `${messages.toolNotReady}${tool.state})`;
-  return `${messages.ready}${version}`;
+): SetupSummaryTool {
+  if (loading) return { state: "loading" };
+  if (!tool) return { state: "unknown" };
+  if (tool.active && tool.state === "ready" && tool.verified_at && tool.version)
+    return { state: "ready", version: tool.version };
+  return { state: "notReady", installationState: tool.state };
 }
 
-export function SetupSummaryBinder({
-  state,
-  children,
-}: {
-  state: SetupStateBody;
-  children: ReactNode;
-}) {
-  const model = useSetupSummaryModel(state);
-  return (
-    <SetupSummaryDataBinder model={model}>{children}</SetupSummaryDataBinder>
-  );
-}
-
-function useSetupSummaryModel(
+export function useSetupSummaryModel(
   state: SetupStateBody,
 ): SetupScreenSummaryStepView {
   const { locale } = useI18n();
@@ -112,39 +73,36 @@ function useSetupSummaryModel(
     },
     values: {
       publication: {
-        directory: state.settings.output_directory || messages.notSpecified,
-        format: knownFormat(state.settings.publication_format),
-        explanation: formatExplanation(
-          state.settings.publication_format,
-          messages,
-        ),
+        directory: state.settings.output_directory,
+        format: state.settings.publication_format,
         removeSources: state.settings.publication_remove_sources,
         autoCompleteAlbums: state.settings.publication_auto_complete_albums,
       },
       tools: {
-        ffmpeg: toolStatus(ffmpegID, installations, loading, messages),
-        fpcalc: toolStatus(fpcalcID, installations, loading, messages),
+        ffmpeg: toolStatus(ffmpeg, loading),
+        fpcalc: toolStatus(fpcalc, loading),
         notice: inventoryError
           ? `${messages.toolsInventoryUnavailable}${setupFeedbackText(inventoryError, locale)}`
           : undefined,
       },
       metadata: {
-        musicbrainz: state.settings.musicbrainz_verified_at
-          ? `${messages.connectionChecked}${state.settings.musicbrainz_mode === "self-hosted" ? state.settings.musicbrainz_base_url : messages.publicService}`
-          : messages.connectionNotChecked,
+        musicbrainz: {
+          verified: Boolean(state.settings.musicbrainz_verified_at),
+          endpoint:
+            state.settings.musicbrainz_mode === "self-hosted"
+              ? state.settings.musicbrainz_base_url
+              : undefined,
+        },
         lrclibEnabled: state.settings.lrclib_enabled,
         hasAcoustIdKey: state.settings.has_acoustid_application_key,
-        genres: state.genre_catalog.ready
-          ? messages.genreCatalogLoaded
-          : messages.genreCatalogMissing,
+        genreCatalogReady: state.genre_catalog.ready,
       },
       technical: {
         platform: `${state.platform.goos}/${state.platform.goarch}`,
-        toolsDirectory: state.settings.tools_directory || messages.notSpecified,
-        musicbrainzCheckedAt:
-          state.settings.musicbrainz_verified_at || messages.noData,
-        ffmpegCheckedAt: ffmpeg?.verified_at || messages.noData,
-        fpcalcCheckedAt: fpcalc?.verified_at || messages.noData,
+        toolsDirectory: state.settings.tools_directory,
+        musicbrainzCheckedAt: state.settings.musicbrainz_verified_at,
+        ffmpegCheckedAt: ffmpeg?.verified_at,
+        fpcalcCheckedAt: fpcalc?.verified_at,
       },
       showNextStep: true,
     },

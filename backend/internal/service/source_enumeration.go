@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -186,17 +185,4 @@ func isAppleDoubleSourceFile(ctx context.Context, file sourcefs.RegularFile) boo
 		return err
 	})
 	return err == nil && signature == [4]byte{0x00, 0x05, 0x16, 0x07}
-}
-
-// validEnumerationScope prevents a caller from broadening a reconciliation scope
-// outside the pinned source namespace.
-func validEnumerationScope(scope SourceEnumerationScope) bool {
-	if scope.Kind != "root" && scope.Kind != "subtree" && scope.Kind != "file" {
-		return false
-	}
-	if scope.Kind == "root" {
-		return scope.RelativePath == ""
-	}
-	clean := filepath.Clean(scope.RelativePath)
-	return clean != "." && !filepath.IsAbs(clean) && clean != ".." && !strings.HasPrefix(clean, ".."+string(filepath.Separator)) && !strings.Contains(scope.RelativePath, "\\") && fs.ValidPath(filepath.ToSlash(clean))
 }

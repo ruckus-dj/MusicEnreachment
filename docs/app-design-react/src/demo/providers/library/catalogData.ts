@@ -1,9 +1,14 @@
 import { libraryPositionHref } from "../../../ui/features/library/libraryDetailRoute";
+import {
+  formatLibraryPositionNumber,
+  type LibraryPositionNumber,
+} from "../../../ui/features/library/libraryRowFacts";
 import type { MetadataProviderLink } from "../../../ui/features/library/metadata/MetadataProviderLinks";
 import {
   recordingScalarFields,
+  releaseAdditionalFields,
   releaseBasicsFields,
-  releaseScalarFields,
+  releaseDetailFields,
 } from "../../../ui/features/library/metadata/releaseMetadataEditorMessages";
 import type { Locale } from "../../../ui/i18n/types";
 import { applyDemoLocalMatchingBindings } from "../../fixtures/localMatchingBindings";
@@ -44,6 +49,12 @@ import {
   retainUnspecifiedContributorTags,
   type ScopedContributors,
 } from "./metadata/scopedContributors";
+
+export const releaseScalarFields = [
+  ...releaseBasicsFields,
+  ...releaseDetailFields,
+  ...releaseAdditionalFields,
+] as const;
 
 const musicBrainzUUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -117,7 +128,7 @@ export interface OriginalTrack {
   medium?: number;
 }
 
-export type ReleaseTitleOverrideState = "absent" | "value" | "explicit_empty";
+type ReleaseTitleOverrideState = "absent" | "value" | "explicit_empty";
 
 export type ScopedScalarIntent =
   | { state: "value"; value: string[] }
@@ -170,22 +181,38 @@ export interface OriginalRelease {
   tracks: OriginalTrack[];
 }
 
+type TrackNumberRelease = Pick<OriginalRelease, "media"> & {
+  tracks: Pick<OriginalTrack, "medium">[];
+};
+type TrackNumber = Pick<
+  OriginalTrack,
+  "displayedNumber" | "medium" | "mediumPosition" | "position"
+>;
+
+export function trackNumberFacts(
+  release: TrackNumberRelease,
+  track: TrackNumber,
+): LibraryPositionNumber {
+  return {
+    kind: "medium-sequence",
+    position: track.position,
+    displayedNumber: track.displayedNumber,
+    medium: track.medium,
+    mediumPosition: track.mediumPosition,
+    multipleMedia:
+      (release.media?.length ?? 0) > 1 ||
+      (!track.displayedNumber &&
+        Boolean(track.mediumPosition) &&
+        new Set(release.tracks.map((item) => item.medium).filter(Boolean))
+          .size > 1),
+  };
+}
+
 export function trackNumberLabel(
-  release: Pick<OriginalRelease, "media"> & {
-    tracks: Pick<OriginalTrack, "medium">[];
-  },
-  track: Pick<
-    OriginalTrack,
-    "displayedNumber" | "medium" | "mediumPosition" | "position"
-  >,
+  release: TrackNumberRelease,
+  track: TrackNumber,
 ): string {
-  if (track.displayedNumber) return track.displayedNumber;
-  const multiple =
-    (release.media?.length ?? 0) > 1 ||
-    new Set(release.tracks.map((item) => item.medium).filter(Boolean)).size > 1;
-  return multiple && track.mediumPosition
-    ? `${track.medium}.${String(track.mediumPosition).padStart(2, "0")}`
-    : String(track.mediumPosition || track.position).padStart(2, "0");
+  return formatLibraryPositionNumber(trackNumberFacts(release, track));
 }
 
 // Sample an available confidence separately from the canonical fixture.
@@ -576,9 +603,7 @@ export function acceptedReleaseIdentifier(
 }
 
 /** Effective publication values: typed intent first, otherwise the base value. */
-export function effectiveReleaseBasics(
-  release: OriginalRelease,
-): MetadataValues {
+function effectiveReleaseBasics(release: OriginalRelease): MetadataValues {
   const base = releaseBasicsBaseValues(release);
   const result: MetadataValues = {};
   for (const { key, metadataKey } of releaseBasicsFields) {
@@ -597,70 +622,6 @@ export function effectiveReleaseYear(release: OriginalRelease): string {
   return effectiveReleaseBasics(release).releasedate?.[0]?.slice(0, 4) ?? "";
 }
 
-import {
-  choosePublicationOutput,
-  demoOutputCodec,
-  fixturePublicationDestination,
-  type PublicationDestination,
-} from "../publication/publicationOutput";
-
-export function applyMetadataPreview(
-  releases: OriginalRelease[],
-  selected: Set<string>,
-  files: SourceFiles = originalFiles,
-  artists: CatalogArtist[] = originalArtists,
-  destination: PublicationDestination = fixturePublicationDestination,
-): OriginalRelease[] {
-  const next = structuredClone(releases);
-  for (const release of next)
-    for (const track of release.tracks) {
-      if (!selected.has(track.id)) continue;
-      if (publicationMetadataIssues(release, track).length) continue;
-      const file = track.sourceId ? files[track.sourceId] : undefined;
-      if (!track.published && !(file?.available && file.locations?.length))
-        continue;
-      if (track.published && !metadataChanged(release, track, artists))
-        continue;
-      const output =
-        !track.published && file
-          ? choosePublicationOutput(file, {
-              ...destination,
-              artist: originalArtistName(release.artistId, artists),
-              year: effectiveReleaseYear(release),
-              release: effectiveReleaseTitle(release),
-              position: track.position,
-              title: track.title,
-            })
-          : undefined;
-      const tags = effectivePublicationTags(
-        release,
-        track,
-        artists,
-        files,
-        output?.container,
-      );
-      const coverHash = track.coverHash || null;
-      const lyrics = track.lyrics || null;
-      if (track.published)
-        track.published = { ...track.published, tags, coverHash, lyrics };
-      else if (file && output)
-        track.published = {
-          tags,
-          coverHash,
-          lyrics,
-          codec: demoOutputCodec(file.codec, destination.format),
-          container: output.container,
-          sourceId: track.sourceId,
-          path: output.path,
-          readAt: "Только в памяти макета",
-        };
-      else continue;
-      track.metadataBaseline = structuredClone(tags);
-      track.metadataBaselineExtras = { coverHash, lyrics };
-    }
-  return next;
-}
-
 function explicitGenreValues(
   values: MetadataValues | undefined,
 ): string[] | undefined {
@@ -676,7 +637,7 @@ function explicitGenreValues(
  * recording override, recording genres, release override, release genres,
  * then the ordered recording-artist union.
  */
-export function publicationGenreFallback(
+function publicationGenreFallback(
   release: OriginalRelease,
   track: OriginalTrack,
   artists: CatalogArtist[] = originalArtists,

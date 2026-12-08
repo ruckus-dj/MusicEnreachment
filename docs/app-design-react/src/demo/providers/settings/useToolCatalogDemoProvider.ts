@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /** Demo scheduling: the in-memory check must remain visibly busy before settling. */
-export const demoToolCatalogRefreshDelayMs = 600;
+const demoToolCatalogRefreshDelayMs = 600;
 
-export type ToolCatalogDemoProvider = {
+type ToolCatalogDemoProvider = {
   /** ISO timestamp of the last successful in-memory check, or empty before one. */
   checkedAt: string;
   /** True while a demo refresh is pending; the shared summary disables its button. */
@@ -18,12 +18,7 @@ export type ToolCatalogDemoProvider = {
  * last successful check time. It never changes the canonical demo release
  * catalog and never installs or activates a package.
  */
-export function useToolCatalogDemoProvider({
-  delayMs = demoToolCatalogRefreshDelayMs,
-}: {
-  /** Test and live-check override; the default keeps the busy state visible. */
-  delayMs?: number;
-} = {}): ToolCatalogDemoProvider {
+export function useToolCatalogDemoProvider(): ToolCatalogDemoProvider {
   const [checkedAt, setCheckedAt] = useState("");
   const [busy, setBusy] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -42,8 +37,8 @@ export function useToolCatalogDemoProvider({
       timer.current = undefined;
       setCheckedAt(new Date().toISOString());
       setBusy(false);
-    }, delayMs);
-  }, [delayMs]);
+    }, demoToolCatalogRefreshDelayMs);
+  }, []);
 
   return { checkedAt, busy, refresh };
 }

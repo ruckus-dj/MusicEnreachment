@@ -28,7 +28,7 @@ export type SourceInspectorStepState =
   | "failed"
   | "skipped";
 
-export type SourceInspectorRootStatus = "available" | "unavailable" | "unknown";
+type SourceInspectorRootStatus = "available" | "unavailable" | "unknown";
 
 export interface SourceInspectorStepStatus {
   readonly state: SourceInspectorStepState;

@@ -1,13 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { useI18n } from "../../app/i18n/host";
 import {
   type AggregateDisposition,
-  type AggregateInspectorPresentation,
   type AggregatePositionDiagnostic,
   type AggregatePositionView,
-  AggregatePublicationPreviewView,
   aggregateDispositions,
 } from "../../ui/features/library/AggregatePublicationPreviewView";
+import type { ReleasePublicationPreviewModel } from "../../ui/features/library/ReleasePublicationPreviewDialog";
 import type {
   PublicationPreviewController,
   PublicationPreviewIdentity,
@@ -28,7 +26,7 @@ type AggregatePosition = {
  * the same selected position IDs, mode and release authority; any of those
  * changes makes the next confirmation require a fresh prepare.
  */
-export type ReleasePublicationPreparedFor = {
+type ReleasePublicationPreparedFor = {
   mode: AggregateMode;
   signature: string;
   authority: string;
@@ -44,31 +42,26 @@ export type ReleasePublicationPreparedFor = {
 /**
  * Host-owned aggregate preview state. It stays mounted while the release
  * overview is retained, so closing and reopening the selection dialog keeps
- * the mode, the inspected position and the prepared snapshot.
+ * the mode and the prepared snapshot.
  */
-export type ReleasePublicationPreviewState = {
+type ReleasePublicationPreviewState = {
   mode: AggregateMode;
-  selectedPositionId: string;
   preparedFor: ReleasePublicationPreparedFor | null;
   onModeChange: (mode: AggregateMode) => void;
-  onSelectPosition: (positionId: string) => void;
   onPrepared: (preparedFor: ReleasePublicationPreparedFor) => void;
   onInvalidatePrepared: () => void;
 };
 
 /** Stable signature of one exact selected position set. */
-export function releasePublicationSelectionSignature(
-  positionIDs: Iterable<string>,
-) {
+function releasePublicationSelectionSignature(positionIDs: Iterable<string>) {
   return [...positionIDs].sort().join("\u0000");
 }
 
 const initialPreviewState = (): Omit<
   ReleasePublicationPreviewState,
-  "onModeChange" | "onSelectPosition" | "onPrepared" | "onInvalidatePrepared"
+  "onModeChange" | "onPrepared" | "onInvalidatePrepared"
 > => ({
   mode: "ordinary",
-  selectedPositionId: "",
   preparedFor: null,
 });
 
@@ -86,8 +79,6 @@ export function useReleasePublicationPreviewState(
     ...state,
     onModeChange: (mode) =>
       setState((current) => ({ ...current, mode, preparedFor: null })),
-    onSelectPosition: (selectedPositionId) =>
-      setState((current) => ({ ...current, selectedPositionId })),
     onPrepared: (preparedFor) =>
       setState((current) => ({ ...current, preparedFor })),
     onInvalidatePrepared: () =>
@@ -160,20 +151,7 @@ function diagnosticFor(
   return undefined;
 }
 
-/**
- * One aggregate publication preview for the positions selected in the release
- * track table. The enclosing release dialog supplies its own header, so the
- * aggregate keeps the inspector inline and shows no include checkboxes: the
- * table selection remains the only source of the exact position set.
- */
-export function AggregatePublicationPreview({
-  positions,
-  selectedIds,
-  preview,
-  authority,
-  controllers,
-  states,
-}: {
+type AggregatePublicationPreviewProps = {
   positions: AggregatePosition[];
   /** Release-scoped table selection; only these positions are previewed. */
   selectedIds: ReadonlySet<string>;
@@ -182,9 +160,18 @@ export function AggregatePublicationPreview({
   authority: string;
   controllers: ReadonlyMap<string, PublicationPreviewController>;
   states: Readonly<Record<string, PublicationPreviewState | undefined>>;
-}) {
-  const { locale } = useI18n();
-  const { mode, selectedPositionId, preparedFor } = preview;
+};
+
+/** Mount with the release publication dialog, not the release workspace. */
+export function useAggregatePublicationPreviewModel({
+  positions,
+  selectedIds,
+  preview,
+  authority,
+  controllers,
+  states,
+}: AggregatePublicationPreviewProps): ReleasePublicationPreviewModel {
+  const { mode, preparedFor } = preview;
   const prepareStarted = useRef(false);
   const prepareBaseline = useRef(
     new Map<string, { identity: string; state?: PublicationPreviewState }>(),
@@ -254,15 +241,6 @@ export function AggregatePublicationPreview({
   );
   const canConfirm =
     preparedCurrent && readyCount > 0 && !hasBlockingPositions && !preparing;
-  const selectedPosition =
-    selected.find((position) => position.id === selectedPositionId) ??
-    selected[0];
-  const selectedState = selectedPosition
-    ? states[selectedPosition.id]
-    : undefined;
-  const selectedController = selectedPosition
-    ? controllers.get(selectedPosition.id)
-    : undefined;
 
   useEffect(() => {
     if (!preparedFor) return;
@@ -361,24 +339,25 @@ export function AggregatePublicationPreview({
       ),
     };
   });
-  const inspector: AggregateInspectorPresentation = selectedState
-    ? {
-        kind: "publication",
-        details: selectedState,
-        onSourceChoice: (choice) => {
-          if (selectedPosition)
-            pendingIdentityUpdates.current.add(selectedPosition.id);
-          selectedController?.selectSource(choice);
-        },
-        onRefresh: () => {
-          if (selectedPosition)
-            pendingIdentityUpdates.current.add(selectedPosition.id);
-          selectedController?.refresh();
-        },
-      }
-    : selectedPosition
-      ? { kind: "not-prepared" }
-      : { kind: "empty" };
+  function inspectPosition(
+    positionId: string,
+  ): ReturnType<ReleasePublicationPreviewModel["inspectPosition"]> {
+    const state = states[positionId];
+    if (!state) return { kind: "not-prepared" };
+    const controller = controllers.get(positionId);
+    return {
+      kind: "publication",
+      details: state,
+      onSourceChoice: (choice) => {
+        pendingIdentityUpdates.current.add(positionId);
+        controller?.selectSource(choice);
+      },
+      onRefresh: () => {
+        pendingIdentityUpdates.current.add(positionId);
+        controller?.refresh();
+      },
+    };
+  }
 
   function prepare() {
     if (!selected.length || !allControllersAvailable || preparing || applying)
@@ -434,23 +413,16 @@ export function AggregatePublicationPreview({
       controller.confirm(identity);
   }
 
-  return (
-    <AggregatePublicationPreviewView
-      locale={locale}
-      mode={mode}
-      counts={preparedCurrent ? counts : undefined}
-      positions={positionViews}
-      selectedPositionId={selectedPosition?.id ?? ""}
-      canPrepare={selected.length > 0 && allControllersAvailable && !applying}
-      canConfirm={canConfirm}
-      preparing={preparing}
-      inspector={inspector}
-      inlineInspector
-      hideHeading
-      onModeChange={preview.onModeChange}
-      onSelectPosition={preview.onSelectPosition}
-      onPrepare={prepare}
-      onConfirm={confirm}
-    />
-  );
+  return {
+    mode,
+    counts: preparedCurrent ? counts : undefined,
+    positions: positionViews,
+    canPrepare: selected.length > 0 && allControllersAvailable && !applying,
+    canConfirm,
+    preparing,
+    inspectPosition,
+    onModeChange: preview.onModeChange,
+    onPrepare: prepare,
+    onConfirm: confirm,
+  };
 }

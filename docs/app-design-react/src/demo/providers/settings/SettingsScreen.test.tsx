@@ -7,38 +7,248 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApplicationRouteOutlet } from "../../../ui/app/ApplicationRouteOutlet";
+import { SettingsScreenView } from "../../../ui/features/settings/SettingsScreenView";
 import { I18nProvider } from "../demoPreferences";
 import {
   type DemoSettings,
-  DemoSettingsBinder,
   initialDemoSettings,
   type SettingsScreenProps,
+  useDemoSettingsModel,
 } from "./SettingsScreen";
-import {
-  readSettingsDraft,
-  resetSettingsDraftMemory,
-  settingsDraftStorageKey,
-} from "./settingsDraft";
-import { demoToolCatalogRefreshDelayMs } from "./useToolCatalogDemoProvider";
+import { readSettingsDraft, writeSettingsDraft } from "./settingsDraft";
 
 beforeEach(() => {
   localStorage.clear();
   window.sessionStorage.clear();
-  resetSettingsDraftMemory();
+  writeSettingsDraft(window.sessionStorage, null);
   window.location.hash = "";
 });
 afterEach(() => vi.restoreAllMocks());
 
 function SettingsScreen(props: SettingsScreenProps) {
-  return (
-    <ApplicationRouteOutlet
-      route="settings"
-      provider={DemoSettingsBinder}
-      providerProps={props}
-    />
-  );
+  const model = useDemoSettingsModel(props);
+  return <SettingsScreenView {...model} />;
 }
+
+it("follows Back between Settings tabs without prompting or losing a dirty draft", async () => {
+  localStorage.setItem("music-design-v2-language", "en");
+  window.history.replaceState(null, "", "#/settings?tab=tools");
+  render(
+    <I18nProvider>
+      <SettingsScreen settings={initialDemoSettings} onSettings={vi.fn()} />
+    </I18nProvider>,
+  );
+  expect(screen.getByRole("heading", { name: "Settings" })).toHaveFocus();
+  const tools = screen.getByRole("tab", { name: "Tools" });
+  expect(tools).toHaveAttribute("aria-selected", "true");
+  fireEvent.change(screen.getByLabelText("New tools directory"), {
+    target: { value: "/var/lib/melotrove/tools-next" },
+  });
+  fireEvent.click(screen.getByRole("tab", { name: "General" }));
+  expect(window.location.hash).toBe("#/settings");
+
+  window.history.back();
+  await waitFor(() => expect(tools).toHaveAttribute("aria-selected", "true"));
+  expect(window.location.hash).toBe("#/settings?tab=tools");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.getByLabelText("New tools directory")).toHaveValue(
+    "/var/lib/melotrove/tools-next",
+  );
+});
+
+it("guards a dirty draft at unload and discards it only after confirming leave", async () => {
+  localStorage.setItem("music-design-v2-language", "en");
+  window.history.replaceState(null, "", "#/settings");
+  const onSettings = vi.fn();
+  render(
+    <I18nProvider>
+      <a href="#/library">Library</a>
+      <SettingsScreen settings={initialDemoSettings} onSettings={onSettings} />
+    </I18nProvider>,
+  );
+  const beforeUnload = () => {
+    const event = new Event("beforeunload", { cancelable: true });
+    fireEvent(window, event);
+    return event.defaultPrevented;
+  };
+  expect(beforeUnload()).toBe(false);
+  fireEvent.change(screen.getByLabelText(/concurrent files/i), {
+    target: { value: "12" },
+  });
+  expect(beforeUnload()).toBe(true);
+  fireEvent.click(screen.getByRole("link", { name: "Library" }));
+  expect(window.location.hash).toBe("#/settings");
+  const prompt = screen.getByRole("dialog", { name: "Unsaved settings" });
+  expect(readSettingsDraft(window.sessionStorage)?.value.concurrency).toBe(
+    "12",
+  );
+  fireEvent.click(
+    within(prompt).getByRole("button", { name: "Discard draft and leave" }),
+  );
+  await waitFor(() => expect(window.location.hash).toBe("#/library"));
+  expect(readSettingsDraft(window.sessionStorage)).toBeNull();
+  expect(onSettings).not.toHaveBeenCalled();
+  expect(beforeUnload()).toBe(false);
+});
+
+it("focuses a failed move preflight and returns focus to the review opener", () => {
+  localStorage.setItem("music-design-v2-language", "en");
+  window.history.replaceState(null, "", "#/settings?tab=tools");
+  const start = vi.fn();
+  render(
+    <I18nProvider>
+      <SettingsScreen
+        settings={initialDemoSettings}
+        onSettings={vi.fn()}
+        toolMoves={{ active: false, visible: false, start }}
+      />
+    </I18nProvider>,
+  );
+  const destination = screen.getByLabelText("New tools directory");
+  const check = screen.getByRole("button", { name: "Check move" });
+  fireEvent.change(destination, { target: { value: "relative/tools" } });
+  fireEvent.click(check);
+  expect(screen.getByRole("alert")).toHaveFocus();
+
+  fireEvent.change(destination, { target: { value: "/var/lib/new-tools" } });
+  fireEvent.click(check);
+  const review = screen.getByRole("dialog", { name: "Move tools directory" });
+  fireEvent.click(within(review).getByRole("button", { name: "Cancel" }));
+  expect(review).not.toBeInTheDocument();
+  expect(check).toHaveFocus();
+  expect(start).not.toHaveBeenCalled();
+});
+
+it("rechecks the saved tools directory when confirming an open move review", () => {
+  localStorage.setItem("music-design-v2-language", "en");
+  window.history.replaceState(null, "", "#/settings?tab=tools");
+  const start = vi.fn();
+  const element = (toolsPath: string) => (
+    <I18nProvider>
+      <SettingsScreen
+        settings={{ ...initialDemoSettings, toolsPath }}
+        onSettings={vi.fn()}
+        toolMoves={{ active: false, visible: false, start }}
+      />
+    </I18nProvider>
+  );
+  const view = render(element(initialDemoSettings.toolsPath));
+  fireEvent.change(screen.getByLabelText("New tools directory"), {
+    target: { value: "/var/lib/new-tools" },
+  });
+  const check = screen.getByRole("button", { name: "Check move" });
+  fireEvent.click(check);
+  const review = screen.getByRole("dialog", { name: "Move tools directory" });
+  view.rerender(element("/var/lib/tools-changed"));
+  expect(review).toHaveTextContent(initialDemoSettings.toolsPath);
+  fireEvent.click(within(review).getByRole("button", { name: "Confirm move" }));
+  expect(start).not.toHaveBeenCalled();
+  expect(review).not.toBeInTheDocument();
+  expect(screen.getByText("Move settings changed. Check again.")).toBeVisible();
+  expect(check).toHaveFocus();
+});
+
+it("rechecks install conflicts against the current inventory, not the displayed snapshot", () => {
+  localStorage.setItem("music-design-v2-language", "en");
+  window.history.replaceState(null, "", "#/settings?tab=tools");
+  const start = vi.fn();
+  const element = (unmanagedToolFiles: readonly string[] | undefined) => (
+    <I18nProvider>
+      <SettingsScreen
+        settings={{
+          ...initialDemoSettings,
+          unmanagedToolFiles,
+          selectedRelease: { ffmpeg: "8.0.1" },
+        }}
+        onSettings={vi.fn()}
+        toolActivity={{ start }}
+      />
+    </I18nProvider>
+  );
+  const view = render(element(initialDemoSettings.unmanagedToolFiles));
+  const download = within(
+    screen.getByRole("region", { name: "FFmpeg · ffmpeg + ffprobe" }),
+  ).getByRole("button", { name: "Download and verify without activation" });
+  fireEvent.click(download);
+  const review = screen.getByRole("dialog", {
+    name: "Download and verify 8.0.1",
+  });
+  expect(review).toHaveTextContent("/ffmpeg/8.0.1/ffmpeg");
+  view.rerender(element([]));
+  fireEvent.click(
+    within(review).getByRole("button", { name: "Confirm listed conflicts" }),
+  );
+  expect(start).not.toHaveBeenCalled();
+  expect(review).not.toBeInTheDocument();
+  expect(
+    screen.getByText("Install settings changed. Check this version again."),
+  ).toBeVisible();
+  expect(download).toHaveFocus();
+});
+
+it("keeps a blocked output review open and rechecks the saved path before applying", async () => {
+  localStorage.setItem("music-design-v2-language", "en");
+  window.history.replaceState(null, "", "#/settings?tab=folders");
+  const onSettings = vi.fn();
+  const onOutputReset = vi.fn();
+  const element = (currentOutput: string, running = false) => (
+    <I18nProvider>
+      <SettingsScreen
+        settings={{
+          ...initialDemoSettings,
+          currentOutput,
+          outputDemoExecution: running ? "running" : "idle",
+        }}
+        onSettings={onSettings}
+        onOutputReset={onOutputReset}
+        browseDirectory={async () => ({
+          currentPath: "/srv/new-music",
+          parentPath: "/srv",
+          directories: [],
+          offset: 0,
+        })}
+      />
+    </I18nProvider>
+  );
+  const view = render(element("/srv/music", true));
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "Publication" })).getByRole(
+      "button",
+      { name: "Choose folder" },
+    ),
+  );
+  const picker = screen.getByRole("dialog", { name: "Server folder" });
+  const choose = within(picker).getByRole("button", { name: "Choose folder" });
+  await waitFor(() => expect(choose).toBeEnabled());
+  fireEvent.click(choose);
+  expect(screen.getByLabelText("Output directory")).toHaveValue(
+    "/srv/new-music",
+  );
+  const open = screen.getByRole("button", { name: "Change output directory" });
+  fireEvent.click(open);
+  const review = screen.getByRole("dialog", {
+    name: "Change publication directory?",
+  });
+  const confirm = within(review).getByRole("button", {
+    name: "Confirm output directory change",
+  });
+  fireEvent.click(confirm);
+  expect(within(review).getByRole("alert")).toHaveTextContent(
+    /wait for running operations/i,
+  );
+  expect(onOutputReset).not.toHaveBeenCalled();
+
+  view.rerender(element("/srv/server-edited"));
+  fireEvent.click(confirm);
+  expect(within(review).getByRole("alert")).toHaveTextContent(
+    "Settings changed. Check the directory again.",
+  );
+  expect(onOutputReset).not.toHaveBeenCalled();
+  expect(onSettings).not.toHaveBeenCalled();
+  fireEvent.click(within(review).getByRole("button", { name: "Cancel" }));
+  expect(review).not.toBeInTheDocument();
+  expect(open).toHaveFocus();
+});
 
 it("edits and saves the default metadata interval in the demo", async () => {
   localStorage.setItem("music-design-v2-language", "en");
@@ -205,8 +415,7 @@ it("keeps conflict actions scoped to one setting and rechecks replacement", asyn
       name: "Use saved value: analysis concurrency",
     }),
   );
-  const stored = window.sessionStorage.getItem(settingsDraftStorageKey);
-  expect(JSON.parse(stored ?? "{}")).toMatchObject({
+  expect(readSettingsDraft(window.sessionStorage)).toMatchObject({
     value: { concurrency: "7", musicBrainzURL: "https://draft.example" },
     baseline: { concurrency: "7", musicBrainzURL: "https://old.example" },
   });
@@ -653,7 +862,7 @@ describe.each(["ru", "en"] as const)("SettingsScreen (%s)", (locale) => {
         }),
       ).toBeDisabled();
       act(() => {
-        vi.advanceTimersByTime(demoToolCatalogRefreshDelayMs);
+        vi.runOnlyPendingTimers();
       });
       expect(
         within(summary).getByText(

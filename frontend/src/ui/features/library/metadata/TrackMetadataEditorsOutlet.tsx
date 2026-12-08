@@ -1,53 +1,29 @@
-import { createContext, type ReactNode, useContext } from "react";
+import type {
+  LibraryModelReader,
+  LibraryModelSource,
+} from "../libraryModelSource";
 import {
   TrackMetadataEditorsView,
   type TrackMetadataEditorsViewProps,
 } from "./TrackMetadataEditorsView";
 
-/** Recording/position editor group presentation data. */
 export type TrackMetadataEditorsModel = Omit<
   TrackMetadataEditorsViewProps,
   "recordingSupplement" | "positionSupplement"
 >;
-
-/**
- * Editor-group data, or a host binder that mounts its controller around the
- * portable group. A host may bind the whole group when it owns one controller
- * for both editors; this outlet still owns the group presentation.
- */
 export type TrackMetadataEditorsSource =
-  | TrackMetadataEditorsModel
-  | { bind: (children: ReactNode) => ReactNode };
-
-const TrackMetadataEditorsModelContext =
-  createContext<TrackMetadataEditorsModel | null>(null);
-
-/** Host adapter: binds editor-group data without rendering the portable view. */
-export function TrackMetadataEditorsDataBinder({
-  model,
-  children,
-}: {
-  model: TrackMetadataEditorsModel;
-  children: ReactNode;
-}) {
-  return (
-    <TrackMetadataEditorsModelContext.Provider value={model}>
-      {children}
-    </TrackMetadataEditorsModelContext.Provider>
-  );
-}
+  LibraryModelSource<TrackMetadataEditorsModel>;
 
 type ViewOptions = Pick<
   TrackMetadataEditorsViewProps,
   "locale" | "recordingSupplement" | "positionSupplement"
 >;
 
-function BoundTrackMetadataEditorsView({
+function EditorGroup({
+  model,
   locale,
   ...supplements
-}: ViewOptions) {
-  const model = useContext(TrackMetadataEditorsModelContext);
-  if (!model) throw new Error("missing track metadata editors view model");
+}: ViewOptions & { model: TrackMetadataEditorsModel }) {
   return (
     <TrackMetadataEditorsView
       {...model}
@@ -57,15 +33,22 @@ function BoundTrackMetadataEditorsView({
   );
 }
 
+function ReadEditorGroup({
+  useModel,
+  ...options
+}: ViewOptions &
+  Pick<LibraryModelReader<TrackMetadataEditorsModel>, "useModel">) {
+  const model = useModel();
+  return model ? <EditorGroup {...options} model={model} /> : null;
+}
+
 export function TrackMetadataEditorsOutlet({
   source,
   ...options
 }: ViewOptions & { source: TrackMetadataEditorsSource }) {
-  const view = <BoundTrackMetadataEditorsView {...options} />;
-  if ("bind" in source) return <>{source.bind(view)}</>;
-  return (
-    <TrackMetadataEditorsDataBinder model={source}>
-      {view}
-    </TrackMetadataEditorsDataBinder>
+  return "useModel" in source ? (
+    <ReadEditorGroup {...options} key={source.key} useModel={source.useModel} />
+  ) : (
+    <EditorGroup {...options} model={source} />
   );
 }

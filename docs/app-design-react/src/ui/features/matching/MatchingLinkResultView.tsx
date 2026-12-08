@@ -15,7 +15,7 @@ export type MatchingLinkResultFile = {
   name: string;
 };
 
-export type MatchingLinkResultViewProps = {
+type MatchingLinkResultViewProps = {
   locale: MatchingLinkResultLocale;
   releaseTitle: string;
   links: readonly MatchingLinkResultLink[];

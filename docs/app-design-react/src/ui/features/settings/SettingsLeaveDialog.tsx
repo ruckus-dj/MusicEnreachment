@@ -4,12 +4,12 @@ import { AppButton } from "../../components/AppButton";
 import type { Locale } from "../../i18n/types";
 import { settingsMessage } from "./settingsMessages";
 
-export type SettingsLeaveAction = {
+type SettingsLeaveAction = {
   onPress: () => void;
   isDisabled?: boolean;
 };
 
-export type SettingsLeaveDialogProps = {
+type SettingsLeaveDialogProps = {
   locale: Locale;
   actions: {
     stay: SettingsLeaveAction;

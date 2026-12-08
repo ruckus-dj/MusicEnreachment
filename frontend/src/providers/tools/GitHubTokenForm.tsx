@@ -1,7 +1,6 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { deleteGithubToken, setGithubToken } from "../../api/generated/client";
 import { useI18n } from "../../app/i18n/host";
-import { SettingsTokenDataBinder } from "../../ui/features/settings/SettingsTokenOutlet";
 import {
   type GitHubTokenFormViewProps,
   redactionMarker,
@@ -49,25 +48,6 @@ type GitHubTokenFormInputs = {
   hasToken: boolean;
   onChanged?: () => void | Promise<void>;
 };
-
-export type GitHubTokenFormProviderProps = GitHubTokenFormInputs & {
-  children: ReactNode;
-};
-
-/**
- * Owns the token controller for as long as the portable Settings Tools panel is
- * mounted. The panel renders the model through the typed token outlet.
- */
-export function GitHubTokenFormProvider({
-  hasToken,
-  onChanged,
-  children,
-}: GitHubTokenFormProviderProps) {
-  const model = useGitHubTokenFormModel({ hasToken, onChanged });
-  return (
-    <SettingsTokenDataBinder model={model}>{children}</SettingsTokenDataBinder>
-  );
-}
 
 export function useGitHubTokenFormModel({
   hasToken,

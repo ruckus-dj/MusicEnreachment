@@ -16,7 +16,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
@@ -35,9 +35,13 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 		river.AddWorker(workers, &pipelineQueueProbe[publication.TrackArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[service.OperationJobArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[service.ProviderFetchOperationArgs]{started: started, release: release})
-		river.AddWorker(workers, &pipelineQueueProbe[CleanupArgs]{started: started, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[maintenanceProbeArgs]{started: started, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[persistence.MatchingLocalRecheckDueArgs]{started: started, release: release})
-	}, NewCleanupPeriodicJob())
+	}, river.NewPeriodicJob(
+		river.PeriodicInterval(time.Hour),
+		func() (river.JobArgs, *river.InsertOpts) { return maintenanceProbeArgs{}, nil },
+		&river.PeriodicJobOpts{ID: "test-maintenance-probe", RunOnStart: true},
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +104,7 @@ func TestRiverPipelineQueuesAreIndependent(t *testing.T) {
 	defer stopRiverClient(t, client)
 	defer close(release)
 	periodic := map[string]string{
-		(CleanupArgs{}).Kind(): persistence.MaintenanceQueue,
+		(maintenanceProbeArgs{}).Kind(): persistence.MaintenanceQueue,
 	}
 	// All lanes must start before any lane can finish.
 	for len(queued)+len(periodic) > 0 {
@@ -172,6 +176,14 @@ type pipelineDelivery struct {
 	id    int64
 	queue string
 	kind  string
+}
+
+type maintenanceProbeArgs struct{}
+
+func (maintenanceProbeArgs) Kind() string { return "test_maintenance_probe" }
+
+func (maintenanceProbeArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: persistence.MaintenanceQueue}
 }
 
 type pipelineQueueProbe[T river.JobArgs] struct {

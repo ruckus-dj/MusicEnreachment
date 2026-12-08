@@ -6,7 +6,7 @@ const noticeClassName =
   "my-2 rounded-lg border border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[var(--warning-soft)] px-3.5 py-2.5 text-sm wrap-anywhere";
 const pendingClassName = "my-2 text-sm text-[var(--muted)] wrap-anywhere";
 
-export interface SetupFeedbackViewProps {
+interface SetupFeedbackViewProps {
   error?: string;
   errorRef?: RefObject<HTMLParagraphElement | null>;
   notice?: string;

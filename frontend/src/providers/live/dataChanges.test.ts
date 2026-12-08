@@ -1,10 +1,7 @@
-import { QueryClient, useQuery } from "@tanstack/react-query";
+import { QueryClient, type QueryKey, useQuery } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import {
-  dataChangeMatchesQueryKey,
-  useLocalDataLiveRefresh,
-} from "./dataChanges";
+import { useLocalDataLiveRefresh } from "./dataChanges";
 
 class TestEventSource extends EventTarget {
   static instances: TestEventSource[] = [];
@@ -38,137 +35,71 @@ function dataChange(scope: string, id?: string) {
   });
 }
 
-it("keeps list, object, and count scopes isolated", () => {
-  expect(
-    dataChangeMatchesQueryKey({ scope: "incoming-list" }, [
-      "/api/incoming-groups",
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "incoming-list" }, [
-      "/api/incoming-groups",
-      "count",
-    ]),
-  ).toBe(false);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "incoming-count" }, [
-      "/api/incoming-groups",
-      "count",
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "incoming-count" }, [
-      "/api/incoming-groups",
-    ]),
-  ).toBe(false);
+const incomingList = ["/api/incoming-groups"];
+const incomingCount = [...incomingList, "count"];
+const releaseList = ["/api/library/releases", { limit: 50 }];
+const artistReleases = (id: string) => [
+  "/api/library/releases",
+  { limit: 50, artist_id: id },
+];
+const releasePositions = [
+  "/api/library/positions",
+  { limit: 50, release_id: "release-1" },
+];
+const membership = (artists: string[], releases: string[]) => [
+  "library-selection-membership",
+  artists,
+  releases,
+];
 
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-release", id: "release-1" }, [
-      "/api/library/releases/release-1",
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-release", id: "release-1" }, [
-      "/api/library/releases/release-2",
-    ]),
-  ).toBe(false);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-release", id: "release-1" }, [
-      "/api/library/positions",
-      { limit: 50, release_id: "release-1" },
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-artist", id: "artist-1" }, [
-      "/api/library/releases",
-      { limit: 50, artist_id: "artist-1" },
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-artist", id: "artist-1" }, [
-      "/api/library/releases",
-      { limit: 50, artist_id: "artist-2" },
-    ]),
-  ).toBe(false);
+it.each<[string, string | undefined, QueryKey, boolean]>([
+  ["incoming-list", undefined, incomingList, true],
+  ["incoming-list", undefined, incomingCount, false],
+  ["incoming-count", undefined, incomingCount, true],
+  ["incoming-count", undefined, incomingList, false],
+  ["library-release", "release-1", ["/api/library/releases/release-1"], true],
+  ["library-release", "release-1", ["/api/library/releases/release-2"], false],
+  ["library-release", "release-1", releasePositions, true],
+  ["library-artist", "artist-1", artistReleases("artist-1"), true],
+  ["library-artist", "artist-1", artistReleases("artist-2"), false],
+  [
+    "incoming-group",
+    "group-1",
+    ["/api/incoming-groups/group-1/matching"],
+    true,
+  ],
+  [
+    "incoming-group",
+    "group-1",
+    ["/api/incoming-groups/group-1/manual-search/operation-1"],
+    false,
+  ],
+  ["library-list", undefined, releaseList, true],
+  ["library-list", undefined, artistReleases("artist-1"), false],
+  ["library-list", undefined, releasePositions, false],
+  ["library-list", undefined, membership(["artist-1"], []), false],
+  ["library-list", undefined, membership([], []), true],
+  ["library-artist", "artist-1", membership(["artist-1"], []), true],
+  ["library-artist", "artist-1", membership(["artist-2"], []), false],
+  ["library-release", "release-1", membership([], ["release-1"]), true],
+  ["library-release", "release-1", membership([], ["release-2"]), false],
+  ["incoming-list", undefined, releaseList, false],
+])("refresh scope %s (%s) for %j: %s", async (scope, id, queryKey, refresh) => {
+  const queryClient = client();
+  const queryFn = vi.fn().mockResolvedValue("data");
+  const { unmount } = renderHook(() => {
+    useQuery({ queryKey, queryFn }, queryClient);
+    useLocalDataLiveRefresh(queryClient);
+  });
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(queryFn).toHaveBeenCalledOnce();
 
-  expect(
-    dataChangeMatchesQueryKey({ scope: "incoming-group", id: "group-1" }, [
-      "/api/incoming-groups/group-1/matching",
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "incoming-group", id: "group-1" }, [
-      "/api/incoming-groups/group-1/manual-search/operation-1",
-    ]),
-  ).toBe(false);
-
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-list" }, [
-      "/api/library/releases",
-      { limit: 50 },
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-list" }, [
-      "/api/library/releases",
-      { limit: 50, artist_id: "artist-1" },
-    ]),
-  ).toBe(false);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-list" }, [
-      "/api/library/positions",
-      { limit: 50, release_id: "release-1" },
-    ]),
-  ).toBe(false);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-list" }, [
-      "library-selection-membership",
-      ["artist-1"],
-      [],
-    ]),
-  ).toBe(false);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-list" }, [
-      "library-selection-membership",
-      [],
-      [],
-    ]),
-  ).toBe(true);
-
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-artist", id: "artist-1" }, [
-      "library-selection-membership",
-      ["artist-1"],
-      [],
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-artist", id: "artist-1" }, [
-      "library-selection-membership",
-      ["artist-2"],
-      [],
-    ]),
-  ).toBe(false);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-release", id: "release-1" }, [
-      "library-selection-membership",
-      [],
-      ["release-1"],
-    ]),
-  ).toBe(true);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "library-release", id: "release-1" }, [
-      "library-selection-membership",
-      [],
-      ["release-2"],
-    ]),
-  ).toBe(false);
-  expect(
-    dataChangeMatchesQueryKey({ scope: "incoming-list" }, [
-      "/api/library/releases",
-      { limit: 50 },
-    ]),
-  ).toBe(false);
+  const source = TestEventSource.instances[0];
+  if (!source) throw new Error("EventSource was not created");
+  source.dispatchEvent(dataChange(scope, id));
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  expect(queryFn).toHaveBeenCalledTimes(refresh ? 2 : 1);
+  unmount();
 });
 
 it("coalesces a burst and refetches only the active matching reads", async () => {

@@ -22,7 +22,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/pgdialect"
 	"github.com/uptrace/bun/driver/pgdriver"
@@ -114,7 +114,7 @@ func TestOutputResetRejectsStaleBrowserRootBeforePreparation(t *testing.T) {
 		t.Fatalf("stale output reset journals = %d, err=%v, want no journal", journals, err)
 	}
 	probeCalls := 0
-	outputReset.WithOutputDirectoryProbe(func(string, bool) (settings.FilesystemSemantics, error) {
+	service.SetOutputDirectoryProbeForTest(outputReset, func(string, bool) (settings.FilesystemSemantics, error) {
 		probeCalls++
 		return settings.FilesystemSemantics{CaseSensitive: true, UnicodeNormalization: "none"}, nil
 	})

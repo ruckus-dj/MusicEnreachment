@@ -1,0 +1,122 @@
+import { expect, it, vi } from "vitest";
+import {
+  presentOperationRow,
+  presentOperationsFailure,
+  presentOperationsNotice,
+} from "./operationsRowPresentation";
+import type { OperationsScreenRow } from "./operationsScreenModel";
+
+const download: OperationsScreenRow = {
+  id: "tool",
+  kind: "install",
+  state: "running",
+  stage: "retry:download",
+  tool: { kind: "ffmpeg", release: "9.0" },
+  progress: { completed: 429, total: 1000 },
+};
+
+it("derives localized labels and rounds measured download progress down", () => {
+  expect(presentOperationRow(download, "ru")).toMatchObject({
+    target: "FFmpeg, версия 9.0",
+    operation: "Загрузка инструмента",
+    state: "Выполняется",
+    stateTone: "info",
+    stage: "Повтор: загрузка файлов",
+    progress: "42 %",
+  });
+  expect(
+    presentOperationRow({ ...download, targetLabel: "Supplied title" }, "en")
+      .target,
+  ).toBe("Supplied title");
+});
+
+it("omits unmeasurable or stale progress and does not display raw codes", () => {
+  expect(
+    presentOperationRow({ ...download, stage: "extract" }, "en").progress,
+  ).toBeUndefined();
+  expect(
+    presentOperationRow({ ...download, progress: { completed: 100 } }, "en")
+      .progress,
+  ).toBeUndefined();
+  expect(
+    presentOperationRow({ ...download, stage: "queued", state: "queued" }, "en")
+      .stage,
+  ).toBeUndefined();
+  expect(
+    presentOperationRow(
+      {
+        id: "new",
+        kind: "unknown_kind",
+        state: "unknown_state",
+        stage: "unknown_stage",
+      },
+      "en",
+    ),
+  ).toMatchObject({
+    operation: "Operation",
+    state: "Operation status",
+    stage: undefined,
+  });
+  expect(
+    presentOperationRow(
+      {
+        ...download,
+        kind: "move_tools_root",
+        stage: "copy",
+        progress: { completed: 1001, total: 1000 },
+      },
+      "en",
+    ).progress,
+  ).toBe("100%");
+});
+
+it("keeps safe detail and derives standard actions, pending state and feedback", () => {
+  const retry = vi.fn(() => "removed" as const);
+  const failed: OperationsScreenRow = {
+    ...download,
+    state: "failed",
+    safeError: "Safe row detail",
+    actions: [
+      { kind: "retry", onPress: retry },
+      { kind: "dismiss", onPress: vi.fn() },
+    ],
+  };
+  const result = presentOperationRow(failed, "ru", {
+    rowId: failed.id,
+    action: "retry",
+  });
+  expect(result).toMatchObject({
+    state: "Ошибка",
+    error: "Safe row detail",
+    actions: [
+      { id: "retry", label: "Повтор…", isPending: true, isDisabled: false },
+      { id: "dismiss", label: "Скрыть", isPending: false, isDisabled: true },
+    ],
+  });
+  expect(result.actions?.[0]?.onPress?.()).toBe("removed");
+  expect(
+    presentOperationRow({ ...failed, state: "queued" }, "en"),
+  ).toMatchObject({ actions: undefined, error: undefined });
+  expect(
+    presentOperationsFailure(
+      { httpStatus: 409, safeDetail: "Safe response detail" },
+      "retry",
+      "ru",
+    ),
+  ).toBe("Safe response detail");
+  expect(presentOperationsFailure({ httpStatus: 409 }, "abandon", "ru")).toBe(
+    "Не удалось прервать незавершённые перепубликации (HTTP 409).",
+  );
+  expect(presentOperationsFailure({}, "load", "en")).toBe(
+    "Could not load operations.",
+  );
+  expect(presentOperationsNotice({ kind: "dismissed" }, "ru")).toBe(
+    "Операция скрыта.",
+  );
+  expect(
+    presentOperationsNotice(
+      { kind: "detail", text: "Supplied feedback" },
+      "ru",
+    ),
+  ).toBe("Supplied feedback");
+});

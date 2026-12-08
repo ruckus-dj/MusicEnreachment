@@ -5,10 +5,6 @@ import {
   LocalReleaseEditor,
   type LocalReleaseEditorProps,
 } from "../../../ui/features/local-release/LocalReleaseEditor";
-import {
-  LocalReleaseGenreCatalogBinder,
-  type LocalReleaseGenreCatalogProviderProps,
-} from "../../../ui/features/local-release/LocalReleaseGenreCatalogOutlet";
 
 const genreCatalog: GenrePickerCatalog = {
   options: [],
@@ -24,15 +20,7 @@ const genreCatalog: GenrePickerCatalog = {
   onRetryStatus: () => undefined,
 };
 
-function TestGenreCatalogProvider({
-  children,
-}: LocalReleaseGenreCatalogProviderProps) {
-  return (
-    <LocalReleaseGenreCatalogBinder catalog={genreCatalog}>
-      {children}
-    </LocalReleaseGenreCatalogBinder>
-  );
-}
+const useTestGenreCatalog = () => ({ catalog: genreCatalog });
 
 it("requires a successful search and saves a missing recording separately from the release", async () => {
   const onCancel = vi.fn();
@@ -61,7 +49,7 @@ it("requires a successful search and saves a missing recording separately from t
       checkRelease={checkRelease}
       findRecordings={async () => []}
       findArtists={async () => []}
-      genreCatalogProvider={TestGenreCatalogProvider}
+      useGenreCatalog={useTestGenreCatalog}
       saveArtist={(data) => ({
         id: "new-artist",
         name: data.name,
@@ -176,7 +164,7 @@ it("preserves provider credits and uses commas for new Local recording artists",
       locale="en"
       incomingLabel="Northern Lines"
       suggestedArtist="Various Artists"
-      genreCatalogProvider={TestGenreCatalogProvider}
+      useGenreCatalog={useTestGenreCatalog}
       suggestedTitle="Northern Lines"
       artists={artists}
       recordings={[]}

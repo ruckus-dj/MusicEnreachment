@@ -14,7 +14,7 @@ import (
 	"github.com/riverqueue/river/rivermigrate"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {

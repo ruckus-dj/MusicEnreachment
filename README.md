@@ -80,17 +80,20 @@ the repository root. Enable the hook with `pre-commit install`. The pre-commit
 hook intentionally runs the complete `task verify`; it can be split into faster
 stages later if repository growth makes that necessary.
 
-Run `task check:unused` from the repository root for a report-only scan of dead
+Run `task check:unused` from the repository root to check for unreachable
 Go functions (`deadcode` v0.53.0), Go `unused` findings (`golangci-lint`), and
-unused frontend files, exports, and types (Knip 5.88.1 in production mode). It
-is intentionally not part of `task verify` or CI. Findings are printed without
-failing the command, while tool and configuration errors still fail. The Go
-checks use the same `./cmd/server ./internal/...` package scope and require the
-host's normal backend Go/cgo build configuration, including libvips. `deadcode`
-analyzes only the host `GOOS`/`GOARCH` and build tags, so its results are valid
-only for that configuration; neither Go check reports unused exported Go types.
-Knip excludes tests and test helpers, the standalone design prototype, and
-generated Orval exports from the report.
+unused frontend files, exports, and types (Knip 5.88.1 in production mode).
+Any finding or scan error fails `task check:unused` and therefore `task verify`.
+With the pre-commit hook installed, either an unused-code finding or a failing
+test blocks the commit. Both Go checks scan `./cmd/server ./internal/...` and
+require the host's normal backend Go/cgo build configuration, including libvips.
+`deadcode` analyzes only the host `GOOS`/`GOARCH` and build tags, so its results
+are valid only for that configuration; neither Go check reports unused exported
+Go types.
+Shared Go test fixtures live in `backend/testsupport/`, outside that scope.
+Imports from tests and the prototype do not count as production use in the
+frontend scan. Keep test-only code in tests and demo-only code outside the
+portable UI. The generated Orval exports are excluded from this scan.
 
 GitHub Actions CI runs the full backend integration/native suite and production
 frontend/backend builds on Linux (`amd64`, `arm64`), macOS (`amd64`, `arm64`) and
@@ -353,10 +356,23 @@ volume compatibility. A deployment that manages host permissions can override
 `user: "UID:GID"` in Compose after ensuring that the tools, work, output, and
 database-adjacent mounts required by the app are writable by that identity.
 
-To roll back the last application migration group, stop the application and run
-`task migrate:rollback` with `DATABASE_URL` pointing to the database. This uses
-embedded down-migrations; River's schema is managed separately. Starting the
-application again reapplies pending application migrations.
+To roll back the last application migration group, stop all application
+instances and keep PostgreSQL running. Run `melotrove migrate rollback` with
+`DATABASE_URL` pointing to the intended database. From a source checkout,
+`task migrate:rollback` runs the same command with the normal server build
+requirements. In the released Compose image, run
+the commands below from the repository root, using the same Compose project
+as the deployment. Use an image that supports `migrate rollback` and contains
+the down-migrations for the installed schema.
+
+```sh
+docker compose -f deploy/compose/docker-compose.yml stop app
+docker compose -f deploy/compose/docker-compose.yml run --rm --no-deps app migrate rollback
+```
+
+Rollback uses embedded down-migrations and does not start HTTP or background
+workers. River's schema is managed separately. Starting the application again
+reapplies pending application migrations.
 
 ## Generated files
 

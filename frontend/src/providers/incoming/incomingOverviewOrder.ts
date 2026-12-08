@@ -4,7 +4,7 @@ import type {
   IncomingLocationResponse,
 } from "../../api/generated/client.schemas";
 
-export type IncomingOverviewOrder = {
+type IncomingOverviewOrder = {
   groups: IncomingGroupResponse[];
   folderPaths: ReadonlyMap<string, readonly string[]>;
 };

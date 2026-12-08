@@ -6,9 +6,9 @@ import {
   matchingBoardClasses,
 } from "./matchingBoardStyles";
 
-export const MATCHING_FILE_DRAG_TYPE = "application/x-melotrove-matching-file";
+const MATCHING_FILE_DRAG_TYPE = "application/x-melotrove-matching-file";
 
-export function decodeMatchingFilePayload(
+function decodeMatchingFilePayload(
   value: string,
   groupId: string,
 ): string | null {

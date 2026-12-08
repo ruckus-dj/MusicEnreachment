@@ -58,7 +58,7 @@ describe("libraryPositionSourceFacts", () => {
     ).toEqual({
       sourceCount: 4,
       availableSourceCount: 1,
-      properties: "24 bit · 48 kHz",
+      audio: { bitsPerSample: 24, sampleRateHz: 48000, bitRate: undefined },
     });
   });
 
@@ -73,7 +73,7 @@ describe("libraryPositionSourceFacts", () => {
         track({ sourceId: "selected", sourceIds: ["other", "selected"] }),
         files,
       ),
-    ).toMatchObject({ properties: "16 bit · 44.1 kHz" });
+    ).toMatchObject({ audio: { bitsPerSample: 16, sampleRateHz: 44100 } });
   });
 
   it("uses the host availability set instead of fixture locations", () => {
@@ -114,7 +114,7 @@ describe("libraryPositionSourceFacts", () => {
     expect(facts).toEqual({
       sourceCount: 0,
       availableSourceCount: 0,
-      properties: "—",
+      audio: null,
     });
   });
 });

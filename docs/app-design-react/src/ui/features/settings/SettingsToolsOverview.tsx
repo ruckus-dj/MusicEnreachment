@@ -38,14 +38,14 @@ const codeClass = "font-mono text-xs/[1.5] wrap-anywhere";
 const alertClass =
   "m-0 wrap-anywhere rounded-lg border border-[color-mix(in_srgb,var(--error)_25%,transparent)] bg-[var(--error-soft)] px-3.5 py-2.5 text-sm text-[var(--error)]";
 
-export type SettingsToolsRootHeaderProps = {
+type SettingsToolsRootHeaderProps = {
   locale: "en" | "ru";
   /** Persisted tools root; never the pending move candidate. */
   savedDirectory: string;
   operationsHref?: string;
 };
 
-export type SettingsToolsCatalogSummaryProps = {
+type SettingsToolsCatalogSummaryProps = {
   locale: "en" | "ru";
   /** Omit for a heading-only summary; no demo refresh/status is implied. */
   refresh?: {

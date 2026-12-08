@@ -1,18 +1,10 @@
-import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { isValidMusicBrainzBaseURL } from "../settings/providerValidation";
+import { isValidMusicBrainzConfiguration } from "../settings/providerValidation";
 import {
-  DemoMusicBrainzBaseURLProvider,
   demoMusicBrainzBaseURL,
   demoMusicBrainzEntityId,
   musicBrainzEntityHref,
-  normalizeMusicBrainzBaseURL,
-  useDemoMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
-
-function Probe() {
-  return <output>{useDemoMusicBrainzBaseURL()}</output>;
-}
 
 describe("MusicBrainz demo links", () => {
   it("uses the public service for the empty Setup default", () => {
@@ -53,19 +45,18 @@ describe("MusicBrainz demo links", () => {
   });
 
   it("rejects API suffixes and keeps path prefixes", () => {
-    expect(
-      normalizeMusicBrainzBaseURL("https://mb.example.test/ws/2/"),
-    ).toBeUndefined();
-    expect(
-      normalizeMusicBrainzBaseURL("https://mb.example.test/music/ws/2"),
-    ).toBeUndefined();
-    expect(normalizeMusicBrainzBaseURL("http://mb.example.test/music/")).toBe(
+    const selfHosted = (musicBrainzURL: string) =>
+      demoMusicBrainzBaseURL({
+        musicBrainzMode: "self-hosted",
+        musicBrainzURL,
+      });
+    expect(selfHosted("https://mb.example.test/ws/2/")).toBe("");
+    expect(selfHosted("https://mb.example.test/music/ws/2")).toBe("");
+    expect(selfHosted("http://mb.example.test/music/")).toBe(
       "http://mb.example.test/music",
     );
-    expect(normalizeMusicBrainzBaseURL("ftp://mb.example.test")).toBe(
-      undefined,
-    );
-    expect(normalizeMusicBrainzBaseURL("not a URL")).toBeUndefined();
+    expect(selfHosted("ftp://mb.example.test")).toBe("");
+    expect(selfHosted("not a URL")).toBe("");
   });
 
   it("builds object pages for every supported entity kind", () => {
@@ -131,26 +122,11 @@ describe("MusicBrainz demo links", () => {
   });
 
   it("keeps the website base out of the /ws/2 API path in settings", () => {
-    expect(isValidMusicBrainzBaseURL("https://mb.example.test")).toBe(true);
-    expect(isValidMusicBrainzBaseURL("https://mb.example.test/music")).toBe(
-      true,
-    );
-    expect(isValidMusicBrainzBaseURL("https://mb.example.test/ws/2")).toBe(
-      false,
-    );
-    expect(
-      isValidMusicBrainzBaseURL("https://mb.example.test/music/ws/2/"),
-    ).toBe(false);
-  });
-
-  it("provides the bound base to adapters", () => {
-    render(
-      <DemoMusicBrainzBaseURLProvider value="https://mb.example.test/music">
-        <Probe />
-      </DemoMusicBrainzBaseURLProvider>,
-    );
-    expect(
-      screen.getByText("https://mb.example.test/music"),
-    ).toBeInTheDocument();
+    const valid = (url: string) =>
+      isValidMusicBrainzConfiguration({ mode: "self-hosted", url });
+    expect(valid("https://mb.example.test")).toBe(true);
+    expect(valid("https://mb.example.test/music")).toBe(true);
+    expect(valid("https://mb.example.test/ws/2")).toBe(false);
+    expect(valid("https://mb.example.test/music/ws/2/")).toBe(false);
   });
 });

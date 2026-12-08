@@ -1,4 +1,5 @@
-import { type ReactNode, useId, useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
+import { AppButton } from "../../components/AppButton";
 import { MatchingDropZone, MatchingFileDragHandle } from "./MatchingDnD";
 import { MatchingSourcePathLabel } from "./MatchingSourcePathLabel";
 import { MatchingSourceSortSelect } from "./MatchingSourceSortSelect";
@@ -17,22 +18,17 @@ import {
 	type SourceFileSort,
 	sourceOrderKey,
 } from "./sourceFileOrder";
+import {
+	TrackTagOverrides,
+	type TrackTagOverridesProps,
+} from "./TrackTagOverrides";
 import type {
 	MatchingWorkspaceAutomaticAssignments,
 	MatchingWorkspaceLocale,
-	MatchingWorkspacePositionContext,
 	MatchingWorkspaceRelease,
-	MatchingWorkspaceSavedReference,
 	MatchingWorkspaceSavedScores,
 	MatchingWorkspaceSource,
 } from "./types";
-
-export type MatchingBoardAutomaticAssignments =
-	MatchingWorkspaceAutomaticAssignments;
-export type MatchingBoardSavedScores = MatchingWorkspaceSavedScores;
-export type MatchingBoardSource = MatchingWorkspaceSource;
-export type MatchingBoardSavedReference = MatchingWorkspaceSavedReference;
-export type MatchingBoardPositionContext = MatchingWorkspacePositionContext;
 
 export type MatchingBoardProps = {
 	groupId: string;
@@ -74,9 +70,14 @@ export type MatchingBoardProps = {
 	 * without the two handlers racing each other.
 	 */
 	onInspectPair?: (memberId: string, trackId: string) => void;
-	/** Per-position contextual content, for example a collapsed tag-override editor. */
-	renderPositionMeta?: (context: MatchingWorkspacePositionContext) => ReactNode;
-	renderSourceDetails?: (source: MatchingWorkspaceSource) => ReactNode;
+	positionTagOverrides?: Readonly<
+		Record<string, Omit<TrackTagOverridesProps, "locale">>
+	>;
+	recordingSearch?: {
+		label: string;
+		trackIds: readonly string[];
+		onOpen: (trackId: string) => void;
+	} | null;
 	className?: string;
 };
 
@@ -111,8 +112,8 @@ export function MatchingBoard({
 	onInspectPosition,
 	onInspectSource,
 	onInspectPair,
-	renderPositionMeta,
-	renderSourceDetails,
+	positionTagOverrides,
+	recordingSearch,
 	className,
 }: MatchingBoardProps) {
 	const copy = matchingBoardMessages[locale];
@@ -476,15 +477,23 @@ export function MatchingBoard({
 											</span>
 										) : null}
 									</div>
-									{renderPositionMeta?.({
-										position,
-										assigned: occupants.map(sourceFor),
-										saved: automaticMembers.map((memberId) => ({
-											memberId,
-											trackId: position.track_id,
-											confidence: scoreFor(memberId, position.track_id),
-										})),
-									})}
+									{positionTagOverrides?.[position.track_id] ? (
+										<TrackTagOverrides
+											{...positionTagOverrides[position.track_id]}
+											locale={locale}
+										/>
+									) : null}
+									{recordingSearch?.trackIds.includes(position.track_id) ? (
+										<div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
+											<AppButton
+												onPress={() =>
+													recordingSearch.onOpen(position.track_id)
+												}
+											>
+												{recordingSearch.label}
+											</AppButton>
+										</div>
+									) : null}
 								</MatchingDropZone>
 							</li>
 						);
@@ -560,7 +569,6 @@ export function MatchingBoard({
 										label={copy.dragFile(source.label)}
 									/>
 								</div>
-								{renderSourceDetails?.(source)}
 							</li>
 						);
 					})}

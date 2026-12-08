@@ -32,7 +32,7 @@ const settingsFocusSelectors = {
 
 export type SettingsFocusField = keyof typeof settingsFocusSelectors;
 
-export type SettingsFocusTarget = SettingsFocusField | HTMLElement | null;
+type SettingsFocusTarget = SettingsFocusField | HTMLElement | null;
 
 export function resolveSettingsFocusTarget(
   target: SettingsFocusTarget,

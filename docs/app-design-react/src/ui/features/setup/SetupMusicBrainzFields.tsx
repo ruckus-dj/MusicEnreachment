@@ -14,7 +14,7 @@ export type SetupMusicBrainzMode = "" | "public" | "self-hosted";
 
 export type SetupMusicBrainzVerification = "untested" | "changed" | "verified";
 
-export interface SetupMusicBrainzFieldsProps {
+interface SetupMusicBrainzFieldsProps {
   locale: SetupMusicBrainzLocale;
   mode: SetupMusicBrainzMode;
   /** Raw draft text; the parent owns persistence and verification. */

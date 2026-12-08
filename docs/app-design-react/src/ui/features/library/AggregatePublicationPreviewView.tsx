@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { operationStateLabel } from "../operations/operationsRowPresentation";
 import { firstPublicationPreviewMessages } from "./firstPublicationPreviewMessages";
 import {
   type PublicationPreviewDetailsState,
@@ -43,6 +44,7 @@ export type AggregatePositionStatus =
   | { kind: "loading" }
   | { kind: "queued" }
   | { kind: "operation"; label: string }
+  | { kind: "operation"; state: string }
   | { kind: "label"; label: string }
   | { kind: "not-prepared" };
 
@@ -63,6 +65,7 @@ export interface AggregatePositionView {
   label: string;
   status: AggregatePositionStatus;
   diagnostic?: AggregatePositionDiagnostic;
+  inclusionLocked?: boolean;
 }
 
 /**
@@ -105,13 +108,11 @@ export interface AggregatePublicationPreviewViewProps {
   counts?: Readonly<Record<AggregateDisposition, number>>;
   positions: readonly AggregatePositionView[];
   included?: ReadonlySet<string>;
-  /** Requested selection; falls back to the first position like the host. */
-  selectedPositionId: string;
   /** False when no included position has a controller or while preparing. */
   canPrepare?: boolean;
   canConfirm?: boolean;
   preparing?: boolean;
-  inspector: AggregateInspectorPresentation;
+  inspectPosition: (positionId: string) => AggregateInspectorPresentation;
   /** Keep position details inside an enclosing dialog instead of nesting modals. */
   inlineInspector?: boolean;
   /** The enclosing dialog supplies its own title. */
@@ -123,10 +124,15 @@ export interface AggregatePublicationPreviewViewProps {
   /** Omit to hide the CURRENT republish mode selector. */
   onModeChange?: (mode: AggregatePublicationMode) => void;
   onToggleInclude?: (positionId: string) => void;
-  onSelectPosition: (positionId: string) => void;
   onPrepare?: () => void;
   onConfirm?: () => void;
 }
+
+/** An enclosing portable workspace may retain inspection across view mounts. */
+type RetainedInspection = {
+  positionId: string;
+  onSelect: (positionId: string) => void;
+};
 
 const copy = {
   en: {
@@ -228,8 +234,11 @@ function statusLabel(
   if (status.kind === "loading") return text.loading;
   if (status.kind === "queued")
     return firstPublicationPreviewMessages[locale].queued;
-  if (status.kind === "operation" || status.kind === "label")
-    return status.label;
+  if (status.kind === "operation")
+    return "state" in status
+      ? operationStateLabel(status.state, locale)
+      : status.label;
+  if (status.kind === "label") return status.label;
   if (status.kind === "not-prepared") return text.notPrepared;
   return text.dispositions[status.disposition];
 }
@@ -255,11 +264,11 @@ export function AggregatePublicationPreviewView({
   counts,
   positions,
   included,
-  selectedPositionId,
   canPrepare,
   canConfirm,
   preparing,
-  inspector,
+  inspectPosition,
+  inspection,
   inlineInspector = false,
   hideHeading = false,
   title,
@@ -268,19 +277,19 @@ export function AggregatePublicationPreviewView({
   confirmLabel,
   onModeChange,
   onToggleInclude,
-  onSelectPosition,
   onPrepare,
   onConfirm,
-}: AggregatePublicationPreviewViewProps) {
+}: AggregatePublicationPreviewViewProps & { inspection?: RetainedInspection }) {
   const text = copy[locale];
   const modeName = useId();
   const fileChoiceName = useId();
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
+  const [localPositionId, setLocalPositionId] = useState("");
   const mobileDialog = useRef<HTMLDialogElement>(null);
   const inlineInspectorHeading = useRef<HTMLHeadingElement>(null);
+  const positionId = inspection?.positionId ?? localPositionId;
   const selectedPosition =
-    positions.find((position) => position.id === selectedPositionId) ??
-    positions[0];
+    positions.find((position) => position.id === positionId) ?? positions[0];
 
   useEffect(() => {
     if (
@@ -294,7 +303,8 @@ export function AggregatePublicationPreviewView({
   }, [mobileInspectorOpen]);
 
   function selectPosition(positionId: string) {
-    onSelectPosition(positionId);
+    if (inspection) inspection.onSelect(positionId);
+    else setLocalPositionId(positionId);
     if (inlineInspector) {
       const inspectorBelowList = window.matchMedia
         ? window.matchMedia("(max-width: 767px)").matches
@@ -322,6 +332,9 @@ export function AggregatePublicationPreviewView({
     action();
   }
 
+  const inspector = selectedPosition
+    ? inspectPosition(selectedPosition.id)
+    : ({ kind: "empty" } as const);
   const fileChoice =
     inspector.kind === "publication" ? inspector.fileChoice : undefined;
   const inspectorContent =
@@ -480,6 +493,7 @@ export function AggregatePublicationPreviewView({
                           <input
                             type="checkbox"
                             checked={isIncluded}
+                            disabled={position.inclusionLocked}
                             aria-label={`${text.include}: ${position.label}`}
                             onChange={() => onToggleInclude(position.id)}
                           />

@@ -98,8 +98,6 @@ const messages = {
     sourceTags: "Source tags",
     noSourceTags: "No source tags are present.",
     rawFfprobe: "Raw ffprobe JSON",
-    inspectorNotFound:
-      "File or source not found; the record may have been deleted.",
     bitsPerSecond: "bps",
     bitsUnit: "bits",
     hertzUnit: "Hz",
@@ -201,7 +199,6 @@ const messages = {
     sourceTags: "Исходные теги",
     noSourceTags: "Исходные теги отсутствуют.",
     rawFfprobe: "Исходный JSON ffprobe",
-    inspectorNotFound: "Файл или каталог не найден: возможно, запись удалили.",
     bitsPerSecond: "бит/с",
     bitsUnit: "бит",
     hertzUnit: "Гц",
@@ -218,9 +215,4 @@ export function sourceInspectorMessage(
   return messages[locale][key].replace(/\{([^}]+)\}/g, (_, name: string) =>
     String(values[name] ?? `{${name}}`),
   );
-}
-
-/** Safe localized notice for a missing file/source; carries no server detail. */
-export function sourceInspectorNotFound(locale: "en" | "ru") {
-  return sourceInspectorMessage(locale, "inspectorNotFound");
 }

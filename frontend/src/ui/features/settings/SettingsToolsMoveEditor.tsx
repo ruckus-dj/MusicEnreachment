@@ -27,7 +27,7 @@ export function settingsToolsMoveTitle(locale: keyof typeof messages) {
   return messages[locale].title;
 }
 
-export type SettingsToolsMoveEditorProps = {
+type SettingsToolsMoveEditorProps = {
   locale: "en" | "ru";
   destination: {
     value: string;

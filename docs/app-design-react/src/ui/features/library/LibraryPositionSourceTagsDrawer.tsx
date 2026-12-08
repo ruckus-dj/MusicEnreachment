@@ -1,23 +1,33 @@
-import {
-  type ReactNode,
-  type RefObject,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from "react";
+import { type RefObject, useEffect, useId, useRef, useState } from "react";
 import { type Key, Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/locale";
+import {
+  LibraryPositionTagEvidencePanel,
+  type LibraryPositionTagEvidenceSource,
+} from "./LibraryPositionTagEvidenceView";
 import type { LibraryTagValues } from "./LibraryTagComparisonTable";
+import type { LibraryModelReader } from "./libraryModelSource";
 
-export type LibraryPositionSourceTagsSource = {
+type LibraryPositionSourceTagsSource = {
   id: string;
   label: string;
   summary?: string;
   tags?: LibraryTagValues;
 };
+
+export type LibraryPositionSourceInspectionModel = {
+  /** A host read can supply tags beyond the source row's saved snapshot. */
+  tags?: LibraryTagValues;
+  comparison?: LibraryPositionTagEvidenceSource;
+};
+
+/** Read the exact inspected source only while its drawer is mounted. */
+export type LibraryPositionSourceInspection = LibraryModelReader<
+  LibraryPositionSourceInspectionModel,
+  [sourceId: string]
+>;
 
 const copy = {
   en: {
@@ -68,13 +78,56 @@ function sourceTagEntries(tags: LibraryTagValues | undefined) {
   );
 }
 
+type DrawerFrame = Omit<
+  Parameters<typeof LibraryPositionSourceTagsDrawer>[0],
+  "comparison" | "source"
+>;
+
+function InspectedSourceDrawer({
+  useModel,
+  source,
+  ...frame
+}: DrawerFrame & { source: LibraryPositionSourceTagsSource } & Pick<
+    LibraryPositionSourceInspection,
+    "useModel"
+  >) {
+  const model = useModel(source.id);
+  return (
+    <LibraryPositionSourceTagsDrawer
+      {...frame}
+      source={
+        model?.tags === undefined ? source : { ...source, tags: model.tags }
+      }
+      comparison={model?.comparison}
+    />
+  );
+}
+
+export function LibraryPositionSourceTagsOutlet({
+  inspection,
+  source,
+  ...frame
+}: DrawerFrame & {
+  inspection: LibraryPositionSourceInspection;
+  source?: LibraryPositionSourceTagsSource;
+}) {
+  return source ? (
+    <InspectedSourceDrawer
+      {...frame}
+      key={JSON.stringify([inspection.key, source.id])}
+      useModel={inspection.useModel}
+      source={source}
+    />
+  ) : (
+    <LibraryPositionSourceTagsDrawer {...frame} />
+  );
+}
+
 /**
  * Right-hand source tag inspector. It stays inside the position tree instead of
- * a portal, so leaving the tab or route unmounts it with the screen. The host
- * owns the open state and supplies the comparison actor for the exact source;
- * this view only keeps the file snapshot and the access mechanics.
+ * a portal, so leaving the tab or route unmounts it with the screen.
  */
-export function LibraryPositionSourceTagsDrawer({
+function LibraryPositionSourceTagsDrawer({
   locale,
   source,
   currentReported,
@@ -86,7 +139,7 @@ export function LibraryPositionSourceTagsDrawer({
   source?: LibraryPositionSourceTagsSource;
   /** The comparison mode exists only for a reported CURRENT snapshot. */
   currentReported: boolean;
-  comparison?: ReactNode;
+  comparison?: LibraryPositionTagEvidenceSource;
   onClose: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
 }) {
@@ -232,9 +285,13 @@ export function LibraryPositionSourceTagsDrawer({
               <p className="m-0 text-sm">{text.noTags}</p>
             )}
           </TabPanel>
-          {canCompare && (
+          {canCompare && comparison && (
             <TabPanel id="compare" className={tabPanelClass}>
-              {comparison}
+              <LibraryPositionTagEvidencePanel
+                key={comparison.key}
+                locale={locale}
+                useModel={comparison.useModel}
+              />
             </TabPanel>
           )}
         </Tabs>

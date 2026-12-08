@@ -18,11 +18,11 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
-	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/jobfixture"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func testInstallationRelativePath(goos, packageKind, release string) string {
@@ -59,7 +59,7 @@ func TestToolTransitionHTTPResponsesPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	client, listenerPool, err := jobs.StartWithWorkers(ctx, databaseURL, database.DB, func(workers *river.Workers) {
+	client, listenerPool, err := jobfixture.StartWithWorkers(ctx, databaseURL, database.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, &transitionBlockingWorker{})
 	})
 	if err != nil {

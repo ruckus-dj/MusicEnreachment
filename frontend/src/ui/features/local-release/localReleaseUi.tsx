@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { LocalReleaseCopy } from "./localReleaseMessages";
 
-export type SearchResult<T> =
+type SearchResult<T> =
 	| { kind: "idle" | "pending" | "error" }
 	| { kind: "ready"; hits: readonly T[] };
 
@@ -41,7 +41,7 @@ export function useLookup<T>() {
 	return { result, reset, search };
 }
 
-export const button =
+const button =
 	"react-aria-Button ui-button inline-flex min-h-9 pointer-coarse:min-h-10 cursor-pointer items-center justify-center gap-2 rounded-[var(--control-radius)] border px-3 py-1.5 text-sm font-medium no-underline motion-safe:transition-[background-color,border-color,color] motion-safe:duration-150 motion-reduce:transition-none aria-disabled:cursor-not-allowed aria-disabled:bg-[var(--raised)] aria-disabled:text-[var(--muted)] disabled:cursor-not-allowed disabled:bg-[var(--raised)] disabled:text-[var(--muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)] focus-visible:outline-offset-2";
 export const panel =
 	"min-w-0 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 max-[600px]:p-4";

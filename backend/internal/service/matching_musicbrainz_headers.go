@@ -1,13 +1,8 @@
 package service
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 // musicBrainzMatchingReleaseHeader is the release entity shared by artist
@@ -57,92 +52,6 @@ func (release musicBrainzMatchingReleaseHeader) shortlistHeader() (MatchingRelea
 			ArtistCredit: caption.String(), ArtistCredits: credits, CatalogNumbers: catalogNumbers,
 		},
 		PositionCount: count,
-	}, nil
-}
-
-// matchingMusicBrainzSearchHeaders projects only the release headers present in
-// the immutable accepted search envelope. Multiple recording hits can mention
-// the same release. Keep the first occurrence in provider response order, as
-// the accepted response itself is the frozen evidence, not the mutable graph.
-func matchingMusicBrainzSearchHeaders(kind string, payload json.RawMessage) ([]MatchingReleaseHeader, error) {
-	var envelope struct {
-		Releases   []musicBrainzMatchingReleaseHeader `json:"releases"`
-		Recordings []struct {
-			Releases []musicBrainzMatchingReleaseHeader `json:"releases"`
-		} `json:"recordings"`
-	}
-	if err := json.Unmarshal(payload, &envelope); err != nil {
-		return nil, fmt.Errorf("decode MusicBrainz search headers: %w", err)
-	}
-	releases := envelope.Releases
-	switch kind {
-	case "provider_release_search":
-		if releases == nil {
-			return nil, fmt.Errorf("release search is missing its release list")
-		}
-	case "provider_recording_search":
-		if envelope.Recordings == nil {
-			return nil, fmt.Errorf("recording search is missing its recording list")
-		}
-		releases = nil
-		for _, hit := range envelope.Recordings {
-			releases = append(releases, hit.Releases...)
-		}
-	default:
-		return nil, fmt.Errorf("unsupported MusicBrainz search kind %q", kind)
-	}
-	headers := make([]MatchingReleaseHeader, 0, len(releases))
-	seen := make(map[string]bool)
-	for _, release := range releases {
-		header, err := release.shortlistHeader()
-		if err != nil {
-			return nil, err
-		}
-		if !seen[header.ID] {
-			seen[header.ID] = true
-			headers = append(headers, header)
-		}
-	}
-	return headers, nil
-}
-
-// MatchingSearchScopeFromAcceptedFallback adapts one frozen accepted fallback
-// search payload to the whole-layout consumer without changing the legacy
-// acquisition path. It validates the payload through both the accepted manifest
-// and the release header projection, requires them to describe exactly the same
-// release identities, and then ranks the complete header set against the frozen
-// group captures. The returned slices are independent of the inputs.
-func MatchingSearchScopeFromAcceptedFallback(
-	kind string, payload json.RawMessage, captures []persistence.IncomingGroupingCapture,
-) (persistence.MatchingAcceptedShortlist, error) {
-	manifestIDs, err := fallbackSearchReleaseKeys(kind, payload)
-	if err != nil {
-		return persistence.MatchingAcceptedShortlist{}, fmt.Errorf("validate accepted fallback search manifest: %w", err)
-	}
-	headers, err := matchingMusicBrainzSearchHeaders(kind, payload)
-	if err != nil {
-		return persistence.MatchingAcceptedShortlist{}, fmt.Errorf("project accepted fallback search headers: %w", err)
-	}
-	if err := validateMatchingSearchHeaderKeys(manifestIDs, headers); err != nil {
-		return persistence.MatchingAcceptedShortlist{}, err
-	}
-	members, err := MatchingLayoutRetrievalMembers(captures)
-	if err != nil {
-		return persistence.MatchingAcceptedShortlist{}, fmt.Errorf("project matching layout retrieval members: %w", err)
-	}
-	ranked, err := RankMatchingReleaseShortlist(members, headers)
-	if err != nil {
-		return persistence.MatchingAcceptedShortlist{}, fmt.Errorf("rank accepted fallback search shortlist: %w", err)
-	}
-	canonical, err := canonicalFallbackJSON(payload)
-	if err != nil {
-		return persistence.MatchingAcceptedShortlist{}, fmt.Errorf("canonicalize accepted fallback search: %w", err)
-	}
-	sum := sha256.Sum256(canonical)
-	return persistence.MatchingAcceptedShortlist{
-		ReleaseIDs:          manifestIDs,
-		RankedReleaseIDs:    ranked,
-		SearchReceiptDigest: hex.EncodeToString(sum[:]),
 	}, nil
 }
 

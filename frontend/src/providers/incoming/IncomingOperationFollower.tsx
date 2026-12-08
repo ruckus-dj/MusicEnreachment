@@ -17,7 +17,7 @@ export function errorAfterSnapshotRead(
   return error;
 }
 
-export function IncomingOperationFollower({
+export function useIncomingOperationFollower({
   operationId,
   onSnapshot,
   onSnapshotRead,
@@ -59,5 +59,4 @@ export function IncomingOperationFollower({
       delete refreshers.current[operationId];
     };
   }, [enabled, operationId, refresh, refreshers]);
-  return null;
 }

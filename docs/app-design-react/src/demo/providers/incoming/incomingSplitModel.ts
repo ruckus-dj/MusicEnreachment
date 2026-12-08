@@ -8,7 +8,7 @@ import {
 } from "./incomingModel";
 
 /** Files that can be detached without making the source group unreadable. */
-export function splittableFileIds(
+function splittableFileIds(
   group: IncomingGroup,
   files: IncomingFiles,
 ): string[] {

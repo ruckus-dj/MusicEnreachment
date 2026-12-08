@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactElement } from "react";
+import type { ComponentProps } from "react";
 import { useEffect, useRef, useState } from "react";
 import {
   Disclosure,
@@ -11,6 +11,11 @@ import { AppButton } from "../../components/AppButton";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
 import { ArtistEditionRowView } from "./ArtistEditionRowView";
+import {
+  ArtistMissingGroupChooserOutlet,
+  type ArtistMissingGroupChooserSource,
+} from "./ArtistMissingGroupChooserView";
+import type { ArtistReleasePositionsSource } from "./ArtistReleasePositionsView";
 import { type CatalogueMessage, catalogueMessage } from "./catalogueMessages";
 import { catalogueStyles } from "./catalogueStyles";
 import {
@@ -19,19 +24,30 @@ import {
 } from "./EntityRematchView";
 import { LibraryArtistHeadingView } from "./LibraryArtistHeadingView";
 import type { LibraryArtistPhoto } from "./LibraryArtistPhoto";
-import type { LibraryArtistReleaseTrackRow } from "./LibraryArtistReleaseTracksView";
 import {
   LibraryCatalogQueryControls,
   libraryActiveFilterTags,
 } from "./LibraryCatalogControls";
 import type { LibraryStateFilter } from "./LibraryCatalogFilterView";
+import {
+  type LibraryDeletionControlModel,
+  LibraryDeletionControlOutlet,
+  type LibraryReleaseDeletionSource,
+} from "./LibraryDeletionControlOutlet";
+import { LibraryDeletionControlView } from "./LibraryDeletionControlView";
 import { LibraryPaginationControls } from "./LibraryPaginationView";
 import type {
   LibraryAvailabilityFilter,
   LibraryPublicationFilter,
 } from "./libraryDetailRoute";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
+import {
+  ArtistMetadataCardOutlet,
+  type ArtistMetadataCardSource,
+} from "./metadata/ArtistMetadataCardLoaderView";
+import type { ReleaseMetadataEditorSource } from "./metadata/ReleaseMetadataEditorOutlet";
 import { TrackProviderRefreshView } from "./TrackScreenView";
+import type { useLibraryArtistRouteState } from "./useLibraryArtistRouteState";
 
 export type ArtistHeadingModel = {
   name: string;
@@ -58,12 +74,12 @@ export type ArtistHeadingModel = {
   };
 };
 
-/**
- * Artist-level deletion control. A workflow actor (the deletion dialog) is
- * mounted through a typed slot; the inert button fallback stays local markup.
- */
+/** Deletion accepts a ready workflow or mounts its reader in the details panel. */
 export type ArtistDeletionAction =
-  | { kind: "actor"; node: ReactElement }
+  | {
+      kind: "dialog";
+      control: LibraryDeletionControlModel | LibraryReleaseDeletionSource;
+    }
   | { kind: "button"; isDisabled: boolean; onPress?: () => void };
 
 type ReleaseSelection = {
@@ -102,15 +118,9 @@ export type ArtistEditionModel = {
   metadataChangedCount: number;
   selection?: ReleaseSelection;
   trackSelection?: ReleaseSelection;
-  tracks?: readonly LibraryArtistReleaseTrackRow[];
-  /** Narrow lazy actor that owns loading the edition positions. */
-  positions?: ReactElement;
-  /** Independent metadata editor actor, keyed by the host. */
-  editor?: ReactElement;
-  /** Optional publication workflow actor for this edition. */
-  publication?: ReactElement;
-  /** Optional album deletion dialog actor for this edition. */
-  deletion?: ReactElement;
+  /** Direct data or a reader mounted only while this edition is expanded. */
+  positions?: ArtistReleasePositionsSource;
+  editor?: ReleaseMetadataEditorSource;
 };
 
 export type ArtistMissingGroupCredit = {
@@ -127,8 +137,7 @@ export type ArtistMissingGroupModel = {
   providerKey?: string;
   providerHref?: string;
   artistCredits?: readonly ArtistMissingGroupCredit[];
-  /** Independent edition chooser actor for this absent group. */
-  chooser: ReactElement;
+  chooser: ArtistMissingGroupChooserSource;
 };
 
 export type ArtistTagFocus = {
@@ -143,7 +152,7 @@ export type ArtistReleaseRowModel =
   | { kind: "missing-group"; group: ArtistMissingGroupModel };
 
 /** Separate release transport states; the heading stays visible while loading. */
-export type ArtistReleasesModel =
+type ArtistReleasesModel =
   | { state: "loading"; message: string }
   | {
       state: "error";
@@ -164,7 +173,7 @@ export type ArtistReleasesModel =
     };
 
 /** Artist transport states shown before a heading is available. */
-export type ArtistStatusModel =
+type ArtistStatusModel =
   | { state: "loading"; message: string }
   | {
       state: "error";
@@ -177,8 +186,7 @@ export type ArtistScreenViewContent = {
   deletion: ArtistDeletionAction;
   providerIssue?: string;
   entityRematch?: EntityRematchModel;
-  /** Independent artist metadata editor actor, keyed by the host. */
-  metadataCard: ReactElement;
+  metadata: ArtistMetadataCardSource;
   query: string;
   filter: LibraryStateFilter;
   onQueryChange: (value: string) => void;
@@ -198,7 +206,7 @@ export type ArtistScreenViewContent = {
   tagFocus?: ArtistTagFocus;
 };
 
-export type ArtistScreenViewProps =
+type ArtistScreenViewProps =
   | {
       locale: Locale;
       libraryHref: string;
@@ -211,6 +219,115 @@ export type ArtistScreenViewProps =
       libraryHref: string;
       heading: ArtistHeadingModel;
     } & ArtistScreenViewContent);
+
+type ArtistLoadState =
+  | { state: "loading" }
+  | { state: "error"; message: string; onRetry: () => void };
+
+/** Data and service actions returned by the host, without screen controls. */
+export type LibraryArtistPageData = { outcome?: "artist-deleted" } & (
+  | { locale: Locale; heading: null; status?: ArtistLoadState }
+  | ({
+      locale: Locale;
+      heading: ArtistHeadingModel;
+      releases:
+        | ArtistLoadState
+        | {
+            state: "ready";
+            rows: readonly ArtistReleaseRowModel[];
+            total?: number;
+          };
+    } & Pick<
+      ArtistScreenViewContent,
+      | "deletion"
+      | "providerIssue"
+      | "entityRematch"
+      | "metadata"
+      | "expandedReleaseId"
+      | "tagFocus"
+    >)
+);
+
+/** Binds route controls and localizes the release list's transport states. */
+export function buildLibraryArtistScreenViewProps(
+  page: LibraryArtistPageData,
+  routeState: ReturnType<typeof useLibraryArtistRouteState>,
+): ArtistScreenViewProps {
+  const { request, libraryHref, pageHref, controls } = routeState;
+  const { locale } = page;
+  if (!page.heading) {
+    const { status } = page;
+    return {
+      locale,
+      libraryHref,
+      heading: null,
+      status:
+        status?.state === "loading"
+          ? { ...status, message: catalogueMessage(locale, "loadingArtist") }
+          : status && {
+              ...status,
+              retryLabel: catalogueMessage(locale, "retry"),
+            },
+    };
+  }
+
+  const { releases } = page;
+  const { offset, limit, query, publication, availability } = request;
+  let releaseState: ArtistReleasesModel;
+  if (releases.state === "loading") {
+    releaseState = {
+      state: "loading",
+      message: catalogueMessage(locale, "loadingReleases"),
+    };
+  } else if (releases.state === "error") {
+    releaseState = {
+      ...releases,
+      retryLabel: catalogueMessage(locale, "retry"),
+    };
+  } else {
+    const { rows, total } = releases;
+    const of = catalogueMessage(locale, "of");
+    const pagination =
+      total !== undefined && (offset > 0 || total > limit)
+        ? {
+            label: catalogueMessage(locale, "releasePages"),
+            status: rows.length
+              ? `${offset + 1}–${Math.min(offset + limit, total)} ${of} ${total}`
+              : `0 ${of} ${total}`,
+            previous: {
+              label: catalogueMessage(locale, "previous"),
+              disabled: offset === 0,
+              href: pageHref(Math.max(0, offset - limit)),
+            },
+            next: {
+              label: catalogueMessage(locale, "next"),
+              disabled: offset + limit >= total,
+              href: pageHref(offset + limit),
+            },
+          }
+        : null;
+    releaseState = rows.length
+      ? { state: "ready", rows, pagination }
+      : {
+          state: "empty",
+          title: catalogueMessage(locale, "noReleasesFound"),
+          description: catalogueMessage(
+            locale,
+            query || publication !== "all" || availability !== "all"
+              ? "changeFilters"
+              : "artistHasNoReleases",
+          ),
+          pagination,
+        };
+  }
+  return {
+    ...page,
+    ...controls,
+    libraryHref,
+    editionsKey: request.artistId,
+    releases: releaseState,
+  };
+}
 
 const statePanelClass =
   "grid justify-items-start gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 text-sm [&>h2]:m-0 [&>h2]:text-base [&>h2]:font-semibold [&>p]:m-0 [&>p]:text-[var(--muted)]";
@@ -262,11 +379,9 @@ function MissingGroupCredits({
 /**
  * Copy-ready artist screen composition.
  *
- * The provider owns fixture lookups, metadata and selection state, edition
- * derivation and all callbacks. This module only renders prepared models; the
- * stateful editors, lazy positions and workflow dialogs cross the boundary as
- * typed element slots, so the view does not depend on catalog entities,
- * fixtures or demo execution code.
+ * The host owns reads, writes and selection. Prepared models mount fixed
+ * metadata, edition and deletion views; lazy live workflows can still bind
+ * their own narrow actors.
  */
 export function ArtistScreenView(props: ArtistScreenViewProps) {
   const { locale, libraryHref } = props;
@@ -326,7 +441,6 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
     deletion,
     providerIssue,
     entityRematch,
-    metadataCard,
     query,
     filter,
     onQueryChange,
@@ -395,11 +509,28 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
             tabIndex={tagFocusRef ? -1 : undefined}
             className="grid min-w-0 gap-3"
           >
-            {metadataCard}
+            <ArtistMetadataCardOutlet
+              key={editionsKey}
+              source={props.metadata}
+              locale={locale}
+            />
           </div>
           <div className={detailsDangerClass}>
-            {deletion.kind === "actor" ? (
-              deletion.node
+            {deletion.kind === "dialog" ? (
+              "useModel" in deletion.control ||
+              "prepare" in deletion.control ? (
+                <LibraryDeletionControlOutlet
+                  locale={locale}
+                  kind="artist"
+                  source={deletion.control}
+                />
+              ) : (
+                <LibraryDeletionControlView
+                  locale={locale}
+                  kind="artist"
+                  {...deletion.control}
+                />
+              )
             ) : (
               <AppButton
                 className="border-[color-mix(in_srgb,var(--error)_45%,var(--control))]! bg-transparent! text-[var(--error)]!"
@@ -520,7 +651,11 @@ export function ArtistScreenView(props: ArtistScreenViewProps) {
                           {m("musicBrainzId")}: {row.group.providerKey}
                         </span>
                       ) : null}
-                      {row.group.chooser}
+                      <ArtistMissingGroupChooserOutlet
+                        source={row.group.chooser}
+                        locale={locale}
+                        groupTitle={row.group.title}
+                      />
                     </article>
                   </div>
                 ),

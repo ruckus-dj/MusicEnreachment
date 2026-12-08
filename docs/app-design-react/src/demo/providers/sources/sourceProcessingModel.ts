@@ -1,7 +1,7 @@
 import type { SourceFiles } from "../library/catalogData";
 import type { SourceMessageKey } from "./sourceInventoryMessages";
 
-export type DemoStepStatus = "queued" | "running" | "succeeded" | "failed";
+type DemoStepStatus = "queued" | "running" | "succeeded" | "failed";
 
 export interface SourceProcessingStep {
   id: "audio_inspection" | "fingerprint";
@@ -36,13 +36,6 @@ export interface RetainedSourceCopy {
 export interface SourceProcessingState {
   files: SourceProcessingFile[];
   copies: RetainedSourceCopy[];
-}
-
-export interface OriginalCleanupEvidence {
-  optedIn: boolean;
-  assignedSegments: { published: boolean }[];
-  activeConsumers: number;
-  activeHolds: number;
 }
 
 export const initialSourceProcessingState: SourceProcessingState = {
@@ -256,19 +249,6 @@ export function canRemoveSourceRoot(
   return !state.files.some(
     (file) =>
       file.rootId === rootId && ["queued", "running"].includes(file.status),
-  );
-}
-
-/** Original-file cleanup is opt-in and waits for every assigned segment and consumer. */
-export function canRemoveOriginalFile(
-  evidence: OriginalCleanupEvidence,
-): boolean {
-  return (
-    evidence.optedIn &&
-    evidence.assignedSegments.length > 0 &&
-    evidence.assignedSegments.every((segment) => segment.published) &&
-    evidence.activeConsumers === 0 &&
-    evidence.activeHolds === 0
   );
 }
 

@@ -1,9 +1,13 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { MatchingScreenHarness as MatchingRoute } from "../../../test/MatchingScreenHarness";
 import { IncomingWorkspaceView } from "../../../ui/features/incoming/IncomingWorkspaceView";
 import { I18nProvider, useI18n } from "../demoPreferences";
+import { useDemoIncomingWorkspaceData } from "../incoming/IncomingWorkspaceAnchor";
+import type { IncomingGroupsRoute } from "../incoming/incomingGroupsRoute";
 import {
+  assignFile,
   createIncomingState,
   type IncomingReleases,
   incomingFixtures,
@@ -13,16 +17,11 @@ import {
   createLocalProviderState,
   localProviderReleases,
 } from "../local-catalog/localProviderModel";
-import {
-  type MatchingScreenProps,
-  useMatchingScreenDemoProvider,
-} from "./useMatchingScreenDemoProvider";
 
-function MatchingRoute(props: MatchingScreenProps) {
-  return (
-    <IncomingWorkspaceView matching={useMatchingScreenDemoProvider(props)} />
-  );
-}
+const incomingGroupsListRoute: IncomingGroupsRoute = {
+  view: "list",
+  expandedGroupIds: [],
+};
 
 const originalScrollIntoView = Object.getOwnPropertyDescriptor(
   HTMLElement.prototype,
@@ -116,6 +115,49 @@ function LocaleSwitch() {
   );
 }
 
+it("mounts matching on first selection and keeps its search draft through list and creation routes", () => {
+  const state = createIncomingState();
+  const matchingRoute = {
+    view: "matching",
+    groupId: state.groupId,
+    releaseId: "p-japan",
+  } satisfies IncomingGroupsRoute;
+  function Workspace({ route }: { route: IncomingGroupsRoute }) {
+    const data = useDemoIncomingWorkspaceData({
+      list: { state },
+      creationData: {
+        locale: "en",
+        useCreationData: () => ({
+          kind: "loading",
+          message: "Loading creation",
+        }),
+      },
+    });
+    return <IncomingWorkspaceView {...data} route={route} />;
+  }
+  const workspace = (route: IncomingGroupsRoute) => <Workspace route={route} />;
+  const { container, rerender } = render(workspace(incomingGroupsListRoute));
+  expect(container.querySelector("[data-matching-screen]")).toBeNull();
+
+  rerender(workspace(matchingRoute));
+  const search = screen.getByRole("textbox", {
+    name: "Артист и название издания",
+  });
+  fireEvent.change(search, { target: { value: "Northern Lines" } });
+
+  rerender(workspace(incomingGroupsListRoute));
+  expect(search).toBeInTheDocument();
+  expect(search).not.toBeVisible();
+
+  rerender(workspace({ ...matchingRoute, creatingLocalRelease: true }));
+  expect(screen.getByText("Loading creation")).toBeVisible();
+  expect(search).not.toBeVisible();
+
+  rerender(workspace(matchingRoute));
+  expect(search).toBeVisible();
+  expect(search).toHaveValue("Northern Lines");
+});
+
 it("switches between Local and MusicBrainz search results without losing the draft", async () => {
   render(
     <MatchingHarness
@@ -190,6 +232,67 @@ it("routes a provider edition and writes assignments into that edition's draft",
     })[0],
   );
   expect(screen.getByText(/Назначено позиций: 1 из 11/)).toBeInTheDocument();
+});
+
+it("keeps edits local and never saves links that were not in the preview", () => {
+  const state = createIncomingState();
+  const onState = vi.fn();
+  const onReleases = vi.fn();
+  const workspace = (data: typeof state) => (
+    <MatchingRoute
+      state={data}
+      onState={onState}
+      releases={incomingFixtures.releases}
+      onReleases={onReleases}
+      releaseId="p-japan"
+    />
+  );
+  const { rerender } = render(workspace(state));
+  const positions = within(
+    screen.getByRole("region", { name: "Позиции · Northern Lines" }),
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Выбрать 01 - First Light.flac" }),
+  );
+  fireEvent.click(
+    positions.getAllByRole("button", {
+      name: /^Добавить 01 - First Light\.flac к позиции/,
+    })[0],
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначений" }),
+  );
+  expect(onState).not.toHaveBeenCalled();
+  expect(onReleases).not.toHaveBeenCalled();
+  expect(
+    state.groups.find(({ id }) => id === "north")?.drafts,
+  ).not.toHaveProperty("p-japan");
+
+  // An incoming read can add a base association with the same inventory
+  // revision. It was never shown to the operator and must not be committed.
+  const latest = structuredClone(state);
+  const group = latest.groups.find(({ id }) => id === "north");
+  const target = incomingFixtures.providerReleases.find(
+    ({ id }) => id === "p-japan",
+  );
+  if (!group || !target) throw new Error("Missing matching fixtures");
+  expect(
+    assignFile(
+      group,
+      target.tracks[1].id,
+      group.fileIds[1],
+      incomingFixtures.files,
+      incomingFixtures.releases,
+      incomingFixtures.providerReleases,
+      target,
+    ),
+  ).toBe(true);
+  rerender(workspace(latest));
+
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить связи" }));
+  expect(onState).toHaveBeenCalledOnce();
+  expect(onReleases).toHaveBeenCalledOnce();
+  expect(onState.mock.calls[0][0].receipts[0].positions).toHaveLength(1);
 });
 
 it("prefers an exact Local route and keeps its draft across a provider switch", () => {

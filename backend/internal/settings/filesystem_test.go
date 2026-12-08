@@ -146,15 +146,15 @@ func TestProbeFilesystemSemanticsReportsNoneWhenUnicodeNamesDiffer(t *testing.T)
 	}
 }
 
-func TestProbeWritableEmptyAcceptsEmptyAndRejectsExistingEntries(t *testing.T) {
+func TestProbeOutputDirectoryAcceptsEmptyAndRejectsExistingEntries(t *testing.T) {
 	empty := filepath.Join(t.TempDir(), "empty")
-	if err := settings.ProbeWritableEmpty(empty); err != nil {
+	if _, err := settings.ProbeOutputDirectory(empty, true); err != nil {
 		t.Fatalf("empty writable directory rejected: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(empty, "existing.mka"), []byte("publication"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := settings.ProbeWritableEmpty(empty); err == nil {
+	if _, err := settings.ProbeOutputDirectory(empty, true); err == nil {
 		t.Fatal("non-empty output directory accepted")
 	}
 }

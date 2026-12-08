@@ -13,7 +13,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/analysisstore"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -72,7 +73,7 @@ func newSourceAnalysisStartIntegration(t *testing.T, completeSetup bool) sourceA
 		t.Fatalf("store current analysis work: %v", err)
 	}
 	return sourceAnalysisStartIntegration{
-		starter:   service.NewSourceAnalysisOperations(persistence.NewSourceAnalysisStartStore(database), registry, registry, platform, client),
+		starter:   service.NewSourceAnalysisOperations(analysisstore.NewSourceAnalysisStartStore(database), registry, registry, platform, client),
 		inventory: inventory, setup: setup, registry: registry, database: database,
 		platform: platform, root: root, location: location, work: work,
 	}

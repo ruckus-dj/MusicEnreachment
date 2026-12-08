@@ -14,7 +14,7 @@ export type ActiveFilterTag = {
   label: string;
 };
 
-export type ActiveFilterTagsProps = {
+type ActiveFilterTagsProps = {
   locale: "en" | "ru";
   items: readonly ActiveFilterTag[];
   onRemove: (id: string) => void;

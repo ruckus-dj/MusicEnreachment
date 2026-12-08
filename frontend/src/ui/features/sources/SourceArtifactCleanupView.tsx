@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Dialog, Heading, Modal, ModalOverlay } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
+import { renderSourceError, type SourceError } from "./sourceError";
 
 export type SourceArtifactCleanupCandidate = {
   artifact_id: string;
@@ -9,6 +10,7 @@ export type SourceArtifactCleanupCandidate = {
 };
 
 export type SourceArtifactCleanupOperation = {
+  id: string;
   state: string;
   stage: string;
   safe_error?: string;
@@ -20,11 +22,15 @@ export type SourceArtifactCleanupResult = {
   safe_error?: string;
 };
 
+export type SourceArtifactCleanupAdmission =
+  | { kind: "accepted"; operationId: string }
+  | { kind: "stale" }
+  | { kind: "rejected"; error: SourceError };
+
 export type SourceArtifactCleanupViewProps = {
   locale: "en" | "ru";
   candidates: readonly SourceArtifactCleanupCandidate[];
   batchCount?: number;
-  selected: readonly string[];
   submitted: readonly string[];
   operation?: SourceArtifactCleanupOperation;
   results?: readonly SourceArtifactCleanupResult[] | null;
@@ -33,9 +39,9 @@ export type SourceArtifactCleanupViewProps = {
   isPending: boolean;
   error?: { text: string };
   streamError?: string;
-  onLoad: () => void;
-  onToggle: (id: string) => void;
-  onStart: (ids: readonly string[]) => void;
+  onLoad?: () => void;
+  /** Submit the exact IDs; publish the terminal snapshot and results under the accepted operation ID. */
+  start: (ids: readonly string[]) => Promise<SourceArtifactCleanupAdmission>;
 };
 
 const copy = {
@@ -151,7 +157,6 @@ export function SourceArtifactCleanupView({
   locale,
   candidates,
   batchCount,
-  selected,
   submitted,
   operation,
   results,
@@ -161,16 +166,70 @@ export function SourceArtifactCleanupView({
   error,
   streamError,
   onLoad,
-  onToggle,
-  onStart,
+  start,
 }: SourceArtifactCleanupViewProps) {
   const label = copy[locale];
+  const [selected, setSelected] = useState<string[]>([]);
   const [confirmation, setConfirmation] = useState<Confirmation[]>();
+  const [submitting, setSubmitting] = useState(false);
+  const [admittedId, setAdmittedId] = useState<string>();
+  const [submitError, setSubmitError] = useState<SourceError>();
+  const submission = useRef(false);
   const alert = useRef<HTMLParagraphElement>(null);
 
+  const settled =
+    admittedId !== undefined && operation?.id === admittedId && !isPending;
+  const locked = busy || submitting || isPending || admittedId !== undefined;
+  const errorText = submitError
+    ? renderSourceError(submitError, locale)
+    : error?.text;
+
   useEffect(() => {
-    if (error) alert.current?.focus();
-  }, [error]);
+    if (errorText) alert.current?.focus();
+  }, [errorText]);
+
+  useEffect(() => {
+    if (!settled) return;
+    setAdmittedId(undefined);
+    setSelected([]);
+  }, [settled]);
+
+  function toggle(id: string) {
+    if (locked) return;
+    setSelected((current) =>
+      current.includes(id)
+        ? current.filter((selectedId) => selectedId !== id)
+        : [...current, id],
+    );
+  }
+
+  async function submit() {
+    if (!confirmation || locked || submission.current) return;
+    const ids = confirmation.map(({ id }) => id);
+    submission.current = true;
+    setSubmitting(true);
+    setConfirmation(undefined);
+    setSubmitError(undefined);
+    try {
+      const admission = await start(ids);
+      switch (admission.kind) {
+        case "accepted":
+          setAdmittedId(admission.operationId);
+          break;
+        case "stale":
+          setSubmitError({ type: "message", key: "cleanupSelectionStale" });
+          break;
+        case "rejected":
+          setSubmitError(admission.error);
+          break;
+      }
+    } catch {
+      setSubmitError({ type: "message", key: "requestFailed" });
+    } finally {
+      submission.current = false;
+      setSubmitting(false);
+    }
+  }
 
   const number = (value: number) =>
     new Intl.NumberFormat(locale === "ru" ? "ru-RU" : "en-US").format(value);
@@ -217,12 +276,19 @@ export function SourceArtifactCleanupView({
       {loading && batchCount === undefined && (
         <p role="status">{label.loading}</p>
       )}
-      {error && (
+      {errorText && (
         <>
           <p ref={alert} tabIndex={-1} role="alert">
-            {error.text}
+            {errorText}
           </p>
-          <AppButton onPress={onLoad}>{label.refresh}</AppButton>
+          <AppButton
+            onPress={() => {
+              setSubmitError(undefined);
+              onLoad?.();
+            }}
+          >
+            {label.refresh}
+          </AppButton>
         </>
       )}
       {batchCount !== undefined && (
@@ -244,8 +310,8 @@ export function SourceArtifactCleanupView({
                     <input
                       type="checkbox"
                       checked={selected.includes(candidate.artifact_id)}
-                      disabled={isPending || busy}
-                      onChange={() => onToggle(candidate.artifact_id)}
+                      disabled={locked}
+                      onChange={() => toggle(candidate.artifact_id)}
                     />{" "}
                     <code>{candidateLabels.get(candidate.artifact_id)}</code> —{" "}
                     {stateText(candidate.state)}
@@ -254,7 +320,7 @@ export function SourceArtifactCleanupView({
               ))}
             </ul>
             <AppButton
-              isDisabled={selected.length === 0 || isPending || busy}
+              isDisabled={selected.length === 0 || locked}
               onPress={() =>
                 setConfirmation(
                   selected.map((id) => ({
@@ -277,10 +343,7 @@ export function SourceArtifactCleanupView({
             {selectedNotInBatch.map((id) => (
               <li key={id}>
                 <code>{id}</code>{" "}
-                <AppButton
-                  isDisabled={isPending || busy}
-                  onPress={() => onToggle(id)}
-                >
+                <AppButton isDisabled={locked} onPress={() => toggle(id)}>
                   {label.deselect}
                 </AppButton>
               </li>
@@ -361,14 +424,7 @@ export function SourceArtifactCleanupView({
               >
                 {label.cancel}
               </AppButton>
-              <AppButton
-                isDisabled={busy}
-                onPress={() => {
-                  const ids = confirmation.map(({ id }) => id);
-                  setConfirmation(undefined);
-                  onStart(ids);
-                }}
-              >
+              <AppButton isDisabled={locked} onPress={() => void submit()}>
                 {label.confirm}
               </AppButton>
             </Dialog>

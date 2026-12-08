@@ -1,7 +1,7 @@
 import { createNamespace } from "../../i18n/createNamespace";
 import type { Locale } from "../../i18n/types";
 
-export const catalogueMessages = createNamespace({
+const catalogueMessages = createNamespace({
   en: {
     artistNotFound: "Artist not found",
     artistLinkMismatch: "This link does not match a library artist.",

@@ -1,4 +1,4 @@
-export const settingsDraftStorageKey = "melotrove.settings-text-draft.v1";
+const settingsDraftStorageKey = "melotrove.settings-text-draft.v1";
 
 const settingsDraftFields = [
   "outputDirectory",
@@ -40,10 +40,6 @@ function cloneSnapshot(snapshot: SettingsDraftSnapshot): SettingsDraftSnapshot {
   return Object.fromEntries(
     Object.entries(snapshot).map(([field, value]) => [field, { ...value }]),
   ) as SettingsDraftSnapshot;
-}
-
-export function resetSettingsDraftMemory() {
-  memoryDraft = undefined;
 }
 
 export function getSettingsDraftStorage(): Storage | undefined {
@@ -141,29 +137,6 @@ export function writeSettingsDraft(
   } catch {
     return false;
   }
-}
-
-export function rebaseSettingsDraft(
-  snapshot: SettingsDraftSnapshot,
-  current: Partial<Record<SettingsDraftField, string>>,
-): SettingsDraftSnapshot {
-  let changed = false;
-  const next = cloneSnapshot(snapshot);
-  for (const field of settingsDraftFields) {
-    const draft = next[field];
-    const serverValue = current[field];
-    if (!draft || serverValue === undefined || draft.value !== draft.baseline)
-      continue;
-    if (draft.baseline !== serverValue) {
-      next[field] = {
-        ...draft,
-        value: serverValue,
-        baseline: serverValue,
-      };
-      changed = true;
-    }
-  }
-  return changed ? next : snapshot;
 }
 
 export function settingsDraftIsDirty(snapshot: SettingsDraftSnapshot) {

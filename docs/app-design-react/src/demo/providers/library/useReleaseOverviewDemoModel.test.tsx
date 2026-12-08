@@ -1,7 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type { LibraryReleaseOverviewModel } from "../../../ui/features/library/LibraryReleaseWorkspaceView";
+import {
+  type LibraryReleaseOverviewModel,
+  useLibraryReleaseSelection,
+} from "../../../ui/features/library/LibraryReleaseWorkspaceView";
 import type {
   CatalogArtist,
   OriginalRelease,
@@ -53,8 +56,7 @@ type HarnessProps = {
   release?: OriginalRelease;
   files?: SourceFiles;
   selected?: ReadonlySet<string>;
-  onSelect?: (ids: string[], value: boolean) => void;
-  editionControls?: boolean;
+  onSelect?: (ids: readonly string[], value: boolean) => void;
 };
 
 function useModel({
@@ -62,15 +64,14 @@ function useModel({
   files = {},
   selected,
   onSelect,
-  editionControls,
 }: HarnessProps = {}) {
+  const selection = useLibraryReleaseSelection(modelRelease.id);
   return useReleaseOverviewDemoModel({
     release: modelRelease,
     artists: [artist],
     files,
-    selected,
-    onSelect,
-    editionControls,
+    selected: selected ?? selection.selected,
+    onSelect: onSelect ?? selection.onSelect,
   });
 }
 
@@ -89,10 +90,8 @@ function rows(model: LibraryReleaseOverviewModel) {
 }
 
 describe("useReleaseOverviewDemoModel selection", () => {
-  it("starts empty and keeps local selection across edition retention", () => {
-    const { result, rerender } = renderHook((props: HarnessProps) =>
-      useModel(props),
-    );
+  it("projects local selection to rows and to the edition checkbox", () => {
+    const { result } = renderHook((props: HarnessProps) => useModel(props));
 
     expect(
       rows(result.current).every((row) => !row.selection?.isSelected),
@@ -110,15 +109,6 @@ describe("useReleaseOverviewDemoModel selection", () => {
     expect(rows(result.current).every((row) => row.selection?.isSelected)).toBe(
       true,
     );
-    expect(content(result.current).heading.selection?.isSelected).toBe(true);
-
-    rerender({ editionControls: false });
-    expect(content(result.current).heading.selection).toBeUndefined();
-    expect(rows(result.current).every((row) => row.selection?.isSelected)).toBe(
-      true,
-    );
-
-    rerender({ editionControls: true });
     expect(content(result.current).heading.selection?.isSelected).toBe(true);
   });
 
@@ -169,7 +159,7 @@ describe("useReleaseOverviewDemoModel source facts", () => {
     expect(firstRow).toMatchObject({
       sourceCount: 2,
       availableSourceCount: 2,
-      properties: "24 bit · 48 kHz",
+      audio: { bitsPerSample: 24, sampleRateHz: 48000 },
     });
     expect(firstRow).not.toHaveProperty("hasAudio");
   });

@@ -1,28 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ApplicationOperationsBinder,
-  type ApplicationOperationsModel,
-  type ApplicationRouteProviderProps,
-} from "../../../ui/app/ApplicationRouteOutlet";
-import { navigateHash, useHashLocation } from "../../../ui/app/hashLocation";
+import { useMemo, useRef, useState } from "react";
+import { meloTrovePaths } from "../../../ui/app/MeloTroveRoute";
 import { libraryPositionHref } from "../../../ui/features/library/libraryDetailRoute";
-import type { OperationsListRow } from "../../../ui/features/operations/OperationsList";
-import operationKinds from "../../../ui/features/operations/operationKindLabels.json";
-import { operationMessages } from "../../../ui/features/operations/operationMessages";
 import type {
-  OperationsKindFilter,
-  OperationsKindSelection,
-  OperationsStatusFilter,
-} from "../../../ui/features/operations/operationsFilters";
+  OperationsReadRequest,
+  OperationsScreenModel,
+} from "../../../ui/features/operations/OperationsScreenView";
+import { operationMessages } from "../../../ui/features/operations/operationMessages";
 import {
-  defaultOperationsLocation,
-  type OperationsLocation,
-  operationsLocationHref,
-  parseOperationsLocation,
-} from "../../../ui/features/operations/operationsLocation";
-import { formatOperationTimestamp } from "../../../ui/features/operations/operationTimestamp";
-import { sourceCleanupOperationCopy } from "../../../ui/features/operations/sourceCleanupOperationCopy";
-import { sourceScanOperationStages } from "../../../ui/features/operations/sourceScanOperationStages";
+  type OperationsKindSelection,
+  type OperationsStatusFilter,
+  operationsLastPageOffset,
+  operationsPageSize,
+} from "../../../ui/features/operations/operationsFilters";
+import { presentOperationRow } from "../../../ui/features/operations/operationsRowPresentation";
+import type {
+  OperationsRowAction,
+  OperationsScreenRow,
+} from "../../../ui/features/operations/operationsScreenModel";
 import { settingsMessages } from "../../../ui/features/settings/settingsFormMessages";
 import { sourceDetailHref } from "../../../ui/features/sources/sourcesRoute";
 import { matchingRecheckAbandonFixture } from "../../fixtures/matchingRecheckAbandonFixture";
@@ -33,7 +27,6 @@ import {
 import { useI18n } from "../demoPreferences";
 import { originalPositionHref, recoveryFixture } from "../library/catalogData";
 import type { DeletionOperation } from "../library/DeletionRequest";
-import { libraryRootHref } from "../library/libraryRoute";
 import {
   demoToolDownloadPercent,
   type SetupToolDownload,
@@ -46,24 +39,44 @@ import type {
   DemoScanAttempt,
   DemoScanState,
 } from "../sources/useSourceScanDemoProvider";
+import { operationsDemoMessages } from "./operationsDemoMessages";
 import type {
   DemoOperationStatus,
   OperationsDemoProvider,
 } from "./useOperationsDemoProvider";
 
-const pageSize = 50;
 const emptyScanAttempts: readonly DemoScanAttempt[] = [];
 const emptySourceRoots: readonly SourceRoot[] = [];
 const emptyToolDownloads: readonly SetupToolDownload[] = [];
 const emptyToolMoves: readonly SetupToolMove[] = [];
 
+const queueOperationKinds = {
+  publishTrack: "publish_track_v1",
+  analyzeSource: "analyze_source_file",
+  removeLibrary: "remove_library",
+  matchIncoming: "match_incoming_files",
+} as const satisfies Record<QueuedOperationFixture["operation"], string>;
+
 type VisibleOperationStatus = Exclude<DemoOperationStatus, "succeeded">;
+type OperationsKindFilter = Exclude<OperationsKindSelection, "all">;
 
 interface ScreenRow {
-  list: OperationsListRow;
+  row: OperationsScreenRow;
   status: VisibleOperationStatus;
-  kind?: OperationsKindFilter;
+  category?: OperationsKindFilter;
   createdAt: number;
+}
+
+function toolActions(
+  id: string,
+  onRetry?: (id: string) => void,
+  onDismiss?: (id: string) => void,
+): OperationsRowAction[] {
+  const actions: OperationsRowAction[] = [];
+  if (onRetry) actions.push({ kind: "retry", onPress: () => onRetry(id) });
+  if (onDismiss)
+    actions.push({ kind: "dismiss", onPress: () => onDismiss(id) });
+  return actions;
 }
 
 const statusOrder: Record<VisibleOperationStatus, number> = {
@@ -93,7 +106,7 @@ function scanAttemptStatus(state: DemoScanState): DemoOperationStatus {
   }
 }
 
-export interface DemoOperationsScreenProps {
+interface DemoOperationsScreenProps {
   deletions: DeletionOperation[];
   provider: OperationsDemoProvider;
   isTargetCurrent?: (href: string) => boolean;
@@ -116,63 +129,30 @@ export interface DemoOperationsScreenProps {
   onDismissToolMove?: (id: string) => void;
 }
 
-export function DemoOperationsBinder({
-  children,
-  ...props
-}: DemoOperationsScreenProps & ApplicationRouteProviderProps) {
-  const model = useDemoOperationsModel(props);
-  return (
-    <ApplicationOperationsBinder model={model}>
-      {children}
-    </ApplicationOperationsBinder>
-  );
-}
-
-function useDemoOperationsModel({
-  deletions,
-  provider,
-  isTargetCurrent,
-  positionHrefForTrack,
-  scanAttempts = emptyScanAttempts,
-  sourceRoots = emptySourceRoots,
-  onScanRoot,
-  sourceCleanup,
-  queue = queuedOperationFixtures,
-  toolDownloads = emptyToolDownloads,
-  onRetryToolDownload,
-  onDismissToolDownload,
-  toolMoves = emptyToolMoves,
-  onRetryToolMove,
-  onDismissToolMove,
-}: DemoOperationsScreenProps): ApplicationOperationsModel {
+export function useDemoOperationsModel(
+  {
+    deletions,
+    provider,
+    isTargetCurrent,
+    positionHrefForTrack,
+    scanAttempts = emptyScanAttempts,
+    sourceRoots = emptySourceRoots,
+    onScanRoot,
+    sourceCleanup,
+    queue = queuedOperationFixtures,
+    toolDownloads = emptyToolDownloads,
+    onRetryToolDownload,
+    onDismissToolDownload,
+    toolMoves = emptyToolMoves,
+    onRetryToolMove,
+    onDismissToolMove,
+  }: DemoOperationsScreenProps,
+  { location, search }: OperationsReadRequest,
+): OperationsScreenModel {
   const { locale } = useI18n();
-  const copy = operationMessages[locale];
-  const hash = useHashLocation();
-  const location = parseOperationsLocation(hash);
-  const [query, setQuery] = useState("");
-  const [abandonOpen, setAbandonOpen] = useState(false);
+  const copy = operationsDemoMessages[locale];
   const [demoStartedAt] = useState(() =>
     Math.max(Date.now(), (queue[0]?.createdAt ?? 0) + 60_000),
-  );
-  const updateLocation = useCallback(
-    (next: Partial<OperationsLocation>, replace = false) => {
-      const href = operationsLocationHref({
-        status: location.status,
-        kind: location.kind,
-        sort: location.sort,
-        direction: location.direction,
-        offset: location.offset,
-        ...next,
-      });
-      navigateHash(href, replace);
-    },
-    [
-      location.status,
-      location.kind,
-      location.sort,
-      location.direction,
-      location.offset,
-    ],
   );
   const deletionRows = useRef(
     new WeakMap<DeletionOperation, { id: string; createdAt: number }>(),
@@ -193,52 +173,54 @@ function useDemoOperationsModel({
 
     function addRow(
       rowStatus: DemoOperationStatus,
-      rowKind: OperationsKindFilter | undefined,
-      row: Omit<OperationsListRow, "state" | "stateTone">,
+      category: OperationsKindFilter | undefined,
+      row: Omit<OperationsScreenRow, "state" | "createdAt">,
       createdAt = demoStartedAt,
     ) {
       if (rowStatus === "succeeded") return;
       result.push({
         status: rowStatus,
-        kind: rowKind,
+        category,
         createdAt,
-        list: {
+        row: {
           ...row,
-          created: formatOperationTimestamp(createdAt, locale),
+          createdAt,
           targetHref: currentHref(row.targetHref),
-          error: rowStatus === "failed" ? row.error : undefined,
-          actions: rowStatus === "failed" ? row.actions : undefined,
-          state: copy[rowStatus],
-          stateTone: rowStatus === "failed" ? "error" : "info",
+          state: rowStatus,
         },
       });
     }
 
     addRow(provider.signals, "publication", {
       id: "signals",
-      target: copy.signalsTrack,
+      targetLabel: copy.signalsTrack,
       targetHref: matchingRecheckAbandonFixture.targetHref,
-      operation: copy.publishTrack,
-      error: `${copy.writeAccessFailure} ${copy.prepareAgain}`,
+      kind: "publish_track_v1",
+      safeError: `${copy.writeAccessFailure} ${copy.prepareAgain}`,
       actions: [
-        { id: "retry", label: copy.retry, onPress: provider.retrySignals },
+        { kind: "retry", onPress: provider.retrySignals },
         {
-          id: "abandon",
-          label: copy.abandon,
-          isDestructive: true,
-          onPress: () => setAbandonOpen(true),
+          kind: "abandon",
+          readPreview: () =>
+            provider.signals === "failed"
+              ? {
+                  positions: matchingRecheckAbandonFixture.positions,
+                  confirm: () => {
+                    provider.abandonSignals();
+                    return { kind: "removed" };
+                  },
+                }
+              : undefined,
         },
       ],
     });
     addRow(provider.recovery, "publication", {
       id: "recovery",
-      target: copy.recoveryTrack,
+      targetLabel: copy.recoveryTrack,
       targetHref: originalPositionHref(recoveryFixture.trackId),
-      operation: copy.publishTrack,
-      error: copy.knownTargetMissingResult,
-      actions: [
-        { id: "retry", label: copy.retry, onPress: provider.retryRecovery },
-      ],
+      kind: "publish_track_v1",
+      safeError: copy.knownTargetMissingResult,
+      actions: [{ kind: "retry", onPress: provider.retryRecovery }],
     });
 
     for (const operation of deletions) {
@@ -265,18 +247,18 @@ function useDemoOperationsModel({
         "removal",
         {
           id: identity.id,
-          target: operation.target || copy.unknownTarget,
+          targetLabel: operation.target,
           targetDetail: operation.scope,
           targetHref: singleTrackId
             ? positionHrefForTrack?.(singleTrackId)
             : undefined,
-          operation:
+          kind:
             operation.kind === "publication"
-              ? copy.removePublications
+              ? "remove_publications"
               : operation.kind === "artist"
-                ? copy.removeArtist
-                : copy.removeLibrary,
-          error:
+                ? "remove_artist"
+                : "remove_library",
+          safeError:
             failure === "stale"
               ? copy.removalStale
               : failure === "conflict"
@@ -284,25 +266,23 @@ function useDemoOperationsModel({
                 : copy.removalRetry,
           stage:
             failure === "stale"
-              ? copy.staleScope
+              ? "removal_scope_stale"
               : failure === "conflict"
-                ? copy.removalStateConflict
+                ? "removal_path_conflict"
                 : failure === "retry"
-                  ? copy.removalStateRetry
+                  ? "removal_incomplete"
                   : undefined,
           actions:
             failure === "stale"
               ? [
                   {
-                    id: "review",
-                    label: copy.returnAndConfirm,
-                    href: libraryRootHref(),
+                    kind: "reviewRemoval",
+                    href: meloTrovePaths.library,
                   },
                 ]
               : [
                   {
-                    id: "retry",
-                    label: copy.retry,
+                    kind: "retry",
                     onPress: () => provider.retryDeletion(operation),
                   },
                 ],
@@ -317,10 +297,10 @@ function useDemoOperationsModel({
         "publication",
         {
           id: job.id,
-          target: job.title,
+          targetLabel: job.title,
           targetHref: libraryPositionHref(job.releaseId, job.positionId),
-          operation: copy.publishTrack,
-          error: `${copy.staleScope} ${copy.prepareAgain}`,
+          kind: "publish_track_v1",
+          safeError: `${operationMessages[locale].staleScope} ${copy.prepareAgain}`,
         },
         job.createdAt,
       );
@@ -328,54 +308,23 @@ function useDemoOperationsModel({
 
     for (const attempt of toolDownloads) {
       const { kind, release } = attempt.preflight;
-      const packageName = kind === "ffmpeg" ? "FFmpeg" : "fpcalc";
       addRow(
         attempt.status,
         undefined,
         {
           id: attempt.id,
-          target: `${packageName}, ${locale === "ru" ? "версия" : "version"} ${release}`,
-          operation: operationKinds.kinds.install[locale],
-          stage:
-            attempt.status === "running"
-              ? attempt.stage === "download"
-                ? locale === "ru"
-                  ? "Загрузка файлов"
-                  : "Downloading files"
-                : locale === "ru"
-                  ? "Распаковка файлов"
-                  : "Unpacking files"
-              : undefined,
-          progress:
-            attempt.status === "running" && attempt.stage === "download"
-              ? new Intl.NumberFormat(locale, {
-                  style: "percent",
-                  maximumFractionDigits: 0,
-                }).format(demoToolDownloadPercent / 100)
-              : undefined,
-          error: settingsMessages[locale].staleInstall,
+          kind: "install",
+          tool: { kind, release },
+          stage: attempt.status === "running" ? attempt.stage : undefined,
+          progress: { completed: demoToolDownloadPercent, total: 100 },
+          safeError: settingsMessages[locale].staleInstall,
           actions:
             attempt.status === "failed"
-              ? [
-                  ...(onRetryToolDownload
-                    ? [
-                        {
-                          id: "retry",
-                          label: copy.retry,
-                          onPress: () => onRetryToolDownload(attempt.id),
-                        },
-                      ]
-                    : []),
-                  ...(onDismissToolDownload
-                    ? [
-                        {
-                          id: "dismiss",
-                          label: copy.dismiss,
-                          onPress: () => onDismissToolDownload(attempt.id),
-                        },
-                      ]
-                    : []),
-                ]
+              ? toolActions(
+                  attempt.id,
+                  onRetryToolDownload,
+                  onDismissToolDownload,
+                )
               : undefined,
         },
         attempt.createdAt,
@@ -388,41 +337,17 @@ function useDemoOperationsModel({
         undefined,
         {
           id: move.id,
-          target: locale === "ru" ? "Папка инструментов" : "Tools folder",
-          operation: operationKinds.kinds.move_tools_root[locale],
+          kind: "move_tools_root",
           stage:
             move.status === "running"
-              ? locale === "ru"
-                ? "Копирование"
-                : "Copying"
+              ? "copy"
               : move.status === "queued"
-                ? locale === "ru"
-                  ? "В очереди"
-                  : "Queued"
+                ? "queued"
                 : undefined,
-          error: settingsMessages[locale].staleMove,
+          safeError: settingsMessages[locale].staleMove,
           actions:
             move.status === "failed"
-              ? [
-                  ...(onRetryToolMove
-                    ? [
-                        {
-                          id: "retry",
-                          label: copy.retry,
-                          onPress: () => onRetryToolMove(move.id),
-                        },
-                      ]
-                    : []),
-                  ...(onDismissToolMove
-                    ? [
-                        {
-                          id: "dismiss",
-                          label: copy.dismiss,
-                          onPress: () => onDismissToolMove(move.id),
-                        },
-                      ]
-                    : []),
-                ]
+              ? toolActions(move.id, onRetryToolMove, onDismissToolMove)
               : undefined,
         },
         move.createdAt,
@@ -438,13 +363,11 @@ function useDemoOperationsModel({
         "analysis",
         {
           id: attempt.id,
-          target: root.name,
+          targetLabel: root.name,
           targetHref: sourceDetailHref(root.id),
-          operation: operationKinds.kinds.scan_source[locale],
-          stage: attempt.phase
-            ? sourceScanOperationStages[attempt.phase][locale]
-            : undefined,
-          error: sourceMessage(locale, "scanFailedFixture"),
+          kind: "scan_source",
+          stage: attempt.phase,
+          safeError: sourceMessage(locale, "scanFailedFixture"),
           actions:
             status === "failed" &&
             onScanRoot &&
@@ -452,8 +375,7 @@ function useDemoOperationsModel({
             root.mode === attempt.mode
               ? [
                   {
-                    id: "retry",
-                    label: copy.retry,
+                    kind: "retry",
                     onPress: () => onScanRoot(root),
                   },
                 ]
@@ -472,32 +394,27 @@ function useDemoOperationsModel({
         "removal",
         {
           id: attempt.id,
-          target: sourceCleanupOperationCopy.target[locale],
-          operation:
-            operationKinds.kinds.cleanup_source_analysis_artifacts[locale],
-          stage: sourceCleanupOperationCopy.stages[attempt.stage][locale],
-          error: attempt.safe_error,
+          kind: "cleanup_source_analysis_artifacts",
+          stage: attempt.stage,
+          safeError: attempt.safe_error,
         },
         attempt.createdAt,
       );
     }
 
     for (const fixture of queue) {
-      result.push({
-        status: "queued",
-        kind: fixture.kind,
-        createdAt: fixture.createdAt,
-        list: {
+      addRow(
+        "queued",
+        fixture.kind,
+        {
           id: fixture.id,
-          target: fixture.target,
+          targetLabel: fixture.target,
           targetDetail: fixture.targetDetail,
-          targetHref: currentHref(fixture.targetHref),
-          operation: copy[fixture.operation],
-          state: copy.queued,
-          stateTone: "info",
-          created: formatOperationTimestamp(fixture.createdAt, locale),
+          targetHref: fixture.targetHref,
+          kind: queueOperationKinds[fixture.operation],
         },
-      });
+        fixture.createdAt,
+      );
     }
 
     return result;
@@ -528,129 +445,63 @@ function useDemoOperationsModel({
     provider.signals,
   ]);
 
-  const normalizedQuery = query.trim().slice(0, 200).toLocaleLowerCase(locale);
+  const normalizedQuery = search.toLocaleLowerCase(locale);
   const filteredRows = useMemo(
     () =>
       rows.filter(
-        (row) =>
-          matchesStatus(row, location.status) &&
-          (location.kind === "all" || row.kind === location.kind) &&
+        (entry) =>
+          matchesStatus(entry, location.status) &&
+          (location.kind === "all" || entry.category === location.kind) &&
           (normalizedQuery === "" ||
-            row.list.target
-              .toLocaleLowerCase(locale)
+            presentOperationRow(entry.row, locale)
+              .target.toLocaleLowerCase(locale)
               .includes(normalizedQuery)),
       ),
     [location.kind, location.status, locale, normalizedQuery, rows],
   );
 
-  // Clamp after deletions shrink the result set so the view never goes blank.
-  const lastOffset = Math.max(
-    0,
-    Math.floor((filteredRows.length - 1) / pageSize) * pageSize,
+  // Provide the last available page immediately; the screen corrects the URL.
+  const start = Math.min(
+    location.offset,
+    operationsLastPageOffset(filteredRows.length),
   );
-  useEffect(() => {
-    if (location.offset > lastOffset)
-      updateLocation({ offset: lastOffset }, true);
-  }, [lastOffset, location.offset, updateLocation]);
-
-  const start = Math.min(location.offset, lastOffset);
   const sortedRows = useMemo(() => {
     const direction = location.direction === "asc" ? 1 : -1;
-    return [...filteredRows].sort((left, right) => {
-      switch (location.sort) {
-        case "target":
-        case "operation":
-          return (
-            direction *
-            collator.compare(
-              left.list[location.sort],
-              right.list[location.sort],
-            )
-          );
-        case "state":
-          return (
-            direction * (statusOrder[left.status] - statusOrder[right.status])
-          );
-        case "created":
-          return direction * (left.createdAt - right.createdAt);
-        default:
-          return 0;
-      }
-    });
-  }, [collator, filteredRows, location.direction, location.sort]);
-  const pageRows = sortedRows.slice(start, start + pageSize);
-
-  const pagination =
-    filteredRows.length > 0
-      ? {
-          from: start + 1,
-          to: Math.min(start + pageSize, filteredRows.length),
-          total: filteredRows.length,
-          onPrevious:
-            start > 0
-              ? () =>
-                  updateLocation({
-                    offset: Math.max(0, start - pageSize),
-                  })
-              : undefined,
-          onNext:
-            start + pageSize < filteredRows.length
-              ? () => updateLocation({ offset: start + pageSize })
-              : undefined,
-        }
-      : undefined;
-
-  const changeQuery = (value: string) => {
-    setQuery(value);
-    if (location.offset !== 0) updateLocation({ offset: 0 });
-  };
-  const changeStatus = (value: OperationsStatusFilter) => {
-    updateLocation({ status: value, offset: 0 });
-  };
-  const changeKind = (value: OperationsKindSelection) => {
-    updateLocation({ kind: value, offset: 0 });
-  };
-  const resetFilters = () => {
-    setQuery("");
-    updateLocation({
-      status: defaultOperationsLocation.status,
-      kind: defaultOperationsLocation.kind,
-      offset: defaultOperationsLocation.offset,
-    });
-  };
+    const sort = location.sort;
+    if (sort === "target" || sort === "operation") {
+      return filteredRows
+        .map((entry) => ({
+          entry,
+          label: presentOperationRow(entry.row, locale)[sort],
+        }))
+        .sort(
+          (left, right) =>
+            direction * collator.compare(left.label, right.label),
+        )
+        .map(({ entry }) => entry);
+    }
+    return [...filteredRows].sort(
+      (left, right) =>
+        direction *
+        (sort === "state"
+          ? statusOrder[left.status] - statusOrder[right.status]
+          : left.createdAt - right.createdAt),
+    );
+  }, [collator, filteredRows, locale, location.direction, location.sort]);
+  const pageRows = sortedRows.slice(start, start + operationsPageSize);
 
   return {
     locale,
-    rows: pageRows.map((row) => row.list),
+    rows: pageRows.map(({ row }) => row),
     pipeline: provider.pipeline,
-    notice: provider.notice ? copy[provider.notice] : undefined,
+    notice:
+      provider.notice === "dismissed" || provider.notice === "abandoned"
+        ? { kind: provider.notice }
+        : provider.notice
+          ? { kind: "detail", text: copy[provider.notice] }
+          : undefined,
     onRefresh: provider.refresh,
     isRefreshing: provider.isRefreshing,
-    filters: {
-      query,
-      onQueryChange: changeQuery,
-      status: location.status,
-      onStatusChange: changeStatus,
-      kind: location.kind,
-      onKindChange: changeKind,
-      onResetFilters: resetFilters,
-    },
-    sortColumn: location.sort,
-    sortDirection: location.direction,
-    onSortChange: (sort, direction) =>
-      updateLocation({ sort, direction, offset: 0 }),
-    pagination,
-    matchingRecheckAbandon:
-      abandonOpen && provider.signals === "failed"
-        ? {
-            positions: matchingRecheckAbandonFixture.positions,
-            busy: false,
-            onConfirm: () => {
-              setAbandonOpen(false);
-              provider.abandonSignals();
-            },
-            onCancel: () => setAbandonOpen(false),
-          }
-        : undefined,
+    page: { offset: start, total: filteredRows.length, canClamp: true },
   };
 }

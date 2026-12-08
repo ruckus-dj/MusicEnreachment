@@ -16,10 +16,7 @@ import type {
   SourceRootResponse,
 } from "../api/generated/client.schemas";
 import { productionMeloTroveProvider } from "../providers/meloTroveProvider";
-import {
-  resetSettingsDraftMemory,
-  settingsDraftStorageKey,
-} from "../providers/settings/settingsDraft";
+import { writeSettingsDraft } from "../providers/settings/settingsDraft";
 import { createMemoryStorage } from "../test/memoryStorage";
 import { server } from "../test/server";
 import { MeloTroveUI } from "../ui/app/MeloTroveUI";
@@ -117,7 +114,7 @@ beforeEach(() => {
   localStorage.setItem("melotrove-language", "ru");
   vi.stubGlobal("localStorage", localStorage);
   vi.stubGlobal("sessionStorage", createMemoryStorage());
-  resetSettingsDraftMemory();
+  writeSettingsDraft(sessionStorage, null);
   server.use(
     http.get("/api/sources", () => HttpResponse.json({ sources: [] })),
     http.get("/api/incoming-groups", () =>
@@ -137,7 +134,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
-  resetSettingsDraftMemory();
   window.location.hash = "";
   vi.unstubAllGlobals();
 });
@@ -287,9 +283,9 @@ describe("application integration", () => {
     expect(
       await screen.findByRole("link", { name: "Операции", current: "page" }),
     ).toBeVisible();
-    expect(sessionStorage.getItem(settingsDraftStorageKey)).toContain(
-      "draft-{TRACK_NAME}.{EXT}",
-    );
+    expect(
+      sessionStorage.getItem("melotrove.settings-text-draft.v1"),
+    ).toContain("draft-{TRACK_NAME}.{EXT}");
 
     fireEvent.click(screen.getByRole("link", { name: "Настройки" }));
     expect(

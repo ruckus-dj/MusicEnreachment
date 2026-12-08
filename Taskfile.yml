@@ -70,12 +70,6 @@ tasks:
     cmds:
       - go run ./cmd/openapi -output ../frontend/openapi.json
 
-  matching:experiment:
-    desc: Replay read-only matching experiments from a frozen JSON fixture
-    dir: backend
-    cmds:
-      - go run ./cmd/matching-experiment {{.CLI_ARGS}}
-
   build:
     desc: Build frontend and embedded Go application into build/
     deps: [frontend:stage]
@@ -166,7 +160,7 @@ tasks:
     desc: Roll back the last application migration group (stop the server first)
     dir: backend
     cmds:
-      - go run ./cmd/migrate -rollback
+      - go run ./cmd/server migrate rollback
 
   go:test:
     internal: true
@@ -214,7 +208,7 @@ tasks:
       - golangci-lint run ./...
 
   check:unused:
-    desc: Report unused Go functions, Go declarations, and frontend files/exports/types (not part of verify)
+    desc: Fail on unused Go functions, Go declarations, or frontend files/exports/types
     cmds:
       - task: check:unused:deadcode
       - task: check:unused:go-lint
@@ -224,13 +218,19 @@ tasks:
     internal: true
     dir: backend
     cmds:
-      - go run golang.org/x/tools/cmd/deadcode@v0.53.0 -test=false ./cmd/server ./internal/...
+      # deadcode reports findings on stdout without failing.
+      - |
+        findings=$(go run golang.org/x/tools/cmd/deadcode@v0.53.0 -test=false ./cmd/server ./internal/...) || exit $?
+        if [ -n "$findings" ]; then
+          printf '%s\n' "$findings"
+          exit 1
+        fi
 
   check:unused:go-lint:
     internal: true
     dir: backend
     cmds:
-      - golangci-lint run --default=none -E unused --tests=false --issues-exit-code=0 --max-issues-per-linter=0 --max-same-issues=0 ./cmd/server ./internal/...
+      - golangci-lint run --default=none -E unused --tests=false --issues-exit-code=1 --max-issues-per-linter=0 --max-same-issues=0 ./cmd/server ./internal/...
 
   check:unused:knip:
     internal: true
@@ -258,11 +258,12 @@ tasks:
       - go test -tags=managed_transport ./internal/integrations/tools -args -managed-manifest "{{if isAbs .MANIFEST}}{{.MANIFEST}}{{else}}{{joinPath .ROOT_DIR .MANIFEST}}{{end}}"
 
   verify:
-    desc: Run generation, linting, tests, and build
+    desc: Run generation, linting, unused-code checks, tests, and build
     cmds:
       - task: generate
       - node tools/check-generated.mjs
       - task: lint
+      - task: check:unused
       - task: test
       - task: design:check
       - task: build

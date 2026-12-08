@@ -1,11 +1,7 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
-import { focusViewById } from "../../../../ui/components/useViewFocus";
+import { useRef, useState } from "react";
 import { libraryTagComparisonFieldLabel } from "../../../../ui/features/library/libraryTagComparisonFields";
 import type { MetadataEditorRolesView } from "../../../../ui/features/library/MetadataEditorView";
 import { metadataFilledSummary } from "../../../../ui/features/library/MetadataFieldPresentation";
-import { ContributorArtistLinkNotice } from "../../../../ui/features/library/metadata/ContributorArtistLinkNotice";
-import { ContributorModeControlView } from "../../../../ui/features/library/metadata/ContributorModeControlView";
-import { ContributorRoleControlView } from "../../../../ui/features/library/metadata/ContributorRoleControlView";
 import { releaseMetadataEditorMessages } from "../../../../ui/features/library/metadata/releaseMetadataEditorMessages";
 import { createMetadataDraftRowKey } from "../../../../ui/features/library/metadata/structuredMetadataDraft";
 import type { Locale } from "../../../../ui/i18n/types";
@@ -36,20 +32,14 @@ export function useScopedContributorsEditor(
   saving: boolean,
 ) {
   const text = releaseMetadataEditorMessages[locale];
-  const prefix = useId();
   const [draft, setDraft] = useState<Draft>();
-  const [focus, setFocus] = useState<string>();
   const addBaseline = useRef<
     { value: Draft | undefined; rows: Row[] } | undefined
   >(undefined);
   const modeTouched = useRef(false);
-  useLayoutEffect(() => {
-    if (focus && focusViewById(focus)) setFocus(undefined);
-  }, [focus]);
 
   const reset = () => {
     setDraft(undefined);
-    setFocus(undefined);
     addBaseline.current = undefined;
     modeTouched.current = false;
   };
@@ -63,8 +53,6 @@ export function useScopedContributorsEditor(
     };
   const current = (editing && draft) || toDraft(saved);
   const rows = current.state === "value" ? current.rows : [];
-  const idFor = (key: string, field: "name" | "role") =>
-    `${prefix}-${key}-${field}`;
   const roleLabel = (role: string) =>
     Object.hasOwn(text.contributorRoles, role)
       ? libraryTagComparisonFieldLabel(role, locale)
@@ -85,8 +73,8 @@ export function useScopedContributorsEditor(
       modeTouched.current = false;
     }
     const key = createMetadataDraftRowKey();
-    setFocus(idFor(key, "name"));
     update([...rows, { key, role, name: "", added: true }]);
+    return key;
   };
   const remove = (index: number) => {
     const next = rows.filter((_, i) => i !== index);
@@ -153,7 +141,6 @@ export function useScopedContributorsEditor(
               instrument: row.instrument,
               nameKey: "contributors",
               mbidKey: "contributors",
-              nameInputId: idFor(row.key, "name"),
               nameRequired: Boolean(row.added),
               nameError:
                 row.added && !row.name.trim()
@@ -161,22 +148,15 @@ export function useScopedContributorsEditor(
                   : undefined,
               showInstrument:
                 editing || role === "performer" || row.instrument !== undefined,
-              roleControl: editing ? (
-                <ContributorRoleControlView
-                  locale={locale}
-                  inputId={idFor(row.key, "role")}
-                  value={role}
-                  index={index}
-                  disabled={saving}
-                  onChange={(next) => {
-                    replace(index, { role: next });
-                    setFocus(idFor(row.key, "role"));
-                  }}
-                />
-              ) : undefined,
-              artistLink: row.artist_id ? (
-                <ContributorArtistLinkNotice locale={locale} />
-              ) : undefined,
+              roleControl: editing
+                ? {
+                    value: role,
+                    index,
+                    disabled: saving,
+                    onChange: (next) => replace(index, { role: next }),
+                  }
+                : undefined,
+              artistLink: Boolean(row.artist_id),
             };
           }),
           onAdd: () => add(role),
@@ -199,18 +179,16 @@ export function useScopedContributorsEditor(
     addRoleLabel: text.addRole,
     selectRoleLabel: text.selectRole,
     onAddRole: add,
-    modeControl: editing ? (
-      <ContributorModeControlView
-        locale={locale}
-        inputId={`${prefix}-contributors-state`}
-        value={current.state}
-        disabled={saving}
-        onChange={(state) => {
-          modeTouched.current = true;
-          setDraft({ state, rows: current.rows });
-        }}
-      />
-    ) : undefined,
+    modeControl: editing
+      ? {
+          value: current.state,
+          disabled: saving,
+          onChange: (state) => {
+            modeTouched.current = true;
+            setDraft({ state, rows: current.rows });
+          },
+        }
+      : undefined,
     emptyText:
       current.state === "explicit_empty"
         ? text.explicitEmpty
@@ -223,7 +201,7 @@ export function useScopedContributorsEditor(
     view,
     change: editing ? change : undefined,
     reset,
-    invalid: invalid ? idFor(invalid.key, "name") : undefined,
+    invalid: invalid?.key,
     invalidIdentity:
       change?.state === "value" &&
       change.rows.some((row) =>

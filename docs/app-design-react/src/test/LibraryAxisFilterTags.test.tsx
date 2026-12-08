@@ -1,17 +1,10 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import {
-  DemoMeloTroveProviderRefresh,
-  demoMeloTroveProvider,
-} from "../demo/demoMeloTroveProvider";
 import { MeloTroveUI } from "../ui/app/MeloTroveUI";
+import { demoMeloTroveProvider } from "./demoProviderFixture";
 
 function CatalogDemo() {
-  return (
-    <DemoMeloTroveProviderRefresh value={undefined}>
-      <MeloTroveUI provider={demoMeloTroveProvider} />
-    </DemoMeloTroveProviderRefresh>
-  );
+  return <MeloTroveUI provider={demoMeloTroveProvider} />;
 }
 
 const bothAxesHash =
@@ -75,6 +68,51 @@ it("renders an unpublished-only deep link", () => {
   render(<CatalogDemo />);
 
   expect(screen.getByRole("row", { name: /Не опубликовано/ })).toBeVisible();
+});
+
+it("commits pending typing when an independent axis changes", () => {
+  render(<CatalogDemo />);
+
+  fireEvent.change(
+    screen.getByRole("searchbox", { name: "Поиск в медиатеке" }),
+    {
+      target: { value: "Arden" },
+    },
+  );
+  fireEvent.click(
+    within(screen.getByRole("row", { name: /Опубликовано/ })).getByRole(
+      "button",
+    ),
+  );
+  expect(window.location.hash).toBe(
+    "#/library?view=albums&q=Arden&publication=all&availability=available",
+  );
+});
+
+it("drops pending typing on route exit", () => {
+  render(<CatalogDemo />);
+
+  fireEvent.change(
+    screen.getByRole("searchbox", { name: "Поиск в медиатеке" }),
+    {
+      target: { value: "Arden" },
+    },
+  );
+  act(() => {
+    window.history.replaceState(null, "", "#/sources");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  });
+  act(() => vi.advanceTimersByTime(300));
+  expect(window.location.hash).toBe("#/sources");
+
+  act(() => {
+    window.history.replaceState(null, "", bothAxesHash);
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  });
+  expect(
+    screen.getByRole("searchbox", { name: "Поиск в медиатеке" }),
+  ).toHaveValue("");
+  expect(window.location.hash).toBe(bothAxesHash);
 });
 
 it("resets pending root typing and both axes in one action", () => {

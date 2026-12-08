@@ -21,9 +21,11 @@ afterEach(() => {
 });
 
 it.each([
-  "en",
-  "ru",
-] as const)("localizes directory controls and associated errors in %s", async (locale) => {
+  ["en", "/not-in-the-demo-tree", "notFound"],
+  ["ru", "/not-in-the-demo-tree", "notFound"],
+  ["en", "/mnt/archive", "unreadable"],
+  ["ru", "/mnt/archive", "unreadable"],
+] as const)("localizes directory controls and errors in %s for %s", async (locale, path, failure) => {
   const copy = directoryPickerMessages[locale];
   const onChoose = vi.fn();
   render(
@@ -40,12 +42,12 @@ it.each([
   const picker = screen.getByRole("button", { name: `${copy.editPath}: /` });
   fireEvent.click(picker);
   const field = screen.getByRole("textbox", { name: copy.pathLabel });
-  fireEvent.change(field, { target: { value: "/not-in-the-demo-tree" } });
+  fireEvent.change(field, { target: { value: path } });
   fireEvent.keyDown(field, { key: "Enter" });
-  expect(await screen.findByRole("alert")).toHaveTextContent(copy.notFound);
+  expect(await screen.findByRole("alert")).toHaveTextContent(copy[failure]);
   expect(field).toHaveAttribute("aria-invalid", "true");
-  expect(field).toHaveAccessibleDescription(copy.notFound);
-  expect(field).toHaveValue("/not-in-the-demo-tree");
+  expect(field).toHaveAccessibleDescription(copy[failure]);
+  expect(field).toHaveValue(path);
   expect(screen.getByRole("button", { name: copy.choose })).toBeDisabled();
   expect(onChoose).not.toHaveBeenCalled();
 });

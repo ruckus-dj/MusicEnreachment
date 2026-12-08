@@ -1,14 +1,11 @@
-import { type ComponentType, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { Locale } from "../../i18n/types";
-import type {
-  GenrePickerCatalog,
-  GenreReference,
-} from "../library/GenrePicker";
+import type { GenreReference } from "../library/GenrePicker";
 import { LocalRecordingArtistField } from "../local-release/LocalRecordingArtistField";
 import {
+  LocalReleaseGenreCatalogContent,
+  type LocalReleaseGenreCatalogModel,
   LocalReleaseGenreCatalogOutlet,
-  type LocalReleaseGenreCatalogProviderProps,
-  type LocalReleaseGenreSelectionAdapter,
 } from "../local-release/LocalReleaseGenreCatalogOutlet";
 import {
   type FindLocalArtists,
@@ -46,9 +43,7 @@ export function OwnCatalogRecordingEditor({
   initialValues,
   findArtists,
   saveArtist,
-  genreCatalogProvider,
-  genreCatalogModel,
-  genreCatalogSelection,
+  useGenreCatalog,
   onSave,
   onBack,
 }: {
@@ -57,21 +52,12 @@ export function OwnCatalogRecordingEditor({
   initialValues?: OwnCatalogRecordingDraft;
   findArtists: FindLocalArtists;
   saveArtist: SaveLocalArtist;
-  /**
-   * Stable host provider mounted with this editor opening. Live hosts keep the
-   * original catalog hook inside it so a new opening starts with fresh state.
-   */
-  genreCatalogProvider: ComponentType<LocalReleaseGenreCatalogProviderProps>;
-  /** Demo hosts may bind an already-built catalog model instead of a hook. */
-  genreCatalogModel?: GenrePickerCatalog;
-  /** Demo-only projection for stored draft rows; live leaves this unset. */
-  genreCatalogSelection?: LocalReleaseGenreSelectionAdapter;
+  useGenreCatalog: () => LocalReleaseGenreCatalogModel;
   onSave: (draft: OwnCatalogRecordingDraft) => void | Promise<void>;
   onBack: () => void;
 }) {
   const m = (key: OwnCatalogMessage) => ownCatalogMessage(locale, key);
   const copy = localReleaseMessages[locale];
-  const GenreCatalogProvider = genreCatalogProvider;
   const [title, setTitle] = useState(initialValues?.title ?? "");
   const [duration, setDuration] = useState(initialValues?.durationInput ?? "");
   const [tags, setTags] = useState(initialValues?.tags ?? "");
@@ -153,10 +139,7 @@ export function OwnCatalogRecordingEditor({
         ]}
         fieldError={badDuration ? m("badDuration") : undefined}
         genre={
-          <GenreCatalogProvider
-            model={genreCatalogModel}
-            selection={genreCatalogSelection}
-          >
+          <LocalReleaseGenreCatalogContent useModel={useGenreCatalog}>
             <LocalReleaseGenreCatalogOutlet
               locale={locale}
               owner="recording"
@@ -164,7 +147,7 @@ export function OwnCatalogRecordingEditor({
               onChange={setGenres}
               disabled={saving}
             />
-          </GenreCatalogProvider>
+          </LocalReleaseGenreCatalogContent>
         }
         extra={
           <LocalRecordingArtistField

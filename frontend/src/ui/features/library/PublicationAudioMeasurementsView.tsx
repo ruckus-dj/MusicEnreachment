@@ -9,7 +9,7 @@ export type PublicationAudioMeasurementTags = Record<
   readonly string[] | null | undefined
 >;
 
-export interface PublicationAudioMeasurementsViewProps {
+interface PublicationAudioMeasurementsViewProps {
   locale: "en" | "ru";
   /** Tags of the current publication; an absent tag stays explicitly empty. */
   tags: PublicationAudioMeasurementTags;

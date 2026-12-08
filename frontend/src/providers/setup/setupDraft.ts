@@ -4,7 +4,7 @@ import type {
 } from "../../api/generated/client.schemas";
 
 /** Tab-scoped, non-secret Setup form drafts. */
-export const setupDraftKey = "melotrove.setup.draft";
+const setupDraftKey = "melotrove.setup.draft";
 export const setupDraftVersion = 1;
 
 export const setupDraftToolKinds = ["ffmpeg", "fpcalc"] as const;

@@ -21,21 +21,27 @@ import type {
   OperationResponse,
 } from "../../api/generated/client.schemas";
 import { I18nProvider, useI18n } from "../../app/i18n/host";
-import { useHashLocation } from "../../app/navigation/hashLocation";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
+import { useHashLocation } from "../../ui/app/hashLocation";
+import { IncomingWorkspaceView } from "../../ui/features/incoming/IncomingWorkspaceView";
 import {
   type IncomingGroupsRoute,
   incomingGroupMatchingHref,
   incomingGroupsListHref,
-  incomingGroupsListRoute,
   parseIncomingGroupsRoute,
 } from "../../ui/features/incoming/incomingGroupsRoute";
 import {
   nextIncomingConfirmOrder,
   saveIncomingConfirmReceipt,
 } from "./confirmReceipts";
-import { IncomingGroupReviewScreen } from "./IncomingGroupReviewScreen";
+import { useProductionIncomingModel } from "./IncomingGroupReviewScreen";
+import { incomingGroupCountQueryKey } from "./incomingGroupsQueryKeys";
+
+const incomingGroupsListRoute: IncomingGroupsRoute = {
+  view: "list",
+  expandedGroupIds: [],
+};
 
 const ids = {
   group: "group-1",
@@ -300,7 +306,8 @@ function setup(
 function IncomingRouteHarness() {
   const hash = useHashLocation();
   const route = parseIncomingGroupsRoute(hash) ?? incomingGroupsListRoute;
-  return <IncomingGroupReviewScreen route={route} />;
+  const model = useProductionIncomingModel();
+  return <IncomingWorkspaceView {...model} route={route} />;
 }
 
 async function openMatching(locale: "en" | "ru" = "ru") {
@@ -456,6 +463,34 @@ it("opens one group matching route from the list and keeps the draft when return
   expectAssigned("folder/01.flac", "Диск 1 · трек 1 · Открытие");
 });
 
+it("mounts the Local creation editor only on its route and preserves the matching draft", async () => {
+  setup(review(), "ru", undefined, false, {
+    view: "matching",
+    groupId: ids.group,
+    releaseId: ids.releaseOne,
+  });
+  const create = await screen.findByRole("link", {
+    name: "Создать свой релиз",
+  });
+  expect(
+    screen.queryByRole("heading", { name: "Создать свой релиз" }),
+  ).not.toBeInTheDocument();
+  await screen.findByRole("button", { name: "Выбрать folder/01.flac" });
+  assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
+
+  fireEvent.click(create);
+  expect(
+    await screen.findByRole("heading", { name: "Создать свой релиз" }),
+  ).toHaveFocus();
+  expect(
+    screen.queryByRole("region", { name: /Сопоставление/ }),
+  ).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+  await openMatching();
+  expectAssigned("folder/01.flac", "Диск 1 · трек 1 · Открытие");
+});
+
 it("does not refetch a closed group's review after returning to the list", async () => {
   const counts: RequestCounts = { groups: 0, review: 0, preview: 0 };
   const queryClient = setup(review(), "ru", counts);
@@ -482,8 +517,50 @@ it("does not refetch a closed group's review after returning to the list", async
   expect(counts.review).toBe(closedReads);
 });
 
+it("reads the publication queue only while its list tab is active", async () => {
+  const positions = vi.fn();
+  server.use(
+    http.get("/api/library/positions", () => {
+      positions();
+      return HttpResponse.json({ items: [], total: 0 });
+    }),
+  );
+  const queryClient = setup();
+  await screen.findByRole("button", { name: "Файлы группы «Исходник»" });
+  expect(positions).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("tab", { name: "К публикации" }));
+  expect(
+    await screen.findByRole("tab", { name: "Готовы к публикации: 0" }),
+  ).toBeVisible();
+  expect(window.location.hash).toBe("#/incoming-groups?tab=publication");
+  expect(positions).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(screen.getByRole("tab", { name: "Сопоставление: 1" }));
+  window.location.hash = `${incomingGroupMatchingHref(ids.group)}?tab=publication`;
+  await openMatching();
+  await act(async () => {
+    await queryClient.refetchQueries({
+      queryKey: ["incoming", "publication-queue"],
+      type: "active",
+    });
+  });
+  expect(positions).toHaveBeenCalledTimes(1);
+});
+
 it("previews and confirms only the chosen file when creating a new group", async () => {
-  setup();
+  const queryClient = setup();
+  const invalidate = queryClient.invalidateQueries.bind(queryClient);
+  let finishCountRefresh = () => {};
+  const countRefresh = new Promise<void>((resolve) => {
+    finishCountRefresh = resolve;
+  });
+  vi.spyOn(queryClient, "invalidateQueries").mockImplementation(
+    (filters, options) =>
+      filters?.queryKey?.at(-1) === incomingGroupCountQueryKey().at(-1)
+        ? countRefresh
+        : invalidate(filters, options),
+  );
   const split = vi.fn();
   const confirm = vi.fn();
   const original = incomingGroups();
@@ -561,6 +638,23 @@ it("previews and confirms only the chosen file when creating a new group", async
       incomingGroupMatchingHref("confirmed-remainder"),
     ]),
   );
+  const remainder = screen
+    .getAllByRole("link")
+    .find(
+      (link) =>
+        link.getAttribute("href") ===
+        incomingGroupMatchingHref("confirmed-remainder"),
+    )
+    ?.closest("tr");
+  if (!remainder) throw new Error("Missing remainder group row");
+  await waitFor(() => {
+    const disclosure = within(remainder).getByRole("button", {
+      name: /^Файлы группы/,
+    });
+    expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    expect(disclosure).toHaveFocus();
+  });
+  finishCountRefresh();
 });
 
 it("sorts source files before an edition is selected", async () => {
@@ -669,6 +763,45 @@ it("restores the selected release from the URL without another first release", a
   );
   expect(screen.getByRole("heading", { name: /^Сопоставление/ })).toBe(heading);
   expect(heading).toHaveFocus();
+});
+
+it("keeps the same-group lock but ignores a stale preview error after a URL release switch", async () => {
+  setup(review(), "ru", undefined, false, {
+    view: "matching",
+    groupId: ids.group,
+    releaseId: ids.releaseOne,
+  });
+  const started = vi.fn();
+  let releaseReply = () => {};
+  const reply = new Promise<void>((resolve) => {
+    releaseReply = resolve;
+  });
+  server.use(
+    http.post("/api/incoming-groups/:groupId/matching/preview", async () => {
+      started();
+      await reply;
+      return HttpResponse.json(
+        { detail: "Failure from old preview" },
+        { status: 409 },
+      );
+    }),
+  );
+  await chooseRelease();
+  assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначений" }),
+  );
+  await waitFor(() => expect(started).toHaveBeenCalledOnce());
+
+  window.location.hash = incomingGroupMatchingHref(ids.group, ids.releaseTwo);
+  const editions = screen.getByLabelText("Издание (выбор вручную)");
+  await waitFor(() => expect(editions).toHaveValue(ids.releaseTwo));
+  expect(editions).toBeDisabled();
+  releaseReply();
+  await waitFor(() => expect(editions).toBeEnabled());
+  expect(
+    screen.queryByText("Failure from old preview"),
+  ).not.toBeInTheDocument();
 });
 
 it("changes locale without resetting assignments, preview, feedback, or queries", async () => {

@@ -1,7 +1,12 @@
 import type { ReactNode } from "react";
 import { AppButton } from "../../components/AppButton";
-
-export type SourceRootOverviewTone = "available" | "unavailable" | "unknown";
+import { sourceMessage } from "./sourceMessages";
+import {
+	type SourceAvailability,
+	type SourceInventoryFacts,
+	sourceInventoryLabel,
+	sourceScanDate,
+} from "./sourceRootFacts";
 
 type SourceRootOverviewFact = {
 	key: string;
@@ -15,15 +20,11 @@ export type SourceRootOverviewViewProps = {
 	name: string;
 	path: string;
 	mode: "in_place" | "staged";
-	availability: SourceRootOverviewTone;
+	availability: SourceAvailability;
 	availabilityNote?: string;
-	lastScan: { label: string; dateTime?: string };
-	inventory: {
-		label: string;
-		path?: string;
-		stale?: boolean;
-	};
-	onRemove: () => void;
+	lastSuccessfulScanAt?: string;
+	inventory: SourceInventoryFacts;
+	onRemove?: () => void;
 };
 
 const labels = {
@@ -70,7 +71,7 @@ const panel =
 const summary =
 	"m-0 grid grid-cols-[minmax(130px,.3fr)_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-sm max-[600px]:grid-cols-1";
 const note = "mt-1 block text-xs text-[var(--muted)]";
-const stateTones: Record<SourceRootOverviewTone, string> = {
+const stateTones: Record<SourceAvailability, string> = {
 	available:
 		"border border-[color-mix(in_srgb,var(--success)_25%,transparent)] bg-[var(--success-soft)] text-[var(--success)]",
 	unavailable:
@@ -86,7 +87,7 @@ export function SourceRootOverviewView({
 	mode,
 	availability,
 	availabilityNote,
-	lastScan,
+	lastSuccessfulScanAt,
 	inventory,
 	onRemove,
 }: SourceRootOverviewViewProps) {
@@ -120,16 +121,20 @@ export function SourceRootOverviewView({
 		{
 			key: "lastScan",
 			label: text.lastScan,
-			value: lastScan.dateTime ? (
-				<time dateTime={lastScan.dateTime}>{lastScan.label}</time>
+			value: lastSuccessfulScanAt ? (
+				<time dateTime={lastSuccessfulScanAt}>
+					{sourceScanDate(locale, lastSuccessfulScanAt)}
+				</time>
 			) : (
-				<span className="text-[var(--muted)]">{lastScan.label}</span>
+				<span className="text-[var(--muted)]">
+					{sourceMessage(locale, "neverScanned")}
+				</span>
 			),
 		},
 		{
 			key: "inventory",
 			label: text.inventory,
-			value: inventory.label,
+			value: sourceInventoryLabel(locale, inventory),
 		},
 	];
 	if (inventory.path) {
@@ -155,11 +160,13 @@ export function SourceRootOverviewView({
 					</div>
 				))}
 			</dl>
-			<div className="mt-3 flex flex-wrap items-center gap-2">
-				<AppButton aria-label={`${text.remove} ${name}`} onPress={onRemove}>
-					{text.remove}
-				</AppButton>
-			</div>
+			{onRemove && (
+				<div className="mt-3 flex flex-wrap items-center gap-2">
+					<AppButton aria-label={`${text.remove} ${name}`} onPress={onRemove}>
+						{text.remove}
+					</AppButton>
+				</div>
+			)}
 		</section>
 	);
 }

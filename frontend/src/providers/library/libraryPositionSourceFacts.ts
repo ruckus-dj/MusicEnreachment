@@ -1,11 +1,12 @@
 import type { LibrarySourceAudioResponse } from "../../api/generated/client.schemas";
+import type { LibraryRowAudio } from "../../ui/features/library/libraryRowFacts";
 
 /**
  * Source facts shared by release tracks and catalog positions. Release tracks
  * expose linked variants directly, while catalog positions report their count
  * and may not observe current availability at all.
  */
-export type LibraryPositionSourceFactsInput = {
+type LibraryPositionSourceFactsInput = {
   /** Linked variants, when the caller reads them directly. */
   sources?: readonly unknown[] | null;
   /**
@@ -25,11 +26,13 @@ export function libraryPositionSourceFacts(
 ) {
   const sources = position.sources ?? [];
   const audio = position.source_audio;
-  const properties = [
-    audio?.bits_per_sample != null ? `${audio.bits_per_sample} bit` : null,
-    audio?.sample_rate_hz != null ? `${audio.sample_rate_hz / 1000} kHz` : null,
-    audio?.bit_rate != null ? `${audio.bit_rate} bit/s` : null,
-  ].filter((fact) => fact !== null);
+  const measurements: LibraryRowAudio | undefined = audio
+    ? {
+        bitsPerSample: audio.bits_per_sample,
+        sampleRateHz: audio.sample_rate_hz,
+        bitRate: audio.bit_rate,
+      }
+    : undefined;
 
   return {
     sourceCount: position.source_variant_count ?? sources.length,
@@ -41,6 +44,6 @@ export function libraryPositionSourceFacts(
       (position.source_variant_count === undefined && sources.length === 0
         ? 0
         : undefined),
-    properties: properties.length ? properties.join(" · ") : undefined,
+    audio: measurements,
   };
 }

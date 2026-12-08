@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import { useEffect } from "react";
 import { expect, it, vi } from "vitest";
+import type { ArtistReleasePositionsModel } from "./ArtistReleasePositionsView";
 import {
   type ArtistHeadingModel,
   ArtistScreenView,
@@ -20,11 +22,29 @@ const heading: ArtistHeadingModel = {
 
 const content: ArtistScreenViewContent = {
   deletion: { kind: "button", isDisabled: false },
-  metadataCard: (
-    <section aria-label="Artist metadata">
-      <p>Editable metadata</p>
-    </section>
-  ),
+  metadata: {
+    values: {
+      name: "Editable metadata",
+      sortName: null,
+      disambiguation: null,
+      genre: { state: "absent", value: [] },
+    },
+    revision: "mira",
+    genreCatalog: {
+      options: [],
+      query: "",
+      onQueryChange: () => {},
+      loading: false,
+      catalogError: "",
+      onClearCatalogError: () => {},
+      onRetryCatalog: () => {},
+      catalogStatusLoading: false,
+      catalogStatusError: "",
+      onOpenCatalog: () => {},
+      onRetryStatus: () => {},
+    },
+    onSave: async () => {},
+  },
   query: "",
   filter: "all",
   onQueryChange: () => undefined,
@@ -43,7 +63,7 @@ function artistView(
       libraryHref="#/library"
       heading={{ ...heading, ...rest }}
       deletion={rest.deletion ?? content.deletion}
-      metadataCard={rest.metadataCard ?? content.metadataCard}
+      metadata={rest.metadata ?? content.metadata}
       query={rest.query ?? content.query}
       filter={rest.filter ?? content.filter}
       onQueryChange={rest.onQueryChange ?? content.onQueryChange}
@@ -139,4 +159,53 @@ it("renders the exact provider page as the header source link", () => {
   expect(
     screen.getAllByRole("link").map((link) => link.getAttribute("href")),
   ).toContain(providerHref);
+});
+
+it("mounts an edition's position reader only while its disclosure is expanded", () => {
+  const mount = vi.fn();
+  const unmount = vi.fn();
+  function usePositions(): ArtistReleasePositionsModel {
+    useEffect(() => {
+      mount();
+      return () => unmount();
+    }, []);
+    return { state: "loading" };
+  }
+
+  renderArtist({
+    releases: {
+      state: "ready",
+      rows: [
+        {
+          kind: "edition",
+          edition: {
+            key: "signals",
+            title: "Signals",
+            year: "2026",
+            catalog: "",
+            ariaLabel: "Signals",
+            artwork: { title: "Signals" },
+            positionCount: 1,
+            country: "",
+            label: "",
+            publishedCount: 0,
+            providerTrackCount: null,
+            metadataChangedCount: 0,
+            positions: { key: "signals", useModel: usePositions },
+          },
+        },
+      ],
+    },
+  });
+
+  expect(mount).not.toHaveBeenCalled();
+  fireEvent.click(
+    screen.getByRole("button", { name: /show positions: signals/i }),
+  );
+  expect(mount).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole("status")).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", { name: /hide positions: signals/i }),
+  );
+  expect(unmount).toHaveBeenCalledTimes(1);
 });

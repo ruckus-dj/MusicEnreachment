@@ -844,12 +844,3 @@ func allowedRedirect(u *url.URL, testHost string) bool {
 	}
 	return testHost != "" && strings.EqualFold(u.Host, testHost)
 }
-
-// newClientWithEndpoint is deliberately package-private for httptest only.
-func newClientWithEndpoint(client *http.Client, endpoint string) (*Client, error) {
-	u, err := url.Parse(endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errors.New("invalid cover art test endpoint")
-	}
-	return newClient(client, strings.TrimRight(endpoint, "/"), u.Host), nil
-}

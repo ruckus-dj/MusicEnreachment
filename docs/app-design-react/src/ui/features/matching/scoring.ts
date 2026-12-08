@@ -34,7 +34,7 @@ export function matchingBoardAutomaticForRelease(
  * recognized only when its release entry contains member records; a scoped map
  * keeps track-score records at the first level.
  */
-export function matchingBoardScoresForRelease(
+function matchingBoardScoresForRelease(
   savedScores: MatchingWorkspaceSavedScores | null | undefined,
   release: MatchingWorkspaceRelease,
 ): Readonly<Record<string, Readonly<Record<string, number>>>> {
@@ -52,19 +52,6 @@ export function matchingBoardScoresForRelease(
   return savedScores as Readonly<
     Record<string, Readonly<Record<string, number>>>
   >;
-}
-
-export function matchingBoardSavedTrack(
-  automaticAssignments:
-    | MatchingWorkspaceAutomaticAssignments
-    | null
-    | undefined,
-  release: MatchingWorkspaceRelease,
-  memberId: string,
-): string | undefined {
-  return matchingBoardAutomaticForRelease(automaticAssignments, release)[
-    memberId
-  ];
 }
 
 export function matchingBoardSavedScore(

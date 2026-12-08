@@ -1,24 +1,16 @@
 import type { SourceRootResponse } from "../../api/generated/client.schemas";
+import type { SourceError } from "../../ui/features/sources/sourceError";
 import {
   type SourceMessageKey,
   sourceMessage,
 } from "../../ui/features/sources/sourceMessages";
+import type { SourceInventoryFacts } from "../../ui/features/sources/sourceRootFacts";
 import type { Locale } from "../../ui/i18n/locale";
 
-export type SourceError =
-  | {
-      type: "message";
-      key: SourceMessageKey;
-      values?: Record<string, string | number>;
-      prefix?: SourceError;
-      suffix?: SourceError;
-    }
-  | {
-      type: "diagnostic";
-      message: string;
-      prefix?: SourceError;
-      suffix?: SourceError;
-    };
+export {
+  renderSourceError,
+  type SourceError,
+} from "../../ui/features/sources/sourceError";
 
 class SourceRequestError extends Error {
   constructor(readonly sourceError: SourceError) {
@@ -52,25 +44,7 @@ export function sourceDiagnosticFailure(
   });
 }
 
-export function renderSourceError(error: SourceError, locale: Locale): string {
-  if (error.type === "diagnostic")
-    return [
-      error.prefix && renderSourceError(error.prefix, locale),
-      error.message,
-      error.suffix && renderSourceError(error.suffix, locale),
-    ]
-      .filter(Boolean)
-      .join(" ");
-  return [
-    error.prefix && renderSourceError(error.prefix, locale),
-    sourceMessage(locale, error.key, error.values),
-    error.suffix && renderSourceError(error.suffix, locale),
-  ]
-    .filter(Boolean)
-    .join(" ");
-}
-
-export type SourceAction = "list" | "read" | "create" | "edit" | "delete";
+type SourceAction = "list" | "read" | "create" | "edit" | "delete";
 export const sourceSettingsMutationKey = ["source-settings"] as const;
 
 export function message(reason: unknown): SourceError {
@@ -120,45 +94,14 @@ export function statusLabel(
   return sourceMessage(locale, "sourceUnchecked");
 }
 
-function fileCount(count: number, locale: Locale): string {
-  const formatted = new Intl.NumberFormat(
-    locale === "ru" ? "ru-RU" : "en-US",
-  ).format(count);
-  const plural = new Intl.PluralRules(
-    locale === "ru" ? "ru-RU" : "en-US",
-  ).select(count);
-  const key =
-    locale === "ru"
-      ? plural === "one"
-        ? "fileCountOne"
-        : plural === "few"
-          ? "fileCountFew"
-          : "fileCountMany"
-      : count === 1
-        ? "fileCountOne"
-        : "fileCountOther";
-  return sourceMessage(locale, key, { count: formatted });
-}
-
-export function lastScanLabel(
+export function sourceInventoryFacts(
   root: SourceRootResponse,
-  locale: Locale,
-): string {
-  return root.last_successful_scan_at
-    ? new Intl.DateTimeFormat(locale === "ru" ? "ru-RU" : "en-US", {
-        dateStyle: "short",
-        timeStyle: "short",
-      }).format(new Date(root.last_successful_scan_at))
-    : sourceMessage(locale, "neverScanned");
-}
-
-export function inventoryLabel(
-  root: SourceRootResponse,
-  locale: Locale,
-): string {
-  return root.scan_generation === 0
-    ? sourceMessage(locale, "neverScanned")
-    : fileCount(root.location_count, locale);
+): SourceInventoryFacts {
+  return {
+    count: root.scan_generation > 0 ? root.location_count : undefined,
+    path: root.inventory_path,
+    stale: root.stale,
+  };
 }
 
 export function inventoryAvailabilityNote(
@@ -176,16 +119,5 @@ export function inventoryScopeNote(
 ): string {
   return root.stale && root.inventory_path
     ? sourceMessage(locale, "oldInventoryPath", { path: root.inventory_path })
-    : "";
-}
-
-export function inventoryEmptyNote(
-  root: SourceRootResponse,
-  locale: Locale,
-): string {
-  return root.status === "available" &&
-    root.scan_generation > 0 &&
-    root.location_count === 0
-    ? sourceMessage(locale, "emptyInventory")
     : "";
 }

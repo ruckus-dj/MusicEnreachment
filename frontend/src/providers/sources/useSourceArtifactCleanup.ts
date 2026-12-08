@@ -11,6 +11,7 @@ import type {
   OperationResponse,
   SourceAnalysisArtifactCleanupCandidate,
 } from "../../api/generated/client.schemas";
+import type { SourceArtifactCleanupAdmission } from "../../ui/features/sources/SourceArtifactCleanupView";
 import { message, sourceError, sourceResponseError } from "./sourcesApi";
 
 const pending = (operation: OperationResponse) =>
@@ -31,7 +32,6 @@ export function useSourceArtifactCleanup() {
     SourceAnalysisArtifactCleanupCandidate[]
   >([]);
   const [batchCount, setBatchCount] = useState<number>();
-  const [selected, setSelected] = useState<string[]>([]);
   const [submitted, setSubmitted] = useState<string[]>([]);
   const [operation, setOperation] = useState<OperationResponse>();
   const [loading, setLoading] = useState(true);
@@ -43,12 +43,12 @@ export function useSourceArtifactCleanup() {
   const candidateRequest = useRef<AbortController | undefined>(undefined);
   const actionRequest = useRef<AbortController | undefined>(undefined);
 
-  const load = useCallback(async (preserveError = false) => {
+  const load = useCallback(async () => {
     candidateRequest.current?.abort();
     const request = new AbortController();
     candidateRequest.current = request;
     setLoading(true);
-    if (!preserveError) setError(null);
+    setError(null);
     try {
       const response = await listSourceAnalysisArtifactCleanupCandidates({
         signal: request.signal,
@@ -110,20 +110,13 @@ export function useSourceArtifactCleanup() {
     }
     if (operation && wasPending.current) {
       wasPending.current = false;
-      setSelected([]);
       void load();
     }
   }, [isPending, operation, load]);
 
-  function toggle(id: string) {
-    setSelected((current) =>
-      current.includes(id)
-        ? current.filter((selectedId) => selectedId !== id)
-        : [...current, id],
-    );
-  }
-
-  async function start(ids: readonly string[]) {
+  async function start(
+    ids: readonly string[],
+  ): Promise<SourceArtifactCleanupAdmission> {
     if (
       !ids.length ||
       ids.length > 1000 ||
@@ -131,7 +124,8 @@ export function useSourceArtifactCleanup() {
       (operationSnapshot.current && pending(operationSnapshot.current)) ||
       lifetime.current.signal.aborted
     )
-      return;
+      return { kind: "rejected", error: sourceError("requestFailed") };
+    const confirmedIds = [...ids];
     const request = new AbortController();
     // Claim the action synchronously: React state updates do not prevent two
     // same-tick callers from issuing duplicate destructive POSTs.
@@ -140,21 +134,29 @@ export function useSourceArtifactCleanup() {
     setError(null);
     try {
       const response = await cleanupSourceAnalysisArtifacts(
-        { artifact_ids: [...ids] },
+        { artifact_ids: confirmedIds },
         { signal: request.signal },
       );
-      if (request.signal.aborted || lifetime.current.signal.aborted) return;
-      if (response.status !== 202) {
-        if (response.status === 409) void load(true);
-        throw requestFailure(response);
+      if (request.signal.aborted || lifetime.current.signal.aborted)
+        return { kind: "rejected", error: sourceError("requestFailed") };
+      if (response.status === 409) {
+        void load();
+        // Setup can also return 409. Only the cleanup admission conflict means
+        // the confirmed IDs are stale.
+        if (
+          response.data?.detail ===
+          "selected artifacts could not be admitted for cleanup"
+        )
+          return { kind: "stale" };
       }
+      if (response.status !== 202) throw requestFailure(response);
       wasPending.current = true;
-      setSubmitted([...ids]);
+      setSubmitted(confirmedIds);
       operationSnapshot.current = response.data;
       setOperation(response.data);
+      return { kind: "accepted", operationId: response.data.id };
     } catch (reason) {
-      if (!request.signal.aborted && !lifetime.current.signal.aborted)
-        setError(message(reason));
+      return { kind: "rejected", error: message(reason) };
     } finally {
       if (
         actionRequest.current === request &&
@@ -170,7 +172,6 @@ export function useSourceArtifactCleanup() {
   return {
     candidates,
     batchCount,
-    selected,
     submitted,
     operation,
     results,
@@ -180,7 +181,6 @@ export function useSourceArtifactCleanup() {
     streamError,
     isPending,
     load,
-    toggle,
     start,
   };
 }

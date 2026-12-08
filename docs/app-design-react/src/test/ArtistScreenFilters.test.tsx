@@ -1,12 +1,11 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ArtistScreen } from "../demo/providers/library/ArtistScreen";
 import {
   originalArtists,
   originalFiles,
   originalReleases,
 } from "../demo/providers/library/catalogData";
-import { ApplicationRouteOutlet } from "../ui/app/ApplicationRouteOutlet";
+import { ArtistScreenHarness } from "./ArtistScreenHarness";
 
 const artistHash =
   "#/library/artists/mira?view=artists&q=Mira&publication=published&availability=all";
@@ -17,15 +16,11 @@ const clearedHash =
 
 function renderArtist() {
   return render(
-    <ApplicationRouteOutlet
-      route="library-artist"
-      provider={ArtistScreen}
-      providerProps={{
-        artistId: "mira",
-        artists: originalArtists,
-        releases: originalReleases,
-        files: originalFiles,
-      }}
+    <ArtistScreenHarness
+      artistId="mira"
+      artists={originalArtists}
+      releases={originalReleases}
+      files={originalFiles}
     />,
   );
 }

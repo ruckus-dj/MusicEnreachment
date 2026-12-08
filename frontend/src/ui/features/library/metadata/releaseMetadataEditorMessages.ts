@@ -38,7 +38,7 @@ export type ReleaseFieldKey =
   | "disc_number"
   | "disc_total";
 
-export type ReleaseScalarFieldKind =
+type ReleaseScalarFieldKind =
   | "text"
   | "date"
   | "list"
@@ -47,7 +47,7 @@ export type ReleaseScalarFieldKind =
   | "number"
   | "advisory";
 
-export type ReleaseScalarField = {
+type ReleaseScalarField = {
   /** Backend metadata key and label catalog key. */
   key: Exclude<ReleaseFieldKey, "genre">;
   /** Portable registry key used by the design host. */
@@ -116,12 +116,6 @@ export const releaseAdditionalFields = [
   { key: "website", metadataKey: "website", kind: "text" },
 ] as const satisfies readonly ReleaseScalarField[];
 
-export const releaseScalarFields = [
-  ...releaseBasicsFields,
-  ...releaseDetailFields,
-  ...releaseAdditionalFields,
-] as const;
-
 /** Shared order, kind, transport identity and group for recording scalars in both hosts. */
 export const recordingScalarFields = [
   { key: "title", metadataKey: "title", kind: "text", group: "main" },
@@ -180,22 +174,6 @@ export const recordingScalarFields = [
 export const recordingBasicsFields = recordingScalarFields.filter(
   ({ key }) => key === "title" || key === "isrc" || key === "content_advisory",
 );
-
-export function releaseScalarFieldLabel(
-  locale: keyof typeof releaseMetadataEditorMessages,
-  field: ReleaseScalarField,
-): string {
-  return releaseMetadataEditorMessages[locale].labels[field.key];
-}
-
-export function releaseScalarFieldHint(
-  locale: keyof typeof releaseMetadataEditorMessages,
-  field: ReleaseScalarField,
-): string | undefined {
-  return field.hint
-    ? releaseMetadataEditorMessages[locale][field.hint]
-    : undefined;
-}
 
 export function libraryMetadataScalarChoices(
   locale: keyof typeof releaseMetadataEditorMessages,

@@ -1,15 +1,9 @@
-import { useState } from "react";
+import type { ReactNode } from "react";
 import { Tab, TabList, TabPanel, Tabs } from "react-aria-components";
 import type { Locale } from "../../i18n/types";
-import {
-  IncomingGroupsOverviewView,
-  type IncomingGroupsOverviewViewProps,
-} from "./IncomingGroupsOverviewView";
-import {
-  IncomingGroupsPanel,
-  IncomingPageHeading,
-} from "./IncomingGroupsPanel";
+import { IncomingPageHeading } from "./IncomingGroupsPanel";
 import { IncomingPublicationView } from "./IncomingPublicationView";
+import type { IncomingListSection } from "./incomingGroupsRoute";
 import {
   type IncomingPublicationModel,
   incomingPublicationCounts,
@@ -94,15 +88,10 @@ function SpinnerIcon() {
 }
 
 /**
- * Copy-ready incoming list composition.
- *
- * The provider owns the groups model, automatic processing and regrouping
- * workflows. This view owns the section heading and action, the optional
- * processing stages, notice, loading and error regions, the groups panel and
- * the overview table supplied through `panel`. An optional publication queue
- * moves the groups under the default section tab without changing them.
+ * Layout and tab presentation; the portable list outlet binds the route and
+ * adapts the host snapshot to the groups panel.
  */
-export type IncomingScreenViewProps = {
+type IncomingScreenViewProps = {
   locale: Locale;
   hidden?: boolean;
   headingAction: { label: string; onPress: () => void };
@@ -110,11 +99,11 @@ export type IncomingScreenViewProps = {
   error?: string;
   notice?: string;
   showProcessingStages?: boolean;
-  panel?: IncomingGroupsOverviewViewProps & { status?: string };
-  matchingCount?: number;
+  panel?: ReactNode;
+  matchingCount: number;
   publication?: IncomingPublicationModel;
-  selectedSection?: "matching" | "publication";
-  onSectionChange?: (section: "matching" | "publication") => void;
+  selectedSection: IncomingListSection;
+  onSectionChange: (section: IncomingListSection) => void;
 };
 
 export function IncomingScreenView({
@@ -126,22 +115,18 @@ export function IncomingScreenView({
   notice,
   showProcessingStages = false,
   panel,
-  matchingCount = panel?.rows.length ?? 0,
+  matchingCount,
   publication,
   selectedSection,
   onSectionChange,
 }: IncomingScreenViewProps) {
-  const [section, setSection] = useState<"matching" | "publication">(
-    "matching",
-  );
   const stages = stagesCopy[locale];
   const sections = sectionsCopy[locale];
   const publicationCounts =
     publication && !publication.status
       ? incomingPublicationCounts(publication.editions)
       : null;
-  const activeSection = publication ? (selectedSection ?? section) : "matching";
-  const panelStatus = panel?.status;
+  const activeSection = publication ? selectedSection : "matching";
   const stageItems = [
     {
       id: "group",
@@ -235,24 +220,7 @@ export function IncomingScreenView({
           {error}
         </p>
       ) : null}
-      {panel ? (
-        <IncomingGroupsPanel
-          locale={locale}
-          count={panel.rows.length}
-          status={panelStatus}
-        >
-          <IncomingGroupsOverviewView
-            labels={panel.labels}
-            rows={panel.rows}
-            onToggle={panel.onToggle}
-            onMove={panel.onMove}
-            onSplit={panel.onSplit}
-            disclosureRef={panel.disclosureRef}
-            disabled={panel.disabled}
-            className={panel.className}
-          />
-        </IncomingGroupsPanel>
-      ) : null}
+      {panel}
     </>
   );
   return (
@@ -272,8 +240,7 @@ export function IncomingScreenView({
           selectedKey={activeSection}
           onSelectionChange={(key) => {
             if (key !== "matching" && key !== "publication") return;
-            if (onSectionChange) onSectionChange(key);
-            else setSection(key);
+            onSectionChange(key);
           }}
           className="min-w-0"
         >

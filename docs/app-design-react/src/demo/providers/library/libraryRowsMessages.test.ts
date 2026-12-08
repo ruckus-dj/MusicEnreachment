@@ -1,15 +1,7 @@
 import { describe, expect, it } from "vitest";
-import {
-  libraryRowsMessage,
-  libraryRowsMessages,
-} from "../../../ui/features/library/libraryRowsMessages";
-import { catalog } from "../../../ui/i18n/catalog";
+import { libraryRowsMessage } from "../../../ui/features/library/libraryRowsMessages";
 
 describe("library row localization", () => {
-  it("registers the namespace in the primary i18n catalog", () => {
-    expect(catalog.libraryRows).toBe(libraryRowsMessages);
-  });
-
   it("provides an English and Russian deletion confirmation label", () => {
     for (const locale of ["en", "ru"] as const) {
       expect(libraryRowsMessage(locale, "confirmDeletion")).toBeTruthy();

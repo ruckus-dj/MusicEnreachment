@@ -1,22 +1,15 @@
-import {
-  type KeyboardEvent,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   MetadataEditorArtistsView,
   MetadataEditorBasicsView,
   MetadataEditorContributorView,
-  MetadataEditorCreditView,
   MetadataEditorExtrasView,
   MetadataEditorLabels,
+  MetadataEditorModel,
   MetadataEditorRolesView,
   MetadataEditorRoleView,
+  MetadataEditorSaveResult,
   MetadataEditorSectionView,
-  MetadataEditorViewProps,
   MetadataEditorWorksMovementView,
 } from "../../../../ui/features/library/MetadataEditorView";
 import {
@@ -26,30 +19,18 @@ import {
   metadataFilledSummary,
   metadataListActions,
 } from "../../../../ui/features/library/MetadataFieldPresentation";
-import { ArtistCreditRowsEditorView } from "../../../../ui/features/library/metadata/ArtistCreditRowsEditorView";
 import type {
   ArtistCreditDraft,
   ArtistCreditResolutionStatus,
   ArtistCreditRow,
   ArtistCreditSearchResult,
 } from "../../../../ui/features/library/metadata/artistCreditDraft";
-import { MetadataEditorNoticesView } from "../../../../ui/features/library/metadata/MetadataEditorNoticesView";
-import {
-  focusMetadataAction,
-  focusMetadataKey,
-} from "../../../../ui/features/library/metadata/metadataEditorFocus";
-import {
-  type MetadataMessageKey,
-  metadataExtraFieldLabel,
-  metadataMessage,
-} from "../../../../ui/features/library/metadata/metadataFieldMessages";
 import {
   libraryMetadataScalarChoices,
   releaseMetadataEditorMessages,
   validLibraryMetadataPartialDate,
   validLibraryMetadataPositiveNumber,
 } from "../../../../ui/features/library/metadata/releaseMetadataEditorMessages";
-import { StructuredMetadataFieldView } from "../../../../ui/features/library/metadata/StructuredMetadataFieldView";
 import type {
   MetadataMovementDraft,
   MetadataWorkDraft,
@@ -62,7 +43,11 @@ import {
   libraryReleaseEditorFields,
   metadataSummary,
 } from "./editorLayout";
-import { GenrePicker, type GenreReference } from "./GenrePicker";
+import {
+  type MetadataMessageKey,
+  metadataExtraFieldLabel,
+  metadataMessage,
+} from "./metadataFieldMessages";
 import {
   type MetadataContributor,
   type MetadataCredit,
@@ -88,6 +73,10 @@ import {
   metadataGroupLabel,
 } from "./registry";
 import type { ScopedContributors } from "./scopedContributors";
+import {
+  type GenreReference,
+  useGenrePickerDemoProvider,
+} from "./useGenrePickerDemoProvider";
 import { useScopedContributorsEditor } from "./useScopedContributorsEditor";
 
 type ArtistOption = {
@@ -124,7 +113,7 @@ export interface MetadataEditorProps {
   credits?: MetadataCredit[];
   genres?: Genre[];
   providerGenreBaseline?: { genres: GenreReference[] } | null;
-  providerLinks?: MetadataEditorViewProps["providerLinks"];
+  providerLinks?: MetadataEditorModel["providerLinks"];
   genresLoaded?: boolean;
   onLoadGenres?: () => void | Promise<void>;
   readOnly?: boolean;
@@ -262,7 +251,7 @@ function artistCreditRowsEqual(
 }
 
 /** Change detection follows the persisted shape, not derived view identity. */
-export function artistCreditDraftChanged(
+function artistCreditDraftChanged(
   draft: ArtistCreditDraft,
   saved: ArtistCreditDraft,
 ) {
@@ -281,7 +270,7 @@ function creditRows(
   artists: ArtistOption[],
   noArtist: string,
   rowKeys: readonly string[],
-): MetadataEditorCreditView[] {
+) {
   return credits.map((credit, index) => {
     const linked = artists.find((artist) => artist.id === credit.artistId);
     return {
@@ -299,40 +288,42 @@ function creditRows(
 /**
  * Metadata editor control, draft and normalisation provider.
  *
- * It preserves the controlled/uncontrolled editing contract, form draft,
- * credits/genres/extras/roles/works writes, validation, save/cancel and focus
- * restoration. The companion view owns every piece of markup.
+ * Owns form drafts, data updates and validation. The view supplies the editor
+ * mode and decides how to present command results.
  */
-export function useMetadataEditorProvider({
-  label,
-  scope,
-  values,
-  onSave,
-  artists = [],
-  credits: initialCredits,
-  genres,
-  providerGenreBaseline,
-  providerLinks,
-  genresLoaded = true,
-  onLoadGenres,
-  readOnly = false,
-  libraryMetadata = false,
-  editing: controlledEditing,
-  hideActions = false,
-  onDraftChange,
-  requiredKeys = [],
-  extraFields = [],
-  fieldStates,
-  fieldStateMode,
-  fieldLabels,
-  fieldKinds,
-  fieldHints,
-  fieldBaselines,
-  fields: suppliedFields,
-  fieldStateDisplay,
-  scopedArtistCredit,
-  scopedContributors,
-}: MetadataEditorProps): MetadataEditorViewProps {
+export function useMetadataEditorProvider(
+  {
+    label,
+    scope,
+    values,
+    onSave,
+    artists = [],
+    credits: initialCredits,
+    genres,
+    providerGenreBaseline,
+    providerLinks,
+    genresLoaded = true,
+    onLoadGenres,
+    readOnly = false,
+    libraryMetadata = false,
+    editing: controlledEditing,
+    hideActions = false,
+    onDraftChange,
+    requiredKeys = [],
+    extraFields = [],
+    fieldStates,
+    fieldStateMode,
+    fieldLabels,
+    fieldKinds,
+    fieldHints,
+    fieldBaselines,
+    fields: suppliedFields,
+    fieldStateDisplay,
+    scopedArtistCredit,
+    scopedContributors,
+  }: MetadataEditorProps,
+  draftEditing: boolean,
+): MetadataEditorModel {
   const { locale } = useI18n();
   const m = (key: MetadataMessageKey) => metadataMessage(locale, key);
   const labels: MetadataEditorLabels = {
@@ -359,8 +350,7 @@ export function useMetadataEditorProvider({
       m("label.contributorName"),
     ),
   };
-  const [internalEditing, setInternalEditing] = useState(false);
-  const editing = controlledEditing ?? internalEditing;
+  const editing = controlledEditing ?? draftEditing;
   const controlled = controlledEditing !== undefined;
   const [draft, setDraft] = useState<MetadataValues>({});
   const [draftStates, setDraftStates] = useState<
@@ -393,6 +383,7 @@ export function useMetadataEditorProvider({
     | { kind: "external"; message: string }
   >();
   const [saving, setSaving] = useState(false);
+  const writePending = useRef(false);
   const contributorEditor = useScopedContributorsEditor(
     locale,
     scopedContributors,
@@ -403,10 +394,7 @@ export function useMetadataEditorProvider({
     Record<string, ContributorDraft[]>
   >({});
   const contributorBaseline = useRef(values);
-  const contributorIdBase = useId();
   const nextContributor = useRef(0);
-  const contributorInputId = (key: string) =>
-    `${contributorIdBase}-contributor-${key}`;
   const [workRowKeys, setWorkRowKeys] = useState<string[]>([]);
   const nextAddedWork = useRef(0);
   useEffect(() => {
@@ -417,8 +405,6 @@ export function useMetadataEditorProvider({
       setDraftStates({});
     }
   }, [editing]);
-  const actionRef = useRef<HTMLDivElement>(null);
-  const editorRef = useRef<HTMLElement>(null);
   const scopedRelease = libraryMetadata && scope === "release";
   const fields = useMemo(
     () =>
@@ -568,7 +554,7 @@ export function useMetadataEditorProvider({
     setError(undefined);
   };
   const begin = () => {
-    if (controlled) return;
+    if (controlled || readOnly || writePending.current) return false;
     contributorEditor.reset();
     setContributorDrafts({});
     contributorBaseline.current = values;
@@ -592,11 +578,10 @@ export function useMetadataEditorProvider({
     setDirty(new Set());
     setDraftStates({});
     setError(undefined);
-    setInternalEditing(true);
+    return true;
   };
   const cancel = () => {
-    if (controlled) return;
-    setInternalEditing(false);
+    if (controlled || writePending.current) return false;
     setError(undefined);
     setDraft({});
     setDirty(new Set());
@@ -607,15 +592,18 @@ export function useMetadataEditorProvider({
     setDraftExtras({});
     setDirtyExtras(new Set());
     setContributorDrafts({});
-    focusMetadataAction(actionRef);
+    return true;
   };
-  const complete = async (next: MetadataValues, details?: SaveDetails) => {
+  const complete = async (
+    next: MetadataValues,
+    details?: SaveDetails,
+  ): Promise<MetadataEditorSaveResult> => {
+    writePending.current = true;
     setSaving(true);
     setError(undefined);
     try {
       if (details) await onSave(next, details);
       else await onSave(next);
-      setInternalEditing(false);
       setDraft({});
       setDirty(new Set());
       setDraftStates({});
@@ -624,34 +612,44 @@ export function useMetadataEditorProvider({
       setDirtyGenres(false);
       setDraftExtras({});
       setDirtyExtras(new Set());
+      return { kind: "saved" };
     } catch (reason) {
       setError(
         reason instanceof Error
           ? { kind: "external", message: reason.message }
           : { kind: "save" },
       );
+      return { kind: "failed" };
     } finally {
+      writePending.current = false;
       setSaving(false);
     }
   };
-  const save = () => {
+  const save = ():
+    | MetadataEditorSaveResult
+    | Promise<MetadataEditorSaveResult> => {
+    if (readOnly || writePending.current) return { kind: "blocked" };
     if (contributorEditor.invalid) {
-      focusMetadataKey(editorRef, contributorEditor.invalid);
-      return;
+      return {
+        kind: "invalid-contributor",
+        rowKey: contributorEditor.invalid,
+      };
     }
     if (contributorEditor.invalidIdentity) {
       setError({
         kind: "external",
         message: "library metadata request is invalid",
       });
-      return;
+      return { kind: "failed" };
     }
     const missingName = roles
       .flatMap((field) => contributorDrafts[field.role ?? field.key] ?? [])
       .find((row) => row.isNew && !row.name.trim());
     if (missingName) {
-      focusMetadataKey(editorRef, contributorInputId(missingName.uiKey));
-      return;
+      return {
+        kind: "invalid-contributor",
+        rowKey: missingName.uiKey,
+      };
     }
     const validatesControlledValue = (key: string) => {
       if (!fieldStates || !Object.hasOwn(fieldStates, key)) return true;
@@ -742,8 +740,9 @@ export function useMetadataEditorProvider({
         movementNameMissing,
       });
       const invalidKey = movementFocusKey ?? missingRequired ?? errors[0]?.key;
-      focusMetadataKey(editorRef, invalidKey);
-      return;
+      return invalidKey
+        ? { kind: "invalid-field", key: invalidKey }
+        : { kind: "failed" };
     }
     const update: MetadataValues = { ...values };
     for (const key of dirty) if (key in draft) update[key] = [...draft[key]];
@@ -776,7 +775,7 @@ export function useMetadataEditorProvider({
     );
     if (Object.keys(fieldStateChanges).length)
       details.fieldStates = fieldStateChanges;
-    void complete(update, Object.keys(details).length ? details : undefined);
+    return complete(update, Object.keys(details).length ? details : undefined);
   };
   const foreignFields = Object.keys(values).filter((key) => {
     if (stateControlled(key)) return false;
@@ -884,7 +883,7 @@ export function useMetadataEditorProvider({
   const addContributor = (role: string, existing: ContributorDraft[]) => {
     const row = newContributor();
     setContributorDrafts((state) => ({ ...state, [role]: [...existing, row] }));
-    focusMetadataKey(editorRef, contributorInputId(row.uiKey));
+    return row.uiKey;
   };
   const editedCredits =
     editing && !controlled
@@ -1029,21 +1028,25 @@ export function useMetadataEditorProvider({
           ),
         ),
         genreKey: genreField?.key,
-        genreControl: showGenre ? (
-          <GenrePicker
-            value={genresValue}
-            readOnly={!editing}
-            loaded={genresLoaded}
-            onLoad={onLoadGenres}
-            onChange={genreField ? changeGenreField : changeGenreFallback}
-            label={
-              genreField
-                ? metadataFieldLabel(genreField.key, locale)
-                : undefined
+        genreControl: showGenre
+          ? {
+              key: "metadata-genre",
+              useModel() {
+                const picker = useGenrePickerDemoProvider({
+                  value: genresValue,
+                  readOnly: !editing,
+                  loaded: genresLoaded,
+                  onLoad: onLoadGenres,
+                  onChange: genreField ? changeGenreField : changeGenreFallback,
+                  label: genreField
+                    ? metadataFieldLabel(genreField.key, locale)
+                    : undefined,
+                  lifetime: genreField ? `field:${genreField.key}` : "fallback",
+                });
+                return { ...picker, showLabel: true };
+              },
             }
-            lifetime={genreField ? `field:${genreField.key}` : "fallback"}
-          />
-        ) : undefined,
+          : undefined,
       }
     : undefined;
 
@@ -1186,7 +1189,6 @@ export function useMetadataEditorProvider({
         roleContributors.map((contributor) => ({
           uiKey: contributor.uiKey,
           name: contributor.name,
-          nameInputId: contributorInputId(contributor.uiKey),
           nameRequired: Boolean(contributor.isNew),
           nameError:
             contributor.isNew && !contributor.name.trim()
@@ -1354,30 +1356,26 @@ export function useMetadataEditorProvider({
                   },
                 }
               : undefined,
-          worksContent: structuredWorks ? (
-            <StructuredMetadataFieldView
-              locale={locale}
-              field="works"
-              state={stateFor("work") ?? "absent"}
-              editing={editing}
-              saving={saving}
-              value={structuredWorkRows}
-              onStateChange={(next) => changeFieldState("work", next)}
-              onValueChange={writeStructuredWorks}
-            />
-          ) : undefined,
-          movementContent: structuredMovement ? (
-            <StructuredMetadataFieldView
-              locale={locale}
-              field="movement"
-              state={stateFor("movement") ?? "absent"}
-              editing={editing}
-              saving={saving}
-              value={structuredMovementValue}
-              onStateChange={(next) => changeFieldState("movement", next)}
-              onValueChange={writeStructuredMovement}
-            />
-          ) : undefined,
+          structuredWorks: structuredWorks
+            ? {
+                state: stateFor("work") ?? "absent",
+                editing,
+                saving,
+                value: structuredWorkRows,
+                onStateChange: (next) => changeFieldState("work", next),
+                onValueChange: writeStructuredWorks,
+              }
+            : undefined,
+          structuredMovement: structuredMovement
+            ? {
+                state: stateFor("movement") ?? "absent",
+                editing,
+                saving,
+                value: structuredMovementValue,
+                onStateChange: (next) => changeFieldState("movement", next),
+                onValueChange: writeStructuredMovement,
+              }
+            : undefined,
         }
       : undefined;
 
@@ -1449,36 +1447,25 @@ export function useMetadataEditorProvider({
         }
       : undefined;
 
-  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (!controlled && editing && !saving && event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      cancel();
-    }
-  };
-
   return {
     locale,
     labels,
     label,
-    editing,
     saving,
-    readOnly,
-    editOrSaveDisabled:
-      libraryMetadata && editing
-        ? readOnly ||
-          (!dirty.size &&
-            !dirtyGenres &&
-            !dirtyExtras.size &&
-            !creditChanged &&
-            !contributorEditor.change)
-        : readOnly,
+    canBeginDraft: !readOnly,
+    canSaveDraft:
+      !readOnly &&
+      (!libraryMetadata ||
+        dirty.size > 0 ||
+        dirtyGenres ||
+        dirtyExtras.size > 0 ||
+        creditChanged ||
+        !!contributorEditor.change),
     hideActions,
-    editorRef,
-    actionsRef: actionRef,
-    onEditOrSave: editing ? save : begin,
-    onCancel: cancel,
-    onKeyDown,
+    beginDraft: begin,
+    saveDraft: save,
+    discardDraft: cancel,
+    cancelOnEscape: !controlled,
     showForeignFieldsNotice: foreignFields.length > 0,
     basics,
     providerGenreBaseline,
@@ -1487,29 +1474,24 @@ export function useMetadataEditorProvider({
     artistCredits: scopedArtistCredit
       ? {
           label: scopedArtistCredit.label,
-          content: (
-            <ArtistCreditRowsEditorView
-              locale={locale}
-              draft={
-                editing && scopedCreditDraft
-                  ? scopedCreditDraft
-                  : scopedArtistCredit.saved
-              }
-              savedHasDesiredOverride={
-                scopedArtistCredit.saved.hasDesiredOverride
-              }
-              baseline={scopedArtistCredit.baseline}
-              effective={scopedArtistCredit.effective}
-              searchQuery={editing ? artistSearchQuery : ""}
-              searchResults={
-                editing ? scopedArtistCredit.search(artistSearchQuery) : []
-              }
-              editing={editing}
-              disabled={!editing || saving}
-              onDraftChange={setScopedCreditDraft}
-              onSearchQueryChange={setArtistSearchQuery}
-            />
-          ),
+          editor: {
+            draft:
+              editing && scopedCreditDraft
+                ? scopedCreditDraft
+                : scopedArtistCredit.saved,
+            savedHasDesiredOverride:
+              scopedArtistCredit.saved.hasDesiredOverride,
+            baseline: scopedArtistCredit.baseline,
+            effective: scopedArtistCredit.effective,
+            searchQuery: editing ? artistSearchQuery : "",
+            searchResults: editing
+              ? scopedArtistCredit.search(artistSearchQuery)
+              : [],
+            editing,
+            disabled: !editing || saving,
+            onDraftChange: setScopedCreditDraft,
+            onSearchQueryChange: setArtistSearchQuery,
+          },
         }
       : undefined,
     roles: contributorEditor.view ?? rolesView,
@@ -1518,16 +1500,15 @@ export function useMetadataEditorProvider({
     lyrics: lyricsView,
     extras: extrasView,
     error: libraryMetadata ? undefined : displayedError || undefined,
-    notices: libraryMetadata ? (
-      <MetadataEditorNoticesView
-        locale={locale}
-        loading={false}
-        saving={saving}
-        readError=""
-        saveError={displayedError}
-        refreshConflict={false}
-        onRetry={() => {}}
-      />
-    ) : undefined,
+    notices: libraryMetadata
+      ? {
+          loading: false,
+          saving,
+          readError: "",
+          saveError: displayedError,
+          refreshConflict: false,
+          onRetry: () => {},
+        }
+      : undefined,
   };
 }

@@ -17,7 +17,7 @@ function position(
 ): LibraryAlbumPosition {
   return {
     id: "position-1",
-    numberLabel: "01",
+    positionNumber: { kind: "sequence", position: 1 },
     title: "First Light",
     recordingHref: "#/library/positions/position-1",
     tagsHref: "#/library/positions/position-1",
@@ -48,6 +48,20 @@ const layouts = ["desktop", "mobile"] as const;
 
 describe("LibraryAlbumPositionsView", () => {
   for (const layout of layouts) {
+    it(`formats numbering and selected source measurements in the ${layout} layout`, () => {
+      renderPositions("en", layout, [
+        position({
+          positionNumber: { kind: "medium-index", medium: 2, position: 0 },
+          audio: { sampleRateHz: 44100, bitRate: 0 },
+        }),
+      ]);
+
+      expect(screen.getByText("2.0")).toBeVisible();
+      expect(screen.getByText("44.1 kHz · 0 bit/s")).toHaveClass(
+        "rounded-full",
+      );
+    });
+
     it(`shows available sources out of the total in the ${layout} layout`, () => {
       renderPositions("en", layout);
 

@@ -1,9 +1,9 @@
 import { AppButton } from "../../components/AppButton";
 import { RowActionMenu } from "../../components/RowActionMenu";
 
-export type ManagedPackageLocale = "en" | "ru";
+type ManagedPackageLocale = "en" | "ru";
 
-export type ManagedPackageKind = "ffmpeg" | "fpcalc";
+type ManagedPackageKind = "ffmpeg" | "fpcalc";
 
 export type ManagedPackageLifeState =
   | "ready"
@@ -16,12 +16,12 @@ export type ManagedPackageRelease = {
   source?: string;
 };
 
-export type ManagedPackageAction = {
+type ManagedPackageAction = {
   disabled: boolean;
   onPress: (trigger: Element) => void;
 };
 
-export type ManagedPackageInstallation = {
+type ManagedPackageInstallation = {
   id: string;
   release: ManagedPackageRelease;
   active: boolean;
@@ -41,7 +41,7 @@ export type ManagedPackageCatalog =
     }
   | { state: "empty"; notice?: string };
 
-export type ManagedPackageCardModel = {
+type ManagedPackageCardModel = {
   kind: ManagedPackageKind;
   installations: readonly ManagedPackageInstallation[];
   catalog: ManagedPackageCatalog;

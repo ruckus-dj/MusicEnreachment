@@ -14,10 +14,27 @@ import type {
   LibraryDeletionPreviewResponse,
   OperationResponse,
 } from "../../api/generated/client.schemas";
-import { I18nProvider } from "../../app/i18n/host";
+import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { nextResponse, server } from "../../test/server";
-import { LibraryDeletionControl } from "./LibraryDeletionControl";
+import { LibraryDeletionControlOutlet } from "../../ui/features/library/LibraryDeletionControlOutlet";
+import { useLibraryDeletionControlModel } from "./LibraryDeletionControl";
+
+function LibraryDeletionControl(
+  props: Parameters<typeof useLibraryDeletionControlModel>[0],
+) {
+  const { locale } = useI18n();
+  return (
+    <LibraryDeletionControlOutlet
+      source={{
+        key: "mounted-deletion",
+        useModel: useLibraryDeletionControlModel.bind(null, props),
+      }}
+      locale={locale}
+      kind={props.target.type}
+    />
+  );
+}
 
 const releaseID = "f2a1a759-b1a4-4f03-8dca-13a6ac78ff10";
 const nextReleaseID = "f2a1a759-b1a4-4f03-8dca-13a6ac78ff11";
@@ -233,6 +250,9 @@ it("replays one frozen confirmation, follows partial failure, and retries the sa
 
   fireEvent.click(screen.getByRole("button", { name: "Подтвердить удаление" }));
   await screen.findByText(/Ответ на подтверждение не получен/);
+  expect(within(dialog).getByRole("button", { name: "Отмена" })).toBeDisabled();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(dialog).toBeVisible();
   expect(
     screen.queryByRole("button", { name: "Обновить предпросмотр" }),
   ).not.toBeInTheDocument();
@@ -244,6 +264,7 @@ it("replays one frozen confirmation, follows partial failure, and retries the sa
     }),
   );
   await screen.findByText(/Удаление завершилось с ошибкой/);
+  expect(screen.queryByRole("dialog")).toBeNull();
   expect(previewReads).toBe(2);
   expect(confirmBodies).toEqual([
     { confirmation_digest: refreshedDigest },
@@ -382,6 +403,7 @@ it("ignores a stale preview after target change and ignores confirmation after u
   );
   await previewStarted;
   view.rerender(component(nextReleaseID, onSnapshot));
+  expect(screen.queryByRole("dialog")).toBeNull();
   const staleResponse = nextResponse(
     `/api/library/releases/${releaseID}/deletion/preview`,
     "GET",

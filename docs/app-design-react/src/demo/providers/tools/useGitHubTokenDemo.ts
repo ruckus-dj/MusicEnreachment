@@ -3,7 +3,7 @@ import type { GitHubTokenFormView } from "../../../ui/features/tools/GitHubToken
 import type { GitHubTokenLocale } from "../../../ui/features/tools/toolMessages";
 import { toolDemoMessages } from "./toolDemoMessages";
 
-export type GitHubTokenDemoProps = {
+type GitHubTokenDemoProps = {
   locale: GitHubTokenLocale;
   hasGitHubToken: boolean;
   onGitHubTokenChange: (hasGitHubToken: boolean) => void;

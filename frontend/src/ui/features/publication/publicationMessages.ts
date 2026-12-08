@@ -1,7 +1,7 @@
 import { createNamespace } from "../../i18n/createNamespace";
 import type { Locale } from "../../i18n/types";
 
-export const publicationMessages = createNamespace({
+const publicationMessages = createNamespace({
   en: {
     changedFields: "Changed fields",
     noChanges: "Effective metadata matches the publication.",
@@ -67,7 +67,6 @@ export const publicationMessages = createNamespace({
     selectedSourceUnused:
       "The selected source {codec} is not used for this action.",
     newPublicationSource: "New publication from the selected source ({codec}).",
-    invalidMetadata: "Invalid metadata: {fields}",
     recordingSortCollision:
       "Recording artist sort tags are omitted because different artists resolve to the same sort name.",
     releaseSortCollision:
@@ -200,7 +199,6 @@ export const publicationMessages = createNamespace({
     selectedSourceUnused:
       "Выбранный источник {codec} в этом действии не применяется.",
     newPublicationSource: "Новая публикация из выбранного источника ({codec}).",
-    invalidMetadata: "Некорректные метаданные: {fields}",
     recordingSortCollision:
       "Сортировочные теги исполнителей композиции пропущены: у разных артистов совпало имя сортировки.",
     releaseSortCollision:
@@ -269,21 +267,10 @@ export const publicationMessages = createNamespace({
   },
 });
 
-export type PublicationMessage = keyof typeof publicationMessages.en;
+type PublicationMessage = keyof typeof publicationMessages.en;
 
 export function publicationMessage(locale: Locale, key: PublicationMessage) {
   return publicationMessages[locale][key];
-}
-
-export function formatPublicationMessage(
-  locale: Locale,
-  key: PublicationMessage,
-  values: Record<string, string | number>,
-) {
-  return publicationMessage(locale, key).replace(
-    /\{([^}]+)\}/g,
-    (_, name: string) => String(values[name] ?? `{${name}}`),
-  );
 }
 
 const groupMessageKeys: Record<string, PublicationMessage> = {

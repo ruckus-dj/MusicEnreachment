@@ -63,7 +63,7 @@ const messages = {
   },
 } as const;
 
-export interface SetupWizardProps {
+interface SetupWizardProps {
   locale: Locale;
   step: number;
   help?: string;

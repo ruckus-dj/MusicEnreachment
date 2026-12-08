@@ -1,5 +1,4 @@
 import type { LibraryPositionPage } from "../../api/generated/client.schemas";
-import type { ArtistCardSelectionControl } from "../../ui/features/library/LibraryArtistCards";
 import type { LibraryCatalogTrackResults } from "../../ui/features/library/LibraryCatalogResults";
 import type { LibraryTrackRow } from "../../ui/features/library/LibraryTrackListView";
 import {
@@ -8,11 +7,6 @@ import {
 } from "../../ui/features/library/libraryDetailRoute";
 import { libraryArtistRouteHref } from "./libraryRoute";
 import { musicBrainzProviderHref } from "./musicBrainzLinks";
-import type { LibrarySelectionScope } from "./useLibrarySelection";
-
-type SelectionControl = (
-  scope: LibrarySelectionScope,
-) => ArtistCardSelectionControl;
 
 type Position = LibraryPositionPage["items"][number];
 
@@ -26,9 +20,8 @@ function positionCredits(position: Position): LibraryTrackRow["credits"] {
   }));
 }
 
-export type LibraryPositionRowsProps = {
+type LibraryPositionRowsProps = {
   items: LibraryPositionPage["items"];
-  selectionControl: SelectionControl;
 };
 
 /**
@@ -37,7 +30,6 @@ export type LibraryPositionRowsProps = {
  */
 export function libraryPositionRowsModel({
   items,
-  selectionControl,
   locale,
   musicBrainzBaseURL = "",
 }: LibraryPositionRowsProps & {
@@ -54,7 +46,12 @@ export function libraryPositionRowsModel({
       releaseTitle: position.release.title,
       releaseHref: libraryReleaseHref(position.release.id),
       credits: positionCredits(position),
-      positionLabel: `${position.medium} · ${position.displayed_number || position.position}`,
+      positionNumber: {
+        kind: "index",
+        position: position.position,
+        displayedNumber: position.displayed_number,
+      },
+      medium: { number: position.medium },
       hasAudio: position.audio_available,
       variantCount: position.source_variant_count,
       providerHref: musicBrainzProviderHref(
@@ -63,19 +60,10 @@ export function libraryPositionRowsModel({
         position.recording_provider_links,
       ),
       published: Boolean(position.publication),
-      selection: selectionControl({
-        kind: "position",
-        position: {
-          release_id: position.release.id,
-          position_id: position.id,
-          title,
-          release_title: position.release.title,
-        },
-      }),
+      selectionReleaseId: position.release.id,
     };
   });
   return {
     rows,
-    pageSelection: selectionControl({ kind: "page" }),
   };
 }

@@ -16,14 +16,15 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/analysisstore"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestPendingSourceAnalysisBatchesIndependentJobsWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	store := persistence.NewSourceAnalysisStartStore(db)
+	store := analysisstore.NewSourceAnalysisStartStore(db)
 	root := createInventoryRoot(t, ctx, store.SourceInventoryRepository, mustFixturePath(t, t.TempDir()))
 	establishInventory(t, ctx, db, root)
 	installation := insertAnalysisInstallation(t, ctx, db, "pending-batch")

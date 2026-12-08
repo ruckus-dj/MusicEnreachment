@@ -1,5 +1,4 @@
 import { incomingMessage } from "../../../ui/features/incoming/incomingOverviewMessages";
-import { catalogMessage } from "../../../ui/features/library/catalogMessages";
 import { matchingMessage } from "../../../ui/features/matching/matchingWorkspaceMessages";
 import type { Locale } from "../../../ui/i18n/types";
 import { publicationNoticeMessage } from "./publicationNoticeMessages";
@@ -66,6 +65,8 @@ export function formatUiNotice(locale: Locale, notice: UiNotice): string {
         ? incomingMessage(locale, "automaticNotice", notice.params)
         : incomingMessage(locale, "noAutomaticNotice");
     case "library":
-      return catalogMessage(locale, "localReleaseSelected", notice.params);
+      return locale === "ru"
+        ? `Для сопоставления входящих выбрано издание Local «${notice.params.title}».`
+        : `Local release “${notice.params.title}” selected for incoming matching.`;
   }
 }

@@ -266,11 +266,7 @@ function FieldControl({ field }: { field: MetadataFieldDescriptor }) {
 
 const fieldLabelIdPrefix = "metadata-field";
 
-export function MetadataFieldView({
-  field,
-}: {
-  field: MetadataFieldDescriptor;
-}) {
+function MetadataFieldView({ field }: { field: MetadataFieldDescriptor }) {
   const controlPrefix = useId();
   const controlId = `${fieldLabelIdPrefix}-${controlPrefix}-${field.key}`;
   const mode = field.mode;

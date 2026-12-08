@@ -1,4 +1,4 @@
-import { sourceInspectorNotFound } from "../../../ui/features/sources/sourceInspectorMessages";
+import { renderSourceError } from "../../../ui/features/sources/sourceError";
 import type {
   SourceInspectorStepName,
   SourceInspectorStepStatus,
@@ -144,6 +144,12 @@ export function sourceInspectorDemoProvider({
     pending,
     operationState: pending ? work.status : undefined,
     streamInterrupted: false,
-    error: root && location ? undefined : sourceInspectorNotFound(locale),
+    error:
+      root && location
+        ? undefined
+        : renderSourceError(
+            { type: "message", key: "inspectorNotFound" },
+            locale,
+          ),
   };
 }

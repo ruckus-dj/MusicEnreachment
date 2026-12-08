@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { AppButton } from "../../components/AppButton";
 import { AppSearchField } from "../../components/AppSearchField";
 
-export type GenreCatalogEntry = {
+type GenreCatalogEntry = {
   id: string;
   name: string;
   sourceName: string;

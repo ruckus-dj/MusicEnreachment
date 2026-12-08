@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
-import { demoMeloTroveProvider } from "../demo/demoMeloTroveProvider";
 import { MeloTroveUI } from "../ui/app/MeloTroveUI";
+import { demoMeloTroveProvider } from "./demoProviderFixture";
 
 const positionHref = "#/library/releases/signals/positions/signals-t5";
 

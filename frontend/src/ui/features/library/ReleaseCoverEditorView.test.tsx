@@ -1,6 +1,5 @@
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { createRef } from "react";
 import { expect, it, vi } from "vitest";
 import {
   type ReleaseCoverCandidatesModel,
@@ -28,19 +27,48 @@ function editor(
     locale: "en",
     releaseTitle: "Collected Rooms",
     releaseId: "release-1",
-    fileInput: createRef<HTMLInputElement>(),
     busy: false,
-    savePendingDisabled: true,
     applyDisabled: true,
     retryDisabled: true,
-    onFileChange: vi.fn(),
-    onSavePending: vi.fn(),
+    stageUpload: vi.fn(),
     onApply: vi.fn(),
     onRetry: vi.fn(),
     onCancel: vi.fn(),
     ...overrides,
   };
 }
+
+it("keeps the file choice local and revokes its preview when discarded", () => {
+  const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:cover");
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  const file = new File(["cover"], "cover.png", { type: "image/png" });
+  const stageUpload = vi.fn();
+  const props = editor({ stageUpload });
+  const { rerender } = render(<ReleaseCoverEditorView {...props} />);
+  try {
+    const upload = screen.getByRole("button", { name: /upload/i });
+    expect(upload).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/PNG/i), {
+      target: { files: [file] },
+    });
+    expect(stageUpload).not.toHaveBeenCalled();
+    expect(upload).toBeEnabled();
+    fireEvent.click(upload);
+    expect(stageUpload).toHaveBeenCalledExactlyOnceWith(file);
+    expect(upload).toBeDisabled();
+    rerender(<ReleaseCoverEditorView {...props} pending={{ file }} />);
+    expect(create).toHaveBeenCalledWith(file);
+    expect(screen.getByRole("img", { name: /pending/i })).toHaveAttribute(
+      "src",
+      "blob:cover",
+    );
+    rerender(<ReleaseCoverEditorView {...props} />);
+    expect(revoke).toHaveBeenCalledWith("blob:cover");
+  } finally {
+    create.mockRestore();
+    revoke.mockRestore();
+  }
+});
 
 it("shows available artwork immediately with lazy no-referrer thumbnails", () => {
   const model = candidates({

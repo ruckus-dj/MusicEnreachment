@@ -1,11 +1,9 @@
-import {
-  type AggregateDisposition,
-  type AggregateInspectorPresentation,
-  type AggregatePositionView,
-  AggregatePublicationPreviewView,
+import type {
+  AggregateDisposition,
+  AggregatePositionView,
 } from "../../../ui/features/library/AggregatePublicationPreviewView";
-import type { PublicationPreviewPlan } from "../../../ui/features/library/PublicationPreviewDetailsView";
-import { useI18n } from "../demoPreferences";
+import type { PublicationPreviewDetailsState } from "../../../ui/features/library/PublicationPreviewDetailsView";
+import type { ReleasePublicationPreviewModel } from "../../../ui/features/library/ReleasePublicationPreviewDialog";
 import { type OriginalRelease, trackNumberLabel } from "../library/catalogData";
 import type { DemoPublicationJob } from "../operations/useOperationsDemoProvider";
 import {
@@ -25,7 +23,9 @@ export interface ReleasePublicationDemoProvider {
   onQueue: (plans: readonly DemoPublicationRow[]) => void;
 }
 
-function inspectorPlan(row: DemoPublicationRow): PublicationPreviewPlan {
+function inspectorPlan(
+  row: DemoPublicationRow,
+): NonNullable<PublicationPreviewDetailsState["inspection"]["preview"]> {
   const currentTags = row.current?.tags ?? {};
   const plannedTags = row.output?.tags ?? {};
   const tagDifferences = row.output
@@ -104,30 +104,24 @@ function inspectorPlan(row: DemoPublicationRow): PublicationPreviewPlan {
 
 const emptyPrepared = new Map<string, DemoPublicationRow>();
 
-export function ReleasePublicationDemo({
-  release,
-  provider,
-  selectedIds,
-  preview,
-}: {
+type ReleasePublicationDemoProps = {
   release: OriginalRelease;
   provider: ReleasePublicationDemoProvider;
   /** Release positions the workspace selected for the aggregate preview. */
   selectedIds: ReadonlySet<string>;
   /** Host-owned state kept across dialog mounts. */
   preview?: ReleasePublicationPreviewState;
-}) {
-  const { locale } = useI18n();
+};
+
+export function useReleasePublicationDemoModel({
+  release,
+  provider,
+  selectedIds,
+  preview,
+}: ReleasePublicationDemoProps): ReleasePublicationPreviewModel {
   const localPreview = useReleasePublicationPreviewState(release.id);
-  const {
-    mode,
-    selectedPositionId,
-    prepared,
-    preparedFor,
-    onModeChange,
-    onSelectPosition,
-    onPrepared,
-  } = preview ?? localPreview;
+  const { mode, prepared, preparedFor, onModeChange, onPrepared } =
+    preview ?? localPreview;
   const running = new Map(
     provider.pending
       .filter((job) => job.releaseId === release.id)
@@ -180,12 +174,12 @@ export function ReleasePublicationDemo({
     ready.length > 0 &&
     !counts.blocked &&
     !counts.unprocessable;
-  const position =
-    positions.find(({ id }) => id === selectedPositionId) ?? positions[0];
-  const detail = position ? currentPrepared.get(position.id) : undefined;
-  const operationId = position ? running.get(position.id) : undefined;
-  const inspector: AggregateInspectorPresentation =
-    detail || operationId
+  function inspectPosition(
+    positionId: string,
+  ): ReturnType<ReleasePublicationPreviewModel["inspectPosition"]> {
+    const detail = currentPrepared.get(positionId);
+    const operationId = running.get(positionId);
+    return detail || operationId
       ? {
           kind: "publication",
           details: {
@@ -204,7 +198,8 @@ export function ReleasePublicationDemo({
           },
           onRefresh: prepare,
         }
-      : { kind: position ? "not-prepared" : "empty" };
+      : { kind: "not-prepared" };
+  }
 
   function prepare() {
     if (!selectedTracks.length) return;
@@ -219,41 +214,34 @@ export function ReleasePublicationDemo({
     onPrepared(rows, mode, selectionSignature);
   }
 
-  return (
-    <AggregatePublicationPreviewView
-      locale={locale}
-      mode={mode}
-      counts={hasCounts ? counts : undefined}
-      positions={positions}
-      selectedPositionId={selectedPositionId}
-      canPrepare={canPrepare}
-      canConfirm={canConfirm}
-      preparing={false}
-      inspector={inspector}
-      inlineInspector
-      hideHeading
-      onSelectPosition={onSelectPosition}
-      onModeChange={onModeChange}
-      onPrepare={prepare}
-      onConfirm={() => {
-        if (!canConfirm) return;
-        const live = planDemoPublication(provider.catalog, ready, mode);
-        const retained: DemoPublicationRow[] = [];
-        const stale: DemoPublicationRow[] = [];
-        for (const [index, row] of ready.entries()) {
-          if (row.evidence && row.evidence === live[index]?.evidence) {
-            retained.push(row);
-          } else {
-            stale.push({
-              ...row,
-              disposition: "blocked",
-              reason: "stale_authority",
-            });
-          }
+  return {
+    mode,
+    counts: hasCounts ? counts : undefined,
+    positions,
+    canPrepare,
+    canConfirm,
+    preparing: false,
+    inspectPosition,
+    onModeChange,
+    onPrepare: prepare,
+    onConfirm: () => {
+      if (!canConfirm) return;
+      const live = planDemoPublication(provider.catalog, ready, mode);
+      const retained: DemoPublicationRow[] = [];
+      const stale: DemoPublicationRow[] = [];
+      for (const [index, row] of ready.entries()) {
+        if (row.evidence && row.evidence === live[index]?.evidence) {
+          retained.push(row);
+        } else {
+          stale.push({
+            ...row,
+            disposition: "blocked",
+            reason: "stale_authority",
+          });
         }
-        if (retained.length) provider.onQueue(retained);
-        onPrepared(stale, mode, selectionSignature);
-      }}
-    />
-  );
+      }
+      if (retained.length) provider.onQueue(retained);
+      onPrepared(stale, mode, selectionSignature);
+    },
+  };
 }

@@ -5,7 +5,7 @@ export type MusicBrainzConfiguration = {
   delay?: string;
 };
 
-export function isValidMusicBrainzBaseURL(value: string): boolean {
+function isValidMusicBrainzBaseURL(value: string): boolean {
   try {
     const url = new URL(value.trim());
     if (url.protocol !== "http:" && url.protocol !== "https:") return false;

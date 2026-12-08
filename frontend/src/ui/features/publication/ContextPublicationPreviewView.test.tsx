@@ -6,7 +6,7 @@ import {
   within,
 } from "@testing-library/react";
 import { useState } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { PublicationPreviewDetailsState } from "../library/PublicationPreviewDetailsView";
 import { ContextPublicationPreviewView } from "./ContextPublicationPreviewView";
 
@@ -38,8 +38,16 @@ const details: PublicationPreviewDetailsState = {
 
 function Harness({
   state = details,
+  sourceGroupName = "test-source",
+  admissionRevision,
+  requestPreview = () => {},
+  discardPreview = () => {},
 }: {
   state?: PublicationPreviewDetailsState;
+  sourceGroupName?: string;
+  admissionRevision?: string;
+  requestPreview?: (workflow: string) => void;
+  discardPreview?: () => void;
 }) {
   const [mounted, setMounted] = useState(true);
   return (
@@ -50,7 +58,7 @@ function Harness({
           locale="en"
           details={state}
           reason="Selected metadata and audio will be updated"
-          sourceGroupName="test-source"
+          sourceGroupName={sourceGroupName}
           workflowControl={{
             disabled: false,
             mode: "ordinary",
@@ -65,14 +73,18 @@ function Harness({
             onConfirm: () => setMounted(false),
           }}
           dialogControl={{
-            open: true,
-            onOpen: () => {},
-            onDismiss: () => setMounted(false),
+            admissionRevision,
+            requestPreview,
+            discardPreview,
           }}
         />
       )}
     </section>
   );
+}
+
+function openRepublish() {
+  fireEvent.click(screen.getByRole("button", { name: "Prepare republish" }));
 }
 
 describe("ContextPublicationPreviewView dialog", () => {
@@ -96,6 +108,7 @@ describe("ContextPublicationPreviewView dialog", () => {
         }}
       />,
     );
+    openRepublish();
     expect(screen.getByText("1 tag or asset difference.")).toBeVisible();
     expect(
       screen.queryByText("No tag or asset changes."),
@@ -121,6 +134,7 @@ describe("ContextPublicationPreviewView dialog", () => {
         }}
       />,
     );
+    openRepublish();
     screen
       .getByText("Technical and tag details", { selector: "summary" })
       .click();
@@ -136,6 +150,7 @@ describe("ContextPublicationPreviewView dialog", () => {
 
   it("focuses the Publication region when confirming removes the opener", async () => {
     render(<Harness />);
+    openRepublish();
     const dialog = await screen.findByRole("dialog", { name: "Republish" });
     fireEvent.click(
       within(dialog).getByRole("button", { name: "Publish again" }),
@@ -144,5 +159,47 @@ describe("ContextPublicationPreviewView dialog", () => {
     await waitFor(() =>
       expect(screen.getByRole("region", { name: "Publication" })).toHaveFocus(),
     );
+  });
+
+  it("owns the chosen action and closes on dismiss, scope changes, and admission", () => {
+    const requestPreview = vi.fn();
+    const discardPreview = vi.fn();
+    const { rerender } = render(
+      <Harness
+        requestPreview={requestPreview}
+        discardPreview={discardPreview}
+      />,
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Compare with current" }),
+    );
+    const compare = screen.getByRole("dialog", {
+      name: "Comparison with the current publication",
+    });
+    expect(requestPreview).toHaveBeenLastCalledWith("comparison");
+    expect(
+      within(compare).queryByRole("button", { name: "Publish again" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(within(compare).getByRole("button", { name: "Close" }));
+    expect(discardPreview).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    openRepublish();
+    expect(requestPreview).toHaveBeenLastCalledWith("retained_same_path");
+    rerender(<Harness sourceGroupName="other-position" />);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    openRepublish();
+    rerender(
+      <Harness
+        sourceGroupName="other-position"
+        admissionRevision="operation"
+      />,
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    openRepublish();
+    expect(screen.getByRole("dialog", { name: "Republish" })).toBeVisible();
   });
 });

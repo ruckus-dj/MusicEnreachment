@@ -284,16 +284,6 @@ func TestRegularFileBorrowRejectsInvalidAndCancelledLoans(t *testing.T) {
 	}
 }
 
-func TestUnsupportedOpenerFailsClosedWithoutPathnameAccess(t *testing.T) {
-	ctx := context.Background()
-	if _, err := (unsupportedOpener{}).OpenRoot(ctx, filepath.Join(t.TempDir(), "not-created")); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("valid root error = %v, want ErrUnsupported", err)
-	}
-	if _, err := (unsupportedOpener{}).OpenRoot(ctx, "relative"); !errors.Is(err, ErrInvalidPath) {
-		t.Fatalf("relative root error = %v, want ErrInvalidPath", err)
-	}
-}
-
 func TestReadOnlyDirectoryIdentityTracksPinnedRoot(t *testing.T) {
 	ctx := context.Background()
 	rootPath := filepath.Join(t.TempDir(), "root")

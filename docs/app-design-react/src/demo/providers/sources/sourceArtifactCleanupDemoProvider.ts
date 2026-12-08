@@ -1,17 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   SourceArtifactCleanupCandidate,
   SourceArtifactCleanupResult,
   SourceArtifactCleanupViewProps,
 } from "../../../ui/features/sources/SourceArtifactCleanupView";
+import { sourceMessage as portableSourceMessage } from "../../../ui/features/sources/sourceMessages";
 import type { Locale } from "../../../ui/i18n/types";
 import type { SourceFiles } from "../library/catalogData";
 import { retainedCopyLabel } from "./retainedCopyPath";
 import type { SourceRoot } from "./SourcesScreen";
-import {
-  type SourceMessageKey,
-  sourceMessage,
-} from "./sourceInventoryMessages";
+import { sourceMessage } from "./sourceInventoryMessages";
 import {
   eligibleSourceCopies,
   type SourceProcessingState,
@@ -31,20 +29,16 @@ const candidateLimit = 1000;
 /**
  * Host-owned demo execution. Kept above route branches so a cleanup started on
  * Sources keeps its timers, operation and results while the user visits
- * Operations and comes back. Selections stay in the screen provider.
+ * Operations and comes back. The portable panel owns the draft selection.
  */
 export type SourceArtifactCleanupDemoExecution = {
   submitted: string[];
   operation?: DemoSourceCleanupOperation;
   failedOperations: readonly DemoSourceCleanupOperation[];
   results?: SourceArtifactCleanupResult[];
-  error?: { text: string };
   isPending: boolean;
-  /** Increments when a started batch reaches its terminal state. */
-  completedRuns: number;
   blocksRoot: (rootId: string) => boolean;
-  onLoad: () => void;
-  onStart: (ids: readonly string[]) => void;
+  start: SourceArtifactCleanupViewProps["start"];
 };
 
 export function useSourceArtifactCleanupDemoExecution({
@@ -62,8 +56,6 @@ export function useSourceArtifactCleanupDemoExecution({
     DemoSourceCleanupOperation[]
   >([]);
   const [results, setResults] = useState<SourceArtifactCleanupResult[]>();
-  const [error, setError] = useState<{ text: string }>();
-  const [completedRuns, setCompletedRuns] = useState(0);
   const pending = useRef(false);
   const sequence = useRef(0);
   const timers = useRef<Set<number>>(new Set());
@@ -87,16 +79,12 @@ export function useSourceArtifactCleanupDemoExecution({
     }, delay);
     timers.current.add(timer);
   };
-  const message = (key: SourceMessageKey) =>
-    sourceMessage(localeRef.current, key);
-
-  function load() {
-    if (pending.current) return;
-    setError(undefined);
-  }
-
-  function start(ids: readonly string[]) {
-    if (!ids.length || ids.length > candidateLimit || pending.current) return;
+  const start: SourceArtifactCleanupDemoExecution["start"] = async (ids) => {
+    if (!ids.length || ids.length > candidateLimit || pending.current)
+      return {
+        kind: "rejected",
+        error: { type: "message", key: "requestFailed" },
+      };
     const frozen = [...ids];
     const currentIds = new Set(
       eligibleSourceCopies(processingRef.current).map((copy) => copy.id),
@@ -104,17 +92,14 @@ export function useSourceArtifactCleanupDemoExecution({
     if (
       new Set(frozen).size !== frozen.length ||
       frozen.some((id) => !currentIds.has(id))
-    ) {
-      setError({ text: message("cleanupSelectionStale") });
-      return;
-    }
+    )
+      return { kind: "stale" };
 
     const identity = {
       id: `cleanup-${++sequence.current}`,
       createdAt: Date.now(),
     };
     pending.current = true;
-    setError(undefined);
     setSubmitted(frozen);
     setResults(undefined);
     setOperation({ ...identity, state: "queued", stage: "queued" });
@@ -155,15 +140,18 @@ export function useSourceArtifactCleanupDemoExecution({
               ...identity,
               state: "failed",
               stage: "finished",
-              safe_error: message("cleanupSelectionStale"),
+              safe_error: portableSourceMessage(
+                localeRef.current,
+                "cleanupSelectionStale",
+              ),
             };
       setOperation(terminal);
       if (terminal.state === "failed")
         setFailedOperations((current) => [...current, terminal]);
-      setCompletedRuns((count) => count + 1);
       pending.current = false;
     });
-  }
+    return { kind: "accepted", operationId: identity.id };
+  };
 
   const isPending =
     operation?.state === "queued" || operation?.state === "running";
@@ -173,24 +161,20 @@ export function useSourceArtifactCleanupDemoExecution({
     operation,
     failedOperations,
     results,
-    error,
     isPending,
-    completedRuns,
     blocksRoot: (rootId) =>
       isPending &&
       processing.copies.some(
         (copy) => copy.rootId === rootId && submitted.includes(copy.id),
       ),
-    onLoad: load,
-    onStart: start,
+    start,
   };
 }
 
 /**
- * Screen-scoped cleanup view model. Candidate labels and checkbox selections
- * belong to the mounted Sources screen; admitted execution comes from the host.
+ * Candidate data plus the current admission command and operation snapshot.
  */
-export function useSourceArtifactCleanupDemoProvider({
+export function sourceArtifactCleanupDemoModel({
   locale,
   roots,
   files,
@@ -203,15 +187,6 @@ export function useSourceArtifactCleanupDemoProvider({
   processing: SourceProcessingState;
   execution: SourceArtifactCleanupDemoExecution;
 }): SourceArtifactCleanupViewProps {
-  const [selected, setSelected] = useState<string[]>([]);
-  const completedRuns = useRef(execution.completedRuns);
-
-  useLayoutEffect(() => {
-    if (completedRuns.current === execution.completedRuns) return;
-    completedRuns.current = execution.completedRuns;
-    setSelected((current) => (current.length ? [] : current));
-  }, [execution.completedRuns]);
-
   const candidates: SourceArtifactCleanupCandidate[] = eligibleSourceCopies(
     processing,
   )
@@ -225,30 +200,16 @@ export function useSourceArtifactCleanupDemoProvider({
     }));
   const batchCount = candidates.length;
 
-  function toggle(id: string) {
-    if (execution.isPending) return;
-    setSelected((current) =>
-      current.includes(id)
-        ? current.filter((selectedId) => selectedId !== id)
-        : [...current, id],
-    );
-  }
-
   return {
     locale,
     candidates,
     batchCount,
-    selected,
     submitted: execution.submitted,
     operation: execution.operation,
     results: execution.results,
     loading: false,
     busy: false,
     isPending: execution.isPending,
-    error: execution.error,
-    streamError: "",
-    onLoad: execution.onLoad,
-    onToggle: toggle,
-    onStart: execution.onStart,
+    start: execution.start,
   };
 }

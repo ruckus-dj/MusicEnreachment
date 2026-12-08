@@ -1,11 +1,8 @@
-import { useState } from "react";
 import { catalogueMessage } from "../../../ui/features/library/catalogueMessages";
-import { LibraryDeletionControlView } from "../../../ui/features/library/LibraryDeletionControlView";
-import { useI18n } from "../demoPreferences";
+import type { LibraryPreparedDeletionSource } from "../../../ui/features/library/LibraryDeletionControlOutlet";
 import type { CatalogArtist, OriginalRelease } from "./catalogData";
 import {
   artistCoartistWarnings,
-  buildDeletionDialog,
   buildDeletionPreview,
   type DeletionOperation,
   publicationOutputs,
@@ -53,81 +50,73 @@ export function artistDeletionPlan(
   };
 }
 
-export function ArtistDeletionRequest({
+type ArtistDeletionModelInput = {
+  locale: "en" | "ru";
+  artistId: string;
+  artists: CatalogArtist[];
+  releases: OriginalRelease[];
+  onQueue?: (operation: DeletionOperation) => void;
+};
+
+export function artistDeletionSource({
   artistId,
   artists,
   releases,
   onQueue,
-}: {
-  artistId: string;
-  artists: CatalogArtist[];
-  releases: OriginalRelease[];
-  onQueue: (operation: DeletionOperation) => void;
-}) {
-  const { locale } = useI18n();
-  const [frozen, setFrozen] =
-    useState<NonNullable<ReturnType<typeof artistDeletionPlan>>>();
+  locale,
+}: ArtistDeletionModelInput): LibraryPreparedDeletionSource | null {
+  if (!onQueue) return null;
   const plan = artistDeletionPlan(artistId, artists, releases, locale);
   if (!plan) return null;
   const m = (key: Parameters<typeof catalogueMessage>[1]) =>
     catalogueMessage(locale, key);
-  const warnings = frozen
-    ? artistCoartistWarnings(artistId, frozen.target, frozen.owned, artists)
-    : [];
-  return (
-    <LibraryDeletionControlView
-      locale={locale}
-      kind="artist"
-      trigger={{ label: m("deleteArtist"), onPress: () => setFrozen(plan) }}
-      dialog={buildDeletionDialog({
-        locale,
-        targetLabel: frozen?.target ?? plan.target,
-        scope: m("deleteArtistScope"),
-        open: Boolean(frozen),
-        onOpenChange: (open) => {
-          if (!open) setFrozen(undefined);
-        },
-        onConfirm: () => {
-          if (!frozen) return;
-          const {
-            owned: _owned,
-            removedRecordings: _recordings,
-            ...operation
-          } = frozen;
+  return {
+    key: artistId,
+    trigger: { label: m("deleteArtist") },
+    prepare: () => {
+      const { owned, removedRecordings, ...operation } = plan;
+      const warnings = artistCoartistWarnings(
+        artistId,
+        plan.target,
+        owned,
+        artists,
+      );
+      return {
+        targetLabel: plan.target,
+        scope: plan.scope,
+        confirm: () => {
           onQueue(operation);
-          setFrozen(undefined);
+          return "queued";
         },
-        preview: frozen
-          ? buildDeletionPreview({
-              locale,
-              title: frozen.target,
-              positions: frozen.libraryTrackIds.length,
-              files: frozen.publications,
-              recordings: frozen.removedRecordings,
-              outputs: publicationOutputs(frozen.owned, frozen.paths),
-              positionRows: frozen.owned.flatMap((release) =>
-                release.tracks.map((track) => ({
-                  id: track.id,
-                  label: trackLabel(release, track),
-                })),
-              ),
-              artistReleases: {
-                title: m("deletionArtistReleases"),
-                items: frozen.owned.map(({ id, title }) => ({
-                  id,
-                  label: title,
-                })),
-              },
-              coartistWarnings: warnings.length
-                ? {
-                    title: m("deletionCoartistWarnings"),
-                    namesLabel: m("deletionCoartistNames"),
-                    items: warnings,
-                  }
-                : undefined,
-            })
-          : undefined,
-      })}
-    />
-  );
+        preview: buildDeletionPreview({
+          locale,
+          title: plan.target,
+          positions: plan.libraryTrackIds.length,
+          files: plan.publications,
+          recordings: removedRecordings,
+          outputs: publicationOutputs(owned, plan.paths),
+          positionRows: owned.flatMap((release) =>
+            release.tracks.map((track) => ({
+              id: track.id,
+              label: trackLabel(release, track),
+            })),
+          ),
+          artistReleases: {
+            title: m("deletionArtistReleases"),
+            items: owned.map(({ id, title }) => ({
+              id,
+              label: title,
+            })),
+          },
+          coartistWarnings: warnings.length
+            ? {
+                title: m("deletionCoartistWarnings"),
+                namesLabel: m("deletionCoartistNames"),
+                items: warnings,
+              }
+            : undefined,
+        }),
+      };
+    },
+  };
 }

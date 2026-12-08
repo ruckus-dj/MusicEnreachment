@@ -9,7 +9,7 @@ import type {
 } from "../sources/sourceProcessingModel";
 
 /** Root fields that prove its inventory belongs to the folder it still points at. */
-export interface AutomaticIncomingRoot {
+interface AutomaticIncomingRoot {
   id: string;
   path: string;
   available: boolean | null;
@@ -19,7 +19,7 @@ export interface AutomaticIncomingRoot {
 }
 
 /** One folder whose admitted files all finished the current analysis work. */
-export interface ReadyAutomaticIncomingFolder {
+interface ReadyAutomaticIncomingFolder {
   /** Stable root + parent-folder identity; work revisions do not change it. */
   key: string;
   /** Committed-work identity: work revisions plus the admitted file set. */

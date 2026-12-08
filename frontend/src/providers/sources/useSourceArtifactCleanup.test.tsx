@@ -122,7 +122,10 @@ describe("useSourceArtifactCleanup snapshot freshness", () => {
     const { result } = renderHook(() => useSourceArtifactCleanup());
     await waitFor(() => expect(result.current.loading).toBe(false));
     await act(async () => {
-      await result.current.start(["a"]);
+      expect(await result.current.start(["a"])).toEqual({
+        kind: "accepted",
+        operationId: queued.id,
+      });
     });
     await waitFor(() => expect(captured).toBeDefined());
     await waitFor(() => expect(result.current.isPending).toBe(true));
@@ -176,5 +179,55 @@ describe("useSourceArtifactCleanup snapshot freshness", () => {
 
     expect(result.current.operation?.state).toBe("succeeded");
     expect(result.current.isPending).toBe(false);
+  });
+
+  it("submits only the confirmed IDs once and refreshes after stale admission", async () => {
+    let reads = 0;
+    const posted: unknown[] = [];
+    server.use(
+      http.get(candidatesApi, () => {
+        reads += 1;
+        return HttpResponse.json({ candidates: [], count: 0 });
+      }),
+      http.post(candidatesApi, async ({ request }) => {
+        posted.push(await request.json());
+        return HttpResponse.json(
+          { detail: "selected artifacts could not be admitted for cleanup" },
+          { status: 409 },
+        );
+      }),
+    );
+    const { result } = renderHook(() => useSourceArtifactCleanup());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => {
+      const admission = result.current.start(["confirmed-2", "confirmed-1"]);
+      expect(await result.current.start(["extra"])).toMatchObject({
+        kind: "rejected",
+      });
+      expect(await admission).toEqual({ kind: "stale" });
+    });
+    await waitFor(() => expect(reads).toBe(2));
+    expect(posted).toEqual([{ artifact_ids: ["confirmed-2", "confirmed-1"] }]);
+    expect(result.current.operation).toBeUndefined();
+    expect(result.current.submitted).toEqual([]);
+  });
+
+  it("reports a setup conflict as a rejection, not a stale selection", async () => {
+    server.use(
+      http.get(candidatesApi, () =>
+        HttpResponse.json({ candidates: [], count: 0 }),
+      ),
+      http.post(candidatesApi, () =>
+        HttpResponse.json({ detail: "setup is not complete" }, { status: 409 }),
+      ),
+    );
+    const { result } = renderHook(() => useSourceArtifactCleanup());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    await act(async () => {
+      expect(await result.current.start(["confirmed"])).toEqual({
+        kind: "rejected",
+        error: { type: "diagnostic", message: "setup is not complete" },
+      });
+    });
   });
 });

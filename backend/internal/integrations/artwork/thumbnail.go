@@ -35,16 +35,8 @@ var (
 // the thumbnail policy, rather than a failure to stage or initialize the job.
 var ErrThumbnailImageUnusable = errors.New("artwork image could not be rendered")
 
-// Thumbnail writes a bounded, lossless PNG thumbnail from inputPath to outputPath.
-// Go copies the input with bounded streaming I/O and inspects headers only;
-// libvips processes pixels using its demand-driven pipeline. Native codec buffers
-// still contribute to process RAM.
-func Thumbnail(ctx context.Context, inputPath, outputPath string) error {
-	return ThumbnailSized(ctx, inputPath, outputPath, MaxPublishedDimension)
-}
-
 // ThumbnailSized writes a lossless PNG thumbnail bounded to maxDimension on
-// both axes without upscaling. It shares Thumbnail's private staging and
+// both axes without upscaling. It uses private staging and
 // verification pipeline so callers can produce smaller tiles without decoding
 // pixels in Go.
 func ThumbnailSized(ctx context.Context, inputPath, outputPath string, maxDimension int) (err error) {

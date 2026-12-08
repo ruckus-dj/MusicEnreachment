@@ -1,25 +1,5 @@
 import type { MatchingReviewCandidate } from "../../api/generated/client.schemas";
-import { useI18n } from "../../app/i18n/host";
-import {
-  MatchingBoard as MatchingBoardView,
-  type MatchingBoardProps as MatchingBoardViewProps,
-} from "../../ui/features/matching";
 import type { MatchingWorkspaceRelease } from "../../ui/features/matching/types";
-
-export {
-  matchingBoardAutomaticForRelease,
-  matchingBoardSavedScore,
-  matchingBoardSavedTrack,
-} from "../../ui/features/matching/scoring";
-export type {
-  MatchingWorkspaceAutomaticAssignments as MatchingBoardAutomaticAssignments,
-  MatchingWorkspacePositionContext as MatchingBoardPositionContext,
-  MatchingWorkspaceSavedReference as MatchingBoardSavedReference,
-  MatchingWorkspaceSavedScores as MatchingBoardSavedScores,
-  MatchingWorkspaceSource as MatchingBoardSource,
-} from "../../ui/features/matching/types";
-
-export type MatchingBoardProps = Omit<MatchingBoardViewProps, "locale">;
 
 /**
  * Project saved candidate edges for exactly one release into the board's
@@ -59,14 +39,4 @@ export function matchingBoardScoresFromCandidates(
     }
   }
   return scores;
-}
-
-/**
- * Generated-API adapter for the portable matching board. Locale still comes
- * from the application i18n provider here; the portable view receives it as an
- * explicit prop.
- */
-export function MatchingBoard(props: MatchingBoardProps) {
-  const { locale } = useI18n();
-  return <MatchingBoardView {...props} locale={locale} />;
 }

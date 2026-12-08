@@ -40,7 +40,7 @@ func DefaultBackgroundLoadSettings() BackgroundLoadSettings {
 }
 
 var backgroundLoadSetting = settingDefinition[backgroundLoad]{
-	name: backgroundLoadKey, kind: "json", mutable: true, defaultVal: &defaultBackgroundLoad,
+	name: backgroundLoadKey, defaultVal: &defaultBackgroundLoad,
 	parse: func(value string) (backgroundLoad, error) {
 		var decoded backgroundLoad
 		err := json.Unmarshal([]byte(value), &decoded)

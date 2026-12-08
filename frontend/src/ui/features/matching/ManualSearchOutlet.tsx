@@ -1,54 +1,81 @@
-import { createContext, type ReactNode, useContext } from "react";
+import type { MountedIncomingModel } from "../incoming/IncomingModelSource";
+import {
+  type IncomingObserver,
+  IncomingObservers,
+} from "../incoming/IncomingObservers";
 import { ManualSearchView } from "./ManualSearchView";
-import type { ManualSearchViewProps } from "./manualSearchContract";
+import type {
+  ManualSearchSelection,
+  ManualSearchViewProps,
+} from "./manualSearchContract";
+import type { MatchingWorkspaceData } from "./matchingWorkspaceData";
+import { useMatchingSearch } from "./useMatchingSearch";
 
 /** Search presentation data; the portable shell supplies the locale. */
-export type ManualSearchModel = Omit<ManualSearchViewProps, "locale">;
+export type ManualSearchModel = Omit<ManualSearchViewProps, "locale"> & {
+  observers?: readonly IncomingObserver[];
+};
 
-/**
- * Search data, or a host binder that mounts its controller around the portable
- * view. The binder supplies a module-level controller element; this outlet owns
- * the child, so a host cannot substitute its own presentation here.
- */
 export type ManualSearchSource =
   | ManualSearchModel
-  | { bind: (children: ReactNode) => ReactNode };
+  | MountedIncomingModel<ManualSearchModel>
+  | MatchingSearchController;
 
-const ManualSearchModelContext = createContext<ManualSearchModel | null>(null);
+type SearchLocale = Pick<ManualSearchViewProps, "locale">;
 
-/** Host adapter: binds search data without rendering the portable view. */
-export function ManualSearchDataBinder({
-  model,
-  children,
-}: {
-  model: ManualSearchModel;
-  children: ReactNode;
-}) {
+type MatchingSearchController = {
+  searchData: Pick<MatchingWorkspaceData, "initialSearchLimit" | "search">;
+  selectedItem: ManualSearchSelection | null;
+  onSelect: (selection: ManualSearchSelection) => boolean;
+};
+
+function MatchingSearchContent({
+  locale,
+  searchData,
+  selectedItem,
+  onSelect,
+}: MatchingSearchController & SearchLocale) {
+  const model = useMatchingSearch(
+    { ...searchData, locale },
+    selectedItem,
+    onSelect,
+  );
+  return <ManualSearchContent model={model} locale={locale} />;
+}
+
+function ManualSearchContent({
+  model: { observers, ...model },
+  locale,
+}: { model: ManualSearchModel } & SearchLocale) {
   return (
-    <ManualSearchModelContext.Provider value={model}>
-      {children}
-    </ManualSearchModelContext.Provider>
+    <>
+      <IncomingObservers observers={observers} />
+      <ManualSearchView {...model} locale={locale} />
+    </>
   );
 }
 
-function BoundManualSearchView({
+function MountedManualSearchView({
+  useModel,
   locale,
-}: {
-  locale: ManualSearchViewProps["locale"];
-}) {
-  const model = useContext(ManualSearchModelContext);
-  if (!model) throw new Error("missing manual search view model");
-  return <ManualSearchView {...model} locale={locale} />;
+}: MountedIncomingModel<ManualSearchModel> & SearchLocale) {
+  const model = useModel();
+  return <ManualSearchContent model={model} locale={locale} />;
 }
 
 export function ManualSearchOutlet({
   source,
   locale,
-}: {
-  source: ManualSearchSource;
-  locale: ManualSearchViewProps["locale"];
-}) {
-  const view = <BoundManualSearchView locale={locale} />;
-  if ("bind" in source) return <>{source.bind(view)}</>;
-  return <ManualSearchDataBinder model={source}>{view}</ManualSearchDataBinder>;
+}: { source: ManualSearchSource } & SearchLocale) {
+  if ("searchData" in source)
+    return <MatchingSearchContent {...source} locale={locale} />;
+  if ("useModel" in source)
+    return (
+      <MountedManualSearchView
+        key={source.key}
+        useModel={source.useModel}
+        locale={locale}
+      />
+    );
+  return <ManualSearchContent model={source} locale={locale} />;
 }

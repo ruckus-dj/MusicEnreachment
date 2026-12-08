@@ -58,7 +58,7 @@ export type ArtistMetadataValues = {
   tags?: string;
 };
 
-type ArtistMetadataCardProps = {
+export type ArtistMetadataCardProps = {
   locale: "en" | "ru";
   values: ArtistMetadataValues;
   revision: string | number;

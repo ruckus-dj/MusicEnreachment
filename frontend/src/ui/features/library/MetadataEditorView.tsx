@@ -1,4 +1,4 @@
-import type { KeyboardEvent, ReactNode, RefObject } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { AppButton as Button } from "../../components/AppButton";
 import type { Locale } from "../../i18n/types";
 import {
@@ -14,9 +14,42 @@ import {
 } from "./MetadataFieldPresentation";
 import { MovementFieldsView } from "./MovementFieldsView";
 import {
+  ArtistCreditRowsEditorView,
+  type ArtistCreditRowsEditorViewProps,
+} from "./metadata/ArtistCreditRowsEditorView";
+import { ContributorArtistLinkNotice } from "./metadata/ContributorArtistLinkNotice";
+import {
+  ContributorModeControlView,
+  type ContributorModeControlViewProps,
+} from "./metadata/ContributorModeControlView";
+import {
+  ContributorRoleControlView,
+  type ContributorRoleControlViewProps,
+} from "./metadata/ContributorRoleControlView";
+import {
+  MetadataEditorNoticesView,
+  type MetadataEditorNoticesViewProps,
+} from "./metadata/MetadataEditorNoticesView";
+import {
+  MetadataGenrePickerOutlet,
+  type MetadataGenrePickerSource,
+} from "./metadata/MetadataGenrePickerOutlet";
+import {
+  MetadataGenreSectionView,
+  type MetadataGenreSectionViewProps,
+} from "./metadata/MetadataGenreSectionView";
+import {
   type MetadataProviderLink,
   MetadataProviderLinks,
 } from "./metadata/MetadataProviderLinks";
+import {
+  applyMetadataEditorFocus,
+  type MetadataEditorFocusRequest,
+} from "./metadata/metadataEditorFocus";
+import {
+  StructuredMetadataFieldView,
+  type StructuredMetadataFieldViewProps,
+} from "./metadata/StructuredMetadataFieldView";
 import {
   ProviderGenreBaselineRow,
   type ProviderGenreBaselineValue,
@@ -49,10 +82,12 @@ export type MetadataEditorLabels = {
 export type MetadataEditorBasicsView = {
   fields: MetadataFieldDescriptor[];
   genreKey?: string;
-  genreControl?: ReactNode;
+  genreControl?:
+    | MetadataGenrePickerSource
+    | { kind: "section"; model: Omit<MetadataGenreSectionViewProps, "locale"> };
 };
 
-export type MetadataEditorCreditView = {
+type MetadataEditorCreditView = {
   uiKey: string;
   artistId: string;
   creditName: string;
@@ -98,15 +133,14 @@ export type MetadataEditorContributorView = {
   sortName?: string;
   instrument?: string;
   nameKey: string;
-  nameInputId?: string;
   nameRequired?: boolean;
   nameError?: string;
   mbidKey?: string;
   sortKey?: string;
   sortLabel?: string;
   showInstrument: boolean;
-  roleControl?: ReactNode;
-  artistLink?: ReactNode;
+  roleControl?: Omit<ContributorRoleControlViewProps, "locale" | "inputId">;
+  artistLink?: boolean;
 };
 
 export type MetadataEditorRoleView = {
@@ -118,7 +152,7 @@ export type MetadataEditorRoleView = {
   onChange: (index: number, patch: MetadataEditorContributorPatch) => void;
   onMove: (index: number, delta: number) => void;
   onRemove: (index: number) => void;
-  onAdd: () => void;
+  onAdd: () => string | undefined;
 };
 
 export type MetadataEditorRolesView = {
@@ -130,8 +164,8 @@ export type MetadataEditorRolesView = {
   addRoleLabel: string;
   selectRoleLabel: string;
   editing: boolean;
-  onAddRole: (role: string) => void;
-  modeControl?: ReactNode;
+  onAddRole: (role: string) => string | undefined;
+  modeControl?: Omit<ContributorModeControlViewProps, "locale" | "inputId">;
   emptyText?: string;
 };
 
@@ -159,8 +193,14 @@ export type MetadataEditorWorksMovementView = {
   movementDataKeys: string[];
   works?: MetadataEditorWorksView;
   movement?: MetadataEditorMovementView;
-  worksContent?: ReactNode;
-  movementContent?: ReactNode;
+  structuredWorks?: Omit<
+    Extract<StructuredMetadataFieldViewProps, { field: "works" }>,
+    "locale" | "field"
+  >;
+  structuredMovement?: Omit<
+    Extract<StructuredMetadataFieldViewProps, { field: "movement" }>,
+    "locale" | "field"
+  >;
 };
 
 export type MetadataEditorSectionView = {
@@ -176,33 +216,44 @@ export type MetadataEditorExtrasView = {
   fields: MetadataFieldDescriptor[];
 };
 
-export type MetadataEditorViewProps = {
+export type MetadataEditorSaveResult =
+  | { kind: "saved" | "unchanged" | "failed" | "blocked" }
+  | { kind: "invalid-field"; key: string }
+  | { kind: "invalid-contributor"; rowKey: string };
+
+export type MetadataEditorModel = {
   locale: Locale;
   labels: MetadataEditorLabels;
   label: string;
-  editing: boolean;
   saving: boolean;
-  readOnly: boolean;
-  editOrSaveDisabled?: boolean;
+  canBeginDraft: boolean;
+  canSaveDraft: boolean;
   hideActions: boolean;
-  editorRef: RefObject<HTMLElement | null>;
-  actionsRef: RefObject<HTMLDivElement | null>;
-  onEditOrSave: () => void;
-  onCancel: () => void;
-  onKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
+  beginDraft: () => boolean;
+  saveDraft: () => MetadataEditorSaveResult | Promise<MetadataEditorSaveResult>;
+  discardDraft: () => boolean;
+  cancelOnEscape?: boolean;
   showForeignFieldsNotice: boolean;
   basics?: MetadataEditorBasicsView;
   providerGenreBaseline?: ProviderGenreBaselineValue | null;
   providerLinks?: readonly MetadataProviderLink[];
   artists?: MetadataEditorArtistsView;
-  artistCredits?: { label: string; content: ReactNode };
+  artistCredits?: {
+    label: string;
+    editor: Omit<ArtistCreditRowsEditorViewProps, "locale">;
+  };
   roles?: MetadataEditorRolesView;
   worksMovement?: MetadataEditorWorksMovementView;
   sections: readonly MetadataEditorSectionView[];
   lyrics: readonly MetadataEditorSectionView[];
   extras?: MetadataEditorExtrasView;
-  notices?: ReactNode;
+  notices?: Omit<MetadataEditorNoticesViewProps, "locale">;
   error?: string;
+};
+
+export type MetadataEditorViewProps = MetadataEditorModel & {
+  editing: boolean;
+  onEditingChange: (editing: boolean) => void;
 };
 
 const inputClass =
@@ -248,8 +299,8 @@ function KeyInput({
 /**
  * Copy-ready metadata editor card composition.
  *
- * The provider owns draft state, normalisation, validation, save/cancel and
- * focus. This module owns the complete card markup, including scalar field
+ * The provider owns draft state, normalisation, validation and save/cancel.
+ * This module owns focus and the complete card markup, including scalar field
  * descriptors, artist credits, grouped contributor roles, works and movement,
  * lyrics, extra tags and notices, and renders the prepared genre picker model.
  */
@@ -259,14 +310,14 @@ export function MetadataEditorView({
   label,
   editing,
   saving,
-  readOnly,
-  editOrSaveDisabled,
+  canBeginDraft,
+  canSaveDraft,
   hideActions,
-  editorRef,
-  actionsRef,
-  onEditOrSave,
-  onCancel,
-  onKeyDown,
+  beginDraft,
+  saveDraft,
+  discardDraft,
+  onEditingChange,
+  cancelOnEscape,
   showForeignFieldsNotice,
   basics,
   providerGenreBaseline,
@@ -281,24 +332,88 @@ export function MetadataEditorView({
   providerLinks,
   error,
 }: MetadataEditorViewProps) {
+  const contributorPrefix = useId();
+  const editorRef = useRef<HTMLElement>(null);
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const [focusRequest, setFocusRequest] =
+    useState<MetadataEditorFocusRequest | null>(null);
+  const handledFocus = useRef<MetadataEditorFocusRequest>(null);
+  useLayoutEffect(() => {
+    const editor = editorRef.current;
+    if (!editor || handledFocus.current === focusRequest) return;
+    handledFocus.current = focusRequest;
+    if (!focusRequest) return;
+    const focus = () => {
+      if (editorRef.current !== editor || handledFocus.current !== focusRequest)
+        return;
+      applyMetadataEditorFocus(
+        editor,
+        actionsRef.current,
+        contributorPrefix,
+        focusRequest,
+      );
+    };
+    if (focusRequest.kind === "contributor") focus();
+    else requestAnimationFrame(focus);
+  }, [contributorPrefix, focusRequest]);
+
+  const editOrSave = async () => {
+    setFocusRequest(null);
+    if (!editing) {
+      if (beginDraft()) onEditingChange(true);
+      return;
+    }
+    const result = await saveDraft();
+    if (result.kind === "saved" || result.kind === "unchanged")
+      onEditingChange(false);
+    else if (
+      result.kind === "invalid-field" ||
+      result.kind === "invalid-contributor"
+    )
+      setFocusRequest(result);
+  };
+  const cancel = () => {
+    if (!discardDraft()) return;
+    onEditingChange(false);
+    setFocusRequest({ kind: "restore-action", fallback: "editor" });
+  };
+  const focusAddedContributor = (rowKey: string | undefined) => {
+    if (rowKey)
+      setFocusRequest({ kind: "contributor", rowKey, control: "name" });
+  };
+
+  const genreControl = basics?.genreControl;
+  const genre = genreControl ? (
+    "kind" in genreControl ? (
+      <MetadataGenreSectionView {...genreControl.model} locale={locale} />
+    ) : (
+      <MetadataGenrePickerOutlet source={genreControl} />
+    )
+  ) : null;
   return (
     <section
       ref={editorRef}
       aria-label={label}
       tabIndex={-1}
       className="grid min-w-0 gap-3 rounded-[var(--control-radius)] border border-[var(--line)] bg-[var(--surface)] p-3"
-      onKeyDown={onKeyDown}
+      onKeyDown={(event) => {
+        if (!cancelOnEscape || !editing || saving || event.key !== "Escape")
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+      }}
     >
       <MetadataCardActions
         locale={locale}
         title={label}
         editing={editing}
         saving={saving}
-        editOrSaveDisabled={editOrSaveDisabled ?? readOnly}
+        editOrSaveDisabled={editing ? !canSaveDraft : !canBeginDraft}
         hidden={hideActions}
         actionsRef={actionsRef}
-        onEditOrSave={onEditOrSave}
-        onCancel={onCancel}
+        onEditOrSave={() => void editOrSave()}
+        onCancel={cancel}
       />
       {showForeignFieldsNotice && (
         <p className="m-0 text-xs text-[var(--muted)]">
@@ -307,13 +422,13 @@ export function MetadataEditorView({
       )}
       {basics && (
         <MetadataBasicsSection locale={locale} fields={basics.fields}>
-          {basics.genreControl ? (
+          {genre ? (
             basics.genreKey ? (
               <div key={basics.genreKey} {...marker([basics.genreKey])}>
-                {basics.genreControl}
+                {genre}
               </div>
             ) : (
-              basics.genreControl
+              genre
             )
           ) : null}
         </MetadataBasicsSection>
@@ -327,7 +442,12 @@ export function MetadataEditorView({
           <summary className="cursor-pointer px-3 py-2 text-sm font-medium">
             {artistCredits.label}
           </summary>
-          <div className="grid min-w-0 gap-2 p-2">{artistCredits.content}</div>
+          <div className="grid min-w-0 gap-2 p-2">
+            <ArtistCreditRowsEditorView
+              {...artistCredits.editor}
+              locale={locale}
+            />
+          </div>
         </details>
       )}
       {artists && (
@@ -471,12 +591,10 @@ export function MetadataEditorView({
                     const items: ContributorRowItem[] = [
                       {
                         key: "name",
-                        id: contributor.nameInputId,
+                        id: `${contributorPrefix}-${contributor.uiKey}-name`,
                         label: labels.contributorName,
                         value: contributor.name,
-                        dataKeys: contributor.nameInputId
-                          ? [contributor.nameKey, contributor.nameInputId]
-                          : [contributor.nameKey],
+                        dataKeys: [contributor.nameKey],
                         readOnly: !role.editing,
                         disabled: saving,
                         required: contributor.nameRequired,
@@ -489,7 +607,21 @@ export function MetadataEditorView({
                             {
                               kind: "slot" as const,
                               key: "role",
-                              content: contributor.roleControl,
+                              content: (
+                                <ContributorRoleControlView
+                                  {...contributor.roleControl}
+                                  inputId={`${contributorPrefix}-${contributor.uiKey}-role`}
+                                  locale={locale}
+                                  onChange={(next) => {
+                                    contributor.roleControl?.onChange(next);
+                                    setFocusRequest({
+                                      kind: "contributor",
+                                      rowKey: contributor.uiKey,
+                                      control: "role",
+                                    });
+                                  }}
+                                />
+                              ),
                             },
                           ]
                         : []),
@@ -539,7 +671,9 @@ export function MetadataEditorView({
                             {
                               kind: "slot" as const,
                               key: "artist-link",
-                              content: contributor.artistLink,
+                              content: (
+                                <ContributorArtistLinkNotice locale={locale} />
+                              ),
                             },
                           ]
                         : []),
@@ -584,7 +718,7 @@ export function MetadataEditorView({
                     <Button
                       className="justify-self-start"
                       isDisabled={saving}
-                      onPress={role.onAdd}
+                      onPress={() => focusAddedContributor(role.onAdd())}
                     >
                       {labels.addContributor}
                     </Button>
@@ -601,7 +735,9 @@ export function MetadataEditorView({
                     disabled={saving}
                     onChange={(event) => {
                       if (event.target.value)
-                        roles.onAddRole(event.target.value);
+                        focusAddedContributor(
+                          roles.onAddRole(event.target.value),
+                        );
                     }}
                   >
                     <option value="">{roles.selectRoleLabel}</option>
@@ -613,7 +749,13 @@ export function MetadataEditorView({
                   </select>
                 </label>
               )}
-              {roles.modeControl}
+              {roles.modeControl && (
+                <ContributorModeControlView
+                  {...roles.modeControl}
+                  inputId={`${contributorPrefix}-mode`}
+                  locale={locale}
+                />
+              )}
             </section>
           </details>
         )}
@@ -626,8 +768,13 @@ export function MetadataEditorView({
             worksDataKeys={worksMovement.worksDataKeys}
             movementDataKeys={worksMovement.movementDataKeys}
             works={
-              worksMovement.worksContent ??
-              (worksMovement.works ? (
+              worksMovement.structuredWorks ? (
+                <StructuredMetadataFieldView
+                  {...worksMovement.structuredWorks}
+                  field="works"
+                  locale={locale}
+                />
+              ) : worksMovement.works ? (
                 <WorkRowsView
                   locale={locale}
                   rows={worksMovement.works.rows}
@@ -639,11 +786,16 @@ export function MetadataEditorView({
                   onChange={worksMovement.works.onChange}
                   onAdd={worksMovement.works.onAdd}
                 />
-              ) : undefined)
+              ) : undefined
             }
             movement={
-              worksMovement.movementContent ??
-              (worksMovement.movement ? (
+              worksMovement.structuredMovement ? (
+                <StructuredMetadataFieldView
+                  {...worksMovement.structuredMovement}
+                  field="movement"
+                  locale={locale}
+                />
+              ) : worksMovement.movement ? (
                 <MovementFieldsView
                   locale={locale}
                   value={worksMovement.movement.value}
@@ -651,7 +803,7 @@ export function MetadataEditorView({
                   disabled={worksMovement.movement.disabled}
                   onChange={worksMovement.movement.onChange}
                 />
-              ) : undefined)
+              ) : undefined
             }
           />
         )}
@@ -684,7 +836,7 @@ export function MetadataEditorView({
         )}
       </div>
       <MetadataProviderLinks locale={locale} links={providerLinks} />
-      {notices}
+      {notices && <MetadataEditorNoticesView {...notices} locale={locale} />}
       {error && (
         <p role="alert" className="m-0 text-sm text-[var(--error)]">
           {error}

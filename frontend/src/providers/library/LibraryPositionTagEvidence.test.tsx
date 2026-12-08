@@ -1,8 +1,54 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import type { LibrarySourceLocationResponse } from "../../api/generated/client.schemas";
-import { LibraryPositionTagEvidence } from "./LibraryPositionTagEvidence";
+import { LibraryPositionSourceTagsOutlet } from "../../ui/features/library/LibraryPositionSourceTagsDrawer";
+import { useLibraryPositionSourceInspection } from "./LibraryPositionTagEvidence";
+
+type InspectionProps = Parameters<typeof useLibraryPositionSourceInspection>[0];
+
+function LibraryPositionTagEvidence({
+  open,
+  variantId,
+  locations,
+  ...proof
+}: Omit<InspectionProps, "sources"> & {
+  open: boolean;
+  variantId: string;
+  locations: LibrarySourceLocationResponse[];
+}) {
+  if (!open) return null;
+  return (
+    <LibraryPositionSourceTagsOutlet
+      locale="en"
+      currentReported
+      onClose={() => {}}
+      source={{ id: variantId, label: "Test source" }}
+      inspection={{
+        key: JSON.stringify([proof.releaseId, proof.positionId]),
+        useModel: useLibraryPositionSourceInspection.bind(null, {
+          ...proof,
+          sources: [
+            {
+              media_variant_id: variantId,
+              locations,
+              compatible: true,
+              decision_method: "manual",
+              selected: true,
+              metadata: {},
+            },
+          ],
+        }),
+      }}
+    />
+  );
+}
+
+function showComparison() {
+  fireEvent.click(
+    screen.getByRole("tab", { name: "Compare with publication" }),
+  );
+}
 
 const { readLocation, readComparison } = vi.hoisted(() => ({
   readLocation: vi.fn(),
@@ -14,9 +60,14 @@ vi.mock("../../api/generated/client", () => ({
   getSourceLocation: readLocation,
 }));
 
-it("compares only the chosen location and distinguishes missing CURRENT evidence", async () => {
+beforeEach(() => {
+  readLocation.mockReset();
+  readComparison.mockReset();
+});
+
+it("compares the chosen location and distinguishes missing CURRENT evidence", async () => {
   const variantId = "variant";
-  const locations = ["first", "second"].map(
+  const locations = ["primary", "first", "second"].map(
     (locationId): LibrarySourceLocationResponse => ({
       location_id: locationId,
       root_id: `root-${locationId}`,
@@ -47,8 +98,9 @@ it("compares only the chosen location and distinguishes missing CURRENT evidence
     finishFirst = resolve;
   });
   readLocation
+    .mockImplementationOnce(() => new Promise(() => {}))
     .mockReturnValueOnce(first)
-    .mockResolvedValueOnce(response(1, "Second location tag"));
+    .mockResolvedValueOnce(response(2, "Second location tag"));
   readComparison.mockResolvedValue({
     status: 200,
     data: {
@@ -58,15 +110,22 @@ it("compares only the chosen location and distinguishes missing CURRENT evidence
   });
   const view = render(
     <LibraryPositionTagEvidence
-      locale="en"
       releaseId="release"
       positionId="position"
       open
-      source={{ media_variant_id: variantId, locations }}
+      variantId={variantId}
+      locations={locations}
       current={{ state: "unavailable" }}
     />,
   );
-  expect(readLocation).not.toHaveBeenCalled();
+  expect(readLocation).toHaveBeenCalledExactlyOnceWith(
+    "root-primary",
+    "primary",
+    expect.objectContaining({ cache: "no-store" }),
+  );
+  expect(readComparison).not.toHaveBeenCalled();
+  showComparison();
+  expect(readLocation).toHaveBeenCalledOnce();
   expect(readComparison).toHaveBeenCalledWith(
     "release",
     "position",
@@ -82,19 +141,19 @@ it("compares only the chosen location and distinguishes missing CURRENT evidence
   const location = screen.getByRole("combobox", { name: "Source location" });
   fireEvent.change(location, { target: { value: "first" } });
   expect(readLocation).toHaveBeenNthCalledWith(
-    1,
+    2,
     "root-first",
     "first",
     expect.objectContaining({ cache: "no-store" }),
   );
   fireEvent.change(location, { target: { value: "second" } });
   expect(readLocation).toHaveBeenNthCalledWith(
-    2,
+    3,
     "root-second",
     "second",
     expect.objectContaining({ cache: "no-store" }),
   );
-  expect(readLocation.mock.calls[0][2].signal.aborted).toBe(true);
+  expect(readLocation.mock.calls[1][2].signal.aborted).toBe(true);
   expect(await screen.findByText("Second location tag")).toBeVisible();
   expect(
     screen.getByRole("columnheader", { name: "Provider · MusicBrainz" }),
@@ -105,7 +164,7 @@ it("compares only the chosen location and distinguishes missing CURRENT evidence
   fireEvent.click(screen.getByRole("checkbox", { name: "Show all" }));
   expect(screen.getByRole("rowheader", { name: / · ISRC$/ })).toBeVisible();
   fireEvent.click(screen.getByRole("checkbox", { name: "Show all" }));
-  await act(async () => finishFirst(response(0, "Superseded tag")));
+  await act(async () => finishFirst(response(1, "Superseded tag")));
   expect(screen.queryByText("Superseded tag")).toBeNull();
   expect(screen.getByText("Second location tag")).toBeVisible();
   expect(
@@ -114,11 +173,11 @@ it("compares only the chosen location and distinguishes missing CURRENT evidence
 
   view.rerender(
     <LibraryPositionTagEvidence
-      locale="en"
       releaseId="release"
       positionId="position"
       open
-      source={{ media_variant_id: variantId, locations }}
+      variantId={variantId}
+      locations={locations}
       current={{
         state: "saved",
         tags: { TITLE: ["Published tag"], ALBUM: ["Same album"] },
@@ -137,6 +196,44 @@ it("compares only the chosen location and distinguishes missing CURRENT evidence
   expect(screen.queryByRole("rowheader", { name: / · ALBUM$/ })).toBeNull();
   expect(screen.getByRole("rowheader", { name: / · COMMENT$/ })).toBeVisible();
   expect(screen.getByText("Published tag")).toBeVisible();
-  expect(readLocation).toHaveBeenCalledTimes(2);
+  expect(readLocation).toHaveBeenCalledTimes(3);
   expect(readComparison).toHaveBeenCalledTimes(1);
+});
+
+it("rereads source tags when the location changes on disk and stops reads on close", () => {
+  readLocation.mockImplementation(() => new Promise(() => {}));
+  readComparison.mockImplementation(() => new Promise(() => {}));
+  const location: LibrarySourceLocationResponse = {
+    location_id: "location",
+    root_id: "root",
+    probe_status: "succeeded",
+    relative_path: "track.flac",
+    root_status: "available",
+    size_bytes: 1234,
+  };
+  const evidence = (open: boolean, mtime: string) => (
+    <LibraryPositionTagEvidence
+      open={open}
+      releaseId="release"
+      positionId="position"
+      variantId="variant"
+      locations={[{ ...location, mtime }]}
+      current={{ state: "unavailable" }}
+    />
+  );
+  const view = render(evidence(false, "2026-01-01T00:00:00Z"));
+  expect(readLocation).not.toHaveBeenCalled();
+  expect(readComparison).not.toHaveBeenCalled();
+
+  view.rerender(evidence(true, "2026-01-01T00:00:00Z"));
+  showComparison();
+  view.rerender(evidence(true, "2026-01-01T00:00:01Z"));
+  expect(readLocation).toHaveBeenCalledTimes(2);
+  expect(readLocation.mock.calls[0][2].signal.aborted).toBe(true);
+  expect(readComparison).toHaveBeenCalledOnce();
+  expect(readComparison.mock.calls[0][2].signal.aborted).toBe(false);
+
+  view.rerender(evidence(false, "2026-01-01T00:00:01Z"));
+  expect(readLocation.mock.calls[1][2].signal.aborted).toBe(true);
+  expect(readComparison.mock.calls[0][2].signal.aborted).toBe(true);
 });

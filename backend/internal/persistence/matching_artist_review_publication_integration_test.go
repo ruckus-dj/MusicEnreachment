@@ -12,7 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -365,18 +365,6 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	for _, row := range rows {
 		if row.ID == runID {
 			t.Fatalf("completed manual-review handoff is still listed as a current operation: %+v", row.Operation)
-		}
-	}
-	// The cache-only review refresh only rebuilds sealed automatic evaluations.
-	// A manual-review handoff keeps its run waiting for policy, so it must not be
-	// re-evaluated or replaced by that detector.
-	refreshCandidates, err := run.repository.ListArtistMatchingReviewRefreshCandidates(run.ctx, uuid.Nil, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, candidate := range refreshCandidates {
-		if candidate.RunID == runID {
-			t.Fatalf("manual-review handoff was exposed to the cache-only review refresh: %+v", candidate)
 		}
 	}
 	var consumed bool

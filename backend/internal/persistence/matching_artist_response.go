@@ -17,6 +17,22 @@ import (
 	"github.com/uptrace/bun"
 )
 
+func equalSortedStrings(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	l := append([]string(nil), left...)
+	r := append([]string(nil), right...)
+	sort.Strings(l)
+	sort.Strings(r)
+	for index := range l {
+		if l[index] != r[index] {
+			return false
+		}
+	}
+	return true
+}
+
 func hasAcceptedArtistResponses(ctx context.Context, tx bun.Tx, runID uuid.UUID) (bool, error) {
 	var frozen bool
 	err := tx.NewRaw(`SELECT EXISTS(

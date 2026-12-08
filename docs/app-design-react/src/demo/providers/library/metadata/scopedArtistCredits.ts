@@ -21,7 +21,7 @@ export type PositionCreditEvidence =
   | { origin: "manual_matching" | "provider_position"; rows: CreditRow[] }
   | { origin: "recording"; available: boolean };
 
-export function scopedCreditValues(intent: ScopedArtistCredit): CreditRow[] {
+function scopedCreditValues(intent: ScopedArtistCredit): CreditRow[] {
   return intent.state === "value" ? intent.rows : [];
 }
 

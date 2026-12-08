@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { incomingGroupNames } from "../../../ui/features/incoming/incomingGroupNames";
 import { createIncomingState, incomingFixtures } from "./incomingModel";
 import { incomingOverviewRows } from "./incomingOverview";
 
@@ -11,9 +12,9 @@ const fresh = () => ({
 
 it("names groups from album evidence and reports unique paths separately from source readiness", () => {
   const { groups, files } = fresh();
-  const rows = incomingOverviewRows(groups, files, "en", sourceRoots);
+  const rows = incomingOverviewRows(groups, files, sourceRoots);
 
-  expect(rows.map((row) => row.name)).toEqual([
+  expect(incomingGroupNames(rows, "en")).toEqual([
     "Small Hours",
     "Road Notes",
     "Northern lines",
@@ -22,11 +23,17 @@ it("names groups from album evidence and reports unique paths separately from so
   expect(rows.map((row) => row.pathCount)).toEqual([8, 5, 10]);
   expect(rows.map((row) => row.readyCount)).toEqual([8, 5, 9]);
   const north = rows.find((row) => row.group.id === "north");
-  expect(north?.paths.map((path) => path.label)).toContain(
-    "/mnt/inbox / north/01 - First Light.flac",
-  );
-  expect(north?.paths.map((path) => path.label)).toContain(
-    "/mnt/backup / Northern Lines/01 - First Light.flac",
+  expect(north?.paths).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        root: "/mnt/inbox",
+        path: "north/01 - First Light.flac",
+      }),
+      expect.objectContaining({
+        root: "/mnt/backup",
+        path: "Northern Lines/01 - First Light.flac",
+      }),
+    ]),
   );
   expect(new Set(north?.folderPaths)).toEqual(
     new Set(["/mnt/inbox/north", "/mnt/backup/Northern Lines"]),
@@ -36,7 +43,7 @@ it("names groups from album evidence and reports unique paths separately from so
 it("keeps source readiness distinct from the release evaluation", () => {
   const { groups, files } = fresh();
   files["hours-f1"].available = false;
-  const rows = incomingOverviewRows(groups, files, "en", sourceRoots);
+  const rows = incomingOverviewRows(groups, files, sourceRoots);
   const hours = rows.find((row) => row.group.id === "hours");
 
   expect(hours?.readyCount).toBe(7);
@@ -70,7 +77,7 @@ it("keeps same-folder groups adjacent and separates equal folders on another roo
     { ...groups[0], id: "missing-2", fileIds: ["missing-file-2"] },
   ];
 
-  const rows = incomingOverviewRows(shuffled, files, "en", sourceRoots);
+  const rows = incomingOverviewRows(shuffled, files, sourceRoots);
   expect(rows.map((row) => row.group.id)).toEqual([
     "backup-b",
     "inbox-d",
@@ -79,7 +86,7 @@ it("keeps same-folder groups adjacent and separates equal folders on another roo
     "missing",
     "missing-2",
   ]);
-  expect(rows.slice(-2).map((row) => row.name)).toEqual([
+  expect(incomingGroupNames(rows, "en").slice(-2)).toEqual([
     "Source path unavailable · group 1",
     "Source path unavailable · group 2",
   ]);
@@ -98,14 +105,12 @@ it("falls back to a common folder or the first source-relative path plus remaini
   };
   for (const id of mixed.fileIds) delete files[id].tags.ALBUM;
 
-  const rows = incomingOverviewRows(
-    [...groups, mixed],
-    files,
-    "ru",
-    sourceRoots,
+  const rows = incomingOverviewRows([...groups, mixed], files, sourceRoots);
+  const names = incomingGroupNames(rows, "ru");
+  expect(names[rows.findIndex((row) => row.group.id === "hours")]).toBe(
+    "hours",
   );
-  expect(rows.find((row) => row.group.id === "hours")?.name).toBe("hours");
-  expect(rows.find((row) => row.group.id === "mixed")?.name).toBe(
+  expect(names[rows.findIndex((row) => row.group.id === "mixed")]).toBe(
     "hours/01 - Green Room.flac и ещё 1 файл",
   );
 });

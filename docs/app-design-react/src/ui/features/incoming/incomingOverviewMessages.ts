@@ -1,7 +1,7 @@
 import { createNamespace } from "../../i18n/createNamespace";
 import type { Locale } from "../../i18n/types";
 
-export const incomingMessages = createNamespace({
+const incomingMessages = createNamespace({
   en: {
     artistNotSpecified: "Artist not specified",
     incompleteReason: "Incomplete release; one track is uncertain",

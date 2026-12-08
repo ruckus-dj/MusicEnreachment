@@ -5,7 +5,7 @@ import {
   DirectoryPickerView,
 } from "./DirectoryPickerView";
 
-export type DirectoryPathFieldProps = {
+type DirectoryPathFieldProps = {
   id: string;
   label: string;
   value: string;

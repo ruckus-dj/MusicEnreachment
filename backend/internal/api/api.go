@@ -6,7 +6,6 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 	"github.com/go-chi/chi/v5"
-	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 func New(router chi.Router) huma.API {
@@ -52,10 +51,6 @@ func redactMusicBrainzInputErrors(ctx huma.Context, status string, response any)
 	safe.Detail = "Invalid MusicBrainz settings request."
 	safe.Errors = nil
 	return &safe, nil
-}
-
-func HandlerWithSetup(setup *service.SetupService) http.Handler {
-	return HandlerWithDependencies(Dependencies{Setup: setup})
 }
 
 func HandlerWithDependencies(dependencies Dependencies) http.Handler {

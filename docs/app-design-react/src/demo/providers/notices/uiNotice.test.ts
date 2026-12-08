@@ -45,12 +45,16 @@ describe("formatUiNotice", () => {
         params: { count: 3 },
       }),
     ).toContain("Автоматически опубликовано позиций: 3.");
-    expect(
-      formatUiNotice("ru", {
-        namespace: "library",
-        id: "localReleaseSelected",
-        params: { title: "Demo release" },
-      }),
-    ).toBe("Для сопоставления входящих выбрано издание Local «Demo release».");
+    const notice: UiNotice = {
+      namespace: "library",
+      id: "localReleaseSelected",
+      params: { title: "Demo release" },
+    };
+    expect(formatUiNotice("en", notice)).toBe(
+      "Local release “Demo release” selected for incoming matching.",
+    );
+    expect(formatUiNotice("ru", notice)).toBe(
+      "Для сопоставления входящих выбрано издание Local «Demo release».",
+    );
   });
 });

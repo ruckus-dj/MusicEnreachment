@@ -24,14 +24,14 @@ type PreferenceState = {
   persistenceIssue: "read" | "write" | null;
 };
 
-export type I18nHost<Catalog extends I18nCatalog> = {
+type I18nHost<Catalog extends I18nCatalog> = {
   catalog: Catalog;
   defaultLocale: Locale;
   defaultPreference: LanguagePreference;
   languageStorageKey: string;
 };
 
-export type I18nValue<Catalog extends I18nCatalog> = {
+type I18nValue<Catalog extends I18nCatalog> = {
   locale: Locale;
   preference: LanguagePreference;
   setPreference: (preference: LanguagePreference) => void;
@@ -41,7 +41,7 @@ export type I18nValue<Catalog extends I18nCatalog> = {
 
 type I18nUiValue = Omit<I18nValue<I18nCatalog>, "t">;
 
-export type I18nRuntime<Catalog extends I18nCatalog> = {
+type I18nRuntime<Catalog extends I18nCatalog> = {
   I18nProvider: (props: { children: ReactNode }) => ReactElement;
   useI18n: () => I18nValue<Catalog>;
 };

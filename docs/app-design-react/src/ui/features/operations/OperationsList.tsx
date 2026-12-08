@@ -1,4 +1,11 @@
-import { type ReactNode, type Ref, useEffect, useRef, useState } from "react";
+import {
+	type ReactNode,
+	type RefObject,
+	useEffect,
+	useId,
+	useRef,
+	useState,
+} from "react";
 import {
 	Button as AriaButton,
 	Cell as AriaCell,
@@ -32,7 +39,9 @@ import {
 import { ui } from "../../components/uiStyles";
 import type { Locale } from "../../i18n/types";
 import { OperationsPipelinePanel } from "./OperationsPipelinePanel";
+import type { OperationsCommand } from "./operationsScreenModel";
 import type { OperationsPipelineSnapshot } from "./pipelineSnapshot";
+import { useOperationsHeadingFocus } from "./useOperationsHeadingFocus";
 
 /**
  * Portable operations list.
@@ -88,7 +97,7 @@ export interface OperationsListAction {
 	label: string;
 	/** Navigation action; renders a link instead of a button. */
 	href?: string;
-	onPress?: (trigger: Element) => void;
+	onPress?: OperationsCommand;
 	isPending?: boolean;
 	isDisabled?: boolean;
 	/** Rare, destructive secondary action, rendered with the error tone. */
@@ -116,14 +125,14 @@ export interface OperationsListRow {
 	actions?: OperationsListAction[];
 }
 
-export type OperationsListStatus = "ready" | "loading" | "error";
+type OperationsListStatus = "ready" | "loading" | "error";
 
 export interface OperationsListFilterOption {
 	value: string;
 	label: string;
 }
 
-export interface OperationsListFilters {
+interface OperationsListFilters {
 	query: string;
 	onQueryChange: (query: string) => void;
 	status: string;
@@ -139,13 +148,13 @@ export interface OperationsListFilters {
 	onResetFilters?: () => void;
 }
 
-export interface OperationsListPagination {
+interface OperationsListPagination {
 	label: string;
 	onPrevious?: () => void;
 	onNext?: () => void;
 }
 
-export interface OperationsListProps {
+interface OperationsListProps {
 	copy: OperationsListCopy;
 	/** Locale for filter summary labels; falls back to English. */
 	locale?: Locale;
@@ -158,7 +167,7 @@ export interface OperationsListProps {
 	actionError?: OperationsActionError;
 	/** Live background capacity and scan-run snapshot. */
 	pipeline?: OperationsPipelineSnapshot;
-	headingRef?: Ref<HTMLHeadingElement>;
+	headingRef?: RefObject<HTMLHeadingElement | null>;
 	onRefresh?: () => void;
 	isRefreshing?: boolean;
 	filters?: OperationsListFilters;
@@ -243,12 +252,17 @@ function optionLabel(
 	return options.find((option) => option.value === value)?.label ?? value;
 }
 
-function rowMenuAction(action: OperationsListAction): RowActionMenuItem {
+type PressAction = (action: OperationsListAction, trigger: Element) => void;
+
+function rowMenuAction(
+	action: OperationsListAction,
+	pressAction: PressAction,
+): RowActionMenuItem {
 	return {
 		id: action.id,
 		label: action.label,
 		href: action.href,
-		onAction: action.onPress,
+		onAction: (trigger) => pressAction(action, trigger),
 		isDisabled: action.isDisabled,
 		isPending: action.isPending,
 		isDestructive: action.isDestructive,
@@ -303,9 +317,11 @@ function StateBadge({
 
 function Actions({
 	actions,
+	pressAction,
 	size = "row",
 }: {
 	actions: OperationsListAction[];
+	pressAction: PressAction;
 	size?: "row" | "dialog";
 }) {
 	const className = size === "row" ? rowButtonClass : buttonClass;
@@ -324,7 +340,7 @@ function Actions({
 					<AriaButton
 						key={action.id}
 						className={className}
-						onPress={(event) => action.onPress?.(event.target)}
+						onPress={(event) => pressAction(action, event.target)}
 						isDisabled={action.isDisabled || action.isPending}
 					>
 						{action.label}
@@ -412,7 +428,7 @@ function DetailField({
 	);
 }
 
-export type OperationsActionError = { rowId: string; message: string };
+type OperationsActionError = { rowId: string; message: string };
 
 function OperationActionAlert({ message }: { message: string }) {
 	return (
@@ -429,11 +445,13 @@ function OperationDetails({
 	copy,
 	row,
 	actionError,
+	pressAction,
 	onClose,
 }: {
 	copy: OperationsListCopy;
 	row: OperationsListRow;
 	actionError?: string;
+	pressAction: PressAction;
 	onClose: () => void;
 }) {
 	return (
@@ -496,7 +514,11 @@ function OperationDetails({
 						<DetailField label={copy.actions}>
 							{row.actions && row.actions.length > 0 ? (
 								<span className="flex flex-wrap items-center gap-1.5">
-									<Actions actions={row.actions} size="dialog" />
+									<Actions
+										actions={row.actions}
+										pressAction={pressAction}
+										size="dialog"
+									/>
 								</span>
 							) : (
 								<span className="text-[var(--muted)]">—</span>
@@ -528,7 +550,7 @@ export function OperationsList({
 	notice,
 	actionError,
 	pipeline,
-	headingRef,
+	headingRef: sharedHeadingRef,
 	onRefresh,
 	isRefreshing = false,
 	filters,
@@ -537,7 +559,9 @@ export function OperationsList({
 	onSortChange,
 }: OperationsListProps) {
 	const [selectedId, setSelectedId] = useState<string | null>(null);
-	const sectionRef = useRef<HTMLElement>(null);
+	const headingId = useId();
+	const { headingRef, restoreHeadingFocus } =
+		useOperationsHeadingFocus(sharedHeadingRef);
 	const queryInputRef = useRef<HTMLInputElement>(null);
 	const selectedRow = selectedId
 		? rows.find((row) => row.id === selectedId)
@@ -579,16 +603,20 @@ export function OperationsList({
 	useEffect(() => {
 		if (selectedId === null || selectedRow) return;
 		setSelectedId(null);
-		sectionRef.current?.querySelector("h1")?.focus({ preventScroll: true });
-	}, [selectedId, selectedRow]);
+		headingRef.current?.focus({ preventScroll: true });
+	}, [headingRef, selectedId, selectedRow]);
+
+	async function pressAction(action: OperationsListAction, trigger: Element) {
+		if ((await action.onPress?.()) === "removed") restoreHeadingFocus(trigger);
+	}
 
 	return (
 		<section
-			ref={sectionRef}
 			className="grid min-w-0 gap-[14px]"
 			aria-busy={status === "loading" || undefined}
 		>
 			<PageHeader
+				id={headingId}
 				title={copy.title}
 				subtitle={copy.description}
 				headingRef={headingRef}
@@ -815,7 +843,7 @@ export function OperationsList({
 															<AriaButton
 																className={rowButtonClass}
 																onPress={(event) =>
-																	primaryAction.onPress?.(event.target)
+																	pressAction(primaryAction, event.target)
 																}
 																isDisabled={
 																	primaryAction.isDisabled ||
@@ -828,7 +856,9 @@ export function OperationsList({
 														{secondaryActions.length > 0 && (
 															<RowActionMenu
 																label={`${copy.actions}: ${row.target}`}
-																actions={secondaryActions.map(rowMenuAction)}
+																actions={secondaryActions.map((action) =>
+																	rowMenuAction(action, pressAction),
+																)}
 															/>
 														)}
 													</div>
@@ -871,6 +901,7 @@ export function OperationsList({
 					copy={copy}
 					row={selectedRow}
 					actionError={detailError}
+					pressAction={pressAction}
 					onClose={() => setSelectedId(null)}
 				/>
 			)}

@@ -10,20 +10,21 @@ import {
 import { HttpResponse, http } from "msw";
 import { afterEach, expect, it, vi } from "vitest";
 import { server } from "../../test/server";
-import { ApplicationRouteOutlet } from "../../ui/app/ApplicationRouteOutlet";
-import { ProductionLibraryArtistBinder } from "./LibraryArtistScreen";
+import {
+  type LibraryArtistReader,
+  LibraryArtistRoute,
+} from "../../ui/features/library/LibraryArtistRoute";
+import { useProductionLibraryArtistModel } from "./LibraryArtistScreen";
 
 const artistId = "123e4567-e89b-42d3-a456-426614174000";
 const releaseId = "3f1c8e59-2a4b-4c7d-9e0f-1a2b3c4d5e6f";
 
-function LibraryArtistRoute({ artistId }: { artistId: string }) {
-  return (
-    <ApplicationRouteOutlet
-      route="library-artist"
-      provider={ProductionLibraryArtistBinder}
-      providerProps={{ artistId }}
-    />
-  );
+const useArtistReader: LibraryArtistReader = (request) => ({
+  page: useProductionLibraryArtistModel(request),
+});
+
+function ArtistRouteUnderTest({ artistId }: { artistId: string }) {
+  return <LibraryArtistRoute artistId={artistId} useModel={useArtistReader} />;
 }
 
 const artistSummary = {
@@ -124,12 +125,61 @@ it("shows the artist's persistent MusicBrainz issue above details", async () => 
   });
   render(
     <QueryClientProvider client={client}>
-      <LibraryArtistRoute artistId={artistId} />
+      <ArtistRouteUnderTest artistId={artistId} />
     </QueryClientProvider>,
   );
   expect(
     await screen.findByText(/MusicBrainz could not find this artist/),
   ).toBeVisible();
+});
+
+it("reads provider editions only when the absent release group's chooser opens", async () => {
+  const groupId = "423e4567-e89b-42d3-a456-426614174003";
+  let editionRequests = 0;
+  server.use(...artistScreenMocks(() => {}));
+  server.use(
+    http.get("*/api/library/releases", () =>
+      HttpResponse.json({
+        items: [
+          {
+            kind: "missing_release_group",
+            missing_release_group: {
+              provider_code: "musicbrainz",
+              provider_key: groupId,
+              title: "Absent album",
+              artists: [],
+              original_release_date: null,
+            },
+          },
+        ],
+        total: 1,
+        limit: 50,
+        offset: 0,
+        summary: artistSummary,
+      }),
+    ),
+    http.get(`*/api/library/release-groups/${groupId}/editions`, () => {
+      editionRequests += 1;
+      return HttpResponse.json({ editions: [], total: 0 });
+    }),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <ArtistRouteUnderTest artistId={artistId} />
+    </QueryClientProvider>,
+  );
+
+  const toggle = await screen.findByRole("button", { name: "Browse editions" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(editionRequests).toBe(0);
+  fireEvent.click(toggle);
+  await waitFor(() => expect(editionRequests).toBe(1));
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
 });
 
 it("saves combined artist metadata in one patch while keeping the artist release filter", async () => {
@@ -373,7 +423,7 @@ it("saves combined artist metadata in one patch while keeping the artist release
   });
   render(
     <QueryClientProvider client={client}>
-      <LibraryArtistRoute artistId={artistId} />
+      <ArtistRouteUnderTest artistId={artistId} />
     </QueryClientProvider>,
   );
 
@@ -586,7 +636,7 @@ it("binds the exact artist portrait and MusicBrainz object links", async () => {
   });
   render(
     <QueryClientProvider client={client}>
-      <LibraryArtistRoute artistId={artistId} />
+      <ArtistRouteUnderTest artistId={artistId} />
     </QueryClientProvider>,
   );
 
@@ -641,7 +691,7 @@ it("keeps both canonical filter axes from a mixed deep link and removes only the
   });
   render(
     <QueryClientProvider client={client}>
-      <LibraryArtistRoute artistId={artistId} />
+      <ArtistRouteUnderTest artistId={artistId} />
     </QueryClientProvider>,
   );
 
@@ -682,7 +732,7 @@ it("clears search and both filter axes atomically when resetting an artist", asy
   });
   render(
     <QueryClientProvider client={client}>
-      <LibraryArtistRoute artistId={artistId} />
+      <ArtistRouteUnderTest artistId={artistId} />
     </QueryClientProvider>,
   );
 
@@ -703,6 +753,54 @@ it("clears search and both filter axes atomically when resetting an artist", asy
   expect(window.location.hash).not.toContain("q=");
   expect(window.location.hash).not.toContain("q=jazz");
   await waitFor(() => expect(releaseQueries.at(-1)).not.toContain("q="));
+});
+
+it("reads the committed release offset and keeps the query in page and Back links", async () => {
+  const search =
+    "view=albums&q=rock&publication=published&availability=missing";
+  window.location.hash = `#/library/artists/${artistId}?${search}&offset=50`;
+  const releaseQueries: URLSearchParams[] = [];
+  server.use(
+    ...artistScreenMocks((url) => releaseQueries.push(url.searchParams)),
+  );
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <ArtistRouteUnderTest artistId={artistId} />
+    </QueryClientProvider>,
+  );
+
+  const pagination = await screen.findByRole("navigation", {
+    name: "Release pages",
+  });
+  const previous = within(pagination).getByRole("link", { name: "Previous" });
+  expect(previous).toHaveAttribute(
+    "href",
+    `#/library/artists/${artistId}?${search}`,
+  );
+  expect(screen.getByRole("link", { name: "Back to library" })).toHaveAttribute(
+    "href",
+    `#/library?${search}&offset=50`,
+  );
+  expect(Object.fromEntries(releaseQueries.at(-1) ?? [])).toMatchObject({
+    artist_id: artistId,
+    q: "rock",
+    publication: "published",
+    availability: "missing",
+    limit: "50",
+    offset: "50",
+  });
+
+  window.location.hash = previous.getAttribute("href") ?? "";
+  await waitFor(() => expect(releaseQueries.at(-1)?.get("offset")).toBe("0"));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("navigation", { name: "Release pages" }),
+    ).toBeNull(),
+  );
 });
 
 it("preserves a conflicting draft and refreshes a reopened artist after a late save", async () => {
@@ -808,7 +906,7 @@ it("preserves a conflicting draft and refreshes a reopened artist after a late s
   });
   const renderScreen = (id: string) => (
     <QueryClientProvider client={client}>
-      <LibraryArtistRoute artistId={id} />
+      <ArtistRouteUnderTest artistId={id} />
     </QueryClientProvider>
   );
   const rendered = render(renderScreen(artistId));

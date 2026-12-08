@@ -4,7 +4,7 @@ import type {
 } from "../settings/ToolLifecycleDemo";
 import type { DemoSettings } from "../settings/useSettingsScreenDemoProvider";
 
-export const setupDraftStorageKey = "melotrove.setup-draft.v1";
+const setupDraftStorageKey = "melotrove.setup-draft.v1";
 
 /** Only Setup progress and evidence that cannot be re-derived belongs here. */
 export type SetupSettingsDraft = {
@@ -85,7 +85,7 @@ function cloneDraft(draft: SetupDraftSnapshot): SetupDraftSnapshot {
  * Only plain absolute HTTP(S) URLs without userinfo, query or fragment reach
  * tab storage, matching the application draft rules. Empty is allowed.
  */
-export function setupDraftURL(value: string): string | undefined {
+function setupDraftURL(value: string): string | undefined {
   const candidate = value.trim();
   if (candidate === "") return "";
   if (/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(candidate)) return undefined;
@@ -102,7 +102,7 @@ export function setupDraftURL(value: string): string | undefined {
 }
 
 /** Store a derived genre endpoint only when its URL half is safe. */
-export function setupDraftGenreEndpoint(value: string): string | undefined {
+function setupDraftGenreEndpoint(value: string): string | undefined {
   if (value === "public") return value;
   const [kind, base] = value.split("|", 2);
   if (kind !== "self-hosted" || base === undefined) return undefined;

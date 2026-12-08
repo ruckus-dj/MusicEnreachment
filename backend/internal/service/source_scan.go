@@ -56,20 +56,8 @@ type SourceScan struct {
 	opener     sourcefs.Opener
 }
 
-// SourceScanOption replaces one filesystem dependency of a scan.
-type SourceScanOption func(*SourceScan)
-
-// WithSourceScanOpener replaces the platform source filesystem opener.
-func WithSourceScanOpener(opener sourcefs.Opener) SourceScanOption {
-	return func(scan *SourceScan) { scan.opener = opener }
-}
-
-func NewSourceScan(repository SourceScanRepository, options ...SourceScanOption) *SourceScan {
-	scan := &SourceScan{repository: repository, opener: sourcefs.NewOpener()}
-	for _, option := range options {
-		option(scan)
-	}
-	return scan
+func NewSourceScan(repository SourceScanRepository) *SourceScan {
+	return &SourceScan{repository: repository, opener: sourcefs.NewOpener()}
 }
 
 // EnumerateObserved prepares stat-only candidates and returns unreadable scopes

@@ -6,7 +6,7 @@ export type ArtistProjectionCredit = {
   joinPhrase?: string;
 };
 
-export type ArtistProjection = {
+type ArtistProjection = {
   names: string[];
   mbids: string[];
   missingMbid: boolean;

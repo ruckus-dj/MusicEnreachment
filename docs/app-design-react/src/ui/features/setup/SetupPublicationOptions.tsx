@@ -32,7 +32,7 @@ const copy = {
   },
 };
 
-export type SetupPublicationFormat = "source" | "mka" | "m4a";
+type SetupPublicationFormat = "source" | "mka" | "m4a";
 
 export function SetupPublicationOptions({
   locale,

@@ -14,8 +14,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
-import { ApplicationRouteOutlet } from "../../ui/app/ApplicationRouteOutlet";
-import { ProductionLibraryCatalogBinder } from "./LibraryScreen";
+import { LibraryCatalogRoute as SharedLibraryCatalogRoute } from "../../ui/features/library/LibraryCatalogRoute";
+import { LibrarySelectionWorkspace } from "../../ui/features/library/LibrarySelectionWorkspace";
+import { useProductionLibraryCatalogModel } from "./LibraryScreen";
+import { productionLibrarySelectionData } from "./LibrarySelectionPreview";
 
 const artistId = "123e4567-e89b-42d3-a456-426614174000";
 const secondArtistId = "223e4567-e89b-42d3-a456-426614174001";
@@ -42,12 +44,14 @@ function renderScreen(screen: ReactNode, locale: "en" | "ru" = "ru") {
 }
 
 function LibraryCatalogRoute() {
+  const { locale } = useI18n();
   return (
-    <ApplicationRouteOutlet
-      route="library-catalog"
-      provider={ProductionLibraryCatalogBinder}
-      providerProps={{}}
-    />
+    <LibrarySelectionWorkspace data={productionLibrarySelectionData}>
+      <SharedLibraryCatalogRoute
+        locale={locale}
+        useModel={useProductionLibraryCatalogModel}
+      />
+    </LibrarySelectionWorkspace>
   );
 }
 
@@ -132,6 +136,7 @@ afterEach(() => {
 it("renders server summary, artist cards and preserves search and pagination in the URL", async () => {
   window.location.hash = "#/library?view=artists";
   let artistRequests = 0;
+  let membershipRequests = 0;
   let expectedAvailability = "all";
   server.use(
     http.get("*/api/library/artists", ({ request }) => {
@@ -182,6 +187,9 @@ it("renders server summary, artist cards and preserves search and pagination in 
         artist_ids: [artistId, secondArtistId],
         release_ids: [],
       });
+      if (++membershipRequests === 1) {
+        return HttpResponse.json({}, { status: 409 });
+      }
       return HttpResponse.json({
         positions: [
           {
@@ -229,15 +237,22 @@ it("renders server summary, artist cards and preserves search and pagination in 
   expect(
     screen.getByRole("navigation", { name: "Страницы медиатеки" }),
   ).toHaveTextContent("Страница 1 из 2 · Всего: 51");
-  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-
   const artistCheckbox = screen.getByRole("checkbox", {
     name: "Выбрать позиции артиста A Artist",
   });
   const pageCheckbox = screen.getByRole("checkbox", {
     name: "Выбрать на этой странице",
   });
+  expect(
+    await screen.findByText(/На странице слишком много позиций/),
+  ).toBeVisible();
+  expect(membershipRequests).toBe(1);
+  expect(artistCheckbox).toBeDisabled();
+  expect(pageCheckbox).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
   await waitFor(() => expect(artistCheckbox).toBeEnabled());
+  expect(membershipRequests).toBe(2);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   fireEvent.click(artistCheckbox);
   const dock = await screen.findByRole("region", {
     name: "Выбранные позиции",
@@ -667,6 +682,7 @@ it("marks unknown provider completeness instead of rendering a zero denominator"
 
 it("shows live source counts and selected-source properties in expanded albums", async () => {
   window.location.hash = "#/library?view=albums";
+  let detailRequests = 0;
   const release = {
     id: "release-id",
     title: "Album with sources",
@@ -680,9 +696,14 @@ it("shows live source counts and selected-source properties in expanded albums",
     },
   };
   server.use(
-    http.post("*/api/library/selection/resolve", () =>
-      HttpResponse.json({ positions: [] }),
-    ),
+    http.post("*/api/library/selection/resolve", async ({ request }) => {
+      const { release_ids } = (await request.json()) as {
+        release_ids: string[];
+      };
+      return release_ids.length
+        ? HttpResponse.json({}, { status: 409 })
+        : HttpResponse.json({ positions: [] });
+    }),
     http.get("*/api/library/releases", () =>
       HttpResponse.json({
         items: [{ kind: "library_release", library_release: release }],
@@ -692,8 +713,18 @@ it("shows live source counts and selected-source properties in expanded albums",
         summary,
       }),
     ),
-    http.get("*/api/library/releases/:releaseId", () =>
+    http.get("*/api/library/artists", () =>
       HttpResponse.json({
+        items: [artistItem(artistId, "Album artist")],
+        total: 1,
+        limit: 50,
+        offset: 0,
+        summary,
+      }),
+    ),
+    http.get("*/api/library/releases/:releaseId", () => {
+      detailRequests += 1;
+      return HttpResponse.json({
         id: release.id,
         tracks: [
           {
@@ -710,14 +741,19 @@ it("shows live source counts and selected-source properties in expanded albums",
             publication: { container: "m4a", codec: "alac" },
           },
         ],
-      }),
-    ),
+      });
+    }),
   );
 
   renderScreen(<LibraryCatalogRoute />, "en");
   const albumRow = await screen.findByRole("row", {
     name: /Album with sources/,
   });
+  expect(
+    await screen.findByText(/too many positions to select together/),
+  ).toBeVisible();
+  expect(within(albumRow).getByRole("checkbox")).toBeDisabled();
+  expect(detailRequests).toBe(0);
   fireEvent.click(
     within(albumRow).getByRole("button", { name: release.title }),
   );
@@ -727,8 +763,35 @@ it("shows live source counts and selected-source properties in expanded albums",
   expect(
     within(table).getByRole("columnheader", { name: "Sources" }),
   ).toBeVisible();
+  expect(within(table).getByText("1.1")).toBeVisible();
   expect(within(table).getByText("1/2")).toBeVisible();
   expect(within(table).getByText("24 bit · 48 kHz")).toBeVisible();
+  expect(detailRequests).toBe(1);
+  const position = within(table).getByRole("checkbox", {
+    name: "Select: Track with sources",
+  });
+  expect(position).toBeEnabled();
+  fireEvent.click(position);
+  expect(position).toBeChecked();
+  expect(
+    screen.getByRole("region", { name: "Selected positions" }),
+  ).toHaveTextContent("Selected positions: 1");
+
+  fireEvent.click(screen.getByRole("tab", { name: "Artists" }));
+  expect(
+    await screen.findByRole("link", { name: "Album artist" }),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("tab", { name: "All releases" }));
+  const returnedAlbumRow = await screen.findByRole("row", {
+    name: /Album with sources/,
+  });
+  expect(
+    within(returnedAlbumRow).getByRole("button", { name: release.title }),
+  ).toHaveAttribute("aria-expanded", "false");
+  expect(
+    screen.queryByRole("table", { name: `Album positions · ${release.title}` }),
+  ).not.toBeInTheDocument();
+  expect(detailRequests).toBe(1);
 });
 
 it("uses selected covers before archive thumbnails without reading release details", async () => {
@@ -998,9 +1061,13 @@ it("links a track by its exact recording provider evidence", async () => {
         items: [
           {
             ...position("Linked track"),
+            displayed_number: "",
+            medium: 0,
+            position: 0,
             audio_available: true,
             publication: null,
             recording_id: recordingID,
+            source_audio: { bits_per_sample: 24 },
             recording_provider_links: [
               {
                 method: "direct",
@@ -1020,6 +1087,10 @@ it("links a track by its exact recording provider evidence", async () => {
 
   renderScreen(<LibraryCatalogRoute />, "en");
   const row = await screen.findByRole("row", { name: /Linked track/ });
+  expect(within(row).getByRole("gridcell", { name: "0 · 0" })).toBeVisible();
+  expect(
+    screen.queryByRole("columnheader", { name: "Properties" }),
+  ).not.toBeInTheDocument();
   expect(
     await within(row).findByRole("link", { name: "MusicBrainz" }),
   ).toHaveAttribute("href", `https://musicbrainz.org/recording/${recordingID}`);
@@ -1075,9 +1146,17 @@ it("keeps a page selection off-page and previews only the frozen position", asyn
   await screen.findByRole("row", { name: /Other/ });
   const dock = screen.getByRole("region", { name: "Selected positions" });
   expect(dock).toHaveTextContent("Selected positions: 1 · Not on this page: 1");
-  fireEvent.click(
-    within(dock).getByRole("button", { name: "Preview publication" }),
-  );
+  expect(
+    within(dock).queryByRole("button", { name: /delete/i }),
+  ).not.toBeInTheDocument();
+  expect(requests).toEqual([]);
+  const previewButton = within(dock).getByRole("button", {
+    name: "Preview publication",
+  });
+  act(() => {
+    fireEvent.click(previewButton);
+    fireEvent.click(previewButton);
+  });
   const preview = await screen.findByRole("dialog", {
     name: "Preview publication",
   });
@@ -1088,4 +1167,7 @@ it("keeps a page selection off-page and previews only the frozen position", asyn
     { positions: [{ release_id: "release-id", position_id: "Selected" }] },
   ]);
   expect(within(preview).getAllByRole("button")).toHaveLength(1);
+  fireEvent.click(within(preview).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(preview).not.toBeInTheDocument());
+  expect(requests).toHaveLength(1);
 });

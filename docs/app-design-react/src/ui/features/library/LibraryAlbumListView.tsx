@@ -13,11 +13,14 @@ import {
   type LibraryAlbumPositionsViewProps,
 } from "./LibraryAlbumPositionsView";
 import { LibraryEditionArtwork } from "./LibraryEditionArtwork";
-import {
-  LibraryMissingEditionView,
-  type LibraryMissingEditionViewProps,
-} from "./LibraryMissingEditionView";
+import { LibraryMissingEditionView } from "./LibraryMissingEditionView";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
+import {
+  type LibraryMissingEditionControls,
+  type LibraryMissingEditionSource,
+  useLibraryMissingEdition,
+  useLibraryMissingEditionControls,
+} from "./useLibraryMissingEdition";
 
 /**
  * Plain selection state supplied by a host. The view owns the checkbox markup
@@ -36,6 +39,8 @@ export interface LibraryAlbumSelectionControl {
  * by the host; the view never reads generated API models or invents a value.
  */
 export interface LibraryAlbumRow {
+  /** Exact local release identity for selection; absent for provider-only rows. */
+  selectionReleaseId?: string;
   /** Row identity and the value used for controlled expansion. */
   id: string;
   /** Raw title; an empty value is shown as the localized untitled label. */
@@ -88,6 +93,8 @@ export interface LibraryAlbumRow {
 export interface LibraryAlbumPositionsDetail
   extends Omit<LibraryAlbumPositionsViewProps, "locale" | "layout"> {
   kind: "positions";
+  /** Scope when this detail also exposes the complete edition selection. */
+  releaseSelectionScope?: { kind: "release"; id: string };
 }
 
 /**
@@ -104,9 +111,10 @@ export interface LibraryAlbumCredit {
  * Expanded missing-group model. The date and credits belong to the album row,
  * while the remaining fields are the shared edition chooser contract.
  */
-export interface LibraryAlbumMissingEditionDetail
-  extends Omit<LibraryMissingEditionViewProps, "locale"> {
+export interface LibraryAlbumMissingEditionDetail {
   kind: "missing-edition";
+  chooser: LibraryMissingEditionSource;
+  groupTitle?: string;
   originalReleaseDate?: string | null;
   credits?: readonly LibraryAlbumCredit[] | null;
 }
@@ -120,11 +128,11 @@ export type LibraryAlbumDetail =
 
 export interface LibraryAlbumListViewProps {
   locale: "en" | "ru";
-  /** Rows in display order; the host owns filtering, search and pagination. */
+  /** Rows in display order for the requested page. */
   albums: readonly LibraryAlbumRow[];
   /** Identity of the single expanded album, or `null` when all rows close. */
   expandedId: string | null;
-  /** Receives a row identity; the host owns the single-expansion state. */
+  /** Updates the portable single-expansion state. */
   onToggleExpanded: (id: string) => void;
   /** Optional page-wide selection; absent hosts render rows only. */
   pageSelection?: LibraryAlbumSelectionControl | null;
@@ -410,16 +418,39 @@ function SelectionCheckbox({
   );
 }
 
+function AlbumMissingEdition({
+  chooser,
+  groupTitle,
+  controls,
+  locale,
+}: {
+  chooser: LibraryMissingEditionSource;
+  groupTitle?: string;
+  controls: LibraryMissingEditionControls;
+  locale: LibraryAlbumListViewProps["locale"];
+}) {
+  const edition = useLibraryMissingEdition(chooser, controls);
+  return (
+    <LibraryMissingEditionView
+      {...edition}
+      locale={locale}
+      groupTitle={groupTitle}
+    />
+  );
+}
+
 function AlbumDetail({
   detail,
   text,
   locale,
   mobile,
+  editionControls,
 }: {
   detail: LibraryAlbumDetail;
   text: Text;
   locale: LibraryAlbumListViewProps["locale"];
   mobile: boolean;
+  editionControls: LibraryMissingEditionControls;
 }) {
   if (detail.kind === "loading") {
     return (
@@ -460,7 +491,13 @@ function AlbumDetail({
           </>
         ) : null}
       </p>
-      <LibraryMissingEditionView locale={locale} {...detail} />
+      <AlbumMissingEdition
+        key={detail.chooser.key}
+        chooser={detail.chooser}
+        groupTitle={detail.groupTitle}
+        locale={locale}
+        controls={editionControls}
+      />
     </div>
   );
 }
@@ -491,6 +528,12 @@ export function LibraryAlbumListView({
   ];
   const expanded = albums.find((album) => album.id === expandedId) ?? null;
   const expandedDetail = expanded ? detail : null;
+  const editionControls = useLibraryMissingEditionControls(
+    expandedDetail?.kind === "missing-edition"
+      ? expandedDetail.chooser.key
+      : null,
+    true,
+  );
   const rows = albums.flatMap((album) =>
     expandedId === album.id
       ? [
@@ -577,6 +620,7 @@ export function LibraryAlbumListView({
                   text={text}
                   locale={locale}
                   mobile
+                  editionControls={editionControls}
                 />
               )}
             </div>
@@ -610,6 +654,7 @@ export function LibraryAlbumListView({
               pageSelection,
               expandedId,
               expandedDetail,
+              editionControls,
               locale,
             ]}
           >
@@ -629,6 +674,7 @@ export function LibraryAlbumListView({
                         text={text}
                         locale={locale}
                         mobile={false}
+                        editionControls={editionControls}
                       />
                     )}
                   </Cell>

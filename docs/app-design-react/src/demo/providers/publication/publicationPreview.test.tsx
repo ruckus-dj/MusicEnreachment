@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { useEffect } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { firstPublicationPreviewMessages } from "../../../ui/features/library/firstPublicationPreviewMessages";
 import { ContextPublicationPreviewOutlet } from "../../../ui/features/publication/ContextPublicationPreview";
@@ -14,7 +15,6 @@ import { publicationMessage } from "../../../ui/features/publication/publication
 import { I18nProvider } from "../demoPreferences";
 import {
   createIncomingState,
-  makeReleasePlan,
   providerReleases,
 } from "../incoming/incomingModel";
 import {
@@ -23,12 +23,7 @@ import {
   originalFiles,
   originalReleases,
 } from "../library/catalogData";
-import {
-  ContextPublicationPreview,
-  type ContextPublicationPreviewProps,
-  DemoPositionPublication,
-  type DemoPositionPublicationBinderProps,
-} from "./ContextPublicationPreview";
+import { demoPositionPublicationSource } from "./ContextPublicationPreview";
 import {
   type ContextualPublicationPreparation,
   commitContextualPublication,
@@ -64,6 +59,47 @@ const settleFixture = (
     prepared,
   );
 
+it("keeps a bound preview controller lazy and remounts it only for a new key", () => {
+  const subscribe = vi.fn();
+  const unsubscribe = vi.fn();
+  function usePreview(reason: string) {
+    useEffect(() => {
+      subscribe();
+      return () => unsubscribe();
+    }, []);
+    return { locale: "en" as const, sourceGroupName: "preview", reason };
+  }
+  const preview = (key: string, reason: string) => (
+    <ContextPublicationPreviewOutlet
+      source={{
+        key,
+        useModel() {
+          return usePreview(reason);
+        },
+      }}
+    />
+  );
+  const firstPreview = preview("first", "First model");
+  expect(subscribe).not.toHaveBeenCalled();
+
+  const { rerender, unmount } = render(firstPreview);
+  expect(screen.getByText("First model")).toBeVisible();
+  expect(subscribe).toHaveBeenCalledTimes(1);
+
+  rerender(preview("first", "Updated model"));
+  expect(screen.getByText("Updated model")).toBeVisible();
+  expect(subscribe).toHaveBeenCalledTimes(1);
+  expect(unsubscribe).not.toHaveBeenCalled();
+
+  rerender(preview("second", "Second model"));
+  expect(screen.getByText("Second model")).toBeVisible();
+  expect(subscribe).toHaveBeenCalledTimes(2);
+  expect(unsubscribe).toHaveBeenCalledTimes(1);
+
+  unmount();
+  expect(unsubscribe).toHaveBeenCalledTimes(2);
+});
+
 it("resets a cancelled first-publication source choice when the dialog reopens", async () => {
   localStorage.setItem("music-design-v2-language", "en");
   const releases = structuredClone(originalReleases);
@@ -77,22 +113,18 @@ it("resets a cancelled first-publication source choice when the dialog reopens",
   const state = createIncomingState();
   render(
     <I18nProvider>
-      <ContextPublicationPreviewOutlet<DemoPositionPublicationBinderProps>
-        source={{
-          key: track.id,
-          Component: DemoPositionPublication,
-          props: {
-            destination: fixturePublicationDestination,
-            release: album,
-            positionId: track.id,
-            state,
-            files: originalFiles,
-            releases,
-            providers: providerReleases,
-            artists: originalArtists,
-            onQueue: vi.fn(),
-          },
-        }}
+      <ContextPublicationPreviewOutlet
+        source={demoPositionPublicationSource(track.id, {
+          destination: fixturePublicationDestination,
+          release: album,
+          positionId: track.id,
+          state,
+          files: originalFiles,
+          releases,
+          providers: providerReleases,
+          artists: originalArtists,
+          onQueue: vi.fn(),
+        })}
       />
     </I18nProvider>,
   );
@@ -139,22 +171,18 @@ it("opens an accessible read-only comparison without a publication action", asyn
   const state = createIncomingState();
   render(
     <I18nProvider>
-      <ContextPublicationPreviewOutlet<DemoPositionPublicationBinderProps>
-        source={{
-          key: "demo-position-publication",
-          Component: DemoPositionPublication,
-          props: {
-            destination: fixturePublicationDestination,
-            release: signals,
-            positionId: track.id,
-            state,
-            files: originalFiles,
-            releases: originalReleases,
-            providers: providerReleases,
-            artists: originalArtists,
-            onQueue: vi.fn(),
-          },
-        }}
+      <ContextPublicationPreviewOutlet
+        source={demoPositionPublicationSource(track.id, {
+          destination: fixturePublicationDestination,
+          release: signals,
+          positionId: track.id,
+          state,
+          files: originalFiles,
+          releases: originalReleases,
+          providers: providerReleases,
+          artists: originalArtists,
+          onQueue: vi.fn(),
+        })}
       />
     </I18nProvider>,
   );
@@ -183,50 +211,40 @@ it("opens an accessible read-only comparison without a publication action", asyn
   ).toBeNull();
   fireEvent.keyDown(dialog, { key: "Escape" });
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: dialogCopy.compareWithCurrent }),
-    ).toHaveFocus(),
-  );
+  await waitFor(() => expect(trigger).toHaveFocus());
 });
 
-it("localizes the publication reason before adding artist warnings", () => {
+it("localizes the publication reason before adding artist warnings", async () => {
   localStorage.setItem("music-design-v2-language", "en");
-  const state = createIncomingState();
-  const plan = makeReleasePlan(
-    state,
-    release,
-    originalFiles,
-    publishedTrack.id,
-  );
-  plan.force = true;
-  const { container } = render(
+  const positionId = "north-t2";
+  const dialogCopy = contextPublicationPreviewMessages.en;
+  render(
     <I18nProvider>
-      <ContextPublicationPreviewOutlet<
-        Omit<ContextPublicationPreviewProps, "children">
-      >
-        source={{
-          key: "publication-preview",
-          Component: ContextPublicationPreview,
-          props: {
-            workflow: "comparison",
-            plan,
-            files: originalFiles,
-            releases: originalReleases,
-            providers: providerReleases,
-            artists: originalArtists,
-            inventoryVersion: state.inventoryVersion,
-            onClose: vi.fn(),
-            onQueue: vi.fn(),
-          },
-        }}
+      <ContextPublicationPreviewOutlet
+        source={demoPositionPublicationSource(positionId, {
+          destination: fixturePublicationDestination,
+          release,
+          positionId,
+          state: createIncomingState(),
+          files: originalFiles,
+          releases: originalReleases,
+          providers: providerReleases,
+          artists: originalArtists,
+          onQueue: vi.fn(),
+        })}
       />
     </I18nProvider>,
   );
-  expect(container.textContent).toContain(
+  fireEvent.click(
+    screen.getByRole("button", { name: dialogCopy.compareWithCurrent }),
+  );
+  const dialog = await screen.findByRole("dialog", {
+    name: dialogCopy.comparisonTitle,
+  });
+  expect(dialog.textContent).toContain(
     publicationMessage("en", "selectedMetadataAndAudio"),
   );
-  expect(container.textContent).not.toMatch(
+  expect(dialog.textContent).not.toMatch(
     /Будут обновлены|Позиция исключена|Источник и эффективные/,
   );
 });
@@ -246,22 +264,18 @@ it("queues only the chosen linked source for a first publication", async () => {
   const copy = firstPublicationPreviewMessages.en;
   render(
     <I18nProvider>
-      <ContextPublicationPreviewOutlet<DemoPositionPublicationBinderProps>
-        source={{
-          key: track.id,
-          Component: DemoPositionPublication,
-          props: {
-            destination: fixturePublicationDestination,
-            release: album,
-            positionId: track.id,
-            state,
-            files: originalFiles,
-            releases,
-            providers: providerReleases,
-            artists: originalArtists,
-            onQueue,
-          },
-        }}
+      <ContextPublicationPreviewOutlet
+        source={demoPositionPublicationSource(track.id, {
+          destination: fixturePublicationDestination,
+          release: album,
+          positionId: track.id,
+          state,
+          files: originalFiles,
+          releases,
+          providers: providerReleases,
+          artists: originalArtists,
+          onQueue,
+        })}
       />
     </I18nProvider>,
   );
@@ -316,22 +330,18 @@ it("dismisses a hidden preparation modal and reopens from fresh state", async ()
   const panel = (hidden: boolean) => (
     <div hidden={hidden}>
       <I18nProvider>
-        <ContextPublicationPreviewOutlet<DemoPositionPublicationBinderProps>
-          source={{
-            key: "demo-position-publication",
-            Component: DemoPositionPublication,
-            props: {
-              destination: fixturePublicationDestination,
-              release: signals,
-              positionId: track.id,
-              state,
-              files: originalFiles,
-              releases: originalReleases,
-              providers: providerReleases,
-              artists: originalArtists,
-              onQueue: vi.fn(),
-            },
-          }}
+        <ContextPublicationPreviewOutlet
+          source={demoPositionPublicationSource(track.id, {
+            destination: fixturePublicationDestination,
+            release: signals,
+            positionId: track.id,
+            state,
+            files: originalFiles,
+            releases: originalReleases,
+            providers: providerReleases,
+            artists: originalArtists,
+            onQueue: vi.fn(),
+          })}
         />
       </I18nProvider>
     </div>
@@ -406,23 +416,19 @@ it("matches demo position controls for unchanged, forced and changed retained pr
     const release = releases.find((item) => item.id === signals.id)!;
     return (
       <I18nProvider>
-        <ContextPublicationPreviewOutlet<DemoPositionPublicationBinderProps>
-          source={{
-            key: "demo-position-publication",
-            Component: DemoPositionPublication,
-            props: {
-              destination,
-              release,
-              positionId: signalsTrack.id,
-              state,
-              files: originalFiles,
-              releases,
-              providers: providerReleases,
-              artists: originalArtists,
-              onQueue,
-              hasCustomTemplate,
-            },
-          }}
+        <ContextPublicationPreviewOutlet
+          source={demoPositionPublicationSource(signalsTrack.id, {
+            destination,
+            release,
+            positionId: signalsTrack.id,
+            state,
+            files: originalFiles,
+            releases,
+            providers: providerReleases,
+            artists: originalArtists,
+            onQueue,
+            hasCustomTemplate,
+          })}
         />
       </I18nProvider>
     );
@@ -621,22 +627,18 @@ it("warns about an output downgrade and confirms a compatible ready retained pla
   const onQueue = vi.fn<(job: ContextualPublicationPreparation) => void>();
   render(
     <I18nProvider>
-      <ContextPublicationPreviewOutlet<DemoPositionPublicationBinderProps>
-        source={{
-          key: "demo-position-publication",
-          Component: DemoPositionPublication,
-          props: {
-            destination,
-            release,
-            positionId: track.id,
-            state,
-            files: originalFiles,
-            releases,
-            providers: providerReleases,
-            artists: originalArtists,
-            onQueue,
-          },
-        }}
+      <ContextPublicationPreviewOutlet
+        source={demoPositionPublicationSource(track.id, {
+          destination,
+          release,
+          positionId: track.id,
+          state,
+          files: originalFiles,
+          releases,
+          providers: providerReleases,
+          artists: originalArtists,
+          onQueue,
+        })}
       />
     </I18nProvider>,
   );

@@ -1,59 +1,26 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
-import {
-  navigateHash,
-  pushHashState,
-  replaceHashState,
-  useMeloTroveHashLocation,
-} from "../ui/app/hashLocation";
-import {
-  bindMeloTroveHomeModel,
-  bindMeloTroveReleaseModel,
-  bindMeloTroveRoute,
-  bindMeloTroveScreen,
   type MeloTroveModel,
   type MeloTroveProvider,
-  type MeloTroveScreens,
 } from "../ui/app/MeloTroveProvider";
 import { type MeloTroveRoute, meloTrovePaths } from "../ui/app/MeloTroveRoute";
-import type { IncomingCreationModel } from "../ui/features/incoming/IncomingCreationOutlet";
+import type { IncomingCreationData } from "../ui/features/incoming/IncomingCreationOutlet";
 import { incomingPublicationMessages } from "../ui/features/incoming/incomingPublicationMessages";
 import { incomingPublicationCounts } from "../ui/features/incoming/incomingPublicationModel";
-import { catalogMessage } from "../ui/features/library/catalogMessages";
-import type { LibraryCatalogPageState } from "../ui/features/library/LibraryCatalogPageView";
 import type { LibraryCatalogResults } from "../ui/features/library/LibraryCatalogResults";
+import type { LibraryCatalogReader } from "../ui/features/library/LibraryCatalogRoute";
+import { maxLibraryPreviewPositions } from "../ui/features/library/LibrarySelectionPreviewView";
 import {
-  type LibrarySelectionPreviewPosition,
-  type LibrarySelectionPreviewState,
-  maxLibraryPreviewPositions,
-} from "../ui/features/library/LibrarySelectionPreviewView";
-import {
-  type LibraryArtistAddress,
-  type LibraryPositionFrom,
-  type LibraryPositionTab,
   libraryPositionHref,
-  libraryReleaseHref,
   parseLibraryArtistAddress,
   parseLibraryPositionAddress,
   parseLibraryReleaseAddress,
 } from "../ui/features/library/libraryDetailRoute";
 import { libraryReleaseMessage } from "../ui/features/library/libraryReleaseMessages";
-import { matchingMessage } from "../ui/features/matching/matchingWorkspaceMessages";
-import {
-  setupStepHref,
-  setupStepIndex,
-} from "../ui/features/setup/setupStepRoute";
+import { libraryFilterFor } from "../ui/features/library/libraryRouteState";
+import type { LibraryArtistRequest } from "../ui/features/library/useLibraryArtistRouteState";
 import {
   parseSourcesRoute,
-  type SourcesRoute,
   sourcesHref,
 } from "../ui/features/sources/sourcesRoute";
 import { demoMeloTroveMessages } from "./demoMeloTroveMessages";
@@ -74,13 +41,8 @@ import {
 } from "./fixtures/localReleaseDemo";
 import { themePreferenceStore, useI18n } from "./providers/demoPreferences";
 import { readyAutomaticIncomingFolders } from "./providers/incoming/automaticIncomingAnalysis";
+import { useDemoIncomingWorkspaceData } from "./providers/incoming/IncomingWorkspaceAnchor";
 import {
-  DemoMeloTroveIncomingBinder,
-  type IncomingWorkspaceAnchorProps,
-} from "./providers/incoming/IncomingWorkspaceAnchor";
-import {
-  type IncomingGroupsRoute,
-  incomingGroupMatchingHref,
   incomingGroupsListHref,
   parseIncomingGroupsRoute,
 } from "./providers/incoming/incomingGroupsRoute";
@@ -88,6 +50,7 @@ import {
   createIncomingState,
   type IncomingState,
   incomingMatchingCount,
+  pruneIncomingInventory,
   runAutomaticMatching,
 } from "./providers/incoming/incomingModel";
 import {
@@ -101,14 +64,10 @@ import {
   combineLibraryAlbumEntries,
   libraryArtistPositionIds,
   libraryOffsetSlice,
-  libraryPageCount,
-  libraryRootHref,
   libraryTrackPositionIds,
-  parseLibraryRoute,
   sliceTrackReleasePage,
-  useLibraryRouteState,
 } from "./providers/library";
-import { ArtistScreen } from "./providers/library/ArtistScreen";
+import { useDemoLibraryArtistModel } from "./providers/library/ArtistScreen";
 import {
   type CatalogArtist,
   catalogData,
@@ -130,23 +89,23 @@ import {
   trackSearchText,
 } from "./providers/library/catalogViewModel";
 import type { DeletionOperation } from "./providers/library/DeletionRequest";
-import { DemoMeloTroveReleaseBinder } from "./providers/library/DemoLibraryReleaseWorkspace";
+import { useDemoLibraryReleaseWorkspaceModel } from "./providers/library/DemoLibraryReleaseWorkspace";
 import {
-  DemoLibraryAlbumRowsProvider,
+  libraryCatalogAlbumResults,
   libraryCatalogArtistResults,
   libraryCatalogTrackResults,
 } from "./providers/library/LibraryCatalogRows";
-import { DemoLibraryCatalogBinder } from "./providers/library/LibraryCatalogScreen";
 import {
   completeManagedLibraryDeletion,
   managedDeletionObservation,
 } from "./providers/library/libraryDeletionModel";
 import { demoReleasePrimaryArtistId } from "./providers/library/libraryPrimaryArtistDemo";
+import { demoMusicBrainzBaseURL } from "./providers/library/musicBrainzLinks";
 import {
-  DemoMusicBrainzBaseURLProvider,
-  demoMusicBrainzBaseURL,
-} from "./providers/library/musicBrainzLinks";
-import { SelectionDock } from "./providers/library/SelectionDock";
+  demoArtistSelection,
+  demoCatalogSelection,
+  demoLibrarySelectionData,
+} from "./providers/library/SelectionDock";
 import {
   type DemoLibraryProviderRefresh,
   useDemoLibraryProviderRefresh,
@@ -154,13 +113,10 @@ import {
 import type { DemoReleaseCoverState } from "./providers/library/useReleaseCoverEditorDemoModel";
 import type { ReleaseOverviewScreenProps } from "./providers/library/useReleaseOverviewDemoModel";
 import type { TrackScreenProps } from "./providers/library/useTrackScreenDemoProvider";
-import { DemoLocalCatalogBinder } from "./providers/local-catalog";
 import { releaseDraftToRecord } from "./providers/local-catalog/localCatalogModel";
 import { localProviderReleases } from "./providers/local-catalog/localProviderModel";
-import {
-  DemoLocalReleaseGenreCatalogProvider,
-  DemoLocalReleaseGenreLoadProvider,
-} from "./providers/local-release/DemoLocalReleaseGenreCatalogProvider";
+import { useDemoOwnCatalogAdapter } from "./providers/local-catalog/useLocalCatalogScreenDemoProvider";
+import { useDemoLocalReleaseGenreCatalog } from "./providers/local-release/DemoLocalReleaseGenreCatalogProvider";
 import {
   commitMatchingReceiptPublication,
   type MatchingReceiptPublicationBatch,
@@ -182,16 +138,15 @@ import {
   replaceDemoIncomingGroups,
   replaceDemoLibraryArtist,
   replaceDemoLibraryRelease,
-  retainDemoSelectedTracks,
 } from "./providers/operations/dataChanged";
-import { DemoOperationsBinder } from "./providers/operations/OperationsScreen";
+import { useDemoOperationsModel } from "./providers/operations/OperationsScreen";
 import {
   type DemoPublicationJob,
   useOperationsDemoProvider,
 } from "./providers/operations/useOperationsDemoProvider";
 import {
-  DemoPositionPublication,
   type DemoPositionPublicationSource,
+  demoPositionPublicationSource,
 } from "./providers/publication/ContextPublicationPreview";
 import {
   type ContextualPublicationPreparation,
@@ -215,11 +170,10 @@ import {
 } from "./providers/settings/backgroundLoadDemoStorage";
 import { defaultPublicationTemplate } from "./providers/settings/publicationTemplateDemo";
 import {
-  DemoSettingsBinder,
   initialDemoSettings,
+  useDemoSettingsModel,
 } from "./providers/settings/SettingsScreen";
 import { getSettingsDraftStorage } from "./providers/settings/settingsDraft";
-import { DemoMeloTroveSetupBinder } from "./providers/setup/SetupScreen";
 import {
   getSetupDraftStorage,
   mergeSetupDraft,
@@ -229,10 +183,12 @@ import {
   setupSettingsDraft,
   writeSetupDraft,
 } from "./providers/setup/setupDraft";
+import { useSetupScreenDemoProvider } from "./providers/setup/useSetupScreenDemoProvider";
 import { useSetupToolDownloadsDemoProvider } from "./providers/setup/useSetupToolDownloadsDemoProvider";
 import {
-  DemoMeloTroveSourcesBinder,
   initialSourceRoots,
+  type SourcesScreenProps,
+  useDemoSourcesReaders,
 } from "./providers/sources/SourcesScreen";
 import { useSourceArtifactCleanupDemoExecution } from "./providers/sources/sourceArtifactCleanupDemoProvider";
 import {
@@ -254,58 +210,21 @@ type PublicationJob = DemoPublicationJob &
     | { kind: "receipt"; plan: MatchingReceiptPublicationJobPlan }
   );
 
-const DemoProviderRefreshContext = createContext<
-  DemoLibraryProviderRefresh | undefined
->(undefined);
-
-/** Test-only injection point for provider refresh results. */
-export function DemoMeloTroveProviderRefresh({
-  value,
-  children,
-}: {
-  value: DemoLibraryProviderRefresh | undefined;
-  children: ReactNode;
-}) {
-  return (
-    <DemoProviderRefreshContext.Provider value={value}>
-      {children}
-    </DemoProviderRefreshContext.Provider>
-  );
-}
-
-const DemoDataChangedContext = createContext<DemoDataChangedSource | undefined>(
-  undefined,
-);
-
-/**
- * Test-only injection point for named data-change signals and reads.
- *
- * Ordinary demo actions already mutate this route-independent state directly.
- * This source models a commit from another tab, which the single-tab demo
- * cannot produce, and exercises the same retained-state path as that commit.
- */
-export function DemoMeloTroveDataChanged({
-  source,
-  children,
-}: {
-  source: DemoDataChangedSource | undefined;
-  children: ReactNode;
-}) {
-  return (
-    <DemoDataChangedContext.Provider value={source}>
-      {children}
-    </DemoDataChangedContext.Provider>
-  );
-}
-
 /**
  * One route-independent demo model. It stays mounted above every route swap so
  * admitted downloads, publications, scans and drafts survive navigation.
  */
-export function useDemoMeloTroveModel(route: MeloTroveRoute): MeloTroveModel {
-  const providerRefresh = useContext(DemoProviderRefreshContext);
-  const dataChanged = useContext(DemoDataChangedContext);
-  return useDemoMeloTroveState(route, providerRefresh, dataChanged);
+export function createDemoMeloTroveProvider({
+  providerRefresh,
+  dataChanged,
+}: {
+  providerRefresh?: DemoLibraryProviderRefresh;
+  dataChanged?: DemoDataChangedSource;
+} = {}): MeloTroveProvider {
+  return {
+    useModel: (route) =>
+      useDemoMeloTroveState(route, providerRefresh, dataChanged),
+  };
 }
 
 function useDemoMeloTroveState(
@@ -319,10 +238,6 @@ function useDemoMeloTroveState(
     providerRefresh,
     locale,
   );
-  const msg = (
-    key: Parameters<typeof catalogMessage>[1],
-    values?: Record<string, string | number>,
-  ) => catalogMessage(locale, key, values);
   const [localProvider, setLocalProvider] = useState(
     createLocalCatalogDemoState,
   );
@@ -387,15 +302,10 @@ function useDemoMeloTroveState(
   const loadGenres = async () => {
     setSettings((current) => ({ ...current, genresLoaded: true }));
   };
-  const routeSetupStep =
-    route.kind === "setup" ? setupStepIndex(route.hash) : undefined;
   const setSetupStep = useCallback(
-    (next: number, options?: { replace?: boolean }) => {
+    (next: number) => {
       setStoredSetupStep(next);
       persistSetupDraft({ step: next });
-      const href = setupStepHref(next);
-      if (options?.replace) replaceHashState(href);
-      else pushHashState(href);
     },
     [persistSetupDraft],
   );
@@ -405,11 +315,6 @@ function useDemoMeloTroveState(
     },
     [persistSetupDraft],
   );
-  useEffect(() => {
-    if (route.kind !== "setup" || routeSetupStep === undefined) return;
-    setStoredSetupStep(routeSetupStep);
-    persistSetupDraft({ step: routeSetupStep });
-  }, [route.kind, routeSetupStep, persistSetupDraft]);
   useEffect(() => {
     // A running download can settle after leaving Setup; keep the narrow
     // Setup evidence current, but do not create a draft outside Setup.
@@ -451,24 +356,6 @@ function useDemoMeloTroveState(
         ...(track.sourceId ? [track.sourceId] : []),
       ]),
     ].some((id) => files[id]?.available && files[id]?.locations?.length);
-  const {
-    view,
-    query,
-    filter,
-    page,
-    offset,
-    publication,
-    availability,
-    searchInput,
-    isLibraryRoute,
-    setView,
-    setFilter,
-    setPublication,
-    setAvailability,
-    setPage,
-    setSearch,
-    reset: resetLibrarySearch,
-  } = useLibraryRouteState(route.hash);
   const [releases, renderReleases] = useState(
     createPublicationWalkthroughReleases,
   );
@@ -506,7 +393,7 @@ function useDemoMeloTroveState(
         id: artist.id,
         name: artist.name ?? "",
         sortName: artist.sortName,
-        genre: msg("localCatalog"),
+        genre: demoCopy.localCatalog,
         color: "slate",
       })),
   ];
@@ -612,13 +499,6 @@ function useDemoMeloTroveState(
       })),
     })),
   };
-  const [selectionPreview, setSelectionPreview] = useState<{
-    positions: LibrarySelectionPreviewPosition[];
-    state: LibrarySelectionPreviewState;
-  } | null>(null);
-  useEffect(() => {
-    setSelectionPreview(null);
-  }, [route.hash]);
   const [deletions, setDeletions] = useState<DeletionOperation[]>([]);
   const [publicationJobs, setPublicationJobs] = useState<PublicationJob[]>([]);
   const [receiptPublicationBatches, setReceiptPublicationBatches] = useState<
@@ -797,7 +677,6 @@ function useDemoMeloTroveState(
   );
   const queueDeletion = (operation: DeletionOperation) => {
     setDeletions((previous) => [...previous, operation]);
-    navigateHash(meloTrovePaths.operations);
   };
   const recordReceiptPublicationResult = (
     jobId: string,
@@ -985,19 +864,8 @@ function useDemoMeloTroveState(
       plan: null,
       inventoryVersion: previous.inventoryVersion + 1,
     }));
-    setSelected(
-      (previous) =>
-        new Set(
-          [...previous].filter((id) =>
-            next.releases.some((release) =>
-              release.tracks.some((track) => track.id === id),
-            ),
-          ),
-        ),
-    );
     return next.status;
   };
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const routeRef = useRef(route);
   routeRef.current = route;
   const pendingDataChanged = useRef(new Set<DemoDataChangedScope>());
@@ -1016,9 +884,6 @@ function useDemoMeloTroveState(
       case "library-list": {
         setArtists(event.artists);
         setReleases(event.releases);
-        setSelected((current) =>
-          retainDemoSelectedTracks(current, event.releases),
-        );
         break;
       }
       case "library-artist": {
@@ -1030,9 +895,6 @@ function useDemoMeloTroveState(
           replaceDemoLibraryArtist(current, event.artist),
         );
         setReleases(nextReleases);
-        setSelected((current) =>
-          retainDemoSelectedTracks(current, nextReleases),
-        );
         break;
       }
       case "library-release": {
@@ -1041,9 +903,6 @@ function useDemoMeloTroveState(
           event.release,
         );
         setReleases(nextReleases);
-        setSelected((current) =>
-          retainDemoSelectedTracks(current, nextReleases),
-        );
         break;
       }
       case "incoming-list":
@@ -1062,9 +921,6 @@ function useDemoMeloTroveState(
       case "all":
         setArtists(event.artists);
         setReleases(event.releases);
-        setSelected((current) =>
-          retainDemoSelectedTracks(current, event.releases),
-        );
         setIncomingState((current) =>
           replaceDemoIncomingGroups(current, event.groups),
         );
@@ -1094,250 +950,72 @@ function useDemoMeloTroveState(
       applyDataChangedRef.current(event);
     }
   }, [dataChanged, route.hash]);
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [editions, setEditions] = useState<Record<string, string>>({});
-  const normalized = normalizeCatalogSearch(query);
-  const filterAxes = { publication, availability };
-  const matchesTrack = (track: Track) =>
-    trackMatchesFilterAxes(track, filterAxes, hasAudio);
-  const matchesRelease = (tracks: Track[]) =>
-    releaseMatchesFilterAxes(tracks, filterAxes, hasAudio);
-  const missingGroups = missingCatalogGroupsForAxes(
-    fixture.absentGroups,
-    fixture.releases,
-    fixture.artists,
-    query,
-    filterAxes,
-  );
-  const unrepresentedMissingGroups = missingCatalogGroupsForAxes(
-    fixture.absentGroups,
-    fixture.releases,
-    fixture.artists,
-    "",
-    { publication: "all", availability: "all" },
-  );
-  const visibleArtists = fixture.artists.filter((artist) =>
-    catalogArtistMatchesForAxes(
-      artist,
-      fixture.releases,
-      missingGroups,
-      query,
-      filterAxes,
-      (track) => hasAudio(track as Track),
-    ),
-  );
-  const visibleReleaseIds = new Set(
-    fixture.releases
-      .filter(
-        (release) =>
-          normalizeCatalogSearch(
-            albumSearchText(release, fixture.artists),
-          ).includes(normalized) && matchesRelease(release.tracks),
-      )
-      .map((release) => release.id),
-  );
-  const orderedVisibleReleases = releases.filter((release) =>
-    visibleReleaseIds.has(release.id),
-  );
-  const visibleTrackIds = new Set(
-    fixture.releases.flatMap((release) =>
-      release.tracks
-        .filter(
-          (track) =>
-            normalizeCatalogSearch(
-              trackSearchText(track, release, fixture.artists),
-            ).includes(normalized) && matchesTrack(track),
-        )
-        .map((track) => track.id),
-    ),
-  );
-  const visibleTrackRefs = releases.flatMap((release) =>
-    release.tracks
-      .filter((track) => visibleTrackIds.has(track.id))
-      .map((track) => ({ release, track })),
-  );
-  const albumEntries = combineLibraryAlbumEntries(
-    orderedVisibleReleases,
-    missingGroups,
-  );
-  const libraryTotalItems =
-    view === "artists"
-      ? visibleArtists.length
-      : view === "albums"
-        ? albumEntries.length
-        : visibleTrackRefs.length;
-  const totalPages = libraryPageCount(libraryTotalItems);
-  const currentPage = Math.min(page, totalPages);
-  const pageArtists = libraryOffsetSlice(visibleArtists, offset);
-  const pageAlbumEntries = libraryOffsetSlice(albumEntries, offset);
-  const pageAlbumReleases = pageAlbumEntries.flatMap((entry) =>
-    entry.kind === "release" ? [entry.release] : [],
-  );
-  const pageTracks = libraryOffsetSlice(visibleTrackRefs, offset);
-  const pageTrackReleases = sliceTrackReleasePage(releases, pageTracks);
-  const visiblePositionIds = new Set(
-    view === "artists"
-      ? libraryArtistPositionIds(pageArtists, releases)
-      : view === "albums"
-        ? pageAlbumReleases.flatMap((release) =>
-            release.tracks.map((track) => track.id),
-          )
-        : libraryTrackPositionIds(pageTracks),
-  );
-  useEffect(() => {
-    if (!isLibraryRoute) return;
-    // Wait for the hook to adopt the whole route before clamping its offset.
-    const adopted = parseLibraryRoute(route.hash);
-    if (
-      adopted.view !== view ||
-      adopted.query !== query ||
-      adopted.offset !== offset ||
-      adopted.publication !== publication ||
-      adopted.availability !== availability
-    )
-      return;
-    if (page > totalPages) setPage(totalPages, totalPages);
-  }, [
-    availability,
-    isLibraryRoute,
-    offset,
-    page,
-    publication,
-    query,
-    route.hash,
-    setPage,
-    totalPages,
-    view,
-  ]);
-  const update = (ids: string[], checked: boolean) => {
-    setSelected((previous) => {
-      const next = new Set(previous);
-      for (const id of ids) {
-        if (checked) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
-  };
-  const openSelectionPreview = (ids: string[]) => {
-    const selectedIds = new Set(ids);
-    const positions = releases.flatMap((release) =>
-      release.tracks
-        .filter((track) => selectedIds.has(track.id))
-        .map((track) => ({
-          release_id: release.id,
-          position_id: track.id,
-          title: track.title,
-          release_title: release.title,
-        })),
-    );
-    setSelectionPreview({
-      positions,
-      state:
-        positions.length > maxLibraryPreviewPositions
-          ? { status: "limit" }
-          : {
-              status: "ready",
-              rows: planDemoPublication(publicationCatalog, positions),
-            },
-    });
-  };
-  const selectionPreviewView = selectionPreview
-    ? {
-        locale,
-        positions: selectionPreview.positions,
-        state: selectionPreview.state,
-        onClose: () => setSelectionPreview(null),
-      }
-    : undefined;
-  const libraryArtistScreen = (address: LibraryArtistAddress) => {
-    const artistId = address.artistId;
-    return withDemoMusicBrainzBaseURL(
-      musicBrainzBaseURL,
-      bindMeloTroveRoute(
-        ArtistScreen,
-        {
-          artistId,
-          artists,
-          releases,
-          files,
-          availableSourceIds,
-          genresLoaded: settings.genresLoaded,
-          onLoadGenres: loadGenres,
-          selected,
-          onSelect: update,
-          onQueueDeletion: queueDeletion,
-          onUpdateArtist: (updated) =>
-            setArtists((current) =>
-              current.map((artist) =>
-                artist.id === updated.id ? updated : artist,
-              ),
-            ),
-        },
-        {
-          key: artistId,
-          selection: {
-            dockSpace: selected.size > 0,
-            dock: (
-              <SelectionDock
-                selected={selected}
-                releases={releases}
-                onSelect={update}
-                onPreview={openSelectionPreview}
-                onQueueDeletion={queueDeletion}
-              />
-            ),
-            preview: selectionPreviewView,
+  const librarySelection = demoLibrarySelectionData({
+    locale,
+    releases,
+    preview: (positions) =>
+      positions.length > maxLibraryPreviewPositions
+        ? { status: "limit" }
+        : {
+            status: "ready",
+            rows: planDemoPublication(publicationCatalog, positions),
           },
-        },
-      ),
-    );
-  };
-  const libraryReleaseScreen = (address: {
-    releaseId: string;
-    positionId?: string;
-    tab?: LibraryPositionTab;
-    from?: LibraryPositionFrom;
-  }) => {
+    queueDeletion,
+  });
+  function useLibraryArtistModel(request: LibraryArtistRequest) {
+    const page = useDemoLibraryArtistModel(request, {
+      musicBrainzBaseURL,
+      artists,
+      releases,
+      files,
+      availableSourceIds,
+      genresLoaded: settings.genresLoaded,
+      onLoadGenres: loadGenres,
+      onQueueDeletion: queueDeletion,
+      onUpdateArtist: (updated) =>
+        setArtists((current) =>
+          current.map((artist) =>
+            artist.id === updated.id ? updated : artist,
+          ),
+        ),
+    });
+    return {
+      page,
+      selection: demoArtistSelection(request.artistId, releases),
+    };
+  }
+  const readLibraryRelease: MeloTroveModel["readLibraryRelease"] = (
+    address,
+    resolutionIntent,
+  ) => {
     const release = releases.find((item) => item.id === address.releaseId);
     if (!release)
-      return withDemoMusicBrainzBaseURL(
-        musicBrainzBaseURL,
-        bindMeloTroveReleaseModel({
+      return {
+        model: {
           locale,
           selection: { kind: "unavailable" },
-          overview: { libraryHref: libraryRootHref(), heading: null },
+          overview: { libraryHref: meloTrovePaths.library, heading: null },
           positions: [],
-        }),
-      );
-    const track = address.positionId
-      ? release.tracks.find((item) => item.id === address.positionId)
+        },
+      };
+    const positionAddress = "positionId" in address ? address : undefined;
+    const track = positionAddress
+      ? release.tracks.find((item) => item.id === positionAddress.positionId)
       : undefined;
-    const fromPublicationQueue = address.from === "publication-queue";
+    const fromPublicationQueue = positionAddress?.from === "publication-queue";
     const walkthrough = release.id === demoPrimaryArtistPublication.releaseId;
     const artistReady =
       !walkthrough || Boolean(demoReleasePrimaryArtistId(release, artists));
     const isBlockedPosition = (item: OriginalRelease["tracks"][number]) =>
       !item.published && !artistReady;
     const primaryArtistResolution =
-      walkthrough &&
-      !address.positionId &&
-      new URLSearchParams(route.hash.split("?", 2)[1]).get("resolve") ===
-        "primary-artist"
+      walkthrough && !positionAddress && resolutionIntent
         ? {
             ready: artistReady,
             trackHref: demoPrimaryArtistPublication.trackHref,
             backHref: artistReady
               ? incomingPublicationReadyHref
               : incomingPublicationQueueHref,
-          }
-        : undefined;
-    const missingPosition =
-      address.positionId && !track
-        ? {
-            message: libraryReleaseMessage(locale, "positionNotFound"),
-            releaseHref: libraryReleaseHref(release.id),
-            releaseLabel: libraryReleaseMessage(locale, "fullRelease"),
           }
         : undefined;
     const overview: ReleaseOverviewScreenProps = {
@@ -1380,10 +1058,9 @@ function useDemoMeloTroveState(
       if (isBlockedPosition(item)) continue;
       const last = lastPositionPublication(item.id);
       if (last && publicationPending(last.id)) continue;
-      contextualPublications.set(item.id, {
-        key: `${release.id}:${item.id}`,
-        Component: DemoPositionPublication,
-        props: {
+      contextualPublications.set(
+        item.id,
+        demoPositionPublicationSource(`${release.id}:${item.id}`, {
           destination: publicationDestination,
           release,
           positionId: item.id,
@@ -1406,8 +1083,8 @@ function useDemoMeloTroveState(
               },
             ]);
           },
-        },
-      });
+        }),
+      );
     }
     let position: TrackScreenProps | null = null;
     if (track) {
@@ -1453,14 +1130,6 @@ function useDemoMeloTroveState(
             ? incomingPublicationReadyHref
             : incomingPublicationQueueHref
           : undefined,
-        tab: address.tab ?? "overview",
-        onTabChange: (tab) =>
-          replaceHashState(
-            libraryPositionHref(release.id, track.id, {
-              tab: tab === "overview" ? undefined : tab,
-              from: address.from,
-            }),
-          ),
         genresLoaded: settings.genresLoaded,
         onLoadGenres: loadGenres,
         onRecordingChange: (updateTrack) => {
@@ -1496,73 +1165,51 @@ function useDemoMeloTroveState(
         },
       };
     }
-    return withDemoMusicBrainzBaseURL(
-      musicBrainzBaseURL,
-      bindMeloTroveScreen(DemoMeloTroveReleaseBinder, {
-        overview,
-        position,
-        notFound: missingPosition,
-        contextualPublications,
-        providerRefresh: releaseProviderRefresh(release.id),
-      }),
-    );
+    return {
+      replacePositionTab: true,
+      useModel: function useLibraryReleaseModel(selection) {
+        return useDemoLibraryReleaseWorkspaceModel({
+          overview,
+          position,
+          contextualPublications,
+          providerRefresh: releaseProviderRefresh(release.id),
+          musicBrainzBaseURL,
+          selection,
+        });
+      },
+    };
   };
-  const ownCatalogScreen = () =>
-    bindMeloTroveRoute(DemoLocalCatalogBinder, {
+  function useOwnCatalogAdapter() {
+    return useDemoOwnCatalogAdapter({
       state: localProvider,
       onLoadGenres: loadGenres,
       onState: setLocalProvider,
       genresLoaded: settings.genresLoaded,
     });
-  const incomingScreen = (incomingRoute: IncomingGroupsRoute) => {
-    const matchingRoute =
-      incomingRoute.view === "matching" ? incomingRoute : undefined;
-    const groupId = matchingRoute?.groupId;
-    const creatingLocalRelease = matchingRoute?.creatingLocalRelease === true;
-    const group = groupId
-      ? incoming.groups.find((item) => item.id === groupId)
-      : undefined;
-    let creation: IncomingCreationModel | null = null;
-    if (creatingLocalRelease && matchingRoute) {
-      if (!group) {
-        creation = {
-          kind: "fallback",
-          fallback: {
-            backHref: incomingGroupMatchingHref(matchingRoute.groupId),
-            backLabel: matchingMessage(locale, "backToIncoming"),
-            feedback: {
-              kind: "error",
-              message: matchingMessage(locale, "groupNotFound"),
-            },
-          },
-        };
-      } else {
-        const returnToMatching = (
-          selection: {
-            prepareReleaseId?: string;
-            localReleaseId?: string;
-          } = {},
-          releaseId?: string,
-        ) => {
-          navigateHash(
-            incomingGroupMatchingHref(group.id, releaseId, selection),
-            true,
-          );
-        };
+  }
+  function useIncomingModel() {
+    const creationData: IncomingCreationData = {
+      locale,
+      useCreationData({ groupId }) {
+        const group = incoming.groups.find((item) => item.id === groupId);
+        if (!group) return { kind: "missing" };
         const suggested = localReleaseSuggestions(
           group,
           files,
           providerArtists,
         );
-        creation = {
+        return {
           kind: "editor",
-          key: group.id,
           editor: {
-            locale,
             incomingLabel: group.title,
             suggestedArtist: suggested.artist,
             suggestedTitle: suggested.title,
-            genreCatalogProvider: DemoLocalReleaseGenreCatalogProvider,
+            useGenreCatalog: function useGenreCatalog() {
+              return useDemoLocalReleaseGenreCatalog({
+                loaded: settings.genresLoaded,
+                onLoad: loadGenres,
+              });
+            },
             artists: localProvider.items.artists,
             recordings: localProvider.items.recordings.map((recording) =>
               demoRecordingWithCredits(recording, localProvider.items.artists),
@@ -1596,58 +1243,44 @@ function useDemoMeloTroveState(
               );
               return recording;
             },
-            onUseRelease: (id) => {
-              const candidate = providers.find((item) => item.id === id);
-              if (!candidate) return;
-              if (candidate.provider !== "Local") {
-                returnToMatching(
-                  {
-                    prepareReleaseId: candidate.providerId ?? candidate.id,
-                  },
-                  matchingRoute.releaseId,
-                );
-                return;
-              }
-              setIncoming((current) =>
-                selectDemoRelease(current, group.id, candidate),
-              );
-              returnToMatching({ localReleaseId: candidate.id });
-            },
-            onSave: (draft) => {
-              const release = releaseDraftToRecord(
-                draft,
-                undefined,
-                localProvider.items.artists,
-              );
-              setLocalProvider((current) =>
-                appendDemoLocalRecord(current, "releases", release),
-              );
-              setIncoming((current) =>
-                selectDemoRelease(
-                  current,
-                  group.id,
-                  { id: release.id, title: draft.title },
-                  true,
-                ),
-              );
-              returnToMatching({ localReleaseId: release.id });
-            },
-            onCancel: () =>
-              navigateHash(
-                incomingGroupMatchingHref(group.id, matchingRoute.releaseId, {
-                  localReleaseId: matchingRoute.localReleaseId,
-                  prepareReleaseId: matchingRoute.prepareReleaseId,
-                }),
+          },
+          useRelease: (id) => {
+            const candidate = providers.find((item) => item.id === id);
+            if (!candidate) return;
+            if (candidate.provider !== "Local") {
+              return {
+                kind: "prepare",
+                id: candidate.providerId ?? candidate.id,
+              };
+            }
+            setIncoming((current) =>
+              selectDemoRelease(current, group.id, candidate),
+            );
+            return { kind: "local", id: candidate.id };
+          },
+          saveRelease: (draft) => {
+            const release = releaseDraftToRecord(
+              draft,
+              undefined,
+              localProvider.items.artists,
+            );
+            setLocalProvider((current) =>
+              appendDemoLocalRecord(current, "releases", release),
+            );
+            setIncoming((current) =>
+              selectDemoRelease(
+                current,
+                group.id,
+                { id: release.id, title: draft.title },
                 true,
               ),
+            );
+            return release.id;
           },
         };
-      }
-    }
-    return bindMeloTroveScreen(DemoMeloTroveIncomingGenreBinder, {
-      loaded: settings.genresLoaded,
-      onLoad: loadGenres,
-      route: incomingRoute,
+      },
+    };
+    return useDemoIncomingWorkspaceData({
       list: {
         destination: publicationDestination,
         state: incoming,
@@ -1661,11 +1294,11 @@ function useDemoMeloTroveState(
         publication: receiptPublicationPort,
         publicationEditions,
       },
-      creation,
+      creationData,
     });
-  };
-  const settingsScreen = () =>
-    bindMeloTroveRoute(DemoSettingsBinder, {
+  }
+  function useSettingsModel() {
+    return useDemoSettingsModel({
       settings,
       sourceRoots: sourceRoots.map((root) => root.path),
       browseDirectory: browseDemoDirectory,
@@ -1705,14 +1338,14 @@ function useDemoMeloTroveState(
         }));
       },
     });
-  const setupScreen = () =>
-    bindMeloTroveScreen(DemoMeloTroveSetupBinder, {
+  }
+  function useSetupModel() {
+    return useSetupScreenDemoProvider({
       settings,
       onSettings: setSettings,
-      step: routeSetupStep,
-      fallbackStep: storedSetupStep,
-      stepSync: true,
-      onStepChange: setSetupStep,
+      persistedStep: storedSetupStep,
+      routed: true,
+      onPersistStep: setSetupStep,
       toolActivity: toolDownloads,
       initialDraft: {
         toolsDirectory: setupDraftRef.current?.toolsDirectory,
@@ -1724,14 +1357,12 @@ function useDemoMeloTroveState(
       initialGenreCatalogEndpoint: setupDraftRef.current?.genreCatalogEndpoint,
       onGenreCatalogReady: recordSetupGenreCatalog,
     });
-  const sourcesScreen = (sourceRoute: SourcesRoute) => {
-    return bindMeloTroveScreen(DemoMeloTroveSourcesBinder, {
+  }
+  function useSourcesReaders() {
+    const data: SourcesScreenProps = {
       roots: sourceRoots,
       onRoots: setSourceRoots,
       files,
-      selectedRootId: sourceRoute.view === "list" ? undefined : sourceRoute.id,
-      selectedLocationId:
-        sourceRoute.view === "location" ? sourceRoute.locationId : undefined,
       workDirectory: settings.workDirectory,
       toolsPath: settings.toolsPath,
       currentOutput: settings.currentOutput ?? "/srv/music",
@@ -1741,254 +1372,252 @@ function useDemoMeloTroveState(
       cleanupExecution: sourceCleanupExecution,
       onRemove: (id: string) => {
         const next = removeRootFromInventory(files, releases, id);
-        setIncoming((previous) => {
-          const updated = structuredClone(previous);
-          for (const group of updated.groups) {
-            group.fileIds = group.fileIds.filter(
-              (fileId) => !next.orphaned.has(fileId),
-            );
-            for (const assignments of Object.values(group.drafts))
-              for (const assignment of Object.values(assignments)) {
-                assignment.sourceIds = assignment.sourceIds.filter(
-                  (fileId) => !next.orphaned.has(fileId),
-                );
-                if (
-                  assignment.selectedSourceId &&
-                  next.orphaned.has(assignment.selectedSourceId)
-                )
-                  assignment.selectedSourceId = null;
-                for (const fileId of next.orphaned)
-                  delete assignment.sourceMeta[fileId];
-              }
-          }
-          updated.inventoryVersion++;
-          return updated;
-        });
+        setIncoming((previous) =>
+          pruneIncomingInventory(previous, next.orphaned),
+        );
         setFiles(next.files);
         setReleases(next.releases);
         setSourceRoots((previous) => previous.filter((root) => root.id !== id));
       },
-    });
-  };
-  const operationsScreen = () =>
-    bindMeloTroveRoute(DemoOperationsBinder, {
-      deletions,
-      provider: operationsProvider,
-      scanAttempts: sourceScans.attempts,
-      sourceRoots,
-      onScanRoot: sourceScans.start,
-      sourceCleanup: sourceCleanupExecution,
-      toolDownloads: toolDownloadSnapshots,
-      onRetryToolDownload: retryToolDownload,
-      onDismissToolDownload: dismissToolDownload,
-      toolMoves: toolMoveSnapshots,
-      onRetryToolMove: retryToolMove,
-      onDismissToolMove: dismissToolMove,
-      positionHrefForTrack: (positionId) => {
-        const release = releases.find((item) =>
-          item.tracks.some((track) => track.id === positionId),
-        );
-        return release
-          ? libraryPositionHref(release.id, positionId)
-          : undefined;
-      },
-      isTargetCurrent: (href) => {
-        const sourceAddress = parseSourcesRoute(href);
-        if (sourceAddress && sourceAddress.view !== "list")
-          return sourceRoots.some((root) => root.id === sourceAddress.id);
-        const incomingTarget = parseIncomingGroupsRoute(href);
-        if (incomingTarget?.view === "matching")
-          return incoming.groups.some(
-            (group) => group.id === incomingTarget.groupId && !group.processed,
-          );
-        const positionAddress = parseLibraryPositionAddress(href);
-        if (positionAddress)
-          return releases.some(
-            (release) =>
-              release.id === positionAddress.releaseId &&
-              release.tracks.some(
-                (track) => track.id === positionAddress.positionId,
-              ),
-          );
-        const releaseAddress = parseLibraryReleaseAddress(href);
-        if (releaseAddress)
-          return releases.some(
-            (release) => release.id === releaseAddress.releaseId,
-          );
-        const artistAddress = parseLibraryArtistAddress(href);
-        if (artistAddress)
-          return artists.some((artist) => artist.id === artistAddress.artistId);
-        return false;
-      },
-    });
-  const homeScreen = () =>
-    bindMeloTroveHomeModel({ kind: "ready", count: sourceRoots.length });
-  const librarySummary = {
-    artists: fixture.artists.length,
-    releases: releases.length,
-    positions: releases.reduce(
-      (total, release) => total + release.tracks.length,
-      0,
-    ),
-    published: releases.reduce(
-      (total, release) =>
-        total + release.tracks.filter((track) => track.published).length,
-      0,
-    ),
-  };
-  const catalogIsEmpty =
-    librarySummary.artists === 0 &&
-    librarySummary.releases === 0 &&
-    librarySummary.positions === 0;
-  const isPristine = query === "" && filter === "all";
-  const hasResults =
-    view === "artists"
-      ? pageArtists.length > 0
-      : view === "albums"
-        ? pageAlbumEntries.length > 0
-        : pageTracks.length > 0;
-  const libraryPageState: LibraryCatalogPageState = hasResults
-    ? { status: "results" }
-    : {
-        status: "empty",
-        reason:
-          catalogIsEmpty && isPristine
-            ? "library"
-            : filter === "published" && librarySummary.published === 0
-              ? "unpublished"
-              : isPristine
-                ? "view"
-                : "filtered",
-        onReset: !isPristine ? resetLibrarySearch : undefined,
-        addSourceHref: catalogIsEmpty && isPristine ? sourcesHref : undefined,
-      };
-
-  const missingCounts = new Map(
-    fixture.artists.map((artist) => [
-      artist.id,
-      unrepresentedMissingGroups.filter((group) => group.artistId === artist.id)
-        .length,
-    ]),
-  );
-  const pageSelection = { selectedIds: selected, onChange: update };
-  const libraryResults: LibraryCatalogResults =
-    view === "artists"
-      ? {
-          kind: "artists",
-          ...libraryCatalogArtistResults({
-            locale,
-            musicBrainzBaseURL,
-            artists: pageArtists,
-            releases,
-            missingCounts,
-            hasAudio: (track) => hasAudio(track as Track),
-            pageSelection,
-          }),
-        }
-      : view === "tracks"
-        ? {
-            kind: "tracks",
-            ...libraryCatalogTrackResults({
-              locale,
-              musicBrainzBaseURL,
-              artists: fixture.artists,
-              releases: pageTrackReleases,
-              hasAudio: (track) => hasAudio(track as Track),
-              files,
-              filter,
-              pageSelection,
-            }),
-          }
-        : {
-            kind: "albums",
-            DataProvider: DemoLibraryAlbumRowsProvider,
-          };
-
-  const libraryCatalogScreen = () =>
-    withDemoMusicBrainzBaseURL(
-      musicBrainzBaseURL,
-      bindMeloTroveRoute(
-        DemoLibraryCatalogBinder,
+    };
+    return useDemoSourcesReaders(data);
+  }
+  const useOperationsModel: MeloTroveModel["useOperationsModel"] =
+    function useOperationsModel(request) {
+      return useDemoOperationsModel(
         {
-          locale,
-          summary: librarySummary,
-          incomingHref: incomingGroupsListHref(),
-          view,
-          search: searchInput,
-          onSearch: setSearch,
-          filter,
-          onFilter: setFilter,
-          publication,
-          availability,
-          onPublicationChange: setPublication,
-          onAvailabilityChange: setAvailability,
-          onResetFilters: resetLibrarySearch,
-          onViewChange: (nextView) => {
-            setView(nextView);
-            setExpanded(null);
+          deletions,
+          provider: operationsProvider,
+          scanAttempts: sourceScans.attempts,
+          sourceRoots,
+          onScanRoot: sourceScans.start,
+          sourceCleanup: sourceCleanupExecution,
+          toolDownloads: toolDownloadSnapshots,
+          onRetryToolDownload: retryToolDownload,
+          onDismissToolDownload: dismissToolDownload,
+          toolMoves: toolMoveSnapshots,
+          onRetryToolMove: retryToolMove,
+          onDismissToolMove: dismissToolMove,
+          positionHrefForTrack: (positionId) => {
+            const release = releases.find((item) =>
+              item.tracks.some((track) => track.id === positionId),
+            );
+            return release
+              ? libraryPositionHref(release.id, positionId)
+              : undefined;
           },
-          state: libraryPageState,
-          results: libraryResults,
-          albumRows:
-            view === "albums"
-              ? {
-                  locale,
-                  musicBrainzBaseURL,
-                  artists: fixture.artists,
-                  releases: pageAlbumReleases,
-                  albumEntries: pageAlbumEntries,
-                  selectedEditions: editions,
-                  onSelectEdition: (groupId, editionKey) =>
-                    setEditions((previous) => ({
-                      ...previous,
-                      [groupId]: editionKey,
-                    })),
-                  hasAudio: (track) => hasAudio(track as Track),
-                  files,
-                  availableSourceIds,
-                  filter,
-                  expanded,
-                  onToggleAlbum: (id) =>
-                    setExpanded(expanded === id ? null : id),
-                  pageSelection,
-                }
-              : null,
-          page: currentPage,
-          totalPages,
-          totalItems: libraryTotalItems,
-          hasPrevious: currentPage > 1,
-          hasNext: currentPage < totalPages,
-          onPageChange: (next) => setPage(next, totalPages),
-        },
-        {
-          selection: {
-            dockSpace: selected.size > 0,
-            dock: (
-              <SelectionDock
-                selected={selected}
-                visiblePositionIds={visiblePositionIds}
-                releases={releases}
-                onSelect={update}
-                onPreview={openSelectionPreview}
-                onQueueDeletion={queueDeletion}
-              />
-            ),
-            preview: selectionPreviewView,
+          isTargetCurrent: (href) => {
+            const sourceAddress = parseSourcesRoute(href);
+            if (sourceAddress && sourceAddress.view !== "list")
+              return sourceRoots.some((root) => root.id === sourceAddress.id);
+            const incomingTarget = parseIncomingGroupsRoute(href);
+            if (incomingTarget?.view === "matching")
+              return incoming.groups.some(
+                (group) =>
+                  group.id === incomingTarget.groupId && !group.processed,
+              );
+            const positionAddress = parseLibraryPositionAddress(href);
+            if (positionAddress)
+              return releases.some(
+                (release) =>
+                  release.id === positionAddress.releaseId &&
+                  release.tracks.some(
+                    (track) => track.id === positionAddress.positionId,
+                  ),
+              );
+            const releaseAddress = parseLibraryReleaseAddress(href);
+            if (releaseAddress)
+              return releases.some(
+                (release) => release.id === releaseAddress.releaseId,
+              );
+            const artistAddress = parseLibraryArtistAddress(href);
+            if (artistAddress)
+              return artists.some(
+                (artist) => artist.id === artistAddress.artistId,
+              );
+            return false;
           },
         },
+        request,
+      );
+    };
+  const useLibraryCatalogModel: LibraryCatalogReader = function useCatalogModel(
+    request,
+  ) {
+    const { view, query, offset, publication, availability } = request;
+    const filter = libraryFilterFor(request);
+    const normalized = normalizeCatalogSearch(query);
+    const filterAxes = { publication, availability };
+    const matchesTrack = (track: Track) =>
+      trackMatchesFilterAxes(track, filterAxes, hasAudio);
+    const matchesRelease = (tracks: Track[]) =>
+      releaseMatchesFilterAxes(tracks, filterAxes, hasAudio);
+    const missingGroups = missingCatalogGroupsForAxes(
+      fixture.absentGroups,
+      fixture.releases,
+      fixture.artists,
+      query,
+      filterAxes,
+    );
+    const unrepresentedMissingGroups = missingCatalogGroupsForAxes(
+      fixture.absentGroups,
+      fixture.releases,
+      fixture.artists,
+      "",
+      { publication: "all", availability: "all" },
+    );
+    const visibleArtists = fixture.artists.filter((artist) =>
+      catalogArtistMatchesForAxes(
+        artist,
+        fixture.releases,
+        missingGroups,
+        query,
+        filterAxes,
+        (track) => hasAudio(track as Track),
       ),
     );
-  const screens: MeloTroveScreens = {
-    home: homeScreen,
-    setup: setupScreen,
-    sources: sourcesScreen,
-    incoming: incomingScreen,
-    libraryRelease: libraryReleaseScreen,
-    libraryArtist: libraryArtistScreen,
-    libraryCatalog: libraryCatalogScreen,
-    ownCatalog: ownCatalogScreen,
-    settings: settingsScreen,
-    operations: operationsScreen,
+    const visibleReleaseIds = new Set(
+      fixture.releases
+        .filter(
+          (release) =>
+            normalizeCatalogSearch(
+              albumSearchText(release, fixture.artists),
+            ).includes(normalized) && matchesRelease(release.tracks),
+        )
+        .map((release) => release.id),
+    );
+    const orderedVisibleReleases = releases.filter((release) =>
+      visibleReleaseIds.has(release.id),
+    );
+    const visibleTrackIds = new Set(
+      fixture.releases.flatMap((release) =>
+        release.tracks
+          .filter(
+            (track) =>
+              normalizeCatalogSearch(
+                trackSearchText(track, release, fixture.artists),
+              ).includes(normalized) && matchesTrack(track),
+          )
+          .map((track) => track.id),
+      ),
+    );
+    const visibleTrackRefs = releases.flatMap((release) =>
+      release.tracks
+        .filter((track) => visibleTrackIds.has(track.id))
+        .map((track) => ({ release, track })),
+    );
+    const albumEntries = combineLibraryAlbumEntries(
+      orderedVisibleReleases,
+      missingGroups,
+    );
+    const libraryTotalItems =
+      view === "artists"
+        ? visibleArtists.length
+        : view === "albums"
+          ? albumEntries.length
+          : visibleTrackRefs.length;
+    const pageArtists = libraryOffsetSlice(visibleArtists, offset);
+    const pageAlbumEntries = libraryOffsetSlice(albumEntries, offset);
+    const pageAlbumReleases = pageAlbumEntries.flatMap((entry) =>
+      entry.kind === "release" ? [entry.release] : [],
+    );
+    const pageTracks = libraryOffsetSlice(visibleTrackRefs, offset);
+    const pageTrackReleases = sliceTrackReleasePage(releases, pageTracks);
+    const visiblePositionIds = new Set(
+      view === "artists"
+        ? libraryArtistPositionIds(pageArtists, releases)
+        : view === "albums"
+          ? pageAlbumReleases.flatMap((release) =>
+              release.tracks.map((track) => track.id),
+            )
+          : libraryTrackPositionIds(pageTracks),
+    );
+    const librarySummary = {
+      artists: fixture.artists.length,
+      releases: releases.length,
+      positions: releases.reduce(
+        (total, release) => total + release.tracks.length,
+        0,
+      ),
+      published: releases.reduce(
+        (total, release) =>
+          total + release.tracks.filter((track) => track.published).length,
+        0,
+      ),
+    };
+    const hasResults =
+      view === "artists"
+        ? pageArtists.length > 0
+        : view === "albums"
+          ? pageAlbumEntries.length > 0
+          : pageTracks.length > 0;
+
+    const missingCounts = new Map(
+      fixture.artists.map((artist) => [
+        artist.id,
+        unrepresentedMissingGroups.filter(
+          (group) => group.artistId === artist.id,
+        ).length,
+      ]),
+    );
+    const libraryResults: LibraryCatalogResults =
+      view === "artists"
+        ? {
+            kind: "artists",
+            ...libraryCatalogArtistResults({
+              locale,
+              musicBrainzBaseURL,
+              artists: pageArtists,
+              releases,
+              missingCounts,
+              hasAudio: (track) => hasAudio(track as Track),
+            }),
+          }
+        : view === "tracks"
+          ? {
+              kind: "tracks",
+              ...libraryCatalogTrackResults({
+                locale,
+                musicBrainzBaseURL,
+                artists: fixture.artists,
+                releases: pageTrackReleases,
+                hasAudio: (track) => hasAudio(track as Track),
+                files,
+                filter,
+              }),
+            }
+          : {
+              kind: "albums",
+              model: {
+                key: "catalog-albums",
+                useModel: (expanded) =>
+                  libraryCatalogAlbumResults({
+                    locale,
+                    musicBrainzBaseURL,
+                    artists: fixture.artists,
+                    releases: pageAlbumReleases,
+                    albumEntries: pageAlbumEntries,
+                    hasAudio: (track) => hasAudio(track as Track),
+                    files,
+                    availableSourceIds,
+                    filter,
+                    expanded,
+                  }),
+              },
+            };
+
+    return {
+      page: {
+        summary: librarySummary,
+        results: libraryResults,
+        status: {
+          kind: "ready",
+          hasItems: hasResults,
+          total: libraryTotalItems,
+        },
+      },
+      selection: demoCatalogSelection(visiblePositionIds, releases),
+    };
   };
   return {
     locale,
@@ -1998,43 +1627,16 @@ function useDemoMeloTroveState(
     setupLink: true,
     incomingCount,
     startup: { kind: "ready" },
-    screens,
+    useHomeSources: () => ({ kind: "ready", count: sourceRoots.length }),
+    useOperationsModel,
+    useOwnCatalogAdapter,
+    useSettingsModel,
+    useSetupModel,
+    useSourcesReaders,
+    useIncomingModel,
+    readLibraryRelease,
+    useLibraryArtistModel,
+    useLibraryCatalogModel,
+    librarySelection,
   };
-}
-
-/**
- * The demo implements data hooks and the browser adapter only. Every route is
- * parsed and its portable screen selected by MeloTroveUI.
- */
-export const demoMeloTroveProvider = {
-  useLocation: useMeloTroveHashLocation,
-  useModel: useDemoMeloTroveModel,
-} satisfies MeloTroveProvider;
-
-/** Bind the accepted settings to one route without changing portable models. */
-function withDemoMusicBrainzBaseURL<Args extends unknown[]>(
-  baseURL: string,
-  binding: (...args: Args) => ReactNode,
-): (...args: Args) => ReactNode {
-  return (...args) => (
-    <DemoMusicBrainzBaseURLProvider value={baseURL}>
-      {binding(...args)}
-    </DemoMusicBrainzBaseURLProvider>
-  );
-}
-
-function DemoMeloTroveIncomingGenreBinder({
-  loaded,
-  onLoad,
-  ...props
-}: IncomingWorkspaceAnchorProps & {
-  loaded: boolean;
-  onLoad: () => void | Promise<void>;
-  children: ReactNode;
-}) {
-  return (
-    <DemoLocalReleaseGenreLoadProvider loaded={loaded} onLoad={onLoad}>
-      <DemoMeloTroveIncomingBinder {...props} />
-    </DemoLocalReleaseGenreLoadProvider>
-  );
 }

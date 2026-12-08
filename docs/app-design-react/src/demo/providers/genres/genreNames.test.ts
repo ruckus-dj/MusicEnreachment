@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { normalizeGenre, normalizeGenreName } from "./genreNames";
+import { normalizeGenre } from "./genreNames";
 
-describe("normalizeGenreName", () => {
+describe("genre display names", () => {
   it.each([
     ["ambient", "Ambient"],
     ["hip hop", "Hip Hop"],
@@ -19,12 +19,15 @@ describe("normalizeGenreName", () => {
     ["  ", "  "],
     ["", ""],
   ])("normalizes %j without changing its separators", (raw, expected) => {
-    expect(normalizeGenreName(raw)).toBe(expected);
+    expect(normalizeGenre({ id: "genre", name: raw }).name).toBe(expected);
   });
 
   it("is idempotent", () => {
-    const normalized = normalizeGenreName("r&b / post-rock — 1990s café");
-    expect(normalizeGenreName(normalized)).toBe(normalized);
+    const genre = { id: "genre", name: "r&b / post-rock — 1990s café" };
+    const normalized = normalizeGenre(genre).name;
+    expect(normalizeGenre({ ...genre, name: normalized }).name).toBe(
+      normalized,
+    );
   });
 });
 

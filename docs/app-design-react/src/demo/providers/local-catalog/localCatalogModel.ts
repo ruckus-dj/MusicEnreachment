@@ -1,3 +1,5 @@
+import type { GenreReference } from "../../../ui/features/library/GenrePicker";
+import type { LocalCatalogType } from "../../../ui/features/local-catalog/localCatalogRoute";
 import type { OwnCatalogArtistDraft } from "../../../ui/features/local-catalog/OwnCatalogArtistEditor";
 import type { OwnCatalogRecordingDraft } from "../../../ui/features/local-catalog/OwnCatalogRecordingEditor";
 import {
@@ -6,22 +8,12 @@ import {
   parseLocalDuration,
 } from "../../../ui/features/local-release/localReleaseFormModel";
 import type { LocalReleaseFormInitialValues } from "../../../ui/features/local-release/useLocalReleaseForm";
-import type { GenreReference } from "../library/metadata/GenrePicker";
 import type {
   LocalProviderRecord,
   LocalProviderState,
-  LocalProviderType,
 } from "./localProviderModel";
 
 export const LOCAL_CATALOG_PAGE_SIZE = 3;
-
-export const localCatalogTypes = [
-  "releases",
-  "recordings",
-  "artists",
-] as const satisfies readonly LocalProviderType[];
-
-export type LocalCatalogType = (typeof localCatalogTypes)[number];
 
 const normalize = (value: unknown) =>
   String(value ?? "")
@@ -196,17 +188,6 @@ export function localCatalogFindArtists(
   });
 }
 
-export const localCatalogPageCount = (totalItems: number) =>
-  Math.max(1, Math.ceil(totalItems / LOCAL_CATALOG_PAGE_SIZE));
-
-export function localCatalogPageSlice<T>(
-  items: readonly T[],
-  page: number,
-): T[] {
-  const start = (Math.max(1, page) - 1) * LOCAL_CATALOG_PAGE_SIZE;
-  return items.slice(start, start + LOCAL_CATALOG_PAGE_SIZE);
-}
-
 function metadataFirst(record: LocalProviderRecord | undefined, key: string) {
   return record?.metadataValues?.[key]?.[0];
 }
@@ -298,7 +279,7 @@ export function recordingRecordToDraft(
   };
 }
 
-export type LocalArtistFormDraft = {
+type LocalArtistFormDraft = {
   name: string;
   sortName: string;
   disambiguation: string;

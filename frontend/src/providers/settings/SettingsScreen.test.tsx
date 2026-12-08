@@ -14,13 +14,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
-import { ApplicationRouteOutlet } from "../../ui/app/ApplicationRouteOutlet";
-import { ProductionSettingsBinder } from "./SettingsScreen";
-import {
-  readSettingsDraft,
-  resetSettingsDraftMemory,
-  writeSettingsDraft,
-} from "./settingsDraft";
+import { SettingsScreenView } from "../../ui/features/settings/SettingsScreenView";
+import { useProductionSettingsModel } from "./SettingsScreen";
+import { readSettingsDraft, writeSettingsDraft } from "./settingsDraft";
 
 let setTestLanguage: ((language: "en" | "ru") => void) | undefined;
 function TestLanguageBridge() {
@@ -35,14 +31,12 @@ function render(ui: ReactNode) {
     </I18nProvider>,
   );
 }
+function SettingsScreen() {
+  const model = useProductionSettingsModel();
+  return <SettingsScreenView {...model} />;
+}
 function renderSettings() {
-  return render(
-    <ApplicationRouteOutlet
-      route="settings"
-      provider={ProductionSettingsBinder}
-      providerProps={{}}
-    />,
-  );
+  return render(<SettingsScreen />);
 }
 async function selectSettingsTab(name: string) {
   fireEvent.click(await screen.findByRole("tab", { name }));
@@ -253,6 +247,68 @@ it("checks an inline tools move and confirms only the latest frozen preflight", 
     finishOldCheck();
   }
 });
+
+it("abandons a cancelled install receipt and admits only the next confirmed preflight", async () => {
+  const firstConflict = "/srv/tools/ffmpeg/first";
+  const secondConflict = "/srv/tools/ffmpeg/second";
+  const preflight = vi
+    .fn()
+    .mockReturnValueOnce({
+      preflight_token: "first",
+      targets: [firstConflict],
+      conflicts: [firstConflict],
+    })
+    .mockReturnValueOnce({
+      preflight_token: "second",
+      targets: [secondConflict],
+      conflicts: [secondConflict],
+    });
+  const start = vi.fn(async ({ request }: { request: Request }) => {
+    expect(await request.json()).toEqual({
+      preflight_token: "second",
+      confirmed_conflicts: [secondConflict],
+    });
+    return json({ ...operation, kind: "install" });
+  });
+  server.use(
+    http.post("/api/tools/installations/preflight", () => json(preflight())),
+    http.post("/api/tools/installations", start),
+  );
+  renderSettings();
+  await selectSettingsTab("Инструменты");
+  await screen.findByRole("option", { name: /^ffmpeg-release/ });
+  fireEvent.change(screen.getByRole("combobox", { name: "Версия ffmpeg" }), {
+    target: { value: "ffmpeg-release" },
+  });
+  const card = within(
+    screen.getByRole("region", { name: "FFmpeg · ffmpeg + ffprobe" }),
+  );
+  const download = card.getByRole("button", {
+    name: "Скачать и проверить без активации",
+  });
+  fireEvent.click(download);
+  const first = await screen.findByRole("dialog", {
+    name: "Скачать и проверить ffmpeg-release",
+  });
+  expect(first).toHaveTextContent(firstConflict);
+  fireEvent.click(within(first).getByRole("button", { name: "Отмена" }));
+  expect(download).toHaveFocus();
+  expect(start).not.toHaveBeenCalled();
+
+  fireEvent.click(download);
+  const second = await screen.findByRole("dialog", {
+    name: "Скачать и проверить ffmpeg-release",
+  });
+  expect(second).toHaveTextContent(secondConflict);
+  fireEvent.click(
+    within(second).getByRole("button", {
+      name: "Подтвердить перечисленные конфликты",
+    }),
+  );
+  await waitFor(() => expect(start).toHaveBeenCalledOnce());
+  await waitFor(() => expect(second).not.toBeInTheDocument());
+});
+
 function common({
   installed = [activeFF, inactiveFF, activeFP],
   operations = [] as unknown[],
@@ -333,8 +389,7 @@ beforeEach(() => {
   localStorage.clear();
   localStorage.setItem("melotrove-language", "ru");
   vi.stubGlobal("sessionStorage", createMemoryStorage());
-  sessionStorage.clear();
-  resetSettingsDraftMemory();
+  writeSettingsDraft(sessionStorage, null);
   TestEventSource.instances = [];
   setTestLanguage = undefined;
   vi.stubGlobal("EventSource", TestEventSource);
@@ -347,6 +402,40 @@ afterEach(() => {
 });
 
 describe("SettingsScreen", () => {
+  it("keeps a rejected AcoustID draft but clears it after an accepted write even if refresh fails", async () => {
+    let acceptKey = false;
+    const write = vi.fn(async ({ request }: { request: Request }) => {
+      expect(await request.json()).toEqual({ key: "write-only-key" });
+      return acceptKey
+        ? new HttpResponse(null, { status: 204 })
+        : new HttpResponse(null, { status: 500 });
+    });
+    server.use(http.put("/api/settings/acoustid/application-key", write));
+
+    renderSettings();
+    await selectSettingsTab("Провайдеры");
+    const key = screen.getByLabelText("Ключ приложения AcoustID");
+    const save = screen.getByRole("button", {
+      name: "Сохранить ключ AcoustID",
+    });
+    fireEvent.change(key, { target: { value: "write-only-key" } });
+    fireEvent.click(save);
+    await waitFor(() => {
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(save).toBeEnabled();
+    });
+    expect(key).toHaveValue("write-only-key");
+
+    acceptKey = true;
+    const refresh = vi.fn(() => new HttpResponse(null, { status: 500 }));
+    server.use(http.get("/api/settings", refresh));
+    fireEvent.click(save);
+    await waitFor(() => {
+      expect(key).toHaveValue("");
+      expect(refresh).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("does not duplicate tool or source operations in Settings", async () => {
     common({
       operations: [
@@ -455,17 +544,28 @@ describe("SettingsScreen", () => {
     expect(settingsReads).toHaveBeenCalledTimes(1);
   });
 
-  it("restores an invalid raw concurrency draft without applying it", async () => {
+  it("restores an invalid concurrency draft but rebases a pristine template", async () => {
     writeSettingsDraft(sessionStorage, {
       sourceFileConcurrency: {
         value: "not-a-number",
         baseline: "4",
         revision: 3,
       },
+      publicationPathTemplate: {
+        value: "old template",
+        baseline: "old template",
+        revision: 0,
+      },
     });
     const checked = vi.fn(() => json({ success: true, error: "" }));
     const settingsWrites = vi.fn(() => new HttpResponse(null, { status: 204 }));
     server.use(
+      http.get("/api/settings", () =>
+        json({
+          ...settings,
+          settings: { ...settings.settings, source_file_concurrency: 6 },
+        }),
+      ),
       http.post("/api/settings/musicbrainz/check", checked),
       http.put("/api/settings/runtime", settingsWrites),
       http.put("/api/settings/musicbrainz", settingsWrites),
@@ -482,6 +582,10 @@ describe("SettingsScreen", () => {
     expect(
       screen.getByRole("button", { name: "Сохранить параллельность анализа" }),
     ).toBeDisabled();
+    await selectSettingsTab("Папки");
+    expect(await screen.findByLabelText("Шаблон пути публикации")).toHaveValue(
+      settings.settings.publication_path_template,
+    );
     await selectSettingsTab("Провайдеры");
     fireEvent.click(
       screen.getByRole("button", { name: "Сохранить и проверить MusicBrainz" }),
@@ -491,9 +595,18 @@ describe("SettingsScreen", () => {
     expect(
       await screen.findByText("MusicBrainz проверен."),
     ).toBeInTheDocument();
-    expect(
-      readSettingsDraft(sessionStorage)?.sourceFileConcurrency?.value,
-    ).toBe("not-a-number");
+    expect(readSettingsDraft(sessionStorage)).toMatchObject({
+      sourceFileConcurrency: {
+        value: "not-a-number",
+        baseline: "4",
+        revision: 3,
+      },
+      publicationPathTemplate: {
+        value: settings.settings.publication_path_template,
+        baseline: settings.settings.publication_path_template,
+        revision: 0,
+      },
+    });
   });
 
   it("saves the MusicBrainz metadata interval with its expected value", async () => {
@@ -1014,12 +1127,30 @@ describe("SettingsScreen", () => {
     );
     await waitFor(() => expect(window.location.hash).toBe("#/library"));
     view.unmount();
-    resetSettingsDraftMemory();
     current = {
       ...current,
       settings: { ...current.settings, musicbrainz_config_identity: "two" },
     };
-    renderSettings();
+    // Reload the host modules while retaining sessionStorage, as after a page reload.
+    vi.resetModules();
+    const [
+      { I18nProvider: ReloadedI18nProvider },
+      { useProductionSettingsModel: useReloadedModel },
+      { SettingsScreenView: ReloadedView },
+    ] = await Promise.all([
+      import("../../app/i18n/host"),
+      import("./SettingsScreen"),
+      import("../../ui/features/settings/SettingsScreenView"),
+    ]);
+    function ReloadedSettings() {
+      const model = useReloadedModel();
+      return <ReloadedView {...model} />;
+    }
+    renderDom(
+      <ReloadedI18nProvider>
+        <ReloadedSettings />
+      </ReloadedI18nProvider>,
+    );
     await selectSettingsTab("Провайдеры");
     expect(await screen.findByLabelText("Базовый URL MusicBrainz")).toHaveValue(
       "https://draft.musicbrainz.test",
@@ -2044,6 +2175,13 @@ describe("SettingsScreen", () => {
       name: /Сканирование источников/,
     });
     fireEvent.change(sourceScan, { target: { value: "33" } });
+    await act(async () => {
+      const tabChanged = new Promise<void>((resolve) => {
+        window.addEventListener("hashchange", () => resolve(), { once: true });
+      });
+      await selectSettingsTab("Папки");
+      await tabChanged;
+    });
     act(() => {
       window.history.pushState(null, "", "#/library");
       window.dispatchEvent(new HashChangeEvent("hashchange"));
@@ -2065,7 +2203,74 @@ describe("SettingsScreen", () => {
         screen.getByRole("textbox", { name: /Сканирование источников/ }),
       ).toHaveFocus(),
     );
-    expect(window.location.hash).not.toBe("#/library");
+    expect(window.location.hash).toBe("#/settings");
+  });
+
+  it("returns Stay focus to the clicked link before the invalid draft field", async () => {
+    render(
+      <>
+        <a href="#/library">Library</a>
+        <SettingsScreen />
+      </>,
+    );
+    await selectSettingsTab("Общие");
+    const sourceScan = await screen.findByRole("textbox", {
+      name: /Сканирование источников/,
+    });
+    fireEvent.change(sourceScan, { target: { value: "33" } });
+    const link = screen.getByRole("link", { name: "Library" });
+    fireEvent.click(link);
+    const leave = await screen.findByRole("dialog", {
+      name: "Несохранённые настройки",
+    });
+    fireEvent.click(
+      within(leave).getByRole("button", { name: "Сохранить и уйти" }),
+    );
+    await waitFor(() =>
+      expect(leave).toHaveTextContent(
+        "Лимиты фоновой нагрузки должны быть целыми числами от 1 до 32.",
+      ),
+    );
+    fireEvent.click(within(leave).getByRole("button", { name: "Остаться" }));
+    expect(link).toHaveFocus();
+    expect(sourceScan).toHaveValue("33");
+    expect(window.location.hash).toBe("#/settings");
+  });
+
+  it("holds the accepted Settings tab on browser Back and keeps the draft on leave", async () => {
+    window.history.replaceState(null, "", "#/library");
+    window.history.pushState(null, "", "#/settings?tab=tools");
+    renderSettings();
+    const tools = await screen.findByRole("tab", { name: "Инструменты" });
+    expect(tools).toHaveAttribute("aria-selected", "true");
+    const directory = screen.getByRole("textbox", {
+      name: "Новый каталог инструментов",
+    });
+    act(() => directory.focus());
+    fireEvent.change(directory, { target: { value: "/srv/draft-tools" } });
+
+    act(() => window.history.back());
+    const first = await screen.findByRole("dialog", {
+      name: "Несохранённые настройки",
+    });
+    expect(tools).toHaveAttribute("aria-selected", "true");
+    expect(window.location.hash).toBe("#/library");
+    fireEvent.click(within(first).getByRole("button", { name: "Остаться" }));
+    await waitFor(() => expect(directory).toHaveFocus());
+    expect(window.location.hash).toBe("#/settings?tab=tools");
+
+    act(() => window.history.back());
+    const second = await screen.findByRole("dialog", {
+      name: "Несохранённые настройки",
+    });
+    fireEvent.click(
+      within(second).getByRole("button", { name: "Уйти, сохранив черновик" }),
+    );
+    expect(window.location.hash).toBe("#/library");
+    expect(
+      readSettingsDraft(sessionStorage)?.toolsDirectoryCandidate?.value,
+    ).toBe("/srv/draft-tools");
+    expect(second).not.toBeInTheDocument();
   });
 
   it("completes navigation after confirming a background load replacement during save and leave", async () => {
@@ -2117,6 +2322,72 @@ describe("SettingsScreen", () => {
     expect(
       screen.queryByRole("dialog", { name: "Несохранённые настройки" }),
     ).toBeNull();
+  });
+
+  it("does not resolve a newer leave prompt when an old background load confirmation succeeds", async () => {
+    let saved = structuredClone(backgroundLoad);
+    let finishWrite: (() => void) | undefined;
+    const pending = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    const write = vi.fn(async ({ request }: { request: Request }) => {
+      const body = (await request.json()) as { values: typeof backgroundLoad };
+      await pending;
+      saved = body.values;
+      return json(saved);
+    });
+    server.use(
+      http.get("/api/settings/background-load", () => json(saved)),
+      http.put("/api/settings/background-load", write),
+    );
+    renderSettings();
+    await selectSettingsTab("Общие");
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: /Сканирование источников/ }),
+      { target: { value: "3" } },
+    );
+    saved = {
+      ...saved,
+      queue_workers: { ...saved.queue_workers, "source-scan": 5 },
+    };
+    fireEvent.click(screen.getByRole("button", { name: "Обновить состояние" }));
+    await screen.findByRole("status", {
+      name: "Конфликт настроек: фоновая нагрузка",
+    });
+
+    act(() => {
+      window.history.pushState(null, "", "#/library");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    const leaveName = "Несохранённые настройки";
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: leaveName })).getByRole(
+        "button",
+        { name: "Сохранить и уйти" },
+      ),
+    );
+    const confirmation = await screen.findByRole("dialog", {
+      name: "Заменить сохранённое значение?",
+    });
+    fireEvent.click(
+      within(confirmation).getByRole("button", {
+        name: "Заменить сохранённое значение",
+      }),
+    );
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    act(() => {
+      window.history.pushState(null, "", "#/operations");
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    finishWrite?.();
+
+    await screen.findByText("Настройки фоновой нагрузки сохранены.");
+    const newerPrompt = screen.getByRole("dialog", { name: leaveName });
+    expect(window.location.hash).toBe("#/operations");
+    fireEvent.click(
+      within(newerPrompt).getByRole("button", { name: "Остаться" }),
+    );
+    expect(window.location.hash).toBe("#/settings");
   });
 
   it("keeps a background load draft on 409 and can take the saved limits", async () => {

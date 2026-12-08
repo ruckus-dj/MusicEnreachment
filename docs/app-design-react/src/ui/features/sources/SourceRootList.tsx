@@ -11,17 +11,27 @@ import {
 import { StatusBadge } from "../../components/StatusBadge";
 import type { UiBadgeTone } from "../../components/uiStyles";
 import { ui } from "../../components/uiStyles";
+import type { Locale } from "../../i18n/types";
+import { sourceMessage } from "./sourceMessages";
+import {
+	type SourceAvailability,
+	type SourceInventoryFacts,
+	sourceInventoryLabel,
+	sourceScanDate,
+} from "./sourceRootFacts";
+import { sourceDetailHref } from "./sourcesRoute";
 
 export interface SourceRootListRow {
 	id: string;
 	name: string;
 	path: string;
 	mode: "in_place" | "staged";
-	availability: "available" | "unavailable" | "unknown";
-	lastSuccessfulScan?: { label: string; dateTime?: string };
-	inventory: { label: string; notes?: string[] };
+	availability: SourceAvailability;
+	lastSuccessfulScanAt?: string;
+	inventory: SourceInventoryFacts;
+	/** Optional host copy for an available source with a published empty inventory. */
+	emptyInventoryNote?: string;
 	scanning?: boolean;
-	href: string;
 }
 
 type LoadState =
@@ -90,7 +100,7 @@ const stateTones: Record<SourceRootListRow["availability"], UiBadgeTone> = {
 function directory(row: SourceRootListRow) {
 	return (
 		<>
-			<Link href={row.href} className={link}>
+			<Link href={sourceDetailHref(row.id)} className={link}>
 				{row.name}
 			</Link>
 			<code className={`${sub} mt-1 font-mono`}>{row.path}</code>
@@ -106,7 +116,19 @@ function availability(row: SourceRootListRow, copy: Copy) {
 	);
 }
 
-function facts(row: SourceRootListRow, copy: Copy) {
+function facts(row: SourceRootListRow, copy: Copy, locale: Locale) {
+	const { inventory, lastSuccessfulScanAt } = row;
+	const notes = [
+		row.availability === "unavailable" && inventory.count !== undefined
+			? sourceMessage(locale, "scannedInventoryUnavailable")
+			: undefined,
+		inventory.stale && inventory.path
+			? sourceMessage(locale, "oldInventoryPath", { path: inventory.path })
+			: undefined,
+		row.availability === "available" && inventory.count === 0
+			? (row.emptyInventoryNote ?? sourceMessage(locale, "emptyInventory"))
+			: undefined,
+	];
 	return [
 		{ key: "mode", label: copy.mode, value: copy.modes[row.mode] },
 		{
@@ -117,9 +139,9 @@ function facts(row: SourceRootListRow, copy: Copy) {
 		{
 			key: "lastScan",
 			label: copy.lastScan,
-			value: row.lastSuccessfulScan ? (
-				<time dateTime={row.lastSuccessfulScan.dateTime}>
-					{row.lastSuccessfulScan.label}
+			value: lastSuccessfulScanAt ? (
+				<time dateTime={lastSuccessfulScanAt}>
+					{sourceScanDate(locale, lastSuccessfulScanAt)}
 				</time>
 			) : (
 				<span className={sub}>{copy.neverScanned}</span>
@@ -130,12 +152,14 @@ function facts(row: SourceRootListRow, copy: Copy) {
 			label: copy.inventory,
 			value: (
 				<>
-					{row.inventory.label}
-					{row.inventory.notes?.map((note) => (
-						<span className={`${sub} mt-1`} key={note}>
-							{note}
-						</span>
-					))}
+					{sourceInventoryLabel(locale, inventory)}
+					{notes.map((note) =>
+						note ? (
+							<span className={`${sub} mt-1`} key={note}>
+								{note}
+							</span>
+						) : null,
+					)}
 				</>
 			),
 		},
@@ -224,14 +248,14 @@ export function SourceRootList({
 									</Column>
 								))}
 							</TableHeader>
-							<TableBody items={rows} dependencies={[copy, onScan]}>
+							<TableBody items={rows} dependencies={[copy, locale, onScan]}>
 								{(row) => (
 									<Row
 										id={row.id}
 										className="react-aria-Row [&>.react-aria-Cell]:py-3.5"
 									>
 										<Cell>{directory(row)}</Cell>
-										{facts(row, copy).map(({ key, value }) => (
+										{facts(row, copy, locale).map(({ key, value }) => (
 											<Cell key={key}>{value}</Cell>
 										))}
 										<Cell>{scanAction(row, copy, onScan)}</Cell>
@@ -248,7 +272,7 @@ export function SourceRootList({
 							<li key={row.id} className={`${ui.tableFrame} p-4`}>
 								{directory(row)}
 								<dl className="mt-3 grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-x-4 gap-y-2 wrap-anywhere">
-									{facts(row, copy).map(({ key, label, value }) => (
+									{facts(row, copy, locale).map(({ key, label, value }) => (
 										<div className="contents" key={key}>
 											<dt className="text-xs text-[var(--muted)]">{label}</dt>
 											<dd className="m-0 min-w-0">{value}</dd>

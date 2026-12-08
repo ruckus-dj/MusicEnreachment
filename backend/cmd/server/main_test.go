@@ -2,10 +2,94 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 )
+
+func TestParseCommand(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		want    command
+		wantErr bool
+	}{
+		{name: "serve", want: commandServe},
+		{name: "healthcheck", args: []string{"-healthcheck"}, want: commandHealthcheck},
+		{name: "healthcheck false", args: []string{"-healthcheck=false"}, want: commandServe},
+		{name: "rollback", args: []string{"migrate", "rollback"}, want: commandRollback},
+		{name: "missing subcommand", args: []string{"migrate"}, wantErr: true},
+		{name: "unknown subcommand", args: []string{"migrate", "up"}, wantErr: true},
+		{name: "extra argument", args: []string{"migrate", "rollback", "extra"}, wantErr: true},
+		{name: "mixed healthcheck first", args: []string{"-healthcheck", "migrate", "rollback"}, wantErr: true},
+		{name: "mixed healthcheck last", args: []string{"migrate", "rollback", "-healthcheck"}, wantErr: true},
+		{name: "unknown flag", args: []string{"-unknown"}, wantErr: true},
+		{name: "unknown argument", args: []string{"serve"}, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := parseCommand(test.args)
+			if (err != nil) != test.wantErr || err == nil && got != test.want {
+				t.Fatalf("parseCommand(%q) = %v, %v; want %v, error %t", test.args, got, err, test.want, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestRollbackDispatchBeforeHTTPConfig(t *testing.T) {
+	output, err := runServerCommand(t, "", "migrate", "rollback")
+	if err == nil || !strings.Contains(string(output), "DATABASE_URL is required") {
+		t.Fatalf("rollback output = %q, error = %v; want missing DATABASE_URL error", output, err)
+	}
+	if strings.Contains(string(output), "HTTP_PORT") {
+		t.Fatalf("rollback unexpectedly parsed HTTP config: %s", output)
+	}
+}
+
+func TestServerCommandHelpAndUsageError(t *testing.T) {
+	output, err := runServerCommand(t, "", "--help")
+	if err != nil || !strings.Contains(string(output), commandUsage) {
+		t.Fatalf("help output = %q, error = %v", output, err)
+	}
+	output, err = runServerCommand(t, "", "migrate", "rollback", "extra")
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(string(output), commandUsage) {
+		t.Fatalf("invalid command output = %q, error = %v", output, err)
+	}
+}
+
+func TestServerCommandProcess(t *testing.T) {
+	if os.Getenv("MELOTROVE_TEST_COMMAND_PROCESS") != "1" {
+		return
+	}
+	os.Args = append(os.Args[:1], os.Args[3:]...)
+	main()
+}
+
+func runServerCommand(t *testing.T, dsn string, args ...string) ([]byte, error) {
+	t.Helper()
+	processArgs := append([]string{"-test.run=^TestServerCommandProcess$", "--"}, args...)
+	cmd := exec.CommandContext(t.Context(), os.Args[0], processArgs...)
+	cmd.Env = append(os.Environ(), "MELOTROVE_TEST_COMMAND_PROCESS=1", "DATABASE_URL="+dsn, "HTTP_PORT=invalid")
+	return cmd.CombinedOutput()
+}
+
+func TestRollbackValidationAndCancellation(t *testing.T) {
+	for _, dsn := range []string{"", " \t"} {
+		if err := rollback(context.Background(), dsn); err == nil || !strings.Contains(err.Error(), "DATABASE_URL is required") {
+			t.Errorf("rollback with missing DSN %q: %v", dsn, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := rollback(ctx, "postgres://unused"); !errors.Is(err, context.Canceled) {
+		t.Errorf("rollback with canceled context: %v", err)
+	}
+}
 
 func TestRuntimeConfigFromEnv(t *testing.T) {
 	tests := []struct {

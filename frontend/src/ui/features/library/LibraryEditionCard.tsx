@@ -1,5 +1,3 @@
-import type { ReactNode } from "react";
-
 /**
  * Shared edition card frame, header placement and typography. Hosts supply the
  * title control, metadata and disclosure or deletion actions.
@@ -15,29 +13,3 @@ export const libraryEditionCardStyles = {
   meta: "block text-xs font-normal leading-[1.5] text-[var(--muted)] [overflow-wrap:anywhere]",
   panel: "border-t border-[var(--line)]",
 } as const;
-
-/**
- * Plain card frame used by the application; the prototype keeps its React Aria
- * disclosure wrapper and reuses only the shared style tokens.
- */
-export function LibraryEditionCard({
-  expanded,
-  header,
-  panel,
-}: {
-  expanded: boolean;
-  header: ReactNode;
-  panel?: ReactNode;
-}) {
-  return (
-    <article className={libraryEditionCardStyles.row}>
-      <div
-        className={libraryEditionCardStyles.card}
-        data-expanded={expanded ? "true" : undefined}
-      >
-        <div className={libraryEditionCardStyles.header}>{header}</div>
-        {panel}
-      </div>
-    </article>
-  );
-}

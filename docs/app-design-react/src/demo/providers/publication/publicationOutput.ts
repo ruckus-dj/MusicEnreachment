@@ -12,7 +12,7 @@ export const fixturePublicationDestination: PublicationDestination = {
   format: "mka",
 };
 
-export type PublicationOutputOptions = {
+type PublicationOutputOptions = {
   outputDirectory: string;
   format: PublicationOutputFormat;
   artist: string;
@@ -22,7 +22,7 @@ export type PublicationOutputOptions = {
   title: string;
 };
 
-export type PublicationOutput = {
+type PublicationOutput = {
   path: string;
   container: string;
 };

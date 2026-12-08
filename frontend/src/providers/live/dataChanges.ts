@@ -115,10 +115,7 @@ function isIncomingGroupKey(queryKey: QueryKey, id: string | undefined) {
 }
 
 /** True when a committed change can affect the cached read behind `queryKey`. */
-export function dataChangeMatchesQueryKey(
-  change: DataChange,
-  queryKey: QueryKey,
-) {
+function dataChangeMatchesQueryKey(change: DataChange, queryKey: QueryKey) {
   switch (change.scope) {
     case "library-list":
       return isLibraryListKey(queryKey) || isPublicationQueueKey(queryKey);

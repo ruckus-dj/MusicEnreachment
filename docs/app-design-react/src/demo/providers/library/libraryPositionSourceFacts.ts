@@ -1,5 +1,17 @@
-import type { OriginalTrack, SourceFiles } from "./catalogData";
-import { audioProperties } from "./metadata/audioProperties";
+import type { LibraryRowAudio } from "../../../ui/features/library/libraryRowFacts";
+import type { OriginalTrack, SourceFile, SourceFiles } from "./catalogData";
+
+export function selectedSourceAudio(
+  source: SourceFile | undefined,
+): LibraryRowAudio | null {
+  return source
+    ? {
+        bitsPerSample: source.bits,
+        sampleRateHz: source.sampleRate,
+        bitRate: source.bitrate,
+      }
+    : null;
+}
 
 /** Unique linked source variants, never one entry per location. */
 export function sourceVariantIds(
@@ -16,7 +28,7 @@ export function sourceVariantIds(
 /**
  * Provider-facing source facts shared by the release overview and expanded
  * album positions. Availability requires an inventory location, not merely a
- * publication record; properties describe only the selected source.
+ * publication record; measurements describe only the selected source.
  */
 export function libraryPositionSourceFacts(
   track: Pick<OriginalTrack, "sourceId" | "sourceIds">,
@@ -31,7 +43,7 @@ export function libraryPositionSourceFacts(
         ? availableSourceIds.has(id)
         : Boolean(files[id]?.available && files[id]?.locations?.length),
     ).length,
-    properties: audioProperties(
+    audio: selectedSourceAudio(
       track.sourceId ? files[track.sourceId] : undefined,
     ),
   };

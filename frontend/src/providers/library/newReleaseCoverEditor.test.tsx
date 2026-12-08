@@ -15,7 +15,7 @@ import {
   ReleaseCoverEditorOutlet,
   ReleaseCoverEditorTrigger,
 } from "../../ui/features/library/ReleaseCoverEditorOutlet";
-import { ReleaseCoverEditor } from "./newReleaseCoverEditor";
+import { useReleaseCoverEditorModel } from "./newReleaseCoverEditor";
 
 const releaseID = "release-1";
 const releaseTitle = "Test release";
@@ -41,17 +41,16 @@ function renderEditor(epoch?: string) {
     <I18nProvider>
       <ReleaseCoverEditorOutlet
         source={{
-          bind: (children) => (
-            <ReleaseCoverEditor
-              releaseId={releaseID}
-              epoch={epoch}
-              onOperationsAdmitted={onOperationsAdmitted}
-              onAuthorityConflict={onAuthorityConflict}
-              onCoverSnapshot={onCoverSnapshot}
-            >
-              {children}
-            </ReleaseCoverEditor>
-          ),
+          key: releaseID,
+          useModel() {
+            return useReleaseCoverEditorModel({
+              releaseId: releaseID,
+              epoch,
+              onOperationsAdmitted,
+              onAuthorityConflict,
+              onCoverSnapshot,
+            });
+          },
         }}
       >
         <ReleaseCoverEditorTrigger
@@ -97,20 +96,19 @@ function EpochRefreshEditor({
     <I18nProvider>
       <ReleaseCoverEditorOutlet
         source={{
-          bind: (children) => (
-            <ReleaseCoverEditor
-              releaseId={releaseID}
-              epoch={epoch}
-              onOperationsAdmitted={onOperationsAdmitted}
-              onAuthorityConflict={() => {
+          key: releaseID,
+          useModel() {
+            return useReleaseCoverEditorModel({
+              releaseId: releaseID,
+              epoch,
+              onOperationsAdmitted,
+              onAuthorityConflict: () => {
                 onAuthorityConflict();
                 setEpoch("epoch-2");
-              }}
-              onCoverSnapshot={onCoverSnapshot}
-            >
-              {children}
-            </ReleaseCoverEditor>
-          ),
+              },
+              onCoverSnapshot,
+            });
+          },
         }}
       >
         <ReleaseCoverEditorTrigger

@@ -1,9 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { describe, expect, it, vi } from "vitest";
-import {
-  type ManagedPackageCardModel,
-  SettingsManagedPackageCards,
-} from "../ui/features/settings/SettingsManagedPackageCards";
+import { SettingsManagedPackageCards } from "../ui/features/settings/SettingsManagedPackageCards";
+
+type ManagedPackageCardModel = ComponentProps<
+  typeof SettingsManagedPackageCards
+>["packages"][number];
 
 const noop = () => {};
 

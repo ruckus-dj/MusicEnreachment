@@ -3,9 +3,9 @@ import { AppButton } from "../../components/AppButton";
 
 export type SetupGenreCatalogState = "idle" | "loading" | "ready" | "failed";
 
-export type SetupGenreCatalogLocale = "ru" | "en";
+type SetupGenreCatalogLocale = "ru" | "en";
 
-export interface SetupGenreCatalogViewProps {
+interface SetupGenreCatalogViewProps {
   locale: SetupGenreCatalogLocale;
   state: SetupGenreCatalogState;
   count?: number;

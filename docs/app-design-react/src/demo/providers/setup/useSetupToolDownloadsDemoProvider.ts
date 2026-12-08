@@ -1,14 +1,5 @@
 import { type SetStateAction, useCallback, useEffect, useState } from "react";
-import { settingsMessages } from "../../../ui/features/settings/settingsFormMessages";
-import type {
-  OperationProgressBar,
-  OperationProgressStatus,
-} from "../../../ui/features/setup/OperationProgressView";
-import type {
-  SetupScreenCompletedOperationView,
-  SetupScreenToolsStepView,
-} from "../../../ui/features/setup/SetupScreenView";
-import { useI18n } from "../demoPreferences";
+import type { SetupDownload } from "../../../ui/features/setup/setupWorkflow";
 import {
   activateOrCreateDemoInstallation,
   createDemoInstallation,
@@ -40,11 +31,9 @@ export type SetupToolDownloadStage = "download" | "extract";
 /** Screens whose completion semantics differ for the same admitted download. */
 export type SetupToolDownloadOrigin = "setup" | "settings";
 
-/** Host-owned tool activity consumed by the existing Setup tools-step contract. */
-export type SetupToolDownloadActivity = Pick<
-  SetupScreenToolsStepView,
-  "operations" | "completed" | "operationError" | "loadingOperations"
-> & {
+/** Host-owned download snapshots and admission commands. */
+export type SetupToolDownloadActivity = {
+  downloads: readonly SetupDownload[];
   start: (
     preflight: DemoInstallPreflight,
     origin?: SetupToolDownloadOrigin,
@@ -84,72 +73,6 @@ export type SetupToolMove = {
 
 /** Illustrative demo fraction for the active download stage. */
 export const demoToolDownloadPercent = 42;
-
-function toolName(kind: ManagedToolPackage): string {
-  return kind === "ffmpeg" ? "FFmpeg" : "fpcalc";
-}
-
-/** Compact target used by wizard status and completion copy: "FFmpeg 9.0". */
-function compactToolTarget(download: SetupToolDownload): string {
-  return `${toolName(download.preflight.kind)} ${download.preflight.release}`;
-}
-
-function downloadStageLabel(
-  stage: SetupToolDownloadStage,
-  locale: "en" | "ru",
-): string {
-  if (stage === "download")
-    return locale === "ru" ? "Загрузка файлов" : "Downloading files";
-  return locale === "ru" ? "Распаковка файлов" : "Unpacking files";
-}
-
-function downloadProgress(
-  download: SetupToolDownload,
-  locale: "en" | "ru",
-): OperationProgressBar | undefined {
-  if (download.status !== "running") return undefined;
-  const target = compactToolTarget(download);
-  const stage = downloadStageLabel(download.stage, locale);
-  const label = `${target} — ${stage}`;
-  if (download.stage !== "download") return { kind: "indeterminate", label };
-  return {
-    kind: "determinate",
-    label,
-    value: demoToolDownloadPercent,
-    max: 100,
-    text: new Intl.NumberFormat(locale, {
-      style: "percent",
-      maximumFractionDigits: 0,
-    }).format(demoToolDownloadPercent / 100),
-  };
-}
-
-function downloadCompletedText(
-  download: SetupToolDownload,
-  locale: "en" | "ru",
-): string {
-  return locale === "ru"
-    ? `${compactToolTarget(download)} — установлен.`
-    : `${compactToolTarget(download)} — installed.`;
-}
-
-function downloadStatus(
-  download: SetupToolDownload,
-  locale: "en" | "ru",
-): OperationProgressStatus {
-  const text = compactToolTarget(download);
-  if (download.status === "queued")
-    return { text, stage: locale === "ru" ? "Ожидание" : "Waiting" };
-  if (download.status === "failed")
-    return { text, stage: locale === "ru" ? "Ошибка" : "Failed" };
-  if (download.status === "succeeded")
-    return { text: downloadCompletedText(download, locale) };
-  return {
-    text,
-    stage: downloadStageLabel(download.stage, locale),
-    progress: downloadProgress(download, locale),
-  };
-}
 
 function isPending(download: SetupToolDownload) {
   return download.status === "queued" || download.status === "running";
@@ -266,7 +189,6 @@ function applySettingsDownload(
 export function useSetupToolDownloadsDemoProvider(
   initialSettings: DemoSettings,
 ) {
-  const { locale } = useI18n();
   const [{ settings, downloads, moves }, setState] = useState({
     settings: initialSettings,
     downloads: [] as SetupToolDownload[],
@@ -493,32 +415,18 @@ export function useSetupToolDownloadsDemoProvider(
     if (isPending(item)) busyKinds.add(item.preflight.kind);
   }
 
-  const operations = downloads
-    .filter((item) => item.status !== "succeeded")
-    .map((item) => ({
-      id: item.id,
-      source: {
-        locale,
-        status: downloadStatus(item, locale),
-        failure:
-          item.status === "failed"
-            ? settingsMessages[locale].staleInstall
-            : undefined,
-      },
-    }));
-
-  const completed: SetupScreenCompletedOperationView[] = downloads
-    .filter((item) => item.status === "succeeded")
-    .map((item) => ({
-      key: item.id,
-      text: downloadCompletedText(item, locale),
-    }));
-
   const activity: SetupToolDownloadActivity = {
-    operations,
-    completed,
-    operationError: undefined,
-    loadingOperations: undefined,
+    downloads: downloads.map((item) => ({
+      id: item.id,
+      kind: item.preflight.kind,
+      release: item.preflight.release,
+      status: item.status,
+      phase: item.stage,
+      percent:
+        item.status === "running" && item.stage === "download"
+          ? demoToolDownloadPercent
+          : undefined,
+    })),
     start,
     busyKinds,
   };

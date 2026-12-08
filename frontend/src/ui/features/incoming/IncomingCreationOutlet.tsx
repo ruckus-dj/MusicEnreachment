@@ -1,16 +1,18 @@
-import {
-  type ComponentProps,
-  type ComponentType,
-  createContext,
-  type ReactNode,
-  useContext,
-} from "react";
+import { type ComponentProps, useLayoutEffect, useRef } from "react";
+import { navigateHash } from "../../app/hashLocation";
 import {
   LocalReleaseEditor,
   type LocalReleaseEditorProps,
 } from "../local-release/LocalReleaseEditor";
+import type { LocalReleaseDraft } from "../local-release/localReleaseFormModel";
+import { matchingMessage } from "../matching/matchingWorkspaceMessages";
+import type { MountedIncomingModel } from "./IncomingModelSource";
+import {
+  type IncomingMatchingRoute,
+  incomingGroupMatchingHref,
+} from "./incomingGroupsRoute";
 
-export function IncomingCreationFallbackView({
+function IncomingCreationFallbackView({
   backHref,
   backLabel,
   feedback,
@@ -38,7 +40,7 @@ export type IncomingCreationEditorModel = LocalReleaseEditorProps;
  * A typed creation fallback: the selected group or its files are not ready, so
  * the slot shows back navigation and loading/error feedback instead of an editor.
  */
-export type IncomingCreationFallbackModel = ComponentProps<
+type IncomingCreationFallbackModel = ComponentProps<
   typeof IncomingCreationFallbackView
 >;
 
@@ -46,7 +48,7 @@ export type IncomingCreationFallbackModel = ComponentProps<
  * Pure creation data owned by a host. `key` is the incoming group identity, so a
  * different group remounts the editor; the same group keeps its drafts mounted.
  */
-export type IncomingCreationModel =
+type IncomingCreationModel =
   | {
       kind: "editor";
       key: string;
@@ -58,60 +60,205 @@ export type IncomingCreationModel =
     };
 
 /**
- * Host-owned live creation controller. It publishes the editor model through
- * {@link IncomingCreationDataBinder}; the portable tree mounts it only while the
- * creation slot is rendered, so its queries and operations live exactly that long.
+ * The portable tree calls this host data hook only while the creation editor
+ * is mounted. Keep the hook implementation stable for the same key.
  */
-export type IncomingCreationProvider<Props extends object> = {
-  kind: "editor";
-  /** Incoming group identity; a different group remounts the controller. */
-  key: string;
-  Component: ComponentType<Props & { children: ReactNode }>;
-  props: Props;
-};
+type IncomingCreationModelHook =
+  MountedIncomingModel<IncomingCreationEditorModel> & {
+    kind: "editor";
+    /** Incoming group identity; a different group remounts the controller. */
+    key: string;
+  };
 
 /** Pure creation model, or a mounted host controller that supplies one. */
-export type IncomingCreationSource<
-  Props extends object = Record<never, never>,
-> = IncomingCreationModel | IncomingCreationProvider<Props>;
+export type IncomingCreationSource =
+  | IncomingCreationModel
+  | IncomingCreationModelHook;
 
-const IncomingCreationEditorContext =
-  createContext<IncomingCreationEditorModel | null>(null);
+export type IncomingCreationSelection = {
+  kind: "local" | "prepare";
+  id: string;
+};
 
-/** Host adapter: binds creation editor data without rendering the portable editor. */
-export function IncomingCreationDataBinder({
-  model,
-  children,
+type CommandResult<T> = T | undefined | Promise<T | undefined>;
+
+export type IncomingCreationEditorData = {
+  editor: Omit<
+    LocalReleaseEditorProps,
+    "locale" | "onUseRelease" | "onSave" | "onCancel"
+  >;
+  useRelease: (id: string) => CommandResult<IncomingCreationSelection>;
+  saveRelease: (draft: LocalReleaseDraft) => CommandResult<string>;
+};
+
+export type IncomingCreationResult =
+  | { kind: "missing" }
+  | { kind: "loading" | "error"; message: string; backLabel?: string }
+  | ({ kind: "editor" } & IncomingCreationEditorData)
+  | { kind: "mountedEditor"; useEditorData: () => IncomingCreationEditorData };
+
+export type IncomingCreationData = {
+  locale: LocalReleaseEditorProps["locale"];
+  useCreationData: (request: { groupId: string }) => IncomingCreationResult;
+};
+
+/** Route decisions belong to the creation slot, not to the catalog commands. */
+export function IncomingCreationRouteOutlet({
+  route,
+  data: { locale, useCreationData },
 }: {
-  model: IncomingCreationEditorModel;
-  children: ReactNode;
+  route: IncomingMatchingRoute;
+  data: IncomingCreationData;
 }) {
+  const result = useCreationData({ groupId: route.groupId });
+  if (result.kind === "mountedEditor")
+    return (
+      <MountedCreationRouteEditor
+        useEditorData={result.useEditorData}
+        locale={locale}
+        route={route}
+      />
+    );
+  if (result.kind === "editor")
+    return (
+      <CreationRouteEditor editorData={result} locale={locale} route={route} />
+    );
+  const feedback =
+    result.kind === "missing"
+      ? {
+          kind: "error" as const,
+          message: matchingMessage(locale, "groupNotFound"),
+        }
+      : result;
   return (
-    <IncomingCreationEditorContext.Provider value={model}>
-      {children}
-    </IncomingCreationEditorContext.Provider>
+    <IncomingCreationFallbackView
+      backHref={
+        result.kind === "missing"
+          ? incomingGroupMatchingHref(route.groupId)
+          : returnHref(route)
+      }
+      backLabel={
+        (result.kind !== "missing" && result.backLabel) ||
+        matchingMessage(locale, "backToIncoming")
+      }
+      feedback={feedback}
+    />
   );
 }
 
-function BoundIncomingCreationEditor() {
-  const model = useContext(IncomingCreationEditorContext);
-  if (!model) throw new Error("missing incoming creation editor model");
+function returnHref({
+  groupId,
+  releaseId,
+  localReleaseId,
+  prepareReleaseId,
+}: IncomingMatchingRoute) {
+  return incomingGroupMatchingHref(groupId, releaseId, {
+    localReleaseId,
+    prepareReleaseId,
+  });
+}
+
+type CreationRouteEditorProps = {
+  route: IncomingMatchingRoute;
+  locale: IncomingCreationData["locale"];
+  editorData: IncomingCreationEditorData;
+};
+
+function MountedCreationRouteEditor({
+  useEditorData,
+  ...props
+}: Omit<CreationRouteEditorProps, "editorData"> & {
+  useEditorData: () => IncomingCreationEditorData;
+}) {
+  const editorData = useEditorData();
+  return <CreationRouteEditor {...props} editorData={editorData} />;
+}
+
+function CreationRouteEditor({
+  route,
+  locale,
+  editorData,
+}: CreationRouteEditorProps) {
+  const { groupId, releaseId, localReleaseId, prepareReleaseId } = route;
+  const active = useRef<object | undefined>(undefined);
+  useLayoutEffect(() => {
+    active.current = { groupId, releaseId, localReleaseId, prepareReleaseId };
+    return () => {
+      active.current = undefined;
+    };
+  }, [groupId, releaseId, localReleaseId, prepareReleaseId]);
+
+  const { editor, useRelease: selectRelease, saveRelease } = editorData;
+
+  function navigateWhenCurrent<T>(
+    run: () => CommandResult<T>,
+    href: (accepted: T) => string,
+  ) {
+    const origin = active.current;
+    const hash = window.location.hash;
+    const complete = (accepted: T | undefined) => {
+      if (
+        accepted !== undefined &&
+        origin === active.current &&
+        hash === window.location.hash
+      )
+        navigateHash(href(accepted), true);
+    };
+    const result = run();
+    if (result instanceof Promise) return result.then(complete);
+    complete(result);
+  }
+
+  return (
+    <LocalReleaseEditor
+      {...editor}
+      locale={locale}
+      onUseRelease={(id) =>
+        void navigateWhenCurrent(
+          () => selectRelease(id),
+          (accepted) =>
+            accepted.kind === "local"
+              ? incomingGroupMatchingHref(groupId, undefined, {
+                  localReleaseId: accepted.id,
+                })
+              : incomingGroupMatchingHref(groupId, releaseId, {
+                  prepareReleaseId: accepted.id,
+                }),
+        )
+      }
+      onSave={(draft) =>
+        navigateWhenCurrent(
+          () => saveRelease(draft),
+          (id) =>
+            incomingGroupMatchingHref(groupId, undefined, {
+              localReleaseId: id,
+            }),
+        )
+      }
+      onCancel={() => navigateHash(returnHref(route), true)}
+    />
+  );
+}
+
+function MountedCreationEditor({
+  useModel,
+}: MountedIncomingModel<IncomingCreationEditorModel>) {
+  const model = useModel();
   return <LocalReleaseEditor {...model} />;
 }
 
 /** The creation slot: pure editor data, a live controller, or a typed fallback. */
-export function IncomingCreationOutlet<
-  Props extends object = Record<never, never>,
->({ source }: { source: IncomingCreationSource<Props> }) {
+export function IncomingCreationOutlet({
+  source,
+}: {
+  source: IncomingCreationSource;
+}) {
   if (source.kind === "fallback") {
     return <IncomingCreationFallbackView {...source.fallback} />;
   }
-  if ("Component" in source) {
-    const { Component, key, props } = source;
+  if ("useModel" in source) {
     return (
-      <Component key={key} {...props}>
-        <BoundIncomingCreationEditor />
-      </Component>
+      <MountedCreationEditor key={source.key} useModel={source.useModel} />
     );
   }
   return <LocalReleaseEditor key={source.key} {...source.editor} />;

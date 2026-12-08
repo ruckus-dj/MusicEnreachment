@@ -2,6 +2,10 @@ import { createContext, type ReactNode, useContext, useState } from "react";
 import { Dialog, Modal, ModalOverlay } from "react-aria-components";
 import type { Locale } from "../../i18n/types";
 import { LibraryEditionArtwork } from "./LibraryEditionArtwork";
+import type {
+  LibraryModelReader,
+  LibraryModelSource,
+} from "./libraryModelSource";
 import {
   ReleaseCoverEditorView,
   type ReleaseCoverEditorViewProps,
@@ -18,20 +22,13 @@ export type ReleaseCoverEditorModel = Omit<
 };
 
 /** Dialog-only additions supplied by the portable release shell. */
-export type ReleaseCoverEditorDialogProps = {
+type ReleaseCoverEditorDialogProps = {
   locale: Locale;
   releaseTitle: string;
 };
 
-/**
- * Cover data, or a host binder that mounts its controller around the portable
- * surface. The binder supplies a module-level controller element; this outlet
- * owns the trigger and dialog children, so a host cannot substitute its own
- * presentation here.
- */
 export type ReleaseCoverEditorSource =
-  | ReleaseCoverEditorModel
-  | { bind: (children: ReactNode) => ReactNode };
+  LibraryModelSource<ReleaseCoverEditorModel>;
 
 const ReleaseCoverEditorModelContext =
   createContext<ReleaseCoverEditorModel | null>(null);
@@ -44,18 +41,31 @@ type ReleaseCoverEditorOpenState = {
 const ReleaseCoverEditorOpenContext =
   createContext<ReleaseCoverEditorOpenState | null>(null);
 
-/** Host adapter: binds cover data without rendering the portable surface. */
-export function ReleaseCoverEditorDataBinder({
+function CoverEditorModelProvider({
   model,
   children,
 }: {
-  model: ReleaseCoverEditorModel;
+  model: ReleaseCoverEditorModel | null;
   children: ReactNode;
 }) {
   return (
     <ReleaseCoverEditorModelContext.Provider value={model}>
       {children}
     </ReleaseCoverEditorModelContext.Provider>
+  );
+}
+
+function ReadCoverEditor({
+  useModel,
+  children,
+}: Pick<LibraryModelReader<ReleaseCoverEditorModel>, "useModel"> & {
+  children: ReactNode;
+}) {
+  const model = useModel();
+  return (
+    <CoverEditorModelProvider model={model}>
+      {children}
+    </CoverEditorModelProvider>
   );
 }
 
@@ -93,7 +103,7 @@ export function ReleaseCoverEditorTrigger({
   locale: Locale;
   title: string;
   palette?: string;
-  artwork: { imageSrc?: string; imageAlt?: string };
+  artwork: { imageSrc?: string; imageFile?: File; imageAlt?: string };
   size?: "feature" | "compact";
   fit?: "cover" | "contain";
 }) {
@@ -105,6 +115,7 @@ export function ReleaseCoverEditorTrigger({
       title={title}
       palette={palette}
       imageSrc={artwork.imageSrc}
+      imageFile={artwork.imageFile}
       imageAlt={artwork.imageAlt}
       size={size}
       fit={fit}
@@ -175,7 +186,7 @@ export function ReleaseCoverEditorDialog({
 }
 
 /**
- * Mounts the host cover controller around the whole release composition so
+ * Resolves the cover model around the whole release composition so
  * the header trigger and the dialog share one cover model and one open state.
  */
 export function ReleaseCoverEditorOutlet({
@@ -191,10 +202,15 @@ export function ReleaseCoverEditorOutlet({
       {children}
     </ReleaseCoverEditorOpenContext.Provider>
   );
-  if ("bind" in source) return <>{source.bind(content)}</>;
+  if ("useModel" in source)
+    return (
+      <ReadCoverEditor key={source.key} useModel={source.useModel}>
+        {content}
+      </ReadCoverEditor>
+    );
   return (
-    <ReleaseCoverEditorDataBinder model={source}>
+    <CoverEditorModelProvider model={source}>
       {content}
-    </ReleaseCoverEditorDataBinder>
+    </CoverEditorModelProvider>
   );
 }

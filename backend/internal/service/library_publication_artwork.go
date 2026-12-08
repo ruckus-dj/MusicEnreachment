@@ -33,44 +33,6 @@ func (service *LibraryPublications) prepareSelectedCoverDerivative(ctx context.C
 	return nil
 }
 
-// LibraryPublicationArtworkState is the stable status vocabulary for the
-// upcoming UI contract. Ready and absent both permit publication; pending and
-// unavailable are retryable; current_transfer is an explicit scope statement,
-// not a silent absence claim.
-const (
-	LibraryPublicationArtworkStateReady           = "ready"
-	LibraryPublicationArtworkStateAbsent          = "absent"
-	LibraryPublicationArtworkStatePending         = "pending"
-	LibraryPublicationArtworkStateUnavailable     = "unavailable"
-	LibraryPublicationArtworkStateNotLinked       = "not_linked"
-	LibraryPublicationArtworkStateCurrentTransfer = "current_transfer"
-)
-
-// LibraryPublicationArtworkStatus is the bounded status the UI may render. A
-// retryable status means publication admission remains blocked; it is never a
-// no-cover success.
-type LibraryPublicationArtworkStatus struct {
-	State       string `json:"state"`
-	Retryable   bool   `json:"retryable"`
-	WarningCode string `json:"warning_code,omitempty"`
-}
-
-// PublicationArtworkStatusFromError maps the service error boundary onto the UI
-// status vocabulary. A nil error means preparation returned successfully and
-// cover presence must be read from the effective cover authority.
-func PublicationArtworkStatusFromError(err error) LibraryPublicationArtworkStatus {
-	switch {
-	case err == nil:
-		return LibraryPublicationArtworkStatus{State: LibraryPublicationArtworkStateReady}
-	case errors.Is(err, ErrProviderArtworkPending):
-		return LibraryPublicationArtworkStatus{State: LibraryPublicationArtworkStatePending, Retryable: true, WarningCode: "artwork_pending"}
-	case errors.Is(err, ErrPublicationArtwork):
-		return LibraryPublicationArtworkStatus{State: LibraryPublicationArtworkStateUnavailable, Retryable: true, WarningCode: "artwork_unavailable"}
-	default:
-		return LibraryPublicationArtworkStatus{State: LibraryPublicationArtworkStateUnavailable, Retryable: true, WarningCode: "artwork_failed"}
-	}
-}
-
 type publicationArtworkPreparer interface {
 	PrepareForPublication(context.Context, uuid.UUID) error
 	PrepareForAutomaticAlbum(context.Context, uuid.UUID, uuid.UUID) error

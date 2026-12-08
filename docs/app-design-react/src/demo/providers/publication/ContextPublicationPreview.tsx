@@ -1,18 +1,14 @@
-import { type ReactNode, useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { firstPublicationPreviewMessages } from "../../../ui/features/library/firstPublicationPreviewMessages";
-import type { PublicationPreviewSource } from "../../../ui/features/library/PublicationPreviewDetailsView";
-import {
-  ContextPublicationPreviewDataBinder,
-  type ContextPublicationPreviewDialogControl,
-  type ContextPublicationPreviewMode,
-  type ContextPublicationPreviewModel,
-  type ContextPublicationPreviewSource,
-  type ContextPublicationPreviewWorkflow,
+import type { PublicationPreviewDetailsState } from "../../../ui/features/library/PublicationPreviewDetailsView";
+import type {
+  ContextPublicationPreviewDialogControl,
+  ContextPublicationPreviewMode,
+  ContextPublicationPreviewModel,
+  ContextPublicationPreviewSource,
+  ContextPublicationPreviewWorkflow,
 } from "../../../ui/features/publication/ContextPublicationPreview";
-import {
-  formatPublicationMessage,
-  publicationMessage,
-} from "../../../ui/features/publication/publicationMessages";
+import { publicationMessage } from "../../../ui/features/publication/publicationMessages";
 import { useI18n } from "../demoPreferences";
 import {
   type IncomingFiles,
@@ -36,6 +32,7 @@ import {
   omitsStructuredPerformer,
 } from "../library/metadata/scopedContributors";
 import { sameTagValues } from "../library/tagEquality";
+import { publicationNoticeMessage } from "../notices/publicationNoticeMessages";
 import { demoPathInside } from "../sources/demoPathValidation";
 import {
   type ContextualPublicationPreparation,
@@ -60,7 +57,7 @@ function publicationSourceCandidates(
   plan: IncomingPlan,
   files: IncomingFiles,
   positionId: string,
-): PublicationPreviewSource[] {
+): PublicationPreviewDetailsState["inspection"]["sourceCandidates"] {
   const assignment = plan.assignments[positionId];
   if (!assignment) return [];
   const selectedId = selectedSourceId(assignment);
@@ -175,15 +172,15 @@ type DemoPublicationQueue = (
   prepared: ContextualPublicationPreparation,
 ) => void | "artwork" | "discography" | "lyrics";
 
-export type ContextPublicationPreviewProps = {
+type ContextPublicationPreviewArgs = {
   destination?: PublicationDestination;
-  plan: IncomingPlan;
+  plan: IncomingPlan | undefined;
   files: IncomingFiles;
   releases: IncomingReleases;
   providers: IncomingReleases;
   artists: CatalogArtist[];
   inventoryVersion: number;
-  onClose: () => void;
+  onAdmitted: () => void;
   onQueue: DemoPublicationQueue;
   controls?: Pick<
     ContextPublicationPreviewModel,
@@ -193,10 +190,9 @@ export type ContextPublicationPreviewProps = {
   workflow: ContextPublicationPreviewWorkflow;
   previewStale?: boolean;
   hasCustomTemplate?: boolean;
-  children?: ReactNode;
 };
 
-export function ContextPublicationPreview({
+function useDemoContextPublicationPreviewModel({
   destination = fixturePublicationDestination,
   plan,
   files,
@@ -204,27 +200,27 @@ export function ContextPublicationPreview({
   providers,
   artists,
   inventoryVersion,
-  onClose,
+  onAdmitted,
   onQueue,
   controls,
   dialogControl,
   workflow,
   previewStale = false,
   hasCustomTemplate = false,
-  children,
-}: ContextPublicationPreviewProps) {
+}: ContextPublicationPreviewArgs): ContextPublicationPreviewModel | null {
   const { locale } = useI18n();
   const [chosenSourceId, setChosenSourceId] = useState<string | null>();
   const [preparation, setPreparation] =
     useState<ReturnType<DemoPublicationQueue>>();
+  const hasPlan = Boolean(plan);
   useLayoutEffect(() => {
-    if (dialogControl?.open) {
+    if (!hasPlan) {
       setChosenSourceId(undefined);
       setPreparation(undefined);
     }
-  }, [dialogControl?.open]);
-  const positionId = plan.positionId;
-  if (!positionId || plan.mode !== "local" || plan.groupId) return null;
+  }, [hasPlan]);
+  if (!plan?.positionId || plan.mode !== "local" || plan.groupId) return null;
+  const { positionId } = plan;
 
   const resolvedWorkflow = workflow;
   const retainedWorkflow = resolvedWorkflow === "retained_same_path";
@@ -365,7 +361,7 @@ export function ContextPublicationPreview({
       (row.action === "Создать" || row.action === "Заменить"),
   );
   const reason = metadataIssues.length
-    ? formatPublicationMessage(locale, "invalidMetadata", {
+    ? publicationNoticeMessage(locale, "invalidMetadata", {
         fields: metadataIssues.join("; "),
       })
     : publicationMessage(
@@ -463,10 +459,10 @@ export function ContextPublicationPreview({
     const pending = onQueue(prepared);
     setPreparation(pending);
     if (pending) return;
-    onClose();
+    onAdmitted();
   };
 
-  const model: ContextPublicationPreviewModel = {
+  return {
     ...controls,
     locale,
     error,
@@ -475,7 +471,7 @@ export function ContextPublicationPreview({
     notices,
     details,
     dialogControl,
-    sourceGroupName: `demo-publication-source-${positionId}`,
+    sourceGroupName: `demo-publication-source-${plan.localReleaseId}-${positionId}`,
     onSourceChoice: needsExplicitChoice
       ? (choice) => {
           setPreparation(undefined);
@@ -488,15 +484,9 @@ export function ContextPublicationPreview({
       onConfirm: confirm,
     },
   };
-
-  return (
-    <ContextPublicationPreviewDataBinder model={model}>
-      {children}
-    </ContextPublicationPreviewDataBinder>
-  );
 }
 
-export type DemoPositionPublicationProps = {
+type DemoPositionPublicationArgs = {
   destination: PublicationDestination;
   release: OriginalRelease;
   positionId: string;
@@ -507,16 +497,21 @@ export type DemoPositionPublicationProps = {
   artists: CatalogArtist[];
   onQueue: DemoPublicationQueue;
   hasCustomTemplate?: boolean;
-  children?: ReactNode;
 };
 
-export type DemoPositionPublicationBinderProps = Omit<
-  DemoPositionPublicationProps,
-  "children"
->;
+export type DemoPositionPublicationSource = ContextPublicationPreviewSource;
 
-export type DemoPositionPublicationSource =
-  ContextPublicationPreviewSource<DemoPositionPublicationBinderProps>;
+export function demoPositionPublicationSource(
+  key: string,
+  args: DemoPositionPublicationArgs,
+): DemoPositionPublicationSource {
+  return {
+    key,
+    useModel() {
+      return useDemoPositionPublicationModel(args);
+    },
+  };
+}
 
 type PreparedPublication = {
   plan: IncomingPlan;
@@ -524,7 +519,7 @@ type PreparedPublication = {
   preview: PositionPreviewSnapshot | null;
 };
 
-export function DemoPositionPublication({
+function useDemoPositionPublicationModel({
   destination,
   release,
   positionId,
@@ -535,11 +530,10 @@ export function DemoPositionPublication({
   artists,
   onQueue,
   hasCustomTemplate = false,
-  children,
-}: DemoPositionPublicationProps) {
+}: DemoPositionPublicationArgs): ContextPublicationPreviewModel | null {
   const { locale } = useI18n();
   const [prepared, setPrepared] = useState<PreparedPublication>();
-  const [dialogOpen, setDialogOpen] = useState(false);
+  const [admissionRevision, setAdmissionRevision] = useState(0);
   const [workflow, setWorkflow] = useState<"comparison" | "retained_same_path">(
     "comparison",
   );
@@ -580,21 +574,16 @@ export function DemoPositionPublication({
       ),
     };
   };
-  const open: ContextPublicationPreviewDialogControl["onOpen"] = (
-    nextWorkflow,
-  ) => {
-    if (nextWorkflow !== "first") setWorkflow(nextWorkflow);
-    setDialogOpen(true);
-    setPrepared(buildPrepared(nextWorkflow, mode));
-  };
-  const dismiss = () => {
-    setDialogOpen(false);
-    setPrepared(undefined);
-  };
+  const requestPreview: ContextPublicationPreviewDialogControl["requestPreview"] =
+    (nextWorkflow) => {
+      if (nextWorkflow !== "first") setWorkflow(nextWorkflow);
+      setPrepared(buildPrepared(nextWorkflow, mode));
+    };
+  const discardPreview = () => setPrepared(undefined);
   const dialogControl: ContextPublicationPreviewDialogControl = {
-    open: dialogOpen,
-    onOpen: open,
-    onDismiss: dismiss,
+    admissionRevision,
+    requestPreview,
+    discardPreview,
   };
   const planControl = {
     disabled: false,
@@ -633,45 +622,39 @@ export function DemoPositionPublication({
   const previewStale = Boolean(
     prepared && !samePositionPreview(prepared.preview, currentPreview),
   );
-  if (!prepared) {
-    const model: ContextPublicationPreviewModel = {
-      ...controls,
-      locale,
-      dialogControl,
-      sourceGroupName: `demo-publication-source-${positionId}`,
-      readOnly: compare,
-      confirmControl: confirmable
-        ? {
-            label: hasCurrent ? "retainedRepublish" : "publish",
-            disabled: true,
-            onConfirm: () => {},
-          }
-        : undefined,
-    };
-    return (
-      <ContextPublicationPreviewDataBinder model={model}>
-        {children}
-      </ContextPublicationPreviewDataBinder>
-    );
-  }
-  return (
-    <ContextPublicationPreview
-      destination={prepared.destination}
-      previewStale={previewStale}
-      plan={prepared.plan}
-      files={files}
-      releases={releases}
-      providers={providers}
-      artists={artists}
-      inventoryVersion={state.inventoryVersion}
-      onClose={dismiss}
-      onQueue={onQueue}
-      workflow={effectiveWorkflow}
-      hasCustomTemplate={hasCustomTemplate}
-      controls={controls}
-      dialogControl={dialogControl}
-    >
-      {children}
-    </ContextPublicationPreview>
-  );
+  const previewModel = useDemoContextPublicationPreviewModel({
+    destination: prepared?.destination,
+    previewStale,
+    plan: prepared?.plan,
+    files,
+    releases,
+    providers,
+    artists,
+    inventoryVersion: state.inventoryVersion,
+    onAdmitted: () => {
+      discardPreview();
+      setAdmissionRevision((revision) => revision + 1);
+    },
+    onQueue,
+    workflow: effectiveWorkflow,
+    hasCustomTemplate,
+    controls,
+    dialogControl,
+  });
+  if (prepared) return previewModel;
+
+  return {
+    ...controls,
+    locale,
+    dialogControl,
+    sourceGroupName: `demo-publication-source-${release.id}-${positionId}`,
+    readOnly: compare,
+    confirmControl: confirmable
+      ? {
+          label: hasCurrent ? "retainedRepublish" : "publish",
+          disabled: true,
+          onConfirm: () => {},
+        }
+      : undefined,
+  };
 }

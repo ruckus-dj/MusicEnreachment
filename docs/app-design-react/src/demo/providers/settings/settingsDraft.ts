@@ -6,7 +6,7 @@ import {
   backgroundLoadQueueIDs,
 } from "../../../ui/features/settings/backgroundLoadSettings";
 
-export const settingsDraftStorageKey = "melotrove.settings-text-draft.v1";
+const settingsDraftStorageKey = "melotrove.settings-text-draft.v1";
 const discardedDraftMarker = JSON.stringify({ version: 1, discarded: true });
 let memoryDraft: SettingsDraftSnapshot | null | undefined;
 
@@ -15,11 +15,6 @@ function cloneSnapshot(snapshot: SettingsDraftSnapshot): SettingsDraftSnapshot {
     value: { ...snapshot.value },
     baseline: { ...snapshot.baseline },
   };
-}
-
-/** Reset the route-independent fallback; intended for isolated tests. */
-export function resetSettingsDraftMemory() {
-  memoryDraft = undefined;
 }
 
 export function getSettingsDraftStorage(): Storage | undefined {
@@ -49,7 +44,7 @@ export type SettingsTextDraft = {
   backgroundSelfHostedConcurrency: string;
 };
 
-export type SettingsDraftSnapshot = {
+type SettingsDraftSnapshot = {
   value: SettingsTextDraft;
   baseline: SettingsTextDraft;
 };
@@ -95,7 +90,7 @@ const settingsTextDraftFields: SettingsDraftField[] = [
   ...backgroundLoadTextFields,
 ] as SettingsDraftField[];
 
-export const defaultBackgroundLoadTextDraft = {
+const defaultBackgroundLoadTextDraft = {
   backgroundQueueSourceScan: "4",
   backgroundQueueMatchingLocal: "4",
   backgroundQueuePublicationPreparation: "4",

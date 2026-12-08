@@ -1,4 +1,4 @@
-import { type ReactNode, useRef } from "react";
+import { useRef, useState } from "react";
 import { Button, TabPanel, Tabs } from "react-aria-components";
 import { ActiveFilterTags } from "../../components/ActiveFilterTags";
 import { catalogueStyles } from "./catalogueStyles";
@@ -132,7 +132,7 @@ export type LibraryCatalogPageState =
       };
     };
 
-export interface LibraryCatalogPageViewProps {
+interface LibraryCatalogPageViewProps {
   locale: "en" | "ru";
   view: LibraryView;
   /** Omit when the host does not provide a summary; null shows the fallback. */
@@ -163,12 +163,6 @@ export interface LibraryCatalogPageViewProps {
   hasPrevious: boolean;
   hasNext: boolean;
   onPageChange: (page: number) => void;
-  /** Host-owned selection dock placement. */
-  selectionDock?: ReactNode;
-  /** Host-owned selection preview placement. */
-  selectionPreview?: ReactNode;
-  /** Reserve the bottom dock space only when a host has an active selection. */
-  dockSpace?: boolean;
 }
 
 export function LibraryCatalogPageView({
@@ -195,12 +189,10 @@ export function LibraryCatalogPageView({
   hasPrevious,
   hasNext,
   onPageChange,
-  selectionDock,
-  selectionPreview,
-  dockSpace = false,
 }: LibraryCatalogPageViewProps) {
   const text = copy[locale];
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const [expandedAlbumId, setExpandedAlbumId] = useState<string | null>(null);
   const activeFilterTags = libraryActiveFilterTags(
     locale,
     search,
@@ -209,7 +201,7 @@ export function LibraryCatalogPageView({
   );
   return (
     <section
-      className={`${catalogueStyles.shell}${dockSpace ? ` ${catalogueStyles.dockScreen}` : ""}${className ? ` ${className}` : ""}`}
+      className={`${catalogueStyles.shell}${className ? ` ${className}` : ""}`}
       aria-labelledby="catalog-title"
     >
       <header className={catalogueStyles.pageHeader}>
@@ -243,7 +235,10 @@ export function LibraryCatalogPageView({
         <Tabs
           className="min-w-0"
           selectedKey={view}
-          onSelectionChange={(key) => onViewChange(key as LibraryView)}
+          onSelectionChange={(key) => {
+            setExpandedAlbumId(null);
+            onViewChange(key as LibraryView);
+          }}
         >
           <LibraryCatalogTabList locale={locale} />
           <TabPanel
@@ -341,7 +336,17 @@ export function LibraryCatalogPageView({
                   }
                   aria-label={libraryViewLabel(locale, view)}
                 >
-                  <LibraryCatalogResultView locale={locale} results={results} />
+                  <LibraryCatalogResultView
+                    locale={locale}
+                    results={results}
+                    albumExpansion={{
+                      expandedId: expandedAlbumId,
+                      onToggleExpanded: (id) =>
+                        setExpandedAlbumId((current) =>
+                          current === id ? null : id,
+                        ),
+                    }}
+                  />
                 </section>
                 <LibraryPaginationView
                   locale={locale}
@@ -357,9 +362,6 @@ export function LibraryCatalogPageView({
           </TabPanel>
         </Tabs>
       </div>
-
-      {selectionDock}
-      {selectionPreview}
     </section>
   );
 }

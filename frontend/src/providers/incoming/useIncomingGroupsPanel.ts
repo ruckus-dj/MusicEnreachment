@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   confirmIncomingGroups,
   getGetIncomingGroupMatchingQueryKey,
@@ -12,30 +12,16 @@ import type {
   IncomingGroupingEditBody,
   IncomingGroupsBody,
 } from "../../api/generated/client.schemas";
-import { useI18n } from "../../app/i18n/host";
-import { focusView } from "../../ui/components/useViewFocus";
-import type { IncomingGroupViewRow } from "../../ui/features/incoming/IncomingGroupsOverviewView";
-import { incomingGroupsEmpty } from "../../ui/features/incoming/IncomingGroupsPanel";
-import type { IncomingScreenViewProps } from "../../ui/features/incoming/IncomingScreenView";
-import {
-  incomingGroupMatchingHref,
-  incomingGroupsListHref,
-  parseIncomingGroupsRoute,
-} from "../../ui/features/incoming/incomingGroupsRoute";
-import { incomingMessage } from "../../ui/features/incoming/incomingOverviewMessages";
-import {
-  incomingMessages,
-  incomingOverviewCopy as overviewCopy,
-} from "../../ui/features/incoming/incomingReviewMessages";
-import { compareSourceFiles } from "../../ui/features/matching/sourceFileOrder";
+import type {
+  IncomingGroupName,
+  IncomingListGroup,
+  IncomingListModel,
+  IncomingRegrouped,
+} from "../../ui/features/incoming/IncomingListModel";
 import {
   incomingSourceFileName,
   readIncomingSourceTrackOrder,
 } from "./apiMatchingSources";
-import {
-  type IncomingGroupName,
-  incomingGroupNameText,
-} from "./incomingGroupNames";
 import { incomingGroupCountQueryKey } from "./incomingGroupsQueryKeys";
 import { incomingOverviewOrder } from "./incomingOverviewOrder";
 
@@ -44,7 +30,6 @@ function tag(file: IncomingFileResponse | undefined, ...keys: string[]) {
     const value = file?.tags?.[key]?.filter(Boolean).join(" · ");
     if (value) return value;
   }
-  return "";
 }
 
 function displayTag(file: IncomingFileResponse | undefined, ...keys: string[]) {
@@ -54,7 +39,6 @@ function displayTag(file: IncomingFileResponse | undefined, ...keys: string[]) {
       .join(" · ");
     if (value) return value;
   }
-  return "";
 }
 
 function groupContaining(
@@ -68,35 +52,20 @@ function groupContaining(
 }
 
 /**
- * Incoming groups model and regrouping workflow, without markup.
- *
- * The hook is called unconditionally even when no snapshot is loaded or the
- * list view is hidden behind matching. It returns the overview table props
- * once a snapshot exists; preview, confirmation, cache reconciliation and
- * focus restoration remain in this module.
+ * Project an API snapshot and keep the preview/confirm/cache workflow mounted
+ * even while matching hides the list. The UI consumes accepted group identities.
  */
 export function useIncomingGroupsPanel({
   snapshot,
   groupNames,
-  expandedGroupIds = [],
 }: {
   snapshot?: IncomingGroupsBody;
   groupNames: ReadonlyMap<string, IncomingGroupName>;
-  expandedGroupIds?: readonly string[];
-}): IncomingScreenViewProps["panel"] {
-  const { locale } = useI18n();
-  const copy = incomingMessages[locale];
-  const ui = overviewCopy[locale];
+}): IncomingListModel["groups"] {
   const queryClient = useQueryClient();
   const busy = useRef(false);
-  const groupDisclosureRefs = useRef(new Map<string, HTMLButtonElement>());
-  const pendingGroupFocus = useRef<{
-    groupId: string;
-    preventScroll: boolean;
-  } | null>(null);
-  const [feedback, setFeedback] = useState<
-    "moving" | "moved" | "split" | "stale" | "failed"
-  >();
+  const [feedback, setFeedback] =
+    useState<NonNullable<IncomingListModel["groups"]>["regrouping"]>();
   const files = useMemo(
     () =>
       new Map((snapshot?.files ?? []).map((file) => [file.variant_id, file])),
@@ -106,53 +75,7 @@ export function useIncomingGroupsPanel({
     () => incomingOverviewOrder(snapshot?.groups ?? [], files),
     [snapshot?.groups, files],
   );
-  const labels = useMemo(() => {
-    const base = new Map(
-      groups.map(
-        (group) =>
-          [
-            group.id,
-            incomingGroupNameText(groupNames.get(group.id), locale),
-          ] as const,
-      ),
-    );
-    const counts = new Map<string, number>();
-    for (const text of base.values())
-      counts.set(text, (counts.get(text) ?? 0) + 1);
-    const ordinals = new Map<string, number>();
-    return new Map(
-      [...base].map(([id, text]) => {
-        if ((counts.get(text) ?? 0) < 2) return [id, text] as const;
-        const number = (ordinals.get(text) ?? 0) + 1;
-        ordinals.set(text, number);
-        return [id, ui.repeatedGroupName(text, number)] as const;
-      }),
-    );
-  }, [groups, groupNames, locale, ui]);
-  const label = (id: string) => labels.get(id) ?? "";
-  const collator = useMemo(
-    () => new Intl.Collator(locale, { numeric: true, sensitivity: "base" }),
-    [locale],
-  );
-  function toggle(id: string) {
-    window.location.hash = incomingGroupsListHref(
-      expandedGroupIds.includes(id)
-        ? expandedGroupIds.filter((openId) => openId !== id)
-        : [...expandedGroupIds, id],
-    );
-  }
-
-  useEffect(() => {
-    const pending = pendingGroupFocus.current;
-    if (!pending) return;
-    // Wait for the confirmed snapshot that actually renders the target row.
-    if (!snapshot?.groups?.some((group) => group.id === pending.groupId))
-      return;
-    pendingGroupFocus.current = null;
-    focusView(groupDisclosureRefs.current.get(pending.groupId), {
-      preventScroll: pending.preventScroll,
-    });
-  }, [snapshot]);
+  const key = getGetIncomingGroupsQueryKey();
 
   async function previewAndConfirm(actions: IncomingGroupingActionInput[]) {
     if (!snapshot) return { status: "failed" as const };
@@ -161,7 +84,6 @@ export function useIncomingGroupsPanel({
       base_revision: snapshot.revision,
       actions,
     } satisfies IncomingGroupingEditBody;
-    const key = getGetIncomingGroupsQueryKey();
     const preview = await previewIncomingGroups(request);
     if (preview.status !== 200 || !preview.data.draft_revision) {
       await queryClient.invalidateQueries({ queryKey: key });
@@ -184,53 +106,78 @@ export function useIncomingGroupsPanel({
     return { status: "ok" as const, snapshot: confirmed.data };
   }
 
-  async function applyConfirmed(
-    next: IncomingGroupsBody,
-    outcome: "moved" | "split",
-    afterConfirm: (
-      accepted: IncomingGroupsBody,
-    ) => ReadonlyMap<string, string | undefined>,
-  ) {
-    const key = getGetIncomingGroupsQueryKey();
-    await queryClient.cancelQueries({ queryKey: key, exact: true });
-    const cached = queryClient.getQueryData<IncomingGroupsBody>(key);
-    const accepted = cached && cached.epoch > next.epoch ? cached : next;
-    const remapped = afterConfirm(accepted);
-    if (accepted !== cached) queryClient.setQueryData(key, accepted);
-    const route = parseIncomingGroupsRoute(window.location.hash);
-    if (route?.view === "list") {
-      const ids = new Set(
-        route.expandedGroupIds.flatMap((id) => {
-          const replacement = remapped.has(id) ? remapped.get(id) : id;
-          return replacement ? [replacement] : [];
-        }),
-      );
-      const href = incomingGroupsListHref([...ids]);
-      if (href !== window.location.hash) window.location.replace(href);
-    }
-    const matchingIds = [...remapped].flatMap(([prior, current]) =>
-      current ? [prior, current] : [prior],
-    );
-    setFeedback(outcome);
-    await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: incomingGroupCountQueryKey(),
-        exact: true,
-      }),
-      ...[...new Set(matchingIds)].map((id) =>
-        queryClient.invalidateQueries({
-          queryKey: getGetIncomingGroupMatchingQueryKey(id),
-        }),
-      ),
-    ]);
+  async function refreshAfterFailure() {
+    setFeedback("failed");
+    await queryClient.invalidateQueries({ queryKey: key });
   }
 
-  async function move(
+  async function regroup(
+    actions: IncomingGroupingActionInput[],
+    outcome: "moved" | "split",
     from: string,
     member: string,
-    target: string,
-    focus: boolean,
-  ) {
+    remainingMembers: readonly string[],
+    target?: string,
+  ): Promise<IncomingRegrouped | undefined> {
+    busy.current = true;
+    setFeedback("moving");
+    let invalidations: Promise<unknown> | undefined;
+    try {
+      const result = await previewAndConfirm(actions);
+      if (result.status !== "ok") {
+        setFeedback(result.status);
+        return;
+      }
+      await queryClient.cancelQueries({ queryKey: key, exact: true });
+      const cached = queryClient.getQueryData<IncomingGroupsBody>(key);
+      const accepted =
+        cached && cached.epoch > result.snapshot.epoch
+          ? cached
+          : result.snapshot;
+      // Confirm can re-key groups. Use ready members to resolve the new IDs;
+      // unready files can retain the previous group's hidden identity.
+      const destination = groupContaining(accepted, [member]);
+      const remaining = groupContaining(accepted, remainingMembers);
+      const remappedGroupIds = new Map([[from, remaining?.id]]);
+      if (target !== undefined) remappedGroupIds.set(target, destination?.id);
+      if (accepted !== cached) queryClient.setQueryData(key, accepted);
+      const matchingIds = [...remappedGroupIds].flatMap(([prior, current]) =>
+        current ? [prior, current] : [prior],
+      );
+      setFeedback(outcome);
+      invalidations = Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: incomingGroupCountQueryKey(),
+          exact: true,
+        }),
+        ...[...new Set(matchingIds)].map((id) =>
+          queryClient.invalidateQueries({
+            queryKey: getGetIncomingGroupMatchingQueryKey(id),
+          }),
+        ),
+      ]);
+      return {
+        sourceGroupId: remaining?.id,
+        destinationGroupId:
+          accepted === result.snapshot ? destination?.id : undefined,
+        remappedGroupIds,
+      };
+    } catch {
+      await refreshAfterFailure();
+    } finally {
+      // Give UI the accepted result promptly, without changing how long
+      // invalidation keeps the next edit from starting.
+      if (invalidations) {
+        void invalidations.catch(refreshAfterFailure).finally(() => {
+          busy.current = false;
+        });
+      } else {
+        busy.current = false;
+      }
+    }
+  }
+
+  function move(from: string, member: string, target: string) {
     if (busy.current || from === target) return;
     const source = groups.find((group) => group.id === from);
     if (
@@ -238,56 +185,17 @@ export function useIncomingGroupsPanel({
       !groups.some((group) => group.id === target)
     )
       return;
-    /*
-     * The menu closes before the confirm response arrives, so keyboard focus
-     * must be captured now. Drag and drop never moves focus on its own.
-     */
-    const preventScroll = !(
-      document.activeElement?.matches(":focus-visible") ?? false
+    return regroup(
+      [{ kind: "move", member_ids: [member], target_group_id: target }],
+      "moved",
+      from,
+      member,
+      source.members.filter((id) => id !== member),
+      target,
     );
-    busy.current = true;
-    setFeedback("moving");
-    try {
-      const result = await previewAndConfirm([
-        { kind: "move", member_ids: [member], target_group_id: target },
-      ]);
-      if (result.status !== "ok") {
-        setFeedback(result.status);
-        return;
-      }
-      /*
-       * Manual regrouping can re-key the destination, so it is resolved by the
-       * confirmed member rather than the pre-confirmation target ID. Unready
-       * files keep the previous group's hidden identity, so the remainder is
-       * looked up through ready members only.
-       */
-      await applyConfirmed(result.snapshot, "moved", (accepted) => {
-        const movedGroup = groupContaining(accepted, [member]);
-        const remainingGroup = groupContaining(
-          accepted,
-          (source.members ?? []).filter((id) => id !== member),
-        );
-        const destination = remainingGroup ?? movedGroup;
-        pendingGroupFocus.current =
-          focus && destination && accepted === result.snapshot
-            ? { groupId: destination.id, preventScroll }
-            : null;
-        return new Map([
-          [from, remainingGroup?.id],
-          [target, movedGroup?.id],
-        ]);
-      });
-    } catch {
-      setFeedback("failed");
-      await queryClient.invalidateQueries({
-        queryKey: getGetIncomingGroupsQueryKey(),
-      });
-    } finally {
-      busy.current = false;
-    }
   }
 
-  async function split(from: string, member: string) {
+  function split(from: string, member: string) {
     if (busy.current) return;
     const source = groups.find((group) => group.id === from);
     const ready = source?.members ?? [];
@@ -299,142 +207,56 @@ export function useIncomingGroupsPanel({
       ready.length < 2
     )
       return;
-    const preventScroll = !(
-      document.activeElement?.matches(":focus-visible") ?? false
+    return regroup(
+      [{ kind: "split", group_id: from, member_ids: [member] }],
+      "split",
+      from,
+      member,
+      ready.filter((id) => id !== member),
     );
-    busy.current = true;
-    setFeedback("moving");
-    try {
-      const result = await previewAndConfirm([
-        { kind: "split", group_id: from, member_ids: [member] },
-      ]);
-      if (result.status !== "ok") {
-        setFeedback(result.status);
-        return;
-      }
-      await applyConfirmed(result.snapshot, "split", (accepted) => {
-        const remainingGroup = groupContaining(
-          accepted,
-          ready.filter((id) => id !== member),
-        );
-        pendingGroupFocus.current =
-          remainingGroup && accepted === result.snapshot
-            ? { groupId: remainingGroup.id, preventScroll }
-            : null;
-        return new Map([[from, remainingGroup?.id]]);
-      });
-    } catch {
-      setFeedback("failed");
-      await queryClient.invalidateQueries({
-        queryKey: getGetIncomingGroupsQueryKey(),
-      });
-    } finally {
-      busy.current = false;
-    }
   }
 
-  const rows = groups.map((group): IncomingGroupViewRow => {
-    const opened = expandedGroupIds.includes(group.id);
-    const groupName = label(group.id);
-    const unready = new Set(group.unready_members ?? []);
-    const members = new Set([...(group.members ?? []), ...unready]);
-    const readyCount = members.size - unready.size;
-    /*
-     * Sort only this visual copy: the member set, stable row keys, move
-     * targets and the drag payload keep the server's original composition
-     * and ordering of actions unchanged.
-     */
-    const orderedMembers = opened
-      ? [...members]
-          .map((id) => {
+  const rows = useMemo(
+    () =>
+      groups.map((group): IncomingListGroup => {
+        const unready = new Set(group.unready_members ?? []);
+        const members = new Set([...(group.members ?? []), ...unready]);
+        const readyCount = members.size - unready.size;
+        const paths = new Set(
+          [...members].flatMap((id) =>
+            (files.get(id)?.locations ?? []).map(
+              (location) => `${location.root_id}:${location.relative_path}`,
+            ),
+          ),
+        );
+        return {
+          id: group.id,
+          name: groupNames.get(group.id) ?? {},
+          grouping: group.manual ? "manual" : "automatic",
+          members: members.size,
+          paths: paths.size,
+          ready: readyCount,
+          files: Array.from(members, (id) => {
             const file = files.get(id);
+            const path = file?.locations?.[0]?.relative_path;
             return {
               id,
+              name: incomingSourceFileName(path) ?? "",
               ...readIncomingSourceTrackOrder(file?.tags),
-              name:
-                incomingSourceFileName(file?.locations?.[0]?.relative_path) ??
-                "",
+              trackTag: tag(file, "TRACKNUMBER", "TRACK"),
+              title: displayTag(file, "TITLE"),
+              path,
+              artist: displayTag(file, "ARTIST", "ALBUMARTIST"),
+              album: displayTag(file, "ALBUM"),
+              canMove: !unready.has(id),
+              canCreateGroup: !unready.has(id) && readyCount > 1,
             };
-          })
-          .sort((left, right) =>
-            compareSourceFiles(left, right, "track", collator),
-          )
-      : [];
-    const paths = new Set(
-      [...members].flatMap((id) =>
-        (files.get(id)?.locations ?? []).map(
-          (location) => `${location.root_id}:${location.relative_path}`,
-        ),
-      ),
-    );
-    const destinations =
-      opened && groups.length > 1
-        ? groups
-            .filter((other) => other.id !== group.id)
-            .map((other) => ({
-              id: other.id,
-              name: label(other.id),
-              paths: folderPaths.get(other.id) ?? [],
-            }))
-        : [];
-    return {
-      id: group.id,
-      name: groupName,
-      secondary: group.manual ? copy.manualGrouping : copy.automaticGrouping,
-      members: members.size,
-      paths: paths.size,
-      ready: readyCount,
-      matchingHref: incomingGroupMatchingHref(group.id),
-      opened,
-      files: orderedMembers.map(({ id, trackNumber }) => {
-        const file = files.get(id);
-        return {
-          id,
-          trackNumber:
-            trackNumber ?? (tag(file, "TRACKNUMBER", "TRACK") || undefined),
-          title: displayTag(file, "TITLE") || ui.noTitle,
-          path: file?.locations?.[0]?.relative_path,
-          artist: displayTag(file, "ARTIST", "ALBUMARTIST") || copy.noValue,
-          album: displayTag(file, "ALBUM") || copy.noValue,
-          canMove: !unready.has(id) && groups.length > 1,
-          canCreateGroup: !unready.has(id) && readyCount > 1,
+          }),
+          folderPaths: folderPaths.get(group.id) ?? [],
         };
       }),
-      destinations,
-    };
-  });
-
+    [files, folderPaths, groups, groupNames],
+  );
   if (!snapshot) return undefined;
-
-  return {
-    labels: {
-      caption: copy.overviewCaption,
-      group: copy.group,
-      filesPaths: copy.uniqueFilesPaths,
-      ready: copy.readyTotal,
-      status: copy.evaluationState,
-      number: ui.number,
-      title: ui.title,
-      artist: ui.artist,
-      album: ui.album,
-      actions: ui.actions,
-      noTitle: ui.noTitle,
-      noValue: copy.noValue,
-      empty: incomingGroupsEmpty(locale),
-      expand: ui.expand,
-      openGroup: (name) => incomingMessage(locale, "openGroup", { name }),
-      openGroupAction: incomingMessage(locale, "openGroupAction"),
-    },
-    rows,
-    onToggle: toggle,
-    onMove: (groupId, memberId, targetGroupId, focus) =>
-      void move(groupId, memberId, targetGroupId, focus),
-    onSplit: (groupId, memberId) => void split(groupId, memberId),
-    disclosureRef: (groupId, node) => {
-      if (node) groupDisclosureRefs.current.set(groupId, node);
-      else groupDisclosureRefs.current.delete(groupId);
-    },
-    disabled: feedback === "moving",
-    status: feedback ? ui[feedback] : "",
-  };
+  return { rows, move, split, regrouping: feedback };
 }

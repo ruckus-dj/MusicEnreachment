@@ -7,36 +7,47 @@ import { AppSearchField } from "../../components/AppSearchField";
 import { AppToolbar } from "../../components/AppToolbar";
 import { PageHeader } from "../../components/PageHeader";
 import { ui } from "../../components/uiStyles";
+import type { Locale } from "../../i18n/types";
+import { formatLocalDuration } from "../local-release/localReleaseFormModel";
+import { type LocalCatalogType, localCatalogTypes } from "./localCatalogRoute";
 import { OwnCatalogPagination } from "./OwnCatalogPagination";
+import {
+  type OwnCatalogMessage,
+  ownCatalogMessage,
+} from "./ownCatalogMessages";
 
-export type OwnCatalogListCopy = {
-  title: string;
-  description: string;
-  tabListLabel: string;
-  filterLabel: string;
-  filterPlaceholder: string;
-  createLabel: string;
-  emptyLabel: string;
-  loading: string;
-  retry: string;
-  noMatches: string;
-  clearFilter: string;
-};
-
-export type OwnCatalogListTab = {
-  id: string;
-  label: string;
-  count: number;
-};
+type OwnCatalogRowDetail =
+  | {
+      kind: "artists";
+      genres?: readonly string[];
+      sortName?: string | null;
+      linkedReleaseCount?: number;
+    }
+  | {
+      kind: "recordings";
+      artistCredit?: string;
+      durationMs?: string | number | null;
+      genres?: readonly string[];
+    }
+  | {
+      kind: "releases";
+      artistCredit?: string;
+      trackCount?: number;
+      disambiguation?: string | null;
+      releaseDate?: string | null;
+      country?: string | null;
+      format?: string | null;
+      label?: string | null;
+      catalogNumber?: string | null;
+    };
 
 /**
- * Data-only row. The provider owns the record behind `id` and supplies the
- * action, so the shared list never receives a domain-specific value.
+ * Display data and the route controller's action for the row behind `id`.
  */
 export type OwnCatalogListRow = {
   id: string;
   title: string;
-  detail: string;
+  detail: OwnCatalogRowDetail;
   onOpen: () => void;
 };
 
@@ -46,11 +57,10 @@ export type OwnCatalogListPage = {
 };
 
 export type OwnCatalogListProps = {
-  locale: "ru" | "en";
-  copy: OwnCatalogListCopy;
-  tabs: readonly OwnCatalogListTab[];
-  selectedTab: string;
-  onTabChange: (key: string) => void;
+  locale: Locale;
+  counts: Readonly<Partial<Record<LocalCatalogType, number>>>;
+  selectedTab: LocalCatalogType;
+  onTabChange: (key: LocalCatalogType) => void;
   filter: string;
   hasFilter: boolean;
   onFilterChange: (value: string) => void;
@@ -59,7 +69,7 @@ export type OwnCatalogListProps = {
   createDisabled?: boolean;
   loading?: boolean;
   loaded?: boolean;
-  error?: string | null;
+  failure?: { message?: string };
   page?: OwnCatalogListPage;
   pageNumber: number;
   pageCount: number;
@@ -71,10 +81,61 @@ export type OwnCatalogListProps = {
 const tabClass =
   "flex h-8 cursor-pointer items-center gap-2 rounded-md px-3 text-sm font-medium text-[var(--muted)] transition-colors data-[selected]:bg-[var(--surface)] data-[selected]:text-[var(--ink)] data-[selected]:shadow-[0_1px_2px_rgb(0_0_0/0.08)] data-[hovered]:not-data-[selected]:text-[var(--ink)] data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--accent)] data-[focus-visible]:outline-offset-2";
 
+const createMessage = {
+  releases: "createRelease",
+  recordings: "createRecording",
+  artists: "createArtist",
+} as const;
+
+const emptyMessage = {
+  releases: "emptyReleases",
+  recordings: "emptyRecordings",
+  artists: "emptyArtists",
+} as const;
+
+function rowDescription(locale: Locale, detail: OwnCatalogRowDetail) {
+  const artistCredit =
+    detail.kind !== "artists" && detail.artistCredit
+      ? ownCatalogMessage(locale, "artistCredit", {
+          artists: detail.artistCredit,
+        })
+      : undefined;
+  const parts =
+    detail.kind === "artists"
+      ? [
+          detail.genres?.join(", "),
+          detail.sortName,
+          detail.linkedReleaseCount == null
+            ? undefined
+            : ownCatalogMessage(locale, "linkedReleases", {
+                count: detail.linkedReleaseCount,
+              }),
+        ]
+      : detail.kind === "recordings"
+        ? [
+            artistCredit,
+            formatLocalDuration(detail.durationMs),
+            detail.genres?.join(", "),
+          ]
+        : [
+            artistCredit,
+            detail.trackCount == null
+              ? undefined
+              : ownCatalogMessage(locale, "trackCount", {
+                  count: detail.trackCount,
+                }),
+            detail.disambiguation,
+            detail.releaseDate,
+            detail.country,
+            detail.format,
+            [detail.label, detail.catalogNumber].filter(Boolean).join(" / "),
+          ];
+  return parts.filter(Boolean).join(" · ");
+}
+
 export function OwnCatalogList({
   locale,
-  copy,
-  tabs,
+  counts,
   selectedTab,
   onTabChange,
   filter,
@@ -85,7 +146,7 @@ export function OwnCatalogList({
   createDisabled,
   loading,
   loaded,
-  error,
+  failure,
   page,
   pageNumber,
   pageCount,
@@ -95,41 +156,49 @@ export function OwnCatalogList({
 }: OwnCatalogListProps) {
   const listRows = page?.rows ?? [];
   const filterInputRef = useRef<HTMLInputElement>(null);
+  const m = (key: OwnCatalogMessage) => ownCatalogMessage(locale, key);
   return (
     <section className="mx-auto w-full min-w-0 max-w-[1100px]">
-      <PageHeader title={copy.title} subtitle={copy.description} />
+      <PageHeader title={m("title")} subtitle={m("description")} />
       <Tabs
         selectedKey={selectedTab}
-        onSelectionChange={(key) => onTabChange(String(key))}
+        onSelectionChange={(key) => {
+          const type = localCatalogTypes.find((type) => type === key);
+          if (type) onTabChange(type);
+        }}
         className="grid min-w-0 gap-4"
       >
         <TabList
-          aria-label={copy.tabListLabel}
+          aria-label={m("tabListLabel")}
           className="inline-flex w-fit flex-wrap gap-1 rounded-lg bg-[var(--raised)] p-1"
         >
-          {tabs.map((tab) => (
-            <Tab
-              key={tab.id}
-              id={tab.id}
-              aria-label={`${tab.label}: ${tab.count}`}
-              className={tabClass}
-            >
-              <span>{tab.label}</span>
-              <span
-                aria-hidden="true"
-                className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--surface)] px-1.5 text-xs leading-none font-medium text-[var(--muted)] tabular-nums ring-1 ring-[var(--line)]"
+          {localCatalogTypes.map((type) => {
+            const count = counts[type] ?? 0;
+            const label = m(type);
+            return (
+              <Tab
+                key={type}
+                id={type}
+                aria-label={`${label}: ${count}`}
+                className={tabClass}
               >
-                {tab.count}
-              </span>
-            </Tab>
-          ))}
+                <span>{label}</span>
+                <span
+                  aria-hidden="true"
+                  className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--surface)] px-1.5 text-xs leading-none font-medium text-[var(--muted)] tabular-nums ring-1 ring-[var(--line)]"
+                >
+                  {count}
+                </span>
+              </Tab>
+            );
+          })}
         </TabList>
         <TabPanel id={selectedTab} className="min-w-0">
           <div className="grid gap-5">
-            <AppToolbar label={copy.title}>
+            <AppToolbar label={m("title")}>
               <AppSearchField
-                aria-label={copy.filterLabel}
-                placeholder={copy.filterPlaceholder}
+                aria-label={m("filterLabel")}
+                placeholder={m("filterPlaceholder")}
                 value={filter}
                 onChange={onFilterChange}
                 inputRef={filterInputRef}
@@ -141,7 +210,7 @@ export function OwnCatalogList({
                 onPress={onCreate}
               >
                 <AppIcon name="plus" />
-                {copy.createLabel}
+                {m(createMessage[selectedTab])}
               </AppButton>
             </AppToolbar>
             <ActiveFilterTags
@@ -151,7 +220,7 @@ export function OwnCatalogList({
                   ? [
                       {
                         id: "query",
-                        label: `${copy.filterLabel}: ${filter}`,
+                        label: `${m("filterLabel")}: ${filter}`,
                       },
                     ]
                   : []
@@ -162,34 +231,34 @@ export function OwnCatalogList({
             />
             {loading ? (
               <p className="m-0 text-sm text-[var(--muted)]" role="status">
-                {copy.loading}
+                {m("loading")}
               </p>
             ) : null}
-            {error ? (
+            {failure ? (
               <div className="grid justify-items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5">
                 <p className={ui.fieldError} role="alert">
-                  {error}
+                  {failure.message || m("loadError")}
                 </p>
-                <AppButton onPress={onRetry}>{copy.retry}</AppButton>
+                <AppButton onPress={onRetry}>{m("retry")}</AppButton>
               </div>
             ) : null}
-            {!error && page && loaded && page.total === 0 ? (
+            {!failure && page && loaded && page.total === 0 ? (
               hasFilter ? (
                 <div className="grid justify-items-start gap-3 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-6">
                   <p className="m-0 text-sm text-[var(--muted)]">
-                    {copy.noMatches}
+                    {m("noMatches")}
                   </p>
                   <AppButton onPress={onClearFilter}>
-                    {copy.clearFilter}
+                    {m("clearFilter")}
                   </AppButton>
                 </div>
               ) : (
                 <p className="m-0 rounded-xl border border-[var(--line)] bg-[var(--surface)] p-6 text-sm text-[var(--muted)]">
-                  {copy.emptyLabel}
+                  {m(emptyMessage[selectedTab])}
                 </p>
               )
             ) : null}
-            {!error && page && listRows.length > 0 ? (
+            {!failure && page && listRows.length > 0 ? (
               <ul
                 className={`${ui.tableFrame} m-0 list-none divide-y divide-[var(--line)] p-0`}
               >
@@ -205,7 +274,7 @@ export function OwnCatalogList({
                           {row.title || "—"}
                         </strong>
                         <small className="mt-0.5 block text-xs text-[var(--muted)] wrap-anywhere">
-                          {row.detail}
+                          {rowDescription(locale, row.detail)}
                         </small>
                       </span>
                       <AppIcon

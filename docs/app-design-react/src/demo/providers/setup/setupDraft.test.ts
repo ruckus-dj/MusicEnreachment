@@ -5,10 +5,11 @@ import {
   mergeSetupDraft,
   readSetupDraft,
   restoreSetupSettings,
-  setupDraftStorageKey,
   setupSettingsDraft,
   writeSetupDraft,
 } from "./setupDraft";
+
+const setupDraftStorageKey = "melotrove.setup-draft.v1";
 
 beforeEach(() => window.sessionStorage.clear());
 

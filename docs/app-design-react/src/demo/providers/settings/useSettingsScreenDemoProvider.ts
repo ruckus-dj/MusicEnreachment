@@ -1,5 +1,4 @@
-import { type Key, useEffect, useRef, useState } from "react";
-import { navigateHash } from "../../../ui/app/hashLocation";
+import { useEffect, useRef, useState } from "react";
 import type { BrowseDirectory } from "../../../ui/components/DirectoryPickerView";
 import {
   type BackgroundLoadFieldID,
@@ -11,28 +10,18 @@ import {
   backgroundLoadValues,
 } from "../../../ui/features/settings/backgroundLoadSettings";
 import type {
-  ManagedPackageCardModel,
-  ManagedPackageInstallation,
-} from "../../../ui/features/settings/SettingsManagedPackageCards";
-import type { OutputResetFeedback } from "../../../ui/features/settings/SettingsOutputResetDialog";
-import type {
-  SettingsConflictNoticeView,
-  SettingsNoticeView,
-  SettingsScreenDialogsViewProps,
   SettingsScreenTabsViewProps,
   SettingsScreenViewProps,
 } from "../../../ui/features/settings/SettingsScreenView";
-import {
-  type SettingsTabKey,
-  settingsTabKeys,
-} from "../../../ui/features/settings/SettingsTabs";
-import { settingsMessages } from "../../../ui/features/settings/settingsFormMessages";
-import { settingsMessage } from "../../../ui/features/settings/settingsMessages";
-import {
-  parseSettingsRoute,
-  settingsTabFromHash as readSettingsTab,
-  settingsTabHash,
-} from "../../../ui/features/settings/settingsRoute";
+import type { SettingsFocusField } from "../../../ui/features/settings/settingsFocus";
+import type {
+  SettingsActionResult,
+  SettingsConflictGroup,
+  SettingsDraftConflict,
+  SettingsDraftSaveResult,
+  SettingsNoticeCode,
+  SettingsReview,
+} from "../../../ui/features/settings/settingsInteractions";
 import { useI18n } from "../demoPreferences";
 import { genreCatalog } from "../genres/catalogue";
 import type {
@@ -146,7 +135,7 @@ export interface DemoSettings {
   outputChecked?: boolean;
 }
 
-export const initialDemoBackgroundLoad: BackgroundLoadNumbers = {
+const initialDemoBackgroundLoad: BackgroundLoadNumbers = {
   queue_workers: {
     "source-scan": 4,
     "matching-local": 4,
@@ -192,7 +181,7 @@ export const initialDemoSettings: DemoSettings = {
   publicationAutoCompleteAlbums: false,
 };
 
-export type DemoMusicBrainzCheckResult = { ok: boolean };
+type DemoMusicBrainzCheckResult = { ok: boolean };
 export type DemoMusicBrainzCheck = (
   configuration: MusicBrainzConfiguration,
 ) => DemoMusicBrainzCheckResult | Promise<DemoMusicBrainzCheckResult>;
@@ -256,16 +245,6 @@ type FolderReplacement = {
   draft: string;
 };
 
-type SettingsConflictGroup =
-  | "concurrency"
-  | "matchingThreshold"
-  | "publicationTemplate"
-  | "workDirectory"
-  | "outputDirectory"
-  | "toolsDirectory"
-  | "musicBrainz"
-  | "backgroundLoad";
-
 const conflictGroups: readonly SettingsConflictGroup[] = [
   "concurrency",
   "matchingThreshold",
@@ -295,31 +274,6 @@ const conflictGroupFields: Record<
   ],
   backgroundLoad: backgroundLoadTextFields,
 };
-
-const conflictGroupLabelKeys = {
-  concurrency: "conflictConcurrency",
-  matchingThreshold: "conflictMatchingThreshold",
-  publicationTemplate: "conflictTemplate",
-  workDirectory: "conflictWorkDirectory",
-  outputDirectory: "conflictOutputDirectory",
-  toolsDirectory: "conflictToolsDirectory",
-  musicBrainz: "conflictMusicBrainz",
-  backgroundLoad: "conflictBackgroundLoad",
-} as const satisfies Record<
-  SettingsConflictGroup,
-  keyof (typeof settingsMessages)["en"]
->;
-
-const conflictGroupLabel = (
-  group: SettingsConflictGroup,
-  copy: (typeof settingsMessages)[keyof typeof settingsMessages],
-) => copy[conflictGroupLabelKeys[group]];
-
-const formatMessage = (template: string, values: Record<string, string>) =>
-  template.replace(
-    /\{([^{}]+)\}/g,
-    (match, name: string) => values[name] ?? match,
-  );
 
 const displaySettingValue = (value: string) => `«${value}»`;
 
@@ -387,6 +341,10 @@ function conflictGroupSignature(
   );
 }
 
+type SettingsPackage =
+  SettingsScreenTabsViewProps["tools"]["packages"]["packages"][number];
+const managedToolKinds = ["ffmpeg", "fpcalc"] as const;
+
 type ValueReplacement = {
   group:
     | "concurrency"
@@ -397,30 +355,34 @@ type ValueReplacement = {
   saved: SettingsTextDraft;
   draft: SettingsTextDraft;
   details: { saved: string; draft: string };
-  opener?: Element;
 };
 
-type NoticeKey =
-  | "staleMove"
-  | "staleInstall"
-  | "invalidPath"
-  | "conflicts"
-  | "invalidProvider"
-  | "providerSaved"
-  | "backgroundLoadSaved"
-  | "musicBrainzChecked"
-  | "invalidTemplate"
-  | "staleOutput"
-  | "staleSettings"
-  | "busy"
-  | "pathOverlap";
+type MovePlan = ReturnType<typeof movePreflightDemo> & {
+  sourceDirectory: string;
+  removeOld: boolean;
+};
+
+type SettingsApproval =
+  | { kind: "folder"; replacement: FolderReplacement }
+  | { kind: "value"; replacement: ValueReplacement }
+  | { kind: "outputReset"; path: string; expected: string }
+  | { kind: "install"; preflight: ReturnType<typeof installPreflightDemo> }
+  | { kind: "move"; preflight: MovePlan };
+
+type ReviewRequired = Extract<SettingsActionResult, { kind: "review" }>;
+type StaleConflict = Extract<SettingsActionResult, { kind: "staleConflict" }>;
+type DraftValidation = Extract<SettingsDraftSaveResult, { kind: "invalid" }>;
+
+const invalidField = (field: SettingsFocusField): DraftValidation => ({
+  kind: "invalid",
+  field,
+});
 
 /**
- * Settings demo provider: owns all mutable screen state, draft persistence,
- * conflicts, tool preflights and output-change fences, then hands the pure view
- * render-ready props with callbacks. It renders no JSX.
+ * The demo provider owns draft persistence and command admission. Review
+ * receipts retain their original preflight data, not the dialog's open state.
  */
-export function useSettingsScreenDemoProvider({
+export function useDemoSettingsModel({
   settings,
   onSettings,
   onOutputReset,
@@ -433,7 +395,6 @@ export function useSettingsScreenDemoProvider({
   toolMoves,
 }: SettingsScreenProps): SettingsScreenViewProps {
   const { locale } = useI18n();
-  const copy = settingsMessages[locale];
   /**
    * Unrelated settings saves preserve AcoustID proof. Only a caller that
    * records an AcoustID change may set the tick, and it survives only while a
@@ -455,37 +416,22 @@ export function useSettingsScreenDemoProvider({
     );
   };
   const toolCatalog = useToolCatalogDemoProvider();
-  const [acoustIDApplicationKey, setAcoustIDApplicationKey] = useState("");
   const [authConfigured, setAuthConfigured] = useState(false);
   const [authEnabled, setAuthEnabled] = useState(false);
   const [authUsername, setAuthUsername] = useState("");
   const [authPassword, setAuthPassword] = useState("");
-  const [notice, setNotice] = useState<NoticeKey | "" | "saved">("");
-  const [confirming, setConfirming] = useState<{
-    path: string;
-    expected: string;
-  } | null>(null);
-  const [outputFeedback, setOutputFeedback] = useState<
-    OutputResetFeedback | undefined
-  >();
-  const [movePlan, setMovePlan] = useState<
-    | (ReturnType<typeof movePreflightDemo> & {
-        sourceDirectory: string;
-        removeOld: boolean;
-      })
-    | null
-  >(null);
+  const [notice, setNotice] = useState<SettingsNoticeCode | "">("");
+  const [approvals] = useState(() => new WeakMap<object, SettingsApproval>());
+  const requireReview = (
+    approval: SettingsApproval,
+    describe: (receipt: object) => SettingsReview,
+  ): ReviewRequired => {
+    const receipt = {};
+    approvals.set(receipt, approval);
+    return { kind: "review", review: describe(receipt) };
+  };
   const [removeOld, setRemoveOld] = useState(false);
   const [moveError, setMoveError] = useState<"invalidPath" | "pathOverlap">();
-  const moveAlert = useRef<HTMLParagraphElement>(null);
-  useEffect(() => {
-    if (moveError) requestSettingsFocus(moveAlert.current);
-  }, [moveError]);
-  const moveOpener = useRef<HTMLElement | null>(null);
-  const [installPlan, setInstallPlan] = useState<{
-    preflight: ReturnType<typeof installPreflightDemo>;
-    opener: HTMLElement | null;
-  } | null>(null);
   const [draftState, setDraftState] = useState(() => {
     const baseline = settingsTextBaseline(settings);
     const restored = readSettingsDraft(getSettingsDraftStorage());
@@ -495,12 +441,8 @@ export function useSettingsScreenDemoProvider({
     useState<PendingMusicBrainzCheck>();
   const providerCheckLock = useRef(false);
   const [providerCheckFailed, setProviderCheckFailed] = useState(false);
-  const providerCheckAlert = useRef<HTMLParagraphElement>(null);
   const latestProviderContext = useRef({ settings, draftState, onSettings });
   latestProviderContext.current = { settings, draftState, onSettings };
-  useEffect(() => {
-    if (providerCheckFailed) requestSettingsFocus(providerCheckAlert.current);
-  }, [providerCheckFailed]);
   useEffect(() => {
     if (!pendingMusicBrainzCheck) return;
     let active = true;
@@ -548,49 +490,9 @@ export function useSettingsScreenDemoProvider({
     };
   }, [pendingMusicBrainzCheck]);
   const moveCandidate = draftState.value.toolsPathCandidate;
-  const [folderReplacement, setFolderReplacement] =
-    useState<FolderReplacement>();
-  const [dismissedConflicts, setDismissedConflicts] = useState<
-    Partial<Record<SettingsConflictGroup, string>>
-  >({});
-  const [valueReplacement, setValueReplacement] = useState<ValueReplacement>();
-  const [leavePrompt, setLeavePrompt] = useState(false);
-  const [leaveValidation, setLeaveValidation] =
-    useState<Parameters<typeof settingsMessage>[1]>();
-  const leaveFocusTarget = useRef<
-    Parameters<typeof requestSettingsFocus>[0] | null
-  >(null);
-  useEffect(() => {
-    if (leavePrompt || !leaveFocusTarget.current) return;
-    const target = leaveFocusTarget.current;
-    leaveFocusTarget.current = null;
-    requestSettingsFocus(target);
-  }, [leavePrompt]);
-  const pendingHash = useRef<string | null>(null);
-  const allowNavigation = useRef(false);
-  const previousHash = useRef(
-    typeof window === "undefined" ? "" : window.location.hash,
-  );
-  const [activeTab, setActiveTab] = useState<SettingsTabKey>(() =>
-    typeof window === "undefined"
-      ? "general"
-      : readSettingsTab(window.location.hash),
-  );
   const [lastGenreRefresh, setLastGenreRefresh] = useState<string | null>(null);
-  useEffect(() => {
-    const syncTab = () => setActiveTab(readSettingsTab(window.location.hash));
-    syncTab();
-    window.addEventListener("hashchange", syncTab);
-    return () => window.removeEventListener("hashchange", syncTab);
-  }, []);
-  const selectTab = (key: Key) => {
-    const tab = settingsTabKeys.find((item) => item === key) ?? "general";
-    setActiveTab(tab);
-    const nextHash = settingsTabHash(tab);
-    navigateHash(nextHash);
-  };
   const [fieldErrors, setFieldErrors] = useState<
-    Partial<Record<keyof SettingsTextDraft, string>>
+    Partial<Record<keyof SettingsTextDraft, true>>
   >({});
   const [draftStorageWarning, setDraftStorageWarning] = useState(false);
   const previousDraftDirty = useRef(false);
@@ -631,20 +533,6 @@ export function useSettingsScreenDemoProvider({
   );
   const groupHasConflict = (group: SettingsConflictGroup) =>
     conflictGroupFields[group].some((field) => draftConflicts.includes(field));
-  const conflictSignatureNow = (group: SettingsConflictGroup) =>
-    conflictGroupSignature(group, currentDraftValues);
-  const dismissConflict = (group: SettingsConflictGroup) =>
-    setDismissedConflicts((current) => ({
-      ...current,
-      [group]: conflictSignatureNow(group),
-    }));
-  const clearConflictDismissal = (group: SettingsConflictGroup) =>
-    setDismissedConflicts((current) => {
-      if (!(group in current)) return current;
-      const next = { ...current };
-      delete next[group];
-      return next;
-    });
   const takeSavedGroup = (group: SettingsConflictGroup) => {
     const saved = currentDraftValues;
     const fields = conflictGroupFields[group];
@@ -666,9 +554,7 @@ export function useSettingsScreenDemoProvider({
       for (const field of fields) delete next[field];
       return next;
     });
-    clearConflictDismissal(group);
     if (group === "toolsDirectory") {
-      setMovePlan(null);
       setMoveError(undefined);
       setNotice("");
     }
@@ -678,9 +564,8 @@ export function useSettingsScreenDemoProvider({
     approval?: ValueReplacement,
     options?: {
       details?: ValueReplacement["details"];
-      opener?: Element;
     },
-  ) => {
+  ): ReviewRequired | StaleConflict | undefined => {
     if (approval) {
       if (
         approval.group === group &&
@@ -688,25 +573,27 @@ export function useSettingsScreenDemoProvider({
         conflictGroupValuesEqual(group, currentDraftValues, approval.saved) &&
         conflictGroupValuesEqual(group, draftState.value, approval.draft)
       )
-        return false;
-      clearConflictDismissal(group);
+        return;
       setNotice("staleSettings");
-      return true;
+      return { kind: "staleConflict", group };
     }
-    if (!groupHasConflict(group)) return false;
+    if (!groupHasConflict(group)) return;
     const saved = { ...currentDraftValues };
     const draft = { ...draftState.value };
-    setValueReplacement({
+    const replacement = {
       group,
       saved,
       draft,
-      opener: options?.opener,
       details: options?.details ?? {
         saved: conflictGroupValue(group, saved),
         draft: conflictGroupValue(group, draft),
       },
-    });
-    return true;
+    };
+    return requireReview({ kind: "value", replacement }, (receipt) => ({
+      kind: "conflict",
+      receipt,
+      values: replacement.details,
+    }));
   };
   useEffect(() => {
     const persisted = writeSettingsDraft(
@@ -722,84 +609,12 @@ export function useSettingsScreenDemoProvider({
     const current = settingsTextBaseline(settings);
     setDraftState((draft) => rebaseSettingsDraft(draft, current));
   }, [settings]);
-  useEffect(() => {
-    const beforeUnload = (event: BeforeUnloadEvent) => {
-      if (!draftDirty) return;
-      event.preventDefault();
-      event.returnValue = "";
-    };
-    const hashChanged = () => {
-      const nextHash = window.location.hash;
-      if (allowNavigation.current) {
-        allowNavigation.current = false;
-        previousHash.current = nextHash;
-        return;
-      }
-      if (parseSettingsRoute(nextHash)) {
-        previousHash.current = nextHash;
-        return;
-      }
-      if (!draftDirty || nextHash === previousHash.current) {
-        previousHash.current = nextHash;
-        return;
-      }
-      pendingHash.current = nextHash;
-      window.history.replaceState(
-        window.history.state,
-        "",
-        `${window.location.pathname}${window.location.search}${previousHash.current}`,
-      );
-      setLeaveValidation(undefined);
-      setLeavePrompt(true);
-    };
-    const anchorClicked = (event: MouseEvent) => {
-      if (
-        !draftDirty ||
-        event.defaultPrevented ||
-        event.button !== 0 ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.shiftKey ||
-        event.altKey
-      )
-        return;
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const anchor = target.closest<HTMLAnchorElement>("a[href]");
-      if (!anchor || anchor.target || anchor.hasAttribute("download")) return;
-      const destination = new URL(anchor.href, window.location.href);
-      if (
-        destination.origin !== window.location.origin ||
-        destination.pathname !== window.location.pathname ||
-        destination.search !== window.location.search ||
-        !destination.hash ||
-        destination.hash === window.location.hash ||
-        destination.hash === "#content"
-      )
-        return;
-      event.preventDefault();
-      pendingHash.current = destination.hash;
-      setLeaveValidation(undefined);
-      setLeavePrompt(true);
-    };
-    window.addEventListener("beforeunload", beforeUnload);
-    window.addEventListener("hashchange", hashChanged, true);
-    window.addEventListener("popstate", hashChanged, true);
-    document.addEventListener("click", anchorClicked, true);
-    return () => {
-      window.removeEventListener("beforeunload", beforeUnload);
-      window.removeEventListener("hashchange", hashChanged, true);
-      window.removeEventListener("popstate", hashChanged, true);
-      document.removeEventListener("click", anchorClicked, true);
-    };
-  }, [draftDirty]);
   const validateDraft = (value = draftState.value) => {
-    const errors: Partial<Record<keyof SettingsTextDraft, string>> = {};
-    if (providerDirty && !value.musicBrainzMode)
-      errors.musicBrainzMode = copy.invalidProvider;
-    if (!validConcurrency(value.concurrency)) errors.concurrency = "invalid";
+    const errors: Partial<Record<keyof SettingsTextDraft, true>> = {};
+    if (providerDirty && !value.musicBrainzMode) errors.musicBrainzMode = true;
+    if (!validConcurrency(value.concurrency)) errors.concurrency = true;
     if (matchingThresholdNumber(value.matchingPairThreshold) === undefined)
-      errors.matchingPairThreshold = "invalid";
+      errors.matchingPairThreshold = true;
     const backgroundInvalid = backgroundLoadInvalidFields(
       backgroundLoadValuesFromDraft(value),
     );
@@ -812,7 +627,7 @@ export function useSettingsScreenDemoProvider({
     ];
     for (const fieldID of backgroundFieldIDs)
       if (backgroundInvalid[fieldID])
-        errors[backgroundLoadDraftField(fieldID)] = "invalid";
+        errors[backgroundLoadDraftField(fieldID)] = true;
     if (
       providerDirty &&
       value.musicBrainzMode === "self-hosted" &&
@@ -823,20 +638,20 @@ export function useSettingsScreenDemoProvider({
         delay: value.musicBrainzDelay,
       })
     )
-      errors.musicBrainzURL = copy.invalidProvider;
+      errors.musicBrainzURL = true;
     if (
       providerDirty &&
       value.musicBrainzMode === "self-hosted" &&
       !validProviderDelay(value.musicBrainzDelay)
     )
-      errors.musicBrainzDelay = copy.invalidDelay;
+      errors.musicBrainzDelay = true;
     if (
       providerDirty &&
       (!/^\d+$/.test(value.musicBrainzMetadataInterval) ||
         Number(value.musicBrainzMetadataInterval) < 24 ||
         Number(value.musicBrainzMetadataInterval) > 2562047)
     )
-      errors.musicBrainzMetadataInterval = "invalid";
+      errors.musicBrainzMetadataInterval = true;
     setFieldErrors(errors);
     if (Object.keys(errors).length) {
       const firstBackground = backgroundLoadTextFields.find(
@@ -855,9 +670,6 @@ export function useSettingsScreenDemoProvider({
                 : errors.musicBrainzDelay
                   ? "musicBrainzDelay"
                   : "musicBrainzMetadataInterval";
-      const target = first as Parameters<typeof requestSettingsFocus>[0];
-      if (leavePrompt && firstBackground) leaveFocusTarget.current = target;
-      else requestSettingsFocus(target);
       const leaveMessages = {
         concurrency: "concurrencyMustBePositive",
         matchingThreshold: "matchingThresholdMustBeInRange",
@@ -866,20 +678,22 @@ export function useSettingsScreenDemoProvider({
         musicBrainzDelay: "invalidMusicBrainzDelay",
         musicBrainzMetadataInterval: "saveLeaveInvalid",
       } as const;
-      setLeaveValidation(
-        firstBackground
+      return {
+        ...invalidField(first as SettingsFocusField),
+        reason: firstBackground
           ? "backgroundLoadMustBeInRange"
           : leaveMessages[first as keyof typeof leaveMessages],
-      );
+      } satisfies DraftValidation;
     }
-    return Object.keys(errors).length === 0;
+    return undefined;
   };
-  const commitDraft = () => {
-    if (!draftDirty) return true;
-    if (draftConflicts.length) return false;
+  const commitDraft = (): SettingsDraftSaveResult => {
+    if (!draftDirty) return { kind: "saved" };
+    if (draftConflicts.length) return { kind: "blocked" };
     setNotice("");
     const merged = mergeSettingsDraft(draftState, currentDraftValues);
-    if (!validateDraft(merged)) return false;
+    const invalid = validateDraft(merged);
+    if (invalid) return invalid;
     const {
       concurrency,
       matchingPairThreshold,
@@ -893,12 +707,14 @@ export function useSettingsScreenDemoProvider({
     const musicBrainzDelay = selfHostedDraft
       ? merged.musicBrainzDelay
       : currentDraftValues.musicBrainzDelay;
-    if (
-      (fieldDirty("publicationTemplate") &&
-        !validateTemplate(publicationTemplate)) ||
-      (fieldDirty("workDirectory") && !validateWorkDirectory(workDirectory))
-    )
-      return false;
+    if (fieldDirty("publicationTemplate")) {
+      const reason = validateTemplate(publicationTemplate);
+      if (reason) return { kind: "blocked", reason };
+    }
+    if (fieldDirty("workDirectory")) {
+      const reason = validateWorkDirectory(workDirectory);
+      if (reason) return { kind: "blocked", reason };
+    }
     const configuration = {
       mode: musicBrainzMode,
       url: musicBrainzURL,
@@ -909,15 +725,14 @@ export function useSettingsScreenDemoProvider({
       const field = musicBrainzMode ? "musicBrainzURL" : "musicBrainzMode";
       setFieldErrors((current) => ({
         ...current,
-        [field]: copy.invalidProvider,
+        [field]: true,
       }));
-      requestSettingsFocus(field);
-      return false;
+      return invalidField(field);
     }
     const backgroundNumbers = backgroundLoadNumbers(
       backgroundLoadValuesFromDraft(merged),
     );
-    if (!backgroundNumbers) return false;
+    if (!backgroundNumbers) return { kind: "blocked" };
     const backgroundPatch = backgroundLoadDraftPatch(
       backgroundLoadValues(backgroundNumbers),
     );
@@ -971,31 +786,29 @@ export function useSettingsScreenDemoProvider({
       ),
     );
     setFieldErrors({});
-    setDismissedConflicts({});
     setNotice("saved");
-    return true;
+    return { kind: "saved" };
   };
   const commitConcurrency = (approval?: ValueReplacement) => {
     if (!validConcurrency(draftState.value.concurrency)) {
       setFieldErrors((current) => ({
         ...current,
-        concurrency: "invalid",
+        concurrency: true,
       }));
-      requestSettingsFocus("concurrency");
-      return;
+      return invalidField("concurrency");
     }
     const merged = mergeSettingsDraft(draftState, currentDraftValues, [
       "concurrency",
     ]);
     const concurrency = merged.concurrency;
-    if (confirmValueConflict("concurrency", approval)) return;
+    const conflict = confirmValueConflict("concurrency", approval);
+    if (conflict) return conflict;
     commitSettings({ ...settings, concurrency, runtimeSaved: true });
     setDraftState((current) => ({
       baseline: { ...current.baseline, concurrency },
       value: { ...current.value, concurrency },
     }));
     setFieldErrors((current) => ({ ...current, concurrency: undefined }));
-    clearConflictDismissal("concurrency");
     setNotice("saved");
   };
   const commitBackgroundLoad = (approval?: ValueReplacement) => {
@@ -1019,17 +832,15 @@ export function useSettingsScreenDemoProvider({
     if (invalidDraftFields.length) {
       setFieldErrors((current) => {
         const next = { ...current };
-        for (const field of invalidDraftFields) next[field] = "invalid";
+        for (const field of invalidDraftFields) next[field] = true;
         return next;
       });
-      requestSettingsFocus(
-        invalidDraftFields[0] as Parameters<typeof requestSettingsFocus>[0],
-      );
-      return;
+      return invalidField(invalidDraftFields[0] as SettingsFocusField);
     }
     const numbers = backgroundLoadNumbers(values);
     if (!numbers) return;
-    if (confirmValueConflict("backgroundLoad", approval)) return;
+    const conflict = confirmValueConflict("backgroundLoad", approval);
+    if (conflict) return conflict;
     const patch = backgroundLoadDraftPatch(backgroundLoadValues(numbers));
     commitSettings({
       ...settings,
@@ -1045,7 +856,6 @@ export function useSettingsScreenDemoProvider({
       for (const field of backgroundLoadTextFields) delete next[field];
       return next;
     });
-    clearConflictDismissal("backgroundLoad");
     setNotice("backgroundLoadSaved");
   };
   const commitMatchingThreshold = (approval?: ValueReplacement) => {
@@ -1055,16 +865,16 @@ export function useSettingsScreenDemoProvider({
     ) {
       setFieldErrors((current) => ({
         ...current,
-        matchingPairThreshold: "invalid",
+        matchingPairThreshold: true,
       }));
-      requestSettingsFocus("matchingThreshold");
-      return;
+      return invalidField("matchingThreshold");
     }
     const merged = mergeSettingsDraft(draftState, currentDraftValues, [
       "matchingPairThreshold",
     ]);
     const matchingPairThreshold = merged.matchingPairThreshold;
-    if (confirmValueConflict("matchingThreshold", approval)) return;
+    const conflict = confirmValueConflict("matchingThreshold", approval);
+    if (conflict) return conflict;
     commitSettings({
       ...settings,
       matchingPairThreshold,
@@ -1078,13 +888,12 @@ export function useSettingsScreenDemoProvider({
       ...current,
       matchingPairThreshold: undefined,
     }));
-    clearConflictDismissal("matchingThreshold");
     setNotice("saved");
   };
   const confirmFolderConflict = (
     field: FolderDraftField,
     approval?: FolderReplacement,
-  ) => {
+  ): ReviewRequired | StaleConflict | undefined => {
     const saved = currentDraftValues[field];
     const draft = draftState.value[field];
     if (approval) {
@@ -1094,44 +903,47 @@ export function useSettingsScreenDemoProvider({
         approval.saved === saved &&
         approval.draft === draft
       )
-        return false;
-      clearConflictDismissal(field);
+        return;
       setNotice("staleSettings");
-      return true;
+      return { kind: "staleConflict", group: field };
     }
-    if (!draftConflicts.includes(field)) return false;
-    setFolderReplacement({ field, saved, draft });
-    return true;
+    if (!draftConflicts.includes(field)) return;
+    const replacement = { field, saved, draft };
+    return requireReview({ kind: "folder", replacement }, (receipt) => ({
+      kind: "conflict",
+      receipt,
+      values: { saved, draft },
+    }));
   };
   const validateTemplate = (template: string) => {
-    if (validDemoPublicationTemplate(template)) return true;
+    if (validDemoPublicationTemplate(template)) return;
     setNotice("invalidTemplate");
-    return false;
+    return "invalidTemplate" as const;
   };
   const commitTemplate = (approval?: FolderReplacement) => {
     const merged = mergeSettingsDraft(draftState, currentDraftValues, [
       "publicationTemplate",
     ]);
     const publicationTemplate = merged.publicationTemplate;
-    if (!validateTemplate(publicationTemplate)) return;
-    if (confirmFolderConflict("publicationTemplate", approval)) return;
+    if (validateTemplate(publicationTemplate)) return;
+    const conflict = confirmFolderConflict("publicationTemplate", approval);
+    if (conflict) return conflict;
     commitSettings({ ...settings, publicationTemplate });
     setDraftState((current) => ({
       baseline: { ...current.baseline, publicationTemplate },
       value: { ...current.value, publicationTemplate },
     }));
-    clearConflictDismissal("publicationTemplate");
     setNotice("saved");
   };
   const validateWorkDirectory = (workDirectory: string) => {
-    if (workDirectory === settings.workDirectory) return true;
+    if (workDirectory === settings.workDirectory) return;
     if (workDirectoryBusy) {
       setNotice("busy");
-      return false;
+      return "busy" as const;
     }
     if (workDirectory && !isAbsoluteDemoServerPath(workDirectory)) {
       setNotice("invalidPath");
-      return false;
+      return "invalidPath" as const;
     }
     if (
       workDirectory &&
@@ -1142,23 +954,22 @@ export function useSettingsScreenDemoProvider({
       ])
     ) {
       setNotice("pathOverlap");
-      return false;
+      return "pathOverlap" as const;
     }
-    return true;
   };
   const commitWorkDirectory = (approval?: FolderReplacement) => {
     const merged = mergeSettingsDraft(draftState, currentDraftValues, [
       "workDirectory",
     ]);
     const workDirectory = merged.workDirectory.trim();
-    if (!validateWorkDirectory(workDirectory)) return;
-    if (confirmFolderConflict("workDirectory", approval)) return;
+    if (validateWorkDirectory(workDirectory)) return;
+    const conflict = confirmFolderConflict("workDirectory", approval);
+    if (conflict) return conflict;
     commitSettings({ ...settings, workDirectory });
     setDraftState((current) => ({
       baseline: { ...current.baseline, workDirectory },
       value: { ...current.value, workDirectory },
     }));
-    clearConflictDismissal("workDirectory");
     setNotice("saved");
   };
   const saveProviders = (
@@ -1184,10 +995,9 @@ export function useSettingsScreenDemoProvider({
       const field = musicBrainzMode ? "musicBrainzURL" : "musicBrainzMode";
       setFieldErrors((current) => ({
         ...current,
-        [field]: copy.invalidProvider,
+        [field]: true,
       }));
-      requestSettingsFocus(field);
-      return;
+      return invalidField(field);
     }
     const fingerprint = musicBrainzConfigurationFingerprint(configuration);
     const preserveProof =
@@ -1230,7 +1040,6 @@ export function useSettingsScreenDemoProvider({
           }
         : { ...current.value, musicBrainzMode },
     }));
-    clearConflictDismissal("musicBrainz");
     setNotice(checkMusicBrainz ? "" : "providerSaved");
     if (checkMusicBrainz) {
       providerCheckLock.current = true;
@@ -1258,15 +1067,15 @@ export function useSettingsScreenDemoProvider({
     const selfHosted = musicBrainzMode === "self-hosted";
     const musicBrainzURL = selfHosted ? merged.musicBrainzURL : "";
     const musicBrainzDelay = selfHosted ? merged.musicBrainzDelay : "";
-    const errors: Partial<Record<keyof SettingsTextDraft, string>> = {};
+    const errors: Partial<Record<keyof SettingsTextDraft, true>> = {};
     const interval = Number(merged.musicBrainzMetadataInterval);
     if (
       !/^\d+$/.test(merged.musicBrainzMetadataInterval) ||
       interval < 24 ||
       interval > 2562047
     )
-      errors.musicBrainzMetadataInterval = "invalid";
-    if (!musicBrainzMode) errors.musicBrainzMode = copy.invalidProvider;
+      errors.musicBrainzMetadataInterval = true;
+    if (!musicBrainzMode) errors.musicBrainzMode = true;
     if (
       musicBrainzMode === "self-hosted" &&
       !isValidMusicBrainzConfiguration({
@@ -1276,12 +1085,12 @@ export function useSettingsScreenDemoProvider({
         delay: musicBrainzDelay,
       })
     )
-      errors.musicBrainzURL = copy.invalidProvider;
+      errors.musicBrainzURL = true;
     if (
       musicBrainzMode === "self-hosted" &&
       !validProviderDelay(musicBrainzDelay)
     )
-      errors.musicBrainzDelay = copy.invalidDelay;
+      errors.musicBrainzDelay = true;
     setFieldErrors((current) => ({
       ...current,
       musicBrainzMode: errors.musicBrainzMode,
@@ -1290,7 +1099,7 @@ export function useSettingsScreenDemoProvider({
       musicBrainzMetadataInterval: errors.musicBrainzMetadataInterval,
     }));
     if (Object.keys(errors).length) {
-      requestSettingsFocus(
+      return invalidField(
         errors.musicBrainzMode
           ? "musicBrainzMode"
           : errors.musicBrainzURL
@@ -1299,25 +1108,25 @@ export function useSettingsScreenDemoProvider({
               ? "musicBrainzDelay"
               : "musicBrainzMetadataInterval",
       );
-      return;
     }
     if (
-      (approval ||
-        selfHosted ||
-        draftConflicts.includes("musicBrainzMode") ||
-        draftConflicts.includes("musicBrainzMetadataInterval")) &&
-      confirmValueConflict("musicBrainz", approval, {
+      approval ||
+      selfHosted ||
+      draftConflicts.includes("musicBrainzMode") ||
+      draftConflicts.includes("musicBrainzMetadataInterval")
+    ) {
+      const conflict = confirmValueConflict("musicBrainz", approval, {
         details: {
           saved: conflictGroupValue("musicBrainz", currentDraftValues),
           draft: conflictGroupValue("musicBrainz", merged),
         },
-      })
-    )
-      return;
+      });
+      if (conflict) return conflict;
+    }
     setAuthConfigured(authEnabled);
     setAuthUsername("");
     setAuthPassword("");
-    saveProviders(musicBrainzMode, musicBrainzURL, musicBrainzDelay);
+    return saveProviders(musicBrainzMode, musicBrainzURL, musicBrainzDelay);
   };
   const selectMusicBrainzMode = (
     musicBrainzMode: SettingsTextDraft["musicBrainzMode"],
@@ -1384,49 +1193,45 @@ export function useSettingsScreenDemoProvider({
   const musicBrainzIsVerified =
     settings.musicBrainzVerified &&
     settings.musicBrainzVerifiedFingerprint === musicBrainzFingerprint;
-  const managedPackages: ManagedPackageCardModel[] = (
-    ["ffmpeg", "fpcalc"] as const
-  ).map((kind): ManagedPackageCardModel => {
+  const managedPackages = managedToolKinds.map<SettingsPackage>((kind) => {
     const releases = catalog[kind] ?? [];
     return {
       kind,
       installations: installations
         .filter((item) => item.package === kind)
-        .map(
-          (item): ManagedPackageInstallation => ({
-            id: item.id,
-            release: { identity: item.release },
-            active: item.status === "active",
-            lifeState: "ready",
-            occupied: item.occupied,
-            activate:
-              item.status === "installed"
-                ? {
-                    disabled: platformMismatch || item.occupied,
-                    onPress: () =>
-                      update({
-                        installations: activateDemoInstallation(
-                          installations,
-                          item.id,
-                        ),
-                      }),
-                  }
-                : undefined,
-            remove: canDeleteDemoInstallation(item)
+        .map((item): SettingsPackage["installations"][number] => ({
+          id: item.id,
+          release: { identity: item.release },
+          active: item.status === "active",
+          lifeState: "ready",
+          occupied: item.occupied,
+          activate:
+            item.status === "installed"
               ? {
-                  disabled: platformMismatch,
-                  onPress: () => {
-                    if (!canDeleteDemoInstallation(item)) return;
+                  disabled: platformMismatch || item.occupied,
+                  onPress: () =>
                     update({
-                      installations: installations.filter(
-                        (candidate) => candidate.id !== item.id,
+                      installations: activateDemoInstallation(
+                        installations,
+                        item.id,
                       ),
-                    });
-                  },
+                    }),
                 }
               : undefined,
-          }),
-        ),
+          remove: canDeleteDemoInstallation(item)
+            ? {
+                disabled: platformMismatch,
+                onPress: () => {
+                  if (!canDeleteDemoInstallation(item)) return;
+                  update({
+                    installations: installations.filter(
+                      (candidate) => candidate.id !== item.id,
+                    ),
+                  });
+                },
+              }
+            : undefined,
+        })),
       catalog:
         releases.length > 0
           ? {
@@ -1447,9 +1252,14 @@ export function useSettingsScreenDemoProvider({
           platformMismatch ||
           !selectedRelease[kind] ||
           (toolActivity?.busyKinds?.has(kind) ?? false),
-        onPress: (opener) => {
+        onPress: () => {
           const release = selectedRelease[kind];
-          if (!release || toolActivity?.busyKinds?.has(kind)) return;
+          if (
+            platformMismatch ||
+            !release ||
+            toolActivity?.busyKinds?.has(kind)
+          )
+            return;
           const preflight = installPreflightDemo(
             settings.toolsPath,
             kind,
@@ -1462,64 +1272,59 @@ export function useSettingsScreenDemoProvider({
             setNotice("");
             return;
           }
-          setInstallPlan({
-            preflight,
-            opener: opener instanceof HTMLElement ? opener : null,
-          });
+          return requireReview({ kind: "install", preflight }, (receipt) => ({
+            kind: "install",
+            receipt,
+            preflight: {
+              release: preflight.release,
+              targets: [...preflight.targets],
+              conflicts: [...preflight.conflicts],
+            },
+          }));
         },
       },
     };
   });
-  const saveAcoustIDApplicationKey = () => {
-    if (!acoustIDApplicationKey) return;
+  const saveAcoustIDApplicationKey = (key: string) => {
+    if (!key) return false;
     // The prototype has no network: saving the write-only draft stands in for
     // a successful AcoustID API check.
     commitSettings({ ...settings, hasAcoustIDApplicationKey: true }, true);
-    setAcoustIDApplicationKey("");
+    return true;
   };
   const deleteAcoustIDApplicationKey = () => {
     commitSettings({ ...settings, hasAcoustIDApplicationKey: false }, false);
-    setAcoustIDApplicationKey("");
+    return true;
   };
-  const leaveWithDraft = (discard: boolean) => {
-    if (discard) {
-      setDraftStorageWarning(
-        !writeSettingsDraft(getSettingsDraftStorage(), null),
-      );
-      const baseline = settingsTextBaseline(settings);
-      setDraftState({ value: baseline, baseline });
-    }
-    const target = pendingHash.current;
-    setLeavePrompt(false);
-    if (target) {
-      allowNavigation.current = true;
-      navigateHash(target);
-    }
+  const discardDraft = () => {
+    setDraftStorageWarning(
+      !writeSettingsDraft(getSettingsDraftStorage(), null),
+    );
+    const baseline = settingsTextBaseline(settings);
+    setDraftState({ value: baseline, baseline });
   };
 
-  const closeOutputReset = () => {
-    setConfirming(null);
-    setOutputFeedback(undefined);
-  };
   const openOutputReset = (approval?: FolderReplacement) => {
-    if (confirmFolderConflict("outputDirectory", approval)) return;
-    setOutputFeedback(undefined);
-    setConfirming({ path: candidate, expected: currentOutput });
+    const conflict = confirmFolderConflict("outputDirectory", approval);
+    if (conflict) return conflict;
+    return requireReview(
+      { kind: "outputReset", path: candidate, expected: currentOutput },
+      (receipt) => ({ kind: "outputReset", receipt }),
+    );
   };
-  const confirmOutputReset = () => {
-    if (!confirming) return;
+  const confirmOutputReset = ({
+    path,
+    expected,
+  }: Extract<
+    SettingsApproval,
+    { kind: "outputReset" }
+  >): SettingsActionResult => {
     if (blocked) {
-      setOutputFeedback({ kind: "running" });
-      return;
+      return { kind: "outputBlocked", reason: "running" };
     }
-    if (
-      candidate !== confirming.path ||
-      confirming.expected !== currentOutput
-    ) {
-      setOutputFeedback({ kind: "error", detail: copy.staleOutput });
-      return;
+    if (candidate !== path || expected !== currentOutput) {
+      return { kind: "outputBlocked", reason: "staleOutput" };
     }
-    const { path } = confirming;
     if (
       overlapsAnyDemoPath(path, [
         settings.workDirectory,
@@ -1527,8 +1332,7 @@ export function useSettingsScreenDemoProvider({
         ...sourceRoots,
       ])
     ) {
-      setOutputFeedback({ kind: "error", detail: copy.pathOverlap });
-      return;
+      return { kind: "outputBlocked", reason: "pathOverlap" };
     }
     update({ currentOutput: path });
     setDraftState((current) => ({
@@ -1536,15 +1340,15 @@ export function useSettingsScreenDemoProvider({
       value: { ...current.value, outputDirectory: path },
     }));
     onOutputReset?.(path);
-    closeOutputReset();
     setNotice("");
   };
-  const startInstall = () => {
-    if (!installPlan || platformMismatch) return;
-    const { kind } = installPlan.preflight;
+  const startInstall = (
+    installPlan: ReturnType<typeof installPreflightDemo>,
+  ): SettingsActionResult => {
+    if (platformMismatch) return { kind: "pending" };
+    const { kind } = installPlan;
     const release = selectedRelease[kind];
     if (!release) {
-      setInstallPlan(null);
       setNotice("staleInstall");
       return;
     }
@@ -1555,20 +1359,17 @@ export function useSettingsScreenDemoProvider({
       installations,
       unmanagedToolFiles,
     );
-    if (fresh.token !== installPlan.preflight.token) {
-      setInstallPlan(null);
+    if (fresh.token !== installPlan.token) {
       setNotice("staleInstall");
       return;
     }
     if (toolActivity?.busyKinds?.has(kind)) {
-      setInstallPlan(null);
       return;
     }
     toolActivity?.start?.(fresh, "settings");
-    setInstallPlan(null);
     setNotice("");
   };
-  const startMove = (opener: Element, candidatePath: string) => {
+  const startMove = (candidatePath: string) => {
     if (!toolMoves || toolMoves.active) return;
     setMoveError(undefined);
     if (!isAbsoluteDemoServerPath(candidatePath.trim())) {
@@ -1583,35 +1384,40 @@ export function useSettingsScreenDemoProvider({
         ...sourceRoots,
       ])
     ) {
-      setMovePlan(null);
       setMoveError("pathOverlap");
       return;
     }
-    moveOpener.current = opener instanceof HTMLElement ? opener : null;
-    setMovePlan({
+    const preflight = {
       ...movePreflightDemo(candidatePath, managedCount),
       sourceDirectory: settings.toolsPath,
       removeOld,
-    });
+    };
+    return requireReview({ kind: "move", preflight }, (receipt) => ({
+      kind: "move",
+      receipt,
+      preflight: {
+        sourceDirectory: preflight.sourceDirectory,
+        destinationDirectory: preflight.path,
+        managedCount: preflight.managedCount,
+        removeOld: preflight.removeOld,
+        conflicts: [...preflight.conflicts],
+      },
+    }));
   };
-  const requestMove = (opener: Element, approval?: ValueReplacement) => {
+  const requestMove = (approval?: ValueReplacement) => {
     const candidatePath = moveCandidate;
-    if (
-      confirmValueConflict("toolsDirectory", approval, {
-        opener,
-        details: {
-          saved: conflictGroupValue("toolsDirectory", currentDraftValues),
-          draft: displaySettingValue(candidatePath.trim()),
-        },
-      })
-    )
-      return;
-    startMove(opener, candidatePath);
+    const conflict = confirmValueConflict("toolsDirectory", approval, {
+      details: {
+        saved: conflictGroupValue("toolsDirectory", currentDraftValues),
+        draft: displaySettingValue(candidatePath.trim()),
+      },
+    });
+    if (conflict) return conflict;
+    return startMove(candidatePath);
   };
-  const confirmMove = () => {
-    if (!toolMoves || toolMoves.active) return;
-    if (!movePlan || !isAbsoluteDemoServerPath(moveCandidate.trim())) {
-      setMovePlan(null);
+  const confirmMove = (movePlan: MovePlan): SettingsActionResult => {
+    if (!toolMoves || toolMoves.active) return { kind: "pending" };
+    if (!isAbsoluteDemoServerPath(moveCandidate.trim())) {
       setNotice("invalidPath");
       return;
     }
@@ -1624,7 +1430,6 @@ export function useSettingsScreenDemoProvider({
         ...sourceRoots,
       ])
     ) {
-      setMovePlan(null);
       setNotice("pathOverlap");
       return;
     }
@@ -1634,66 +1439,78 @@ export function useSettingsScreenDemoProvider({
       removeOld !== movePlan.removeOld ||
       freshPlan.token !== movePlan.token
     ) {
-      setMovePlan(null);
       setNotice(platformMismatch ? "conflicts" : "staleMove");
       return;
     }
     toolMoves.start(movePlan);
-    setMovePlan(null);
-    clearConflictDismissal("toolsDirectory");
     setNotice("");
   };
-  const noticeText =
-    notice === "saved"
-      ? copy.saved
-      : notice === "providerSaved"
-        ? copy.providerSaved
-        : notice === "backgroundLoadSaved"
-          ? settingsMessage(locale, "backgroundLoadSaved")
-          : notice === "musicBrainzChecked"
-            ? settingsMessage(locale, "musicBrainzChecked")
-            : notice === "invalidProvider"
-              ? copy.invalidProvider
-              : notice === "pathOverlap"
-                ? copy.pathOverlap
-                : notice
-                  ? copy[notice]
-                  : "";
+  const confirmReview = (receipt: object): SettingsActionResult => {
+    const approval = approvals.get(receipt);
+    if (!approval) return;
+    approvals.delete(receipt);
+    let result: SettingsActionResult;
+    switch (approval.kind) {
+      case "folder":
+        switch (approval.replacement.field) {
+          case "publicationTemplate":
+            result = commitTemplate(approval.replacement);
+            break;
+          case "workDirectory":
+            result = commitWorkDirectory(approval.replacement);
+            break;
+          case "outputDirectory":
+            result = openOutputReset(approval.replacement);
+            break;
+        }
+        break;
+      case "value":
+        switch (approval.replacement.group) {
+          case "concurrency":
+            result = commitConcurrency(approval.replacement);
+            break;
+          case "matchingThreshold":
+            result = commitMatchingThreshold(approval.replacement);
+            break;
+          case "musicBrainz":
+            result = commitProviders(approval.replacement);
+            break;
+          case "backgroundLoad":
+            result = commitBackgroundLoad(approval.replacement);
+            break;
+          case "toolsDirectory":
+            result = requestMove(approval.replacement);
+            break;
+        }
+        break;
+      case "outputReset":
+        result = confirmOutputReset(approval);
+        break;
+      case "install":
+        result = startInstall(approval.preflight);
+        break;
+      case "move":
+        result = confirmMove(approval.preflight);
+        break;
+    }
+    if (result?.kind === "pending" || result?.kind === "outputBlocked")
+      approvals.set(receipt, approval);
+    return result;
+  };
 
-  const notices: SettingsNoticeView[] = [];
-  if (noticeText) notices.push({ key: "notice", text: noticeText });
-  if (draftStorageWarning)
-    notices.push({ key: "draft-storage", text: copy.draftStorageWarning });
-
-  const conflictNotices: SettingsConflictNoticeView[] = [];
-  for (const group of conflictGroupsPresent) {
-    if (
-      dismissedConflicts[group] ===
-      conflictGroupSignature(group, currentDraftValues)
-    )
-      continue;
-    const saved = currentDraftValues;
-    const label = conflictGroupLabel(group, copy);
-    const inactiveProviderDraft =
-      group === "musicBrainz" &&
-      !selfHostedDraft &&
-      (draftConflicts.includes("musicBrainzURL") ||
-        draftConflicts.includes("musicBrainzDelay"));
-    conflictNotices.push({
-      key: group,
-      label: formatMessage(copy.settingsConflict, { label }),
-      announcement: "status",
-      summary: `${formatMessage(copy.changedSavedValue, { label })} ${conflictGroupValue(group, saved)}.${inactiveProviderDraft ? ` ${copy.inactiveMusicBrainzDraft}` : ""}`,
-      takeSaved: {
-        label: formatMessage(copy.takeSavedValue, { label }),
-        onPress: () => takeSavedGroup(group),
-      },
-      continueEditing: {
-        label: formatMessage(copy.continueEditing, { label }),
-        onPress: () => dismissConflict(group),
-      },
-    });
-  }
+  const conflictFacts: SettingsDraftConflict[] = conflictGroupsPresent.map(
+    (group) => ({
+      group,
+      savedRevision: conflictGroupSignature(group, currentDraftValues),
+      savedValue: conflictGroupValue(group, currentDraftValues),
+      inactiveProviderDraft:
+        group === "musicBrainz" &&
+        !selfHostedDraft &&
+        (draftConflicts.includes("musicBrainzURL") ||
+          draftConflicts.includes("musicBrainzDelay")),
+      takeSaved: () => takeSavedGroup(group),
+    }),
+  );
 
   const githubToken = useGitHubTokenDemo({
     locale,
@@ -1708,8 +1525,6 @@ export function useSettingsScreenDemoProvider({
     fieldDirty(field),
   );
   const tabs: SettingsScreenTabsViewProps = {
-    selectedKey: activeTab,
-    onSelectionChange: selectTab,
     general: {
       locale,
       format: {
@@ -1828,7 +1643,6 @@ export function useSettingsScreenDemoProvider({
           value: moveCandidate,
           onChange: (value) => {
             updateDraft({ toolsPathCandidate: value });
-            setMovePlan(null);
             setMoveError(undefined);
             setNotice("");
           },
@@ -1839,14 +1653,12 @@ export function useSettingsScreenDemoProvider({
           checked: removeOld,
           onChange: (value) => {
             setRemoveOld(value);
-            setMovePlan(null);
           },
         },
-        error: moveError ? copy[moveError] : undefined,
-        errorRef: moveAlert,
+        failureCode: moveError,
         preflight: {
           disabled: platformMismatch || !toolMoves || toolMoves.active,
-          onPress: requestMove,
+          onPress: () => requestMove(),
         },
       },
     },
@@ -1855,7 +1667,6 @@ export function useSettingsScreenDemoProvider({
       snapshot: {
         busy: pendingMusicBrainzCheck?.saving ?? false,
         acoustID: {
-          applicationKey: acoustIDApplicationKey,
           hasKey: settings.hasAcoustIDApplicationKey ?? false,
         },
         musicBrainz: {
@@ -1901,7 +1712,6 @@ export function useSettingsScreenDemoProvider({
         },
       },
       actions: {
-        onAcoustIDApplicationKeyChange: setAcoustIDApplicationKey,
         onSaveAcoustIDApplicationKey: saveAcoustIDApplicationKey,
         onDeleteAcoustIDApplicationKey: deleteAcoustIDApplicationKey,
         onMusicBrainzModeChange: (mode) => {
@@ -1945,148 +1755,28 @@ export function useSettingsScreenDemoProvider({
     },
   };
 
-  const dialogs: SettingsScreenDialogsViewProps = {
-    leave: leavePrompt
-      ? {
-          locale,
-          error: leaveValidation
-            ? settingsMessage(locale, leaveValidation)
-            : notice === "invalidTemplate" ||
-                notice === "invalidPath" ||
-                notice === "busy" ||
-                notice === "pathOverlap"
-              ? copy[notice]
-              : undefined,
-          status: draftStorageWarning ? copy.draftStorageWarning : undefined,
-          actions: {
-            stay: {
-              onPress: () => {
-                setLeaveValidation(undefined);
-                setLeavePrompt(false);
-              },
-            },
-            keepDraft: {
-              onPress: () => leaveWithDraft(false),
-            },
-            discardDraft: {
-              onPress: () => leaveWithDraft(true),
-            },
-            save: {
-              isHidden: draftConflicts.length > 0,
-              onPress: () => {
-                setLeaveValidation(undefined);
-                if (outputDirty) {
-                  openOutputReset();
-                  return;
-                }
-                if (commitDraft()) leaveWithDraft(false);
-              },
-            },
-          },
-        }
-      : undefined,
-    conflict:
-      valueReplacement || folderReplacement
-        ? {
-            title: copy.replaceSettingsTitle,
-            message: copy.replaceSettingsText,
-            details: folderReplacement ?? valueReplacement?.details,
-            dismissOnBackdrop: true,
-            onDismiss: () => {
-              setValueReplacement(undefined);
-              setFolderReplacement(undefined);
-            },
-            actions: {
-              confirm: {
-                label: copy.confirmReplace,
-                onPress: () => {
-                  setValueReplacement(undefined);
-                  setFolderReplacement(undefined);
-                  if (folderReplacement) {
-                    if (folderReplacement.field === "publicationTemplate")
-                      commitTemplate(folderReplacement);
-                    else if (folderReplacement.field === "workDirectory")
-                      commitWorkDirectory(folderReplacement);
-                    else openOutputReset(folderReplacement);
-                  } else if (valueReplacement?.group === "concurrency") {
-                    commitConcurrency(valueReplacement);
-                  } else if (valueReplacement?.group === "matchingThreshold") {
-                    commitMatchingThreshold(valueReplacement);
-                  } else if (valueReplacement?.group === "musicBrainz") {
-                    commitProviders(valueReplacement);
-                  } else if (valueReplacement?.group === "backgroundLoad") {
-                    commitBackgroundLoad(valueReplacement);
-                  } else if (
-                    valueReplacement?.group === "toolsDirectory" &&
-                    valueReplacement.opener
-                  ) {
-                    requestMove(valueReplacement.opener, valueReplacement);
-                  }
-                },
-              },
-              cancel: {
-                label: copy.cancel,
-                onPress: () => {
-                  setValueReplacement(undefined);
-                  setFolderReplacement(undefined);
-                },
-              },
-            },
-          }
-        : undefined,
-    outputReset:
-      confirming !== null
-        ? {
-            locale,
-            busy: false,
-            feedback: outputFeedback,
-            onConfirm: confirmOutputReset,
-            onDismiss: closeOutputReset,
-          }
-        : undefined,
-    install: installPlan
-      ? {
-          locale,
-          release: installPlan.preflight.release,
-          targets: installPlan.preflight.targets,
-          conflicts: installPlan.preflight.conflicts,
-          busy: false,
-          confirmDisabled: platformMismatch,
-          returnFocusTo: installPlan.opener,
-          onConfirm: startInstall,
-          onDismiss: () => setInstallPlan(null),
-        }
-      : undefined,
-    move: movePlan
-      ? {
-          returnFocusTo: moveOpener.current,
-          locale,
-          sourceDirectory: movePlan.sourceDirectory,
-          destinationDirectory: movePlan.path,
-          removeOld: movePlan.removeOld,
-          managedCount: movePlan.managedCount,
-          conflicts: movePlan.conflicts,
-          busy: false,
-          confirmDisabled: platformMismatch,
-          onConfirm: confirmMove,
-          onDismiss: () => setMovePlan(null),
-        }
-      : undefined,
-  };
-
   return {
     locale,
-    notices,
-    feedback: providerCheckFailed
-      ? {
-          message: settingsMessage(locale, "musicBrainzUnavailable"),
-          alertRef: providerCheckAlert,
-        }
-      : undefined,
-    conflicts: conflictNotices,
+    status: {
+      code: notice || undefined,
+      storageUnavailable: draftStorageWarning,
+    },
+    providerCheckFailed,
+    draftConflicts: conflictFacts,
     ready: { tabs },
-    dialogs,
+    draftNavigation: {
+      dirty: draftDirty,
+      hasConflicts: draftConflicts.length > 0,
+      storageUnavailable: draftStorageWarning,
+      discard: discardDraft,
+      save: () => {
+        if (draftConflicts.length) return { kind: "blocked" };
+        if (!outputDirty) return commitDraft();
+        const result = openOutputReset();
+        return result?.kind === "review" ? result : { kind: "blocked" };
+      },
+    },
+    confirmReview,
+    toolReviewDisabled: platformMismatch,
   };
 }
-
-import { requestSettingsFocus } from "../../../ui/features/settings/settingsFocus";

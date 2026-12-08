@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { demoPathsOverlap, overlapsAnyDemoPath } from "./demoPathValidation";
+import { overlapsAnyDemoPath } from "./demoPathValidation";
 
 describe("demo path overlap validation", () => {
   it.each([
@@ -13,7 +13,7 @@ describe("demo path overlap validation", () => {
     ],
     ["Windows drive paths, case-insensitive", "C:\\Music", "c:/music/inbox"],
   ])("rejects overlap when %s", (_description, first, second) => {
-    expect(demoPathsOverlap(first, second)).toBe(true);
+    expect(overlapsAnyDemoPath(first, [second])).toBe(true);
   });
 
   it.each([
@@ -21,7 +21,7 @@ describe("demo path overlap validation", () => {
     ["different volumes", "C:\\Music", "D:\\Music"],
     ["different Unix roots", "/music", "/archive"],
   ])("allows non-overlap for %s", (_description, first, second) => {
-    expect(demoPathsOverlap(first, second)).toBe(false);
+    expect(overlapsAnyDemoPath(first, [second])).toBe(false);
   });
 
   it("allows an unset work path and checks each configured peer independently", () => {

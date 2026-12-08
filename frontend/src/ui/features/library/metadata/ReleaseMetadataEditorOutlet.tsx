@@ -1,45 +1,37 @@
-import { createContext, type ReactNode, useContext } from "react";
+import { useState } from "react";
+import type {
+  LibraryModelReader,
+  LibraryModelSource,
+} from "../libraryModelSource";
 import {
+  type ReleaseMetadataEditorModel,
   ReleaseMetadataEditorView,
-  type ReleaseMetadataEditorViewProps,
 } from "./ReleaseMetadataEditorView";
 
-/** Release metadata presentation data; the portable shell supplies the frame. */
-export type ReleaseMetadataEditorModel = ReleaseMetadataEditorViewProps;
+export type ReleaseMetadataEditorSource = LibraryModelSource<
+  ReleaseMetadataEditorModel,
+  [editing: boolean]
+>;
 
-/**
- * Metadata data, or a host binder that mounts its controller around the
- * portable view. The binder supplies a module-level controller element; this
- * outlet owns the child, so a host cannot substitute its own presentation here.
- * The binder also receives the active-surface flag so a retained controller can
- * keep running its hooks while returning null to close its portals.
- */
-export type ReleaseMetadataEditorSource =
-  | ReleaseMetadataEditorModel
-  | { bind: (children: ReactNode, visible: boolean) => ReactNode };
-
-const ReleaseMetadataEditorModelContext =
-  createContext<ReleaseMetadataEditorModel | null>(null);
-
-/** Host adapter: binds metadata data without rendering the portable view. */
-export function ReleaseMetadataEditorDataBinder({
-  model,
-  children,
-}: {
-  model: ReleaseMetadataEditorModel;
-  children: ReactNode;
+function ReadReleaseMetadataEditor({
+  useModel,
+  visible,
+}: Pick<
+  LibraryModelReader<ReleaseMetadataEditorModel, [boolean]>,
+  "useModel"
+> & {
+  visible: boolean;
 }) {
-  return (
-    <ReleaseMetadataEditorModelContext.Provider value={model}>
-      {children}
-    </ReleaseMetadataEditorModelContext.Provider>
-  );
-}
-
-function BoundReleaseMetadataEditorView() {
-  const model = useContext(ReleaseMetadataEditorModelContext);
-  if (!model) throw new Error("missing release metadata editor view model");
-  return <ReleaseMetadataEditorView {...model} />;
+  // Keep the mode and draft alive, but unmount the view and its pending focus.
+  const [editing, setEditing] = useState(false);
+  const model = useModel(editing);
+  return visible && model ? (
+    <ReleaseMetadataEditorView
+      {...model}
+      editing={editing}
+      onEditingChange={setEditing}
+    />
+  ) : null;
 }
 
 export function ReleaseMetadataEditorOutlet({
@@ -49,12 +41,15 @@ export function ReleaseMetadataEditorOutlet({
   source: ReleaseMetadataEditorSource;
   visible?: boolean;
 }) {
-  const view = <BoundReleaseMetadataEditorView />;
-  if ("bind" in source) return <>{source.bind(view, visible)}</>;
-  if (!visible) return null;
+  if ("useModel" in source)
+    return (
+      <ReadReleaseMetadataEditor
+        key={source.key}
+        useModel={source.useModel}
+        visible={visible}
+      />
+    );
   return (
-    <ReleaseMetadataEditorDataBinder model={source}>
-      {view}
-    </ReleaseMetadataEditorDataBinder>
+    <ReadReleaseMetadataEditor useModel={() => source} visible={visible} />
   );
 }

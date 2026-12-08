@@ -13,7 +13,7 @@ import {
   usableFile,
 } from "../incoming/incomingModel";
 
-export type SaveMatchingLinksResult = {
+type SaveMatchingLinksResult = {
   receipt: MatchingLinkReceipt;
   positions: number;
   links: number;

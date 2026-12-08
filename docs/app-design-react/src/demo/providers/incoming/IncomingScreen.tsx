@@ -1,31 +1,14 @@
-import { useEffect, useRef, useState } from "react";
-import {
-  ApplicationIncomingListBinder,
-  type ApplicationIncomingListModel,
-  ApplicationRouteOutlet,
-} from "../../../ui/app/ApplicationRouteOutlet";
-import { navigateHash, pushHashState } from "../../../ui/app/hashLocation";
-import { focusView } from "../../../ui/components/useViewFocus";
-import type { IncomingGroupViewRow } from "../../../ui/features/incoming/IncomingGroupsOverviewView";
-import { incomingGroupsEmpty } from "../../../ui/features/incoming/IncomingGroupsPanel";
-import {
-  type IncomingMessage,
-  incomingMessage,
-} from "../../../ui/features/incoming/incomingOverviewMessages";
+import { useState } from "react";
+import type {
+  IncomingListModel,
+  IncomingRegrouped,
+} from "../../../ui/features/incoming/IncomingListModel";
+import { incomingMessage } from "../../../ui/features/incoming/incomingOverviewMessages";
 import type { IncomingPublicationEdition } from "../../../ui/features/incoming/incomingPublicationModel";
-import { incomingMessages } from "../../../ui/features/incoming/incomingReviewMessages";
-import {
-  compareSourceFiles,
-  readSourceTrackOrder,
-} from "../../../ui/features/matching/sourceFileOrder";
+import { readSourceTrackOrder } from "../../../ui/features/matching/sourceFileOrder";
 import { useI18n } from "../demoPreferences";
 import type { CatalogArtist } from "../library/catalogData";
 import { formatUiNotice } from "../notices/uiNotice";
-import {
-  incomingGroupMatchingHref,
-  incomingGroupsListHref,
-  parseIncomingGroupsRoute,
-} from "./incomingGroupsRoute";
 import {
   artistName,
   createIncomingState,
@@ -86,75 +69,26 @@ export function useIncomingScreenDemoProvider({
   state: givenState,
   onState,
   publicationEditions = standalonePublicationEditions,
-}: IncomingScreenProps): ApplicationIncomingListModel {
+}: IncomingScreenProps): IncomingListModel {
   const { locale } = useI18n();
-  const msg = (
-    key: IncomingMessage,
-    values?: Record<string, string | number>,
-  ) => incomingMessage(locale, key, values);
-  const renderReason = (reason: IncomingGroup["reason"]) => {
-    if (typeof reason === "string") return reason;
-    switch (reason.code) {
-      case "incomplete":
-        return msg("incompleteReason");
-      case "confident":
-        return msg("confidentReason", reason.params);
-      case "compilation":
-        return msg("compilationReason");
-    }
-  };
   const [localState, setLocalState] = useState(createIncomingState);
   const [localFiles] = useState<IncomingFiles>(() =>
     structuredClone(incomingFixtures.files),
   );
   const state = givenState ?? localState;
-  const [hash, setHash] = useState(() => window.location.hash);
-  const groupDisclosureRefs = useRef(new Map<string, HTMLButtonElement>());
-  const pendingGroupFocus = useRef<{
-    groupId: string;
-    preventScroll: boolean;
-  } | null>(null);
-  const incomingRoute = parseIncomingGroupsRoute(hash);
-  const routeParams = new URLSearchParams(hash.split("?", 2)[1]);
-  const expanded =
-    incomingRoute?.view === "list" ? incomingRoute.expandedGroupIds : [];
-  useEffect(() => {
-    const onHashChange = () => setHash(window.location.hash);
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
-  }, []);
   const files = givenFiles ?? localFiles;
-  const fileNames = new Intl.Collator(locale, {
-    numeric: true,
-    sensitivity: "base",
-  });
-  function sortedMembers(fileIds: readonly string[]) {
-    return fileIds
-      .map((id) => {
-        const file = files[id];
-        return {
-          id,
-          name: file?.name ?? "",
-          ...readSourceTrackOrder(file?.tags),
-        };
-      })
-      .sort((a, b) => compareSourceFiles(a, b, "track", fileNames));
-  }
-  const updateState = () => {
-    const next = structuredClone(state);
+  const updateState = (next: IncomingState) => {
     givenState ? onState?.(next) : setLocalState(next);
   };
-  function toggleGroup(id: string) {
-    const ids = expanded.includes(id)
-      ? expanded.filter((openId) => openId !== id)
-      : [...expanded, id];
-    navigateHash(incomingGroupsListHref(ids));
-  }
-  function moveFile(sourceId: string, fileId: string, targetId: string) {
+  function moveFile(
+    sourceId: string,
+    fileId: string,
+    targetId: string,
+  ): IncomingRegrouped | undefined {
     const source = state.groups.find((group) => group.id === sourceId);
     const target = state.groups.find((group) => group.id === targetId);
     if (!source?.fileIds.includes(fileId) || !target || source === target)
-      return false;
+      return;
     const invalidate = (group: IncomingGroup, fileIds: string[]) => ({
       ...group,
       fileIds,
@@ -163,149 +97,58 @@ export function useIncomingScreenDemoProvider({
       drafts: {},
       reason: { code: "incomplete" as const },
     });
-    const next = {
+    const remaining = source.fileIds.filter((id) => id !== fileId);
+    updateState({
       ...state,
       plan: null,
       groups: state.groups
         .map((group) =>
           group === source
-            ? invalidate(
-                group,
-                group.fileIds.filter((id) => id !== fileId),
-              )
+            ? invalidate(group, remaining)
             : group === target
               ? invalidate(group, [...new Set([...group.fileIds, fileId])])
               : group,
         )
         .filter((group) => group.fileIds.length),
+    });
+    return {
+      sourceGroupId: remaining.length ? sourceId : undefined,
+      destinationGroupId: targetId,
     };
-    givenState ? onState?.(next) : setLocalState(next);
-    return true;
   }
-  function splitFile(sourceId: string, fileId: string) {
+  function splitFile(
+    sourceId: string,
+    fileId: string,
+  ): IncomingRegrouped | undefined {
     const next = splitFileIntoNewGroup(state, files, sourceId, fileId);
-    if (!next) return false;
-    givenState ? onState?.(next) : setLocalState(next);
-    return true;
-  }
-  function commitMove(sourceId: string, fileId: string, targetId: string) {
-    const sourceRemains = Boolean(
-      state.groups
-        .find((group) => group.id === sourceId)
-        ?.fileIds.some((id) => id !== fileId),
-    );
-    queueGroupFocus(sourceRemains ? sourceId : targetId);
-    if (!moveFile(sourceId, fileId, targetId)) pendingGroupFocus.current = null;
-  }
-  function commitSplit(sourceId: string, fileId: string) {
-    queueGroupFocus(sourceId);
-    if (!splitFile(sourceId, fileId)) pendingGroupFocus.current = null;
-  }
-  function queueGroupFocus(groupId: string) {
-    pendingGroupFocus.current = {
-      groupId,
-      preventScroll: !document.activeElement?.matches(":focus-visible"),
-    };
+    if (!next) return;
+    const destination =
+      next.groups[state.groups.findIndex((group) => group.id === sourceId) + 1];
+    updateState(next);
+    return { sourceGroupId: sourceId, destinationGroupId: destination.id };
   }
   const groups = state.groups;
-  useEffect(() => {
-    const pending = pendingGroupFocus.current;
-    if (!pending) return;
-    pendingGroupFocus.current = null;
-    focusView(groupDisclosureRefs.current.get(pending.groupId), {
-      preventScroll: pending.preventScroll,
-    });
-  }, [groups]);
   const rows = incomingOverviewRows(
     groups,
     files,
-    locale,
     roots.map((root) => root.path),
-  );
-  const viewRows = rows.map(
-    ({
-      group,
-      name,
-      memberCount,
-      pathCount,
-      readyCount,
-      paths,
-    }): IncomingGroupViewRow => {
-      const opened = expanded.includes(group.id);
-      const splitEnabled = canSplitGroup(group, files);
-      const moveDestinations = rows
-        .filter((destinationRow) => destinationRow.group.id !== group.id)
-        .map((destinationRow) => ({
-          id: destinationRow.group.id,
-          name: destinationRow.name,
-          paths: destinationRow.folderPaths,
-        }));
-      const fileRows = opened
-        ? sortedMembers(group.fileIds).map(({ id, trackNumber }) => {
-            const file = files[id];
-            const tag = (key: string) => file?.tags?.[key]?.join(" · ");
-            return {
-              id,
-              trackNumber: trackNumber ?? tag("TRACKNUMBER"),
-              title: tag("TITLE") || msg("missingFileTitle"),
-              path: file?.path,
-              artist: tag("ARTIST") || tag("ALBUMARTIST") || msg("noValue"),
-              album: tag("ALBUM") || msg("noValue"),
-              canMove: moveDestinations.length > 0,
-              canCreateGroup: splitEnabled && usableFile(file),
-            };
-          })
-        : [];
-      return {
-        id: group.id,
-        name,
-        secondary:
-          artistName(group.artistId, artists) || msg("artistNotSpecified"),
-        status: renderReason(group.reason),
-        members: memberCount,
-        paths: pathCount,
-        ready: readyCount,
-        matchingHref: incomingGroupMatchingHref(group.id),
-        opened,
-        files: fileRows,
-        pathEvidence: paths,
-        destinations: moveDestinations,
-      };
-    },
   );
   const notice =
     state.notice ||
     (state.uiNotice
       ? formatUiNotice(locale, state.uiNotice)
       : state.noticeDescriptor?.code === "automaticPublished"
-        ? msg("automaticNotice", state.noticeDescriptor.params)
+        ? incomingMessage(
+            locale,
+            "automaticNotice",
+            state.noticeDescriptor.params,
+          )
         : state.noticeDescriptor
-          ? msg("noAutomaticNotice")
+          ? incomingMessage(locale, "noAutomaticNotice")
           : "");
-  const labels = {
-    caption: msg("overviewCaption"),
-    group: msg("group"),
-    filesPaths: msg("uniqueFilesPaths"),
-    ready: msg("readyTotal"),
-    status: msg("evaluationState"),
-    empty: incomingGroupsEmpty(locale),
-    number: msg("columnNumber"),
-    title: msg("columnTitle"),
-    artist: msg("columnArtist"),
-    album: msg("columnAlbum"),
-    actions: msg("columnActions"),
-    noTitle: msg("missingFileTitle"),
-    noValue: msg("noValue"),
-    expand: (name: string) => msg("filesIn", { name }),
-    openGroup: (name: string) => msg("openGroup", { name }),
-    openGroupAction: msg("openGroupAction"),
-  };
-  const listModel: ApplicationIncomingListModel = {
+  return {
     locale,
-    headingAction: {
-      label: incomingMessages[locale].refreshGroups,
-      onPress: updateState,
-    },
+    refresh: () => updateState(structuredClone(state)),
     notice,
     matchingCount: incomingMatchingCount(groups),
     publication: {
@@ -316,46 +159,50 @@ export function useIncomingScreenDemoProvider({
           ? { ...edition, reasonLabel: publicationDemoCopy[locale].manualReady }
           : edition,
       ),
-      initialStatus:
-        routeParams.get("status") === "ready" ? "ready" : undefined,
     },
-    selectedSection:
-      routeParams.get("tab") === "publication" ? "publication" : "matching",
-    onSectionChange: (section) => {
-      const next = new URLSearchParams(routeParams);
-      if (section === "publication") next.set("tab", "publication");
-      else {
-        next.delete("tab");
-        next.delete("status");
-      }
-      const query = next.toString();
-      pushHashState(query ? `#/incoming-groups?${query}` : "#/incoming-groups");
-    },
-    panel: {
-      labels,
-      rows: viewRows,
-      onToggle: toggleGroup,
-      onMove: (groupId, memberId, targetGroupId, focus) => {
-        if (focus) commitMove(groupId, memberId, targetGroupId);
-        else moveFile(groupId, memberId, targetGroupId);
-      },
-      onSplit: (groupId, memberId) => commitSplit(groupId, memberId),
-      disclosureRef: (groupId, node) => {
-        if (node) groupDisclosureRefs.current.set(groupId, node);
-        else groupDisclosureRefs.current.delete(groupId);
-      },
+    groups: {
+      rows: rows.map(
+        ({
+          group,
+          name,
+          memberCount,
+          pathCount,
+          readyCount,
+          paths,
+          folderPaths,
+        }) => {
+          const splitEnabled = canSplitGroup(group, files);
+          return {
+            id: group.id,
+            name,
+            artist: artistName(group.artistId, artists),
+            evaluation: group.reason,
+            members: memberCount,
+            paths: pathCount,
+            ready: readyCount,
+            folderPaths,
+            pathEvidence: paths,
+            files: group.fileIds.map((id) => {
+              const file = files[id];
+              const tag = (key: string) => file?.tags?.[key]?.join(" · ");
+              return {
+                id,
+                name: file?.name ?? "",
+                path: file?.path,
+                ...readSourceTrackOrder(file?.tags),
+                trackTag: tag("TRACKNUMBER"),
+                title: tag("TITLE"),
+                artist: tag("ARTIST") || tag("ALBUMARTIST"),
+                album: tag("ALBUM"),
+                canMove: true,
+                canCreateGroup: splitEnabled && usableFile(file),
+              };
+            }),
+          };
+        },
+      ),
+      move: moveFile,
+      split: splitFile,
     },
   };
-  return listModel;
-}
-
-export function IncomingScreen(props: IncomingScreenProps) {
-  const model = useIncomingScreenDemoProvider(props);
-  return (
-    <ApplicationRouteOutlet
-      route="incoming-list"
-      provider={ApplicationIncomingListBinder}
-      providerProps={{ model }}
-    />
-  );
 }

@@ -1,9 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { expect, it } from "vitest";
-import {
-  MatchingEvidenceInspector,
-  type MatchingEvidenceInspectorProps,
-} from "./MatchingEvidenceInspector";
+import { MatchingEvidenceInspector } from "./MatchingEvidenceInspector";
 import type {
   MatchingWorkspaceCandidate,
   MatchingWorkspacePosition,
@@ -99,7 +97,7 @@ const rawTags = {
 };
 
 function renderInspector(
-  overrides: Partial<MatchingEvidenceInspectorProps> = {},
+  overrides: Partial<ComponentProps<typeof MatchingEvidenceInspector>> = {},
 ) {
   return render(
     <MatchingEvidenceInspector

@@ -1,8 +1,8 @@
 import type { Locale } from "../../i18n/types";
 
-export type MetadataScope = "release" | "recording" | "track" | "audio";
+type MetadataScope = "release" | "recording" | "track" | "audio";
 
-export type MetadataKind =
+type MetadataKind =
   | "text"
   | "list"
   | "date"
@@ -18,7 +18,7 @@ export type MetadataKind =
   | "movement"
   | "genres";
 
-export interface MetadataField {
+interface MetadataField {
   key: string;
   label: string;
   scope: MetadataScope;
@@ -452,17 +452,7 @@ export const navidromeFields: MetadataField[] = definitions.map(
   }),
 );
 
-const byKey = new Map(navidromeFields.map((field) => [field.key, field]));
-
-export function fieldsForScope(scope: MetadataScope): MetadataField[] {
-  return navidromeFields.filter((field) => field.scope === scope);
-}
-
-export function fieldByKey(key: string): MetadataField | undefined {
-  return byKey.get(key);
-}
-
-export const fieldLabels = {
+const fieldLabels = {
   en: {
     title: "Title",
     titlesort: "Title sort",
@@ -645,10 +635,10 @@ export function libraryTagComparisonFieldLabel(
   locale: Locale,
 ): string {
   const labels: Record<string, string> = fieldLabels[locale];
-  return labels[key] ?? key;
+  return Object.hasOwn(labels, key) ? labels[key] : key;
 }
 
-export interface LibraryTagComparisonField {
+interface LibraryTagComparisonField {
   key: string;
   label: string;
 }

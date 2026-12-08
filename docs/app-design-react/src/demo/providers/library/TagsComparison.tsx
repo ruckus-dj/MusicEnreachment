@@ -1,9 +1,4 @@
-import { useState } from "react";
-import {
-  LibraryPositionTagEvidenceFrame,
-  LibraryPositionTagEvidenceView,
-} from "../../../ui/features/library/LibraryPositionTagEvidenceView";
-import { useI18n } from "../demoPreferences";
+import type { LibraryPositionTagEvidenceModel } from "../../../ui/features/library/LibraryPositionTagEvidenceView";
 import {
   type CatalogArtist,
   desiredTags,
@@ -28,36 +23,32 @@ import {
   projectScopedContributorTags,
 } from "./metadata/scopedContributors";
 
-export function TagsComparison({
-  release,
-  track,
-  providers = originalProviders,
-  artists = originalArtists,
-  files,
-  fileId,
-}: {
+type TagsComparisonProps = {
   release: OriginalRelease;
   track: OriginalTrack;
   providers?: OriginalRelease[];
   artists?: CatalogArtist[];
   files: SourceFiles;
   fileId?: string | null;
-}) {
-  const { locale } = useI18n();
-  const [differencesOnly, setDifferencesOnly] = useState(false);
-  const [showAll, setShowAll] = useState(false);
-  const [inspection, setInspection] = useState<{
-    fileId: string;
-    locationId: string;
-  }>();
+};
+
+export function tagsComparisonModel(
+  {
+    release,
+    track,
+    providers = originalProviders,
+    artists = originalArtists,
+    files,
+    fileId,
+  }: TagsComparisonProps,
+  locationId: string,
+): LibraryPositionTagEvidenceModel {
   const file = fileId ? files[fileId] : undefined;
   const locations = file?.locations ?? [];
   const location =
     locations.length === 1
       ? locations[0]
-      : file?.id === inspection?.fileId
-        ? locations.find(({ id }) => id === inspection?.locationId)
-        : undefined;
+      : locations.find(({ id }) => id === locationId);
   const boundRelease = providers.find(
     (candidate) =>
       candidate.id === release.providerId ||
@@ -126,37 +117,24 @@ export function TagsComparison({
     );
   }
   if (positionTitleOverride) overrides.TITLE = [...positionTitleOverride];
-  return (
-    <LibraryPositionTagEvidenceFrame
-      locale={locale}
-      hasSource={Boolean(file)}
-      locations={locations.map(({ id, path, rootId }) => ({
+  return {
+    frame: {
+      hasSource: Boolean(file),
+      locations: locations.map(({ id, path, rootId }) => ({
         id,
         label: path,
         rootId,
-      }))}
-      locationId={location?.id}
-      onLocationChange={(locationId) => {
-        if (file) setInspection({ fileId: file.id, locationId });
-      }}
-    >
-      <LibraryPositionTagEvidenceView
-        locale={locale}
-        locationPath={location?.path}
-        source={
-          location && file ? { state: "saved", tags: file.tags } : undefined
-        }
-        current={
-          track.published
-            ? { state: "saved", tags: track.published.tags }
-            : { state: "absent" }
-        }
-        comparison={{ state: "saved", provider, overrides }}
-        showAll={showAll}
-        onShowAllChange={setShowAll}
-        differencesOnly={differencesOnly}
-        onDifferencesChange={setDifferencesOnly}
-      />
-    </LibraryPositionTagEvidenceFrame>
-  );
+      })),
+      locationId: location?.id,
+    },
+    evidence: {
+      locationPath: location?.path,
+      source:
+        location && file ? { state: "saved", tags: file.tags } : undefined,
+      current: track.published
+        ? { state: "saved", tags: track.published.tags }
+        : { state: "absent" },
+      comparison: { state: "saved", provider, overrides },
+    },
+  };
 }

@@ -6,9 +6,9 @@ import {
   within,
 } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MetadataEditorHarness } from "../../../../test/MetadataEditorHarness";
 import { I18nProvider } from "../../demoPreferences";
 import { genreCatalog } from "../../genres/catalogue";
-import { MetadataEditor } from "./MetadataEditor";
 
 type TestGenreReference = { id?: string; name: string };
 
@@ -18,7 +18,7 @@ function renderEditor(
 ) {
   render(
     <I18nProvider>
-      <MetadataEditor
+      <MetadataEditorHarness
         label="Metadata"
         scope="release"
         values={{}}

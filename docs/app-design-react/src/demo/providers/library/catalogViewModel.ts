@@ -1,22 +1,18 @@
-import type { CatalogFilter } from "./availabilityRows";
+import type { LibraryListQuery } from "../../../ui/features/library/libraryListRoute";
 import type {
   CatalogArtist,
   OriginalRelease,
   OriginalTrack,
 } from "./catalogData";
-import type { AvailabilityFilter, PublicationFilter } from "./libraryRoute";
 
-export type CatalogTrack = Pick<OriginalTrack, "id" | "title" | "artistId"> & {
+type CatalogTrack = Pick<OriginalTrack, "id" | "title" | "artistId"> & {
   published: boolean;
 };
-export type CatalogRelease = Omit<OriginalRelease, "tracks"> & {
+type CatalogRelease = Omit<OriginalRelease, "tracks"> & {
   tracks: CatalogTrack[];
 };
 
-export interface CatalogFilterAxes {
-  publication: PublicationFilter;
-  availability: AvailabilityFilter;
-}
+type CatalogFilterAxes = Pick<LibraryListQuery, "publication" | "availability">;
 
 /** One position must satisfy both canonical axes at once. */
 export function trackMatchesFilterAxes<T extends { published: unknown }>(
@@ -54,16 +50,6 @@ export function releaseMatchesFilterAxes<T extends { published: unknown }>(
   return matchesPublication && matchesAvailability;
 }
 
-const axesForFilter = (filter: CatalogFilter): CatalogFilterAxes => {
-  if (filter === "published")
-    return { publication: "published", availability: "all" };
-  if (filter === "available")
-    return { publication: "all", availability: "available" };
-  if (filter === "missing")
-    return { publication: "all", availability: "missing" };
-  return { publication: "all", availability: "all" };
-};
-
 export interface AbsentCatalogEdition {
   id: string;
   year: string;
@@ -88,10 +74,9 @@ export const normalizeCatalogSearch = (value: unknown) =>
     .replace(/\s+/g, " ")
     .trim();
 
-export function artistReleases<T extends CatalogRelease>(
-  releases: T[],
-  artistId: string,
-): T[] {
+export function artistReleases<
+  T extends Pick<OriginalRelease, "artistId" | "credits">,
+>(releases: T[], artistId: string): T[] {
   return releases.filter(
     (release) =>
       release.artistId === artistId ||
@@ -129,22 +114,6 @@ function searchMissingCatalogGroups(
   });
 }
 
-export function missingCatalogGroups(
-  groups: AbsentCatalogGroup[],
-  releases: CatalogRelease[],
-  artists: CatalogArtist[],
-  query: string,
-  filter: CatalogFilter,
-) {
-  return missingCatalogGroupsForAxes(
-    groups,
-    releases,
-    artists,
-    query,
-    axesForFilter(filter),
-  );
-}
-
 /** Missing provider groups only exist outside published and available axes. */
 export function missingCatalogGroupsForAxes(
   groups: AbsentCatalogGroup[],
@@ -156,24 +125,6 @@ export function missingCatalogGroupsForAxes(
   if (axes.publication === "published" || axes.availability === "available")
     return [];
   return searchMissingCatalogGroups(groups, releases, artists, query);
-}
-
-export function catalogArtistMatches(
-  artist: CatalogArtist,
-  releases: CatalogRelease[],
-  missingGroups: AbsentCatalogGroup[],
-  query: string,
-  filter: CatalogFilter,
-  hasAudio: (track: CatalogTrack) => boolean,
-) {
-  return catalogArtistMatchesForAxes(
-    artist,
-    releases,
-    missingGroups,
-    query,
-    axesForFilter(filter),
-    hasAudio,
-  );
 }
 
 /** Artist rows combine each canonical axis across all owned positions. */

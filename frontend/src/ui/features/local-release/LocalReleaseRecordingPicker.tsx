@@ -28,7 +28,7 @@ import {
 	useLookup,
 } from "./localReleaseUi";
 
-export type LocalReleaseRecordingPickerProps = {
+type LocalReleaseRecordingPickerProps = {
 	locale: "ru" | "en";
 	replacing?: boolean;
 	findRecordings: (

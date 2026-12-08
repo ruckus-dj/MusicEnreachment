@@ -1,64 +1,58 @@
-import { createContext, type ReactNode, useContext } from "react";
+import { useState } from "react";
 import {
   IncomingTagEncodingReviewView,
   type IncomingTagEncodingReviewViewProps,
 } from "./IncomingTagEncodingReviewView";
 
-/** Tag encoding presentation data; the portable shell supplies the locale. */
+/** The reader gets explicit read intent, not the disclosure's controls. */
 export type IncomingTagEncodingReviewModel = Omit<
   IncomingTagEncodingReviewViewProps,
-  "locale"
+  "locale" | "open" | "onToggle"
 >;
 
-/**
- * Tag encoding data, or a host binder that mounts its controller around the
- * portable view. The binder supplies a module-level controller element; this
- * outlet owns the child, so a host cannot substitute its own presentation here.
- */
+type EncodingReader = {
+  key: string;
+  useModel: (readRequested: boolean) => IncomingTagEncodingReviewModel;
+};
+
 export type IncomingTagEncodingReviewSource =
   | IncomingTagEncodingReviewModel
-  | { bind: (children: ReactNode) => ReactNode };
+  | EncodingReader;
 
-const EncodingModelContext =
-  createContext<IncomingTagEncodingReviewModel | null>(null);
+type EncodingLocale = Pick<IncomingTagEncodingReviewViewProps, "locale">;
 
-/** Host adapter: binds tag encoding data without rendering the portable view. */
-export function IncomingTagEncodingReviewDataBinder({
-  model,
-  children,
-}: {
-  model: IncomingTagEncodingReviewModel;
-  children: ReactNode;
-}) {
-  return (
-    <EncodingModelContext.Provider value={model}>
-      {children}
-    </EncodingModelContext.Provider>
-  );
-}
-
-function BoundIncomingTagEncodingReviewView({
+function MountedIncomingTagEncodingReviewView({
+  useModel,
   locale,
-}: {
-  locale: IncomingTagEncodingReviewViewProps["locale"];
-}) {
-  const model = useContext(EncodingModelContext);
-  if (!model) throw new Error("missing incoming tag encoding view model");
-  return <IncomingTagEncodingReviewView {...model} locale={locale} />;
+}: Pick<EncodingReader, "useModel"> & EncodingLocale) {
+  const [open, setOpen] = useState(false);
+  const model = useModel(open);
+  return (
+    <IncomingTagEncodingReviewView
+      {...model}
+      locale={locale}
+      open={open}
+      onToggle={setOpen}
+    />
+  );
 }
 
 export function IncomingTagEncodingReviewOutlet({
   source,
   locale,
-}: {
-  source: IncomingTagEncodingReviewSource;
-  locale: IncomingTagEncodingReviewViewProps["locale"];
-}) {
-  const view = <BoundIncomingTagEncodingReviewView locale={locale} />;
-  if ("bind" in source) return <>{source.bind(view)}</>;
+}: { source: IncomingTagEncodingReviewSource } & EncodingLocale) {
+  if ("useModel" in source)
+    return (
+      <MountedIncomingTagEncodingReviewView
+        key={source.key}
+        useModel={source.useModel}
+        locale={locale}
+      />
+    );
   return (
-    <IncomingTagEncodingReviewDataBinder model={source}>
-      {view}
-    </IncomingTagEncodingReviewDataBinder>
+    <MountedIncomingTagEncodingReviewView
+      locale={locale}
+      useModel={() => source}
+    />
   );
 }

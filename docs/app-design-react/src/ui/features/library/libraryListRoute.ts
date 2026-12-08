@@ -12,6 +12,8 @@ import type { LibraryView } from "./libraryView";
 
 export type LibraryListQuery = LibraryArtistQueryState;
 
+export const LIBRARY_PAGE_SIZE = 50;
+
 export const defaultLibraryListQuery: LibraryListQuery = {
   view: "artists",
   query: "",
@@ -32,9 +34,22 @@ const availabilities = new Set<LibraryAvailabilityFilter>([
   "missing",
 ]);
 
+export function libraryFilterAxes(
+  filter: string | null,
+): Pick<LibraryListQuery, "publication" | "availability"> {
+  return {
+    publication:
+      filter === "published" ? filter : defaultLibraryListQuery.publication,
+    availability:
+      filter === "available" || filter === "missing"
+        ? filter
+        : defaultLibraryListQuery.availability,
+  };
+}
+
 /**
- * Reads `#/library` using the product query names and defaults. Query-less and
- * malformed values fall back to the defaults; other routes return `undefined`.
+ * Reads `#/library`, including legacy `filter`/`page` links. Explicit axes
+ * and offsets take precedence even when malformed. Other routes return undefined.
  */
 export function parseLibraryListRoute(
   route: string,
@@ -50,7 +65,13 @@ export function parseLibraryListRoute(
   const requestedAvailability = params.get(
     "availability",
   ) as LibraryAvailabilityFilter | null;
+  const legacyAxes = libraryFilterAxes(
+    params.has("publication") || params.has("availability")
+      ? null
+      : params.get("filter"),
+  );
   const requestedOffset = Number(params.get("offset") ?? 0);
+  const requestedPage = Number(params.get("page") ?? 0);
   return {
     view:
       requestedView && views.has(requestedView)
@@ -60,14 +81,17 @@ export function parseLibraryListRoute(
     publication:
       requestedPublication && publications.has(requestedPublication)
         ? requestedPublication
-        : defaultLibraryListQuery.publication,
+        : legacyAxes.publication,
     availability:
       requestedAvailability && availabilities.has(requestedAvailability)
         ? requestedAvailability
-        : defaultLibraryListQuery.availability,
-    offset:
-      Number.isSafeInteger(requestedOffset) && requestedOffset > 0
+        : legacyAxes.availability,
+    offset: params.has("offset")
+      ? Number.isSafeInteger(requestedOffset) && requestedOffset > 0
         ? requestedOffset
+        : defaultLibraryListQuery.offset
+      : Number.isSafeInteger(requestedPage) && requestedPage > 0
+        ? (requestedPage - 1) * LIBRARY_PAGE_SIZE
         : defaultLibraryListQuery.offset,
   };
 }

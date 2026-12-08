@@ -1,4 +1,4 @@
-import { type MouseEvent, type ReactElement, useContext } from "react";
+import { type MouseEvent, useContext } from "react";
 import {
   Checkbox,
   Disclosure,
@@ -9,13 +9,15 @@ import {
 import { AppButton } from "../../components/AppButton";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
-import { ArtistReleasePositionsView } from "./ArtistReleasePositionsView";
+import { ArtistReleasePositionsOutlet } from "./ArtistReleasePositionsView";
 import type { ArtistEditionModel, ArtistTagFocus } from "./ArtistScreenView";
 import { type CatalogueMessage, catalogueMessage } from "./catalogueMessages";
 import { catalogueStyles } from "./catalogueStyles";
 import { LibraryEditionArtwork } from "./LibraryEditionArtwork";
+import { LibrarySelectionControlContext } from "./LibrarySelectionWorkspace";
 import { libraryRowsMessage } from "./libraryRowsMessages";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
+import { ReleaseMetadataEditorOutlet } from "./metadata/ReleaseMetadataEditorOutlet";
 
 const headerClass =
   "grid min-w-0 cursor-pointer grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-3 py-2 text-left transition-colors motion-safe:duration-100 hover:bg-[var(--raised)] group-data-[expanded]:bg-[var(--accent-soft)] sm:flex sm:flex-wrap sm:items-center sm:gap-3 sm:px-4";
@@ -33,15 +35,9 @@ const summaryArtworkWash =
   "pointer-events-none absolute inset-y-0 -inset-x-1 rounded-xl bg-[linear-gradient(110deg,color-mix(in_srgb,#a9765a_8%,transparent),transparent_72%)]";
 
 /** The host may attach a provider release page without widening the shared model. */
-export type ArtistEditionRowModel = ArtistEditionModel & {
+type ArtistEditionRowModel = ArtistEditionModel & {
   providerHref?: string | null;
 };
-
-/** Defers mounting a lazy slot until its disclosure is actually expanded. */
-function ExpandedOnly({ children }: { children: ReactElement }) {
-  const state = useContext(DisclosureStateContext);
-  return state?.isExpanded ? children : null;
-}
 
 function EditionCheckbox({
   locale,
@@ -50,7 +46,10 @@ function EditionCheckbox({
   locale: Locale;
   edition: ArtistEditionModel;
 }) {
-  const selection = edition.selection;
+  const control = useContext(LibrarySelectionControlContext);
+  const selection = control
+    ? control({ kind: "release", id: edition.key })
+    : edition.selection;
   if (!selection) return null;
   return (
     <Checkbox
@@ -83,6 +82,7 @@ function EditionCard({
 }) {
   const state = useContext(DisclosureStateContext);
   const expanded = state?.isExpanded ?? false;
+  const positions = edition.positions ?? { state: "ready", tracks: [] };
   const m = (key: CatalogueMessage, values?: Record<string, string | number>) =>
     catalogueMessage(locale, key, values);
 
@@ -170,18 +170,15 @@ function EditionCard({
               : `${edition.publishedCount} ${m("publishedCount")} · ${m("providerCompletenessUnknown")}`}
           </span>
         </div>
-        {(edition.titleHref || edition.deletion) && (
+        {edition.titleHref && (
           <div className={actionsClass}>
-            {edition.titleHref && (
-              <a
-                href={edition.titleHref}
-                className={openLinkClass}
-                aria-label={`${libraryRowsMessage(locale, "openRelease")}: ${edition.ariaLabel}`}
-              >
-                {libraryRowsMessage(locale, "openRelease")}
-              </a>
-            )}
-            {edition.deletion}
+            <a
+              href={edition.titleHref}
+              className={openLinkClass}
+              aria-label={`${libraryRowsMessage(locale, "openRelease")}: ${edition.ariaLabel}`}
+            >
+              {libraryRowsMessage(locale, "openRelease")}
+            </a>
           </div>
         )}
       </div>
@@ -202,21 +199,19 @@ function EditionCard({
             }
             className="grid min-w-0 gap-3"
           >
-            {edition.editor}
+            <ReleaseMetadataEditorOutlet
+              source={edition.editor}
+              visible={expanded}
+            />
           </div>
         )}
-        {edition.publication}
-        {edition.positions ? (
-          <ExpandedOnly>{edition.positions}</ExpandedOnly>
-        ) : (
-          <ArtistReleasePositionsView
+        {(expanded || !("useModel" in positions)) && (
+          <ArtistReleasePositionsOutlet
             locale={locale}
+            releaseId={edition.key}
             releaseTitle={edition.title}
             releaseSelection={edition.trackSelection}
-            positions={{
-              state: "ready",
-              tracks: edition.tracks ?? [],
-            }}
+            source={positions}
           />
         )}
       </DisclosurePanel>

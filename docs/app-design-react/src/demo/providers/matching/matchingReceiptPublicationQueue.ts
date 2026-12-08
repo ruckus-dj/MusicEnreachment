@@ -73,7 +73,7 @@ export type MatchingReceiptPublicationQueuePort = {
   submit: (submission: MatchingReceiptPublicationSubmission) => void;
 };
 
-export type MatchingReceiptPublicationCatalog = {
+type MatchingReceiptPublicationCatalog = {
   releases: Readonly<IncomingReleases>;
   files: IncomingFiles;
   artists: readonly CatalogArtist[];

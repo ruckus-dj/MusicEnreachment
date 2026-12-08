@@ -26,8 +26,8 @@ const api = vi.hoisted(() => ({
 vi.mock("../../api/generated/client", () => api);
 
 import {
-  IncomingReceiptPublication,
   type IncomingReceiptPublicationPosition,
+  incomingReceiptPublicationSource,
 } from "./IncomingReceiptPublication";
 
 const releaseId = "release-1";
@@ -121,25 +121,28 @@ const succeededPublication: OperationResponse = {
   updated_at: "2026-12-02T12:00:01Z",
 };
 
-function harness() {
-  const queryClient = new QueryClient({
+function harness(
+  receiptPositions: readonly IncomingReceiptPublicationPosition[] = positions,
+  queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  });
+  }),
+  open = true,
+) {
   return (
     <QueryClientProvider client={queryClient}>
       <I18nProvider>
-        <IncomingReceiptPublication
-          locale="ru"
-          releaseId={releaseId}
-          positions={positions}
-        >
+        {open && (
           <MatchingReceiptPublicationOutlet
-            source={{ bind: (children) => children }}
+            source={incomingReceiptPublicationSource({
+              locale: "ru",
+              releaseId,
+              positions: receiptPositions,
+            })}
             locale="ru"
             releaseTitle="Release"
             onBack={() => {}}
           />
-        </IncomingReceiptPublication>
+        )}
       </I18nProvider>
     </QueryClientProvider>
   );
@@ -161,6 +164,88 @@ beforeEach(() => {
       close = vi.fn();
     },
   );
+});
+
+it("admits only an included position with its explicitly selected matching proof", async () => {
+  const alternative = {
+    ...waitingReceipt,
+    trackSourceId: publishedReceipt.trackSourceId,
+    mediaVariantId: publishedReceipt.mediaVariantId,
+  };
+  const scopedPositions = [
+    {
+      ...positions[0],
+      sources: [
+        ...positions[0].sources,
+        { id: "alternate", label: "alternate.flac", receipt: alternative },
+      ],
+    },
+    positions[1],
+  ];
+  api.getLibraryFirstPublicationPreview.mockImplementation(
+    async (_releaseId: string, positionId: string) => ({
+      status: 200,
+      data: previewFor(positionId, alternative),
+    }),
+  );
+  api.startLibraryFirstPublication.mockResolvedValue({
+    status: 202,
+    data: { publication: queuedPublication },
+  });
+  api.getOperation.mockResolvedValue({
+    status: 200,
+    data: queuedPublication,
+  });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const { rerender } = render(harness(scopedPositions, queryClient));
+  const confirm = screen.getByRole("button", {
+    name: "Опубликовать готовые позиции",
+  });
+  const exclude = screen.getByRole("checkbox", {
+    name: "Включить позицию: 2. Published",
+  });
+  fireEvent.click(exclude);
+  expect(confirm).toBeDisabled();
+  expect(
+    api.getLibraryFirstPublicationPreview.mock.calls.some(
+      ([, position]) => position === waitingPositionId,
+    ),
+  ).toBe(false);
+
+  fireEvent.click(await screen.findByRole("radio", { name: "alternate.flac" }));
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(screen.getByRole("radio", { name: "Файл не выбран" }));
+  expect(confirm).toBeDisabled();
+  fireEvent.click(screen.getByRole("radio", { name: "alternate.flac" }));
+  await waitFor(() => expect(confirm).toBeEnabled());
+  fireEvent.click(confirm);
+
+  await waitFor(() =>
+    expect(api.startLibraryFirstPublication).toHaveBeenCalledExactlyOnceWith(
+      releaseId,
+      waitingPositionId,
+      expect.objectContaining({
+        receipt: {
+          kind: alternative.kind,
+          request_id: alternative.requestId,
+          track_source_id: alternative.trackSourceId,
+        },
+        media_variant_id: alternative.mediaVariantId,
+      }),
+    ),
+  );
+  expect(screen.getByRole("radio", { name: "alternate.flac" })).toBeDisabled();
+  expect(
+    screen.getByRole("checkbox", { name: "Включить позицию: 1. Waiting" }),
+  ).toBeDisabled();
+  rerender(harness(scopedPositions, queryClient, false));
+  rerender(harness(scopedPositions, queryClient));
+  const frozen = await screen.findByRole("radio", { name: "alternate.flac" });
+  expect(frozen).toBeChecked();
+  expect(frozen).toBeDisabled();
+  expect(api.startLibraryFirstPublication).toHaveBeenCalledTimes(1);
 });
 
 afterEach(() => {

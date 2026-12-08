@@ -15,7 +15,7 @@ import type {
 } from "./libraryDetailRoute";
 import type { LibraryView } from "./libraryView";
 
-export type LibraryFilterAxes = {
+type LibraryFilterAxes = {
   publication: LibraryPublicationFilter;
   availability: LibraryAvailabilityFilter;
 };

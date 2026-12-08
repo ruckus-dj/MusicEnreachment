@@ -54,7 +54,7 @@ const stateMessages: Record<
   skipped: "skipped",
 };
 
-export interface SourceAnalysisStepsProps {
+interface SourceAnalysisStepsProps {
   readonly locale: SourceInspectorLocale;
   readonly steps: Readonly<
     Partial<Record<SourceInspectorStepName, SourceInspectorStepStatus>>

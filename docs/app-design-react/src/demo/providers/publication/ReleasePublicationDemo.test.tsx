@@ -1,6 +1,8 @@
 import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { AggregatePublicationPreviewView } from "../../../ui/features/library/AggregatePublicationPreviewView";
+import { useI18n } from "../demoPreferences";
 import type {
   CatalogArtist,
   OriginalRelease,
@@ -9,10 +11,25 @@ import type {
 } from "../library/catalogData";
 import type { DemoPublicationCatalog } from "./libraryPublicationDemo";
 import {
-  ReleasePublicationDemo,
   type ReleasePublicationDemoProvider,
+  useReleasePublicationDemoModel,
 } from "./ReleasePublicationDemo";
 import { useReleasePublicationPreviewState } from "./useReleasePublicationPreviewState";
+
+function ReleasePublicationDemo(
+  props: Parameters<typeof useReleasePublicationDemoModel>[0],
+) {
+  const { locale } = useI18n();
+  const model = useReleasePublicationDemoModel(props);
+  return (
+    <AggregatePublicationPreviewView
+      {...model}
+      locale={locale}
+      inlineInspector
+      hideHeading
+    />
+  );
+}
 
 const artist: CatalogArtist = { id: "artist", name: "Artist" };
 

@@ -1,41 +1,18 @@
 import {
-  type ComponentProps,
-  type ComponentType,
-  createContext,
-  type ReactNode,
-  useContext,
-} from "react";
-import { SourceArtifactCleanupView } from "./SourceArtifactCleanupView";
+  SourceArtifactCleanupView,
+  type SourceArtifactCleanupViewProps,
+} from "./SourceArtifactCleanupView";
 
-export type SourceCleanupModel = ComponentProps<
-  typeof SourceArtifactCleanupView
->;
+export type SourceCleanupModel = SourceArtifactCleanupViewProps;
 
-/** Cleanup data, or a host component that binds its own hook to this view. */
-export type SourceCleanupSource =
-  | SourceCleanupModel
-  | { Component: ComponentType<{ children: ReactNode }> };
+/** Keep the reader implementation fixed for a mount. */
+export type SourceCleanupReader = { useModel: () => SourceCleanupModel };
 
-const CleanupModelContext = createContext<SourceCleanupModel | null>(null);
+/** Cleanup data, or a lazy reader that runs only on the loaded list page. */
+export type SourceCleanupSource = SourceCleanupModel | SourceCleanupReader;
 
-/** Host adapter: binds cleanup data without rendering the portable view. */
-export function SourceCleanupDataBinder({
-  model,
-  children,
-}: {
-  model: SourceCleanupModel;
-  children: ReactNode;
-}) {
-  return (
-    <CleanupModelContext.Provider value={model}>
-      {children}
-    </CleanupModelContext.Provider>
-  );
-}
-
-function BoundCleanupView() {
-  const model = useContext(CleanupModelContext);
-  if (!model) throw new Error("missing source cleanup view model");
+function ReadCleanup({ useModel }: SourceCleanupReader) {
+  const model = useModel();
   return <SourceArtifactCleanupView {...model} />;
 }
 
@@ -44,17 +21,9 @@ export function SourceCleanupOutlet({
 }: {
   source: SourceCleanupSource;
 }) {
-  if ("Component" in source) {
-    const { Component } = source;
-    return (
-      <Component>
-        <BoundCleanupView />
-      </Component>
-    );
-  }
-  return (
-    <SourceCleanupDataBinder model={source}>
-      <BoundCleanupView />
-    </SourceCleanupDataBinder>
+  return "useModel" in source ? (
+    <ReadCleanup useModel={source.useModel} />
+  ) : (
+    <SourceArtifactCleanupView {...source} />
   );
 }

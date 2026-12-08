@@ -8,7 +8,7 @@ import {
 import { genreMessages } from "../library/genreMessages";
 import type { LocalReleaseGenre } from "./localReleaseFormModel";
 
-export type LocalReleaseGenreFieldProps = {
+type LocalReleaseGenreFieldProps = {
   locale: "ru" | "en";
   value: readonly LocalReleaseGenre[];
   onChange: (next: LocalReleaseGenre[]) => void;
@@ -28,25 +28,31 @@ export type LocalReleaseGenreSelectionAdapter = {
   ) => LocalReleaseGenre[];
 };
 
-type LocalReleaseGenreCatalogBinding = {
+export type LocalReleaseGenreCatalogModel = {
   catalog: GenrePickerCatalog;
   selection?: LocalReleaseGenreSelectionAdapter;
 };
 
 const LocalReleaseGenreCatalogContext =
-  createContext<LocalReleaseGenreCatalogBinding | null>(null);
+  createContext<LocalReleaseGenreCatalogModel | null>(null);
 
-/** Host-facing data shape for a stable Local release genre catalog provider. */
-export type LocalReleaseGenreCatalogProviderProps = {
+export function LocalReleaseGenreCatalogContent({
+  useModel,
+  children,
+}: {
+  useModel: () => LocalReleaseGenreCatalogModel;
   children: ReactNode;
-  /** Demo hosts may bind an already-built model instead of a live hook. */
-  model?: GenrePickerCatalog;
-  /** Demo-only selection projection; live leaves this unset. */
-  selection?: LocalReleaseGenreSelectionAdapter;
-};
+}) {
+  const model = useModel();
+  return (
+    <LocalReleaseGenreCatalogBinder {...model}>
+      {children}
+    </LocalReleaseGenreCatalogBinder>
+  );
+}
 
 /** Binds one genre catalog lifetime to the portable genre leaf below. */
-export function LocalReleaseGenreCatalogBinder({
+function LocalReleaseGenreCatalogBinder({
   catalog,
   selection,
   children,

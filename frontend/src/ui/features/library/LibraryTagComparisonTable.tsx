@@ -13,7 +13,7 @@ const cellClass =
 const checkboxClass =
   "react-aria-Checkbox ui-checkbox inline-flex min-h-8 cursor-pointer items-center gap-[7px] pointer-coarse:min-h-10 data-[focus-visible]:outline-2 data-[focus-visible]:outline-[var(--focus)] data-[focus-visible]:outline-offset-2 [&_.checkbox]:grid [&_.checkbox]:size-4 [&_.checkbox]:place-items-center [&_.checkbox]:border [&_.checkbox]:border-[var(--control)] [&_.checkbox]:bg-[var(--surface)] [&_.checkbox]:text-[var(--button-text)] data-[selected]:[&_.checkbox]:border-[var(--accent)] data-[selected]:[&_.checkbox]:bg-[var(--accent)]";
 
-export const libraryTagComparisonCopy = {
+const libraryTagComparisonCopy = {
   en: {
     field: "Field",
     source: "Source file",
@@ -69,7 +69,7 @@ function LibraryTagCheckbox({
   );
 }
 
-export function LibraryTagDifferencesControl({
+function LibraryTagDifferencesControl({
   locale,
   selected,
   onChange,
@@ -87,20 +87,20 @@ export function LibraryTagDifferencesControl({
   );
 }
 
-export type LibraryTagComparisonColumn = {
+type LibraryTagComparisonColumn = {
   id: string;
   label: string;
   notice?: string;
 };
 
-export type LibraryTagComparisonRow = {
+type LibraryTagComparisonRow = {
   key: string;
   label?: string;
   values: readonly (readonly string[] | null)[];
   different?: boolean;
 };
 
-export function LibraryTagComparisonTable({
+function LibraryTagComparisonTable({
   columns,
   fieldLabel,
   rows,
@@ -179,12 +179,12 @@ export type LibraryTagComparisonProvider = {
   tags?: LibraryTagValues;
 };
 
-export type LibraryTagComparisonKnownField = {
+type LibraryTagComparisonKnownField = {
   key: string;
   label?: string;
 };
 
-export type LibraryTagEvidenceComparisonProps = {
+type LibraryTagEvidenceComparisonProps = {
   locale: "en" | "ru";
   source?: LibraryTagValues;
   current?: LibraryTagValues;

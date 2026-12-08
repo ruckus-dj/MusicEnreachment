@@ -27,7 +27,7 @@ import {
 } from "./localReleaseUi";
 import type { LocalReleaseFormController } from "./useLocalReleaseForm";
 
-export type LocalReleaseFormProps = {
+type LocalReleaseFormProps = {
 	locale: "ru" | "en";
 	form: LocalReleaseFormController;
 	heading: string;

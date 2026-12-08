@@ -1,14 +1,13 @@
 import {
   type ComponentProps,
   type ComponentType,
-  createContext,
-  type ReactNode,
-  type RefObject,
-  useContext,
+  useRef,
+  useState,
 } from "react";
 import { AppButton } from "../../components/AppButton";
 import { GitHubTokenFormView } from "../tools/GitHubTokenFormView";
 import {
+  completedInstallText,
   OperationProgressView,
   type OperationProgressViewProps,
 } from "./OperationProgressView";
@@ -18,13 +17,38 @@ import { SetupGenreCatalogView } from "./SetupGenreCatalogView";
 import { SetupAcoustIDView, SetupProvidersView } from "./SetupProvidersView";
 import { SetupPublicationOptions } from "./SetupPublicationOptions";
 import { SetupSummaryView } from "./SetupSummaryView";
-import { SetupToolCardsView } from "./SetupToolCardsView";
+import {
+  type SetupToolCard,
+  SetupToolCardsView,
+  type SetupToolCardsViewProps,
+  type SetupToolKind,
+} from "./SetupToolCardsView";
 import { SetupToolConfirmationView } from "./SetupToolConfirmationView";
 import {
   SetupPlatformStep,
   type SetupPlatformStepProps,
   SetupWizard,
 } from "./SetupWizard";
+import {
+  type SetupFeedback,
+  setupFeedbackText,
+  setupMessages,
+} from "./setupMessages";
+import type {
+  SetupConfirmInstallOutcome,
+  SetupDownload,
+  SetupInstallOutcome,
+  SetupInstallPlan,
+  SetupLiveWorkflow,
+  SetupWorkflow,
+} from "./setupWorkflow";
+import {
+  type SetupAlertFocusKey,
+  useSetupAlertFocus,
+} from "./useSetupAlertFocus";
+import { useSetupLiveWorkflow } from "./useSetupLiveWorkflow";
+import { useSetupTriggerFocus } from "./useSetupTriggerFocus";
+import { useSetupWorkflow } from "./useSetupWorkflow";
 
 export type SetupScreenWizardView = {
   step: number;
@@ -38,97 +62,114 @@ export type SetupScreenWizardView = {
   onNext: () => void;
 };
 
-export type SetupScreenCompletedOperationView = {
-  key: string;
+type SetupScreenCompletedOperationView = Pick<
+  NonNullable<OperationProgressViewProps["snapshot"]>,
+  "kind" | "tool"
+> & { id: string };
+
+type SetupStepError = {
   text: string;
+  focusKey?: SetupAlertFocusKey;
 };
 
+export type SetupManagedToolCard =
+  | Extract<SetupToolCard, { state: "ready" }>
+  | Omit<Extract<SetupToolCard, { state: "install" }>, "action">;
+
 export type SetupScreenToolsStepView = {
+  locale: "en" | "ru";
   description?: string;
   refresh?: {
-    label: string;
-    disabled?: boolean;
     onPress: () => void;
   };
-  cards?: ComponentProps<typeof SetupToolCardsView>;
-  confirmation?: ComponentProps<typeof SetupToolConfirmationView>;
   completed?: readonly SetupScreenCompletedOperationView[];
   operations?: readonly {
     id: string;
-    source: SetupStepSource<OperationProgressViewProps, { id: string }>;
+    source: SetupStepSource<OperationProgressViewProps>;
   }[];
-  error?: {
-    text: string;
-    errorRef?: RefObject<HTMLParagraphElement | null>;
-  };
+  error?: SetupFeedback;
+  /** A newly discovered conflicting installation also needs attention. */
+  installationConflict?: boolean;
   operationError?: {
-    text: string;
-    errorRef?: RefObject<HTMLParagraphElement | null>;
-    retryLabel: string;
-    discovering?: boolean;
+    feedback: SetupFeedback;
     onRetry: () => void;
   };
-  loadingOperations?: string;
-  requestPending?: string;
+  loadingOperations?: boolean;
+  pending?: boolean;
   token?: ComponentProps<typeof GitHubTokenFormView>;
+  managed?: {
+    cards: {
+      tools: readonly SetupManagedToolCard[];
+      nextTool?: SetupToolKind;
+      installDisabled?: boolean;
+    };
+    /** A change invalidates both visible and in-flight approval evidence. */
+    revision?: string;
+    requestInstall: (
+      kind: SetupToolKind,
+    ) => SetupInstallOutcome | Promise<SetupInstallOutcome>;
+    confirmInstall: (
+      plan: SetupInstallPlan,
+    ) => SetupConfirmInstallOutcome | Promise<SetupConfirmInstallOutcome>;
+    downloads?: readonly SetupDownload[];
+    token?: {
+      simulatedCopy?: ComponentProps<
+        typeof GitHubTokenFormView
+      >["simulatedCopy"];
+      hasToken: boolean;
+      save: (draft: string) => boolean;
+      remove: () => void;
+    };
+  };
 };
 
 export type SetupScreenMetadataStepView = {
   providers: Omit<ComponentProps<typeof SetupProvidersView>, "acoustID">;
-  acoustID?: SetupStepSource<
-    ComponentProps<typeof SetupAcoustIDView>,
-    SetupAcoustIDProviderProps
-  >;
-  error?: {
-    text: string;
-    errorRef?: RefObject<HTMLParagraphElement | null>;
+  acoustID?: SetupStepSource<ComponentProps<typeof SetupAcoustIDView>>;
+  acoustIDCommands?: {
+    hasKey: boolean;
+    verified: boolean;
+    save: (draft: string) => boolean;
+    remove: () => void;
   };
+  invalidConfiguration?: boolean;
+  error?: SetupStepError;
 };
 
-export type SetupAcoustIDProviderProps = {
-  hasKey: boolean;
-  verified?: boolean;
-  onChanged: () => unknown;
-  onBusyChange?: (busy: boolean) => void;
-  disabled?: boolean;
-};
-
-export type SetupScreenPublicationStepView<
-  MetadataP extends object = Record<string, never>,
-> = {
+export type SetupScreenPublicationStepView = {
   directory: ComponentProps<typeof SetupDirectoryStepBody>;
   options: ComponentProps<typeof SetupPublicationOptions>;
   genres: ComponentProps<typeof SetupGenreCatalogView>;
-  metadata?: SetupStepSource<SetupScreenMetadataStepView, MetadataP>;
+  metadata?: SetupStepSource<SetupScreenMetadataStepView>;
+};
+
+type SetupPublicationStepLayoutProps = Omit<
+  SetupScreenPublicationStepView,
+  "genres"
+> & {
+  genres: SetupStepSource<SetupScreenPublicationStepView["genres"]>;
 };
 
 export type SetupScreenSummaryStepView = ComponentProps<
   typeof SetupSummaryView
 >;
 
-type SetupStepProvider<Props extends object> = {
-  Component: ComponentType<Props & { children: ReactNode }>;
-  props: Props;
-  /** Remount identity for a fresh read on an existing mount boundary. */
+type SetupStepHookSource<Model> = {
+  /** Called only while this outlet is mounted. Keep the hook layout stable for a given key. */
+  useModel: () => Model;
+  /** Change to reset the mounted step's hook state and effects. */
   key?: string | number;
 };
 
-type SetupStepSource<Model, Props extends object> =
-  | Model
-  | SetupStepProvider<Props>;
+export type SetupStepSource<Model> = Model | SetupStepHookSource<Model>;
 
-export type SetupScreenViewProps<
-  SummaryP extends object = Record<string, never>,
-  ToolsP extends object = Record<string, never>,
-  MetadataP extends object = Record<string, never>,
-> = {
+type SetupScreenContent = {
   locale: "en" | "ru";
-  wizard: SetupScreenWizardView;
   platform?: SetupPlatformStepProps;
   directories: ComponentProps<typeof SetupDirectoryStepBody>;
-  tools?: SetupStepSource<SetupScreenToolsStepView, ToolsP>;
-  publication: SetupScreenPublicationStepView<MetadataP>;
-  summary?: SetupStepSource<SetupScreenSummaryStepView, SummaryP>;
+  tools?: SetupStepSource<SetupScreenToolsStepView>;
+  publication: SetupPublicationStepLayoutProps;
+  summary?: SetupStepSource<SetupScreenSummaryStepView>;
   summaryRecheck?: {
     label: string;
     disabled?: boolean;
@@ -136,82 +177,384 @@ export type SetupScreenViewProps<
   };
 };
 
-/** Pure tools step content shared by the demo provider and the app controller. */
+export type SetupScreenLayoutProps = SetupScreenContent & {
+  wizard: SetupScreenWizardView;
+};
+
+export type SetupWorkflowViewProps = Omit<
+  SetupScreenContent,
+  "publication" | "summary" | "summaryRecheck"
+> & {
+  workflow: SetupWorkflow;
+  publication: Omit<SetupScreenPublicationStepView, "directory"> & {
+    directory: Omit<SetupScreenPublicationStepView["directory"], "fields"> & {
+      fields: readonly (Omit<
+        SetupScreenPublicationStepView["directory"]["fields"][number],
+        "onSelect"
+      > & {
+        onSelect: (path: string) => boolean;
+      })[];
+    };
+  };
+  summaryValues: SetupScreenSummaryStepView["values"];
+};
+
+export type SetupScreenViewProps =
+  | SetupScreenLayoutProps
+  | SetupWorkflowViewProps
+  | SetupLiveViewProps;
+
+export type SetupLiveViewProps = Omit<
+  SetupScreenLayoutProps,
+  "wizard" | "summaryRecheck"
+> & {
+  liveWorkflow: SetupLiveWorkflow;
+};
+
+type SetupInstallReview = {
+  revision: string | undefined;
+  generation: number;
+  plan?: SetupInstallPlan;
+  confirmError?: SetupFeedback;
+  requestError?: SetupFeedback;
+  installIssue?: SetupFeedback;
+};
+
+/** Tools step content and focus management shared by both hosts. */
 function SetupToolsStepBody({
+  locale,
   description,
   refresh,
-  cards,
-  confirmation,
   completed,
   operations,
   error,
+  installationConflict,
   operationError,
   loadingOperations,
-  requestPending,
+  pending,
   token,
+  managed,
 }: SetupScreenToolsStepView) {
+  const triggerFocus = useSetupTriggerFocus();
+  const alert = useRef<HTMLParagraphElement>(null);
+  const operationAlert = useRef<HTMLParagraphElement>(null);
+  const [review, setReview] = useState<SetupInstallReview>({
+    revision: managed?.revision,
+    generation: 0,
+  });
+  if (review.revision !== managed?.revision) {
+    setReview({
+      ...review,
+      revision: managed?.revision,
+      generation: review.generation + 1,
+      plan: undefined,
+      confirmError: undefined,
+    });
+  }
+  const installPlan =
+    review.revision === managed?.revision ? review.plan : undefined;
+  const invalidateReview = () => {
+    setReview((current) => ({
+      ...current,
+      generation: current.generation + 1,
+      plan: undefined,
+      confirmError: undefined,
+    }));
+  };
+  const updateReview = (
+    update: Partial<Omit<SetupInstallReview, "revision" | "generation">>,
+  ) => {
+    setReview((current) =>
+      current.generation === review.generation
+        ? { ...current, ...update }
+        : current,
+    );
+  };
+  const copy = setupMessages[locale];
+  const managedCards: SetupToolCardsViewProps | undefined = managed
+    ? {
+        locale,
+        nextTool: managed.cards.nextTool,
+        tools: managed.cards.tools.map((tool) =>
+          tool.state !== "install"
+            ? tool
+            : {
+                ...tool,
+                pending: tool.pending || pending,
+                onSelect: (identity) => {
+                  if (managed.revision !== undefined) invalidateReview();
+                  tool.onSelect(identity);
+                },
+                action: {
+                  disabled:
+                    !!managed.cards.installDisabled ||
+                    !tool.selected ||
+                    !!tool.pending ||
+                    !!pending ||
+                    !!installPlan,
+                  onPress: async () => {
+                    updateReview({ requestError: undefined });
+                    const outcome = await managed.requestInstall(tool.kind);
+                    updateReview({
+                      installIssue:
+                        outcome.kind === "missingPath"
+                          ? { kind: "message", key: "missingPath" }
+                          : undefined,
+                      plan:
+                        outcome.kind === "conflicts" ? outcome.plan : undefined,
+                      requestError:
+                        outcome.kind === "rejected"
+                          ? outcome.feedback
+                          : undefined,
+                    });
+                  },
+                },
+              },
+        ),
+      }
+    : undefined;
+  const feedback = error ?? review.requestError;
+  useSetupAlertFocus(alert, feedback);
+  useSetupAlertFocus(alert, installationConflict);
+  useSetupAlertFocus(operationAlert, operationError?.feedback);
   return (
     <div>
       {description && <p>{description}</p>}
       {refresh && (
-        <AppButton isDisabled={refresh.disabled} onPress={refresh.onPress}>
-          {refresh.label}
+        <AppButton
+          isDisabled={pending}
+          onPress={() => {
+            updateReview({ requestError: undefined });
+            refresh.onPress();
+          }}
+        >
+          {copy.toolCatalogRefresh}
         </AppButton>
       )}
-      {cards && <SetupToolCardsView {...cards} />}
-      {confirmation && <SetupToolConfirmationView {...confirmation} />}
+      {managedCards && (
+        <SetupToolCardsView
+          {...managedCards}
+          onInstallTrigger={triggerFocus.capture}
+        />
+      )}
+      {managed && installPlan && (
+        <SetupToolConfirmationView
+          {...installPlan}
+          title={copy.confirmOverwrite}
+          packageName={copy[installPlan.kind]}
+          confirmLabel={copy.confirmOverwriteButton}
+          cancelLabel={copy.cancel}
+          busy={pending}
+          busyLabel={copy.startingToolDownload}
+          error={
+            review.confirmError &&
+            setupFeedbackText(review.confirmError, locale)
+          }
+          onConfirm={async () => {
+            updateReview({ confirmError: undefined, requestError: undefined });
+            const outcome = await managed.confirmInstall(installPlan);
+            if (outcome.kind === "started") updateReview({ plan: undefined });
+            if (outcome.kind === "rejected")
+              updateReview({ confirmError: outcome.feedback });
+          }}
+          onCancel={() => {
+            invalidateReview();
+            triggerFocus.restore();
+          }}
+        />
+      )}
+      {managed?.downloads
+        ?.filter((download) => download.status === "succeeded")
+        .map((download) => (
+          <SetupDownloadFeedback
+            key={download.id}
+            locale={locale}
+            download={download}
+          />
+        ))}
+      {managed?.downloads
+        ?.filter((download) => download.status !== "succeeded")
+        .map((download) => (
+          <SetupDownloadFeedback
+            key={download.id}
+            locale={locale}
+            download={download}
+          />
+        ))}
       {completed?.map((item) => (
         <p
-          key={item.key}
+          key={item.id}
           role="status"
           className="wrap-anywhere bg-[var(--accent-soft)] p-2 my-2"
         >
-          {item.text}
+          {completedInstallText(item, locale)}
         </p>
       ))}
       {operations?.map(({ id, source }) => (
         <SetupOperationOutlet key={id} source={source} />
       ))}
-      {error && (
-        <SetupFeedbackView error={error.text} errorRef={error.errorRef} />
+      {(feedback || installationConflict) && (
+        <SetupFeedbackView
+          error={
+            feedback
+              ? setupFeedbackText(feedback, locale)
+              : copy.multipleReadyTools
+          }
+          errorRef={alert}
+        />
       )}
       {operationError && (
         <div>
           <SetupFeedbackView
-            error={operationError.text}
-            errorRef={operationError.errorRef}
+            error={setupFeedbackText(operationError.feedback, locale)}
+            errorRef={operationAlert}
           />
           <AppButton
-            isDisabled={operationError.discovering}
+            isDisabled={loadingOperations}
             onPress={operationError.onRetry}
           >
-            {operationError.retryLabel}
+            {copy.retryOperations}
           </AppButton>
         </div>
       )}
-      <SetupFeedbackView pending={loadingOperations ?? null} />
-      <SetupFeedbackView pending={requestPending ?? null} />
+      <SetupFeedbackView
+        pending={loadingOperations ? copy.loadingOperations : null}
+      />
+      <SetupFeedbackView pending={pending ? copy.requestInProgress : null} />
       {token && <GitHubTokenFormView {...token} />}
+      {managed?.token && <SetupTokenForm {...managed.token} locale={locale} />}
+      {managed && review.installIssue && (
+        <SetupFeedbackView
+          notice={setupFeedbackText(review.installIssue, locale)}
+        />
+      )}
     </div>
   );
 }
 
-/** Pure provider forms shared by the demo provider and the app controller. */
+function SetupDownloadFeedback({
+  locale,
+  download,
+}: {
+  locale: SetupScreenViewProps["locale"];
+  download: SetupDownload;
+}) {
+  const copy = setupMessages[locale];
+  const target = `${copy[download.kind]} ${download.release}`;
+  if (download.status === "succeeded")
+    return (
+      <p
+        role="status"
+        className="wrap-anywhere bg-[var(--accent-soft)] p-2 my-2"
+      >
+        {target} — {copy.downloadInstalled}
+      </p>
+    );
+  const stage =
+    download.status === "queued"
+      ? copy.downloadWaiting
+      : download.status === "failed"
+        ? copy.downloadFailed
+        : download.phase === "download"
+          ? copy.downloadDownloading
+          : copy.downloadExtracting;
+  const label = `${target} — ${stage}`;
+  const progress =
+    download.status !== "running"
+      ? undefined
+      : download.percent === undefined
+        ? { kind: "indeterminate" as const, label }
+        : {
+            kind: "determinate" as const,
+            label,
+            value: download.percent,
+            max: 100,
+            text: new Intl.NumberFormat(locale, {
+              style: "percent",
+              maximumFractionDigits: 0,
+            }).format(download.percent / 100),
+          };
+  return (
+    <OperationProgressView
+      locale={locale}
+      status={{ text: target, stage, progress }}
+      failure={download.status === "failed" ? copy.staleInstall : undefined}
+    />
+  );
+}
+
+function SetupTokenForm({
+  locale,
+  hasToken,
+  simulatedCopy,
+  save,
+  remove,
+}: NonNullable<NonNullable<SetupScreenToolsStepView["managed"]>["token"]> & {
+  locale: SetupScreenViewProps["locale"];
+}) {
+  const [draft, setDraft] = useState("");
+  const [saved, setSaved] = useState(false);
+  return (
+    <GitHubTokenFormView
+      locale={locale}
+      hasToken={hasToken}
+      {...(simulatedCopy
+        ? { simulated: true as const, simulatedCopy }
+        : { simulated: false as const })}
+      draft={draft}
+      saved={saved}
+      busy={false}
+      error={null}
+      onDraftChange={(value) => {
+        setDraft(value);
+        setSaved(false);
+      }}
+      onSave={() => {
+        if (!save(draft)) return;
+        setDraft("");
+        setSaved(true);
+      }}
+      onRemove={() => {
+        remove();
+        setDraft("");
+        setSaved(false);
+      }}
+    />
+  );
+}
+
+/** Provider forms and feedback focus shared by both hosts. */
 function SetupMetadataStepBody({
   providers,
   acoustID,
+  acoustIDCommands,
+  invalidConfiguration,
   error,
 }: SetupScreenMetadataStepView) {
+  const alert = useRef<HTMLParagraphElement>(null);
+  useSetupAlertFocus(alert, error?.focusKey);
   return (
     <>
       <SetupProvidersView
         {...providers}
+        verificationError={
+          invalidConfiguration
+            ? setupMessages[providers.locale].invalidProvider
+            : providers.verificationError
+        }
         acoustID={
-          acoustID ? <SetupAcoustIDOutlet source={acoustID} /> : undefined
+          acoustIDCommands ? (
+            <SetupAcoustIDDraft
+              locale={providers.locale}
+              {...acoustIDCommands}
+            />
+          ) : acoustID ? (
+            <SetupAcoustIDOutlet source={acoustID} />
+          ) : undefined
         }
       />
       {error && (
-        <p role="alert" ref={error.errorRef} tabIndex={-1}>
+        <p role="alert" ref={alert} tabIndex={-1}>
           {error.text}
         </p>
       )}
@@ -219,108 +562,100 @@ function SetupMetadataStepBody({
   );
 }
 
+function SetupAcoustIDDraft({
+  locale,
+  hasKey,
+  verified,
+  save,
+  remove,
+}: NonNullable<SetupScreenMetadataStepView["acoustIDCommands"]> & {
+  locale: SetupScreenViewProps["locale"];
+}) {
+  const [draft, setDraft] = useState("");
+  const [notice, setNotice] = useState<"saved" | "deleted">();
+  return (
+    <SetupAcoustIDView
+      locale={locale}
+      draft={draft}
+      hasKey={hasKey}
+      verified={verified}
+      notice={notice}
+      onDraftChange={setDraft}
+      onSave={() => {
+        if (!save(draft)) return;
+        setDraft("");
+        setNotice("saved");
+      }}
+      onDelete={() => {
+        remove();
+        setDraft("");
+        setNotice("deleted");
+      }}
+    />
+  );
+}
+
 /** Pure publication step content shared by both trees. */
-export function SetupPublicationStepBody<
-  MetadataP extends object = Record<string, never>,
->({
+function SetupPublicationStepBody({
   directory,
   options,
   genres,
   metadata,
-}: SetupScreenPublicationStepView<MetadataP>) {
+}: SetupPublicationStepLayoutProps) {
   return (
     <div className="grid gap-3">
       <SetupDirectoryStepBody {...directory} />
       <SetupPublicationOptions {...options} />
       {metadata && <SetupMetadataOutlet source={metadata} />}
-      <SetupGenreCatalogView {...genres} />
+      <SetupGenreCatalogOutlet source={genres} />
     </div>
   );
 }
 
-function isStepProvider<Model extends object, Props extends object>(
-  source: SetupStepSource<Model, Props>,
-): source is SetupStepProvider<Props> {
-  return "Component" in source;
-}
-
-function createStepOutlet<Model extends object>(
-  name: string,
-  View: ComponentType<Model>,
-) {
-  const ModelContext = createContext<Model | null>(null);
-
-  function DataBinder({
-    model,
-    children,
-  }: {
-    model: Model;
-    children: ReactNode;
-  }) {
-    return (
-      <ModelContext.Provider value={model}>{children}</ModelContext.Provider>
-    );
-  }
-
-  function BoundView() {
-    const model = useContext(ModelContext);
-    if (!model) throw new Error(`missing ${name} view model`);
+function createStepOutlet<Model extends object>(View: ComponentType<Model>) {
+  function HookView({ useModel }: SetupStepHookSource<Model>) {
+    const model = useModel();
     return <View {...model} />;
   }
 
-  function Outlet<Props extends object>({
-    source,
-  }: {
-    source: SetupStepSource<Model, Props>;
-  }) {
-    if (isStepProvider(source)) {
-      const { Component, props, key } = source;
-      return (
-        <Component key={key} {...props}>
-          <BoundView />
-        </Component>
-      );
-    }
-    return (
-      <DataBinder model={source}>
-        <BoundView />
-      </DataBinder>
+  return function StepOutlet({ source }: { source: SetupStepSource<Model> }) {
+    return "useModel" in source ? (
+      <HookView key={source.key} useModel={source.useModel} />
+    ) : (
+      <View {...source} />
     );
-  }
-
-  return { DataBinder, Outlet };
+  };
 }
 
-const { DataBinder: SetupToolsDataBinder, Outlet: SetupToolsOutlet } =
-  createStepOutlet("setup tools", SetupToolsStepBody);
-const { DataBinder: SetupSummaryDataBinder, Outlet: SetupSummaryOutlet } =
-  createStepOutlet("setup summary", SetupSummaryView);
-const { DataBinder: SetupMetadataDataBinder, Outlet: SetupMetadataOutlet } =
-  createStepOutlet("setup metadata", SetupMetadataStepBody);
-const { DataBinder: SetupAcoustIDDataBinder, Outlet: SetupAcoustIDOutlet } =
-  createStepOutlet("setup AcoustID", SetupAcoustIDView);
-const { DataBinder: SetupOperationDataBinder, Outlet: SetupOperationOutlet } =
-  createStepOutlet("setup operation", OperationProgressView);
-
-export {
-  SetupAcoustIDDataBinder,
-  SetupMetadataDataBinder,
-  SetupOperationDataBinder,
-  SetupSummaryDataBinder,
-  SetupToolsDataBinder,
-};
+const SetupToolsOutlet = createStepOutlet(SetupToolsStepBody);
+const SetupSummaryOutlet = createStepOutlet(SetupSummaryView);
+const SetupMetadataOutlet = createStepOutlet(SetupMetadataStepBody);
+const SetupGenreCatalogOutlet = createStepOutlet(SetupGenreCatalogView);
+const SetupAcoustIDOutlet = createStepOutlet(SetupAcoustIDView);
+const SetupOperationOutlet = createStepOutlet(OperationProgressView);
 
 /**
- * Pure Setup screen composition. Step selection, validation, drafts, tool
- * conflicts and directory checks live in the demo provider or the application
- * controllers; this view renders the supplied models and mounted controllers
- * in the established order.
+ * Setup screen composition. The view renders supplied data and commands,
+ * mounts lazy reads in the established order and owns DOM focus.
  */
-export function SetupScreenView<
-  SummaryP extends object = Record<string, never>,
-  ToolsP extends object = Record<string, never>,
-  MetadataP extends object = Record<string, never>,
->({
+export function SetupScreenView(props: SetupScreenViewProps) {
+  if ("liveWorkflow" in props) return <SetupLiveView {...props} />;
+  return "workflow" in props ? (
+    <SetupWorkflowView {...props} />
+  ) : (
+    <SetupScreenLayout {...props} />
+  );
+}
+
+function SetupLiveView(props: SetupLiveViewProps) {
+  return <SetupScreenLayout {...useSetupLiveWorkflow(props)} />;
+}
+
+function SetupWorkflowView(props: SetupWorkflowViewProps) {
+  return <SetupScreenLayout {...useSetupWorkflow(props)} />;
+}
+
+function SetupScreenLayout({
   locale,
   wizard,
   platform,
@@ -329,12 +664,19 @@ export function SetupScreenView<
   publication,
   summary,
   summaryRecheck,
-}: SetupScreenViewProps<SummaryP, ToolsP, MetadataP>) {
+}: SetupScreenLayoutProps) {
+  const copy = setupMessages[locale];
+  const help = [
+    copy.toolsDirectoryHelp,
+    copy.toolsHelp,
+    `${copy.publicationHelp} ${copy.metadataHelp}`,
+    copy.summaryHelp,
+  ][wizard.step];
   return (
     <SetupWizard
       locale={locale}
       step={wizard.step}
-      help={wizard.help}
+      help={wizard.help ?? help}
       error={wizard.error}
       notice={wizard.notice}
       pending={wizard.pending}

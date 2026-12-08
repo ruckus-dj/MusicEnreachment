@@ -1,21 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  defaultBackgroundLoadTextDraft,
-  getSettingsDraftStorage,
   mergeSettingsDraft,
-  readSettingsDraft,
   rebaseSettingsDraft,
-  resetSettingsDraftMemory,
-  type SettingsDraftSnapshot,
   settingsDraftConflicts,
   settingsDraftIsDirty,
-  settingsDraftStorageKey,
   validConcurrency,
-  writeSettingsDraft,
 } from "./settingsDraft";
 
-const baseline = {
-  ...defaultBackgroundLoadTextDraft,
+type SettingsDraftSnapshot = Parameters<typeof mergeSettingsDraft>[0];
+
+const baseline: SettingsDraftSnapshot["baseline"] = {
   concurrency: "4",
   matchingPairThreshold: "0.70",
   toolsPath: "/tools",
@@ -23,40 +17,53 @@ const baseline = {
   publicationTemplate: "{ALBUM_NAME}",
   workDirectory: "",
   outputDirectory: "/srv/music",
-  musicBrainzMode: "public" as const,
+  musicBrainzMode: "public",
   musicBrainzURL: "",
   musicBrainzDelay: "0",
   musicBrainzMetadataInterval: "336",
+  backgroundQueueSourceScan: "3",
+  backgroundQueueMatchingLocal: "4",
+  backgroundQueuePublicationPreparation: "5",
+  backgroundSubprocessLimit: "6",
+  backgroundSelfHostedConcurrency: "7",
 };
 
-beforeEach(() => {
-  window.sessionStorage.clear();
-  resetSettingsDraftMemory();
-});
+async function reloadDraftStorage() {
+  vi.resetModules();
+  return import("./settingsDraft");
+}
+
+beforeEach(() => window.sessionStorage.clear());
 afterEach(() => vi.restoreAllMocks());
 
 describe("settings text drafts", () => {
-  it("round-trips in session storage and can be explicitly discarded", () => {
+  it("round-trips in session storage and can be explicitly discarded", async () => {
     const storage = window.sessionStorage;
     const snapshot: SettingsDraftSnapshot = {
       baseline,
       value: { ...baseline, concurrency: "not valid" },
     };
-    writeSettingsDraft(storage, snapshot);
-    expect(readSettingsDraft(storage)).toEqual(snapshot);
-    writeSettingsDraft(storage, null);
-    expect(storage.getItem(settingsDraftStorageKey)).toBeNull();
+    const initial = await reloadDraftStorage();
+    expect(initial.writeSettingsDraft(storage, snapshot)).toBe(true);
+    const reloaded = await reloadDraftStorage();
+    expect(reloaded.readSettingsDraft(storage)).toEqual(snapshot);
+    expect(reloaded.writeSettingsDraft(storage, null)).toBe(true);
+    expect(storage.length).toBe(0);
   });
 
-  it("ignores malformed storage and tolerates unavailable storage", () => {
+  it("ignores malformed storage and tolerates unavailable storage", async () => {
+    const { readSettingsDraft, writeSettingsDraft } =
+      await reloadDraftStorage();
     const storage = window.sessionStorage;
-    storage.setItem(settingsDraftStorageKey, "{bad json");
+    storage.setItem("melotrove.settings-text-draft.v1", "{bad json");
     expect(readSettingsDraft(storage)).toBeNull();
     expect(readSettingsDraft(undefined)).toBeNull();
     expect(() => writeSettingsDraft(undefined, null)).not.toThrow();
   });
 
-  it("survives a throwing sessionStorage getter through the in-memory fallback", () => {
+  it("survives a throwing sessionStorage getter through the in-memory fallback", async () => {
+    const { getSettingsDraftStorage, readSettingsDraft, writeSettingsDraft } =
+      await reloadDraftStorage();
     vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
       throw new DOMException("denied", "SecurityError");
     });
@@ -70,7 +77,9 @@ describe("settings text drafts", () => {
     expect(readSettingsDraft(storage)).toEqual(snapshot);
   });
 
-  it("keeps the newest snapshot and an explicit discard tombstone when storage throws", () => {
+  it("keeps the newest snapshot and an explicit discard tombstone when storage throws", async () => {
+    const { readSettingsDraft, writeSettingsDraft } =
+      await reloadDraftStorage();
     const stale: SettingsDraftSnapshot = {
       baseline,
       value: { ...baseline, concurrency: "5" },
@@ -95,7 +104,7 @@ describe("settings text drafts", () => {
     expect(readSettingsDraft(storage)).toBeNull();
   });
 
-  it("persists a discard tombstone if removeItem fails but setItem works", () => {
+  it("persists a discard tombstone if removeItem fails but setItem works", async () => {
     let stored = JSON.stringify({ baseline, value: baseline });
     const storage = {
       getItem: () => stored,
@@ -106,9 +115,11 @@ describe("settings text drafts", () => {
         throw new Error("remove denied");
       },
     } as unknown as Storage;
-    expect(writeSettingsDraft(storage, null)).toBe(true);
-    resetSettingsDraftMemory();
-    expect(readSettingsDraft(storage)).toBeNull();
+    const initial = await reloadDraftStorage();
+    expect(initial.readSettingsDraft(storage)).not.toBeNull();
+    expect(initial.writeSettingsDraft(storage, null)).toBe(true);
+    const reloaded = await reloadDraftStorage();
+    expect(reloaded.readSettingsDraft(storage)).toBeNull();
   });
 
   it("tracks dirty fields and conflicts against captured per-field baselines", () => {

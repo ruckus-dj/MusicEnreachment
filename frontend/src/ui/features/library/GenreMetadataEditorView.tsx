@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { AppButton } from "../../components/AppButton";
 import type { Locale } from "../../i18n/types";
 import {
@@ -26,10 +27,11 @@ export type GenreMetadataEditorViewProps = {
   loadingSaved: boolean;
   saving: boolean;
   readError: string;
-  saveError: string;
+  saveError: string | null;
   refreshConflict: boolean;
   providerGenreBaseline?: ProviderGenreBaselineValue | null;
   picker: GenrePickerCatalog;
+  card: Ref<HTMLElement>;
   onChange: (next: GenreReference[]) => void;
   onEditOrSave: () => void;
   onCancel: () => void;
@@ -40,9 +42,8 @@ export type GenreMetadataEditorViewProps = {
 /**
  * Copy-ready genre editor card composition.
  *
- * The provider owns saved metadata, draft state, revision authority, catalog
- * requests and save/cancel. This module owns the complete card markup,
- * including focused Escape handling, actions, provider baseline and notices.
+ * The outlet owns the editing session; this view owns markup and scoped
+ * Escape handling. Metadata and catalog authority stay with the host.
  */
 export function GenreMetadataEditorView({
   owner,
@@ -60,6 +61,7 @@ export function GenreMetadataEditorView({
   refreshConflict,
   providerGenreBaseline,
   picker,
+  card,
   onChange,
   onEditOrSave,
   onCancel,
@@ -79,11 +81,19 @@ export function GenreMetadataEditorView({
 
   return (
     <section
+      ref={card}
       className="grid gap-2 rounded-[var(--radius)] border border-[var(--line)] bg-[var(--surface)] p-3 text-[var(--ink)]"
       aria-label={label}
       onKeyDown={(event) => {
-        if (event.key !== "Escape" || !editing) return;
+        if (
+          event.defaultPrevented ||
+          event.key !== "Escape" ||
+          !editing ||
+          saving
+        )
+          return;
         event.preventDefault();
+        event.stopPropagation();
         onCancel();
       }}
     >
@@ -108,6 +118,7 @@ export function GenreMetadataEditorView({
         </div>
         <div className="grid grid-cols-[7.5rem_7.5rem] gap-2">
           <AppButton
+            data-genre-editor-action="edit"
             type="button"
             isDisabled={
               loadingSaved ||
@@ -163,7 +174,7 @@ export function GenreMetadataEditorView({
           {copy.saving}
         </p>
       ) : null}
-      {saveError ? (
+      {saveError !== null ? (
         <p role="alert" className="m-0 text-sm text-[var(--error)]">
           {copy.saveError} {saveError} {copy.draftRetained}
         </p>

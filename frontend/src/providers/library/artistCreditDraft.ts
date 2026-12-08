@@ -10,12 +10,12 @@ import {
   createClientKey,
 } from "../../ui/features/library/metadata/artistCreditDraft";
 
-export type ArtistCreditMetadataDisplay = Pick<
+type ArtistCreditMetadataDisplay = Pick<
   LibraryMetadataGetResponse,
   "envelope" | "artist_credit_baseline" | "effective_artist_credit"
 >;
 
-export type ArtistCreditMetadataAdapterResult = {
+type ArtistCreditMetadataAdapterResult = {
   draft: ArtistCreditDraft;
   /** Relational baseline remains display context, never an override source. */
   baseline: ArtistCreditRow[];
@@ -34,7 +34,7 @@ type ArtistCreditPatchItem = {
   role?: string;
 };
 
-export type ArtistCreditPatchChange =
+type ArtistCreditPatchChange =
   | { state: "absent" }
   | { state: "explicit_empty" }
   | { state: "value"; value: ArtistCreditPatchItem[] };

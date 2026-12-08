@@ -63,7 +63,7 @@ export type LocalProviderState = {
   notice: string | LocalProviderNoticeDescriptor;
 };
 
-export const localProviderFixtures = originalFixtures.localProvider as Record<
+const localProviderFixtures = originalFixtures.localProvider as Record<
   LocalProviderType,
   LocalProviderRecord[]
 >;
@@ -203,26 +203,4 @@ export function localProviderReleases(
         ...(format ? { media: [{ title: "", format, positions: [] }] } : {}),
       });
     });
-}
-
-export function formatLocalDuration(milliseconds: unknown): string {
-  if (milliseconds === "" || milliseconds == null) return "";
-  const value = Number(milliseconds);
-  return `${Math.floor(value / 60_000)}:${String(Math.floor((value % 60_000) / 1000)).padStart(2, "0")}`;
-}
-
-export function parseLocalDuration(value: string): number | null {
-  const input = value.trim();
-  if (!input) return null;
-  const seconds = /^\d+$/.test(input)
-    ? Number(input)
-    : (() => {
-        const match = /^(\d+):(\d{1,2})$/.exec(input);
-        if (!match || Number(match[2]) > 59) return Number.NaN;
-        return Number(match[1]) * 60 + Number(match[2]);
-      })();
-  const milliseconds = seconds * 1000;
-  if (!Number.isFinite(milliseconds) || !Number.isSafeInteger(milliseconds))
-    return Number.NaN;
-  return milliseconds;
 }

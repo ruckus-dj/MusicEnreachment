@@ -144,11 +144,6 @@ type GitHubTokenChecker interface {
 	Check(context.Context, string) error
 }
 
-func (s *SetupService) WithGitHubTokenChecker(checker GitHubTokenChecker) *SetupService {
-	s.githubTokenChecker = checker
-	return s
-}
-
 func (s *SetupService) WithAcoustIDVerifier(verifier AcoustIDKeyVerifier) *SetupService {
 	s.acoustIDVerifier = verifier
 	return s
@@ -725,13 +720,6 @@ func (s *SetupService) StartGenreCatalogRefresh(ctx context.Context, identity st
 		return OperationSnapshot{}, fmt.Errorf("setup genre catalog is unavailable")
 	}
 	return s.genreCatalog.StartSetupRefresh(ctx, identity)
-}
-
-func (s *SetupService) SaveMusicBrainzSettings(ctx context.Context, mode, baseURL *string, expected settings.MusicBrainzSettingsExpected, throttle *bool, delaySeconds *float64, edits ...*settings.MusicBrainzBasicAuthEdit) error {
-	if err := s.registry.UpdateMusicBrainzSettings(ctx, expected, mode, baseURL, throttle, delaySeconds, edits...); err != nil {
-		return fmt.Errorf("save MusicBrainz settings: %w", err)
-	}
-	return nil
 }
 
 func (s *SetupService) SaveMusicBrainzSettingsWithIdentity(ctx context.Context, mode, baseURL *string, expected settings.MusicBrainzSettingsExpected, throttle *bool, delaySeconds *float64, edit *settings.MusicBrainzBasicAuthEdit) (string, error) {

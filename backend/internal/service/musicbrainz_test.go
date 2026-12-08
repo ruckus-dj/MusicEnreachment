@@ -122,7 +122,7 @@ func TestCheckMusicBrainz_PublicMode_Success(t *testing.T) {
 	store := newMockStore()
 	_ = store.Set(context.Background(), settings.MusicBrainzModeKey, "public")
 
-	registry := settings.NewRegistryWithClock(store, func() time.Time { return time.Now() })
+	registry := settings.New(store, nil)
 	setupService := service.NewSetup(store, registry, settings.PlatformState{
 		Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"},
 	}, nil, successfulMusicBrainzCheck{})
@@ -141,7 +141,7 @@ func TestCheckMusicBrainz_ConfigChange_InvalidatesVerification(t *testing.T) {
 	store := newMockStore()
 	_ = store.Set(context.Background(), settings.MusicBrainzModeKey, "public")
 
-	registry := settings.NewRegistryWithClock(store, func() time.Time { return time.Now() })
+	registry := settings.New(store, nil)
 	_ = registry.MarkMusicBrainzVerified(context.Background())
 
 	config, _ := registry.GetMusicBrainzConfig(context.Background())
@@ -166,7 +166,7 @@ func TestComplete_RequiresMusicBrainzVerification(t *testing.T) {
 	_ = store.Set(context.Background(), settings.PublicationFormatKey, "source")
 	_ = store.Set(context.Background(), settings.MusicBrainzModeKey, "public")
 
-	registry := settings.NewRegistryWithClock(store, func() time.Time { return time.Now() })
+	registry := settings.New(store, nil)
 	if err := registry.SetMusicBrainzConfig(context.Background(), "public", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestComplete_Success(t *testing.T) {
 	_ = store.Set(context.Background(), settings.ActiveFFmpegInstallationKey, ffmpegID.String())
 	_ = store.Set(context.Background(), settings.ActiveFPCalcInstallationKey, fpcalcID.String())
 
-	registry := settings.NewRegistryWithClock(store, func() time.Time { return time.Now() })
+	registry := settings.New(store, nil)
 	if err := registry.SetMusicBrainzConfig(t.Context(), "self-hosted", upstream.URL); err != nil {
 		t.Fatal(err)
 	}

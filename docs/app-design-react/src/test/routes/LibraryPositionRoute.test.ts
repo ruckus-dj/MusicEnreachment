@@ -5,6 +5,27 @@ import {
   parseLibraryPositionAddress,
 } from "../../ui/features/library/libraryDetailRoute";
 
+it("passes the release resolution intent separately from the route address", () => {
+  expect(
+    parseMeloTroveRoute(
+      "#/library/releases/edition?resolve=primary-artist&position=track%201",
+    ),
+  ).toMatchObject({
+    kind: "library-release",
+    address: { releaseId: "edition" },
+    primaryArtistResolution: { positionId: "track 1" },
+  });
+  expect(
+    parseMeloTroveRoute(
+      "#/library/releases/edition?resolve=primary-artist&position=invalid",
+      (id) => id === "edition",
+    ),
+  ).toMatchObject({
+    kind: "library-release",
+    primaryArtistResolution: {},
+  });
+});
+
 it("preserves the publication tab and incoming origin on exact position links", () => {
   const href = libraryPositionHref("edition/x", "track?1", {
     tab: "publication",

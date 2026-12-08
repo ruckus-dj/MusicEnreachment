@@ -1,18 +1,15 @@
-import {
-  type IncomingMessage,
-  incomingMessage,
-} from "../../../ui/features/incoming/incomingOverviewMessages";
-import type { Locale } from "../../../ui/i18n/types";
+import type { IncomingGroupName } from "../../../ui/features/incoming/IncomingListModel";
 import type { IncomingFiles, IncomingGroup } from "./incomingModel";
 
-export type IncomingOverviewPath = {
+type IncomingOverviewPath = {
   key: string;
-  label: string;
+  path: string;
+  root?: string;
 };
 
-export type IncomingOverviewRow = {
+type IncomingOverviewRow = {
   group: IncomingGroup;
-  name: string;
+  name: IncomingGroupName;
   memberCount: number;
   pathCount: number;
   readyCount: number;
@@ -36,8 +33,6 @@ type GroupEvidence = {
   sortFolder?: FolderEvidence;
   otherFiles: number;
 };
-
-type GroupName = Pick<GroupEvidence, "album" | "path" | "otherFiles">;
 
 type SourceLocation = {
   relative: string;
@@ -220,30 +215,9 @@ function groupEvidence(
   };
 }
 
-export function incomingGroupNameText(name: GroupName, locale: Locale) {
-  if (name.album) {
-    return name.path ? `${name.album} · ${name.path}` : name.album;
-  }
-  if (!name.path) return incomingMessage(locale, "sourcePathUnavailable");
-  if (!name.otherFiles) return name.path;
-  const category = new Intl.PluralRules(locale).select(name.otherFiles);
-  const key: IncomingMessage =
-    category === "one"
-      ? "remainingFilesOne"
-      : category === "few"
-        ? "remainingFilesFew"
-        : category === "many"
-          ? "remainingFilesMany"
-          : "remainingFilesOther";
-  return `${name.path} ${incomingMessage(locale, key, {
-    count: name.otherFiles,
-  })}`;
-}
-
 export function incomingOverviewRows(
   groups: IncomingGroup[],
   files: IncomingFiles,
-  locale: Locale,
   sourceRoots: readonly string[] = [],
 ): IncomingOverviewRow[] {
   const configuredRoots = [...new Set(sourceRoots.map(normalizeRoot))]
@@ -279,29 +253,23 @@ export function incomingOverviewRows(
     (a, b) =>
       compareFolders(evidence[a].sortFolder, evidence[b].sortFolder) || a - b,
   );
-  const displayCounts = new Map<string, number>();
-  const rows = order.map((index) => {
+  return order.map((index) => {
     const group = groups[index];
     const item = evidence[index];
     const text = item.album ?? item.folder ?? item.path;
     const duplicate = Boolean(text && (counts.get(folded(text)) ?? 0) > 1);
-    const name = incomingGroupNameText(
-      {
-        album: item.album,
-        path: duplicate
-          ? item.qualifiedPath
-          : item.album
-            ? undefined
-            : (item.folder ?? item.path),
-        otherFiles:
-          !item.album && (!item.folder || duplicate) ? item.otherFiles : 0,
-      },
-      locale,
-    );
-    const displayKey = folded(name);
-    displayCounts.set(displayKey, (displayCounts.get(displayKey) ?? 0) + 1);
+    const name = {
+      album: item.album,
+      path: duplicate
+        ? item.qualifiedPath
+        : item.album
+          ? undefined
+          : (item.folder ?? item.path),
+      otherFiles:
+        !item.album && (!item.folder || duplicate) ? item.otherFiles : 0,
+    };
     const memberIds = [...new Set(group.fileIds)];
-    const paths = new Map<string, string>();
+    const paths = new Map<string, IncomingOverviewPath>();
     const folderPaths = new Set<string>();
     for (const id of memberIds) {
       for (const location of files[id]?.locations ?? []) {
@@ -310,10 +278,7 @@ export function incomingOverviewRows(
         const source = sourceLocation(location.path, roots);
         const folder = parentOf(source.qualified);
         if (folder) folderPaths.add(folder);
-        paths.set(
-          key,
-          source.root ? `${source.root} / ${source.relative}` : source.relative,
-        );
+        paths.set(key, { key, path: source.relative, root: source.root });
       }
     }
     return {
@@ -326,22 +291,8 @@ export function incomingOverviewRows(
           Boolean(files[id]?.available) &&
           Boolean(files[id]?.locations?.length),
       ).length,
-      paths: [...paths].map(([key, label]) => ({ key, label })),
+      paths: [...paths.values()],
       folderPaths: [...folderPaths],
     };
   });
-  // The same unique label is shown in the table and in the immediate-action
-  // move menu, even when paths and album evidence cannot disambiguate a group.
-  const displayNumbers = new Map<string, number>();
-  for (const row of rows) {
-    const key = folded(row.name);
-    if ((displayCounts.get(key) ?? 0) < 2) continue;
-    const number = (displayNumbers.get(key) ?? 0) + 1;
-    displayNumbers.set(key, number);
-    row.name = incomingMessage(locale, "repeatedGroupName", {
-      name: row.name,
-      number,
-    });
-  }
-  return rows;
 }

@@ -27,7 +27,7 @@ const sectionByFamily: Partial<Record<ShellRouteFamily, ShellSectionId>> = {
 };
 
 /** Resolves a route family to the navigation section. */
-export function shellSectionForFamily(
+function shellSectionForFamily(
   family: ShellRouteFamily | undefined,
 ): ShellSectionId | undefined {
   return family ? sectionByFamily[family] : undefined;

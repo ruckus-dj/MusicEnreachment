@@ -86,6 +86,11 @@ export function ContextPublicationPreviewView(
   if (dialogControl)
     return (
       <ContextPublicationPreviewDialogView
+        key={JSON.stringify([
+          sourceGroupName,
+          Boolean(workflowControl),
+          dialogControl.admissionRevision,
+        ])}
         {...props}
         dialogControl={dialogControl}
       />

@@ -203,7 +203,7 @@ function trackHref(releaseId: string, positionId: string) {
  * queue model. Release detail is used only to confirm selected source identity,
  * primary-artist resolution and already-current races.
  */
-export function buildPublicationEditions({
+function buildPublicationEditions({
   positions,
   releases,
   preview,

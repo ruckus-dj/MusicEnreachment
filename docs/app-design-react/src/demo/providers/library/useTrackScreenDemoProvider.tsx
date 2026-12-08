@@ -1,17 +1,8 @@
-import { type ReactNode, useState } from "react";
+import { meloTrovePaths } from "../../../ui/app/MeloTroveRoute";
 import type { LibraryReleasePositionModel } from "../../../ui/features/library/LibraryReleaseWorkspaceView";
-import type { LibraryPositionTab } from "../../../ui/features/library/libraryDetailRoute";
 import type { TrackScreenPublicationIssueView } from "../../../ui/features/library/TrackScreenView";
-import {
-  formatTrackMessage,
-  trackMessage,
-} from "../../../ui/features/library/trackMessages";
-import { PublicationMetadataChanges } from "../../../ui/features/publication/PublicationInspector";
 import { useI18n } from "../demoPreferences";
-import type {
-  DemoPositionPublicationBinderProps,
-  DemoPositionPublicationSource,
-} from "../publication/ContextPublicationPreview";
+import type { DemoPositionPublicationSource } from "../publication/ContextPublicationPreview";
 import { publicationMetadataDiff } from "../publication/publicationMetadataDiff";
 import { releaseHref } from "./artistReleaseRoute";
 import {
@@ -27,18 +18,20 @@ import {
   type SourceFiles,
   trackNumberLabel,
 } from "./catalogData";
-import { type DeletionOperation, DeletionRequest } from "./DeletionRequest";
+import {
+  type DeletionOperation,
+  deletionRequestSource,
+} from "./DeletionRequest";
 import { demoPrimaryArtist } from "./libraryPrimaryArtistDemo";
-import { libraryRootHref } from "./libraryRoute";
-import { RecordingGenreEditor } from "./metadata/RecordingGenreEditor";
+import { useRecordingGenreEditorDemoProvider } from "./metadata/RecordingGenreEditor";
 import { positionCreditValues } from "./metadata/scopedArtistCredits";
-import { TrackMetadataEditors } from "./metadata/TrackMetadataEditors";
+import { useDemoTrackMetadataEditorsModel } from "./metadata/TrackMetadataEditors";
 import {
   demoMusicBrainzEntityId,
   musicBrainzEntityHref,
-  useDemoMusicBrainzBaseURL,
 } from "./musicBrainzLinks";
-import { TagsComparison } from "./TagsComparison";
+import { tagsComparisonModel } from "./TagsComparison";
+import { formatTrackMessage, trackMessage } from "./trackMessages";
 
 export type TrackScreenProps = {
   release: OriginalRelease;
@@ -47,8 +40,6 @@ export type TrackScreenProps = {
   publicationPreviewNotice?: string;
   publicationIssue?: TrackScreenPublicationIssueView;
   queueBackHref?: string;
-  tab?: LibraryPositionTab;
-  onTabChange?: (tab: LibraryPositionTab) => void;
   contextualPublication?: DemoPositionPublicationSource;
   onMutate?: (update: (current: OriginalTrack) => OriginalTrack) => void;
   onRecordingChange?: (
@@ -66,28 +57,14 @@ const duration = (seconds: number) =>
   `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, "0")}`;
 
 /**
- * Track screen demo provider: owns source inspection state, derived publication
- * status and fixture/provider lookup, then hands render-ready props to the pure
- * view. Nested domain actors are supplied as narrow composition slots.
- *
- * The host may call it with `null` when no position is selected. Its state
- * hooks still run, and a change of position identity (or leaving to the
- * edition) resets the inspection and tag-comparison session.
+ * Maps the active position's fixtures and domain actors to the portable view.
+ * The view decides which source, if any, to inspect.
  */
 export function useTrackScreenDemoProvider(
   props?: TrackScreenProps | null,
-): LibraryReleasePositionModel<DemoPositionPublicationBinderProps> | null {
+  musicBrainzBaseURL?: string,
+): LibraryReleasePositionModel | null {
   const { locale } = useI18n();
-  const musicBrainzBaseURL = useDemoMusicBrainzBaseURL();
-  const entryIdentity = props ? `${props.release.id}:${props.track.id}` : null;
-  const [inspectionFileId, setInspectionFileId] = useState<string>();
-  const [tagComparisonOpen, setTagComparisonOpen] = useState(false);
-  const [lastEntryIdentity, setLastEntryIdentity] = useState(entryIdentity);
-  if (lastEntryIdentity !== entryIdentity) {
-    setLastEntryIdentity(entryIdentity);
-    setInspectionFileId(undefined);
-    setTagComparisonOpen(false);
-  }
   if (!props) return null;
   const {
     release,
@@ -96,8 +73,6 @@ export function useTrackScreenDemoProvider(
     publicationPreviewNotice,
     publicationIssue,
     queueBackHref,
-    tab,
-    onTabChange,
     contextualPublication,
     onMutate,
     onRecordingChange,
@@ -137,14 +112,6 @@ export function useTrackScreenDemoProvider(
       ).control
     : undefined;
   const file = track.sourceId ? files[track.sourceId] : undefined;
-  const inspectedFileId =
-    inspectionFileId && sourceIds.includes(inspectionFileId)
-      ? inspectionFileId
-      : track.sourceId;
-  const inspectSource = (id: string) => {
-    setInspectionFileId(id);
-    setTagComparisonOpen(true);
-  };
   const providerRelease = originalProviders.find((item) =>
     item.tracks.some((candidate) => candidate.id === track.providerTrackId),
   );
@@ -198,8 +165,6 @@ export function useTrackScreenDemoProvider(
   return {
     publicationIssue,
     queueBackHref,
-    tab,
-    onTabChange,
     metadataFacts: [
       {
         id: "artists",
@@ -220,9 +185,9 @@ export function useTrackScreenDemoProvider(
       artist: originalArtistName(track.artistId, artists),
       releaseTitle: release.title,
       releaseHref: releaseHref(release.id),
-      libraryHref: libraryRootHref(),
+      libraryHref: meloTrovePaths.library,
       providerHref: musicBrainzEntityHref(
-        musicBrainzBaseURL,
+        musicBrainzBaseURL ?? "",
         "recording",
         demoMusicBrainzEntityId("recording", track.recordingId),
       ),
@@ -235,39 +200,58 @@ export function useTrackScreenDemoProvider(
             genre:
               recordingId && onRecordingChange
                 ? {
-                    bind: (children: ReactNode) => (
-                      <RecordingGenreEditor
-                        key={recordingId}
-                        track={track}
-                        genresLoaded={genresLoaded}
-                        onLoadGenres={onLoadGenres}
-                        onRecordingChange={onRecordingChange}
-                      >
-                        {children}
-                      </RecordingGenreEditor>
-                    ),
+                    key: recordingId,
+                    useModel(context) {
+                      return useRecordingGenreEditorDemoProvider(
+                        {
+                          track,
+                          genresLoaded,
+                          onLoadGenres,
+                          onRecordingChange,
+                        },
+                        context,
+                      );
+                    },
                   }
                 : undefined,
             metadata: {
-              bind: (children: ReactNode) => (
-                <TrackMetadataEditors
-                  track={track}
-                  artists={artists ?? catalogData.artists}
-                  onMutate={onMutate ?? (() => undefined)}
-                  onRecordingChange={onRecordingChange}
-                >
-                  {children}
-                </TrackMetadataEditors>
-              ),
+              key: track.id,
+              useModel() {
+                return useDemoTrackMetadataEditorsModel({
+                  track,
+                  artists: artists ?? catalogData.artists,
+                  onMutate: onMutate ?? (() => undefined),
+                  onRecordingChange,
+                });
+              },
             },
           }
         : undefined,
     sources: {
       position: trackNumberLabel(release, track),
       items: sourceItems,
-      inspection: {
-        value: tagComparisonOpen ? (inspectedFileId ?? undefined) : undefined,
-        onChange: inspectSource,
+      tagInspection: {
+        key: `${release.id}:${track.id}`,
+        useModel(fileId) {
+          return {
+            comparison: {
+              key: fileId,
+              useModel(locationId) {
+                return tagsComparisonModel(
+                  {
+                    artists,
+                    release,
+                    track,
+                    files,
+                    providers,
+                    fileId,
+                  },
+                  locationId,
+                );
+              },
+            },
+          };
+        },
       },
     },
     publication: {
@@ -283,22 +267,21 @@ export function useTrackScreenDemoProvider(
               .join(" · "),
           }
         : undefined,
-      diff: track.published ? (
-        <PublicationMetadataChanges locale={locale} groups={changes} compact />
-      ) : undefined,
+      metadataChanges: track.published ? changes : undefined,
       outputStatus: outputStatus ?? undefined,
       onPreview,
       previewNotice: publicationPreviewNotice,
     },
     contextualPublication,
     deletion:
-      track.published && onQueueDeletion ? (
-        <DeletionRequest
-          release={release}
-          track={track}
-          onQueue={onQueueDeletion}
-        />
-      ) : undefined,
+      track.published && onQueueDeletion
+        ? deletionRequestSource({
+            locale,
+            release,
+            track,
+            onQueue: onQueueDeletion,
+          })
+        : undefined,
     technical: {
       position: trackNumberLabel(release, track),
       title: track.title,
@@ -342,21 +325,6 @@ export function useTrackScreenDemoProvider(
             tags: track.published.tags,
           }
         : undefined,
-    },
-    tags: {
-      open: tagComparisonOpen,
-      onOpenChange: setTagComparisonOpen,
-      sourceId: inspectedFileId ?? undefined,
-      comparison: (
-        <TagsComparison
-          artists={artists}
-          release={release}
-          track={track}
-          files={files}
-          providers={providers}
-          fileId={inspectedFileId}
-        />
-      ),
     },
   };
 }

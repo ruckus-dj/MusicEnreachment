@@ -1,7 +1,7 @@
 import { useId } from "react";
 
 /** Saved raw tags in stored order. Read-only. */
-export interface TagSnapshotRow {
+interface TagSnapshotRow {
   readonly key: string;
   readonly values: readonly string[];
 }

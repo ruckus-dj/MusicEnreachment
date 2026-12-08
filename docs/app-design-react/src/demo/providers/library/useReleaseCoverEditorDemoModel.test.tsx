@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, renderHook } from "@testing-library/react";
 import { useState } from "react";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import {
   type DemoReleaseCoverState,
   useReleaseCoverEditorDemoModel,
@@ -44,32 +44,22 @@ it("stages candidate artwork and changes the current cover only on Apply", () =>
 });
 
 it("keeps an uploaded File pending until the explicit Apply", () => {
-  const createObjectURL = vi
-    .spyOn(URL, "createObjectURL")
-    .mockReturnValue("blob:cover");
-  const revokeObjectURL = vi
-    .spyOn(URL, "revokeObjectURL")
-    .mockImplementation(() => undefined);
   const initial = { selected: { src: "/selected.webp" } };
   const { result } = renderHook(() => useDemoCover("north", initial));
   const file = new File(["cover"], "cover.png", {
     type: "image/png",
   });
 
-  act(() => result.current.model.source.onFileChange(file));
-  expect(result.current.model.source.savePendingDisabled).toBe(false);
   expect(result.current.model.source.applyDisabled).toBe(true);
 
-  act(() => result.current.model.source.onSavePending());
+  act(() => result.current.model.source.stageUpload(file));
   expect(result.current.state.selected).toEqual({ src: "/selected.webp" });
-  expect(result.current.model.source.pending?.imageSrc).toBe("blob:cover");
+  expect(result.current.model.source.pending?.file).toBe(file);
   expect(result.current.model.source.applyDisabled).toBe(false);
 
   act(() => result.current.model.source.onApply());
   expect(result.current.state.selected?.file).toBe(file);
   expect(result.current.model.source.pending).toBeUndefined();
-  createObjectURL.mockRestore();
-  revokeObjectURL.mockRestore();
 });
 
 it("discards a preview on cancel and keeps the current cover", () => {

@@ -3,16 +3,16 @@ import { normalizeMusicBrainzBaseURL } from "../musicBrainzWebsite";
 import { isUuid } from "./libraryRoute";
 
 /** Public MusicBrainz website used by object-page links in public mode. */
-export const musicBrainzOfficialWebsite = "https://musicbrainz.org";
+const musicBrainzOfficialWebsite = "https://musicbrainz.org";
 
 /** Object pages the library and release surfaces link to. */
-export type MusicBrainzEntityKind =
+type MusicBrainzEntityKind =
   | "artist"
   | "release"
   | "release-group"
   | "recording";
 
-export type MusicBrainzProviderLink = {
+type MusicBrainzProviderLink = {
   provider_code: string;
   provider_key: string;
 };
@@ -29,7 +29,7 @@ const entityPaths: Record<MusicBrainzEntityKind, string> = {
  * pages. Public mode uses the official website. A self-hosted value is used
  * as saved and never falls back to the official host.
  */
-export function musicBrainzBaseURLFromSettings(
+function musicBrainzBaseURLFromSettings(
   settings:
     | {
         musicbrainz_mode: string;
@@ -63,7 +63,7 @@ export function useMusicBrainzBaseURL(): string {
  * Build one object-page address from a website base. A provider API path is
  * never accepted, and an unknown or malformed MBID keeps the link absent.
  */
-export function musicBrainzEntityHref(
+function musicBrainzEntityHref(
   baseURL: string | null | undefined,
   kind: MusicBrainzEntityKind,
   mbid?: string | null,

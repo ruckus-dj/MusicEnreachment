@@ -1,11 +1,4 @@
-import {
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { OperationSnapshotSource } from "../../api/client/useOperationFollower";
 import { useOperationFollower } from "../../api/client/useOperationFollower";
 import {
@@ -18,10 +11,7 @@ import type {
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
 import type { GenreCatalogFeedback } from "../../ui/features/settings/GenreCatalogView";
-import {
-  SettingsGenreDataBinder,
-  type SettingsGenreModel,
-} from "../../ui/features/settings/SettingsGenreOutlet";
+import type { SettingsGenreModel } from "../../ui/features/settings/SettingsGenreOutlet";
 import {
   SettingsMessageError,
   settingsHttpError,
@@ -45,7 +35,7 @@ function genreFeedback(
     : { kind: fallback };
 }
 
-function useGenreCatalogModel(): SettingsGenreModel {
+export function useGenreCatalogModel(): SettingsGenreModel {
   const { locale } = useI18n();
   const [status, setStatus] = useState<GenreCatalogStatus>();
   const [loading, setLoading] = useState(true);
@@ -179,15 +169,4 @@ function useGenreCatalogModel(): SettingsGenreModel {
     error,
     onRefresh: () => void refresh(),
   };
-}
-
-export function GenreCatalogPanelProvider({
-  children,
-}: {
-  children: ReactNode;
-}) {
-  const model = useGenreCatalogModel();
-  return (
-    <SettingsGenreDataBinder model={model}>{children}</SettingsGenreDataBinder>
-  );
 }

@@ -28,7 +28,7 @@ export interface LibraryEditionOption {
 export type LibraryEditionsStatus = "loading" | "error" | "empty" | "ready";
 
 export interface LibraryEditionPagination {
-  /** One-based page number. Visibility stays with the host. */
+  /** One-based page number. */
   page: number;
   hasPrevious: boolean;
   hasNext: boolean;
@@ -64,7 +64,7 @@ export interface LibraryMissingEditionViewProps {
   groupTitle?: string;
   pickerVisible?: boolean;
   soleEdition?: boolean;
-  /** Options for the loaded page; the host must include an off-page selection. */
+  /** Options for the loaded page, including any off-page selection. */
   editions: readonly LibraryEditionOption[];
   editionsStatus: LibraryEditionsStatus;
   /** Host-provided safe error text; omitted text uses the localized fallback. */
@@ -72,7 +72,7 @@ export interface LibraryMissingEditionViewProps {
   onRetryEditions?: () => void;
   /** Empty string means no edition is selected. */
   selectedEditionKey: string;
-  /** Receives the provider key; the host owns loading that edition's tracks. */
+  /** Receives the selected option's key. */
   onSelectEdition: (editionKey: string) => void;
   pagination?: LibraryEditionPagination | null;
   tracksStatus: LibraryEditionTracksStatus;
@@ -195,8 +195,8 @@ function EditionArtwork({
 
 /**
  * Details-only edition chooser: no release heading, credits, outer card or
- * requests. The host supplies already loaded editions, tracks and localized
- * error text, and owns paging and selection side effects.
+ * requests. The chooser controller supplies editions, paging and selection,
+ * while the read adapters supply the underlying data.
  */
 export function LibraryMissingEditionView({
   locale,

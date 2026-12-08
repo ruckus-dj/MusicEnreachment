@@ -20,7 +20,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/internal/testpostgres"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/jobfixture"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 type manualPickerSearchRiverInserter struct {
@@ -72,7 +73,7 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	factory := service.NewProviderFactory(registry, nil, nil, server.Client(), nil)
 	fetch := service.NewProviderFetchService(registry, factory, cache)
 	worker := jobs.NewProviderFetchWorker(fetch, operations)
-	client, listenerPool, err := jobs.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+	client, listenerPool, err := jobfixture.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
 		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(fetch))
 	})

@@ -1,69 +1,17 @@
-import {
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useOperationFollower } from "../../api/client/useOperationFollower";
 import { retryOperation } from "../../api/generated/client";
 import type { OperationResponse } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import type {
-  OperationProgressStatus,
-  OperationProgressViewProps,
-} from "../../ui/features/setup/OperationProgressView";
-import { SetupOperationDataBinder } from "../../ui/features/setup/SetupScreenView";
+import type { OperationProgressViewProps } from "../../ui/features/setup/OperationProgressView";
 import {
   type SetupFeedback,
   setupFeedback,
-  setupFeedbackText,
   setupHttpError,
 } from "../../ui/features/setup/setupMessages";
-import { useSetupAlertFocus } from "../../ui/features/setup/useSetupAlertFocus";
-import {
-  operationStageLabel,
-  operationStateLabel,
-  toolInstallCompletedText,
-  toolInstallProgressBar,
-  toolInstallTarget,
-} from "../operations/operationPresentation";
+import { toolInstallIdentity } from "../operations/operationPresentation";
 
-type OperationInputs = {
-  snapshots: Readonly<Record<string, OperationResponse>>;
-  onSuccess: () => Promise<void>;
-  onFinished: (id: string, snapshot: OperationResponse) => void;
-};
-
-export const SetupOperationsContext = createContext<OperationInputs | null>(
-  null,
-);
-
-export function SetupOperationProgressBinder({
-  id,
-  children,
-}: {
-  id: string;
-  children: ReactNode;
-}) {
-  const inputs = useContext(SetupOperationsContext);
-  if (!inputs) throw new Error("missing setup operation inputs");
-  const model = useOperationProgressModel({
-    id,
-    initial: inputs.snapshots[id],
-    onSuccess: inputs.onSuccess,
-    onFinished: inputs.onFinished,
-  });
-  return (
-    <SetupOperationDataBinder model={model}>
-      {children}
-    </SetupOperationDataBinder>
-  );
-}
-
-function useOperationProgressModel({
+export function useOperationProgressModel({
   id,
   initial,
   onSuccess,
@@ -82,10 +30,6 @@ function useOperationProgressModel({
   const [snapshotPending, setSnapshotPending] = useState(false);
   const refreshing = useRef(false);
   const completion = useRef("");
-  const alert = useRef<HTMLParagraphElement>(null);
-  const refreshAlert = useRef<HTMLParagraphElement>(null);
-  useSetupAlertFocus(alert, error);
-  useSetupAlertFocus(refreshAlert, refreshError);
   const refreshInstallations = useCallback(
     async (next: OperationResponse) => {
       if (refreshing.current) return;
@@ -152,49 +96,33 @@ function useOperationProgressModel({
       setPending(false);
     }
   }
-  const failedError =
-    snapshot?.state === "failed" ? snapshot.safe_error : undefined;
-  const status: OperationProgressStatus | undefined = snapshot
-    ? {
-        text:
-          snapshot.state === "succeeded"
-            ? toolInstallCompletedText(snapshot, locale)
-            : toolInstallTarget(snapshot, locale),
-        stage:
-          snapshot.state === "queued"
-            ? operationStageLabel("waiting", locale)
-            : snapshot.state === "failed"
-              ? operationStateLabel("failed", locale)
-              : snapshot.state === "running"
-                ? operationStageLabel(snapshot.stage, locale) || undefined
-                : undefined,
-        progress: toolInstallProgressBar(snapshot, locale),
-        warning:
-          snapshot.state !== "failed"
-            ? snapshot.safe_error || undefined
-            : undefined,
-      }
-    : undefined;
   const completed = snapshot?.state === "succeeded" ? snapshot : undefined;
   const refreshToolInventory = () => {
     if (completed) void refreshInstallations(completed);
   };
   return {
     locale,
-    status,
-    failure: failedError,
+    snapshot: snapshot && {
+      kind: snapshot.kind,
+      tool: toolInstallIdentity(snapshot),
+      state: snapshot.state,
+      stage: snapshot.stage,
+      safeError: snapshot.safe_error,
+      bytesCompleted: snapshot.bytes_completed,
+      bytesTotal: snapshot.bytes_total,
+    },
     statusRead: error
       ? {
-          message: setupFeedbackText(error, locale),
-          alertRef: alert,
+          message: error,
+          focusKey: error,
           pending: snapshotPending,
           onRetry: refreshSnapshot,
         }
       : undefined,
     toolsRefresh: refreshError
       ? {
-          message: setupFeedbackText(refreshError, locale),
-          alertRef: refreshAlert,
+          message: refreshError,
+          focusKey: refreshError,
           pending,
           onRetry: refreshToolInventory,
         }

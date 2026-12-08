@@ -1,7 +1,7 @@
 import { createNamespace } from "../../i18n/createNamespace";
 import type { Locale } from "../../i18n/types";
 
-export const matchingMessages = createNamespace({
+const matchingMessages = createNamespace({
   en: {
     assignSelected: "Add selected file",
     assign: "Add",

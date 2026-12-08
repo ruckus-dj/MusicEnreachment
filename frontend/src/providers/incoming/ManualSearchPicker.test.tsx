@@ -15,10 +15,7 @@ import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
 import { server } from "../../test/server";
 import { ManualSearchOutlet } from "../../ui/features/matching/ManualSearchOutlet";
-import {
-  ManualSearchPicker,
-  type ManualSearchPickerProps,
-} from "./ManualSearchPicker";
+import { useManualSearchPicker } from "./ManualSearchPicker";
 
 const { unsubscribe } = vi.hoisted(() => ({ unsubscribe: vi.fn() }));
 
@@ -40,18 +37,10 @@ function LocaleToggle() {
   );
 }
 
-function PickerMount(props: ManualSearchPickerProps) {
+function PickerMount(props: Parameters<typeof useManualSearchPicker>[0]) {
   const { locale } = useI18n();
-  return (
-    <ManualSearchOutlet
-      locale={locale}
-      source={{
-        bind: (children) => (
-          <ManualSearchPicker {...props}>{children}</ManualSearchPicker>
-        ),
-      }}
-    />
-  );
+  const model = useManualSearchPicker(props);
+  return <ManualSearchOutlet locale={locale} source={model} />;
 }
 
 afterEach(() => {

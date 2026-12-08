@@ -103,7 +103,7 @@ const russian: SettingsProvidersCopy = {
   unsavedLrclib: "Есть несохранённые изменения LRCLIB.",
 };
 
-export type SettingsProvidersLocale = "en" | "ru";
+type SettingsProvidersLocale = "en" | "ru";
 
 export type MusicBrainzMode = "public" | "self-hosted";
 
@@ -158,7 +158,7 @@ export interface SettingsProvidersActions {
   onLrclibEnabledChange: (enabled: boolean) => void;
 }
 
-export interface SettingsProvidersSectionProps {
+interface SettingsProvidersSectionProps {
   locale: SettingsProvidersLocale;
   snapshot: SettingsProvidersSnapshot;
   actions: SettingsProvidersActions;

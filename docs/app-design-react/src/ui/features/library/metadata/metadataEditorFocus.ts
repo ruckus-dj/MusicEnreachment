@@ -1,53 +1,55 @@
-type ElementRef = { current: HTMLElement | null };
+export type MetadataEditorFocusRequest =
+  | { kind: "restore-action"; fallback?: "editor" }
+  | { kind: "invalid-field"; key: string }
+  | { kind: "invalid-contributor"; rowKey: string }
+  | { kind: "contributor"; rowKey: string; control: "name" | "role" };
 
-function afterRender(
-  containerRef: ElementRef,
-  applyFocus: (container: HTMLElement) => void,
-) {
-  const container = containerRef.current;
-  if (!container) return;
-  requestAnimationFrame(() => {
-    if (containerRef.current !== container || !container.isConnected) return;
-    if (container.closest("[hidden], [inert], [aria-hidden='true']")) return;
-    applyFocus(container);
-  });
-}
+const hiddenSelector = "[hidden], [inert], [aria-hidden='true']";
 
-export function focusMetadataAction(
-  actionsRef: ElementRef,
-  editorRef?: ElementRef,
+export function applyMetadataEditorFocus(
+  editor: HTMLElement,
+  actions: HTMLElement | null,
+  contributorPrefix: string,
+  request: MetadataEditorFocusRequest,
 ) {
-  afterRender(actionsRef, (actions) => {
+  if (!editor.isConnected || editor.closest(hiddenSelector)) return;
+  if (request.kind === "restore-action") {
+    if (!actions || actions.closest(hiddenSelector)) return;
     const button = actions.querySelector("button");
     if (button && !button.matches(":disabled, [aria-disabled='true']")) {
       button.focus();
-    } else if (editorRef?.current?.contains(actions)) {
-      editorRef.current.focus();
+    } else if (request.fallback === "editor") {
+      editor.focus();
     }
-  });
-}
+    return;
+  }
 
-export function focusMetadataKey(
-  editorRef: ElementRef,
-  key: string | undefined,
-) {
-  if (!key) return;
-  afterRender(editorRef, (editor) => {
-    const candidates = [
-      ...editor.querySelectorAll<HTMLElement>("[data-metadata-keys]"),
-    ].filter((node) =>
-      node.getAttribute("data-metadata-keys")?.split(",").includes(key),
-    );
-    const marked =
-      candidates.find((node) => node.matches("input, select, textarea")) ??
-      candidates[0];
-    if (!marked || marked.closest("[hidden], [inert], [aria-hidden='true']"))
-      return;
-    let ancestor = marked.parentElement;
+  const target =
+    request.kind === "invalid-field"
+      ? findMetadataField(editor, request.key)
+      : editor.ownerDocument.getElementById(
+          `${contributorPrefix}-${request.rowKey}-${request.kind === "contributor" ? request.control : "name"}`,
+        );
+  if (!target || !editor.contains(target) || target.closest(hiddenSelector))
+    return;
+  if (request.kind !== "contributor") {
+    let ancestor = target.parentElement;
     while (ancestor && ancestor !== editor) {
       if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
       ancestor = ancestor.parentElement;
     }
-    marked.focus();
+  }
+  target.focus();
+}
+
+function findMetadataField(editor: HTMLElement, key: string) {
+  const candidates = [
+    ...editor.querySelectorAll<HTMLElement>("[data-metadata-keys]"),
+  ].filter((node) => {
+    return node.getAttribute("data-metadata-keys")?.split(",").includes(key);
   });
+  return (
+    candidates.find((node) => node.matches("input, select, textarea")) ??
+    candidates[0]
+  );
 }
