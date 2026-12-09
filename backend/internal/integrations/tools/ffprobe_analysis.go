@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"io"
 	"os"
 	"os/exec"
+	"slices"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 )
 
 // maxProbeStderrBytes caps the diagnostic stream a technical probe reads. The
@@ -64,8 +66,12 @@ func (p *FFProbe) probeTechnicalFile(ctx context.Context, file sourcefs.RegularF
 	}
 	var output []byte
 	err := file.Borrow(ctx, func(handle *os.File) error {
+		args := technicalFileArguments()
+		if hasID3PrefixedFLAC(handle) {
+			args = slices.Insert(args, len(args)-1, "-f", "flac")
+		}
 		var err error
-		output, err = p.runFileTechnical(ctx, handle, technicalFileArguments())
+		output, err = p.runFileTechnical(ctx, handle, args)
 		if err != nil {
 			return err
 		}
@@ -76,6 +82,59 @@ func (p *FFProbe) probeTechnicalFile(ctx context.Context, file sourcefs.RegularF
 		return nil
 	})
 	return output, err
+}
+
+// A leading ID3v2 tag can make ffprobe's pathless input guess MP3 before
+// seeing the FLAC stream. Check only the boundaries, not the tag payload.
+// ReadAt leaves the borrowed descriptor positioned for ffprobe to read both.
+func hasID3PrefixedFLAC(input io.ReaderAt) bool {
+	const footerFlag = 0x10
+	var header [10]byte
+	if n, _ := input.ReadAt(header[:], 0); n != len(header) || string(header[:3]) != "ID3" {
+		return false
+	}
+	var allowedFlags byte
+	switch header[3] {
+	case 2:
+		allowedFlags = 0xc0
+	case 3:
+		allowedFlags = 0xe0
+	case 4:
+		allowedFlags = 0xf0
+	default:
+		return false
+	}
+	if header[4] == 0xff || header[5]&^allowedFlags != 0 {
+		return false
+	}
+	var size int64
+	for _, part := range header[6:] {
+		if part&0x80 != 0 {
+			return false
+		}
+		size = size<<7 | int64(part)
+	}
+	// The four synchsafe bytes bound the offset to 28 bits plus the header
+	// and optional footer. A position past EOF simply fails the fixed read.
+	offset := int64(len(header)) + size
+	if header[5]&footerFlag != 0 {
+		var footer [10]byte
+		if n, _ := input.ReadAt(footer[:], offset); n != len(footer) {
+			return false
+		}
+		if string(footer[:3]) != "3DI" || !bytes.Equal(footer[3:], header[3:]) {
+			return false
+		}
+		offset += int64(len(footer))
+	}
+
+	// Native FLAC starts with the magic followed by a 34-byte STREAMINFO
+	// block (type zero, with the high bit reserved for "last block").
+	var prefix [8 + 34]byte
+	if n, _ := input.ReadAt(prefix[:], offset); n != len(prefix) {
+		return false
+	}
+	return string(prefix[:4]) == "fLaC" && prefix[4]&0x7f == 0 && string(prefix[5:8]) == "\x00\x00\x22"
 }
 
 // stopTechnicalProcess tears a launched process down and returns the error the

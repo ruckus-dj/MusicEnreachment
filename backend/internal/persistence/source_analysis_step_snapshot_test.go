@@ -54,7 +54,7 @@ func TestProjectSourceAnalysisStepSnapshotPinsOnlyRelevantInputs(t *testing.T) {
 	if err := json.Unmarshal(projected, &projectedInput); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.TargetStep == nil || *decoded.TargetStep != string(SourceStepSHA256) || projectedInput.AnalysisPolicyVersion != SourceAnalysisPolicyVersion {
+	if decoded.TargetStep == nil || *decoded.TargetStep != string(SourceStepSHA256) || projectedInput.IntentVersion != 1 {
 		t.Fatalf("SHA projection retained irrelevant inputs: %+v", decoded)
 	}
 
@@ -122,7 +122,7 @@ func TestDecodeRetainedSourceAnalysisStepInputStrictlyValidatesIntent(t *testing
 			if err := json.Unmarshal(raw, &value); err != nil {
 				t.Fatal(err)
 			}
-			value["analysis_policy_version"] = SourceAnalysisPolicyVersion + 1
+			value["analysis_policy_version"] = sourceAnalysisStepSnapshotVersion + 1
 			encoded, marshalErr := json.Marshal(value)
 			if marshalErr != nil {
 				t.Fatal(marshalErr)

@@ -7,9 +7,13 @@ import (
 	"github.com/google/uuid"
 )
 
+// The retained intent wire format does not change when probe output or its
+// cache key changes. Keep the existing JSON field for durable step deliveries.
+const sourceAnalysisStepSnapshotVersion = 1
+
 type sourceAnalysisStepSnapshot struct {
 	SourceAnalysisOperationSnapshot
-	AnalysisPolicyVersion int `json:"analysis_policy_version"`
+	IntentVersion int `json:"analysis_policy_version"`
 }
 
 // ProjectSourceAnalysisStepSnapshot creates the canonical durable intent for
@@ -34,7 +38,7 @@ func ProjectSourceAnalysisStepSnapshot(snapshot SourceAnalysisOperationSnapshot,
 		WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: sourceAnalysisStringPointer(string(step)),
 		RerunTarget: sourceAnalysisBoolPointer(rerun),
 	}
-	encoded, err := json.Marshal(sourceAnalysisStepSnapshot{SourceAnalysisOperationSnapshot: projected, AnalysisPolicyVersion: SourceAnalysisPolicyVersion})
+	encoded, err := json.Marshal(sourceAnalysisStepSnapshot{SourceAnalysisOperationSnapshot: projected, IntentVersion: sourceAnalysisStepSnapshotVersion})
 	if err != nil {
 		return nil, fmt.Errorf("project source analysis step snapshot: %w", err)
 	}
@@ -52,7 +56,7 @@ func DecodeRetainedSourceAnalysisStepInput(step SourceAnalysisStep, work SourceA
 	if err := json.Unmarshal(step.InputSnapshot, &input); err != nil {
 		return SourceAnalysisOperationSnapshot{}, fmt.Errorf("decode retained source analysis step input: %w", err)
 	}
-	if snapshot.Mode != SourceAnalysisModeSingleStep || len(snapshot.WorkIDs) != 1 || snapshot.WorkIDs[0] != work.ID || snapshot.TargetWorkID == nil || *snapshot.TargetWorkID != work.ID || snapshot.TargetStep == nil || *snapshot.TargetStep != step.Step || input.AnalysisPolicyVersion != SourceAnalysisPolicyVersion {
+	if snapshot.Mode != SourceAnalysisModeSingleStep || len(snapshot.WorkIDs) != 1 || snapshot.WorkIDs[0] != work.ID || snapshot.TargetWorkID == nil || *snapshot.TargetWorkID != work.ID || snapshot.TargetStep == nil || *snapshot.TargetStep != step.Step || input.IntentVersion != sourceAnalysisStepSnapshotVersion {
 		return SourceAnalysisOperationSnapshot{}, fmt.Errorf("decode retained source analysis step input: identity or immutable policy does not match")
 	}
 	shaEnabled, cacheOnly := work.SHA256Enabled, false
@@ -72,8 +76,8 @@ func sameSourceAnalysisStepInput(left, right json.RawMessage, work SourceAnalysi
 	if errA != nil || errB != nil {
 		return false
 	}
-	encodedA, errA := json.Marshal(sourceAnalysisStepSnapshot{SourceAnalysisOperationSnapshot: a, AnalysisPolicyVersion: SourceAnalysisPolicyVersion})
-	encodedB, errB := json.Marshal(sourceAnalysisStepSnapshot{SourceAnalysisOperationSnapshot: b, AnalysisPolicyVersion: SourceAnalysisPolicyVersion})
+	encodedA, errA := json.Marshal(sourceAnalysisStepSnapshot{SourceAnalysisOperationSnapshot: a, IntentVersion: sourceAnalysisStepSnapshotVersion})
+	encodedB, errB := json.Marshal(sourceAnalysisStepSnapshot{SourceAnalysisOperationSnapshot: b, IntentVersion: sourceAnalysisStepSnapshotVersion})
 	return errA == nil && errB == nil && string(encodedA) == string(encodedB)
 }
 

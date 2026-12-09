@@ -110,7 +110,7 @@ export const operationsPipelineCopy = {
       "Open the release, review the affected tracks’ lyrics, then publish manually.",
     lyricsFailuresTruncated: "Additional releases had lyrics failures.",
     manualSourceNextStep:
-      "Choose the source and audio stream, then publish the track manually.",
+      "Choose a usable source and audio stream, or add another file, then publish the track manually.",
     manualLyricsNextStep:
       "Review the track’s lyrics, then publish it manually.",
     openPosition: (id) => `Open track ${id}`,
@@ -160,7 +160,7 @@ export const operationsPipelineCopy = {
     lyricsFailuresTruncated:
       "Не удалось загрузить тексты и для других релизов.",
     manualSourceNextStep:
-      "Выберите исходник и аудиодорожку, затем опубликуйте трек вручную.",
+      "Выберите пригодный исходник и аудиодорожку или добавьте другой файл. Затем опубликуйте трек вручную.",
     manualLyricsNextStep:
       "Проверьте текст трека, затем опубликуйте его вручную.",
     openPosition: (id) => `Открыть трек ${id}`,

@@ -194,19 +194,23 @@ type publicationFFProbeDocument struct {
 	Format struct {
 		FormatName string `json:"format_name"`
 	} `json:"format"`
-	Streams []struct {
-		Index         json.Number     `json:"index"`
-		CodecType     string          `json:"codec_type"`
-		CodecName     string          `json:"codec_name"`
-		Channels      json.Number     `json:"channels"`
-		ChannelLayout string          `json:"channel_layout"`
-		Bitrate       json.Number     `json:"bit_rate"`
-		RawSampleBits json.Number     `json:"bits_per_raw_sample"`
-		SampleBits    json.Number     `json:"bits_per_sample"`
-		SampleFormat  string          `json:"sample_fmt"`
-		SampleRate    json.RawMessage `json:"sample_rate"`
-	} `json:"streams"`
+	Streams []publicationFFProbeStream `json:"streams"`
 }
+
+type publicationFFProbeStream struct {
+	Index         json.Number     `json:"index"`
+	CodecType     string          `json:"codec_type"`
+	CodecName     string          `json:"codec_name"`
+	Channels      json.Number     `json:"channels"`
+	ChannelLayout string          `json:"channel_layout"`
+	Bitrate       json.Number     `json:"bit_rate"`
+	RawSampleBits json.Number     `json:"bits_per_raw_sample"`
+	SampleBits    json.Number     `json:"bits_per_sample"`
+	SampleFormat  string          `json:"sample_fmt"`
+	SampleRate    json.RawMessage `json:"sample_rate"`
+}
+
+var errPublicationUnusableProbeAudio = errors.New("successful probe has unusable audio facts")
 
 func publicationAudioFactsFromProbe(probe SourceMediaVariant, selectedIndex int) (PersistedAudioFacts, error) {
 	if probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion <= 0 || probe.FFProbeVersion == nil || strings.TrimSpace(*probe.FFProbeVersion) == "" || len(probe.FFProbeJSON) == 0 || probe.InspectedAt == nil || probe.InspectedAt.IsZero() || probe.AppliedOperationID == nil || *probe.AppliedOperationID == uuid.Nil || probe.AudioStreamCount == nil {
@@ -252,6 +256,14 @@ func publicationAudioFactsFromProbe(probe SourceMediaVariant, selectedIndex int)
 		return PersistedAudioFacts{}, fmt.Errorf("ffprobe result has no unique selected audio stream")
 	}
 	selected := &document.Streams[selectedStream]
+	facts, err := publicationAudioFactsFromStream(selected, document.Format.FormatName)
+	if err != nil && strings.TrimSpace(selected.CodecName) != "" && strings.TrimSpace(document.Format.FormatName) != "" {
+		return facts, fmt.Errorf("%w: %w", errPublicationUnusableProbeAudio, err)
+	}
+	return facts, err
+}
+
+func publicationAudioFactsFromStream(selected *publicationFFProbeStream, formatName string) (PersistedAudioFacts, error) {
 	index, _ := strictProbeNumber(selected.Index)
 	codec := strings.ToLower(strings.TrimSpace(selected.CodecName))
 	lossless, ok := publicationCodecLossless(codec, selected.SampleFormat)
@@ -279,7 +291,7 @@ func publicationAudioFactsFromProbe(probe SourceMediaVariant, selectedIndex int)
 		return PersistedAudioFacts{}, err
 	}
 	facts.BitDepth = depth
-	container, err := publicationContainerFromProbe(document.Format.FormatName)
+	container, err := publicationContainerFromProbe(formatName)
 	if err != nil {
 		return PersistedAudioFacts{}, err
 	}

@@ -13,9 +13,9 @@ import (
 
 const analysisSourceOperationKind = "analyze_source"
 
-// SourceAnalysisPolicyVersion is the normalization policy used for persisted
-// probe results.
-const SourceAnalysisPolicyVersion = 1
+// SourceAnalysisPolicyVersion keys persisted probe results. Version 2
+// distinguishes ID3-prefixed FLAC from MP3 when probing a file descriptor.
+const SourceAnalysisPolicyVersion = 2
 
 var (
 	// ErrSourceLocationNotFound reports a location read that names a location

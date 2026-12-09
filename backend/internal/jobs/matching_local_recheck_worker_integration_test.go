@@ -944,17 +944,21 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 		return decision
 	}
 	lyricsDecision := decisionFor(persistence.ScanPipelineAutomaticAlbumManualLyricsRequired)
-	var bare bool
-	if err := db.NewRaw(`SELECT NOT jsonb_path_exists(scope,'$[*].prerequisites')
-		AND NOT jsonb_path_exists(scope,'$[*].first_lyrics_lookup')
-		AND NOT jsonb_path_exists(scope,'$[*].first_cover_demand')
-		AND NOT EXISTS (SELECT 1 FROM river_job job WHERE job.args->>'apply_operation_id'=album.apply_operation_id::text AND job.kind IN (?, ?, ?))
-		FROM publication_automatic_album album WHERE apply_operation_id=?`,
-		(persistence.AutomaticAlbumFirstLyricsArgs{}).Kind(),
-		(persistence.AutomaticAlbumFirstCoverArgs{}).Kind(), (persistence.AutomaticAlbumPositionArgs{}).Kind(), album.ApplyOperationID).
-		Scan(ctx, &bare); err != nil || !bare {
-		t.Fatalf("blocked first album created prerequisite state or work: untouched=%t error=%v", bare, err)
+	assertNoPrerequisiteWork := func() {
+		t.Helper()
+		var bare bool
+		if err := db.NewRaw(`SELECT NOT jsonb_path_exists(scope,'$[*].prerequisites')
+			AND NOT jsonb_path_exists(scope,'$[*].first_lyrics_lookup')
+			AND NOT jsonb_path_exists(scope,'$[*].first_cover_demand')
+			AND NOT EXISTS (SELECT 1 FROM river_job job WHERE job.args->>'apply_operation_id'=album.apply_operation_id::text AND job.kind IN (?, ?, ?))
+			FROM publication_automatic_album album WHERE apply_operation_id=?`,
+			(persistence.AutomaticAlbumFirstLyricsArgs{}).Kind(),
+			(persistence.AutomaticAlbumFirstCoverArgs{}).Kind(), (persistence.AutomaticAlbumPositionArgs{}).Kind(), album.ApplyOperationID).
+			Scan(ctx, &bare); err != nil || !bare {
+			t.Fatalf("blocked first album created prerequisite state or work: untouched=%t error=%v", bare, err)
+		}
 	}
+	assertNoPrerequisiteWork()
 	var oldJobID int64
 	if err := db.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?`, album.ApplyOperationID).Scan(ctx, &oldJobID); err != nil {
 		t.Fatal(err)
@@ -1044,6 +1048,55 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 	}
 	assertReconsider(sourceDecision)
 	assertReconsider(lyricsDecision)
+
+	// A successful probe with unusable media facts is different from a
+	// pending probe, even when the pending step retains that old result ID.
+	workID := album.PositionWorkIDs(pos)[0]
+	var probeID uuid.UUID
+	var goodProbe string
+	if err := db.NewRaw(`SELECT v.id,v.ffprobe_json::text FROM source_analysis_step step
+		JOIN media_variant v ON v.id=step.success_probe_variant_id
+		WHERE step.work_id=? AND step.step='probe' AND step.state='succeeded'`, workID).Scan(ctx, &probeID, &goodProbe); err != nil {
+		t.Fatal(err)
+	}
+	setProbe := func(probe string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE media_variant SET ffprobe_json=?::jsonb WHERE id=?`, probe, probeID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	badProbe := `{"streams":[{"index":0,"codec_type":"audio","codec_name":"mp3","sample_rate":"0","channels":0}],"format":{"format_name":"mp3"}}`
+	setProbe(badProbe)
+	unusableDecision := decisionFor(persistence.ScanPipelineAutomaticAlbumManualSourceRequired)
+	assertNoPrerequisiteWork()
+	setProbeState := func(state string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET state=? WHERE work_id=? AND step='probe'`, state, workID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setProbeState("pending")
+	if err := publications.AdmitAutomaticAlbum(ctx, album); !errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) {
+		t.Fatalf("pending probe with a prior unusable result: %v", err)
+	}
+	assertReconsider(unusableDecision)
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_probe_variant_id=NULL
+		WHERE work_id=? AND step='probe'`, workID); err != nil {
+		t.Fatal(err)
+	}
+	if err := publications.AdmitAutomaticAlbum(ctx, album); !errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) {
+		t.Fatalf("missing probe result was treated as unusable: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_probe_variant_id=?
+		WHERE work_id=? AND step='probe'`, probeID, workID); err != nil {
+		t.Fatal(err)
+	}
+	setProbeState("succeeded")
+	setProbe(goodProbe)
+	assertReconsider(unusableDecision)
+	setProbe(badProbe)
+	assertManualSettlement(decisionFor(persistence.ScanPipelineAutomaticAlbumManualSourceRequired))
+	setProbe(goodProbe)
 }
 
 func verifyCurrentLocalAlbumSelectsUnselectedSource(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, album persistence.PublicationAutoAlbumRequest, lookup persistence.AutomaticAlbumFirstLyricsArgs) {

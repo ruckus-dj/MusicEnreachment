@@ -10,8 +10,35 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
+
+func TestCurrentAutomaticAlbumUnusableSourcesRequireAllScopedWork(t *testing.T) {
+	base, _, _, position, _ := automaticAdmissionFixture(t)
+	snapshot := base.snapshot
+	snapshot.Sources = snapshot.Sources[:1]
+	snapshot.SourceAssociations = snapshot.SourceAssociations[:1]
+	snapshot.Sources[0].Selected = false
+	snapshot.SourceAssociations[0].Selected = false
+	snapshot.SourceAssociations[0].DecisionMethod = "automatic"
+	good, bad := snapshot.Sources[0].Input.WorkID, uuid.New()
+	snapshot.UnusableAutomaticSourceWorkIDs = []uuid.UUID{bad}
+	album := &persistence.PublicationAutoAlbumRequest{Scope: []persistence.PublicationAutoAlbumPosition{{
+		PositionID: position, WorkIDs: []uuid.UUID{bad, good},
+	}}}
+	if _, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioFormatMKA, album, position); err != nil {
+		t.Fatalf("unusable work hid a selectable unselected alternative: %v", err)
+	}
+	snapshot.Sources = nil
+	if _, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioFormatMKA, album, position); !errors.Is(err, ErrAutomaticAlbumCurrentSourcePending) {
+		t.Fatalf("missing alternative was treated as unusable: %v", err)
+	}
+	snapshot.UnusableAutomaticSourceWorkIDs = append(snapshot.UnusableAutomaticSourceWorkIDs, good)
+	if _, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioFormatMKA, album, position); !errors.Is(err, ErrAutomaticAlbumCurrentManualSourceRequired) {
+		t.Fatalf("all exact probes unusable should require review: %v", err)
+	}
+}
 
 type currentAlbumFixture struct {
 	*automaticAdmissionServiceRepository

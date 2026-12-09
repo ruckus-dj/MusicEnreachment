@@ -45,9 +45,12 @@ var ErrPublicationAlbumEditionChanged = errors.New("automatic album artwork edit
 // first publication request. Policy decisions (quality selection and path
 // rendering) remain with the caller.
 type LibraryFirstPublicationContext struct {
-	Library                           *LibraryPublicationContext
-	Sources                           []FirstPublicationSource
-	SourceAssociations                []PublicationSourceAssociation
+	Library            *LibraryPublicationContext
+	Sources            []FirstPublicationSource
+	SourceAssociations []PublicationSourceAssociation
+	// UnusableAutomaticSourceWorkIDs are compatible automatic sources with
+	// exact current successful probes but no usable audio stream.
+	UnusableAutomaticSourceWorkIDs    []uuid.UUID `json:"-"`
 	Tags                              publication.TagProjectionInput
 	FirstPositionTitle                *FirstPublicationPositionTitle `json:"-"`
 	TemplateTokens                    map[string]string
@@ -312,7 +315,7 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	if err := resolveFirstPublicationGenres(ctx, tx, result, releaseID, positionID); err != nil {
 		return err
 	}
-	if err := readFirstPublicationSources(ctx, tx, position.TrackID, &result.Sources, &result.SourceAssociations, &result.DefaultSourceBlockers); err != nil {
+	if err := readFirstPublicationSources(ctx, tx, position.TrackID, &result.Sources, &result.SourceAssociations, &result.DefaultSourceBlockers, &result.UnusableAutomaticSourceWorkIDs); err != nil {
 		return err
 	}
 	*out = result
@@ -1393,7 +1396,7 @@ func firstPublicationArtistDisambiguationDigest(groups ...[]librarymetadata.Arti
 	return hex.EncodeToString(digest[:]), nil
 }
 
-func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.UUID, result *[]FirstPublicationSource, resultAssociations *[]PublicationSourceAssociation, blockers *[]string) error {
+func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.UUID, result *[]FirstPublicationSource, resultAssociations *[]PublicationSourceAssociation, blockers *[]string, unusableAutomaticWorkIDs *[]uuid.UUID) error {
 	// Capture every persisted association as an admission witness, including
 	// associations which are not eligible to become source candidates.
 	var associations []PublicationSourceAssociation
@@ -1411,6 +1414,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		MetadataProperties json.RawMessage    `bun:"metadata_properties,type:jsonb,nullzero"`
 		WinningResultID    uuid.UUID          `bun:"winning_result_id,type:uuid"`
 		Selected           bool               `bun:"selected"`
+		AutomaticSettled   bool               `bun:"automatic_settled"`
 		ProbeResultID      uuid.UUID          `bun:"probe_result_id,type:uuid"`
 		RootID             uuid.UUID          `bun:"root_id,type:uuid"`
 		LocationID         uuid.UUID          `bun:"location_id,type:uuid"`
@@ -1454,7 +1458,8 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		selectedBlockers = append(selectedBlockers, "one or more selected sources lack a fresh successful probe")
 	}
 	err := tx.NewRaw(`SELECT ts.id AS association_id, ts.source_metadata_result_id AS metadata_result_id, mr.observed_tags AS metadata_tags, mr.properties AS metadata_properties, mr.winning_result_id,
-		 ts.selected, p.success_probe_variant_id AS probe_result_id, identity_variant.source_sha256 AS canonical_source_sha256,
+		 ts.selected, (ts.decision_method='automatic' AND p.execution_operation_id IS NULL) AS automatic_settled,
+		 p.success_probe_variant_id AS probe_result_id, identity_variant.source_sha256 AS canonical_source_sha256,
 		r.id AS root_id, l.id AS location_id, w.id AS work_id, i.media_variant_id AS variant_id,
 		w.configured_path, w.inventory_path, w.relative_path, l.size_bytes, l.mtime,
 		v.id AS "variant__id", v.size_bytes AS "variant__size_bytes", v.analysis_policy_version AS "variant__analysis_policy_version",
@@ -1522,11 +1527,15 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		}
 		added := 0
 		unsupported := 0
+		unusable := 0
 		resultStart := len(*result)
 		for _, stream := range streams {
 			facts, factsErr := publicationAudioFactsFromProbe(row.Variant, stream.Index)
 			if factsErr != nil {
 				unsupported++
+				if errors.Is(factsErr, errPublicationUnusableProbeAudio) {
+					unusable++
+				}
 				continue
 			}
 			streamInput := input
@@ -1541,6 +1550,9 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		}
 		if added == 0 {
 			blocker(fmt.Sprintf("selected source %s has unusable probe facts", row.LocationID))
+			if unusableAutomaticWorkIDs != nil && row.AutomaticSettled && unusable == len(streams) {
+				*unusableAutomaticWorkIDs = append(*unusableAutomaticWorkIDs, row.WorkID)
+			}
 		} else {
 			hasEligibleCandidate = true
 		}

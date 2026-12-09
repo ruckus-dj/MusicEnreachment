@@ -248,7 +248,7 @@ func validateMatchingReceiptAudioUpgradeAdmission(ctx context.Context, tx bun.Tx
 	var sources []FirstPublicationSource
 	var associations []PublicationSourceAssociation
 	var blockers []string
-	if err := readFirstPublicationSources(ctx, tx, trackID, &sources, &associations, &blockers); err != nil {
+	if err := readFirstPublicationSources(ctx, tx, trackID, &sources, &associations, &blockers, nil); err != nil {
 		return fmt.Errorf("admit matching receipt audio upgrade: read confirmed source: %w", err)
 	}
 	var selected *FirstPublicationSource

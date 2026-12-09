@@ -606,7 +606,7 @@ it("batches operation and pipeline wakes separately, and reconciles both on reco
   ).toBeInTheDocument();
   expect(
     pipeline.getByText(
-      "Choose the source and audio stream, then publish the track manually.",
+      "Choose a usable source and audio stream, or add another file, then publish the track manually.",
     ),
   ).toBeInTheDocument();
   expect(

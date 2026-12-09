@@ -104,6 +104,69 @@ func TestTechnicalProbeUsesFixedFDArgumentsAndAbsoluteExecutable(t *testing.T) {
 	}
 }
 
+func TestTechnicalProbeForcesFLACOnlyAfterVerifiedID3Prefix(t *testing.T) {
+	const (
+		id3v3       = "ID3\x03\x00\x00\x00\x00\x00\x04"
+		id3v4Footer = "ID3\x04\x00\x10\x00\x00\x00\x04"
+		footer      = "3DI\x04\x00\x10\x00\x00\x00\x04"
+	)
+	flac := "fLaC\x80\x00\x00\x22" + strings.Repeat("\x00", 34)
+	tests := []struct {
+		name     string
+		contents string
+		force    bool
+	}{
+		{name: "ID3v2.2", contents: "ID3\x02\x00\x00\x00\x00\x00\x04tags" + flac, force: true},
+		{name: "ID3v2.3", contents: id3v3 + "tags" + flac, force: true},
+		{name: "ID3v2.4 with matching footer", contents: id3v4Footer + "tags" + footer + flac, force: true},
+		{name: "native FLAC", contents: flac},
+		{name: "native MP3", contents: "\xff\xfb\x90\x64" + strings.Repeat("\x00", 20)},
+		{name: "ID3 tagged MP3", contents: id3v3 + "tags\xff\xfb\x90\x64" + flac},
+		{name: "marker in tag payload", contents: id3v3 + flac},
+		{name: "marker without STREAMINFO", contents: id3v3 + "tagsfLaC" + strings.Repeat("\x00", 38)},
+		{name: "truncated STREAMINFO", contents: id3v3 + "tags" + flac[:8]},
+		{name: "truncated ID3 header", contents: id3v3[:9]},
+		{name: "non synchsafe size", contents: id3v3[:9] + "\x84tags" + flac},
+		{name: "incorrect v3 footer flag", contents: id3v3[:5] + "\x10" + id3v3[6:] + "tags" + footer + flac},
+		{name: "missing footer", contents: id3v4Footer + "tags" + flac},
+		{name: "mismatched footer", contents: id3v4Footer + "tags" + footer[:9] + "\x05" + flac},
+		{name: "tag extends beyond EOF", contents: id3v3[:6] + "\x7f\x7f\x7f\x7f" + "tags" + flac},
+		{name: "unknown major version", contents: "ID3\x05" + id3v3[4:] + "tags" + flac},
+		{name: "invalid revision", contents: id3v3[:4] + "\xff" + id3v3[5:] + "tags" + flac},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newBorrowedFixtureWithContents(t, []byte(test.contents))
+			probe := newFileProbe(t)
+			want := technicalFileArguments()
+			if test.force {
+				want = append(want[:len(want)-1], "-f", "flac", "fd:")
+			}
+			probe.fileTech = func(_ context.Context, _ string, args []string, handle *os.File) (technicalProcess, error) {
+				if !fixture.borrowed || handle != fixture.file {
+					t.Fatal("child did not receive the original borrowed descriptor")
+				}
+				if offset, err := handle.Seek(0, io.SeekCurrent); err != nil || offset != 0 {
+					t.Fatalf("offset before child = %d, err = %v; want 0", offset, err)
+				}
+				if !slices.Equal(args, want) {
+					t.Fatalf("args = %q, want %q", args, want)
+				}
+				return fakeTechnicalProcessFor(validTechnicalJSON, ""), nil
+			}
+			if output, err := probe.ProbeMediaFile(t.Context(), fixture); err != nil || string(output) != validTechnicalJSON {
+				t.Fatalf("output = %s, err = %v", output, err)
+			}
+			if fixture.borrowed {
+				t.Fatal("borrow is still active")
+			}
+			if _, err := fixture.file.Stat(); err != nil {
+				t.Fatalf("probe closed the caller's descriptor: %v", err)
+			}
+		})
+	}
+}
+
 func TestTechnicalProbeKeepsEveryRawStreamIncludingVideo(t *testing.T) {
 	process := fakeTechnicalProcessFor(validTechnicalJSON, "")
 	probe := newTechnicalFFProbe(t, fixedTechnicalStarter(process))

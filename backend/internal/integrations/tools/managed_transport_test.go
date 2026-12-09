@@ -129,6 +129,76 @@ func TestManagedFFProbeDescriptorTransport(t *testing.T) {
 	})
 }
 
+func TestManagedFFProbeDescriptorTransportLargeID3FLAC(t *testing.T) {
+	manifest, err := loadManagedFixtureManifest(*managedManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := NewFFProbe(manifest.FFprobePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), probeTimeout)
+	defer cancel()
+	dir := t.TempDir()
+	nativePath := filepath.Join(dir, "native.flac")
+	cmd := exec.CommandContext(
+		ctx, manifest.FFmpegPath, "-v", "error", "-f", "lavfi", "-i", "sine=sample_rate=44100",
+		"-t", "0.1", "-c:a", "flac", nativePath,
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate FLAC: %v: %s", err, output)
+	}
+	flac, err := os.ReadFile(nativePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ID3v2.3 title frame plus padding, with a synchsafe 1 MiB tag payload.
+	tag := make([]byte, 10+(1<<20))
+	copy(tag, "ID3\x03\x00\x00\x00\x40\x00\x00TIT2\x00\x00\x00\x05\x00\x00\x00test")
+	taggedPath := filepath.Join(dir, "tagged.flac")
+	if err := os.WriteFile(taggedPath, append(tag, flac...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := trustedPathTechnicalBaseline(ctx, probe, taggedPath)
+	if err != nil {
+		t.Fatalf("probe generated FLAC by pathname: %v", err)
+	}
+	opened, err := openManagedFixture(ctx, taggedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = opened.Close() }()
+
+	actual, err := probe.ProbeMediaFile(ctx, opened)
+	if err != nil {
+		t.Fatalf("probe generated FLAC by descriptor: %v", err)
+	}
+	// A forced demuxer has no automatic probe score.
+	assertTechnicalEquivalent(t, baseline, actual, "probe_score")
+	var response struct {
+		Format struct {
+			Name string `json:"format_name"`
+		} `json:"format"`
+		Streams []struct {
+			Codec      string `json:"codec_name"`
+			Channels   int    `json:"channels"`
+			SampleRate string `json:"sample_rate"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(actual, &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Format.Name != "flac" || len(response.Streams) != 1 {
+		t.Fatalf("expected FLAC with one stream: %s", actual)
+	}
+	stream := response.Streams[0]
+	if stream.Codec != "flac" || stream.Channels != 1 || stream.SampleRate != "44100" {
+		t.Fatalf("unexpected FLAC stream: %+v", stream)
+	}
+}
+
 // trustedPathQuickBaseline is a test-only pathname control for the trusted
 // managed fixture. Source probes themselves always use the borrowed fd path.
 func trustedPathQuickBaseline(ctx context.Context, probe *FFProbe, path string) (bool, error) {
@@ -296,7 +366,7 @@ func openManagedFixture(ctx context.Context, path string) (sourcefs.RegularFile,
 	return file, nil
 }
 
-func assertTechnicalEquivalent(t *testing.T, expected, actual []byte) {
+func assertTechnicalEquivalent(t *testing.T, expected, actual []byte, ignoreFormatFields ...string) {
 	t.Helper()
 	var expectedValue, actualValue map[string]any
 	if err := json.Unmarshal(expected, &expectedValue); err != nil {
@@ -311,9 +381,13 @@ func assertTechnicalEquivalent(t *testing.T, expected, actual []byte) {
 			t.Fatalf("%s technical response has no format object", label)
 		}
 		delete(format, "filename")
+		for _, field := range ignoreFormatFields {
+			delete(format, field)
+		}
 	}
 	if !reflect.DeepEqual(expectedValue, actualValue) {
-		t.Fatalf("technical responses differ beyond format.filename\npath: %s\nfd: %s", expected, actual)
+		t.Fatalf("technical responses differ (ignored format fields: filename, %v)\npath: %s\nfd: %s",
+			ignoreFormatFields, expected, actual)
 	}
 }
 

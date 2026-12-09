@@ -34,7 +34,8 @@ var (
 )
 
 func currentAutomaticAlbumSourceChoice(snapshot *persistence.LibraryFirstPublicationContext, format publication.AudioPublicationFormat, album *persistence.PublicationAutoAlbumRequest, positionID uuid.UUID) (FirstPublicationSourceChoice, error) {
-	if len(album.PositionWorkIDs(positionID)) == 0 {
+	workIDs := album.PositionWorkIDs(positionID)
+	if len(workIDs) == 0 {
 		return FirstPublicationSourceChoice{}, persistence.ErrPublicationAdmissionConflict
 	}
 	if slices.ContainsFunc(snapshot.SourceAssociations, func(association persistence.PublicationSourceAssociation) bool {
@@ -50,6 +51,13 @@ func currentAutomaticAlbumSourceChoice(snapshot *persistence.LibraryFirstPublica
 		return FirstPublicationSourceChoice{}, fmt.Errorf("%w: source quality is ambiguous", ErrAutomaticAlbumCurrentManualSourceRequired)
 	}
 	if err != nil || !isCurrentAutomaticAlbumSource(snapshot, firstPublicationSourceForChoice(snapshot, choice)) {
+		// Treat any work without a positive unusability witness as unresolved.
+		// A stale, absent, or re-running probe cannot settle the grant.
+		if !slices.ContainsFunc(workIDs, func(id uuid.UUID) bool {
+			return !slices.Contains(snapshot.UnusableAutomaticSourceWorkIDs, id)
+		}) {
+			return FirstPublicationSourceChoice{}, fmt.Errorf("%w: successful probes found no usable audio in the scoped sources", ErrAutomaticAlbumCurrentManualSourceRequired)
+		}
 		return FirstPublicationSourceChoice{}, ErrAutomaticAlbumCurrentSourcePending
 	}
 	return choice, nil
