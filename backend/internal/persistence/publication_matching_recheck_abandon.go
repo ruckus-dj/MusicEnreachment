@@ -135,7 +135,7 @@ func readMatchingRecheckAbandonment(ctx context.Context, tx bun.Tx, operationID 
 		if err := tx.NewSelect().Model(&current).Where("position_id=?", witness.PositionID).For("UPDATE").Scan(ctx); err != nil {
 			return scope, fmt.Errorf("lock matching recheck abandonment predecessor: %w", err)
 		}
-		if !publicationCurrentMatchesWitness(current, witness.Current, epoch) {
+		if !publicationCurrentMatchesWitnessFileVersion(current, witness.Current, epoch) {
 			return scope, ErrPublicationAdmissionConflict
 		}
 		var claim uuid.UUID

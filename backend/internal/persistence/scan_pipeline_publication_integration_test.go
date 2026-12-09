@@ -59,17 +59,126 @@ func TestScanPipelineAttributesEverySourceSelectionReconciliation(t *testing.T) 
 	}
 }
 
-func TestScanPipelineWaitsForAutomaticAlbumArtworkSettlement(t *testing.T) {
+func TestScanPipelineCountsDistinctPendingPublicationPositions(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fixture := newPublicationExecutionFixture(t)
+	db, guard := fixture.db, fixture.guard
+	repository := NewSetupManagerRepository(db)
+	inventory := NewSourceInventoryRepository(db)
+	scan, group, matching, second := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		for _, stmt := range []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+				VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp()),
+				(?,'matching_evaluation_v1','succeeded','finished','{}',clock_timestamp())`, []any{scan, matching}},
+			{`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
+				VALUES(?,1,clock_timestamp(),clock_timestamp())`, []any{scan}},
+			{`INSERT INTO scan_pipeline_match_request VALUES(?,1,?,1,false)`, []any{scan, group}},
+			{`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
+				VALUES(?,1,?,clock_timestamp())`, []any{group, matching}},
+			{`INSERT INTO release_track(id,release_id,track_id,medium,position)
+				SELECT ?,release_id,track_id,medium,position+1 FROM release_track WHERE id=?`, []any{second, guard.ExpectedPositionID}},
+			{`INSERT INTO scan_pipeline_publication VALUES(?,?)`, []any{matching, guard.OperationID}},
+		} {
+			if _, err := tx.NewRaw(stmt.query, stmt.args...).Exec(ctx); err != nil {
+				return err
+			}
+		}
+		if err := repository.RequestPublicationReconciliationWith(ctx, tx, guard.Epoch,
+			[]uuid.UUID{guard.ExpectedPositionID, second}, []string{"automatic_matching"}); err != nil {
+			return err
+		}
+		if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_publication
+			SELECT ?,operation_id FROM publication_reconciliation_event WHERE position_id IN (?,?)`,
+			matching, guard.ExpectedPositionID, second).Exec(ctx); err != nil {
+			return err
+		}
+		if _, err := tx.NewRaw(`WITH planner AS (
+			INSERT INTO river_job(kind,args,state) VALUES('publication_auto_album_v1','{}','available') RETURNING id
+		) INSERT INTO scan_pipeline_album(apply_operation_id,job_id) SELECT ?,id FROM planner`, matching).Exec(ctx); err != nil {
+			return err
+		}
+		// The status reader only needs the grant, not the matching receipt that owns it.
+		if _, err := tx.NewRaw(`SET LOCAL session_replication_role=replica`).Exec(ctx); err != nil {
+			return err
+		}
+		_, err := tx.NewRaw(`INSERT INTO publication_automatic_album(apply_operation_id,output_epoch,release_id,scope,album_delivery)
+			SELECT ?,?,release_id,jsonb_build_array(jsonb_build_object('position_id',id),
+				jsonb_build_object('position_id',?::uuid),jsonb_build_object('position_id',?::uuid)),?
+			FROM release_track WHERE id=?`,
+			matching, guard.Epoch, second, uuid.New(), uuid.New(), guard.ExpectedPositionID).Exec(ctx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.NewRaw(query, args...).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertPending := func(phase string, pending int, finished bool) {
+		t.Helper()
+		status, err := inventory.ReadScanPipelineStatus(ctx, scan, 1)
+		if err != nil || status.Publication.Pending != pending || (status.FinishedAt != nil) != finished {
+			t.Fatalf("%s: pending=%d, finished=%v; status=%+v, err=%v", phase, pending, finished, status, err)
+		}
+	}
+	assertPending("overlapping reconcile, track and album work", 2, false)
+
+	exec(`WITH done AS (
+		UPDATE publication_reconciliation_event SET state='completed',completed_at=clock_timestamp()
+		WHERE position_id IN (?,?) RETURNING operation_id
+	) UPDATE operation SET state='succeeded',stage='finished',finished_at=clock_timestamp()
+	WHERE id IN (SELECT operation_id FROM done)`, guard.ExpectedPositionID, second)
+	assertPending("uninitialized album counts only live positions", 2, false)
+
+	obsoleteEpoch := uuid.New()
+	exec(`UPDATE publication_automatic_album SET output_epoch=? WHERE apply_operation_id=?`, obsoleteEpoch, matching)
+	assertPending("track attempt only", 1, false)
+	exec(`WITH obsolete AS (
+		UPDATE track_publication_attempt SET epoch=? WHERE operation_id=? RETURNING operation_id,epoch
+	) UPDATE operation SET input_snapshot=jsonb_set(input_snapshot,'{output_epoch}',to_jsonb(obsolete.epoch))
+	FROM obsolete WHERE operation.id=obsolete.operation_id`, obsoleteEpoch, guard.OperationID)
+	assertPending("obsolete album and track attempt epoch", 0, false)
+	exec(`UPDATE publication_automatic_album SET output_epoch=?,
+		scope=jsonb_set(scope,'{0,prerequisites}','{}'::jsonb) WHERE apply_operation_id=?`, guard.Epoch, matching)
+	exec(`UPDATE river_job SET state='completed',finalized_at=clock_timestamp()
+		WHERE id=(SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?)`, matching)
+	assertPending("initialized album keeps only selected position after planner completion", 1, false)
+
+	exec(`UPDATE publication_automatic_album SET scope=jsonb_set(scope,'{0,prerequisites,done}','true'::jsonb)
+		WHERE apply_operation_id=?`, matching)
+	assertPending("done position no longer contributes before album settlement", 0, false)
+
+	exec(`UPDATE scan_pipeline_album SET completed_at=clock_timestamp() WHERE apply_operation_id=?`, matching)
+	exec(`UPDATE publication_automatic_album SET scope=scope #- '{0,prerequisites,done}' WHERE apply_operation_id=?`, matching)
+	assertPending("completed album no longer contributes, but obsolete attempt still holds the scan open", 0, false)
+	exec(`UPDATE operation SET state='succeeded',stage='finished',finished_at=clock_timestamp() WHERE id=?`, guard.OperationID)
+	assertPending("all automatic publication work settled", 0, true)
+}
+
+func TestScanPipelineWaitsForAutomaticAlbumCoverSettlement(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	scan, group, apply := uuid.New(), uuid.New(), uuid.New()
 	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		var coverJobID int64
+		var plannerJobID, coverJobID int64
 		if err := tx.NewRaw(`INSERT INTO river_job(kind,args,state,finalized_at)
-			VALUES (?,'{}','discarded',clock_timestamp()) RETURNING id`, (LibraryEditionArtworkArgs{}).Kind()).Scan(ctx, &coverJobID); err != nil {
+			VALUES (?,'{}','discarded',clock_timestamp()) RETURNING id`, (PublicationAutoAlbumArgs{}).Kind()).Scan(ctx, &plannerJobID); err != nil {
 			return err
 		}
+		if err := tx.NewRaw(`INSERT INTO river_job(kind,args,state)
+			VALUES (?,'{}','available') RETURNING id`, (AutomaticAlbumFirstCoverArgs{}).Kind()).Scan(ctx, &coverJobID); err != nil {
+			return err
+		}
+		positionID := uuid.New()
 		for _, stmt := range []struct {
 			query string
 			args  []any
@@ -82,10 +191,12 @@ func TestScanPipelineWaitsForAutomaticAlbumArtworkSettlement(t *testing.T) {
 			{`INSERT INTO scan_pipeline_match_request VALUES(?,1,?,1,false)`, []any{scan, group}},
 			{`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
 				VALUES(?,1,?,clock_timestamp())`, []any{group, apply}},
-			{`INSERT INTO scan_pipeline_album(apply_operation_id,job_id) VALUES(?,?)`, []any{apply, coverJobID}},
+			{`INSERT INTO scan_pipeline_album(apply_operation_id,job_id) VALUES(?,?)`, []any{apply, plannerJobID}},
 			{`SET LOCAL session_replication_role=replica`, nil}, // No full matching receipt needed for the owner.
-			{`INSERT INTO publication_automatic_album(apply_operation_id,output_epoch,release_id,scope,album_delivery,artwork_job_id)
-				VALUES (?,?,?,'[{}]',?,?)`, []any{apply, uuid.New(), uuid.New(), uuid.New(), coverJobID}},
+			{`INSERT INTO publication_automatic_album(apply_operation_id,output_epoch,release_id,scope,album_delivery)
+				VALUES (?,?,?,jsonb_build_array(jsonb_build_object('position_id',?::uuid,'first_cover_demand',
+					jsonb_build_object('edition_id',?::uuid,'position_id',?::uuid,'job_id',?::bigint))),?)`,
+				[]any{apply, uuid.New(), uuid.New(), positionID, uuid.Nil, positionID, coverJobID, uuid.New()}},
 		} {
 			if _, err := tx.NewRaw(stmt.query, stmt.args...).Exec(ctx); err != nil {
 				return err
@@ -98,8 +209,8 @@ func TestScanPipelineWaitsForAutomaticAlbumArtworkSettlement(t *testing.T) {
 	}
 	inventory := NewSourceInventoryRepository(db)
 	status, err := inventory.ReadScanPipelineStatus(ctx, scan, 1)
-	if err != nil || status.FinishedAt != nil || status.Publication.Pending != 1 || status.Publication.TerminalErrors != 0 {
-		t.Fatalf("discarded cover job still owned by an album must remain pending: %+v, %v", status, err)
+	if err != nil || status.FinishedAt != nil || status.Publication.Pending != 0 || status.Publication.TerminalErrors != 0 {
+		t.Fatalf("unmapped album must hold the scan open without adding a pending position: %+v, %v", status, err)
 	}
 	if _, err := db.ExecContext(ctx, `WITH stale AS (
 		DELETE FROM publication_automatic_album WHERE apply_operation_id=? RETURNING apply_operation_id

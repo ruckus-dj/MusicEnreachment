@@ -42,14 +42,7 @@ func TestRetiredPublicationStagingRemovesOnlyRecordedDirectory(t *testing.T) {
 		work.lease = nil
 	}
 	closeWriter(unrelated)
-	evidence := persistence.RetiredPublicationStaging{
-		OldRoot: filepath.Dir(filepath.Dir(staging.absolute)),
-		Directories: []persistence.RetiredPublicationStagingDirectory{{
-			DirectoryName:     retired.name,
-			OutputIdentity:    persistence.PublicationDirectoryIdentity(staging.rootIdentity),
-			DirectoryIdentity: persistence.PublicationDirectoryIdentity(retired.identity),
-		}},
-	}
+	evidence := retiredStagingEvidence(t, retired)
 	published := filepath.Join(evidence.OldRoot, "published.m4a")
 	if err := os.WriteFile(published, []byte("public"), 0o600); err != nil {
 		t.Fatal(err)
@@ -68,5 +61,80 @@ func TestRetiredPublicationStagingRemovesOnlyRecordedDirectory(t *testing.T) {
 		if _, err := os.Stat(file); err != nil {
 			t.Fatalf("unrelated path %q was removed: %v", file, err)
 		}
+	}
+}
+
+func TestRetiredPublicationStagingPreservesAmbiguousPaths(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		change func(*testing.T, *persistence.RetiredPublicationStaging, *publicationStagingCandidate)
+	}{
+		{"missing mtime", func(_ *testing.T, batch *persistence.RetiredPublicationStaging, _ *publicationStagingCandidate) {
+			batch.Directories[0].MTime = nil
+		}},
+		{"changed mtime", func(_ *testing.T, batch *persistence.RetiredPublicationStaging, _ *publicationStagingCandidate) {
+			diff := *batch.Directories[0].MTime - 1
+			batch.Directories[0].MTime = &diff
+		}},
+		{"changed size", func(_ *testing.T, batch *persistence.RetiredPublicationStaging, _ *publicationStagingCandidate) {
+			diff := *batch.Directories[0].SizeBytes + 1
+			batch.Directories[0].SizeBytes = &diff
+		}},
+		{"unrelated nested path", func(t *testing.T, _ *persistence.RetiredPublicationStaging, work *publicationStagingCandidate) {
+			if err := os.Mkdir(filepath.Join(work.absolute, "unrelated"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unrelated lease contents", func(t *testing.T, _ *persistence.RetiredPublicationStaging, work *publicationStagingCandidate) {
+			if err := os.WriteFile(filepath.Join(work.absolute, publicationStagingWriterLock), []byte("unrelated"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"different output root", func(_ *testing.T, batch *persistence.RetiredPublicationStaging, _ *publicationStagingCandidate) {
+			batch.Directories[0].OutputPath = filepath.Join(batch.OldRoot, "wrong-output")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			staging := testPublicationStaging(t)
+			receipts := publicationStagingReceipts{}
+			work, err := staging.reserve(t.Context(), receipts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(work.dir.Close(), work.lease.Close()); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(work.absolute, "candidate.m4a")
+			if err := os.WriteFile(file, []byte("private"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			evidence := retiredStagingEvidence(t, work)
+			test.change(t, &evidence, work)
+			if done, err := sweepRetiredPublicationStagingBatch(t.Context(), receipts, evidence); err == nil || done {
+				t.Fatalf("ambiguous path must be preserved and reported: done=%t, err=%v", done, err)
+			}
+			if data, err := os.ReadFile(file); err != nil || string(data) != "private" {
+				t.Fatalf("ambiguous file changed: contents=%q, err=%v", data, err)
+			}
+		})
+	}
+}
+
+func retiredStagingEvidence(t *testing.T, work *publicationStagingCandidate) persistence.RetiredPublicationStaging {
+	t.Helper()
+	const fileName = "candidate.m4a"
+	root := filepath.Dir(filepath.Dir(work.staging.absolute))
+	info, err := os.Stat(filepath.Join(work.absolute, fileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtime, size := info.ModTime().UnixMicro(), info.Size()
+	return persistence.RetiredPublicationStaging{
+		OldRoot: root,
+		Directories: []persistence.RetiredPublicationStagingDirectory{{
+			OutputPath: root, DirectoryName: work.name, FileName: fileName, MTime: &mtime, SizeBytes: &size,
+		}},
 	}
 }

@@ -9,12 +9,11 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// OperationChangeChannel carries committed operation-row changes to the
-// dashboard listener. It is a wake-up only; clients re-read their snapshot.
+// OperationChangeChannel carries committed operation-row and related delivery
+// changes. It is a wake-up only; clients re-read their snapshot.
 const OperationChangeChannel = "operation_changed"
 
-// PipelineChangeChannel carries committed River job inserts and state
-// transitions that own no operation row.
+// PipelineChangeChannel carries committed changes to River queue occupancy.
 const PipelineChangeChannel = "pipeline_changed"
 
 // PipelineQueueState is one River pool's current read-only view.

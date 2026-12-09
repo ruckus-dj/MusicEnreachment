@@ -17,7 +17,9 @@ import {
   getGetIncomingGroupMatchingQueryKey,
   getGetIncomingGroupsQueryKey,
   getIncomingGroupMatching,
+  getIncomingGroupMatchingSelectedEditionRecordings,
   getIncomingGroups,
+  prepareIncomingGroupMatchingSelectedEditionRecordings,
   previewIncomingGroupManualMatching,
   returnIncomingGroupMatchingToAutomatic,
 } from "../../api/generated/client";
@@ -117,6 +119,35 @@ type IncomingError = Error & {
   incomingMessageKey?: IncomingMessageKey;
   incomingHttpStatus?: number;
 };
+
+// The server uses this Problem Details type only when an authorized selected
+// edition is still missing its accepted direct recording cards. Keep matching
+// on the type, not on the human-readable detail.
+const selectedEditionRecordingDataRequiredType =
+  "urn:melotrove:matching:selected-edition-recording-data-required";
+// Recording-card hydration is asynchronous in the provider worker. Poll a
+// bounded number of times, then keep the exact prepare action available.
+const recordingRecoveryPollIntervalMs = 500;
+const recordingRecoveryPollAttempts = 60;
+
+function waitForRecordingRecovery(ms: number) {
+  return new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function isSelectedEditionRecordingDataRequired(response: {
+  data: unknown;
+  status: number;
+}) {
+  return (
+    response.status === 409 &&
+    typeof response.data === "object" &&
+    response.data !== null &&
+    "type" in response.data &&
+    response.data.type === selectedEditionRecordingDataRequiredType
+  );
+}
 
 function errorText(
   reason: unknown,
@@ -470,6 +501,10 @@ function useLiveMatchingReview(
     groupId: string;
     scope: string;
   }>();
+  const [recordingRecoveryRequest, setRecordingRecoveryRequest] = useState<{
+    id: number;
+    scope: string;
+  }>();
   const generation = useRef(0);
   const scopeRef = useRef({ groupId: "", releaseId: "", generation: 0 });
   const evaluationRevisionRef = useRef("");
@@ -481,6 +516,9 @@ function useLiveMatchingReview(
     const scope = scopeRef.current;
     return `${scope.groupId}:${scope.releaseId}:${scope.generation}:${evaluationRevisionRef.current}`;
   }
+
+  const recordingRecoveryPending =
+    recordingRecoveryRequest?.scope === scopeIdentity();
 
   function invalidateIntent() {
     generation.current += 1;
@@ -962,8 +1000,13 @@ function useLiveMatchingReview(
         intent,
       );
       if (requestScope !== scopeIdentity()) return;
-      if (response.status !== 200)
+      if (response.status !== 200) {
+        if (isSelectedEditionRecordingDataRequired(response)) {
+          setError({ key: "selectedEditionRecordingDataRequired" });
+          return;
+        }
         throw responseError(response, "previewError");
+      }
       setPreview({ intent: intentPayload, response: response.data });
       setConfirmIntent(undefined);
     } catch (reason) {
@@ -976,8 +1019,88 @@ function useLiveMatchingReview(
     }
   }
 
+  async function loadSelectedEditionRecordings() {
+    if (recordingRecoveryPending || sameGroupInFlight || !intent || !groupId)
+      return;
+    const body = {
+      expected_evaluation_revision: intent.expected_evaluation_revision,
+      provider_release_id: intent.provider_release_id,
+    };
+    const requestScope = scopeIdentity();
+    const activeRequest = ++requestId.current;
+    setRecordingRecoveryRequest({ id: activeRequest, scope: requestScope });
+    setError(null);
+    setNotice(null);
+    try {
+      const readiness =
+        await prepareIncomingGroupMatchingSelectedEditionRecordings(
+          groupId,
+          body,
+        );
+      if (requestScope !== scopeIdentity()) return;
+      if (readiness.status !== 200) {
+        if (isSelectedEditionRecordingDataRequired(readiness)) {
+          setError({ key: "selectedEditionRecordingDataRequired" });
+          return;
+        }
+        if (readiness.status === 409) {
+          setError({ key: "confirmConflict", refresh: "evaluation" });
+          return;
+        }
+        throw responseError(readiness, "selectedEditionRecordingDataError");
+      }
+      let state = readiness.data.state;
+      for (
+        let attempt = 0;
+        state === "pending" && attempt < recordingRecoveryPollAttempts;
+        attempt += 1
+      ) {
+        await waitForRecordingRecovery(recordingRecoveryPollIntervalMs);
+        if (requestScope !== scopeIdentity()) return;
+        const polled = await getIncomingGroupMatchingSelectedEditionRecordings(
+          groupId,
+          body,
+        );
+        if (requestScope !== scopeIdentity()) return;
+        if (polled.status !== 200) {
+          if (isSelectedEditionRecordingDataRequired(polled)) {
+            setError({ key: "selectedEditionRecordingDataRequired" });
+            return;
+          }
+          if (polled.status === 409) {
+            setError({ key: "confirmConflict", refresh: "evaluation" });
+            return;
+          }
+          throw responseError(polled, "selectedEditionRecordingDataError");
+        }
+        state = polled.data.state;
+      }
+      if (state === "ready") {
+        await createPreview();
+        return;
+      }
+      // Incomplete (or still pending after the bounded poll) keeps the exact
+      // prepare action available for another attempt.
+      setError({ key: "selectedEditionRecordingDataIncomplete" });
+    } catch (reason) {
+      if (requestScope === scopeIdentity())
+        setError(errorText(reason, "selectedEditionRecordingDataError"));
+    } finally {
+      setRecordingRecoveryRequest((current) =>
+        current?.id === activeRequest ? undefined : current,
+      );
+    }
+  }
+
   async function confirm() {
-    if (sameGroupInFlight || !intent || !groupId || !currentPreview) return;
+    if (
+      sameGroupInFlight ||
+      recordingRecoveryPending ||
+      !intent ||
+      !groupId ||
+      !currentPreview
+    )
+      return;
     const preserved = currentRetryIntent ?? {
       groupId,
       generation: scopeRef.current.generation,
@@ -1002,6 +1125,12 @@ function useLiveMatchingReview(
       );
       if (response.status !== 200) {
         if (requestScope !== scopeIdentity()) return;
+        if (isSelectedEditionRecordingDataRequired(response)) {
+          setPreview(undefined);
+          setConfirmIntent(undefined);
+          setError({ key: "selectedEditionRecordingDataRequired" });
+          return;
+        }
         if (response.status === 409) {
           setError({ key: "confirmConflict", refresh: "evaluation" });
           return;
@@ -1278,9 +1407,27 @@ function useLiveMatchingReview(
   } else {
     inspectorButtons.push({
       label: busy && !currentRetryIntent ? copy.processing : linkCopy.preview,
-      disabled: workspaceBusy || !release || !review?.evaluation_revision,
+      disabled:
+        workspaceBusy ||
+        recordingRecoveryPending ||
+        !release ||
+        !review?.evaluation_revision,
       onPress: () => void createPreview(),
     });
+    if (
+      recordingRecoveryPending ||
+      error?.key === "selectedEditionRecordingDataRequired" ||
+      error?.key === "selectedEditionRecordingDataIncomplete" ||
+      error?.key === "selectedEditionRecordingDataError"
+    ) {
+      inspectorButtons.push({
+        label: recordingRecoveryPending
+          ? copy.loadSelectedEditionRecordingsPending
+          : copy.loadSelectedEditionRecordings,
+        disabled: sameGroupInFlight || recordingRecoveryPending,
+        onPress: () => void loadSelectedEditionRecordings(),
+      });
+    }
     if (error?.refresh === "evaluation") {
       inspectorButtons.push({
         label: copy.refreshEvaluation,
@@ -1463,7 +1610,7 @@ function useLiveMatchingReview(
           primary: {
             label: currentRetryIntent ? copy.retryConfirmation : linkCopy.save,
             onPress: () => void confirm(),
-            disabled: sameGroupInFlight,
+            disabled: sameGroupInFlight || recordingRecoveryPending,
           },
           details: appliedOverrides.length
             ? {

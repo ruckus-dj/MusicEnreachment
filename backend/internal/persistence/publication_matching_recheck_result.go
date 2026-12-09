@@ -174,6 +174,13 @@ func (member *publicationMatchingRecheckMember) validateSettlement(
 func lockMatchingRecheckMovedCurrentTx(
 	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember,
 ) (TrackPublication, matchingRecheckPublicationPredecessorWitness, error) {
+	return lockMatchingRecheckMovedCurrentWith(ctx, tx, member, publicationCurrentMatchesWitness)
+}
+
+func lockMatchingRecheckMovedCurrentWith(
+	ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember,
+	matchesCurrent func(TrackPublication, PublicationCurrentWitness, uuid.UUID) bool,
+) (TrackPublication, matchingRecheckPublicationPredecessorWitness, error) {
 	var current TrackPublication
 	var witness matchingRecheckPublicationPredecessorWitness
 	if member.PredecessorPositionID == nil || member.PredecessorGeneration == nil || member.PredecessorClaimID == nil ||
@@ -190,7 +197,7 @@ func lockMatchingRecheckMovedCurrentTx(
 		}
 		return current, witness, fmt.Errorf("lock matching predecessor current: %w", err)
 	}
-	if !publicationCurrentMatchesWitness(current, witness.Current, witness.OutputEpoch) {
+	if !matchesCurrent(current, witness.Current, witness.OutputEpoch) {
 		return current, witness, ErrPublicationAdmissionConflict
 	}
 	var claim uuid.UUID

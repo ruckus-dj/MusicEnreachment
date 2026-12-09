@@ -169,6 +169,15 @@ func TestSimplePreparationInitialLyricsConsumesPreparedReceipt(t *testing.T) {
 			prepared:   &persistence.PublicationPreparedLyrics{Source: "lrclib", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics)},
 		},
 		{
+			name: "current manual value",
+			desired: func() *librarymetadata.FieldValue {
+				value := librarymetadata.ManualFieldValue(librarymetadata.StateValue, lyrics, true)
+				return &value
+			}(),
+			wantLyrics: true,
+			prepared:   &persistence.PublicationPreparedLyrics{Source: "manual", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics)},
+		},
+		{
 			name: "manual authority suppresses automatic",
 			desired: func() *librarymetadata.FieldValue {
 				value := librarymetadata.ManualFieldValue(librarymetadata.StateValue, "[00:02.00]manual authority", true)
@@ -241,7 +250,7 @@ func TestSimplePreparationInitialLyricsConsumesPreparedReceipt(t *testing.T) {
 				if got := actual.Tags["LYRICS"]; len(got) != 1 || got[0] != lyrics {
 					t.Fatalf("actual candidate LYRICS=%#v, want %q", got, lyrics)
 				}
-				if prepared.LyricsOutcome == nil || prepared.LyricsOutcome.State != persistence.PublicationAssetEmbedded || prepared.InitialLyrics == nil || prepared.InitialLyrics.Outcome != persistence.PublicationOptionalLyricsExactRoundTrip || prepared.InitialLyrics.Source != "lrclib" || prepared.InitialLyrics.SHA256 == "" {
+				if prepared.LyricsOutcome == nil || prepared.LyricsOutcome.State != persistence.PublicationAssetEmbedded || prepared.InitialLyrics == nil || prepared.InitialLyrics.Outcome != persistence.PublicationOptionalLyricsExactRoundTrip || prepared.InitialLyrics.Source != tc.prepared.Source || prepared.InitialLyrics.SHA256 == "" {
 					t.Fatalf("initial lyrics projection/outcome = %#v / %#v", prepared.InitialLyrics, prepared.LyricsOutcome)
 				}
 			} else if _, exists := actual.Tags["LYRICS"]; exists {

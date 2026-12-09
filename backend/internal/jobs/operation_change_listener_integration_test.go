@@ -21,6 +21,18 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
+	// Existing installations already have three triggers. Installing the new
+	// function must replace them rather than stopping at the trigger count.
+	if _, err := db.ExecContext(ctx, `CREATE FUNCTION public.notify_pipeline_change() RETURNS trigger
+		LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+		CREATE TRIGGER river_pipeline_insert AFTER INSERT ON public.river_job FOR EACH STATEMENT
+		EXECUTE FUNCTION public.notify_pipeline_change();
+		CREATE TRIGGER river_pipeline_update AFTER UPDATE ON public.river_job FOR EACH STATEMENT
+		EXECUTE FUNCTION public.notify_pipeline_change();
+		CREATE TRIGGER river_pipeline_delete AFTER DELETE ON public.river_job FOR EACH STATEMENT
+		EXECUTE FUNCTION public.notify_pipeline_change();`); err != nil {
+		t.Fatalf("seed legacy pipeline triggers: %v", err)
+	}
 	if err := InstallPipelineChangeTrigger(ctx, db.DB); err != nil {
 		t.Fatalf("install pipeline change trigger: %v", err)
 	}
@@ -141,6 +153,62 @@ func TestOperationChangeListenerWakesForDirectRepositoryWrites(t *testing.T) {
 		t.Fatal("an unchanged River state woke pipeline subscribers")
 	case <-time.After(150 * time.Millisecond):
 	}
+
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := db.NewRaw(statement, args...).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectNoOperationWake := func() {
+		t.Helper()
+		select {
+		case <-operationWake:
+			t.Fatal("unexpected operation list wake")
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	exec(`UPDATE river_job SET state='retryable' WHERE id=?`, jobID)
+	wait("retrying unregistered pipeline job", pipelineWake)
+	expectNoOperationWake()
+
+	// Even a registered delivery is pipeline-only if no retry schedule is
+	// displayed or the job arguments do not identify the registered owner.
+	exec(`INSERT INTO operation(id,kind,state,stage,river_job_id,input_snapshot)
+		VALUES(?,'refresh_genre_catalog_v1','running','refreshing',?,'{}'::jsonb)`, id, jobID)
+	wait("registered operation", operationWake)
+	wait("registered operation pipeline", pipelineWake)
+	exec(`UPDATE river_job SET state='running',kind='genre_catalog_refresh_v1' WHERE id=?`, jobID)
+	wait("unowned delivery started", pipelineWake)
+	expectNoOperationWake()
+	rollback, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rollback.Rollback() }()
+	if _, err := rollback.NewRaw(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text),state='retryable' WHERE id=?`,
+		id, jobID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := rollback.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	expectNoOperationWake()
+
+	exec(`UPDATE river_job SET args=jsonb_build_object('operation_id',?::text),state='retryable' WHERE id=?`, id, jobID)
+	wait("registered job entered retryable", operationWake)
+	wait("registered retry pipeline", pipelineWake)
+	exec(`UPDATE river_job SET scheduled_at=scheduled_at WHERE id=?`, jobID)
+	expectNoOperationWake()
+	exec(`UPDATE river_job SET scheduled_at=scheduled_at+interval '1 minute' WHERE id=?`, jobID)
+	wait("registered job retry rescheduled", operationWake)
+	wait("rescheduled retry pipeline", pipelineWake)
+	exec(`UPDATE river_job SET state='available' WHERE id=?`, jobID)
+	wait("registered job left retryable", operationWake)
+	wait("available job pipeline", pipelineWake)
+	exec(`UPDATE river_job SET state='running' WHERE id=?`, jobID)
+	wait("registered job start changes display from queued to running", operationWake)
+	wait("registered job started without a retry schedule", pipelineWake)
 
 	var terminated bool
 	if err := db.NewRaw("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name=?", listenerName).Scan(ctx, &terminated); err != nil || !terminated {

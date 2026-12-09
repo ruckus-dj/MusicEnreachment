@@ -26,6 +26,8 @@ type PublicationDeliveryGuard struct {
 	Epoch               uuid.UUID
 	CandidateGeneration uuid.UUID
 	ExpectedPositionID  uuid.UUID
+	// PlanCurrentFirst is process-local and not part of durable claim identity.
+	PlanCurrentFirst *CurrentFirstPublicationPlanner
 }
 
 type PublicationDeliveryClaimOutcome string

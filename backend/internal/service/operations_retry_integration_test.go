@@ -4,7 +4,6 @@ package service_test
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"path/filepath"
 	"reflect"
@@ -35,7 +34,6 @@ func TestObsoleteOutputCleanupRetryFailsClosedPostgreSQL(t *testing.T) {
 	epoch, positionID, generation, claimID := seedObsoleteOutputCleanupAuthority(t, ctx, database)
 	oldRoot := t.TempDir()
 	content := []byte("obsolete output")
-	digest := sha256.Sum256(content)
 	var cleanup *persistence.Operation
 	if err := database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var err error
@@ -43,10 +41,8 @@ func TestObsoleteOutputCleanupRetryFailsClosedPostgreSQL(t *testing.T) {
 			persistence.ObsoletePublicationOutputCleanupAdmission{
 				Epoch: epoch, PositionID: positionID, Generation: generation,
 				RelativePath: "obsolete.flac", NativePath: filepath.Join(oldRoot, "obsolete.flac"),
-				NamespaceClaimID:   claimID,
-				OutputRootIdentity: persistence.PublicationDirectoryIdentity{Platform: "unix", Volume: "volume", FileID: "root"},
-				ParentIdentity:     persistence.PublicationDirectoryIdentity{Platform: "unix", Volume: "volume", FileID: "parent"},
-				FileSize:           int64(len(content)), ModifiedAt: time.Now().UTC(), SHA256: digest[:],
+				NamespaceClaimID: claimID,
+				FileSize:         int64(len(content)), ModifiedAt: time.Now().UTC(),
 			}, client, func(id uuid.UUID) river.JobArgs {
 				return persistence.ObsoletePublicationOutputCleanupJobArgs{OperationID: id}
 			}, nil)

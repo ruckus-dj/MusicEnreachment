@@ -45,6 +45,10 @@ type publicationExecutorRepository interface {
 	CommitPublicationResult(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationResult) (bool, error)
 }
 
+type currentFirstPublicationStarter interface {
+	StartCurrentFirstPublication(context.Context, persistence.PublicationDeliveryGuard, bool, persistence.RiverInserter) (*persistence.TrackPublicationAttempt, bool, error)
+}
+
 var _ publicationExecutorRepository = (*persistence.SetupManagerRepository)(nil)
 
 // GlobalPublicationMutationResource serializes publication execution with
@@ -145,6 +149,11 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	if operation.State == "succeeded" {
 		return nil
 	}
+	if operation.State == "failed" && operation.Stage == persistence.CurrentFirstPublicationReturnedStage {
+		// The guarded return transaction already recorded the outcome. A River
+		// retry must neither recreate the old attempt nor report it published.
+		return nil
+	}
 	if (operation.State != "queued" && operation.State != "running") || operation.Attempt <= 0 {
 		return errors.New("publication River job does not match the running operation")
 	}
@@ -155,6 +164,9 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	if attempt == nil || attempt.Phase != "queued" && attempt.Phase != "preparing" {
 		return errors.New("publication attempt is unavailable")
 	}
+	if attempt.CurrentFirstScope != nil && !prepare && attempt.PreparedCandidate == nil {
+		return errors.New("current first publication installation requires a prepared candidate")
+	}
 	input, err := persistence.DecodePublicationInputs(attempt.FrozenInputs)
 	if err != nil {
 		return fmt.Errorf("decode frozen publication inputs: %w", err)
@@ -164,20 +176,40 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 			return errors.New("manual lyrics publication requires a supported current-container rewrite")
 		}
 	}
-	outputPath, configured, err := executor.registry.GetOutputDirectory(ctx)
-	if err != nil || !configured || !filepath.IsAbs(outputPath) {
-		return errors.Join(errors.New("publication output directory is unavailable"), err)
+	currentFirstPreparation := prepare && attempt.CurrentFirstScope != nil
+	var outputPath string
+	var root sourcefs.OutputDirectory
+	openOutput := func() error {
+		path, configured, err := executor.registry.GetOutputDirectory(ctx)
+		if err != nil || !configured || !filepath.IsAbs(path) {
+			return errors.Join(errors.New("publication output directory is unavailable"), err)
+		}
+		outputPath = path
+		root, err = sourcefs.NewOutputOpener().OpenRoot(ctx, outputPath)
+		if err != nil {
+			return fmt.Errorf("open publication output directory: %w", err)
+		}
+		return nil
 	}
-	root, err := sourcefs.NewOutputOpener().OpenRoot(ctx, outputPath)
-	if err != nil {
-		return fmt.Errorf("open publication output directory: %w", err)
+	if !currentFirstPreparation {
+		if err := openOutput(); err != nil {
+			return err
+		}
 	}
-	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
+	defer func() {
+		if root != nil {
+			resultErr = errors.Join(resultErr, root.Close())
+		}
+	}()
 	guard := persistence.PublicationDeliveryGuard{
 		OperationID: operationID, ApplicationAttempt: operation.Attempt,
 		RiverJobID: riverJobID, RiverAttempt: riverAttempt,
 		ClaimUUID: uuid.New(), BootUUID: executor.bootUUID, DeliveryToken: uuid.NewString(),
 		Epoch: attempt.Epoch, CandidateGeneration: attempt.CandidateGeneration, ExpectedPositionID: attempt.PositionID,
+	}
+	if attempt.CurrentFirstScope != nil {
+		planner := persistence.CurrentFirstPublicationPlanner(executor.planCurrentFirstExecution)
+		guard.PlanCurrentFirst = &planner
 	}
 	resources := []publication.ResourceLock{
 		{Key: "publication-position:" + attempt.PositionID.String(), Mode: publication.Exclusive},
@@ -218,6 +250,33 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 			return errors.Join(err, errors.New("source-republish recovery attempt is unavailable"))
 		}
 	}
+	if currentFirstPreparation {
+		starter, ok := executor.repository.(currentFirstPublicationStarter)
+		if !ok {
+			return errors.New("current first publication start is unavailable")
+		}
+		// In-place refresh cannot switch the held physical source. Inspect its
+		// pinned path and stamp before freezing worker-start facts. Copying later
+		// rechecks the stamp on the actual native handle used for the candidate.
+		ready, err := currentFirstPhysicalSourceReady(ctx, input.Audio)
+		if err != nil {
+			return err
+		}
+		started, returned, err := starter.StartCurrentFirstPublication(ctx, guard, ready, executor.candidateJobs)
+		if err != nil || returned {
+			return err
+		}
+		if started == nil || started.CurrentFirstStart == nil {
+			return persistence.ErrPublicationAdmissionConflict
+		}
+		attempt = started
+		if err := openOutput(); err != nil {
+			return err
+		}
+		if filepath.Clean(outputPath) != attempt.CurrentFirstScope.Namespace.OutputRoot {
+			return persistence.ErrPublicationAdmissionConflict
+		}
+	}
 	var guarded persistence.PublicationInputs
 	var live bool
 	if input.ManualLyrics != nil {
@@ -233,7 +292,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		if prepare {
 			return executor.prepareFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root, commands)
 		}
-		return executor.installFirstPublicationCandidate(ctx, attempt, input, guard, root)
+		return executor.installFirstPublicationCandidate(ctx, attempt, input, guard, outputPath, root)
 	}
 	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 		return errors.New("provider-tag refresh requires a prepared publication candidate")

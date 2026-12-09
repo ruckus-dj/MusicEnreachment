@@ -106,6 +106,47 @@ func TestMatchingManualAssignmentsPreserveExplicitEmptyOverrides(t *testing.T) {
 	}
 }
 
+func TestMatchingManualSelectedEditionNotReadyCarriesStableDiscriminator(t *testing.T) {
+	groupID, releaseID := uuid.New(), uuid.New()
+	body := `{"expected_evaluation_revision":"r1","provider_release_id":"` + releaseID.String() + `","assignments":[]}`
+
+	notReady := &manualMatchingHTTPRepository{err: service.ErrMatchingManualSelectedEditionNotReady}
+	handler := HandlerWithDependencies(Dependencies{MatchingManual: service.NewMatchingManualService(notReady)})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/incoming-groups/"+groupID.String()+"/matching/preview", strings.NewReader(body)))
+	if response.Code != http.StatusConflict {
+		t.Fatalf("selected edition not ready status = %d, want %d; body: %s", response.Code, http.StatusConflict, response.Body.String())
+	}
+	if got := response.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/problem+json") {
+		t.Fatalf("selected edition not ready content type = %q, want application/problem+json", got)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["type"] != selectedEditionRecordingDataRequiredType {
+		t.Fatalf("selected edition not ready type = %v, want %q", payload["type"], selectedEditionRecordingDataRequiredType)
+	}
+	if detail, _ := payload["detail"].(string); strings.TrimSpace(detail) == "" {
+		t.Fatalf("selected edition not ready detail is empty: %s", response.Body.String())
+	}
+
+	conflict := &manualMatchingHTTPRepository{err: persistence.ErrIncomingMatchConflict}
+	handler = HandlerWithDependencies(Dependencies{MatchingManual: service.NewMatchingManualService(conflict)})
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/incoming-groups/"+groupID.String()+"/matching/preview", strings.NewReader(body)))
+	if response.Code != http.StatusConflict {
+		t.Fatalf("legacy conflict status = %d, want %d; body: %s", response.Code, http.StatusConflict, response.Body.String())
+	}
+	var conflictPayload map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &conflictPayload); err != nil {
+		t.Fatal(err)
+	}
+	if conflictPayload["type"] == selectedEditionRecordingDataRequiredType {
+		t.Fatalf("legacy conflict reused the selected edition discriminator: %s", response.Body.String())
+	}
+}
+
 func TestMatchingManualErrorsKeepValidationConflictAndInfrastructureDistinct(t *testing.T) {
 	groupID, releaseID := uuid.New(), uuid.New()
 	for _, test := range []struct {

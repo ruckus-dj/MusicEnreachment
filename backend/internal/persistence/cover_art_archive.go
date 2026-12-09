@@ -39,16 +39,17 @@ var ErrCoverArtArchiveImageNotFound = errors.New("cover art archive image not fo
 // contains entries from the latest fetched listing while GalleryStatus reports
 // whether that listing is fully downloaded and definitive.
 type CoverArtArchiveRelease struct {
-	ReleaseMBID      string
-	FrontStatus      string
-	FrontImageID     *string
-	FrontCheckedAt   *time.Time
-	FrontError       *string
-	GalleryStatus    string
-	GalleryListedAt  *time.Time
-	GalleryCheckedAt *time.Time
-	GalleryError     *string
-	Images           []CoverArtArchiveImage
+	ReleaseMBID          string
+	FrontStatus          string
+	FrontImageID         *string
+	FrontCheckedAt       *time.Time
+	FrontError           *string
+	FrontAbsenceVerified bool
+	GalleryStatus        string
+	GalleryListedAt      *time.Time
+	GalleryCheckedAt     *time.Time
+	GalleryError         *string
+	Images               []CoverArtArchiveImage
 }
 
 // CoverArtArchiveImage is one image listing entry and, when read through
@@ -243,7 +244,9 @@ func (repository *LibraryRepository) SaveCoverArtArchiveFront(ctx context.Contex
 		return fmt.Errorf("save cover art archive front: %w", err)
 	}
 	if imageID == "" {
-		if err := upsertStandaloneReleaseFront(ctx, repository.db, mbid, data, mime, digest, size, nil); err != nil {
+		if err := repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
+			return upsertStandaloneReleaseFront(ctx, tx, mbid, data, mime, digest, size, nil)
+		}); err != nil {
 			return fmt.Errorf("save cover art archive front: %w", err)
 		}
 		return nil
@@ -252,7 +255,7 @@ func (repository *LibraryRepository) SaveCoverArtArchiveFront(ctx context.Contex
 	if !ok {
 		return errors.New("save cover art archive front: image ID is invalid")
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	return repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
 		// Lock the release row before touching image rows so every front
 		// mutation follows the same release -> image lock order.
 		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release (release_mbid) VALUES (?)
@@ -313,7 +316,7 @@ func (repository *LibraryRepository) SaveCoverArtArchiveFront(ctx context.Contex
 		}
 		if _, err := tx.NewRaw(`UPDATE cover_art_archive_release SET
 			front_status='present', front_image_id=?, front_image_mime=?, front_data=NULL, front_mime=NULL,
-			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, updated_at=now()
+			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, front_absence_verified=false, updated_at=now()
 			WHERE release_mbid=? AND front_apple_music_url IS NULL`, id, mime, mbid).Exec(ctx); err != nil {
 			return fmt.Errorf("save cover art archive front: link original: %w", err)
 		}
@@ -340,7 +343,7 @@ func (repository *LibraryRepository) LinkCoverArtArchiveFront(ctx context.Contex
 	if err != nil {
 		return fmt.Errorf("link cover art archive front: %w", err)
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	return repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
 		// Take the release row first: it is the shared lock root for front and
 		// gallery mutations, including gallery listing retirement.
 		if _, err := tx.NewRaw(`INSERT INTO cover_art_archive_release (release_mbid) VALUES (?)
@@ -359,7 +362,7 @@ func (repository *LibraryRepository) LinkCoverArtArchiveFront(ctx context.Contex
 		}
 		if _, err := tx.NewRaw(`UPDATE cover_art_archive_release SET
 			front_status='present', front_image_id=?, front_image_mime=?, front_data=NULL, front_mime=NULL,
-			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, updated_at=now()
+			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, front_absence_verified=false, updated_at=now()
 			WHERE release_mbid=? AND front_apple_music_url IS NULL`, id, mime, mbid).Exec(ctx); err != nil {
 			return fmt.Errorf("link cover art archive front: link original: %w", err)
 		}
@@ -381,7 +384,9 @@ func (repository *LibraryRepository) SaveAppleMusicReleaseFront(ctx context.Cont
 	if err != nil {
 		return err
 	}
-	return upsertStandaloneReleaseFront(ctx, repository.db, mbid, data, mime, digest, size, &sourceURL)
+	return repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
+		return upsertStandaloneReleaseFront(ctx, tx, mbid, data, mime, digest, size, &sourceURL)
+	})
 }
 
 // upsertStandaloneReleaseFront clears any linked CAA original. Once an Apple
@@ -394,7 +399,7 @@ func upsertStandaloneReleaseFront(ctx context.Context, db bun.IDB, mbid string, 
 			front_status='present', front_image_id=NULL, front_image_mime=NULL,
 			front_data=EXCLUDED.front_data, front_mime=EXCLUDED.front_mime,
 			front_sha256=EXCLUDED.front_sha256, front_size_bytes=EXCLUDED.front_size_bytes,
-			front_checked_at=now(), front_error=NULL, updated_at=now(),
+			front_checked_at=now(), front_error=NULL, front_absence_verified=false, updated_at=now(),
 			front_apple_music_url=EXCLUDED.front_apple_music_url
 		WHERE cover_art_archive_release.front_apple_music_url IS NULL`,
 		mbid, data, mime, digest, size, appleMusicURL).Exec(ctx)
@@ -408,16 +413,19 @@ func (repository *LibraryRepository) MarkCoverArtArchiveFrontAbsent(ctx context.
 	if err != nil {
 		return fmt.Errorf("mark cover art archive front absent: %w", err)
 	}
-	if _, err := repository.db.NewRaw(`INSERT INTO cover_art_archive_release
-		(release_mbid, front_status, front_checked_at, front_error)
-		VALUES (?, 'absent', now(), NULL)
+	return repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
+		_, err := tx.NewRaw(`INSERT INTO cover_art_archive_release
+		(release_mbid, front_status, front_checked_at, front_error, front_absence_verified)
+		VALUES (?, 'absent', now(), NULL, true)
 		ON CONFLICT (release_mbid) DO UPDATE SET
 			front_status='absent', front_image_id=NULL, front_image_mime=NULL, front_data=NULL, front_mime=NULL,
-			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, updated_at=now()
-		WHERE cover_art_archive_release.front_apple_music_url IS NULL`, mbid).Exec(ctx); err != nil {
-		return fmt.Errorf("mark cover art archive front absent: %w", err)
-	}
-	return nil
+			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, front_absence_verified=true, updated_at=now()
+			WHERE cover_art_archive_release.front_apple_music_url IS NULL`, mbid).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("mark cover art archive front absent: %w", err)
+		}
+		return nil
+	})
 }
 
 // RecordCoverArtArchiveFrontError records a failed front attempt without
@@ -542,10 +550,10 @@ func (repository *LibraryRepository) ReadCoverArtArchiveRelease(ctx context.Cont
 		Images:        []CoverArtArchiveImage{},
 	}
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		err := tx.NewRaw(`SELECT front_status, front_image_id, front_checked_at, front_error,
+		err := tx.NewRaw(`SELECT front_status, front_image_id, front_checked_at, front_error, front_absence_verified,
 			gallery_status, gallery_listed_at, gallery_checked_at, gallery_error
 			FROM cover_art_archive_release WHERE release_mbid=?`, mbid).
-			Scan(ctx, &result.FrontStatus, &result.FrontImageID, &result.FrontCheckedAt, &result.FrontError,
+			Scan(ctx, &result.FrontStatus, &result.FrontImageID, &result.FrontCheckedAt, &result.FrontError, &result.FrontAbsenceVerified,
 				&result.GalleryStatus, &result.GalleryListedAt, &result.GalleryCheckedAt, &result.GalleryError)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil

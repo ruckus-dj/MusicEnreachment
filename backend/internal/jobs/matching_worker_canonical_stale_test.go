@@ -21,15 +21,17 @@ type canonicalStaleWorkerRepository struct {
 	attempt   int
 	jobID     int64
 	claim     persistence.MatchingDeliveryClaim
+	cause     error
 }
 
 func (r *canonicalStaleWorkerRepository) GetMatchingRunFence(context.Context, uuid.UUID) (persistence.MatchingRunFenceSnapshot, bool, error) {
 	return persistence.MatchingRunFenceSnapshot{Version: 2, GroupID: r.groupID}, true, nil
 }
 
-func (r *canonicalStaleWorkerRepository) RefreshStaleArtistMatchingDelivery(_ context.Context, op uuid.UUID, attempt int, jobID int64, claim persistence.MatchingDeliveryClaim, _ persistence.StaleArtistMatchingFailure) (bool, error) {
+func (r *canonicalStaleWorkerRepository) RefreshStaleArtistMatchingDelivery(_ context.Context, op uuid.UUID, attempt int, jobID int64, claim persistence.MatchingDeliveryClaim, failure persistence.StaleArtistMatchingFailure) (bool, error) {
 	r.refresh++
 	r.refreshOp, r.attempt, r.jobID, r.claim = op, attempt, jobID, claim
+	r.cause = failure.Cause
 	return true, nil
 }
 
@@ -65,39 +67,7 @@ func TestMatchingWorkerCanonicalStaleAcquisition(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) || repo.refresh != tc.wantRefresh || repo.failCalls != 0 {
 				t.Fatalf("error=%v refresh=%d fail=%d", err, repo.refresh, repo.failCalls)
 			}
-			if tc.wantRefresh != 0 && (repo.refreshOp != op.ID || repo.attempt != op.Attempt || repo.jobID != job.ID || repo.claim.ExecutionEpoch != 7) {
-				t.Fatalf("wrong refresh ownership: operation=%s attempt=%d job=%d claim=%+v", repo.refreshOp, repo.attempt, repo.jobID, repo.claim)
-			}
-		})
-	}
-}
-
-func TestMatchingWorkerCanonicalStalePublication(t *testing.T) {
-	transient := errors.New("database unavailable")
-	for _, tc := range []struct {
-		name        string
-		cause       error
-		hasFence    bool
-		wantErr     error
-		wantRefresh int
-	}{
-		{name: "wrapped stale dependencies", cause: fmt.Errorf("publish: %w", persistence.ErrMatchingCanonicalDependenciesStale), hasFence: true, wantRefresh: 1},
-		{name: "transient", cause: transient, hasFence: true, wantErr: transient},
-		{name: "no run fence", cause: persistence.ErrMatchingCanonicalDependenciesStale, wantErr: persistence.ErrMatchingCanonicalDependenciesStale},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			op := matchingWorkerTestOperation()
-			repo := &canonicalStaleWorkerRepository{
-				missingReceiptRepository: &missingReceiptRepository{matchingWorkerTestRepository: &matchingWorkerTestRepository{operation: op}},
-				groupID:                  uuid.New(),
-			}
-			worker := NewMatchingEvaluationWorker(repo, &service.MatchingEvaluationService{}, service.NewOperations(&matchingOperationTestRepository{op: op}))
-			claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 7}
-			err := worker.handleSealedMatchingPublicationError(context.Background(), op, claim, *op.RiverJobID, persistence.MatchingRunFenceSnapshot{Version: 2, GroupID: repo.groupID}, tc.hasFence, tc.cause)
-			if !errors.Is(err, tc.wantErr) || repo.refresh != tc.wantRefresh || repo.failCalls != 0 {
-				t.Fatalf("error=%v refresh=%d fail=%d", err, repo.refresh, repo.failCalls)
-			}
-			if tc.wantRefresh != 0 && (repo.refreshOp != op.ID || repo.attempt != op.Attempt || repo.jobID != *op.RiverJobID || repo.claim.ExecutionEpoch != claim.ExecutionEpoch) {
+			if tc.wantRefresh != 0 && (repo.refreshOp != op.ID || repo.attempt != op.Attempt || repo.jobID != job.ID || repo.claim.ExecutionEpoch != 7 || !errors.Is(repo.cause, tc.readErr)) {
 				t.Fatalf("wrong refresh ownership: operation=%s attempt=%d job=%d claim=%+v", repo.refreshOp, repo.attempt, repo.jobID, repo.claim)
 			}
 		})

@@ -265,7 +265,13 @@ func (repository *LibraryRepository) mutateReleaseCover(ctx context.Context, rel
 			return err
 		}
 		result, err = readReleaseCover(ctx, tx, releaseID)
-		return err
+		if err != nil {
+			return err
+		}
+		if result.Mode != current.Mode || !sameOptionalUUID(result.SelectedGeneration, current.SelectedGeneration) {
+			return repository.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID})
+		}
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, ErrReleaseCoverConflict) {

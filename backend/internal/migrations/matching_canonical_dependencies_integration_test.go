@@ -47,7 +47,7 @@ func TestMatchingCanonicalDependenciesMigrationPostgreSQL(t *testing.T) {
 	// LIKE copies the actual CHECKs without requiring unrelated run and operation
 	// fixtures; foreign keys are intentionally not copied.
 	if _, err := db.ExecContext(ctx, `CREATE TABLE receipt_shape_test
-		(LIKE matching_provider_dependency INCLUDING CONSTRAINTS)`); err != nil {
+		(LIKE matching_provider_dependency INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`); err != nil {
 		t.Fatal(err)
 	}
 	releaseID := "11111111-1111-1111-1111-111111111111"
@@ -182,16 +182,14 @@ func TestMatchingCanonicalAuthorityRollbackGuardPostgreSQL(t *testing.T) {
 			VALUES (?,1,'artist_release_headers','{}','{"canonical_mode":"canonical_artist_v1"}','[]')`},
 		{"fallback phase", "matching_acquisition_phase", `INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
 			VALUES (?,1,'release_hydration','{"canonical_mode":"canonical_fallback_v1"}','{}','[]')`},
-		{"acquisition seal", "matching_acquisition_seal", `INSERT INTO matching_acquisition_seal
-			(run_id,acquisition_revision,input,input_digest,catalog_digest,river_job_id,operation_attempt)
-			VALUES (?,1,'{"canonical_dependencies":{}}',decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex'),1,1)`},
-		{"calculation", "matching_fallback_calculation_receipt", `INSERT INTO matching_fallback_calculation_receipt
-			(run_id,acquisition_revision,stage_index,schema_version,input_digest,context,layout_decision,decision_digest)
-			VALUES (?,1,0,1,decode(repeat('00',32),'hex'),'{"CanonicalData":{}}',
-			'{"schema_version":1,"policy_version":"matching-layout-v1","pair_threshold":"1","status":"none"}',
-			decode(repeat('00',32),'hex'))`},
-		{"authority seal", "matching_fallback_authority_seal", `INSERT INTO matching_fallback_authority_seal(run_id,wait_revision,schema_version,authority,authority_digest)
-			VALUES (?,1,1,'{"canonical_dependencies":{}}',decode(repeat('00',32),'hex'))`},
+		{"current artist result", "incoming_match_evaluation", `INSERT INTO incoming_match_evaluation
+			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,policy_version,provider_source_id,
+			 provider_id,provider_configuration_identity,target_run_id,fence_version,result_kind,calc_order,current_artist_input)
+			VALUES (?,'rev','group','groups',0,'policy',gen_random_uuid(),gen_random_uuid(),'config',
+			 gen_random_uuid(),3,'artist_current_v1',1,jsonb_build_object('active_group_revision','group',
+			 'target_sha256',repeat('0',64),'effective_graph_sha256',repeat('1',64),'release_ids','[]'::jsonb))`},
+		{"current fallback stage", "matching_fallback_stage_fact", `INSERT INTO matching_fallback_stage_fact(run_id,stage_index,fact)
+			VALUES (?,0,'{}')`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

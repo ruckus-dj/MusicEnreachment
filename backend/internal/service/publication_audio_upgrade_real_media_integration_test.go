@@ -876,31 +876,73 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			}
 			installAttempt := 1
 			if !changedExtension {
-				// Stat alone does not grant permission to replace CURRENT.
+				// A mismatched modification time revokes permission to replace
+				// CURRENT even when the path and file size still match.
 				info, err := os.Stat(newPath)
 				if err != nil {
 					t.Fatal(err)
 				}
-				writeCurrent := func(content []byte) {
+				writeCurrent := func(content []byte, mtime time.Time) {
 					t.Helper()
 					if err := os.WriteFile(newPath, content, info.Mode().Perm()); err != nil {
 						t.Fatal(err)
 					}
-					if err := os.Chtimes(newPath, info.ModTime(), info.ModTime()); err != nil {
+					if err := os.Chtimes(newPath, mtime, mtime); err != nil {
 						t.Fatal(err)
 					}
 				}
 				stale := append([]byte(nil), beforeInstall...)
 				stale[0] ^= 1
-				writeCurrent(stale)
-				if err := deliver(receiptExecutor, installAttempt); err == nil || !strings.Contains(err.Error(), "current audio-upgrade publication") {
+				writeCurrent(stale, info.ModTime().Add(2*time.Second))
+				if err := deliver(receiptExecutor, installAttempt); err == nil || !strings.Contains(err.Error(), "current publication file version changed") {
 					t.Fatalf("installer accepted a changed predecessor: %v", err)
 				}
 				preserved, err := os.ReadFile(newPath)
 				if err != nil || !reflect.DeepEqual(stale, preserved) {
 					t.Fatalf("refusing a stale predecessor must leave it untouched: %v", err)
 				}
-				writeCurrent(beforeInstall)
+				writeCurrent(beforeInstall, info.ModTime())
+				installAttempt++
+
+				preparedInfo, err := os.Stat(candidatePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(candidatePath, info.Size()); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(candidatePath, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				size, mtime := info.Size(), info.ModTime().UnixMicro()
+				stamp := *candidate
+				stamp.Result.Observation.Ownership.ExpectedSize = &size
+				stamp.Result.InstalledOwnership.Identity.SizeBytes = &size
+				stamp.Result.InstalledOwnership.Identity.MTime = &mtime
+				writeReceipt := func(value persistence.PublicationPreparedCandidate) {
+					t.Helper()
+					raw, err := json.Marshal(value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.NewRaw(`UPDATE track_publication_attempt SET prepared_candidate=?::jsonb WHERE operation_id=?`, string(raw), op).Exec(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeReceipt(stamp)
+				if err := deliver(receiptExecutor, installAttempt); err == nil || !strings.Contains(err.Error(), "cannot distinguish the prepared file from CURRENT") {
+					t.Fatalf("same-stamp candidate was not rejected before replacement: %v", err)
+				}
+				if current, err := os.ReadFile(newPath); err != nil || !reflect.DeepEqual(current, beforeInstall) {
+					t.Fatalf("same-stamp refusal altered CURRENT: %v", err)
+				}
+				if err := os.WriteFile(candidatePath, candidateBytes, preparedInfo.Mode().Perm()); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(candidatePath, preparedInfo.ModTime(), preparedInfo.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+				writeReceipt(*candidate)
 				installAttempt++
 			}
 			if _, err := db.ExecContext(ctx, `CREATE FUNCTION reject_upgrade_settlement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected upgrade settlement failure'; END $$;
@@ -926,41 +968,47 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			reopenedRepository.SetRiverInserter(inserter)
 			reopened := NewPublicationExecutor(reopenedRepository, registry, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).
 				WithPreparedCandidateInserter(inserter)
+			// Remove the native input without disturbing the exact frozen
+			// association, then also mark its inventory root unavailable.
+			offlinePath := receiptNative + ".offline"
+			if err := os.Rename(receiptNative, offlinePath); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.NewRaw(`UPDATE source_root SET status='unavailable',safe_error='source is offline' WHERE id=?`, rootID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
 			retryAttempt := installAttempt + 1
 			if changedExtension {
-				// A byte-identical copy with the same stat facts cannot stand in
-				// for the staged inode that this receipt owns.
+				// Identical contents do not authorize a final file with a
+				// different modification time after the private leaf is gone.
 				owned, err := os.Stat(installedPath)
 				if err != nil {
 					t.Fatal(err)
 				}
-				saved := installedPath + ".owned"
-				if err := os.Rename(installedPath, saved); err != nil {
+				staleTime := owned.ModTime().Add(2 * time.Second)
+				if err := os.Chtimes(installedPath, staleTime, staleTime); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(installedPath, installedBeforeRetry, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Chtimes(installedPath, owned.ModTime(), owned.ModTime()); err != nil {
-					t.Fatal(err)
-				}
-				if err := deliver(reopened, retryAttempt); err == nil || !strings.Contains(err.Error(), "installation candidate does not match the prepared file") {
-					t.Fatalf("recovery adopted a foreign byte-identical file: %v", err)
+				if err := deliver(reopened, retryAttempt); err == nil || !strings.Contains(err.Error(), "reserved target does not match the prepared file") {
+					t.Fatalf("recovery adopted a different file version: %v", err)
 				}
 				old, err := repository.ReadLibraryPublicationContext(ctx, fixtureReleaseID, positionID)
 				if err != nil || old == nil || old.Current == nil || old.Current.Record.Generation != beforeReceipt.Record.Generation {
 					t.Fatalf("refusing a foreign file must preserve CURRENT: %+v, %v", old, err)
 				}
-				if err := os.Remove(installedPath); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Rename(saved, installedPath); err != nil {
+				if err := os.Chtimes(installedPath, owned.ModTime(), owned.ModTime()); err != nil {
 					t.Fatal(err)
 				}
 				retryAttempt++
 			}
 			if err := deliver(reopened, retryAttempt); err != nil {
 				t.Fatalf("recover installed matching-receipt audio: %v", err)
+			}
+			if err := os.Rename(offlinePath, receiptNative); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.NewRaw(`UPDATE source_root SET status='available',safe_error=NULL WHERE id=?`, rootID).Exec(ctx); err != nil {
+				t.Fatal(err)
 			}
 			if installedAfterRetry, err := os.ReadFile(installedPath); err != nil || !reflect.DeepEqual(installedAfterRetry, installedBeforeRetry) {
 				t.Fatalf("receipt recovery mutated its installed artifact: %v", err)

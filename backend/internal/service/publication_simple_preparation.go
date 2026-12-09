@@ -306,6 +306,16 @@ func (preparation PublicationSimplePreparation) Prepare(
 		if err := receipt.Validate(); err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("publication lyrics preflight receipt is invalid: %w", err)
 		}
+		if receipt.Source == "manual" {
+			if input.InitialLyrics == nil {
+				return PublicationSimplePreparationResult{}, errors.New("manual first publication lyrics require frozen first publication authority")
+			}
+			var plan FirstPublicationLyricsPlan
+			applyFirstPublicationManualLyrics(&plan, input.InitialLyrics.Desired)
+			if plan.State != "value" || plan.Lyrics != receipt.Lyrics || plan.SHA256 != receipt.SHA256 {
+				return PublicationSimplePreparationResult{}, errors.New("manual first publication lyrics do not match frozen authority")
+			}
+		}
 		if receipt.Lyrics != "" && preparation.MetadataReader == nil {
 			return PublicationSimplePreparationResult{}, errors.New("prepared publication lyrics require a metadata reader for read-back")
 		}
@@ -473,6 +483,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 		return nil
 	}
 	lyricsRebuiltWithoutLyrics := false
+	manualInitialLyrics := input.InitialLyrics != nil && preparation.PreparedLyrics.Source == "manual"
 	markRebuiltWithoutLyrics := func() {
 		prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
 		if prepared.InitialLyrics != nil {
@@ -485,7 +496,8 @@ func (preparation PublicationSimplePreparation) Prepare(
 		// The generic writer treats LYRICS as mandatory. Outside native FLAC,
 		// a lyrics-only write failure must not sink the mandatory tags: rebuild
 		// the candidate and retain the prepared metadata without optional text.
-		if writeErr != nil && (input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil) && !nativeFlacOutput &&
+		// An explicit manual value is not optional.
+		if writeErr != nil && (input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil) && !manualInitialLyrics && !nativeFlacOutput &&
 			prepared.LyricsOutcome != nil && prepared.LyricsOutcome.State == persistence.PublicationAssetEmbedded {
 			if err := rebuildWithoutLyrics(); err != nil {
 				return PublicationSimplePreparationResult{}, err
@@ -502,6 +514,12 @@ func (preparation PublicationSimplePreparation) Prepare(
 		readback, readErr := preparation.MetadataReader.Read(ctx, outputPath, metadata.ReadRequest{})
 		wanted := tags["LYRICS"]
 		if readErr != nil || len(wanted) != 1 || len(readback.Tags["LYRICS"]) != 1 || readback.Tags["LYRICS"][0] != wanted[0] {
+			if manualInitialLyrics {
+				if readErr != nil {
+					return PublicationSimplePreparationResult{}, fmt.Errorf("read back manual first publication lyrics: %w", readErr)
+				}
+				return PublicationSimplePreparationResult{}, errors.New("manual first publication lyrics did not round-trip exactly")
+			}
 			if err := rebuildWithoutLyrics(); err != nil {
 				return PublicationSimplePreparationResult{}, err
 			}

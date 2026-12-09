@@ -54,6 +54,17 @@ interface OperationsPipelineCopy {
   stagePending: (count: number) => string;
   stageErrors: (count: number) => string;
   stageManual: (count: number) => string;
+  artworkUnavailable: string;
+  openRelease: (id: string) => string;
+  artworkNextStep: string;
+  artworkFailuresTruncated: string;
+  lyricsUnavailable: string;
+  lyricsNextStep: string;
+  lyricsFailuresTruncated: string;
+  manualSourceNextStep: string;
+  manualLyricsNextStep: string;
+  openPosition: (id: string) => string;
+  manualFailuresTruncated: string;
 }
 
 export const operationsPipelineCopy = {
@@ -88,6 +99,22 @@ export const operationsPipelineCopy = {
     stageErrors: (count) =>
       `${formatNumber("en", count)} ${count === 1 ? "error" : "errors"}`,
     stageManual: (count) => `${formatNumber("en", count)} manual`,
+    artworkUnavailable:
+      "Automatic publication could not prepare the album cover.",
+    openRelease: (id) => `Open release ${id}`,
+    artworkNextStep: "Update its artwork, then publish manually.",
+    artworkFailuresTruncated: "Additional releases had cover failures.",
+    lyricsUnavailable:
+      "Automatic publication could not load synced lyrics from LRCLIB.",
+    lyricsNextStep:
+      "Open the release, review the affected tracks’ lyrics, then publish manually.",
+    lyricsFailuresTruncated: "Additional releases had lyrics failures.",
+    manualSourceNextStep:
+      "Choose the source and audio stream, then publish the track manually.",
+    manualLyricsNextStep:
+      "Review the track’s lyrics, then publish it manually.",
+    openPosition: (id) => `Open track ${id}`,
+    manualFailuresTruncated: "Additional tracks need manual review.",
   },
   ru: {
     title: "Фоновая обработка",
@@ -120,6 +147,24 @@ export const operationsPipelineCopy = {
     stagePending: (count) => `${formatNumber("ru", count)} в ожидании`,
     stageErrors: russianErrors,
     stageManual: (count) => `${formatNumber("ru", count)} вручную`,
+    artworkUnavailable:
+      "Не удалось подготовить обложку альбома для автоматической публикации.",
+    openRelease: (id) => `Открыть релиз ${id}`,
+    artworkNextStep: "Обновите обложку и опубликуйте релиз вручную.",
+    artworkFailuresTruncated:
+      "Не удалось подготовить обложки и для других релизов.",
+    lyricsUnavailable:
+      "Не удалось загрузить синхронные тексты из LRCLIB для автоматической публикации.",
+    lyricsNextStep:
+      "Откройте релиз, проверьте тексты нужных треков и опубликуйте их вручную.",
+    lyricsFailuresTruncated:
+      "Не удалось загрузить тексты и для других релизов.",
+    manualSourceNextStep:
+      "Выберите исходник и аудиодорожку, затем опубликуйте трек вручную.",
+    manualLyricsNextStep:
+      "Проверьте текст трека, затем опубликуйте его вручную.",
+    openPosition: (id) => `Открыть трек ${id}`,
+    manualFailuresTruncated: "Другие треки тоже требуют ручной проверки.",
   },
 } as const satisfies Record<Locale, OperationsPipelineCopy>;
 
@@ -204,9 +249,13 @@ const jobKindLabels: Record<string, LocalizedText> = {
     en: "Publication preparation",
     ru: "Подготовка публикации",
   },
-  automatic_album_lyrics_v1: {
+  automatic_album_first_lyrics_v1: {
     en: "First-publication lyrics",
     ru: "Текст для первой публикации",
+  },
+  automatic_album_first_cover_v1: {
+    en: "First-publication cover",
+    ru: "Обложка для первой публикации",
   },
   automatic_album_position_v1: {
     en: "Queue a ready track for publication",

@@ -165,6 +165,11 @@ func (repository *SetupManagerRepository) PublicationAttemptCoverInputForDeliver
 		if err != nil || !ok || attempt.Phase != "preparing" {
 			return err
 		}
+		if attempt.CurrentFirstScope != nil {
+			result, err = currentFirstStartCover(ctx, tx, attempt, true)
+			valid = err == nil
+			return err
+		}
 		input, err := DecodePublicationInputs(attempt.FrozenInputs)
 		if err != nil {
 			return err

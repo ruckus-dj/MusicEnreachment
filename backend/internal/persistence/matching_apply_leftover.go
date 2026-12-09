@@ -23,93 +23,13 @@ type matchingLeftoverReviewDiagnostic struct {
 
 const matchingLeftoverReviewDiagnosticCode = "matching_leftover_review_required"
 
-type matchingLeftoverTargetCapture struct {
-	SchemaVersion int       `json:"schema_version"`
-	GroupID       uuid.UUID `json:"group_id"`
-	Members       []struct {
-		VariantID uuid.UUID                        `json:"variant_id"`
-		Ready     bool                             `json:"ready"`
-		Locations []IncomingGroupingMemberLocation `json:"locations"`
-	} `json:"members"`
-}
-
-// persistFrozenMatchingLeftoverGroup atomically detaches the omitted members
-// from the applied group and inserts them as a separate durable inbound group.
-// The new group is a manual grouping correction with manual matching authority
-// and an explicit matching_leftover_review_required diagnostic: grouping refresh
-// retains it, automatic matching never selects it, and no automatic album
-// publication is requested for the decision.
-//
-// It must run inside the materialization savepoint after the frozen decision has
-// been materialized. Every validation failure wraps ErrIncomingMatchConflict so
-// the apply operation settles as review_required instead of partially applying.
-func persistFrozenMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, snapshot MatchingApplyInputSnapshotV2) error {
-	if len(snapshot.Omitted) == 0 {
+// The caller has already validated the omitted members and their locations
+// against the full target and holds the matching/source mutation locks.
+func persistMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, groupID uuid.UUID, seed string, omittedIDs []uuid.UUID, locations []IncomingGroupingMemberLocation) error {
+	if len(omittedIDs) == 0 {
 		return nil
 	}
-	groupID := snapshot.Authority.GroupID
-	if groupID == uuid.Nil {
-		return fmt.Errorf("persist matching leftover group: authority is incomplete: %w", ErrIncomingMatchConflict)
-	}
-	seed := snapshot.Authority.TargetCaptureDigest
-	if seed == "" {
-		canonical, err := canonicalMatchingJSON(snapshot.TargetCapture)
-		if err != nil {
-			return fmt.Errorf("persist matching leftover group: original target capture is invalid: %w", ErrIncomingMatchConflict)
-		}
-		digest := sha256.Sum256(canonical)
-		seed = hex.EncodeToString(digest[:])
-	}
-	var target matchingLeftoverTargetCapture
-	if err := json.Unmarshal(snapshot.TargetCapture, &target); err != nil || target.SchemaVersion != 2 || target.GroupID != groupID || len(target.Members) == 0 {
-		return fmt.Errorf("persist matching leftover group: original target capture is invalid: %w", ErrIncomingMatchConflict)
-	}
-	targetMembers := make(map[uuid.UUID]struct {
-		ready     bool
-		locations []IncomingGroupingMemberLocation
-	}, len(target.Members))
-	for _, member := range target.Members {
-		if member.VariantID == uuid.Nil {
-			return fmt.Errorf("persist matching leftover group: original target member is invalid: %w", ErrIncomingMatchConflict)
-		}
-		if _, duplicate := targetMembers[member.VariantID]; duplicate {
-			return fmt.Errorf("persist matching leftover group: original target member is duplicated: %w", ErrIncomingMatchConflict)
-		}
-		targetMembers[member.VariantID] = struct {
-			ready     bool
-			locations []IncomingGroupingMemberLocation
-		}{member.Ready, member.Locations}
-	}
-
-	omittedIDs := make([]uuid.UUID, 0, len(snapshot.Omitted))
-	locations := make([]IncomingGroupingMemberLocation, 0, len(snapshot.Omitted))
-	seen := make(map[uuid.UUID]bool, len(snapshot.Omitted))
-	for _, member := range snapshot.Omitted {
-		memberTarget, ok := targetMembers[member.FileMemberID]
-		if !ok || !memberTarget.ready || member.FileMemberID == uuid.Nil || member.WorkID == uuid.Nil || seen[member.FileMemberID] {
-			return fmt.Errorf("persist matching leftover group: omitted member is outside the captured ready set: %w", ErrIncomingMatchConflict)
-		}
-		workPresent := false
-		for _, location := range memberTarget.locations {
-			workPresent = workPresent || location.WorkID == member.WorkID
-		}
-		if !workPresent {
-			return fmt.Errorf("persist matching leftover group: omitted member work identity differs from the original capture: %w", ErrIncomingMatchConflict)
-		}
-		sourceSHA, err := memberSourceHash(snapshot.TargetCapture, member.FileMemberID)
-		if err != nil || sourceSHA != member.SourceSHA256 {
-			return fmt.Errorf("persist matching leftover group: omitted member source SHA-256 differs from the original capture: %w", ErrIncomingMatchConflict)
-		}
-		if len(memberTarget.locations) == 0 {
-			return fmt.Errorf("persist matching leftover group: omitted member has no location fence: %w", ErrIncomingMatchConflict)
-		}
-		seen[member.FileMemberID] = true
-		omittedIDs = append(omittedIDs, member.FileMemberID)
-		locations = append(locations, memberTarget.locations...)
-	}
-
-	// Revalidate the original membership under its row lock. The frozen apply
-	// already locked the captured group, so this also freezes the removal.
+	// Revalidate the omitted membership and freeze its removal.
 	var currentRevision string
 	if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR UPDATE`, groupID).Scan(ctx, &currentRevision); err != nil {
 		return fmt.Errorf("persist matching leftover group: applied group is missing: %w", ErrIncomingMatchConflict)

@@ -35,7 +35,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 		if err != nil || !ok || attempt.Phase != "preparing" || operation.Stage != "preparing" {
 			return err
 		}
-		decoded, err := DecodePublicationInputs(attempt.FrozenInputs)
+		decoded, err := publicationExecutionInputs(attempt)
 		if err != nil {
 			return fmt.Errorf("read publication preparation inputs: decode frozen inputs: %w", err)
 		}
@@ -112,7 +112,14 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 			if !automaticAudioUpgradeCurrent(current, authority, decoded, guard.Epoch) {
 				return nil
 			}
-			if err := validateReceiptPublicationDeliverySource(ctx, tx, guard, decoded); err != nil {
+			if receipt := publicationReceiptTrackSourceID(decoded); attempt.PreparedCandidate != nil && receipt != nil {
+				// Loading a prepared candidate is not permission to rename.
+				// Defer live source validation until it is known whether this
+				// delivery will install or only settle a completed rename.
+				if err := validateReceiptPublicationHoldPin(ctx, tx, guard, *decoded.Audio, *receipt); err != nil {
+					return err
+				}
+			} else if err := validateReceiptPublicationDeliverySource(ctx, tx, guard, decoded); err != nil {
 				return err
 			}
 		}

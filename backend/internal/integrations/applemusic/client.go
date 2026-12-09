@@ -24,6 +24,9 @@ import (
 
 var requestPool = providerpool.New(1, 0)
 
+// ErrArtworkNotFound means the exact page or rendition returned HTTP 404.
+var ErrArtworkNotFound = errors.New("apple music artwork not found")
+
 // RequestPoolUsage reports the shared Apple Music transport budget.
 func RequestPoolUsage() (busy, limit, waiting int) { return requestPool.Usage() }
 
@@ -143,7 +146,7 @@ func (c *Client) fetchPage(ctx context.Context, page Page) ([]byte, error) {
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusNotFound {
-		return nil, errors.New("apple music page not found")
+		return nil, fmt.Errorf("apple music page not found: %w", ErrArtworkNotFound)
 	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("apple music page returned status %d", response.StatusCode)
@@ -195,6 +198,9 @@ func (c *Client) fetchImage(ctx context.Context, artwork artworkCandidate) (Imag
 		return Image{}, errors.New("apple music artwork request failed")
 	}
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusNotFound {
+		return Image{}, fmt.Errorf("apple music artwork returned status 404: %w", ErrArtworkNotFound)
+	}
 	if response.StatusCode != http.StatusOK {
 		return Image{}, fmt.Errorf("apple music artwork returned status %d", response.StatusCode)
 	}

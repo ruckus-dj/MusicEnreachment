@@ -48,7 +48,7 @@ func (worker *MatchingApplyWorker) Work(ctx context.Context, job *river.Job[pers
 	if err := json.Unmarshal(operation.InputSnapshot, &discriminator); err != nil {
 		return fmt.Errorf("matching apply worker received an invalid snapshot: %w", err)
 	}
-	if discriminator.SchemaVersion != 1 && discriminator.SchemaVersion != 2 {
+	if discriminator.SchemaVersion != 2 && discriminator.SchemaVersion != persistence.CurrentArtistApplySchemaVersion {
 		return fmt.Errorf("matching apply worker received an unsupported snapshot schema")
 	}
 	epoch, claimed, err := worker.repository.ClaimProviderOperationDelivery(ctx, operation.ID, operation.Attempt, int64(job.ID))

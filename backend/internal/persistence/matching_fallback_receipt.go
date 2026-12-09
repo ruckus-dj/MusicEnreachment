@@ -122,13 +122,14 @@ func (repository *ProviderCacheRepository) ReplayAutomaticFallbackSearchReceipt(
 	var jobID sql.NullInt64
 	var epoch int64
 	var sourceID uuid.UUID
+	var planBytes json.RawMessage
 	err := repository.db.NewRaw(`SELECT operation.kind,operation.state,operation.attempt,operation.river_job_id,
 		operation.provider_execution_epoch,operation.provider_source_id,operation.provider_configuration_identity,
-		operation.provider_cache_key,run.id
+		operation.provider_cache_key,run.id,acquisition.intent->'fallback_query_plan'
 		FROM operation JOIN matching_provider_dependency dependency ON dependency.request_id=operation.id
 		JOIN matching_run run ON run.id=dependency.parent_run_id
 		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND acquisition.intent_version=3
-		WHERE operation.id=?`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &jobID, &epoch, &sourceID, &configurationIdentity, &cacheKey, &runID)
+		WHERE operation.id=?`, fence.OperationID).Scan(ctx, &kind, &state, &attempt, &jobID, &epoch, &sourceID, &configurationIdentity, &cacheKey, &runID, &planBytes)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -147,6 +148,21 @@ func (repository *ProviderCacheRepository) ReplayAutomaticFallbackSearchReceipt(
 	}
 	if receipt.ProviderSourceID != sourceID || receipt.ConfigurationIdentity != configurationIdentity || receipt.CacheKey != cacheKey {
 		return nil, fmt.Errorf("replay automatic fallback search receipt: provider scope changed")
+	}
+	var plan policy.TypedFallbackQueryPlan
+	if err := json.Unmarshal(planBytes, &plan); err != nil || receipt.StageIndex >= len(plan.Stages) {
+		return nil, errors.New("replay automatic fallback search receipt: logical stage is invalid")
+	}
+	expected, err := matchingFallbackStageFact(plan.Stages[receipt.StageIndex], receipt.Payload)
+	if err != nil {
+		return nil, fmt.Errorf("replay automatic fallback search receipt: %w", err)
+	}
+	saved, err := repository.GetMatchingFallbackStageFact(ctx, runID, receipt.StageIndex)
+	if err != nil {
+		return nil, err
+	}
+	if saved == nil || !matchingFallbackStageFactEqual(*saved, expected) {
+		return nil, errors.New("replay automatic fallback search receipt: accepted stage fact is missing or changed")
 	}
 	return receipt, nil
 }
@@ -228,6 +244,13 @@ func (repository *ProviderCacheRepository) captureAutomaticFallbackSearchReceipt
 	if err != nil {
 		return err
 	}
+	fact, err := matchingFallbackStageFact(plan.Stages[stageIndex], canonicalReceiptPayload)
+	if err != nil {
+		return fmt.Errorf("accept fallback search: %w", err)
+	}
+	if err := insertMatchingFallbackStageFact(ctx, tx, runID, stageIndex, fact); err != nil {
+		return err
+	}
 	digest := sha256.Sum256(canonicalReceiptPayload)
 	receipt := MatchingFallbackSearchReceipt{
 		RunID: runID, RequestID: fence.OperationID, StageIndex: stageIndex, ProviderSourceID: ticket.ProviderSourceID,
@@ -299,3 +322,5 @@ func matchingJSONEqual(left, right json.RawMessage) bool {
 	canonicalRight, err := canonicalMatchingJSON(right)
 	return err == nil && equalDigest(canonicalLeft, canonicalRight)
 }
+
+func mustJSON(value any) []byte { data, _ := json.Marshal(value); return data }

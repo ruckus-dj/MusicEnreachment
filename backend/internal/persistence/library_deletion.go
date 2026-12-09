@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -193,11 +194,37 @@ const (
 // LibraryDeletionPublicationWitness is caller-captured filesystem authority
 // for exactly one current publication; its JSON is stored without modification.
 type LibraryDeletionPublicationWitness struct {
-	PositionID   uuid.UUID       `json:"position_id"`
-	Epoch        uuid.UUID       `json:"epoch"`
-	Generation   uuid.UUID       `json:"generation"`
-	RelativePath string          `json:"relative_path"`
-	Ownership    json.RawMessage `json:"ownership"`
+	PositionID   uuid.UUID `json:"position_id"`
+	Epoch        uuid.UUID `json:"epoch"`
+	Generation   uuid.UUID `json:"generation"`
+	RelativePath string    `json:"relative_path"`
+	OutputRoot   string    `json:"output_root"`
+	NativePath   string    `json:"native_path"`
+	FileSize     *int64    `json:"file_size"`
+	ModifiedAt   *int64    `json:"modified_at_unix_micro"`
+}
+
+func DecodeLibraryDeletionPublicationWitness(raw json.RawMessage) (LibraryDeletionPublicationWitness, error) {
+	var witness LibraryDeletionPublicationWitness
+	if err := decodeStrictJSON(raw, &witness); err != nil {
+		return witness, err
+	}
+	if witness.PositionID == uuid.Nil || witness.Epoch == uuid.Nil || witness.Generation == uuid.Nil ||
+		!frozenPublicationRelativePath(witness.RelativePath) || strings.ContainsRune(witness.RelativePath, ':') || !filepath.IsAbs(witness.OutputRoot) ||
+		filepath.Clean(witness.OutputRoot) != witness.OutputRoot ||
+		witness.NativePath != filepath.Join(witness.OutputRoot, filepath.FromSlash(witness.RelativePath)) ||
+		witness.FileSize == nil || *witness.FileSize < 0 || witness.ModifiedAt == nil {
+		return witness, errors.New("library deletion output authority is incomplete or inconsistent")
+	}
+	return witness, nil
+}
+
+func (witness LibraryDeletionPublicationWitness) matchesCurrent(current TrackPublication) bool {
+	if current.PositionID != witness.PositionID || current.Epoch != witness.Epoch ||
+		current.Generation != witness.Generation || current.RelativePath != witness.RelativePath {
+		return false
+	}
+	return matchesRegisteredPublicationVersion(current.Ownership, PublicationFileIdentity{SizeBytes: witness.FileSize, MTime: witness.ModifiedAt})
 }
 
 type libraryDeletionReceipt struct {
@@ -925,12 +952,12 @@ func validateDeletionWitnessPositions(publications []TrackPublication, witnesses
 	}
 	seen := make(map[uuid.UUID]struct{}, len(witnesses))
 	for _, raw := range witnesses {
-		var witness LibraryDeletionPublicationWitness
-		if !publicationJSONObject(raw) || json.Unmarshal(raw, &witness) != nil || witness.PositionID == uuid.Nil || witness.Epoch == uuid.Nil || witness.Generation == uuid.Nil || witness.RelativePath == "" || !publicationJSONObject(witness.Ownership) {
+		witness, err := DecodeLibraryDeletionPublicationWitness(raw)
+		if err != nil {
 			return errors.New("library deletion ownership witness is invalid")
 		}
 		publication, ok := positions[witness.PositionID]
-		if !ok || publication.Epoch != witness.Epoch || publication.Generation != witness.Generation || publication.RelativePath != witness.RelativePath || !sameJSON(publication.Ownership, witness.Ownership) {
+		if !ok || !witness.matchesCurrent(publication) {
 			return ErrLibraryDeletionConflict
 		}
 		if _, duplicate := seen[witness.PositionID]; duplicate {
@@ -1349,10 +1376,8 @@ func validateLibraryDeletionSnapshot(snapshot LibraryDeletionOperationSnapshot) 
 	}
 	witnessed := make(map[uuid.UUID]struct{}, len(snapshot.OwnershipWitnesses))
 	for _, raw := range snapshot.OwnershipWitnesses {
-		var witness LibraryDeletionPublicationWitness
-		if !publicationJSONObject(raw) || json.Unmarshal(raw, &witness) != nil || witness.PositionID == uuid.Nil ||
-			witness.Epoch == uuid.Nil || witness.Generation == uuid.Nil || witness.RelativePath == "" || !publicationJSONObject(witness.Ownership) ||
-			!slices.Contains(snapshot.Scope.PublicationIDs, witness.PositionID) {
+		witness, err := DecodeLibraryDeletionPublicationWitness(raw)
+		if err != nil || !slices.Contains(snapshot.Scope.PublicationIDs, witness.PositionID) {
 			return ErrLibraryDeletionConflict
 		}
 		if _, duplicate := witnessed[witness.PositionID]; duplicate {
@@ -1489,8 +1514,8 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 			settled = true
 			return nil
 		}
-		var frozen LibraryDeletionPublicationWitness
-		if !publicationJSONObject(witness) || json.Unmarshal(witness, &frozen) != nil || frozen.PositionID != positionID {
+		frozen, err := DecodeLibraryDeletionPublicationWitness(witness)
+		if err != nil || frozen.PositionID != positionID {
 			return ErrLibraryDeletionConflict
 		}
 		var current TrackPublication
@@ -1500,12 +1525,23 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 			}
 			return fmt.Errorf("settle library deletion publication: lock CURRENT: %w", err)
 		}
-		if current.Epoch != epoch || current.Epoch != frozen.Epoch || current.Generation != frozen.Generation ||
-			current.RelativePath != frozen.RelativePath || !sameJSON(current.Ownership, frozen.Ownership) {
+		if current.Epoch != epoch || !frozen.matchesCurrent(current) {
 			return ErrLibraryDeletionConflict
 		}
 		if err := validateLibraryDeletionPositionAuthority(ctx, tx, current); err != nil {
 			return err
+		}
+		var fileClaimID uuid.UUID
+		err = tx.NewRaw(`SELECT c.id FROM publication_namespace_claim c
+			JOIN publication_namespace_reservation r ON r.namespace_claim_id=c.id
+			WHERE c.epoch=? AND c.relative_path=? AND c.node_kind='file' AND c.owner_position_id=?
+			AND r.position_id=? AND r.generation=? FOR UPDATE OF c,r`,
+			current.Epoch, current.RelativePath, current.PositionID, current.PositionID, current.Generation).Scan(ctx, &fileClaimID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrLibraryDeletionConflict
+		}
+		if err != nil {
+			return fmt.Errorf("settle library deletion publication: lock file namespace claim: %w", err)
 		}
 		if err := removeOriginal(ctx, append(json.RawMessage(nil), witness...)); err != nil {
 			return fmt.Errorf("settle library deletion publication: remove original output: %w", err)

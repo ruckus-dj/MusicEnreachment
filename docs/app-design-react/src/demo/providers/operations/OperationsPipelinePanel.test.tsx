@@ -145,6 +145,52 @@ it("uses Russian product copy for headings, waits and runs", () => {
   expect(within(region).getByText("18 в ожидании")).toBeVisible();
 });
 
+it("shows a cover failure next to Publication and links to the affected edition", () => {
+  render(
+    <OperationsPipelinePanel
+      locale="ru"
+      pipeline={{
+        status: "ready",
+        runs: [
+          {
+            scanId: "scan",
+            attempt: 1,
+            stages: [
+              {
+                name: "publication",
+                pending: 0,
+                errors: 11,
+                manual: 0,
+                artworkFailures: [
+                  {
+                    reason: "automatic_album_cover_unavailable",
+                    releaseId: operationId,
+                  },
+                ],
+                artworkFailuresTruncated: true,
+              },
+            ],
+          },
+        ],
+      }}
+    />,
+  );
+  expect(
+    screen.getByText(
+      "Не удалось подготовить обложку альбома для автоматической публикации.",
+    ),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Обновите обложку и опубликуйте релиз вручную."),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("link", { name: "Открыть релиз 0b6e4a11…" }),
+  ).toHaveAttribute("href", `#/library/releases/${operationId}`);
+  expect(
+    screen.getByText("Не удалось подготовить обложки и для других релизов."),
+  ).toBeVisible();
+});
+
 it("only shows contract queues, including furnished provider limits", () => {
   render(
     <OperationsPipelinePanel

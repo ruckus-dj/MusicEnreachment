@@ -133,13 +133,14 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 			if !foreignReady {
 				foreign.Fingerprint = nil
 			}
+			providerSnapshot := persistence.ProviderMatchingSnapshot{
+				Source:                     persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
+				Responses:                  map[string]*persistence.ProviderCachedResponse{"release-query": nil, "recording-query": nil},
+				AcceptedProjectionRevision: "projection-r1",
+			}
 			evaluator := newMatchingEvaluationService(
 				staticMatchingGroups{snapshot: grouping}, staticMatchingCaptures{foreign, witness},
-				staticAcoustIDMatchingProvider{staticMatchingProvider{snapshot: persistence.ProviderMatchingSnapshot{
-					Source:                     persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
-					Responses:                  map[string]*persistence.ProviderCachedResponse{"release-query": nil, "recording-query": nil},
-					AcceptedProjectionRevision: "projection-r1",
-				}}},
+				staticAcoustIDMatchingProvider{staticMatchingProvider{snapshot: providerSnapshot}},
 				&baselineRaceStore{}, staticMatchingConfig{config: settings.MusicBrainzConfig{Mode: "self-hosted", BaseURL: "https://mb.example", Identity: "config"}},
 			)
 			scope := MatchingEvaluationQueryScope{
@@ -158,10 +159,11 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 			if got := prepared.evaluation.Groups[0].Members[0].WorkID; got != workID {
 				t.Fatalf("member work = %s, want selected witness %s", got, workID)
 			}
-			sealed, err := evaluator.prepareSealed(t.Context(), persistence.MatchingAcquisitionEvaluationInput{
-				SchemaVersion: 1, GroupIDs: scope.GroupIDs,
-				EvidenceCacheKeysByFile: map[uuid.UUID][]string{variantID: {"release-query"}},
-			}, nil, nil, nil)
+			sealed, err := evaluator.prepareManualSealed(t.Context(),
+				scope.GroupIDs, nil,
+				map[uuid.UUID][]string{variantID: {"release-query"}},
+				providerSnapshot,
+			)
 			if err != nil {
 				t.Fatalf("prepare live sealed evaluation: %v", err)
 			}

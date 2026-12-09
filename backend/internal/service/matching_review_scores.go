@@ -27,10 +27,8 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 		return nil, fmt.Errorf("read current matching review query scope: %w", err)
 	}
 	releaseKeys := make([]string, 0, len(review.Releases))
-	releases := make(map[string]MatchingReviewRelease, len(review.Releases))
 	for _, release := range review.Releases {
 		releaseKeys = append(releaseKeys, release.ReleaseID)
-		releases[release.ReleaseID] = release
 	}
 	searchKeys := make(map[uuid.UUID]MatchingSearchKeys)
 	cacheKeys := make([]string, 0, 2*len(input.Files))
@@ -50,9 +48,37 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 	if err != nil {
 		return nil, err
 	}
+	return scoreMatchingReview(review, captures, provider, searchKeys)
+}
+
+func scoreMatchingReview(review MatchingReview, captures []persistence.IncomingGroupingCapture, provider persistence.ProviderMatchingSnapshot, searchKeys map[uuid.UUID]MatchingSearchKeys) ([]MatchingReviewCandidate, error) {
+	if !review.ProposalAvailable || len(review.Releases) == 0 {
+		return []MatchingReviewCandidate{}, nil
+	}
 	edges, err := BuildLayoutMatchingInputs(captures, provider, searchKeys, nil)
 	if err != nil {
 		return nil, err
+	}
+	return matchingReviewCandidates(review, provider.Releases, edges)
+}
+
+func scoreCurrentFallbackReview(ctx context.Context, review MatchingReview, input persistence.IncomingMatchFallbackReviewInputs, selectedReleaseID uuid.UUID) ([]MatchingReviewCandidate, error) {
+	if len(input.Projection.Releases) != 1 || input.Projection.Releases[0].ID != selectedReleaseID {
+		return []MatchingReviewCandidate{}, nil
+	}
+	stage := persistence.CurrentFallbackStageInput{Fact: input.Fact, Projection: input.Projection}
+	edges, err := scoreCurrentFallbackStage(ctx, input.Captures, stage)()
+	if err != nil {
+		return nil, err
+	}
+	return matchingReviewCandidates(review, input.Projection.Releases, edges)
+}
+
+func matchingReviewCandidates(review MatchingReview, graph []persistence.MatchingRelease, edges []MatchingInput) ([]MatchingReviewCandidate, error) {
+	result := make([]MatchingReviewCandidate, 0)
+	releases := make(map[string]MatchingReviewRelease, len(review.Releases))
+	for _, release := range review.Releases {
+		releases[release.ReleaseID] = release
 	}
 	byFileRelease := make(map[matchingGroupEdgeKey]int)
 	for _, edge := range edges {
@@ -60,7 +86,7 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 		if !ok || !containsUUID(review.Members, edge.FileID) {
 			continue
 		}
-		trackID := matchingGroupTrackID(provider.Releases, edge.ReleaseID, edge.Medium, edge.Track)
+		trackID := matchingGroupTrackID(graph, edge.ReleaseID, edge.Medium, edge.Track)
 		position := slices.IndexFunc(release.Positions, func(position MatchingReviewLayoutPosition) bool {
 			return position.TrackID == trackID && position.Medium == edge.Medium && position.Position == edge.Track
 		})

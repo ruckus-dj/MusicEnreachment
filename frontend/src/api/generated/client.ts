@@ -41,6 +41,7 @@ import type {
   ErrorModel,
   GenreCatalogSearchBody,
   GenreCatalogStatus,
+  GetIncomingGroupMatchingSelectedEditionRecordingsParams,
   GetLibraryFirstPublicationPreviewParams,
   GetLibraryMusicBrainzRematchCandidateParams,
   GetLibraryReleaseRematchCandidateParams,
@@ -123,6 +124,8 @@ import type {
   MatchingManualBody,
   MatchingManualConfirmBody,
   MatchingManualPreview,
+  MatchingManualRecordingBody,
+  MatchingManualRecordingReadiness,
   MatchingRecheckAbandonmentPreview,
   MatchingReturnAutomaticBody,
   MatchingReview,
@@ -2120,6 +2123,293 @@ export const useReturnIncomingGroupMatchingToAutomatic = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getReturnIncomingGroupMatchingToAutomaticMutationOptions(options), queryClient);
+    }
+
+export type getIncomingGroupMatchingSelectedEditionRecordingsResponse200 = {
+  data: MatchingManualRecordingReadiness
+  status: 200
+}
+
+export type getIncomingGroupMatchingSelectedEditionRecordingsResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type getIncomingGroupMatchingSelectedEditionRecordingsResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getIncomingGroupMatchingSelectedEditionRecordingsResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getIncomingGroupMatchingSelectedEditionRecordingsResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getIncomingGroupMatchingSelectedEditionRecordingsResponseSuccess = (getIncomingGroupMatchingSelectedEditionRecordingsResponse200) & {
+  headers: Headers;
+};
+export type getIncomingGroupMatchingSelectedEditionRecordingsResponseError = (getIncomingGroupMatchingSelectedEditionRecordingsResponse409 | getIncomingGroupMatchingSelectedEditionRecordingsResponse422 | getIncomingGroupMatchingSelectedEditionRecordingsResponse500 | getIncomingGroupMatchingSelectedEditionRecordingsResponse503) & {
+  headers: Headers;
+};
+
+export type getIncomingGroupMatchingSelectedEditionRecordingsResponse = (getIncomingGroupMatchingSelectedEditionRecordingsResponseSuccess | getIncomingGroupMatchingSelectedEditionRecordingsResponseError)
+
+export const getGetIncomingGroupMatchingSelectedEditionRecordingsUrl = (groupId: string,
+    params: GetIncomingGroupMatchingSelectedEditionRecordingsParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/incoming-groups/${groupId}/matching/selected-edition-recordings?${stringifiedParams}` : `/api/incoming-groups/${groupId}/matching/selected-edition-recordings`
+}
+
+/**
+ * @summary Read live recording readiness for the selected fallback edition
+ */
+export const getIncomingGroupMatchingSelectedEditionRecordings = async (groupId: string,
+    params: GetIncomingGroupMatchingSelectedEditionRecordingsParams, options?: RequestInit): Promise<getIncomingGroupMatchingSelectedEditionRecordingsResponse> => {
+
+  const res = await fetch(getGetIncomingGroupMatchingSelectedEditionRecordingsUrl(groupId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getIncomingGroupMatchingSelectedEditionRecordingsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getIncomingGroupMatchingSelectedEditionRecordingsResponse
+}
+
+
+
+
+
+export const getGetIncomingGroupMatchingSelectedEditionRecordingsQueryKey = (groupId: string,
+    params?: GetIncomingGroupMatchingSelectedEditionRecordingsParams,) => {
+    return [
+    `/api/incoming-groups/${groupId}/matching/selected-edition-recordings`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getGetIncomingGroupMatchingSelectedEditionRecordingsQueryOptions = <TData = Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError = ErrorModel>(groupId: string,
+    params: GetIncomingGroupMatchingSelectedEditionRecordingsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetIncomingGroupMatchingSelectedEditionRecordingsQueryKey(groupId,params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>> = ({ signal }) => getIncomingGroupMatchingSelectedEditionRecordings(groupId,params, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: groupId !== null && groupId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetIncomingGroupMatchingSelectedEditionRecordingsQueryResult = NonNullable<Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>>
+export type GetIncomingGroupMatchingSelectedEditionRecordingsQueryError = ErrorModel
+
+
+export function useGetIncomingGroupMatchingSelectedEditionRecordings<TData = Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError = ErrorModel>(
+ groupId: string,
+    params: GetIncomingGroupMatchingSelectedEditionRecordingsParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>,
+          TError,
+          Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetIncomingGroupMatchingSelectedEditionRecordings<TData = Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError = ErrorModel>(
+ groupId: string,
+    params: GetIncomingGroupMatchingSelectedEditionRecordingsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>,
+          TError,
+          Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetIncomingGroupMatchingSelectedEditionRecordings<TData = Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError = ErrorModel>(
+ groupId: string,
+    params: GetIncomingGroupMatchingSelectedEditionRecordingsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read live recording readiness for the selected fallback edition
+ */
+
+export function useGetIncomingGroupMatchingSelectedEditionRecordings<TData = Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError = ErrorModel>(
+ groupId: string,
+    params: GetIncomingGroupMatchingSelectedEditionRecordingsParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupMatchingSelectedEditionRecordings>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetIncomingGroupMatchingSelectedEditionRecordingsQueryOptions(groupId,params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type prepareIncomingGroupMatchingSelectedEditionRecordingsResponse200 = {
+  data: MatchingManualRecordingReadiness
+  status: 200
+}
+
+export type prepareIncomingGroupMatchingSelectedEditionRecordingsResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type prepareIncomingGroupMatchingSelectedEditionRecordingsResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type prepareIncomingGroupMatchingSelectedEditionRecordingsResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type prepareIncomingGroupMatchingSelectedEditionRecordingsResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type prepareIncomingGroupMatchingSelectedEditionRecordingsResponseSuccess = (prepareIncomingGroupMatchingSelectedEditionRecordingsResponse200) & {
+  headers: Headers;
+};
+export type prepareIncomingGroupMatchingSelectedEditionRecordingsResponseError = (prepareIncomingGroupMatchingSelectedEditionRecordingsResponse409 | prepareIncomingGroupMatchingSelectedEditionRecordingsResponse422 | prepareIncomingGroupMatchingSelectedEditionRecordingsResponse500 | prepareIncomingGroupMatchingSelectedEditionRecordingsResponse503) & {
+  headers: Headers;
+};
+
+export type prepareIncomingGroupMatchingSelectedEditionRecordingsResponse = (prepareIncomingGroupMatchingSelectedEditionRecordingsResponseSuccess | prepareIncomingGroupMatchingSelectedEditionRecordingsResponseError)
+
+export const getPrepareIncomingGroupMatchingSelectedEditionRecordingsUrl = (groupId: string,) => {
+
+
+
+
+  return `/api/incoming-groups/${groupId}/matching/selected-edition-recordings`
+}
+
+/**
+ * @summary Load missing recordings for the selected fallback edition
+ */
+export const prepareIncomingGroupMatchingSelectedEditionRecordings = async (groupId: string,
+    matchingManualRecordingBody: NonReadonly<MatchingManualRecordingBody>, options?: RequestInit): Promise<prepareIncomingGroupMatchingSelectedEditionRecordingsResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getPrepareIncomingGroupMatchingSelectedEditionRecordingsUrl(groupId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(matchingManualRecordingBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: prepareIncomingGroupMatchingSelectedEditionRecordingsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as prepareIncomingGroupMatchingSelectedEditionRecordingsResponse
+}
+
+
+
+
+
+export const getPrepareIncomingGroupMatchingSelectedEditionRecordingsMutationKey = () => ['prepareIncomingGroupMatchingSelectedEditionRecordings'] as const;
+
+export const getPrepareIncomingGroupMatchingSelectedEditionRecordingsMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof prepareIncomingGroupMatchingSelectedEditionRecordings>>, TError,PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof prepareIncomingGroupMatchingSelectedEditionRecordings>>, TError,PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationVariables, TContext> => {
+
+const mutationKey = getPrepareIncomingGroupMatchingSelectedEditionRecordingsMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof prepareIncomingGroupMatchingSelectedEditionRecordings>>, PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationVariables> = (props) => {
+          const {groupId,data} = props ?? {};
+
+          return  prepareIncomingGroupMatchingSelectedEditionRecordings(groupId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationResult = NonNullable<Awaited<ReturnType<typeof prepareIncomingGroupMatchingSelectedEditionRecordings>>>
+    export type PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationBody = NonReadonly<MatchingManualRecordingBody>
+    export type PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationError = ErrorModel
+    export type PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationVariables = {groupId: string;data: NonReadonly<MatchingManualRecordingBody>}
+
+    /**
+ * @summary Load missing recordings for the selected fallback edition
+ */
+export const usePrepareIncomingGroupMatchingSelectedEditionRecordings = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof prepareIncomingGroupMatchingSelectedEditionRecordings>>, TError,PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof prepareIncomingGroupMatchingSelectedEditionRecordings>>,
+        TError,
+        PrepareIncomingGroupMatchingSelectedEditionRecordingsMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPrepareIncomingGroupMatchingSelectedEditionRecordingsMutationOptions(options), queryClient);
     }
 
 export type getIncomingGroupTagEncodingResponse200 = {

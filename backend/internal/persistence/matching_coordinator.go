@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -174,10 +175,6 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 	if client == nil || args == nil || args.Kind() != "matching_evaluation_v1" {
 		return nil, fmt.Errorf("retry matching evaluation: matching River delivery is required")
 	}
-	retrier, ok := client.(RiverRetrier)
-	if !ok {
-		return nil, fmt.Errorf("retry matching evaluation: transactional River retry is unavailable")
-	}
 	var operation *Operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -214,6 +211,17 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		}
 		if run.QuiescedAt != nil {
 			return fmt.Errorf("retry matching evaluation: matching run is quiesced")
+		}
+		phase, err := readCurrentArtistDeliveryPhase(ctx, tx, id)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("retry matching evaluation: read current artist phase: %w", err)
+		}
+		if phase.Name == MatchingAcquisitionCurrentArtistCalculation {
+			if err := retryCurrentArtistCalculationTx(ctx, tx, client, locked, phase); err != nil {
+				return err
+			}
+			operation = locked
+			return nil
 		}
 		var identity string
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil || identity != run.Identity {
@@ -256,15 +264,20 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		if stale {
 			return fmt.Errorf("retry matching evaluation: captured groups were superseded")
 		}
-		// A committed fallback handoff is a later stage. Its immutable attempt
-		// and delivery registration are recovery authority, not a failed
-		// evaluation delivery that this same-stage retry can rewrite.
-		var handoff bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_fallback_evaluation_handoff WHERE run_id=?)`, id).Scan(ctx, &handoff); err != nil {
-			return fmt.Errorf("retry matching evaluation: check fallback handoff: %w", err)
+		fallback, err := readCurrentFallbackCalculationRoute(ctx, tx, id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("retry matching evaluation: read current fallback phase: %w", err)
 		}
-		if handoff {
-			return fmt.Errorf("retry matching evaluation: committed fallback handoff cannot be retried as an earlier evaluation")
+		if fallback.Phase == MatchingAcquisitionCurrentFallbackCalculation || fallback.Phase == MatchingAcquisitionCurrentFallbackWait {
+			if err := retryCurrentFallbackDelivery(ctx, tx, client, locked, fallback); err != nil {
+				return err
+			}
+			operation = locked
+			return nil
+		}
+		retrier, ok := client.(RiverRetrier)
+		if !ok {
+			return fmt.Errorf("retry matching evaluation: transactional River retry is unavailable")
 		}
 		if locked.RiverJobID == nil || run.CurrentJob == nil || *locked.RiverJobID != *run.CurrentJob ||
 			(run.ActiveJob != nil && *run.ActiveJob != *run.CurrentJob) {

@@ -270,7 +270,7 @@ func Run(ctx context.Context, config Config) error {
 	matchingWrites := persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(riverSlot)
 	matchingManual := service.NewMatchingManualService(matchingWrites)
 	matchingLocal := service.NewMatchingLocalService(matchingWrites)
-	libraryRepository := persistence.NewLibraryRepository(db).WithArtistPhotoJobs(riverSlot)
+	libraryRepository := persistence.NewLibraryRepository(db).WithArtistPhotoJobs(riverSlot).WithAutomaticFirstCoverWakes(riverSlot)
 	coverDerivatives := service.NewPublicationCoverDerivatives(libraryRepository)
 	localProviderCatalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db), persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
 	libraryCatalog := service.NewLibraryCatalog(libraryRepository)
@@ -358,7 +358,6 @@ func Run(ctx context.Context, config Config) error {
 	publicationReconciliationWorker := jobs.NewPublicationReconciliationWorker(setupManagerRepository, libraryPublications, operationService)
 	publicationAutoAlbumWorker := jobs.NewPublicationAutoAlbumWorker(setupManagerRepository, libraryPublications)
 	publicationAutoAlbumWorker.SetIncomingGroupsRefresher(incomingGroups)
-	publicationAutoAlbumWorker.SetArtworkDeferrer(setupManagerRepository, riverSlot)
 	publicationSourceCleanupRequestWorker := jobs.NewPublicationSourceCleanupRequestWorker(
 		func(ctx context.Context, originID uuid.UUID) (persistence.PublicationSourceCleanupAdmissionResult, error) {
 			return setupManagerRepository.ConsumePublicationSourceCleanupRequest(ctx, originID, riverSlot)
@@ -393,7 +392,6 @@ func Run(ctx context.Context, config Config) error {
 	artifactCleanupWorker := jobs.NewSourceAnalysisArtifactCleanupWorker(setupManagerRepository, operationService)
 	libraryArtistPhotoWorker := jobs.NewLibraryArtistPhotoWorker(libraryRepository, libraryArtistPhotos)
 	libraryEditionArtworkWorker := jobs.NewLibraryEditionArtworkWorker(providerArtwork)
-	libraryEditionArtworkWorker.SetPublicationArtworkCompleter(setupManagerRepository, riverSlot)
 
 	registerWorkers := func(workers *river.Workers) {
 		if !platform.Diagnostic && platform.Platform.Supported() {
@@ -414,6 +412,8 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, jobs.NewAutomaticAlbumPositionWorker(libraryPublications, setupManagerRepository, incomingGroups))
 		river.AddWorker(workers, genreCatalogWorker)
 		river.AddWorker(workers, matchingEvaluationWorker)
+		river.AddWorker(workers, jobs.NewCurrentArtistCalculationWorker(setupManagerRepository, riverSlot, operationService))
+		river.AddWorker(workers, jobs.NewCurrentFallbackCalculationWorker(matchingAcquisition, setupManagerRepository, operationService))
 		river.AddWorker(workers, matchingApplyWorker)
 		river.AddWorker(workers, localRecheckWorker)
 		river.AddWorker(workers, jobs.NewMatchingLocalRecheckFetchWorker(localRecheck))
@@ -421,7 +421,8 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, jobs.NewMatchingRecheckMovedFinalizeWorker(libraryPublications))
 		river.AddWorker(workers, publicationWorker)
 		river.AddWorker(workers, publicationAssetWorker)
-		river.AddWorker(workers, jobs.NewAutomaticAlbumLyricsWorker(publicationAssets, setupManagerRepository))
+		river.AddWorker(workers, jobs.NewAutomaticAlbumFirstLyricsWorker(publicationAssets))
+		river.AddWorker(workers, jobs.NewAutomaticAlbumFirstCoverWorker(libraryPublications, setupManagerRepository, riverSlot).WithIncomingGroupsRefresher(incomingGroups))
 		river.AddWorker(workers, publicationLyricsPreparationWorker)
 		registerLibraryDeletionWorker(workers, libraryDeletionWorker)
 		river.AddWorker(workers, obsoleteOutputCleanupWorker)
@@ -562,7 +563,8 @@ func Run(ctx context.Context, config Config) error {
 			setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequests(ctx, riverSlot),
 			setupManagerRepository.RecoverTerminalAutomaticAlbumPlanners(ctx),
 			setupManagerRepository.RecoverTerminalAutomaticAlbumChildren(ctx),
-			setupManagerRepository.RecoverAutomaticAlbumArtwork(ctx, riverSlot),
+			setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, 0, riverSlot),
+			setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, 0, riverSlot),
 			setupManagerRepository.RecoverTerminalPublications(ctx),
 			matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx),
 			catchUpLocalRechecks(ctx), reconcileErr))
@@ -608,7 +610,12 @@ func Run(ctx context.Context, config Config) error {
 				err := sqldb.QueryRowContext(ctx, `SELECT kind,'melotrove-tool-installation'=ANY(tags)
 					FROM river_job WHERE id=$1 AND state IN ('completed','cancelled','discarded')`, jobID).Scan(&kind, &toolInstall)
 				if errors.Is(err, sql.ErrNoRows) {
-					return nil
+					// The terminal job may have been pruned before this
+					// notification was consumed. Recover its exact cover owner.
+					return parkDuringToolInstallation(errors.Join(
+						setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, jobID, riverSlot),
+						setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, jobID, riverSlot),
+					))
 				}
 				if err != nil {
 					return fmt.Errorf("read committed terminal job: %w", err)
@@ -631,10 +638,12 @@ func Run(ctx context.Context, config Config) error {
 					return parkDuringToolInstallation(setupManagerRepository.ResumePublicationSourceCleanupAfterAnalysis(ctx, jobID, riverSlot))
 				case (persistence.PublicationAutoAlbumArgs{}).Kind():
 					return setupManagerRepository.RecoverTerminalAutomaticAlbumPlanner(ctx, jobID)
-				case (persistence.AutomaticAlbumLyricsArgs{}).Kind(), (persistence.AutomaticAlbumPositionArgs{}).Kind():
+				case (persistence.AutomaticAlbumPositionArgs{}).Kind():
 					return setupManagerRepository.RecoverTerminalAutomaticAlbumChild(ctx, jobID)
-				case (persistence.LibraryEditionArtworkArgs{}).Kind():
-					return parkDuringToolInstallation(setupManagerRepository.RecoverAutomaticAlbumArtworkJob(ctx, jobID, riverSlot))
+				case (persistence.AutomaticAlbumFirstCoverArgs{}).Kind():
+					return parkDuringToolInstallation(setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, jobID, riverSlot))
+				case (persistence.AutomaticAlbumFirstLyricsArgs{}).Kind():
+					return parkDuringToolInstallation(setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, jobID, riverSlot))
 				case persistence.PublicationReconciliationOperationKind:
 					_, err := setupManagerRepository.RecoverTerminalPublicationReconciliationJob(ctx, jobID, riverSlot)
 					return parkDuringToolInstallation(err)
@@ -642,7 +651,7 @@ func Run(ctx context.Context, config Config) error {
 					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequest(ctx, jobID, riverSlot))
 				case persistence.IncomingMatchingReconcileJobKind:
 					return parkDuringToolInstallation(sourceInventory.RecoverMatchingReconciliationForTerminalJob(ctx, riverSlot, jobID))
-				case (persistence.MatchingEvaluationWakeArgs{}).Kind():
+				case (persistence.MatchingEvaluationWakeArgs{}).Kind(), (persistence.CurrentArtistCalculationJobArgs{}).Kind():
 					return parkDuringToolInstallation(setupManagerRepository.RecoverMatchingRuntimeForTerminalJob(ctx, riverSlot, jobID))
 				case persistence.MatchingApplyOperationKind:
 					return parkDuringToolInstallation(setupManagerRepository.RecoverMatchingApplyForTerminalJob(ctx, riverSlot, jobID))

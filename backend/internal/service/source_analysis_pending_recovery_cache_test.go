@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -22,14 +23,21 @@ type pendingRecoveryCacheRepositoryFixture struct {
 	works          []persistence.SourceAnalysisPendingWork
 	steps          map[uuid.UUID][]persistence.SourceAnalysisStep
 	details        map[uuid.UUID]*persistence.SourceLocationDetailSnapshot
-	probeCacheHit  bool
 	fingerprint    *persistence.SourceFingerprintResult
+	probe          *persistence.SourceMediaVariant
+	probeChanged   bool
 	missingInstall uuid.UUID
-	probeLookups   int
-	fpLookups      int
+	probeLookups   []pendingProbeLookup
+	fpLookups      [][sha256.Size]byte
 	failures       []persistence.SourceAnalysisStepSelection
 	reused         []persistence.SourceAnalysisStepSelection
 	fpVersions     []string
+}
+
+type pendingProbeLookup struct {
+	digest  [sha256.Size]byte
+	version string
+	policy  int
 }
 
 type pendingBatchAdmissionFixture struct {
@@ -133,17 +141,26 @@ func (repository *pendingRecoveryCacheRepositoryFixture) GetInstallation(_ conte
 	return repository.installation, nil
 }
 
-func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceProbe(context.Context, [sha256.Size]byte, string, int) (*persistence.SourceMediaVariant, bool, error) {
-	repository.probeLookups++
-	return nil, repository.probeCacheHit, nil
+func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceProbe(_ context.Context, digest [sha256.Size]byte, version string, policy int) (*persistence.SourceMediaVariant, bool, error) {
+	repository.probeLookups = append(repository.probeLookups, pendingProbeLookup{digest: digest, version: version, policy: policy})
+	cached := repository.probe
+	if cached != nil && *cached.FFProbeVersion == version && *cached.AnalysisPolicyVersion == policy {
+		return cached, true, nil
+	}
+	return nil, false, nil
 }
 
-func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceFingerprint(_ context.Context, _ [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
-	repository.fpLookups++
+func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceFingerprint(_ context.Context, digest [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+	repository.fpLookups = append(repository.fpLookups, digest)
 	return repository.fingerprint, repository.fingerprint != nil, nil
 }
 
-func (repository *pendingRecoveryCacheRepositoryFixture) ReusePendingSourceAnalysisCache(_ context.Context, _ uuid.UUID, workID uuid.UUID, step persistence.SourceStepName, _ uuid.UUID, expectedVersion string) (bool, error) {
+func (repository *pendingRecoveryCacheRepositoryFixture) ReusePendingSourceAnalysisCache(
+	_ context.Context, _ uuid.UUID, workID uuid.UUID, step persistence.SourceStepName, _ uuid.UUID, expectedVersion string, _ settings.Platform,
+) (bool, error) {
+	if step == persistence.SourceStepProbe && repository.probeChanged {
+		return false, persistence.ErrPendingSourceProbeVersionChanged
+	}
 	if step == persistence.SourceStepFingerprint {
 		repository.fpVersions = append(repository.fpVersions, expectedVersion)
 	}
@@ -233,20 +250,50 @@ func TestPendingSourceAnalysisAdmitsOneBatchPerWorkWithExactSteps(t *testing.T) 
 	}
 }
 
-func TestRetainedRecoveryUsesCurrentToolsAndAdmitsOneRemainingStep(t *testing.T) {
+func TestRetainedRecoveryUsesApplicableCurrentCache(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		probeCache    string
+		activeProbe   bool
+		probeChanged  bool
+		rerun         bool
+		ordinaryProbe bool
+	}{
+		{name: "old probe cache misses, fingerprint needs no fpcalc", probeCache: "ffprobe version 7", activeProbe: true},
+		{name: "compatible current probe and fingerprint hit", probeCache: "ffprobe version 8", activeProbe: true},
+		{name: "no active probe does not reuse an old banner", probeCache: "ffprobe version 7"},
+		{name: "explicit fingerprint rerun bypasses cache", probeCache: "ffprobe version 8", activeProbe: true, rerun: true},
+		{name: "active probe change leaves the step pending", probeCache: "ffprobe version 8", activeProbe: true, probeChanged: true},
+		{
+			name: "active probe change leaves never-admitted probe pending", probeCache: "ffprobe version 8",
+			activeProbe: true, probeChanged: true, ordinaryProbe: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testRetainedRecoveryCache(t, tt.probeCache, tt.activeProbe, tt.probeChanged, tt.rerun, tt.ordinaryProbe)
+		})
+	}
+}
+
+func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, probeChanged, rerun, ordinaryProbe bool) {
+	t.Helper()
 	rootPath, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	rootID, ownerID := uuid.New(), uuid.New()
-	rawSHA := sha256.Sum256([]byte("same source digest"))
+	rawSHA := sha256.Sum256([]byte("audio"))
 	toolProbe := persistence.SourceAnalysisToolSelection{PackageKind: "ffmpeg", InstallationID: uuid.New(), RelativePath: "ffmpeg/8", Executable: "ffprobe", Version: "ffmpeg 8 + ffprobe 8", VersionBanner: "ffprobe version 8"}
 	toolFP := persistence.SourceAnalysisToolSelection{PackageKind: "fpcalc", InstallationID: uuid.New(), RelativePath: "fpcalc/1.5", Executable: "fpcalc", Version: "1.5.0", VersionBanner: "fpcalc version 1.5.0"}
 	fixture := &pendingRecoveryCacheRepositoryFixture{
 		sourceAnalysisStartRepositoryFixture: sourceAnalysisStartRepositoryFixture{operations: map[uuid.UUID]*persistence.Operation{}},
 		steps:                                map[uuid.UUID][]persistence.SourceAnalysisStep{}, details: map[uuid.UUID]*persistence.SourceLocationDetailSnapshot{},
-		fingerprint:    &persistence.SourceFingerprintResult{ID: uuid.New(), FPCalcVersion: toolFP.Version},
+		fingerprint:    &persistence.SourceFingerprintResult{ID: uuid.New(), FPCalcVersion: "1.4.0"},
 		missingInstall: toolFP.InstallationID,
+		probeChanged:   probeChanged,
+		probe: &persistence.SourceMediaVariant{
+			ID: uuid.New(), FFProbeVersion: &probeCache, AnalysisPolicyVersion: new(persistence.SourceAnalysisPolicyVersion),
+		},
 	}
 	for index, entry := range []struct {
 		step string
@@ -269,17 +316,25 @@ func TestRetainedRecoveryUsesCurrentToolsAndAdmitsOneRemainingStep(t *testing.T)
 		work.Steps = nil
 		step := persistence.SourceAnalysisStep{WorkID: workID, Step: entry.step, State: "pending", LastOperationID: &ownerID}
 		stepName := entry.step
-		run, shaEnabled, cacheOnly := false, true, false
+		run, shaEnabled, cacheOnly := rerun && entry.step == string(persistence.SourceStepFingerprint), true, false
+		historicalTool := entry.tool
+		if historicalTool.Executable == "ffprobe" {
+			historicalTool.VersionBanner = "ffprobe version 7"
+		}
 		raw, err := persistence.ProjectSourceAnalysisStepSnapshot(persistence.SourceAnalysisOperationSnapshot{
 			SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeSingleStep,
 			WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &stepName,
 			RerunTarget: &run, SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
-			ToolsReadRequired: true, Tools: []persistence.SourceAnalysisToolSelection{entry.tool},
+			ToolsReadRequired: true, Tools: []persistence.SourceAnalysisToolSelection{historicalTool},
 		}, workID, persistence.SourceStepName(entry.step))
 		if err != nil {
 			t.Fatal(err)
 		}
 		step.InputSnapshot = raw
+		if ordinaryProbe && stepName == string(persistence.SourceStepProbe) {
+			step.InputSnapshot = nil
+			step.LastOperationID = nil
+		}
 		fixture.works = append(fixture.works, work)
 		fixture.steps[workID] = []persistence.SourceAnalysisStep{step}
 		fixture.details[workID] = &persistence.SourceLocationDetailSnapshot{
@@ -289,48 +344,175 @@ func TestRetainedRecoveryUsesCurrentToolsAndAdmitsOneRemainingStep(t *testing.T)
 	}
 	fixture.normalizedWork = &fixture.works[0].Work
 	fixture.normalizedLocation = &fixture.works[0].Location
-	fixture.probeCacheHit = false
 	fixture.installation = &persistence.ToolInstallation{ID: toolProbe.InstallationID, PackageKind: "ffmpeg", State: "ready", RelativePath: toolProbe.RelativePath,
 		PlatformGOOS: "linux", PlatformGOARCH: "amd64", Version: "ffmpeg 8 + ffprobe 8", VerifiedAt: new(time.Now()), ExecutableVerificationOutput: []byte(`{"ffmpeg":"ffmpeg version 8","ffprobe":"ffprobe version 8"}`)}
-	service := NewSourceAnalysisOperations(fixture, sourceAnalysisStartSetupFixture(true), sourceAnalysisStartRuntimeFixture(settings.RuntimeSettings{
-		ActiveFFmpegInstallation: toolProbe.InstallationID.String(), ActiveFPCalcInstallation: toolFP.InstallationID.String(),
-	}), settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, sourceAnalysisStartRiverFixture{})
+	runtime := settings.RuntimeSettings{ActiveFPCalcInstallation: toolFP.InstallationID.String()}
+	if activeProbe {
+		runtime.ActiveFFmpegInstallation = toolProbe.InstallationID.String()
+	}
+	service := NewSourceAnalysisOperations(
+		fixture,
+		sourceAnalysisStartSetupFixture(true),
+		sourceAnalysisStartRuntimeFixture(runtime),
+		settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}},
+		sourceAnalysisStartRiverFixture{},
+	)
 
 	operation, err := service.AdmitPending(context.Background(), rootID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	probe := persistence.SourceAnalysisStepSelection{WorkID: fixture.works[0].Work.ID, Step: persistence.SourceStepProbe}
+	fp := persistence.SourceAnalysisStepSelection{WorkID: fixture.works[1].Work.ID, Step: persistence.SourceStepFingerprint}
+	var wantReused, wantFailed []persistence.SourceAnalysisStepSelection
+	if rerun {
+		wantFailed = append(wantFailed, fp)
+		if len(fixture.fpLookups) != 0 {
+			t.Errorf("explicit rerun unexpectedly looked up fingerprint cache: %x", fixture.fpLookups)
+		}
+	} else {
+		wantReused = append(wantReused, fp)
+		if len(fixture.fpLookups) != 1 || fixture.fpLookups[0] != rawSHA {
+			t.Errorf("fingerprint lookups = %x, want only the successful SHA digest %x", fixture.fpLookups, rawSHA)
+		}
+		if len(fixture.fpVersions) != 1 || fixture.fpVersions[0] != "" {
+			t.Errorf("fingerprint cache reuse was version-gated: %v", fixture.fpVersions)
+		}
+	}
+	if activeProbe {
+		wantLookup := pendingProbeLookup{digest: rawSHA, version: toolProbe.VersionBanner, policy: persistence.SourceAnalysisPolicyVersion}
+		if len(fixture.probeLookups) != 1 || fixture.probeLookups[0] != wantLookup {
+			t.Errorf("probe lookups = %+v, want only the current cache key %+v", fixture.probeLookups, wantLookup)
+		}
+	} else {
+		wantFailed = append(wantFailed, probe)
+		if len(fixture.probeLookups) != 0 {
+			t.Errorf("probe looked up a cache entry with no active FFprobe: %+v", fixture.probeLookups)
+		}
+	}
+	probeHit := activeProbe && probeCache == toolProbe.VersionBanner && !probeChanged
+	if probeHit {
+		wantReused = append(wantReused, probe)
+	}
+	if !slices.Equal(fixture.failures, wantFailed) || !slices.Equal(fixture.reused, wantReused) {
+		t.Errorf("failed/reused steps = %v/%v, want %v/%v", fixture.failures, fixture.reused, wantFailed, wantReused)
+	}
+	if probeChanged && len(fixture.steps[probe.WorkID]) != 1 {
+		t.Fatal("probe must remain pending when the active version changes before applying its cache result")
+	}
+	if !activeProbe || probeHit || probeChanged {
+		if operation != nil || len(fixture.created) != 0 {
+			t.Fatalf("operation=%+v admitted=%d, want no enqueue after cache/prerequisite checks", operation, len(fixture.created))
+		}
+		return
+	}
 	if operation == nil || len(fixture.created) != 1 {
-		t.Fatalf("operation=%+v admitted=%d, want exactly one probe admission for the eligible work", operation, len(fixture.created))
-	}
-	var intent persistence.SourceAnalysisOperationSnapshot
-	if err := json.Unmarshal(fixture.created[0].InputSnapshot, &intent); err != nil || len(intent.WorkIDs) != 1 ||
-		intent.WorkIDs[0] != fixture.works[0].Work.ID || intent.TargetStep == nil || *intent.TargetStep != string(persistence.SourceStepProbe) {
-		t.Fatalf("admitted operation does not contain the exact probe intent for work A: %+v, %v", intent, err)
-	}
-	if fixture.fpLookups != 0 || fixture.probeLookups != 0 || len(fixture.fpVersions) != 0 {
-		t.Errorf("retained intent performed cache lookup from absent durable pins: fp=%d probe=%d versions=%v", fixture.fpLookups, fixture.probeLookups, fixture.fpVersions)
-	}
-	if len(fixture.failures) != 1 || fixture.failures[0] != (persistence.SourceAnalysisStepSelection{WorkID: fixture.works[1].Work.ID, Step: persistence.SourceStepFingerprint}) {
-		t.Errorf("failed pending steps=%+v, want only unavailable current fpcalc step", fixture.failures)
-	}
-	if len(fixture.reused) != 0 {
-		t.Errorf("reused tuples=%+v, want no reuse based on historical tool pins", fixture.reused)
-	}
-	for _, work := range fixture.works {
-		if len(fixture.steps[work.Work.ID]) == 0 {
-			continue
-		}
-		if fixture.steps[work.Work.ID][0].Step != string(persistence.SourceStepProbe) {
-			t.Errorf("remaining step for work %s=%s, want probe", work.Work.ID, fixture.steps[work.Work.ID][0].Step)
-		}
+		t.Fatalf("operation=%+v admitted=%d, want exactly one probe admission", operation, len(fixture.created))
 	}
 	var snapshot persistence.SourceAnalysisOperationSnapshot
-	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil || snapshot.Mode != persistence.SourceAnalysisModeSingleStep || snapshot.TargetStep == nil || *snapshot.TargetStep != string(persistence.SourceStepProbe) || len(snapshot.Tools) != 0 {
+	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil ||
+		snapshot.Mode != persistence.SourceAnalysisModeSingleStep || len(snapshot.WorkIDs) != 1 || snapshot.WorkIDs[0] != probe.WorkID ||
+		snapshot.TargetStep == nil || *snapshot.TargetStep != string(probe.Step) || len(snapshot.Tools) != 0 {
 		t.Errorf("admitted snapshot=%+v decode error=%v, want the exact remaining probe step", snapshot, err)
 	}
 	if len(operation.SourceAnalysisTools) != 1 || operation.SourceAnalysisTools[0].InstallationID != toolProbe.InstallationID {
 		t.Errorf("transient current tool selection=%+v, want active ffprobe %s", operation.SourceAnalysisTools, toolProbe.InstallationID)
+	}
+}
+
+// changedBeforeFinalAdmissionRepositoryFixture applies a deterministic source
+// change after the first batch reread, so the final admission reread observes a
+// different work version than the snapshot taken at the start of the pass.
+type changedBeforeFinalAdmissionRepositoryFixture struct {
+	*pendingRecoveryCacheRepositoryFixture
+	onChange   func()
+	batchReads int
+}
+
+func (repository *changedBeforeFinalAdmissionRepositoryFixture) ReadPendingSourceAnalysisWorkBatch(ctx context.Context, rootID uuid.UUID, workIDs []uuid.UUID) ([]persistence.SourceAnalysisPendingWork, error) {
+	works, err := repository.pendingRecoveryCacheRepositoryFixture.ReadPendingSourceAnalysisWorkBatch(ctx, rootID, workIDs)
+	if err != nil {
+		return nil, err
+	}
+	repository.batchReads++
+	if repository.batchReads == 1 && repository.onChange != nil {
+		repository.onChange()
+	}
+	return works, nil
+}
+
+func TestRetainedAdmissionSkipsWorkChangedAfterInitialSnapshot(t *testing.T) {
+	rootPath, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootID := uuid.New()
+	filePath := filepath.Join(rootPath, "changed.flac")
+	if err := os.WriteFile(filePath, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workID, locationID := uuid.New(), uuid.New()
+	work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond), true)
+	work.Work.ID, work.Work.LocationID = workID, locationID
+	work.Work.CurrentLocationID = &locationID
+	work.Location.ID = locationID
+	run, shaEnabled, cacheOnly := false, true, true
+	stepName := string(persistence.SourceStepSHA256)
+	raw, err := persistence.ProjectSourceAnalysisStepSnapshot(persistence.SourceAnalysisOperationSnapshot{
+		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeSingleStep,
+		WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &stepName,
+		RerunTarget: &run, SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
+	}, workID, persistence.SourceStepSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work.Steps = []persistence.SourceAnalysisStep{{WorkID: workID, Step: stepName, State: "pending", InputSnapshot: raw}}
+	base := &pendingRecoveryCacheRepositoryFixture{
+		sourceAnalysisStartRepositoryFixture: sourceAnalysisStartRepositoryFixture{operations: map[uuid.UUID]*persistence.Operation{}},
+		steps:                                map[uuid.UUID][]persistence.SourceAnalysisStep{},
+		details:                              map[uuid.UUID]*persistence.SourceLocationDetailSnapshot{},
+	}
+	base.works = append(base.works, work)
+	base.steps[workID] = append([]persistence.SourceAnalysisStep(nil), work.Steps...)
+	base.details[workID] = &persistence.SourceLocationDetailSnapshot{Root: &base.works[0].Root, Location: &base.works[0].Location, Work: &base.works[0].Work}
+	base.normalizedWork = &base.works[0].Work
+	base.normalizedLocation = &base.works[0].Location
+	fixture := &changedBeforeFinalAdmissionRepositoryFixture{pendingRecoveryCacheRepositoryFixture: base}
+	fixture.onChange = func() {
+		if err := os.WriteFile(filePath, []byte("audio with a different size"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		changed := info.ModTime().Add(2 * time.Second)
+		if err := os.Chtimes(filePath, changed, changed); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := os.Stat(filePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mtime := updated.ModTime().UTC().Truncate(time.Microsecond)
+		base.works[0].Work.SizeBytes, base.works[0].Work.Mtime = updated.Size(), mtime
+		base.works[0].Location.SizeBytes, base.works[0].Location.Mtime = updated.Size(), mtime
+	}
+	service := NewSourceAnalysisOperations(fixture, sourceAnalysisStartSetupFixture(true), sourceAnalysisStartRuntimeFixture(settings.RuntimeSettings{}),
+		settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, sourceAnalysisStartRiverFixture{})
+
+	operation, err := service.AdmitPending(context.Background(), rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if operation != nil || len(base.created) != 0 {
+		t.Fatalf("operation=%+v admitted=%d, want the changed work kept out of the queue", operation, len(base.created))
+	}
+	if len(base.failures) != 0 {
+		t.Fatalf("failed steps=%+v, want stale work left pending for inventory/dispatch", base.failures)
+	}
+	if rows := base.steps[workID]; len(rows) != 1 || rows[0].Step != stepName || rows[0].State != "pending" {
+		t.Fatalf("remaining steps=%+v, want the original step still pending", rows)
 	}
 }
 

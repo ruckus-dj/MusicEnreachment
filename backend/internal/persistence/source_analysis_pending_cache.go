@@ -3,31 +3,48 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
 
+// ErrPendingSourceProbeVersionChanged leaves the probe pending for dispatch
+// against the new active configuration.
+var ErrPendingSourceProbeVersionChanged = errors.New("active FFprobe version changed during pending cache reuse")
+
 // ReusePendingSourceAnalysisCache applies an existing digest-keyed result to one
-// still-pending analysis step. The stored result and its provenance are immutable;
-// this only changes the step's selected result pointer.
+// still-pending analysis step. Probe reuse requires the active FFprobe version;
+// fingerprint reuse depends only on the digest. Neither rewrites provenance.
 func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 	ctx context.Context,
 	rootID uuid.UUID,
 	workID uuid.UUID,
 	step SourceStepName,
 	variantOrFingerprintID uuid.UUID,
-	expectedVersion string,
+	probeVersion string,
+	platform settings.Platform,
 ) (bool, error) {
-	if rootID == uuid.Nil || workID == uuid.Nil || variantOrFingerprintID == uuid.Nil || expectedVersion == "" ||
+	if rootID == uuid.Nil || workID == uuid.Nil || variantOrFingerprintID == uuid.Nil ||
 		(step != SourceStepProbe && step != SourceStepFingerprint) {
-		return false, fmt.Errorf("reuse pending source analysis cache: valid root, work, cache result, step and version are required")
+		return false, fmt.Errorf("reuse pending source analysis cache: valid root, work, cache result and step are required")
+	}
+	if step == SourceStepProbe && probeVersion == "" {
+		return false, fmt.Errorf("reuse pending source analysis cache: active FFprobe version is required")
 	}
 	reused := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return fmt.Errorf("reuse pending source analysis cache: lock source mutations: %w", err)
+		}
+		if step == SourceStepProbe {
+			// Cache reuse does not run the tool, but its compatibility decision
+			// must serialize with activation until the result is committed.
+			if err := lockPackageSelections(ctx, tx, []string{"ffmpeg"}); err != nil {
+				return fmt.Errorf("reuse pending source analysis cache: lock FFmpeg selection: %w", err)
+			}
 		}
 		// Resolve the location before taking locks, then acquire locks in the same
 		// root -> location -> work order used by source-analysis admission.
@@ -97,21 +114,6 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 			if *input.RerunTarget {
 				return nil
 			}
-			version := input.CacheOnlyFPCalcVersion
-			if step == SourceStepProbe {
-				version = input.CacheOnlyFFProbeVersion
-			}
-			for _, tool := range input.Tools {
-				if step == SourceStepProbe && tool.Executable == "ffprobe" {
-					version = tool.VersionBanner
-				}
-				if step == SourceStepFingerprint && tool.Executable == "fpcalc" {
-					version = tool.Version
-				}
-			}
-			if version != expectedVersion {
-				return nil
-			}
 		}
 
 		// The SHA step selection is the actual digest for this immutable work. Do
@@ -134,6 +136,16 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 		var update *bun.UpdateQuery
 		switch step {
 		case SourceStepProbe:
+			selections, err := configuredSourceAnalysisTools(ctx, tx, sourceAnalysisToolRequirements{
+				probe: true, goos: platform.GOOS, goarch: platform.GOARCH,
+			})
+			if err != nil {
+				return fmt.Errorf("reuse pending source analysis cache: resolve active FFprobe version: %w", err)
+			}
+			if len(selections) == 0 || selections[0].VersionBanner != probeVersion {
+				return ErrPendingSourceProbeVersionChanged
+			}
+			activeVersion := selections[0].VersionBanner
 			cached := new(SourceMediaVariant)
 			if err := tx.NewSelect().Model(cached).Where("id=?", variantOrFingerprintID).Scan(ctx); err != nil {
 				if err == sql.ErrNoRows {
@@ -141,13 +153,17 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 				}
 				return fmt.Errorf("reuse pending source analysis cache: read probe cache result: %w", err)
 			}
-			if cached.FFProbeVersion == nil || *cached.FFProbeVersion != expectedVersion || cached.AnalysisPolicyVersion == nil ||
+			if cached.FFProbeVersion == nil || *cached.FFProbeVersion != activeVersion || cached.AnalysisPolicyVersion == nil ||
 				*cached.AnalysisPolicyVersion != SourceAnalysisPolicyVersion || cached.AppliedOperationID == nil ||
 				len(cached.FFProbeJSON) == 0 || cached.InspectedAt == nil || cached.ObservedTags == nil || cached.AudioStreamCount == nil {
 				return nil
 			}
 			var associated bool
-			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_probe_cache WHERE source_sha256=? AND ffprobe_version_sha256=sha256(convert_to(?, 'UTF8')) AND ffprobe_version=? AND analysis_policy_version=? AND result_id=?)`, digest, expectedVersion, expectedVersion, SourceAnalysisPolicyVersion, variantOrFingerprintID).Scan(ctx, &associated); err != nil {
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM media_probe_cache WHERE source_sha256=?
+				AND ffprobe_version_sha256=sha256(convert_to(?, 'UTF8')) AND ffprobe_version=?
+				AND analysis_policy_version=? AND result_id=?
+			)`, digest, activeVersion, activeVersion, SourceAnalysisPolicyVersion, variantOrFingerprintID).Scan(ctx, &associated); err != nil {
 				return fmt.Errorf("reuse pending source analysis cache: verify probe cache association: %w", err)
 			}
 			if !associated || cached.SizeBytes != work.SizeBytes {
@@ -160,21 +176,14 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 				Set("success_probe_variant_id=?", variantOrFingerprintID).Set("success_reuse_origin='sha256'")
 		case SourceStepFingerprint:
 			cached := new(SourceFingerprintResult)
-			if err := tx.NewSelect().Model(cached).Where("id=?", variantOrFingerprintID).Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(cached).Where("id=? AND source_sha256=?", variantOrFingerprintID, digest).Scan(ctx); err != nil {
 				if err == sql.ErrNoRows {
 					return nil
 				}
 				return fmt.Errorf("reuse pending source analysis cache: read fingerprint cache result: %w", err)
 			}
-			if cached.FPCalcVersion != expectedVersion || cached.VersionBanner == "" || cached.AlgorithmNamespace == "" ||
+			if cached.FPCalcVersion == "" || cached.VersionBanner == "" || cached.AlgorithmNamespace == "" ||
 				cached.Fingerprint == "" || cached.AppliedOperationID == uuid.Nil {
-				return nil
-			}
-			var associated bool
-			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE source_sha256=? AND fpcalc_version=? AND id=?)`, digest, expectedVersion, variantOrFingerprintID).Scan(ctx, &associated); err != nil {
-				return fmt.Errorf("reuse pending source analysis cache: verify fingerprint cache association: %w", err)
-			}
-			if !associated {
 				return nil
 			}
 			update = tx.NewUpdate().Table("source_analysis_step").Set("state='succeeded'").

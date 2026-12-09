@@ -29,9 +29,9 @@ type PublicationResult struct {
 	SourceRepublishOptionalResult *PublicationSourceRepublishOptionalResult
 	ObsoleteOutputCleanup         *ObsoletePublicationOutputCleanupAdmission
 	ObsoleteOutputAbsent          *PublicationObsoleteOutputAbsent
-	// ProviderRefreshNativeRecovery is transient proof from the guarded installer
-	// that the exact prepared file is already at its target. It is never stored.
-	ProviderRefreshNativeRecovery bool `json:"-"`
+	// PreparedCandidateRecovery allows read-only settlement of an
+	// already-moved receipt. The callback verifies the reserved file version.
+	PreparedCandidateRecovery bool `json:"-"`
 }
 
 // audioUpgradeObservationEligible checks only the frozen witness and candidate
@@ -95,8 +95,8 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 	if result.PreservedAudioSHA256 != "" && !validSHA256(result.PreservedAudioSHA256) {
 		return false, errors.New("commit publication result: invalid preserved audio proof")
 	}
-	if result.ProviderRefreshNativeRecovery && install == nil {
-		return false, errors.New("commit publication result: native recovery requires guarded installation")
+	if result.PreparedCandidateRecovery && install == nil {
+		return false, errors.New("commit publication result: prepared recovery requires guarded installation")
 	}
 	committed := false
 	err := func() error {
@@ -120,10 +120,10 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				return err
 			}
 		}
-		// Once the exact prepared inode has already been renamed, provider
+		// Once the exact prepared file version has already been renamed, provider
 		// changes cannot undo that filesystem mutation. The callback must
-		// recheck the native proof without performing a new rename.
-		if !result.ProviderRefreshNativeRecovery {
+		// recheck the prepared version without performing a new rename.
+		if !result.PreparedCandidateRecovery {
 			if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
 				return err
 			}
@@ -141,12 +141,15 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			}
 			return nil
 		}
-		input, err := DecodePublicationInputs(attempt.FrozenInputs)
+		input, err := publicationExecutionInputs(attempt)
+		if attempt.CurrentFirstScope != nil && (attempt.PreparedCandidate == nil || install == nil) {
+			return errors.New("current first publication requires guarded prepared installation")
+		}
 		v4Inputs := err == nil && input.Version == PublicationSourceRepublishInputsVersion
 		providerTags := err == nil && validProviderTagRewrite(input)
 		providerRefresh := providerTags && input.ProviderTags.Refresh != nil
-		if result.ProviderRefreshNativeRecovery && (!providerTags || input.ProviderTags.Refresh == nil || attempt.PreparedCandidate == nil) {
-			return errors.New("commit publication result: native recovery requires a prepared provider refresh")
+		if result.PreparedCandidateRecovery && attempt.PreparedCandidate == nil {
+			return errors.New("commit publication result: prepared recovery requires a prepared candidate")
 		}
 		if providerTags && input.ProviderTags.Refresh != nil && (attempt.PreparedCandidate == nil || install == nil) {
 			return errors.New("commit publication result: provider refresh requires guarded prepared installation")
@@ -180,7 +183,7 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			if err := validatePublicationPreparedCandidateForCommit(attempt.PreparedCandidate, attempt, input, result); err != nil {
 				return fmt.Errorf("commit publication result: %w", err)
 			}
-			current, err := checkPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input)
+			current, err := checkPreparedPublicationCandidateCurrentTx(ctx, tx, attempt, guard, input, result.PreparedCandidateRecovery)
 			if err != nil {
 				return err
 			}
@@ -204,8 +207,10 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			if result.InitialLyrics != nil || result.CoverEmbedding != nil {
 				return errors.New("commit publication result: audio upgrade must retain current cover and lyrics evidence")
 			}
-			if err := validateReceiptPublicationDeliverySource(ctx, tx, guard, input); err != nil {
-				return err
+			if !result.PreparedCandidateRecovery {
+				if err := validateReceiptPublicationDeliverySource(ctx, tx, guard, input); err != nil {
+					return err
+				}
 			}
 		}
 		if sourceRepublish && result.SourceRepublishOptionalResult == nil {
@@ -335,7 +340,7 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 		if input.ManualCover != nil && !manualCoverResultCurrent(ctx, tx, attempt.PositionID, *input.ManualCover) {
 			return nil
 		}
-		if input.Audio != nil && !sourceRepublish && input.AudioUpgrade == nil {
+		if input.Audio != nil && !sourceRepublish && input.AudioUpgrade == nil && attempt.CurrentFirstScope == nil {
 			// Normal installation already checked the required receipt. Check the
 			// choice again under a database lock, including inspection-only
 			// recovery after a crash before the previous result commit.
@@ -438,12 +443,18 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				publication.CoverEmbedding = mustPublicationJSON(*sourceCoverProjection)
 			}
 		} else if result.CoverEmbedding != nil {
-			receipt, err := scanPublicationAttemptCoverInput(ctx, tx, attempt.OperationID)
+			var receipt PublicationAttemptCoverInput
+			var err error
+			if attempt.CurrentFirstScope != nil {
+				receipt, err = currentFirstStartCover(ctx, tx, attempt, false)
+			} else {
+				receipt, err = scanPublicationAttemptCoverInput(ctx, tx, attempt.OperationID)
+			}
 			if err != nil {
 				return fmt.Errorf("commit publication result: read frozen cover receipt: %w", err)
 			}
 			projection := *result.CoverEmbedding
-			if receipt.TransformVersion > 0 && projection.Outcome == "verified" {
+			if attempt.CurrentFirstScope == nil && receipt.TransformVersion > 0 && projection.Outcome == "verified" {
 				receipt.Derivative, err = readPublicationCoverDerivativeVersion(ctx, tx, receipt.SHA256, receipt.TransformVersion, false)
 				if err != nil {
 					return fmt.Errorf("commit publication result: read frozen cover derivative: %w", err)

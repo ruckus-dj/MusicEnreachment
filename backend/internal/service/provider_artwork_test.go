@@ -47,28 +47,6 @@ func TestProviderArtworkPreparationBudgets(t *testing.T) {
 		t.Fatalf("interactive preparation deadline = %v, want the 20s manual budget", remaining)
 	}
 
-	store = &artworkDeadlineStore{err: stop}
-	service = newProviderArtwork(store, nil)
-	if err := service.PrepareForAutomaticAlbum(context.Background(), uuid.New(), uuid.Nil); !errors.Is(err, stop) {
-		t.Fatalf("background preparation error = %v", err)
-	}
-	if store.hasDeadline {
-		t.Fatal("background preparation added a deadline without a worker budget")
-	}
-
-	store = &artworkDeadlineStore{err: stop}
-	service = newProviderArtwork(store, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	if err := service.PrepareForAutomaticAlbum(ctx, uuid.New(), uuid.Nil); !errors.Is(err, stop) {
-		t.Fatalf("bounded background preparation error = %v", err)
-	}
-	if !store.hasDeadline {
-		t.Fatal("background preparation ignored the worker deadline")
-	}
-	if remaining := time.Until(store.deadline); remaining < 50*time.Second || remaining > time.Minute {
-		t.Fatalf("background preparation deadline = %v, want the worker budget", remaining)
-	}
 }
 
 func TestProviderArtworkDoesNotCacheATruncatedJPEG(t *testing.T) {
@@ -212,13 +190,6 @@ func TestProviderArtworkPreparesFirstPublicationOnlyAfterDefinitiveArchiveResult
 			service.editions = requests
 			service.acquisition = NewReleaseCoverAcquisition(store, NewReleaseCoverResolver(store, service))
 
-			var pending *PublicationAlbumArtworkRequiredError
-			if err := service.PrepareForAutomaticAlbum(ctx, releaseID, uuid.MustParse(mbid)); !errors.As(err, &pending) || pending.ReleaseMBID != mbid {
-				t.Fatalf("unchecked artwork did not require a handoff for %s: %v", mbid, err)
-			}
-			if len(requests.mbids) != 0 {
-				t.Fatalf("automatic preparation enqueued artwork directly: %v", requests.mbids)
-			}
 			if err := service.PrepareForPublication(ctx, releaseID); !errors.Is(err, ErrProviderArtworkPending) {
 				t.Fatalf("unchecked artwork did not report pending: %v", err)
 			}
@@ -236,13 +207,13 @@ func TestProviderArtworkPreparesFirstPublicationOnlyAfterDefinitiveArchiveResult
 			if err := service.EnsureGallery(ctx, mbid); (err != nil) != tc.imageFail {
 				t.Fatalf("gallery delivery: %v", err)
 			}
-			err := service.PrepareForAutomaticAlbum(ctx, releaseID, uuid.MustParse(mbid))
+			err := service.PrepareForPublication(ctx, releaseID)
 			if tc.frontFail {
-				if !errors.As(err, &pending) || pending.ReleaseMBID != mbid || store.cover.SelectedGeneration != nil || store.cover.Revision != 1 {
+				if !errors.Is(err, ErrProviderArtworkPending) || store.cover.SelectedGeneration != nil || store.cover.Revision != 1 {
 					t.Fatalf("temporary failure advanced cover authority: %+v, %v", store.cover, err)
 				}
-				if len(requests.mbids) != 1 {
-					t.Fatalf("automatic preparation requested an edition again: %v", requests.mbids)
+				if len(requests.mbids) != 2 {
+					t.Fatalf("interactive preparation did not re-request the edition: %v", requests.mbids)
 				}
 				return
 			}
@@ -438,6 +409,7 @@ func (store *providerArtworkStoreFixture) MarkCoverArtArchiveFrontAbsent(_ conte
 	}
 	release := store.releaseLocked(mbid)
 	release.FrontStatus = persistence.CoverArtArchiveFrontAbsent
+	release.FrontAbsenceVerified = true
 	release.FrontCheckedAt = &now
 	release.FrontError = nil
 	return nil

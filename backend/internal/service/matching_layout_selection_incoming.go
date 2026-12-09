@@ -53,6 +53,16 @@ func SelectIncomingMatchingLayout(
 	threshold float64,
 	options MatchingLayoutSelectionOptions,
 ) (MatchingLayoutSelection, error) {
+	return selectIncomingMatchingLayout(ctx, input, threshold, options, true)
+}
+
+func selectIncomingMatchingLayout(
+	ctx context.Context,
+	input MatchingGroupEvaluationInput,
+	threshold float64,
+	options MatchingLayoutSelectionOptions,
+	allowPartial bool,
+) (MatchingLayoutSelection, error) {
 	if err := ctx.Err(); err != nil {
 		return MatchingLayoutSelection{}, err
 	}
@@ -83,7 +93,7 @@ func SelectIncomingMatchingLayout(
 	if err != nil {
 		return MatchingLayoutSelection{}, err
 	}
-	if full.Status != MatchingLayoutSelectionNone {
+	if full.Status != MatchingLayoutSelectionNone || !allowPartial {
 		return full, nil
 	}
 

@@ -425,7 +425,14 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 		if receipt == nil {
 			t.Fatal("preparation did not commit a candidate receipt")
 		}
+		if receipt.OutputPath != fixture.output {
+			t.Fatalf("first publication output path = %q, want %q", receipt.OutputPath, fixture.output)
+		}
 		candidatePath := fixture.candidatePath(t, attempt)
+		leaves, err := os.ReadDir(filepath.Dir(candidatePath))
+		if err != nil || len(leaves) != 2 || leaves[0].Name() != publicationStagingWriterLock || leaves[1].Name() != receipt.FileName {
+			t.Fatalf("prepared staging should contain only the candidate and writer lease: %v, %v", leaves, err)
+		}
 		candidateBytes, err := os.ReadFile(candidatePath)
 		if err != nil {
 			t.Fatalf("read prepared candidate: %v", err)
@@ -436,6 +443,34 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 		}
 		if runner.encodeCalls() != encoded {
 			t.Fatalf("preparation redelivery re-encoded: calls=%d, want %d", runner.encodeCalls(), encoded)
+		}
+
+		// Model a remount by replacing all native identities (root, staging,
+		// and file) while preserving the original configured path and the
+		// private file's size and modification time.
+		original, err := os.Stat(candidatePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldRoot := filepath.Join(t.TempDir(), "old-output")
+		if err := os.Rename(fixture.output, oldRoot); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(candidatePath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(filepath.Dir(candidatePath), publicationStagingWriterLock), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(candidatePath, candidateBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(candidatePath, original.ModTime(), original.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		remounted, err := os.Stat(candidatePath)
+		if err != nil || os.SameFile(original, remounted) {
+			t.Fatalf("test did not replace candidate's native identity: %v", err)
 		}
 
 		installJobID := fixture.startInstall(t, 1)
@@ -458,6 +493,31 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 		if _, err := os.Stat(stageDir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("staging directory after committed install = %v, want removed", err)
 		}
+	})
+}
+
+func TestFirstPublicationRejectsDifferentOutputPathPostgreSQL(t *testing.T) {
+	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+		executor := fixture.newExecutor(publication.NewCoordinator(), audioDeliveryTestCommands{}, uuid.New())
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatalf("prepare candidate: %v", err)
+		}
+		attempt := fixture.readAttempt(t)
+		if _, err := fixture.db.NewRaw(`UPDATE track_publication_attempt
+			SET prepared_candidate=jsonb_set(prepared_candidate,'{output_path}',to_jsonb(?::text)) WHERE operation_id=?`,
+			filepath.Join(fixture.output, "different"), fixture.operationID).Exec(fixture.ctx); err != nil {
+			t.Fatal(err)
+		}
+		installJobID := fixture.startInstall(t, 1)
+		err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 1)
+		if err == nil || !strings.Contains(err.Error(), "output path changed") {
+			t.Fatalf("install with different receipt root = %v; want path mismatch", err)
+		}
+		if _, err := os.Stat(fixture.candidatePath(t, attempt)); err != nil {
+			t.Fatalf("refusal changed the private candidate: %v", err)
+		}
+		fixture.assertNoCurrent(t)
 	})
 }
 
@@ -521,7 +581,7 @@ func TestPublicationPreparationRestartBeforeHandoffRebuildsUncommittedFile(t *te
 	})
 }
 
-func TestPublicationPreparedCandidateRenameBeforeCommitRecoversInstalledTargetPostgreSQL(t *testing.T) {
+func TestPublicationPreparedCandidateRenameBeforeCommitSettlesMatchingTuplePostgreSQL(t *testing.T) {
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
@@ -566,8 +626,8 @@ func TestPublicationPreparedCandidateRenameBeforeCommitRecoversInstalledTargetPo
 		if runner.encodeCalls() != encoded {
 			t.Fatalf("aborted settlement re-encoded: calls=%d, want %d", runner.encodeCalls(), encoded)
 		}
-		// Model a process that died while still owning the claim. The next boot
-		// must adopt the exact installed candidate instead of preparing again.
+		// Model a process that died while still owning the claim. On the next
+		// boot settle the exact reserved file version without rewriting it.
 		oldBoot := uuid.New()
 		result, err := fixture.db.ExecContext(fixture.ctx, `UPDATE publication_execution_claim SET state='executing',boot_uuid=? WHERE operation_id=?`,
 			oldBoot, fixture.operationID)
@@ -577,9 +637,29 @@ func TestPublicationPreparedCandidateRenameBeforeCommitRecoversInstalledTargetPo
 		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
 			t.Fatalf("restore interrupted claim rows=%d err=%v", affected, err)
 		}
+		if err := os.Remove(fixture.sourceFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.db.NewRaw(`UPDATE source_root SET status='unavailable',safe_error='source is offline'
+			WHERE id IN (SELECT source_root_id FROM publication_source_hold WHERE operation_id=?)`, fixture.operationID).Exec(fixture.ctx); err != nil {
+			t.Fatal(err)
+		}
 		installJobID = fixture.startInstall(t, 2)
 		restarted := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
-		if err := restarted.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 2); err != nil {
+		if _, err := fixture.db.NewRaw(`UPDATE track_source SET selected=false WHERE track_id=? AND media_variant_id=?`, fixture.trackID, fixture.variantID).Exec(fixture.ctx); err != nil {
+			t.Fatal(err)
+		}
+		err = restarted.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 2)
+		var canceled *river.JobCancelError
+		if !errors.As(err, &canceled) || !strings.Contains(err.Error(), "recovery authority changed") {
+			t.Fatalf("settlement ignored a changed source selection: %v", err)
+		}
+		fixture.assertNoCurrent(t)
+		if _, err := fixture.db.NewRaw(`UPDATE track_source SET selected=true WHERE track_id=? AND media_variant_id=?`, fixture.trackID, fixture.variantID).Exec(fixture.ctx); err != nil {
+			t.Fatal(err)
+		}
+		installJobID = fixture.startInstall(t, 3)
+		if err := restarted.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 3); err != nil {
 			t.Fatalf("recover rename-before-commit install: %v", err)
 		}
 		if runner.encodeCalls() != encoded {
@@ -589,11 +669,42 @@ func TestPublicationPreparedCandidateRenameBeforeCommitRecoversInstalledTargetPo
 			t.Fatalf("attempt after recovery = %+v, want consumed", remaining)
 		}
 		fixture.assertCurrent(t, attempt)
+		if _, err := os.Stat(fixture.stagingDirectory(t, attempt)); err != nil {
+			t.Fatalf("read-only recovery changed staging: %v", err)
+		}
 		recovered, err := os.ReadFile(installedPath)
 		if err != nil || !bytes.Equal(recovered, candidateBytes) {
 			t.Fatalf("recovered installed bytes = %d, %v; want %d", len(recovered), err, len(candidateBytes))
 		}
 	})
+}
+
+func TestPublicationPreparedCandidateMissingStagingStopsRetryPostgreSQL(t *testing.T) {
+	for _, missing := range []string{"tree", "directory"} {
+		t.Run(missing, func(t *testing.T) {
+			runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+				executor := fixture.newExecutor(publication.NewCoordinator(), audioDeliveryTestCommands{}, uuid.New())
+				fixture.startPreparation(t)
+				if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+					t.Fatal(err)
+				}
+				staging := fixture.stagingDirectory(t, fixture.readAttempt(t))
+				if missing == "tree" {
+					staging = filepath.Dir(staging)
+				}
+				if err := os.RemoveAll(staging); err != nil {
+					t.Fatal(err)
+				}
+				installJobID := fixture.startInstall(t, 1)
+				err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 1)
+				var canceled *river.JobCancelError
+				if !errors.As(err, &canceled) || !strings.Contains(err.Error(), "staging "+missing+" is missing") {
+					t.Fatalf("missing staging %s = %v; want terminal staging diagnostic", missing, err)
+				}
+				fixture.assertNoCurrent(t)
+			})
+		})
+	}
 }
 
 func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *testing.T) {
@@ -602,7 +713,7 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 		afterRename bool
 	}{
 		{name: "exact-byte foreign destination"},
-		{name: "exact-byte replacement after rename", afterRename: true},
+		{name: "exact-byte destination with changed mtime after rename", afterRename: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			runT11FirstPublication(t, func(fixture *t11FirstPublication) {
@@ -638,7 +749,11 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 				if err := os.WriteFile(targetPath, candidateBytes, 0o600); err != nil {
 					t.Fatalf("write foreign target: %v", err)
 				}
-				if err := os.Chtimes(targetPath, original.ModTime(), original.ModTime()); err != nil {
+				mtime := original.ModTime()
+				if test.afterRename {
+					mtime = mtime.Add(2 * time.Second)
+				}
+				if err := os.Chtimes(targetPath, mtime, mtime); err != nil {
 					t.Fatalf("stamp foreign target: %v", err)
 				}
 				before, err := os.Stat(targetPath)
@@ -669,42 +784,51 @@ func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *
 		})
 	}
 
-	t.Run("tampered candidate", func(t *testing.T) {
-		runT11FirstPublication(t, func(fixture *t11FirstPublication) {
-			runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
-			executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
-			fixture.startPreparation(t)
-			if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
-				t.Fatalf("prepare first publication candidate: %v", err)
-			}
-			encoded := runner.encodeCalls()
-			attempt := fixture.readAttempt(t)
-			candidatePath := fixture.candidatePath(t, attempt)
-			candidateBytes, err := os.ReadFile(candidatePath)
-			if err != nil {
-				t.Fatalf("read prepared candidate: %v", err)
-			}
-			tampered := append(append([]byte(nil), candidateBytes...), []byte("tamper")...)
-			if err := os.WriteFile(candidatePath, tampered, 0o600); err != nil {
-				t.Fatalf("tamper prepared candidate: %v", err)
-			}
-			installJobID := fixture.startInstall(t, 1)
-			err = executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 1)
-			if err == nil || !strings.Contains(err.Error(), "does not match the prepared file") {
-				t.Fatalf("tampered candidate install error = %v, want prepared-file mismatch", err)
-			}
-			if _, statErr := os.Stat(filepath.Join(fixture.output, filepath.FromSlash(fixture.target))); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("tampered candidate installed a target: %v", statErr)
-			}
-			fixture.assertNoCurrent(t)
-			if runner.encodeCalls() != encoded {
-				t.Fatalf("tamper rejection re-encoded: calls=%d, want %d", runner.encodeCalls(), encoded)
-			}
-			if attempt = fixture.readAttempt(t); attempt == nil || attempt.PreparedCandidate == nil {
-				t.Fatal("tamper rejection consumed the durable candidate receipt")
-			}
+	for _, field := range []string{"size", "mtime"} {
+		t.Run("changed candidate "+field, func(t *testing.T) {
+			runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+				runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
+				executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
+				fixture.startPreparation(t)
+				if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+					t.Fatalf("prepare first publication candidate: %v", err)
+				}
+				encoded := runner.encodeCalls()
+				attempt := fixture.readAttempt(t)
+				candidatePath := fixture.candidatePath(t, attempt)
+				original, err := os.Stat(candidatePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mtime := original.ModTime()
+				if field == "size" {
+					if err := os.Truncate(candidatePath, original.Size()+1); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					mtime = mtime.Add(2 * time.Second)
+				}
+				if err := os.Chtimes(candidatePath, mtime, mtime); err != nil {
+					t.Fatal(err)
+				}
+				installJobID := fixture.startInstall(t, 1)
+				err = executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, installJobID, 1)
+				if err == nil || !strings.Contains(err.Error(), "does not match the prepared file") {
+					t.Fatalf("tampered candidate install error = %v, want prepared-file mismatch", err)
+				}
+				if _, statErr := os.Stat(filepath.Join(fixture.output, filepath.FromSlash(fixture.target))); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("tampered candidate installed a target: %v", statErr)
+				}
+				fixture.assertNoCurrent(t)
+				if runner.encodeCalls() != encoded {
+					t.Fatalf("tamper rejection re-encoded: calls=%d, want %d", runner.encodeCalls(), encoded)
+				}
+				if attempt = fixture.readAttempt(t); attempt == nil || attempt.PreparedCandidate == nil {
+					t.Fatal("tamper rejection consumed the durable candidate receipt")
+				}
+			})
 		})
-	})
+	}
 }
 
 func TestPublicationPreparationCancelLeavesLeaseFencedOrphanPostgreSQL(t *testing.T) {

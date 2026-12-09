@@ -673,13 +673,12 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	if err != nil {
 		return retainedSourceRepublishPreparation{}, fmt.Errorf("recapture source-republish CURRENT: %w", err)
 	}
-	if before.FileSize != after.FileSize || before.ModifiedAt != after.ModifiedAt ||
-		!reflect.DeepEqual(before.SHA256, after.SHA256) || before.NativePath != after.NativePath {
+	if before.FileSize != after.FileSize || !before.ModifiedAt.Equal(after.ModifiedAt) || before.NativePath != after.NativePath {
 		return retainedSourceRepublishPreparation{Preview: preview}, fmt.Errorf("validate stable retained source-republish CURRENT witness: %w", persistence.ErrPublicationAdmissionConflict)
 	}
 	currentWitness := persistence.PublicationCurrentWitness{
 		Generation: current.Record.Generation, RelativePath: current.Record.RelativePath,
-		Ownership:  persistence.PublicationFileIdentity{SizeBytes: sourceRepublishInt64Pointer(before.FileSize), MTime: sourceRepublishInt64Pointer(before.ModifiedAt.UnixMicro()), SHA256: hex.EncodeToString(before.SHA256)},
+		Ownership:  cloneFileIdentity(current.Ownership.Identity),
 		AudioFacts: current.Audio.Facts, Assets: assets.Clone(), Tags: cloneDesiredPublicationTags(capture.Tags),
 		ArtworkInventory: audioUpgradeArtworkWitnesses(artwork.ArtworkInventory()),
 	}
@@ -812,10 +811,6 @@ func sameRepublishLyricsAuthority(snapshot *persistence.LibraryFirstPublicationC
 
 func sameRepublishLyricsLookup(expected persistence.PublicationRepublishLyricsLookup, metadata *persistence.PublicationAnalysedMetadata, enabled bool) bool {
 	return reflect.DeepEqual(expected, publicationRepublishLyricsLookup(metadata, enabled))
-}
-
-func sourceRepublishInt64Pointer(value int64) *int64 {
-	return &value
 }
 
 func sourceRepublishSingleTag(tags map[string][]string, key string) string {

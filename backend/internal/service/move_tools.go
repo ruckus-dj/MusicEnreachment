@@ -32,6 +32,7 @@ type MoveFileIdentity struct {
 	SourcePath      string            `json:"source_path"`
 	TargetPath      string            `json:"target_path"`
 	Size            int64             `json:"size"`
+	MTime           *int64            `json:"mtime_ns"`
 	SHA256          string            `json:"sha256"`
 }
 
@@ -147,12 +148,13 @@ func (service *MoveTools) Preflight(ctx context.Context, newRoot string, removeO
 			if err != nil {
 				return MovePreflight{}, fmt.Errorf("hash managed source executable: %w", err)
 			}
+			mtime := info.ModTime().UnixNano()
 			snapshot.Files = append(snapshot.Files, MoveFileIdentity{
 				InstallationID: installation.ID,
 				PackageKind:    kind, ReleaseIdentity: installation.ReleaseIdentity,
 				Version:      installation.Version,
 				RelativePath: relative, Executable: executable,
-				SourcePath: source, TargetPath: target, Size: info.Size(), SHA256: digest,
+				SourcePath: source, TargetPath: target, Size: info.Size(), MTime: &mtime, SHA256: digest,
 			})
 		}
 	}

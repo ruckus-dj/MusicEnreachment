@@ -1,6 +1,10 @@
 import { useId } from "react";
 import type { Locale } from "../../i18n/types";
 import {
+  libraryPositionHref,
+  libraryReleaseHref,
+} from "../library/libraryDetailRoute";
+import {
   isOperationsPipelinePool,
   operationsPipelineCopy,
   operationsPipelineOperationKindLabel,
@@ -14,6 +18,7 @@ import type {
   OperationsPipelineRun,
   OperationsPipelineRunningOperation,
   OperationsPipelineSnapshot,
+  OperationsPipelineStage,
 } from "./pipelineSnapshot";
 
 /**
@@ -143,20 +148,62 @@ function PoolRow({
   );
 }
 
+const failureLinkClass =
+  "text-[var(--accent-strong)] underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus)]";
+
+function PublicationFailureDetails({
+  releaseIds,
+  openRelease,
+  explanation,
+  nextStep,
+  truncatedNotice,
+}: {
+  releaseIds: readonly string[];
+  openRelease: (id: string) => string;
+  explanation: string;
+  nextStep: string;
+  truncatedNotice?: string;
+}) {
+  return (
+    <div className="w-full space-y-0.5 pt-1">
+      <p className="text-[var(--ink)]">{explanation}</p>
+      <p className="text-[var(--muted)]">{nextStep}</p>
+      <ul className="m-0 flex list-none flex-wrap gap-x-3 gap-y-1 p-0">
+        {releaseIds.map((releaseId) => (
+          <li key={releaseId}>
+            <a
+              className={failureLinkClass}
+              href={libraryReleaseHref(releaseId)}
+              title={releaseId}
+            >
+              {openRelease(shortIdentifier(releaseId))}
+            </a>
+          </li>
+        ))}
+      </ul>
+      {truncatedNotice && (
+        <p className="text-[var(--muted)]">{truncatedNotice}</p>
+      )}
+    </div>
+  );
+}
+
 function StageRow({
   locale,
-  name,
-  pending,
-  errors,
-  manual,
+  stage,
 }: {
   locale: Locale;
-  name: string;
-  pending: number;
-  errors: number;
-  manual: number;
+  stage: OperationsPipelineStage;
 }) {
   const copy = operationsPipelineCopy[locale];
+  const {
+    name,
+    pending,
+    errors,
+    manual,
+    artworkFailures,
+    lyricsFailureReleaseIds,
+  } = stage;
   return (
     <li className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
       <span className="min-w-[5.5rem] text-[var(--muted)]">
@@ -189,6 +236,70 @@ function StageRow({
       >
         {copy.stageManual(manual)}
       </span>
+      {name === "publication" &&
+        artworkFailures &&
+        artworkFailures.length > 0 && (
+          <PublicationFailureDetails
+            releaseIds={artworkFailures.map(({ releaseId }) => releaseId)}
+            openRelease={copy.openRelease}
+            explanation={copy.artworkUnavailable}
+            nextStep={copy.artworkNextStep}
+            truncatedNotice={
+              stage.artworkFailuresTruncated
+                ? copy.artworkFailuresTruncated
+                : undefined
+            }
+          />
+        )}
+      {name === "publication" &&
+        lyricsFailureReleaseIds &&
+        lyricsFailureReleaseIds.length > 0 && (
+          <PublicationFailureDetails
+            releaseIds={lyricsFailureReleaseIds}
+            openRelease={copy.openRelease}
+            explanation={copy.lyricsUnavailable}
+            nextStep={copy.lyricsNextStep}
+            truncatedNotice={
+              stage.lyricsFailuresTruncated
+                ? copy.lyricsFailuresTruncated
+                : undefined
+            }
+          />
+        )}
+      {name === "publication" &&
+        stage.manualFailures &&
+        stage.manualFailures.length > 0 && (
+          <div className="w-full space-y-0.5 pt-1">
+            <ul className="m-0 list-none space-y-0.5 p-0">
+              {stage.manualFailures.map(({ reason, releaseId, positionId }) => (
+                <li
+                  key={`${reason}:${positionId}`}
+                  className="flex flex-wrap gap-x-2 gap-y-0.5"
+                >
+                  <a
+                    className={failureLinkClass}
+                    href={libraryPositionHref(releaseId, positionId, {
+                      tab: "publication",
+                    })}
+                    title={positionId}
+                  >
+                    {copy.openPosition(shortIdentifier(positionId))}
+                  </a>
+                  <span className="text-[var(--muted)]">
+                    {reason === "automatic_album_manual_source_required"
+                      ? copy.manualSourceNextStep
+                      : copy.manualLyricsNextStep}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {stage.manualFailuresTruncated && (
+              <p className="text-[var(--muted)]">
+                {copy.manualFailuresTruncated}
+              </p>
+            )}
+          </div>
+        )}
     </li>
   );
 }
@@ -232,14 +343,7 @@ function RunRow({
       {run.stages.length > 0 ? (
         <ul className="m-0 grid list-none gap-0.5 p-0 text-xs">
           {run.stages.map((stage) => (
-            <StageRow
-              key={stage.name}
-              locale={locale}
-              name={stage.name}
-              pending={stage.pending}
-              errors={stage.errors}
-              manual={stage.manual}
-            />
+            <StageRow key={stage.name} locale={locale} stage={stage} />
           ))}
         </ul>
       ) : (

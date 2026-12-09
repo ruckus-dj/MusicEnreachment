@@ -667,6 +667,10 @@ func TestInstallationWorkerResumesPartiallyPublishedFFmpeg(t *testing.T) {
 	if err != nil || !os.SameFile(firstInfo, candidateInfo) {
 		t.Fatalf("first publication lacks a retained ownership witness: %v", err)
 	}
+	replaceToolFileForTest(t, first, 0)
+	if err := os.Remove(candidate); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Remove(second); err != nil {
 		t.Fatal(err)
 	}
@@ -799,12 +803,22 @@ func TestInstallationWorkerConfirmsReadyRecoveryWithoutExecutingTools(t *testing
 
 func TestInstallationWorkerDoesNotAdoptIdenticalUnknownFileOnRetry(t *testing.T) {
 	t.Parallel()
+	for _, mode := range []string{"stale tuple", "intent only", "rollback after completed link"} {
+		t.Run(mode, func(t *testing.T) {
+			testInstallationWorkerUnknownFileOnRetry(t, mode)
+		})
+	}
+}
+
+func testInstallationWorkerUnknownFileOnRetry(t *testing.T, mode string) {
+	t.Helper()
 	id, installationID := uuid.New(), uuid.New()
 	root := t.TempDir()
-	snapshot, err := json.Marshal(service.InstallInputSnapshot{
+	input := service.InstallInputSnapshot{
 		SchemaVersion: 2, ToolsRoot: root, PackageKind: tools.PackageFPCalc, SourceName: "chromaprint",
 		ReleaseIdentity: "v1.6.1", ArtifactIdentities: []service.InstallArtifactIdentity{{Name: "fpcalc.zip"}},
-	})
+	}
+	snapshot, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -823,27 +837,80 @@ func TestInstallationWorkerDoesNotAdoptIdenticalUnknownFileOnRetry(t *testing.T)
 		t.Fatal("ready write should fail after publication")
 	}
 	target := filepath.Join(root, installation.RelativePath, "fpcalc")
-	content, err := os.ReadFile(target)
-	if err != nil {
-		t.Fatal(err)
+	delta := -time.Hour
+	if mode != "stale tuple" {
+		delta = 0
+		staging := filepath.Join(root, ".staging", id.String())
+		publication, err := jobs.LoadInstallPublicationForTest(staging, operation, installation, input, root, "linux")
+		if err != nil || publication == nil || !publication.Files[0].Linked {
+			t.Fatalf("completed publication missing: %v", err)
+		}
+		if mode == "intent only" {
+			publication.Files[0].Linked = false
+		} else {
+			publication.Mode = "rollback"
+		}
+		if err := jobs.SaveInstallPublicationForTest(staging, publication); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.Remove(target); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(target, content, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	content := replaceToolFileForTest(t, target, delta)
 	repository.readyError = nil
-	if err := worker.Work(context.Background(), job); err != nil {
-		t.Fatal(err)
-	}
-	if operation.State != "failed" || installation.State != "failed" {
-		t.Fatalf("unknown target was not rejected: operation=%s installation=%s", operation.State, installation.State)
+	if mode == "stale tuple" {
+		if err := worker.Work(context.Background(), job); err != nil {
+			t.Fatal(err)
+		}
+		if operation.State != "failed" || installation.State != "failed" {
+			t.Fatalf("unknown target was not rejected: operation=%s installation=%s", operation.State, installation.State)
+		}
+	} else {
+		before, err := os.Lstat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := worker.Work(context.Background(), job); err == nil || !strings.Contains(err.Error(), "move the file aside") {
+				t.Fatalf("expected actionable recovery conflict, got %v", err)
+			}
+		}
+		if after, err := os.Lstat(target); err != nil || !os.SameFile(before, after) {
+			t.Fatalf("ambiguous target removed or replaced: %v", err)
+		}
 	}
 	got, err := os.ReadFile(target)
 	if err != nil || !bytes.Equal(got, content) {
 		t.Fatalf("unknown target changed: %q %v", got, err)
 	}
+}
+
+// Model a remount by changing the native file ID while explicitly preserving
+// (or changing) the observed mtime of an otherwise equivalent file.
+func replaceToolFileForTest(t *testing.T, path string, mtimeDelta time.Duration) []byte {
+	t.Helper()
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := path + ".replacement"
+	if err := os.WriteFile(temp, content, before.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	mtime := before.ModTime().Add(mtimeDelta)
+	if err := os.Chtimes(temp, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(temp, path); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Lstat(path)
+	if err != nil || os.SameFile(before, after) || before.Size() != after.Size() || !after.ModTime().Equal(mtime) {
+		t.Fatalf("expected replacement with different native ID and mtime %s: %v, %v", mtime, after, err)
+	}
+	return content
 }
 
 func TestInstallationWorkerResumesConfirmedBackupBeforeLink(t *testing.T) {

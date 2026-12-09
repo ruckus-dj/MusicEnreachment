@@ -1,4 +1,11 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { pushHashState } from "../../app/hashLocation";
 import {
@@ -77,9 +84,11 @@ it("ignores an abandon preview requested on a previous Operations page", async (
   const preview = new Promise<OperationsAbandonPreview>((done) => {
     resolve = done;
   });
-  renderOperations(() => preview);
+  const readPreview = vi.fn(() => preview);
+  renderOperations(readPreview);
 
   await abandon();
+  await waitFor(() => expect(readPreview).toHaveBeenCalledTimes(1));
   act(() => pushHashState("#/operations?status=failed"));
   await act(async () => {
     resolve({
@@ -88,6 +97,29 @@ it("ignores an abandon preview requested on a previous Operations page", async (
     });
   });
 
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("cancels a menu action that has not dispatched when the Operations page changes", async () => {
+  const readPreview = vi.fn().mockResolvedValue({
+    positions: [],
+    confirm: vi.fn(),
+  });
+  renderOperations(readPreview);
+
+  fireEvent.click(screen.getByRole("button", { name: "Actions: Track" }));
+  const menuItem = await screen.findByRole("menuitem", { name: "Abandon…" });
+  act(() => {
+    fireEvent.click(menuItem);
+    pushHashState("#/operations?status=failed");
+  });
+  await act(async () => {
+    await new Promise<void>((done) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => done()));
+    });
+  });
+
+  expect(readPreview).not.toHaveBeenCalled();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 

@@ -413,8 +413,8 @@ func TestScanPipelineWaitsForMatchingFollowupAndScheduledPublication(t *testing.
 		t.Fatal(err)
 	}
 	exec(`INSERT INTO scan_pipeline_album(apply_operation_id,job_id) VALUES(?,?)`, fallback, jobID)
-	if got := status(); got.FinishedAt != nil || got.Matching.ManualRequired != 1 || got.Publication.Pending != 1 {
-		t.Fatalf("manual review is visible, but deferred automatic publication keeps the run open: %+v", got)
+	if got := status(); got.FinishedAt != nil || got.Matching.ManualRequired != 1 || got.Publication.Pending != 0 {
+		t.Fatalf("deferred automatic publication keeps the run open even without an attributable position: %+v", got)
 	}
 
 	release, track, position, artist := uuid.New(), uuid.New(), uuid.New(), uuid.New()

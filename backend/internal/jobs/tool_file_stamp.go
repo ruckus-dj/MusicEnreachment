@@ -1,0 +1,67 @@
+package jobs
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+)
+
+// toolFileStamp describes an observation at an expected path, not a file ID.
+// The path is bound by the journal's operation and per-file record. Only file
+// entries are stamped; changes to their parent directories are not freshness.
+type toolFileStamp struct {
+	Size  int64       `json:"size"`
+	MTime int64       `json:"mtime_ns"`
+	Type  os.FileMode `json:"type"`
+}
+
+func observeToolFile(info os.FileInfo) toolFileStamp {
+	return toolFileStamp{Size: info.Size(), MTime: info.ModTime().UnixNano(), Type: info.Mode().Type()}
+}
+
+func (stamp *toolFileStamp) matches(info os.FileInfo) bool {
+	return stamp != nil && info != nil && *stamp == observeToolFile(info)
+}
+
+func ambiguousToolTarget(path string) error {
+	return fmt.Errorf("tool recovery cannot establish ownership of %q; inspect and move the file aside, then retry", path)
+}
+
+func inspectToolFile(root, path string, allowSymlink bool) (os.FileInfo, error) {
+	if err := tools.HasSymlinkAncestors(root, filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() && (!allowSymlink || info.Mode()&os.ModeSymlink == 0) {
+		return nil, fmt.Errorf("unsupported tool file type at %s", path)
+	}
+	return info, nil
+}
+
+func stageToolConflict(staging, target, backup string, targetInfo os.FileInfo, original *toolFileStamp, alreadyStaged bool) error {
+	backupInfo, err := inspectToolFile(staging, backup, true)
+	if err == nil {
+		if !original.matches(backupInfo) || targetInfo != nil {
+			return fmt.Errorf("confirmed tool conflict or its backup changed")
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	if alreadyStaged {
+		return fmt.Errorf("confirmed tool backup %q is missing; recover the backup before retrying", backup)
+	}
+	if !original.matches(targetInfo) {
+		return fmt.Errorf("confirmed tool conflict changed")
+	}
+	if err := os.MkdirAll(filepath.Dir(backup), 0o700); err != nil {
+		return err
+	}
+	return os.Rename(target, backup)
+}

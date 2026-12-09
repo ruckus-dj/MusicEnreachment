@@ -10,30 +10,18 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
-// ErrPublicationAlbumCoverChanged lets the album delivery retry under the
-// current selection without silently dropping the remaining positions.
-var ErrPublicationAlbumCoverChanged = errors.New("automatic album cover selection changed")
-
 type preparedAutomaticAlbum struct {
-	request     persistence.PublicationAutoAlbumRequest
-	editionMBID uuid.UUID
-	cover       persistence.EffectiveReleaseCoverSummary
-	position    *persistence.AutomaticAlbumPositionAdmission
+	request  persistence.PublicationAutoAlbumRequest
+	cover    persistence.EffectiveReleaseCoverSummary
+	position *persistence.AutomaticAlbumPositionAdmission
 }
 
-// ErrAutomaticAlbumPrerequisitesPending means the planning delivery finished
-// and the grant now belongs to its exact prerequisite and position deliveries.
+// ErrAutomaticAlbumPrerequisitesPending means exact child deliveries own the grant.
 var ErrAutomaticAlbumPrerequisitesPending = errors.New("automatic album position prerequisites scheduled")
-
-type automaticAlbumPrerequisiteRepository interface {
-	BeginAutomaticAlbumPrerequisites(context.Context, persistence.PublicationAutoAlbumRequest, []persistence.AutomaticAlbumPositionInput, persistence.RiverInserter) error
-	MarkAutomaticAlbumCoverReady(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, persistence.RiverInserter) error
-}
 
 type automaticAlbumReadyPositionRepository interface {
 	ReadPublicationAutoAlbumDelivery(context.Context, uuid.UUID, uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error)
 	ReadAutomaticAlbumReadyPosition(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution) (*persistence.AutomaticAlbumReadyPosition, error)
-	RearmAutomaticAlbumCover(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution, uuid.UUID, persistence.RiverInserter) error
 }
 
 func sameAlbumCoverSelection(left, right persistence.EffectiveReleaseCoverSummary) bool {
@@ -47,12 +35,17 @@ func sameAlbumCoverSelection(left, right persistence.EffectiveReleaseCoverSummar
 }
 
 func firstPublicationAutomaticChoice(snapshot *persistence.LibraryFirstPublicationContext, format publication.AudioPublicationFormat, album *persistence.PublicationAutoAlbumRequest, positionID uuid.UUID) (FirstPublicationSourceChoice, error) {
+	choice, _, err := firstPublicationAutomaticChoiceWithReason(snapshot, format, album, positionID)
+	return choice, err
+}
+
+func firstPublicationAutomaticChoiceWithReason(snapshot *persistence.LibraryFirstPublicationContext, format publication.AudioPublicationFormat, album *persistence.PublicationAutoAlbumRequest, positionID uuid.UUID) (FirstPublicationSourceChoice, string, error) {
 	if album == nil || snapshot == nil {
-		return automaticFirstSourceChoice(snapshot, format)
+		return automaticFirstSourceChoiceWithReason(snapshot, format)
 	}
 	allowed := album.PositionWorkIDs(positionID)
 	if len(allowed) == 0 {
-		return FirstPublicationSourceChoice{}, persistence.ErrPublicationAdmissionConflict
+		return FirstPublicationSourceChoice{}, "", persistence.ErrPublicationAdmissionConflict
 	}
 	filtered := *snapshot
 	filtered.Sources = make([]persistence.FirstPublicationSource, 0, len(snapshot.Sources))
@@ -74,31 +67,36 @@ func firstPublicationAutomaticChoice(snapshot *persistence.LibraryFirstPublicati
 		}
 		filtered.Sources = append(filtered.Sources, source)
 	}
-	return automaticFirstSourceChoice(&filtered, format)
+	return automaticFirstSourceChoiceWithReason(&filtered, format)
 }
 
 func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, request persistence.PublicationAutoAlbumRequest) error {
-	// A complete matching layout can still contain a position requiring a
-	// manual stream/quality choice. Establish automatic source availability
-	// for the whole edition before any per-position admission can enqueue.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if service == nil || service.repository == nil {
-		return nil
+	repository, canRead := service.repository.(firstPublicationContextReader)
+	current, canDispatch := service.repository.(automaticAlbumCurrentRepository)
+	planning, canPlan := service.settings.(firstPublicationFormatSettings)
+	if !canRead || !canDispatch || !canPlan {
+		return errors.New("current automatic album dispatcher is unavailable")
 	}
-	repository, ok := service.repository.(firstPublicationContextReader)
-	settings, canPlan := service.settings.(firstPublicationFormatSettings)
-	if !ok || !canPlan {
-		return nil
+	runtime, err := planning.ReadPublicationPlanningSettings(ctx)
+	if err != nil {
+		return err
 	}
-	runtime, err := settings.ReadPublicationPlanningSettings(ctx)
+	consumed, err := current.ReadAutomaticAlbumConsumedPositions(ctx, request.ApplyOperationID, request.Delivery)
 	if err != nil {
 		return err
 	}
 	var coverContext *persistence.LibraryFirstPublicationContext
-	inputs := make([]persistence.AutomaticAlbumPositionInput, 0, len(request.Scope))
+	positions := make([]uuid.UUID, 0, len(request.Scope))
+	var lookups []persistence.AutomaticAlbumFirstLyricsArgs
+	// Classify every remaining position before launching any work, including
+	// the release-wide cover producer. An unknown lyric is not an absence.
 	for _, position := range request.Scope {
+		if slices.Contains(consumed, position.PositionID) {
+			continue
+		}
 		snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, request.ReleaseID, position.PositionID)
 		if errors.Is(err, persistence.ErrPublicationPositionNotFound) {
 			return nil
@@ -109,60 +107,84 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 		if snapshot == nil || snapshot.Library == nil || snapshot.Library.ActiveEpoch != request.OutputEpoch {
 			return nil
 		}
-		if snapshot.Library.Current == nil {
-			choice, err := firstPublicationAutomaticChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), &request, position.PositionID)
-			if err != nil {
-				return nil
-			}
-			// The release-level artwork authority is shared, so any eligible
-			// position can prepare it. An active attempt on the first position
-			// must not hide a later eligible one.
-			if firstPublicationCoverPreparationEligible(snapshot) {
-				if coverContext == nil {
-					coverContext = snapshot
-				}
-				source := firstPublicationSourceForChoice(snapshot, choice)
-				if source == nil {
-					return persistence.ErrPublicationAdmissionConflict
-				}
-				if len(inputs) == 0 {
-					if verifier, ok := service.repository.(interface {
-						VerifyAutomaticAlbumPrerequisites(context.Context, persistence.PublicationAutoAlbumRequest, uuid.UUID, persistence.PublicationSourceSelection) error
-					}); ok {
-						if err := verifier.VerifyAutomaticAlbumPrerequisites(ctx, request, position.PositionID, source.Selection); err != nil {
-							if errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-								return nil
-							}
-							return err
-						}
+		if snapshot.Library.Current != nil {
+			continue
+		}
+		if snapshot.Library.ActiveAttempt != nil {
+			return ErrAutomaticAlbumCurrentPositionBusy
+		}
+		choice, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), &request, position.PositionID)
+		if err != nil {
+			return automaticAlbumDecisionAt(request, position.PositionID, err)
+		}
+		source := firstPublicationSourceForChoice(snapshot, choice)
+		if coverContext == nil {
+			if verifier, ok := service.repository.(interface {
+				VerifyAutomaticAlbumPrerequisites(context.Context, persistence.PublicationAutoAlbumRequest, uuid.UUID, persistence.PublicationSourceSelection) error
+			}); ok {
+				if err := verifier.VerifyAutomaticAlbumPrerequisites(ctx, request, position.PositionID, source.Selection); err != nil {
+					if errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+						return nil
 					}
-				}
-				capture, err := automaticAlbumLyricsCapture(snapshot, source, runtime.LRCLIBEnabled)
-				if err != nil {
 					return err
 				}
-				inputs = append(inputs, capture)
 			}
+			coverContext = snapshot
+		}
+		_, key, ready, err := service.resolveAutomaticAlbumCurrentLyrics(ctx, snapshot, source, runtime.LRCLIBEnabled)
+		if err != nil {
+			return automaticAlbumDecisionAt(request, position.PositionID, err)
+		}
+		if ready {
+			positions = append(positions, position.PositionID)
+		} else if key != "" {
+			lookups = append(lookups, persistence.AutomaticAlbumFirstLyricsArgs{
+				ApplyOperationID: request.ApplyOperationID, Delivery: request.Delivery, PositionID: position.PositionID, LookupKey: key,
+			})
+		} else {
+			return errors.New("current automatic album lyrics decision is unavailable")
 		}
 	}
 	if coverContext == nil {
 		return nil
 	}
-	prerequisites, ok := service.repository.(automaticAlbumPrerequisiteRepository)
-	if !ok {
-		return errors.New("automatic album prerequisites repository is unavailable")
+	lyrics, canEnqueueLyrics := service.repository.(firstLyricsRequestRepository)
+	if len(lookups) > 0 && !canEnqueueLyrics {
+		return errors.New("current automatic album lyrics dispatcher is unavailable")
 	}
-	// Commit the lyrics deliveries before checking the cover. The provider
-	// workers can run independently; neither waits in the other's queue.
-	if err := prerequisites.BeginAutomaticAlbumPrerequisites(ctx, request, inputs, service.river); err != nil {
+	coverReady, err := current.ReadAutomaticAlbumCurrentCover(ctx, coverContext)
+	if err != nil {
 		return err
 	}
-	edition := coverContext.ArtworkEditionMBID
-	if err := service.prepareAutomaticAlbumCover(ctx, request.ReleaseID, edition); err != nil {
-		return err
+	if !coverReady {
+		cover, ok := service.repository.(automaticFirstCoverRepository)
+		if !ok {
+			return errors.New("current automatic album cover dispatcher is unavailable")
+		}
+		requested, err := cover.EnqueueAutomaticAlbumFirstCover(ctx, request, coverContext.Library.PositionID, coverContext.ArtworkEditionMBID, service.river)
+		if err != nil {
+			return err
+		}
+		if !requested {
+			return ErrAutomaticAlbumCurrentSourcePending
+		}
 	}
-	if err := prerequisites.MarkAutomaticAlbumCoverReady(ctx, request.ApplyOperationID, request.Delivery, edition, service.river); err != nil {
-		return err
+	if len(lookups) > 0 {
+		requested, err := lyrics.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, currentFirstLyricsLookupKey(request), service.river)
+		if err != nil {
+			return err
+		}
+		if !requested {
+			return ErrAutomaticAlbumCurrentSourcePending
+		}
+	} else if coverReady {
+		dispatched, err := current.DispatchCurrentAutomaticAlbum(ctx, request, positions, service.river)
+		if err != nil {
+			return err
+		}
+		if !dispatched {
+			return ErrAutomaticAlbumCurrentSourcePending
+		}
 	}
 	return ErrAutomaticAlbumPrerequisitesPending
 }
@@ -177,22 +199,11 @@ func firstPublicationSourceForChoice(snapshot *persistence.LibraryFirstPublicati
 	return nil
 }
 
-func (service *LibraryPublications) prepareAutomaticAlbumCover(ctx context.Context, releaseID, edition uuid.UUID) error {
-	if service.artwork != nil {
-		return service.artwork.PrepareForAutomaticAlbum(ctx, releaseID, edition)
-	}
-	if edition != uuid.Nil {
-		return errors.New("automatic album artwork preparation is unavailable")
-	}
-	return nil
-}
-
-// AdmitAutomaticAlbumPosition consumes exactly one position whose cover and
-// lyrics are both ready. The admission transaction re-proves those inputs.
+// AdmitAutomaticAlbumPosition consumes exactly one position whose live cover
+// and lyrics are ready. The admission transaction re-proves those inputs.
 func (service *LibraryPublications) AdmitAutomaticAlbumPosition(ctx context.Context, args persistence.AutomaticAlbumPositionArgs, execution persistence.AutomaticAlbumJobExecution) error {
 	positions, ok := service.repository.(automaticAlbumReadyPositionRepository)
-	repository, canRead := service.repository.(firstPublicationContextReader)
-	if !ok || !canRead {
+	if !ok {
 		return errors.New("automatic album position repository is unavailable")
 	}
 	ready, err := positions.ReadAutomaticAlbumReadyPosition(ctx, args, execution)
@@ -203,58 +214,23 @@ func (service *LibraryPublications) AdmitAutomaticAlbumPosition(ctx context.Cont
 	if err != nil || request == nil {
 		return err
 	}
-	snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, request.ReleaseID, args.PositionID)
-	if err != nil {
-		return err
-	}
-	if !firstPublicationCoverPreparationEligible(snapshot) || snapshot.Library.ActiveEpoch != request.OutputEpoch {
-		return nil
-	}
-	planning, ok := service.settings.(firstPublicationFormatSettings)
-	if !ok {
-		return errors.New("publication planning settings are unavailable")
-	}
-	runtime, err := planning.ReadPublicationPlanningSettings(ctx)
-	if err != nil {
-		return err
-	}
-	choice, err := firstPublicationAutomaticChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), request, args.PositionID)
-	if err != nil {
-		return err
-	}
-	source := firstPublicationSourceForChoice(snapshot, choice)
-	if source == nil {
-		return persistence.ErrPublicationAdmissionConflict
-	}
-	capture, err := automaticAlbumLyricsCapture(snapshot, source, runtime.LRCLIBEnabled)
-	if err != nil {
-		return err
-	}
-	if capture.Fingerprint != ready.Input.Fingerprint {
-		return persistence.ErrPublicationAdmissionConflict
-	}
-	edition := snapshot.ArtworkEditionMBID
-	if err := service.prepareAutomaticAlbumCover(ctx, request.ReleaseID, edition); err != nil {
-		var required *PublicationAlbumArtworkRequiredError
-		if errors.As(err, &required) && required.ReleaseMBID == edition.String() {
-			return positions.RearmAutomaticAlbumCover(ctx, args, execution, edition, service.river)
-		}
-		return err
-	}
-	fresh, err := repository.ReadLibraryFirstPublicationContext(ctx, request.ReleaseID, args.PositionID)
-	if err != nil {
-		return err
-	}
-	if !firstPublicationCoverPreparationEligible(fresh) || fresh.Library.ActiveEpoch != request.OutputEpoch {
-		return nil
-	}
-	if fresh.ArtworkEditionMBID != edition {
-		return persistence.ErrPublicationAlbumEditionChanged
-	}
 	prepared := preparedAutomaticAlbum{
-		request: *request, editionMBID: edition, cover: fresh.EffectiveCover,
-		position: &persistence.AutomaticAlbumPositionAdmission{Execution: execution, Fingerprint: ready.Input.Fingerprint, Lyrics: ready.Lyrics},
+		request:  *request,
+		position: &persistence.AutomaticAlbumPositionAdmission{Execution: execution, CurrentData: true},
 	}
 	_, err = service.admitFirstWithReceipt(ctx, request.ReleaseID, args.PositionID, "", request.OutputEpoch, nil, nil, &prepared)
+	// Only the dispatcher can settle a manual outcome, after re-proving the
+	// exact position and reason under the admission locks.
+	if errors.Is(err, errAutomaticAlbumCurrentPrerequisites) || errors.Is(err, persistence.ErrAutomaticAlbumCurrentCoverNotReady) ||
+		automaticAlbumManualReason(err) != "" {
+		current, ok := service.repository.(automaticAlbumCurrentRepository)
+		if !ok {
+			return errors.New("current automatic album position repository is unavailable")
+		}
+		return current.RedispatchCurrentAutomaticAlbumPosition(ctx, args, execution, service.river)
+	}
+	if errors.Is(err, persistence.ErrAutomaticAlbumCurrentSourceChanged) {
+		return ErrAutomaticAlbumCurrentInputsChanged
+	}
 	return err
 }

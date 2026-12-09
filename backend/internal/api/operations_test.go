@@ -115,6 +115,106 @@ type activeSourceScanAPIRepository struct {
 	scan persistence.Operation
 }
 
+type currentOperationsAPIRepository struct {
+	*transitionOperationsRepository
+	rows []persistence.CurrentOperationRow
+}
+
+func (repository *currentOperationsAPIRepository) ListCurrentOperations(context.Context, persistence.CurrentOperationsFilter) ([]persistence.CurrentOperationRow, int, error) {
+	return repository.rows, len(repository.rows), nil
+}
+
+func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testing.T) {
+	t.Parallel()
+	retrying := persistence.Operation{ID: uuid.New(), Kind: "publish_track_v1", State: "running", Stage: "preparing"}
+	active := retrying
+	active.ID = uuid.New()
+	scheduledAt := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC)
+	repository := &currentOperationsAPIRepository{
+		transitionOperationsRepository: &transitionOperationsRepository{
+			rows: map[uuid.UUID]*persistence.Operation{retrying.ID: &retrying, active.ID: &active},
+		},
+		rows: []persistence.CurrentOperationRow{
+			{Operation: retrying, DisplayState: "waiting_retry", RetryScheduledAt: &scheduledAt},
+			{Operation: active, DisplayState: "running"},
+		},
+	}
+	router := chi.NewRouter()
+	api.RegisterAll(api.New(router), api.Dependencies{Operations: service.NewOperations(repository)})
+
+	response := transitionRequest(t, router, http.MethodGet, "/operations/current?status=all", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("current list status=%d body=%s", response.Code, response.Body.String())
+	}
+	var page struct {
+		Operations []map[string]any `json:"operations"`
+		Total      int              `json:"total"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || page.Total != 2 || len(page.Operations) != 2 {
+		t.Fatalf("decode current list: page=%+v err=%v", page, err)
+	}
+	for _, row := range page.Operations {
+		if row["state"] != "running" || row["stage"] != "preparing" {
+			t.Fatalf("unexpected durable state/stage: %v", row)
+		}
+	}
+	if page.Operations[0]["display_state"] != "waiting_retry" || page.Operations[1]["display_state"] != "running" {
+		t.Fatalf("unexpected display states: %v", page.Operations)
+	}
+	if got := page.Operations[0]["retry_scheduled_at"]; got != scheduledAt.Format(time.RFC3339) {
+		t.Fatalf("retry_scheduled_at = %v, want %s", got, scheduledAt)
+	}
+	if value, present := page.Operations[1]["retry_scheduled_at"]; present {
+		t.Fatalf("active row carries unexpected retry_scheduled_at = %v", value)
+	}
+	detail := decodeOperationBody(t, transitionRequest(t, router, http.MethodGet, "/operations/"+retrying.ID.String(), ""))
+	if value, present := detail["retry_scheduled_at"]; present {
+		t.Fatalf("ordinary operation snapshot carries unexpected retry_scheduled_at = %v", value)
+	}
+	if _, present := detail["display_state"]; present {
+		t.Fatal("ordinary operation snapshot unexpectedly includes current-list display state")
+	}
+}
+
+func TestCurrentOperationsExposeReconciliationDependencyWithoutRetryAuthorization(t *testing.T) {
+	t.Parallel()
+	parked := persistence.Operation{ID: uuid.New(), Kind: "publication_reconcile_v1", State: "failed", Stage: "waiting"}
+	blocker := uuid.New()
+	scheduledAt := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC)
+	repository := &currentOperationsAPIRepository{
+		transitionOperationsRepository: &transitionOperationsRepository{rows: map[uuid.UUID]*persistence.Operation{parked.ID: &parked}},
+		rows: []persistence.CurrentOperationRow{{
+			Operation: parked,
+			ReconciliationDependency: &persistence.PublicationReconciliationDependency{
+				Kind: "blocking_publication", OperationID: blocker, State: "running", DisplayState: "waiting_retry", Stage: "preparing",
+				RetryScheduledAt: &scheduledAt,
+			},
+		}},
+	}
+	router := chi.NewRouter()
+	api.RegisterAll(api.New(router), api.Dependencies{Operations: service.NewOperations(repository)})
+	body := decodeOperationBody(t, transitionRequest(t, router, http.MethodGet, "/operations/current?status=failed", ""))
+	rows, ok := body["operations"].([]any)
+	if !ok || len(rows) != 1 {
+		t.Fatalf("unexpected current list: %v", body)
+	}
+	row, ok := rows[0].(map[string]any)
+	if !ok || row["state"] != "failed" || row["stage"] != "waiting" {
+		t.Fatalf("unexpected parked row: %v", rows[0])
+	}
+	dependency, ok := row["reconciliation_dependency"].(map[string]any)
+	if !ok || len(dependency) != 6 || dependency["kind"] != "blocking_publication" ||
+		dependency["operation_id"] != blocker.String() || dependency["state"] != "running" ||
+		dependency["display_state"] != "waiting_retry" ||
+		dependency["stage"] != "preparing" || dependency["retry_scheduled_at"] != scheduledAt.Format(time.RFC3339) {
+		t.Fatalf("unexpected dependency: %v", row["reconciliation_dependency"])
+	}
+	detail := decodeOperationBody(t, transitionRequest(t, router, http.MethodGet, "/operations/"+parked.ID.String(), ""))
+	if _, present := detail["reconciliation_dependency"]; present {
+		t.Fatal("ordinary operation snapshot unexpectedly includes current-list dependency")
+	}
+}
+
 func (repository *activeSourceScanAPIRepository) ListActiveSourceScanOperations(context.Context) ([]persistence.Operation, error) {
 	return []persistence.Operation{repository.scan}, nil
 }

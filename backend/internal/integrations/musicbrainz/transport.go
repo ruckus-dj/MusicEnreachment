@@ -27,6 +27,26 @@ const ResponseBodyLimit = 8 << 20
 
 type requestCollectorKey struct{}
 type preWireCheckKey struct{}
+type durableLookupRetryKey struct{}
+
+// WithDurableLookupRetries makes River the sole retry owner for an exact
+// lookup. Otherwise the SDK can repeat HTTP 429/5xx in a single delivery.
+func WithDurableLookupRetries(ctx context.Context) context.Context {
+	return context.WithValue(ctx, durableLookupRetryKey{}, true)
+}
+
+func durableLookupRetries(ctx context.Context) bool {
+	durable, _ := ctx.Value(durableLookupRetryKey{}).(bool)
+	return durable
+}
+
+var errDurableLookupTransport = errors.New("musicbrainz lookup transport failed")
+
+// LookupCooldownError means the public gate deferred an exact lookup before
+// dispatch. A durable worker can schedule the same attempt after Remaining.
+type LookupCooldownError struct{ Remaining time.Duration }
+
+func (*LookupCooldownError) Error() string { return "MusicBrainz is in a server-directed cooldown." }
 
 // WithPreWireCheck installs an optional request-specific check. It runs after
 // all MusicBrainz permits and throttles, immediately before the HTTP transport.
@@ -42,7 +62,8 @@ type responseCollector struct {
 	mu           sync.Mutex
 	responses    [][]byte
 	contentTypes []string
-	unavailable  bool
+	unavailable  *availabilityError
+	dispatched   bool
 	preWireError error
 	wireStarted  time.Time
 	wireDuration time.Duration
@@ -51,9 +72,14 @@ type responseCollector struct {
 type preWireTransport struct{ base http.RoundTripper }
 
 func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if check, ok := req.Context().Value(preWireCheckKey{}).(func(context.Context) error); ok && check != nil {
-		if err := check(req.Context()); err != nil {
-			if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok {
+	ctx := req.Context()
+	if err := ctx.Err(); err != nil {
+		closeRequestBody(req)
+		return nil, err
+	}
+	if check, ok := ctx.Value(preWireCheckKey{}).(func(context.Context) error); ok && check != nil {
+		if err := check(ctx); err != nil {
+			if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
 				collector.mu.Lock()
 				collector.preWireError = err
 				collector.mu.Unlock()
@@ -61,31 +87,66 @@ func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			closeRequestBody(req)
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			closeRequestBody(req)
+			return nil, err
+		}
 	}
-	if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok && collector.directLookup {
+	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
 		collector.mu.Lock()
-		collector.wireStarted = time.Now()
+		collector.dispatched = true
+		if collector.directLookup {
+			collector.wireStarted = time.Now()
+		}
 		collector.mu.Unlock()
 	}
 	return t.base.RoundTrip(req)
 }
 
-func (c *responseCollector) observeAvailability(status int, err error) {
+func isRequestTimeout(ctx context.Context, err error) bool {
 	var networkError net.Error
-	unavailable := status == http.StatusTooManyRequests || status == http.StatusInternalServerError || status == http.StatusBadGateway ||
-		status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout ||
-		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
-		errors.As(err, &networkError) && networkError.Timeout()
-	c.mu.Lock()
-	c.unavailable = unavailable
-	c.mu.Unlock()
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return true
+	}
+	// The transport may return the context cause itself rather than a net.Error,
+	// or report cancellation while unwinding a timed-out request.
+	return errors.Is(context.Cause(ctx), errMusicBrainzRequestDeadline) &&
+		(errors.Is(err, errMusicBrainzRequestDeadline) || errors.Is(err, context.Canceled))
 }
 
-func (c *responseCollector) wasUnavailable() bool {
+func isTransientHTTPStatus(status int) bool {
+	switch status {
+	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *responseCollector) observeAvailability(ctx context.Context, status int, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.unavailable
+	if !c.dispatched {
+		return // Waiting for admission is not a provider outage.
+	}
+	switch {
+	case status == http.StatusTooManyRequests:
+		c.unavailable = &availabilityError{reason: "MusicBrainz rate limited the request (HTTP 429)."}
+	case isTransientHTTPStatus(status):
+		c.unavailable = &availabilityError{reason: fmt.Sprintf("MusicBrainz returned a server error (HTTP %d).", status)}
+	case status != 0 && status != http.StatusOK:
+		// In particular, do not retry an authoritative error or redirect
+		// just because reading its response body timed out.
+		c.unavailable = nil
+	case isRequestTimeout(ctx, err):
+		c.unavailable = &availabilityError{reason: "The MusicBrainz request timed out."}
+	case errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH):
+		c.unavailable = &availabilityError{reason: "Could not connect to MusicBrainz reliably."}
+	default:
+		c.unavailable = nil
+	}
 }
 
 func (c *responseCollector) add(body []byte, contentType string) {
@@ -197,6 +258,18 @@ func NewPublicRateGateWithWaiter(waiter RequestWaiter, now func() time.Time) *Pu
 	return &PublicRateGate{waiter: waiter, now: now, interval: gateInterval(waiter), bodyPool: providerpool.New(1, 0)}
 }
 
+func (g *PublicRateGate) durableLookupCooldown(ctx context.Context) error {
+	if !durableLookupRetries(ctx) {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if delay := g.cooldownUntil.Sub(g.now()); delay > 0 {
+		return &LookupCooldownError{Remaining: delay}
+	}
+	return nil
+}
+
 func (g *PublicRateGate) wait(ctx context.Context) error {
 	if g == nil {
 		return nil
@@ -221,6 +294,10 @@ func (g *PublicRateGate) wait(ctx context.Context) error {
 		g.mu.Lock()
 		now := g.now()
 		delay := g.cooldownUntil.Sub(now)
+		if delay > 0 && durableLookupRetries(ctx) {
+			g.mu.Unlock()
+			return &LookupCooldownError{Remaining: delay}
+		}
 		// Space admission from the previous dispatch's completion as well as
 		// from the protocol cooldown. This is a time floor only: it does not
 		// consume an extra token, so the waiter budget is not double charged.
@@ -268,6 +345,9 @@ func (g *PublicRateGate) dispatchRoundTrip(ctx context.Context, fn func() (*http
 		return fn()
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := g.durableLookupCooldown(ctx); err != nil {
 		return nil, err
 	}
 	g.mu.Lock()
@@ -361,7 +441,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			preWireError := collector.preWireError
 			collector.mu.Unlock()
 			if preWireError == nil {
-				collector.observeAvailability(status, roundTripErr)
+				collector.observeAvailability(req.Context(), status, roundTripErr)
 			}
 		}
 		if roundTripErr != nil {
@@ -381,13 +461,43 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	} else {
 		resp, err = roundTrip()
 	}
+	collector, _ := req.Context().Value(requestCollectorKey{}).(*responseCollector)
+	durable := collector != nil && collector.directLookup && durableLookupRetries(req.Context())
 	if err != nil {
 		if !dispatched {
 			closeRequestBody(req)
 		}
+		if durable {
+			if public && t.gate != nil && !dispatched {
+				// A cooldown may have started while this lookup waited for
+				// the dispatch permit. Prefer deferral over a queue timeout.
+				if cooldown := t.gate.durableLookupCooldown(req.Context()); cooldown != nil {
+					err = cooldown
+				}
+			}
+			var cooldown *LookupCooldownError
+			if errors.As(err, &cooldown) {
+				collector.mu.Lock()
+				collector.preWireError = cooldown
+				collector.mu.Unlock()
+			}
+			// The collector retains safe availability and pre-wire outcomes.
+			// Do not give the SDK raw network errors to log.
+			return nil, errDurableLookupTransport
+		}
 		return nil, err
 	}
-	if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok && resp.Body != nil {
+	if collector != nil && resp.Body != nil {
+		if durable &&
+			(resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599)) {
+			// Keep all 5xx responses out of the SDK's status retry loop,
+			// but only let the durable worker retry known transient statuses.
+			_ = resp.Body.Close()
+			if isTransientHTTPStatus(resp.StatusCode) {
+				return nil, ErrTemporarilyUnavailable
+			}
+			return nil, errDurableLookupTransport
+		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, ResponseBodyLimit+1))
 		if collector.directLookup {
 			collector.mu.Lock()
@@ -399,7 +509,10 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		closeErr := resp.Body.Close()
 		if readErr != nil {
-			collector.observeAvailability(resp.StatusCode, readErr)
+			collector.observeAvailability(req.Context(), resp.StatusCode, readErr)
+			if durable {
+				return nil, errDurableLookupTransport
+			}
 			return nil, fmt.Errorf("read musicbrainz response: %w", readErr)
 		}
 		collector.add(body, resp.Header.Get("Content-Type"))
@@ -414,6 +527,9 @@ func (t *governedTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		collector.mu.Unlock()
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		if closeErr != nil {
+			if durable {
+				return nil, errDurableLookupTransport
+			}
 			return nil, fmt.Errorf("close musicbrainz response: %w", closeErr)
 		}
 	}

@@ -2,6 +2,7 @@ package sourcefs
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 )
@@ -22,6 +23,13 @@ type OutputDirectory interface {
 	Verify(context.Context) error
 	VerifyChild(context.Context, string, DirectoryIdentity) error
 	Close() error
+}
+
+// OutputDirectoryModeCreator creates a child directory exclusively, relative
+// to the pinned parent and without following links. Unix applies the umask to
+// perm; Windows uses its normal inherited directory permissions.
+type OutputDirectoryModeCreator interface {
+	CreateDirExclusiveWithMode(ctx context.Context, name string, perm fs.FileMode) (OutputDirectory, error)
 }
 
 // OutputDirectoryTraversal is an optional read-only capability for opening an
@@ -74,19 +82,23 @@ type OutputDirectorySync interface {
 // expectedParent binds the requested name to the caller's pinned parent.
 // The expected file info passed to RemoveOwnedRegular must be a native,
 // handle-derived snapshot (for example, from OutputFile.Stat), not os.Stat on a
-// pathname. Call Stat while the file handle is open, before closing it.
+// pathname. Call Stat while the file handle is open, before closing it. Removal
+// also checks the snapshot's size and mtime against the live entry.
 type OutputCleanup interface {
 	RemoveOwnedRegular(context.Context, string, DirectoryIdentity, fs.FileInfo) error
 	RemoveEmptyChildDir(context.Context, string, DirectoryIdentity, DirectoryIdentity) error
 }
 
-// DirectoryIdentity identifies a directory or regular file referenced by an
-// open handle. It is suitable for persistence preparation, not proof against
-// hostile concurrent actors or filesystem identifier reuse.
+// DirectoryIdentity is a native witness for comparing open handles during
+// one filesystem operation. It must not be used as a durable identity.
 type DirectoryIdentity struct {
-	Platform string `json:"platform"`
-	Volume   string `json:"volume"`
-	FileID   string `json:"file_id"`
+	Platform string
+	Volume   string
+	FileID   string
+}
+
+func (DirectoryIdentity) MarshalJSON() ([]byte, error) {
+	return nil, errors.New("native filesystem handle identity cannot be persisted")
 }
 
 // OutputFile is a newly created regular output file. BorrowRead loans the

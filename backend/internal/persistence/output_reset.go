@@ -31,12 +31,7 @@ type OutputResetJournal struct {
 }
 
 // OutputResetDirectory is a durable journal record for one exclusive mkdir.
-// Identity is opaque to persistence and is verified by the filesystem adapter.
-type OutputResetDirectory struct {
-	Path     string `json:"path"`
-	Phase    string `json:"phase"`
-	Identity string `json:"identity,omitempty"`
-}
+type OutputResetDirectory = appsettings.ResetDirectoryRecord
 
 // OutputResetRequest contains the full transaction callbacks.
 type OutputResetRequest struct {
@@ -555,6 +550,10 @@ func (session *OutputResetSession) recordOutputResetDirectory(ctx context.Contex
 	if directory.Phase != "intent" && directory.Phase != "created" {
 		return fmt.Errorf("invalid output directory journal phase")
 	}
+	if directory.Phase == "intent" && (directory.MTime != nil || directory.SizeBytes != nil) ||
+		directory.Phase == "created" && (directory.MTime == nil || directory.SizeBytes == nil || *directory.SizeBytes < 0) {
+		return fmt.Errorf("invalid output directory journal metadata")
+	}
 	encoded, err := json.Marshal(directory)
 	if err != nil {
 		return fmt.Errorf("encode output directory journal record: %w", err)
@@ -762,9 +761,11 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 	// Reset never removes published output. Transfer only the app-owned,
 	// private staging directories of untouched installers to the janitor.
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(jsonb_agg(jsonb_build_object(
+		'output_path', prepared_candidate->'output_path',
 		'directory_name', prepared_candidate->'directory_name',
-		'output_identity', prepared_candidate->'output_identity',
-		'directory_identity', prepared_candidate->'directory_identity')), '[]'::jsonb)
+		'file_name', prepared_candidate->'file_name',
+		'mtime', prepared_candidate#>'{result,InstalledOwnership,identity,mtime}',
+		'size_bytes', prepared_candidate#>'{result,InstalledOwnership,identity,size_bytes}')), '[]'::jsonb)
 		FROM track_publication_attempt WHERE phase='queued' AND prepared_candidate IS NOT NULL`).Scan(&outcomes.PublicationStaging); err != nil {
 		return fmt.Errorf("record retired publication staging during output reset: %w", err)
 	}

@@ -26,9 +26,9 @@ DECLARE
         'library_artist_photo', 'library_recording_search_result', 'local_artist', 'local_matching_receipt',
         'local_recording', 'local_release', 'local_track', 'manual_matching_admission',
         'manual_matching_lookup_seal', 'manual_matching_receipt', 'manual_picker_search', 'manual_picker_search_result',
-        'matching_acquisition', 'matching_acquisition_phase', 'matching_acquisition_seal', 'matching_apply_receipt',
-        'matching_apply_request', 'matching_delivery', 'matching_fallback_authority_seal', 'matching_fallback_calculation_receipt',
-        'matching_fallback_evaluation_handoff', 'matching_fallback_lookup_receipt', 'matching_fallback_request_registration', 'matching_fallback_search_receipt',
+         'matching_acquisition', 'matching_acquisition_phase', 'matching_apply_receipt',
+         'matching_apply_request', 'matching_delivery', 'matching_fallback_request_registration', 'matching_fallback_search_receipt',
+        'matching_fallback_stage_fact',
         'matching_local_recheck', 'matching_local_recheck_publication', 'matching_local_recheck_source', 'matching_provider_dependency',
         'matching_run', 'matching_run_retirement_authorization', 'matching_run_target', 'media_fingerprint_result',
         'media_metadata_result', 'media_probe_cache', 'media_variant',
@@ -41,7 +41,7 @@ DECLARE
         'provider_recording', 'provider_release', 'provider_release_artist_credit', 'provider_release_track',
         'provider_response_cache', 'provider_source', 'provider_source_entity', 'provider_source_entity_change',
         'provider_source_release_artist_credit', 'provider_source_release_track', 'publication_attempt_cover_input', 'publication_automatic_album',
-        'publication_cover_derivative', 'publication_execution_claim', 'publication_lyrics_lookup', 'publication_manual_lyrics_receipt',
+        'publication_cover_derivative', 'publication_execution_claim', 'publication_first_lyrics_result', 'publication_lyrics_lookup', 'publication_manual_lyrics_receipt',
         'publication_namespace_claim', 'publication_namespace_reservation', 'publication_namespace_state', 'publication_reconciliation_dirty_scope',
         'publication_reconciliation_event', 'publication_reconciliation_request', 'publication_root_abandonment', 'publication_source_cleanup_hold_wait',
         'publication_source_cleanup_request', 'publication_source_hold', 'recording_artist', 'release_artist',
@@ -176,12 +176,12 @@ $baseline_rollback$;
 -- This sequence is not owned by a table; matching_delivery_id_seq is owned
 -- by matching_delivery and is dropped along with that table.
 DROP SEQUENCE IF EXISTS public.provider_fetch_order_seq RESTRICT;
+DROP SEQUENCE IF EXISTS public.incoming_match_calculation_start_seq RESTRICT;
 
 -- Remove only application functions; external dependencies prevent the rollback.
 DROP FUNCTION IF EXISTS public.validate_source_cleanup_frontier_transfer_proof();
 DROP FUNCTION IF EXISTS public.validate_media_probe_cache_association();
 DROP FUNCTION IF EXISTS public.validate_matching_run_retirement_authorization();
-DROP FUNCTION IF EXISTS public.validate_matching_apply_receipt_input_binding();
 DROP FUNCTION IF EXISTS public.valid_source_cleanup_explicit_retry_binding(b jsonb, op_id uuid, app_attempt integer, job_id bigint, claim_id uuid, pos_id uuid, retry_epoch uuid, generation uuid);
 DROP FUNCTION IF EXISTS public.valid_library_deletion_uuid_array(values_json jsonb);
 DROP FUNCTION IF EXISTS public.valid_library_deletion_residual(snapshot jsonb, operation_state text);
@@ -200,17 +200,11 @@ DROP FUNCTION IF EXISTS public.reject_publication_attempt_cover_input_mutation()
 DROP FUNCTION IF EXISTS public.reject_matching_run_retirement_authorization_mutation();
 DROP FUNCTION IF EXISTS public.reject_matching_fallback_search_receipt_mutation();
 DROP FUNCTION IF EXISTS public.reject_matching_fallback_request_registration_mutation();
-DROP FUNCTION IF EXISTS public.reject_matching_fallback_lookup_receipt_mutation();
-DROP FUNCTION IF EXISTS public.reject_matching_fallback_evaluation_handoff_mutation();
-DROP FUNCTION IF EXISTS public.reject_matching_fallback_calculation_receipt_mutation();
-DROP FUNCTION IF EXISTS public.reject_matching_fallback_authority_seal_mutation();
 DROP FUNCTION IF EXISTS public.reject_matching_apply_receipt_mutation();
-DROP FUNCTION IF EXISTS public.reject_matching_acquisition_seal_mutation();
 DROP FUNCTION IF EXISTS public.reject_matching_acquisition_phase_mutation();
 DROP FUNCTION IF EXISTS public.reject_manual_picker_search_result_mutation();
 DROP FUNCTION IF EXISTS public.reject_manual_matching_receipt_mutation();
 DROP FUNCTION IF EXISTS public.reject_local_matching_receipt_mutation();
-DROP FUNCTION IF EXISTS public.reject_frozen_matching_apply_request_mutation();
 DROP FUNCTION IF EXISTS public.protect_source_cleanup_retry_resolution();
 DROP FUNCTION IF EXISTS public.protect_source_cleanup_retry_frontier();
 DROP FUNCTION IF EXISTS public.protect_source_cleanup_recovery_state();

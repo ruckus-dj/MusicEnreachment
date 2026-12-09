@@ -116,6 +116,16 @@ export interface OperationsListRow {
 	stateTone?: OperationsStateTone;
 	/** Current stage within a running operation. */
 	stage?: string;
+	/** Localized scheduling detail when the current delivery is waiting for retry. */
+	retrySchedule?: string;
+	relatedOperation?: {
+		label: string;
+		state: string;
+		detail?: string;
+		safeError?: string;
+		reference: string;
+		trackLabel: string;
+	};
 	/** Caller-formatted progress, for example "42%". */
 	progress?: string;
 	/** Caller-formatted creation time. */
@@ -159,6 +169,8 @@ interface OperationsListProps {
 	/** Locale for filter summary labels; falls back to English. */
 	locale?: Locale;
 	rows: OperationsListRow[];
+	/** Changing pages cancels overflow actions still waiting for focus restoration. */
+	rowActionsPageKey?: string;
 	status?: OperationsListStatus;
 	/** Safe failure text for the error state. Falls back to copy.loadError. */
 	error?: string;
@@ -472,7 +484,7 @@ function OperationDetails({
 						{copy.details}
 					</AriaHeading>
 					<p className="mt-1 mb-0 text-sm font-medium [overflow-wrap:anywhere]">
-						{row.targetHref ? (
+						{row.targetHref && !row.relatedOperation ? (
 							<AriaLink className={linkClass} href={row.targetHref}>
 								{row.target}
 							</AriaLink>
@@ -499,18 +511,47 @@ function OperationDetails({
 									</span>
 								)}
 							</span>
+							{row.retrySchedule && (
+								<span className="mt-0.5 block text-xs text-[var(--muted)]">
+									{row.retrySchedule}
+								</span>
+							)}
 						</DetailField>
 						{row.progress && (
 							<DetailField label={copy.progress}>{row.progress}</DetailField>
 						)}
 						<DetailField label={copy.created}>{row.created || "—"}</DetailField>
-						<DetailField label={copy.error}>
-							{row.error ? (
-								<span className="text-[var(--error)]">{row.error}</span>
-							) : (
-								<span className="text-[var(--muted)]">—</span>
-							)}
-						</DetailField>
+						{row.relatedOperation ? (
+							<DetailField label={row.relatedOperation.label}>
+								<span className="block font-medium">
+									{row.relatedOperation.state}
+								</span>
+								{row.relatedOperation.detail && (
+									<span className="block">{row.relatedOperation.detail}</span>
+								)}
+								{row.relatedOperation.safeError && (
+									<span className="block text-[var(--error)]">
+										{row.relatedOperation.safeError}
+									</span>
+								)}
+								<span className="block text-[var(--muted)]">
+									{row.relatedOperation.reference}
+								</span>
+								{row.targetHref && (
+									<AriaLink className={linkClass} href={row.targetHref}>
+										{row.relatedOperation.trackLabel}
+									</AriaLink>
+								)}
+							</DetailField>
+						) : (
+							<DetailField label={copy.error}>
+								{row.error ? (
+									<span className="text-[var(--error)]">{row.error}</span>
+								) : (
+									<span className="text-[var(--muted)]">—</span>
+								)}
+							</DetailField>
+						)}
 						<DetailField label={copy.actions}>
 							{row.actions && row.actions.length > 0 ? (
 								<span className="flex flex-wrap items-center gap-1.5">
@@ -545,6 +586,7 @@ export function OperationsList({
 	copy,
 	locale = "en",
 	rows,
+	rowActionsPageKey,
 	status = "ready",
 	error,
 	notice,
@@ -817,6 +859,11 @@ export function OperationsList({
 															</span>
 														)}
 													</div>
+													{row.retrySchedule && (
+														<span className="mt-0.5 block text-xs text-[var(--muted)]">
+															{row.retrySchedule}
+														</span>
+													)}
 												</AriaCell>
 												<AriaCell className={cellClass}>
 													<span
@@ -855,6 +902,7 @@ export function OperationsList({
 														)}
 														{secondaryActions.length > 0 && (
 															<RowActionMenu
+																key={rowActionsPageKey}
 																label={`${copy.actions}: ${row.target}`}
 																actions={secondaryActions.map((action) =>
 																	rowMenuAction(action, pressAction),

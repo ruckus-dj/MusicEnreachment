@@ -46,6 +46,8 @@ type matchingManualConfirmInput struct {
 type matchingManualOutput struct{ Body service.MatchingManualPreview }
 
 func registerMatchingManual(api huma.API, manual *service.MatchingManualService) {
+	registerMatchingManualRecordings(api, manual)
+
 	huma.Register(api, huma.Operation{OperationID: "preview-incoming-group-manual-matching", Method: http.MethodPost,
 		Path: "/incoming-groups/{group_id}/matching/preview", Summary: "Preview explicit incoming group matching assignments", Tags: []string{"Sources"}},
 		func(ctx context.Context, input *matchingManualPreviewInput) (*matchingManualOutput, error) {
@@ -82,8 +84,19 @@ func matchingManualAssignments(values []matchingManualAssignmentBody) []service.
 	return result
 }
 
+// selectedEditionRecordingDataRequiredType is matched by the client, so its
+// value must stay stable independently of the human-readable detail.
+const selectedEditionRecordingDataRequiredType = "urn:melotrove:matching:selected-edition-recording-data-required"
+
 func matchingManualHTTPError(err error) error {
 	switch {
+	case errors.Is(err, service.ErrMatchingManualSelectedEditionNotReady):
+		return &huma.ErrorModel{
+			Status: http.StatusConflict,
+			Type:   selectedEditionRecordingDataRequiredType,
+			Title:  "Selected edition recording data is required",
+			Detail: "Recording data for the selected edition is not ready. No changes were saved.",
+		}
 	case errors.Is(err, service.ErrMatchingManualInvalid):
 		return huma.Error422UnprocessableEntity("invalid manual matching request")
 	case errors.Is(err, service.ErrMatchingManualConflict):

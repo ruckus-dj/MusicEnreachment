@@ -252,6 +252,10 @@ func (d *windowsOutputDir) CreateDirExclusive(ctx context.Context, name string) 
 	return &windowsOutputDir{handle: h}, nil
 }
 
+func (d *windowsOutputDir) CreateDirExclusiveWithMode(ctx context.Context, name string, _ fs.FileMode) (OutputDirectory, error) {
+	return d.CreateDirExclusive(ctx, name)
+}
+
 func (d *windowsOutputDir) Identity(ctx context.Context) (DirectoryIdentity, error) {
 	if err := ctx.Err(); err != nil {
 		return DirectoryIdentity{}, err
@@ -680,7 +684,8 @@ func (d *windowsOutputDir) RemoveOwnedRegular(ctx context.Context, name string, 
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || !os.SameFile(expected, info) {
+	if !info.Mode().IsRegular() || !os.SameFile(expected, info) ||
+		expected.Size() != info.Size() || !expected.ModTime().Equal(info.ModTime()) {
 		return errors.New("sourcefs: output namespace changed")
 	}
 	if err := ctx.Err(); err != nil {

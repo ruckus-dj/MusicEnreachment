@@ -3203,22 +3203,6 @@ END $$;
 
 
 --
--- Name: reject_frozen_matching_apply_request_mutation(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.reject_frozen_matching_apply_request_mutation() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF TG_OP = 'DELETE' AND OLD.schema_version = 2 AND matching_run_retirement_is_authorized(OLD.parent_run_id) THEN RETURN OLD; END IF;
-    IF OLD.schema_version = 2 THEN RAISE EXCEPTION 'frozen matching apply requests are immutable'; END IF;
-    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
-    RETURN NEW;
-END;
-$$;
-
-
---
 -- Name: reject_local_matching_receipt_mutation(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3272,20 +3256,6 @@ $$;
 
 
 --
--- Name: reject_matching_acquisition_seal_mutation(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.reject_matching_acquisition_seal_mutation() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF TG_OP = 'DELETE' AND matching_run_retirement_is_authorized(OLD.run_id) THEN RETURN OLD; END IF;
-    RAISE EXCEPTION 'matching acquisition seals are write-once';
-END;
-$$;
-
-
---
 -- Name: reject_matching_apply_receipt_mutation(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3296,62 +3266,6 @@ BEGIN
     IF TG_OP = 'DELETE' AND matching_run_retirement_is_authorized(
         (SELECT parent_run_id FROM matching_apply_request WHERE apply_operation_id = OLD.apply_operation_id)) THEN RETURN OLD; END IF;
     RAISE EXCEPTION 'matching apply receipts are immutable';
-END;
-$$;
-
-
---
--- Name: reject_matching_fallback_authority_seal_mutation(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.reject_matching_fallback_authority_seal_mutation() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF TG_OP = 'DELETE' AND matching_run_retirement_is_authorized(OLD.run_id) THEN RETURN OLD; END IF;
-    RAISE EXCEPTION 'matching fallback authority seals are write-once';
-END;
-$$;
-
-
---
--- Name: reject_matching_fallback_calculation_receipt_mutation(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.reject_matching_fallback_calculation_receipt_mutation() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF TG_OP = 'DELETE' AND matching_run_retirement_is_authorized(OLD.run_id) THEN RETURN OLD; END IF;
-    RAISE EXCEPTION 'matching fallback calculation receipts are immutable';
-END;
-$$;
-
-
---
--- Name: reject_matching_fallback_evaluation_handoff_mutation(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.reject_matching_fallback_evaluation_handoff_mutation() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF TG_OP = 'DELETE' AND matching_run_retirement_is_authorized(OLD.run_id) THEN RETURN OLD; END IF;
-    RAISE EXCEPTION 'matching fallback evaluation handoffs are write-once';
-END;
-$$;
-
-
---
--- Name: reject_matching_fallback_lookup_receipt_mutation(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.reject_matching_fallback_lookup_receipt_mutation() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF TG_OP = 'DELETE' AND matching_run_retirement_is_authorized(OLD.run_id) THEN RETURN OLD; END IF;
-    RAISE EXCEPTION 'matching fallback lookup receipts are immutable';
 END;
 $$;
 
@@ -3709,28 +3623,6 @@ $_$;
 
 
 --
--- Name: validate_matching_apply_receipt_input_binding(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.validate_matching_apply_receipt_input_binding() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-DECLARE request_schema integer;
-BEGIN
-    SELECT schema_version INTO request_schema
-    FROM matching_apply_request WHERE apply_operation_id = NEW.apply_operation_id;
-    IF request_schema = 2 AND (NEW.input_sha256 IS NULL OR octet_length(NEW.input_sha256) <> 32) THEN
-        RAISE EXCEPTION 'schema-2 matching apply receipt requires its input digest';
-    END IF;
-    IF request_schema = 1 AND NEW.input_sha256 IS NOT NULL THEN
-        RAISE EXCEPTION 'schema-1 matching apply receipt cannot carry an input digest';
-    END IF;
-    RETURN NEW;
-END;
-$$;
-
-
---
 -- Name: validate_matching_run_retirement_authorization(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -3761,6 +3653,12 @@ BEGIN
     END IF;
     SELECT intent_version INTO acquisition_version FROM matching_acquisition WHERE run_id=NEW.run_id;
 
+    IF EXISTS (SELECT 1 FROM matching_apply_request request
+                JOIN publication_automatic_album album ON album.receipt_operation_id=request.apply_operation_id
+               WHERE request.parent_run_id=NEW.run_id) THEN
+        RAISE EXCEPTION 'matching run still authorizes automatic album publication';
+    END IF;
+
     IF NEW.authorization_kind = 'obsolete_quiesced' THEN
         IF acquisition_version IS NULL OR acquisition_version NOT IN (2,3)
            OR operation_row.state NOT IN ('queued','running','failed')
@@ -3772,14 +3670,11 @@ BEGIN
                            WHERE target.run_id=NEW.run_id AND generation.high_water > target.target_generation
                              AND generation.current_run_id IS DISTINCT FROM NEW.run_id)
            OR EXISTS (SELECT 1 FROM incoming_matching_generation generation WHERE generation.current_run_id=NEW.run_id)
-           OR EXISTS (SELECT 1 FROM incoming_match_evaluation evaluation
-                       WHERE evaluation.target_run_id=NEW.run_id OR evaluation.frozen_run_id=NEW.run_id)
+            OR EXISTS (SELECT 1 FROM incoming_match_evaluation evaluation
+                        WHERE evaluation.target_run_id=NEW.run_id)
            OR EXISTS (SELECT 1 FROM matching_delivery delivery WHERE delivery.run_id=NEW.run_id AND delivery.consumed_at IS NULL)
            OR EXISTS (SELECT 1 FROM matching_delivery delivery JOIN river_job job ON job.id=delivery.river_job_id
                        WHERE delivery.run_id=NEW.run_id
-                         AND job.state IN ('available','pending','running','retryable','scheduled'))
-           OR EXISTS (SELECT 1 FROM matching_acquisition_seal seal JOIN river_job job ON job.id=seal.river_job_id
-                       WHERE seal.run_id=NEW.run_id
                          AND job.state IN ('available','pending','running','retryable','scheduled'))
            OR EXISTS (SELECT 1 FROM matching_apply_request request
                        LEFT JOIN operation child ON child.id=request.apply_operation_id
@@ -3812,8 +3707,8 @@ BEGIN
        OR acquisition_version IS DISTINCT FROM 3
        OR EXISTS (SELECT 1 FROM matching_run run WHERE run.id=NEW.run_id AND run.state <> 'succeeded')
        OR EXISTS (SELECT 1 FROM incoming_matching_generation generation WHERE generation.current_run_id=NEW.run_id)
-       OR EXISTS (SELECT 1 FROM incoming_match_evaluation evaluation
-                   WHERE evaluation.target_run_id=NEW.run_id OR evaluation.frozen_run_id=NEW.run_id)
+        OR EXISTS (SELECT 1 FROM incoming_match_evaluation evaluation
+                    WHERE evaluation.target_run_id=NEW.run_id)
        OR EXISTS (SELECT 1 FROM matching_apply_request request JOIN operation child ON child.id=request.apply_operation_id
                    WHERE request.parent_run_id=NEW.run_id AND
                      (child.state <> 'succeeded' OR child.finished_at IS NULL OR child.finished_at >= NEW.cleanup_cutoff
@@ -3967,6 +3862,7 @@ CREATE TABLE public.cover_art_archive_release (
     front_size_bytes bigint,
     front_checked_at timestamp with time zone,
     front_error text,
+    front_absence_verified boolean DEFAULT false NOT NULL,
     gallery_status text DEFAULT 'unchecked'::text NOT NULL,
     gallery_listed_at timestamp with time zone,
     gallery_checked_at timestamp with time zone,
@@ -4162,7 +4058,7 @@ CREATE TABLE public.incoming_match_evaluation (
     cache_key text,
     cache_revision text,
     provider_snapshot_revision text,
-    provider_fences jsonb NOT NULL,
+    provider_fences jsonb,
     evaluated_at timestamp with time zone DEFAULT now() NOT NULL,
     evaluation_revision text,
     evaluation_evidence jsonb DEFAULT '{}'::jsonb NOT NULL,
@@ -4172,17 +4068,52 @@ CREATE TABLE public.incoming_match_evaluation (
     target_run_id uuid,
     target_capture jsonb,
     target_capture_digest bytea,
-    frozen_authority_version integer,
-    frozen_run_id uuid,
-    frozen_wait_revision bigint,
-    frozen_seal_digest bytea,
     canonical_dependencies jsonb,
     canonical_review_stale boolean DEFAULT false NOT NULL,
+    result_kind text DEFAULT 'legacy' NOT NULL,
+    calc_order bigint,
+    current_artist_input jsonb,
+    current_fallback_input jsonb,
     CONSTRAINT incoming_match_evaluation_canonical_dependencies_check CHECK (((canonical_dependencies IS NULL) OR (jsonb_typeof(canonical_dependencies) = 'object'::text))),
     CONSTRAINT incoming_match_evaluation_evaluation_evidence_check CHECK ((jsonb_typeof(evaluation_evidence) = 'object'::text)),
-    CONSTRAINT incoming_match_evaluation_fence_version_check CHECK ((fence_version = ANY (ARRAY[1, 2]))),
-    CONSTRAINT incoming_match_evaluation_frozen_authority_all_or_none CHECK ((((frozen_authority_version IS NULL) AND (frozen_run_id IS NULL) AND (frozen_wait_revision IS NULL) AND (frozen_seal_digest IS NULL)) OR ((frozen_authority_version IS NOT NULL) AND (frozen_run_id IS NOT NULL) AND (frozen_wait_revision IS NOT NULL) AND (frozen_seal_digest IS NOT NULL) AND (frozen_authority_version = 1) AND (frozen_wait_revision > 0) AND (octet_length(frozen_seal_digest) = 32) AND (target_run_id IS NOT NULL) AND (fence_version = 2) AND (matching_authority_mode = 'automatic'::text)))),
-    CONSTRAINT incoming_match_evaluation_frozen_target_run CHECK (((frozen_run_id IS NULL) OR (target_run_id = frozen_run_id))),
+    CONSTRAINT incoming_match_evaluation_result_kind_check CHECK ((
+        (result_kind = 'legacy' AND fence_version IN (1, 2)
+            AND provider_fences IS NOT NULL AND calc_order IS NULL
+            AND current_artist_input IS NULL AND current_fallback_input IS NULL)
+        OR
+        (result_kind = 'artist_current_v1' AND fence_version = 3
+            AND calc_order > 0 AND length(btrim(evaluation_revision)) > 0
+            AND current_fallback_input IS NULL
+            AND jsonb_typeof(current_artist_input) = 'object'
+            AND jsonb_typeof(current_artist_input->'release_ids') = 'array'
+            AND jsonb_typeof(current_artist_input->'active_group_revision') = 'string'
+            AND length(btrim(current_artist_input->>'active_group_revision')) > 0
+            AND current_artist_input->>'target_sha256' ~ '^[0-9a-f]{64}$'
+            AND current_artist_input->>'effective_graph_sha256' ~ '^[0-9a-f]{64}$'
+            AND provider_fences IS NULL AND cache_key IS NULL AND cache_revision IS NULL
+            AND provider_snapshot_revision IS NULL AND canonical_dependencies IS NULL
+            AND NOT canonical_review_stale)
+        OR
+        (result_kind = 'fallback_current_v1' AND fence_version = 3
+            AND calc_order > 0 AND length(btrim(evaluation_revision)) > 0
+            AND current_artist_input IS NULL
+            AND jsonb_typeof(current_fallback_input) = 'object'
+            AND jsonb_typeof(current_fallback_input->'active_group_revision') = 'string'
+            AND length(btrim(current_fallback_input->>'active_group_revision')) > 0
+            AND current_fallback_input->>'target_sha256' ~ '^[0-9a-f]{64}$'
+            AND current_fallback_input->>'plan_sha256' ~ '^[0-9a-f]{64}$'
+            AND jsonb_typeof(current_fallback_input->'scored_stages') = 'array'
+            AND jsonb_typeof(current_fallback_input->'selected_stage_index') IN ('number', 'null')
+            AND CASE current_fallback_input->>'completion'
+                WHEN 'exhausted' THEN jsonb_typeof(current_fallback_input->'terminal_inventory') = 'object'
+                WHEN 'full_edition' THEN jsonb_typeof(current_fallback_input->'terminal_inventory') = 'null'
+                WHEN 'no_query' THEN jsonb_typeof(current_fallback_input->'terminal_inventory') = 'null'
+                ELSE false
+            END
+            AND provider_fences IS NULL AND cache_key IS NULL AND cache_revision IS NULL
+            AND provider_snapshot_revision IS NULL AND canonical_dependencies IS NULL
+            AND NOT canonical_review_stale)
+    ) IS TRUE),
     CONSTRAINT incoming_match_evaluation_grouping_epoch_check CHECK ((grouping_epoch >= 0)),
     CONSTRAINT incoming_match_evaluation_matching_authority_mode_check CHECK ((matching_authority_mode = ANY (ARRAY['automatic'::text, 'manual_review'::text]))),
     CONSTRAINT incoming_match_evaluation_matching_authority_revision_check CHECK ((matching_authority_revision >= 0)),
@@ -4191,7 +4122,11 @@ CREATE TABLE public.incoming_match_evaluation (
     CONSTRAINT incoming_match_evaluation_provider_snapshot_revision_check CHECK ((length(btrim(provider_snapshot_revision)) > 0)),
     CONSTRAINT incoming_match_evaluation_target_capture_digest_length CHECK (((target_capture_digest IS NULL) OR (octet_length(target_capture_digest) = 32))),
     CONSTRAINT incoming_match_evaluation_target_capture_pair CHECK (((target_capture IS NULL) = (target_capture_digest IS NULL))),
-    CONSTRAINT incoming_match_evaluation_target_fence CHECK ((((fence_version = 1) AND (target_run_id IS NULL) AND (target_capture IS NULL) AND (target_capture_digest IS NULL)) OR ((fence_version = 2) AND (target_run_id IS NOT NULL) AND (target_capture IS NOT NULL) AND (target_capture_digest IS NOT NULL))))
+    CONSTRAINT incoming_match_evaluation_target_fence CHECK (
+        (fence_version = 1 AND target_run_id IS NULL AND target_capture IS NULL AND target_capture_digest IS NULL)
+        OR (fence_version = 2 AND target_run_id IS NOT NULL AND target_capture IS NOT NULL AND target_capture_digest IS NOT NULL)
+        OR (fence_version = 3 AND target_run_id IS NOT NULL AND target_capture IS NULL AND target_capture_digest IS NULL)
+    )
 );
 
 
@@ -4250,11 +4185,15 @@ CREATE TABLE public.incoming_matching_generation (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     requested_generation bigint DEFAULT 0 NOT NULL,
     reconciled_generation bigint DEFAULT 0 NOT NULL,
+    committed_current_artist_order bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT incoming_matching_generation_artist_order_check CHECK (committed_current_artist_order >= 0),
     CONSTRAINT incoming_matching_generation_high_water_check CHECK ((high_water >= 0)),
     CONSTRAINT incoming_matching_generation_reconciled_generation_check CHECK ((reconciled_generation >= 0)),
     CONSTRAINT incoming_matching_generation_reconciled_lte_requested CHECK ((reconciled_generation <= requested_generation)),
     CONSTRAINT incoming_matching_generation_requested_generation_check CHECK ((requested_generation >= 0))
 );
+
+CREATE SEQUENCE public.incoming_match_calculation_start_seq AS bigint;
 
 
 --
@@ -4581,27 +4520,6 @@ CREATE TABLE public.matching_acquisition_phase (
 
 
 --
--- Name: matching_acquisition_seal; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.matching_acquisition_seal (
-    run_id uuid NOT NULL,
-    acquisition_revision bigint NOT NULL,
-    input jsonb NOT NULL,
-    input_digest bytea NOT NULL,
-    catalog_digest bytea NOT NULL,
-    river_job_id bigint NOT NULL,
-    operation_attempt integer NOT NULL,
-    sealed_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT matching_acquisition_seal_acquisition_revision_check CHECK ((acquisition_revision >= 0)),
-    CONSTRAINT matching_acquisition_seal_catalog_digest_check CHECK ((octet_length(catalog_digest) = 32)),
-    CONSTRAINT matching_acquisition_seal_input_check CHECK ((jsonb_typeof(input) = 'object'::text)),
-    CONSTRAINT matching_acquisition_seal_input_digest_check CHECK ((octet_length(input_digest) = 32)),
-    CONSTRAINT matching_acquisition_seal_operation_attempt_check CHECK ((operation_attempt > 0))
-);
-
-
---
 -- Name: matching_apply_receipt; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4610,9 +4528,7 @@ CREATE TABLE public.matching_apply_receipt (
     group_id uuid NOT NULL,
     outcome text NOT NULL,
     applied_at timestamp with time zone DEFAULT now() NOT NULL,
-    input_sha256 bytea,
-    CONSTRAINT matching_apply_receipt_input_sha256_length CHECK (((input_sha256 IS NULL) OR (octet_length(input_sha256) = 32))),
-    CONSTRAINT matching_apply_receipt_outcome_check CHECK ((outcome = ANY (ARRAY['applied'::text, 'review_required'::text])))
+    CONSTRAINT matching_apply_receipt_outcome_check CHECK ((outcome = ANY (ARRAY['applied'::text, 'review_required'::text, 'stale'::text])))
 );
 
 
@@ -4626,16 +4542,9 @@ CREATE TABLE public.matching_apply_request (
     evaluation_revision text NOT NULL,
     apply_operation_id uuid NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    schema_version integer DEFAULT 1 NOT NULL,
-    input_sha256 bytea,
-    frozen_authority_version integer,
-    parent_execution_epoch bigint,
-    seal_wait_revision bigint,
-    seal_digest bytea,
-    target_capture_sha256 bytea,
+    schema_version integer NOT NULL,
     CONSTRAINT matching_apply_request_evaluation_revision_check CHECK ((evaluation_revision <> ''::text)),
-    CONSTRAINT matching_apply_request_schema_version CHECK ((schema_version = ANY (ARRAY[1, 2]))),
-    CONSTRAINT matching_apply_request_v2_binding CHECK ((((schema_version = 1) AND (input_sha256 IS NULL) AND (frozen_authority_version IS NULL) AND (parent_execution_epoch IS NULL) AND (seal_wait_revision IS NULL) AND (seal_digest IS NULL) AND (target_capture_sha256 IS NULL)) OR ((schema_version = 2) AND (input_sha256 IS NOT NULL) AND (octet_length(input_sha256) = 32) AND (frozen_authority_version IS NOT NULL) AND (frozen_authority_version = 1) AND (parent_execution_epoch IS NOT NULL) AND (parent_execution_epoch > 0) AND (seal_wait_revision IS NOT NULL) AND (seal_wait_revision > 0) AND (seal_digest IS NOT NULL) AND (octet_length(seal_digest) = 32) AND (target_capture_sha256 IS NOT NULL) AND (octet_length(target_capture_sha256) = 32))))
+    CONSTRAINT matching_apply_request_schema_version CHECK (schema_version = 3)
 );
 
 
@@ -4674,108 +4583,6 @@ ALTER SEQUENCE public.matching_delivery_id_seq OWNED BY public.matching_delivery
 
 
 --
--- Name: matching_fallback_authority_seal; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.matching_fallback_authority_seal (
-    run_id uuid NOT NULL,
-    wait_revision bigint NOT NULL,
-    schema_version integer NOT NULL,
-    authority jsonb NOT NULL,
-    authority_digest bytea NOT NULL,
-    sealed_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT matching_fallback_authority_seal_authority_check CHECK ((jsonb_typeof(authority) = 'object'::text)),
-    CONSTRAINT matching_fallback_authority_seal_authority_digest_check CHECK ((octet_length(authority_digest) = 32)),
-    CONSTRAINT matching_fallback_authority_seal_schema_version_check CHECK ((schema_version = 1)),
-    CONSTRAINT matching_fallback_authority_seal_wait_revision_check CHECK ((wait_revision > 0))
-);
-
-
---
--- Name: matching_fallback_calculation_receipt; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.matching_fallback_calculation_receipt (
-    run_id uuid NOT NULL,
-    acquisition_revision bigint CONSTRAINT matching_fallback_calculation_rec_acquisition_revision_not_null NOT NULL,
-    stage_index integer NOT NULL,
-    schema_version integer NOT NULL,
-    input_digest bytea NOT NULL,
-    context jsonb NOT NULL,
-    layout_decision jsonb CONSTRAINT matching_fallback_calculation_receip_edge_calculations_not_null NOT NULL,
-    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
-    decision_digest bytea,
-    CONSTRAINT matching_fallback_calculation_receip_acquisition_revision_check CHECK ((acquisition_revision > 0)),
-    CONSTRAINT matching_fallback_calculation_receipt_context_check CHECK ((jsonb_typeof(context) = 'object'::text)),
-    CONSTRAINT matching_fallback_calculation_receipt_input_digest_check CHECK ((octet_length(input_digest) = 32)),
-    CONSTRAINT matching_fallback_calculation_receipt_layout_decision_check CHECK ((((schema_version = 1) IS TRUE) AND ((jsonb_typeof(layout_decision) = 'object'::text) IS TRUE) AND (((layout_decision ->> 'schema_version'::text) = '1'::text) IS TRUE) AND (((layout_decision ->> 'policy_version'::text) = 'matching-layout-v1'::text) IS TRUE) AND ((jsonb_typeof((layout_decision -> 'pair_threshold'::text)) = 'string'::text) IS TRUE) AND (((layout_decision ->> 'pair_threshold'::text) ~ '^(0|1|0\.[0-9]*[1-9])$'::text) IS TRUE) AND (((layout_decision ->> 'status'::text) = ANY (ARRAY['selected'::text, 'none'::text, 'indeterminate'::text])) IS TRUE) AND ((octet_length(decision_digest) = 32) IS TRUE) AND (((((((layout_decision ->> 'status'::text) = 'selected'::text) IS TRUE) AND ((jsonb_typeof((layout_decision -> 'provider_release_id'::text)) = 'string'::text) IS TRUE) AND (((layout_decision ->> 'provider_release_id'::text) <> ''::text) IS TRUE) AND ((jsonb_typeof((layout_decision -> 'assignments'::text)) = 'array'::text) IS TRUE) AND ((
-CASE
-    WHEN (jsonb_typeof((layout_decision -> 'assignments'::text)) = 'array'::text) THEN jsonb_array_length((layout_decision -> 'assignments'::text))
-    ELSE 0
-END > 0) IS TRUE)) IS TRUE) OR (((((layout_decision ->> 'status'::text) = ANY (ARRAY['none'::text, 'indeterminate'::text])) IS TRUE) AND (((layout_decision -> 'provider_release_id'::text) IS NULL) IS TRUE) AND (((layout_decision -> 'assignments'::text) IS NULL) IS TRUE)) IS TRUE)) IS TRUE))),
-    CONSTRAINT matching_fallback_calculation_receipt_stage_index_check CHECK ((stage_index >= 0))
-);
-
-
---
--- Name: matching_fallback_evaluation_handoff; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.matching_fallback_evaluation_handoff (
-    run_id uuid NOT NULL,
-    wait_revision bigint NOT NULL,
-    provider_authority_version integer CONSTRAINT matching_fallback_evaluatio_provider_authority_version_not_null NOT NULL,
-    seal_digest bytea NOT NULL,
-    river_job_id bigint NOT NULL,
-    operation_attempt integer NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT matching_fallback_evaluation_h_provider_authority_version_check CHECK ((provider_authority_version = 1)),
-    CONSTRAINT matching_fallback_evaluation_handoff_operation_attempt_check CHECK ((operation_attempt > 0)),
-    CONSTRAINT matching_fallback_evaluation_handoff_seal_digest_check CHECK ((octet_length(seal_digest) = 32)),
-    CONSTRAINT matching_fallback_evaluation_handoff_wait_revision_check CHECK ((wait_revision > 0))
-);
-
-
---
--- Name: matching_fallback_lookup_receipt; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.matching_fallback_lookup_receipt (
-    run_id uuid NOT NULL,
-    request_id uuid NOT NULL,
-    stage_index integer NOT NULL,
-    provider_source_id uuid NOT NULL,
-    configuration_identity text CONSTRAINT matching_fallback_lookup_receip_configuration_identity_not_null NOT NULL,
-    cache_key text NOT NULL,
-    request_input jsonb NOT NULL,
-    payload jsonb NOT NULL,
-    payload_sha256 bytea NOT NULL,
-    accepted_projection jsonb NOT NULL,
-    projection_sha256 bytea NOT NULL,
-    cache_revision text,
-    cache_generation bigint NOT NULL,
-    fetch_order bigint NOT NULL,
-    execution_epoch bigint NOT NULL,
-    provider_attempt integer NOT NULL,
-    river_job_id bigint NOT NULL,
-    accepted_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT matching_fallback_lookup_receipt_accepted_projection_check CHECK ((jsonb_typeof(accepted_projection) = 'object'::text)),
-    CONSTRAINT matching_fallback_lookup_receipt_cache_generation_check CHECK ((cache_generation > 0)),
-    CONSTRAINT matching_fallback_lookup_receipt_cache_key_check CHECK ((length(btrim(cache_key)) > 0)),
-    CONSTRAINT matching_fallback_lookup_receipt_configuration_identity_check CHECK ((length(btrim(configuration_identity)) > 0)),
-    CONSTRAINT matching_fallback_lookup_receipt_execution_epoch_check CHECK ((execution_epoch > 0)),
-    CONSTRAINT matching_fallback_lookup_receipt_fetch_order_check CHECK ((fetch_order > 0)),
-    CONSTRAINT matching_fallback_lookup_receipt_payload_check CHECK ((jsonb_typeof(payload) = 'object'::text)),
-    CONSTRAINT matching_fallback_lookup_receipt_payload_sha256_check CHECK ((octet_length(payload_sha256) = 32)),
-    CONSTRAINT matching_fallback_lookup_receipt_projection_sha256_check CHECK ((octet_length(projection_sha256) = 32)),
-    CONSTRAINT matching_fallback_lookup_receipt_provider_attempt_check CHECK ((provider_attempt > 0)),
-    CONSTRAINT matching_fallback_lookup_receipt_request_input_check CHECK ((jsonb_typeof(request_input) = 'object'::text)),
-    CONSTRAINT matching_fallback_lookup_receipt_river_job_id_check CHECK ((river_job_id > 0)),
-    CONSTRAINT matching_fallback_lookup_receipt_stage_index_check CHECK ((stage_index >= 0))
-);
-
-
---
 -- Name: matching_fallback_request_registration; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4794,10 +4601,9 @@ CREATE TABLE public.matching_fallback_request_registration (
     CONSTRAINT matching_fallback_request_registra_configuration_identity_check CHECK ((length(btrim(configuration_identity)) > 0)),
     CONSTRAINT matching_fallback_request_registration_cache_key_check CHECK ((length(btrim(cache_key)) > 0)),
     CONSTRAINT matching_fallback_request_registration_canonical_input_check CHECK ((jsonb_typeof(canonical_input) = 'object'::text)),
-    CONSTRAINT matching_fallback_request_registration_check CHECK ((((role = 'search'::text) AND (kind = ANY (ARRAY['provider_release_search'::text, 'provider_recording_search'::text]))) OR ((role = 'lookup'::text) AND (kind = 'provider_release_lookup'::text)))),
     CONSTRAINT matching_fallback_request_registration_input_sha256_check CHECK ((octet_length(input_sha256) = 32)),
-    CONSTRAINT matching_fallback_request_registration_kind_check CHECK ((kind = ANY (ARRAY['provider_release_search'::text, 'provider_recording_search'::text, 'provider_release_lookup'::text]))),
-    CONSTRAINT matching_fallback_request_registration_role_check CHECK ((role = ANY (ARRAY['search'::text, 'lookup'::text]))),
+    CONSTRAINT matching_fallback_request_registration_kind_check CHECK (kind IN ('provider_release_search', 'provider_recording_search')),
+    CONSTRAINT matching_fallback_request_registration_role_check CHECK (role = 'search'),
     CONSTRAINT matching_fallback_request_registration_stage_index_check CHECK ((stage_index >= 0))
 );
 
@@ -4836,6 +4642,15 @@ CREATE TABLE public.matching_fallback_search_receipt (
     CONSTRAINT matching_fallback_search_receipt_request_input_check CHECK ((jsonb_typeof(request_input) = 'object'::text)),
     CONSTRAINT matching_fallback_search_receipt_river_job_id_check CHECK ((river_job_id > 0)),
     CONSTRAINT matching_fallback_search_receipt_stage_index_check CHECK ((stage_index >= 0))
+);
+
+-- Domain data for a successfully accepted fallback search. Neither the old
+-- response receipt nor the delivering job owns this fact.
+CREATE TABLE public.matching_fallback_stage_fact (
+    run_id uuid NOT NULL,
+    stage_index integer NOT NULL CHECK (stage_index >= 0),
+    fact jsonb NOT NULL CHECK (jsonb_typeof(fact) = 'object'),
+    PRIMARY KEY (run_id, stage_index)
 );
 
 
@@ -4903,6 +4718,17 @@ CREATE TABLE public.matching_provider_dependency (
     terminal_outcome text,
     settled_at timestamp with time zone,
     accepted_artist_response jsonb,
+    parent_failure_at timestamp with time zone,
+    current_calculation_recording_used boolean DEFAULT false NOT NULL,
+    CONSTRAINT matching_provider_dependency_parent_failure_check CHECK (
+        parent_failure_at IS NULL OR (
+            terminal_outcome IS NOT DISTINCT FROM 'failed'
+            AND settled_at IS NOT NULL AND settled_at <= parent_failure_at
+        )
+    ),
+    CONSTRAINT matching_provider_dependency_recording_use_check CHECK (
+        NOT current_calculation_recording_used OR cache_key LIKE 'recording-lookup:%'
+    ),
     CONSTRAINT matching_artist_response_shape CHECK (((((accepted_artist_response IS NULL) OR (((jsonb_typeof(accepted_artist_response) = 'object'::text) AND (jsonb_typeof((accepted_artist_response -> 'payload'::text)) = 'object'::text) AND ((accepted_artist_response ->> 'kind'::text) = ANY (ARRAY['provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_release_lookup'::text])) AND ((accepted_artist_response ->> 'cache_key'::text) = cache_key) AND ((NOT (accepted_artist_response ? 'revision'::text)) OR (jsonb_typeof((accepted_artist_response -> 'revision'::text)) = 'string'::text)) AND
 CASE
     WHEN ((accepted_artist_response ->> 'kind'::text) = 'provider_release_lookup'::text) THEN ((jsonb_typeof((accepted_artist_response -> 'projection'::text)) = 'object'::text) AND (jsonb_typeof(((accepted_artist_response -> 'projection'::text) -> 'Source'::text)) = 'object'::text) AND (jsonb_typeof(((accepted_artist_response -> 'projection'::text) -> 'Releases'::text)) = 'array'::text) AND (jsonb_typeof(((accepted_artist_response -> 'projection'::text) -> 'Responses'::text)) = 'object'::text))
@@ -5130,21 +4956,16 @@ CREATE TABLE public.obsolete_publication_output_cleanup (
     generation uuid NOT NULL,
     relative_path text NOT NULL,
     native_path text NOT NULL,
-    output_root_identity jsonb CONSTRAINT obsolete_publication_output_clean_output_root_identity_not_null NOT NULL,
-    parent_identity jsonb NOT NULL,
     namespace_claim_id uuid NOT NULL,
     claim_node_kind text GENERATED ALWAYS AS ('file'::text) STORED NOT NULL,
     file_size bigint NOT NULL,
     modified_at timestamp with time zone NOT NULL,
-    sha256 bytea NOT NULL,
     state text NOT NULL,
     safe_error text,
-    CONSTRAINT obsolete_publication_output_cleanup_directory_identities_check CHECK ((((jsonb_typeof(output_root_identity) = 'object'::text) AND (jsonb_typeof(parent_identity) = 'object'::text) AND (output_root_identity ?& ARRAY['platform'::text, 'volume'::text, 'file_id'::text]) AND (parent_identity ?& ARRAY['platform'::text, 'volume'::text, 'file_id'::text]) AND (jsonb_typeof((output_root_identity -> 'platform'::text)) = 'string'::text) AND (jsonb_typeof((output_root_identity -> 'volume'::text)) = 'string'::text) AND (jsonb_typeof((output_root_identity -> 'file_id'::text)) = 'string'::text) AND (jsonb_typeof((parent_identity -> 'platform'::text)) = 'string'::text) AND (jsonb_typeof((parent_identity -> 'volume'::text)) = 'string'::text) AND (jsonb_typeof((parent_identity -> 'file_id'::text)) = 'string'::text) AND ((output_root_identity ->> 'platform'::text) <> ''::text) AND ((output_root_identity ->> 'volume'::text) <> ''::text) AND ((output_root_identity ->> 'file_id'::text) <> ''::text) AND ((parent_identity ->> 'platform'::text) <> ''::text) AND ((parent_identity ->> 'volume'::text) <> ''::text) AND ((parent_identity ->> 'file_id'::text) <> ''::text) AND (((output_root_identity ->> 'platform'::text) = (parent_identity ->> 'platform'::text)) IS TRUE)) IS TRUE)),
     CONSTRAINT obsolete_publication_output_cleanup_error_check CHECK ((((state = 'failed'::text) AND (safe_error IS NOT NULL) AND (safe_error <> ''::text)) OR ((state <> 'failed'::text) AND (safe_error IS NULL)))),
     CONSTRAINT obsolete_publication_output_cleanup_ids_check CHECK (((operation_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (epoch <> '00000000-0000-0000-0000-000000000000'::uuid) AND (position_id <> '00000000-0000-0000-0000-000000000000'::uuid) AND (generation <> '00000000-0000-0000-0000-000000000000'::uuid) AND (namespace_claim_id <> '00000000-0000-0000-0000-000000000000'::uuid))),
     CONSTRAINT obsolete_publication_output_cleanup_native_path_check CHECK ((((native_path ~ '^/'::text) OR (native_path ~ '^[A-Za-z]:[/\\\\]'::text)) IS TRUE)),
     CONSTRAINT obsolete_publication_output_cleanup_path_check CHECK (((relative_path <> ''::text) AND (relative_path !~ '(^/|\\|:|(^|/)\.\.?(/|$))'::text) AND (native_path <> ''::text))),
-    CONSTRAINT obsolete_publication_output_cleanup_sha256_check CHECK ((octet_length(sha256) = 32)),
     CONSTRAINT obsolete_publication_output_cleanup_size_check CHECK ((file_size >= 0)),
     CONSTRAINT obsolete_publication_output_cleanup_state_check CHECK ((state = ANY (ARRAY['queued'::text, 'running'::text, 'failed'::text])))
 );
@@ -5722,7 +5543,6 @@ CASE
     ELSE NULL::uuid
 END) STORED,
     album_delivery uuid NOT NULL,
-    artwork_job_id bigint,
     CONSTRAINT publication_automatic_album_local_layout_check CHECK (((local_layout IS NULL) OR (((jsonb_typeof(local_layout) = 'object'::text) AND (jsonb_typeof((local_layout -> 'layout_target'::text)) = 'object'::text) AND ((local_layout -> 'layout_target'::text) ?& ARRAY['schema_version'::text, 'target'::text, 'captures'::text, 'grouping_revision'::text, 'pair_threshold'::text, 'policy_version'::text]) AND (jsonb_typeof((local_layout -> 'catalog_digest'::text)) = 'string'::text) AND ((local_layout ->> 'catalog_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND
 CASE
     WHEN (jsonb_typeof((local_layout -> 'sources'::text)) = 'array'::text) THEN ((jsonb_array_length((local_layout -> 'sources'::text)) > 0) AND (NOT jsonb_path_exists(local_layout, '$."sources"[*]?(@.type() != "object")'::jsonpath)))
@@ -5768,6 +5588,26 @@ CREATE TABLE public.publication_execution_claim (
     CONSTRAINT publication_execution_claim_delivery_token_check CHECK ((delivery_token <> ''::text)),
     CONSTRAINT publication_execution_claim_river_attempt_check CHECK ((river_attempt > 0)),
     CONSTRAINT publication_execution_claim_state_check CHECK ((state = ANY (ARRAY['executing'::text, 'recovery_required'::text, 'quiescent'::text])))
+);
+
+
+--
+-- Name: publication_first_lyrics_result; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.publication_first_lyrics_result (
+    position_id uuid NOT NULL,
+    lookup_key text NOT NULL CHECK (lookup_key ~ '^[0-9a-f]{64}$'),
+    outcome text NOT NULL,
+    lyrics text,
+    lyrics_sha256 bytea,
+    PRIMARY KEY (position_id, lookup_key),
+    CONSTRAINT publication_first_lyrics_result_outcome_check CHECK (
+        (outcome = 'found' AND lyrics IS NOT NULL AND lyrics <> ''
+            AND lyrics_sha256 IS NOT NULL AND octet_length(lyrics_sha256) = 32)
+        OR (outcome IN ('not_found', 'no_synced_lyrics', 'instrumental')
+            AND lyrics IS NULL AND lyrics_sha256 IS NULL)
+    )
 );
 
 
@@ -6070,6 +5910,7 @@ CREATE TABLE public.release_publication_cover (
     pending_sha256 bytea,
     pending_size bigint,
     acquisition_owner uuid,
+    automatic_source_cover jsonb,
     warning text,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT release_publication_cover_acquisition_mode_check CHECK ((((acquisition_owner IS NULL) OR (mode = 'automatic'::text)) IS TRUE)),
@@ -6115,7 +5956,32 @@ CREATE TABLE public.scan_pipeline_album (
     apply_operation_id uuid NOT NULL,
     job_id bigint NOT NULL,
     completed_at timestamp with time zone,
-    failed boolean DEFAULT false NOT NULL
+    failed boolean DEFAULT false NOT NULL,
+    artwork_failure_reason text,
+    artwork_failure_release_id uuid,
+    lyrics_failure_release_id uuid,
+    manual_failure_reason text,
+    manual_failure_release_id uuid,
+    manual_failure_position_id uuid,
+    CONSTRAINT scan_pipeline_album_lyrics_failure_check CHECK (
+        lyrics_failure_release_id IS NULL OR (failed AND completed_at IS NOT NULL AND artwork_failure_reason IS NULL)
+    ),
+    CONSTRAINT scan_pipeline_album_manual_failure_check CHECK (
+        CASE WHEN manual_failure_reason IS NULL THEN
+            manual_failure_release_id IS NULL AND manual_failure_position_id IS NULL
+        ELSE
+            manual_failure_reason IN ('automatic_album_manual_source_required', 'automatic_album_manual_lyrics_required')
+            AND manual_failure_release_id IS NOT NULL AND manual_failure_position_id IS NOT NULL
+            AND completed_at IS NOT NULL AND NOT failed
+            AND artwork_failure_reason IS NULL AND lyrics_failure_release_id IS NULL
+        END
+    ),
+    CONSTRAINT scan_pipeline_album_artwork_failure_check CHECK (
+        CASE WHEN artwork_failure_reason IS NULL THEN artwork_failure_release_id IS NULL
+        ELSE artwork_failure_reason = 'automatic_album_cover_unavailable'
+            AND artwork_failure_release_id IS NOT NULL AND failed AND completed_at IS NOT NULL
+        END
+    )
 );
 
 
@@ -6816,12 +6682,44 @@ CREATE TABLE public.track_publication_attempt (
     matching_confidence double precision,
     prepared_lyrics jsonb,
     prepared_candidate jsonb,
+    current_first_scope jsonb,
+    current_first_start jsonb,
+    CONSTRAINT track_publication_attempt_current_first_scope_check CHECK (
+        current_first_scope IS NULL OR (
+            jsonb_typeof(current_first_scope) = 'object'
+            AND intent_kind = 'audio' AND expected_generation IS NULL
+        )
+    ),
+    CONSTRAINT track_publication_attempt_current_first_start_check CHECK (
+        (current_first_start IS NULL OR (
+            current_first_scope IS NOT NULL AND jsonb_typeof(current_first_start) = 'object'
+        ))
+        AND (current_first_scope IS NULL OR prepared_candidate IS NULL OR current_first_start IS NOT NULL)
+    ),
     CONSTRAINT track_publication_attempt_frozen_inputs_phase_check CHECK (((frozen_inputs IS NOT NULL) AND (jsonb_typeof(frozen_inputs) = 'object'::text))),
     CONSTRAINT track_publication_attempt_intent_kind_check CHECK ((intent_kind = ANY (ARRAY['audio'::text, 'rewrite'::text, 'delete'::text, 'reorganize'::text]))),
     CONSTRAINT track_publication_attempt_matching_confidence_check CHECK (((matching_confidence IS NULL) OR ((matching_confidence >= (0)::double precision) AND (matching_confidence <= (1)::double precision)))),
     CONSTRAINT track_publication_attempt_namespace_manifest_object_check CHECK ((jsonb_typeof(namespace_manifest) = 'object'::text)),
     CONSTRAINT track_publication_attempt_phase_check CHECK ((phase = ANY (ARRAY['queued'::text, 'preparing'::text, 'staged'::text, 'validated'::text, 'exposing'::text]))),
-    CONSTRAINT track_publication_attempt_prepared_candidate_object CHECK (((prepared_candidate IS NULL) OR ((jsonb_typeof(prepared_candidate) = 'object'::text) AND (prepared_candidate ?& ARRAY['directory_name'::text, 'file_name'::text, 'output_identity'::text, 'directory_identity'::text, 'file_identity'::text, 'result'::text, 'inputs_digest'::text]) AND ((prepared_candidate - ARRAY['directory_name'::text, 'file_name'::text, 'output_identity'::text, 'directory_identity'::text, 'file_identity'::text, 'result'::text, 'inputs_digest'::text]) = '{}'::jsonb) AND (jsonb_typeof((prepared_candidate -> 'directory_name'::text)) = 'string'::text) AND (jsonb_typeof((prepared_candidate -> 'file_name'::text)) = 'string'::text) AND (jsonb_typeof((prepared_candidate -> 'output_identity'::text)) = 'object'::text) AND (jsonb_typeof((prepared_candidate -> 'directory_identity'::text)) = 'object'::text) AND (jsonb_typeof((prepared_candidate -> 'file_identity'::text)) = 'object'::text) AND (jsonb_typeof((prepared_candidate -> 'result'::text)) = 'object'::text) AND (jsonb_typeof((prepared_candidate -> 'inputs_digest'::text)) = 'string'::text) AND ((prepared_candidate ->> 'directory_name'::text) ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND ((prepared_candidate ->> 'file_name'::text) <> ''::text) AND ((prepared_candidate ->> 'file_name'::text) <> ALL (ARRAY['.'::text, '..'::text])) AND (length((prepared_candidate ->> 'file_name'::text)) <= 255) AND (POSITION(('/'::text) IN ((prepared_candidate ->> 'file_name'::text))) = 0) AND (POSITION((chr(92)) IN ((prepared_candidate ->> 'file_name'::text))) = 0) AND ((prepared_candidate ->> 'inputs_digest'::text) ~ '^[0-9a-f]{64}$'::text)))),
+    CONSTRAINT track_publication_attempt_prepared_candidate_object CHECK (
+        prepared_candidate IS NULL OR (
+            jsonb_typeof(prepared_candidate) = 'object'
+            AND prepared_candidate ?& ARRAY['output_path', 'directory_name', 'file_name', 'result', 'inputs_digest']
+            AND prepared_candidate - ARRAY['output_path', 'directory_name', 'file_name', 'result', 'inputs_digest'] = '{}'::jsonb
+            AND jsonb_typeof(prepared_candidate -> 'output_path') = 'string'
+            AND prepared_candidate ->> 'output_path' <> ''
+            AND jsonb_typeof(prepared_candidate -> 'directory_name') = 'string'
+            AND jsonb_typeof(prepared_candidate -> 'file_name') = 'string'
+            AND jsonb_typeof(prepared_candidate -> 'result') = 'object'
+            AND jsonb_typeof(prepared_candidate -> 'inputs_digest') = 'string'
+            AND prepared_candidate ->> 'directory_name' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            AND prepared_candidate ->> 'file_name' NOT IN ('', '.', '..')
+            AND length(prepared_candidate ->> 'file_name') <= 255
+            AND position('/' IN (prepared_candidate ->> 'file_name')) = 0
+            AND position(chr(92) IN (prepared_candidate ->> 'file_name')) = 0
+            AND prepared_candidate ->> 'inputs_digest' ~ '^[0-9a-f]{64}$'
+        )
+    ),
     CONSTRAINT track_publication_attempt_prepared_lyrics_object CHECK (((prepared_lyrics IS NULL) OR ((jsonb_typeof(prepared_lyrics) = 'object'::text) AND (prepared_lyrics ?& ARRAY['source'::text, 'lyrics'::text, 'sha256'::text, 'warning_code'::text]) AND (jsonb_typeof((prepared_lyrics -> 'source'::text)) = 'string'::text) AND (jsonb_typeof((prepared_lyrics -> 'lyrics'::text)) = 'string'::text) AND (jsonb_typeof((prepared_lyrics -> 'sha256'::text)) = 'string'::text) AND (jsonb_typeof((prepared_lyrics -> 'warning_code'::text)) = 'string'::text)))),
     CONSTRAINT track_publication_attempt_resume_mode_check CHECK ((resume_mode = ANY (ARRAY['prepare'::text, 'inspect_source_republish_target'::text])))
 );
@@ -7193,22 +7091,6 @@ ALTER TABLE ONLY public.matching_acquisition
 
 
 --
--- Name: matching_acquisition_seal matching_acquisition_seal_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_acquisition_seal
-    ADD CONSTRAINT matching_acquisition_seal_pkey PRIMARY KEY (run_id);
-
-
---
--- Name: matching_acquisition_seal matching_acquisition_seal_river_job_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_acquisition_seal
-    ADD CONSTRAINT matching_acquisition_seal_river_job_id_key UNIQUE (river_job_id);
-
-
---
 -- Name: matching_apply_receipt matching_apply_receipt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7233,14 +7115,6 @@ ALTER TABLE ONLY public.matching_apply_request
 
 
 --
--- Name: matching_apply_request matching_apply_request_operation_input_unique; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_apply_request
-    ADD CONSTRAINT matching_apply_request_operation_input_unique UNIQUE (apply_operation_id, input_sha256);
-
-
---
 -- Name: matching_delivery matching_delivery_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7262,70 +7136,6 @@ ALTER TABLE ONLY public.matching_delivery
 
 ALTER TABLE ONLY public.matching_delivery
     ADD CONSTRAINT matching_delivery_run_id_river_job_id_key UNIQUE (run_id, river_job_id);
-
-
---
--- Name: matching_fallback_authority_seal matching_fallback_authority_seal_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_authority_seal
-    ADD CONSTRAINT matching_fallback_authority_seal_pkey PRIMARY KEY (run_id, wait_revision);
-
-
---
--- Name: matching_fallback_authority_seal matching_fallback_authority_seal_run_wait_digest_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_authority_seal
-    ADD CONSTRAINT matching_fallback_authority_seal_run_wait_digest_key UNIQUE (run_id, wait_revision, authority_digest);
-
-
---
--- Name: matching_fallback_calculation_receipt matching_fallback_calculation_receipt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_calculation_receipt
-    ADD CONSTRAINT matching_fallback_calculation_receipt_pkey PRIMARY KEY (run_id, acquisition_revision);
-
-
---
--- Name: matching_fallback_calculation_receipt matching_fallback_calculation_receipt_run_id_stage_index_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_calculation_receipt
-    ADD CONSTRAINT matching_fallback_calculation_receipt_run_id_stage_index_key UNIQUE (run_id, stage_index);
-
-
---
--- Name: matching_fallback_evaluation_handoff matching_fallback_evaluation_handoff_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_evaluation_handoff
-    ADD CONSTRAINT matching_fallback_evaluation_handoff_pkey PRIMARY KEY (run_id, wait_revision);
-
-
---
--- Name: matching_fallback_evaluation_handoff matching_fallback_evaluation_handoff_river_job_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_evaluation_handoff
-    ADD CONSTRAINT matching_fallback_evaluation_handoff_river_job_id_key UNIQUE (river_job_id);
-
-
---
--- Name: matching_fallback_lookup_receipt matching_fallback_lookup_receipt_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_lookup_receipt
-    ADD CONSTRAINT matching_fallback_lookup_receipt_pkey PRIMARY KEY (run_id, request_id);
-
-
---
--- Name: matching_fallback_lookup_receipt matching_fallback_lookup_receipt_request_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_lookup_receipt
-    ADD CONSTRAINT matching_fallback_lookup_receipt_request_id_key UNIQUE (request_id);
 
 
 --
@@ -8739,13 +8549,6 @@ CREATE INDEX manual_picker_search_group_idx ON public.manual_picker_search USING
 
 
 --
--- Name: matching_fallback_request_registration_lookup_key; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX matching_fallback_request_registration_lookup_key ON public.matching_fallback_request_registration USING btree (run_id, stage_index, cache_key) WHERE (role = 'lookup'::text);
-
-
---
 -- Name: matching_fallback_request_registration_one_search; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8939,13 +8742,6 @@ CREATE INDEX provider_source_entity_provider_key_idx ON public.provider_source_e
 --
 
 CREATE UNIQUE INDEX provider_source_release_track_position_idx ON public.provider_source_release_track USING btree (provider_source_id, release_id, medium, "position") WHERE present;
-
-
---
--- Name: publication_automatic_album_artwork_waiting; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX publication_automatic_album_artwork_waiting ON public.publication_automatic_album USING btree (artwork_job_id) WHERE (artwork_job_id IS NOT NULL);
 
 
 --
@@ -9249,13 +9045,6 @@ CREATE TRIGGER app_setting_data_change AFTER INSERT OR DELETE OR UPDATE ON publi
 
 
 --
--- Name: matching_apply_request frozen_matching_apply_request_write_once; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER frozen_matching_apply_request_write_once BEFORE DELETE OR UPDATE ON public.matching_apply_request FOR EACH ROW EXECUTE FUNCTION public.reject_frozen_matching_apply_request_mutation();
-
-
---
 -- Name: incoming_group incoming_group_data_change; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9403,20 +9192,6 @@ CREATE TRIGGER matching_acquisition_phase_append_only BEFORE DELETE OR UPDATE ON
 
 
 --
--- Name: matching_acquisition_seal matching_acquisition_seal_write_once; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER matching_acquisition_seal_write_once BEFORE DELETE OR UPDATE ON public.matching_acquisition_seal FOR EACH ROW EXECUTE FUNCTION public.reject_matching_acquisition_seal_mutation();
-
-
---
--- Name: matching_apply_receipt matching_apply_receipt_input_binding; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER matching_apply_receipt_input_binding BEFORE INSERT ON public.matching_apply_receipt FOR EACH ROW EXECUTE FUNCTION public.validate_matching_apply_receipt_input_binding();
-
-
---
 -- Name: matching_apply_receipt matching_apply_receipt_write_once; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9428,34 +9203,6 @@ CREATE TRIGGER matching_apply_receipt_write_once BEFORE DELETE OR UPDATE ON publ
 --
 
 CREATE TRIGGER matching_artist_response_guard BEFORE UPDATE ON public.matching_provider_dependency FOR EACH ROW EXECUTE FUNCTION public.guard_matching_artist_response();
-
-
---
--- Name: matching_fallback_authority_seal matching_fallback_authority_seal_write_once; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER matching_fallback_authority_seal_write_once BEFORE DELETE OR UPDATE ON public.matching_fallback_authority_seal FOR EACH ROW EXECUTE FUNCTION public.reject_matching_fallback_authority_seal_mutation();
-
-
---
--- Name: matching_fallback_calculation_receipt matching_fallback_calculation_receipt_immutable; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER matching_fallback_calculation_receipt_immutable BEFORE DELETE OR UPDATE ON public.matching_fallback_calculation_receipt FOR EACH ROW EXECUTE FUNCTION public.reject_matching_fallback_calculation_receipt_mutation();
-
-
---
--- Name: matching_fallback_evaluation_handoff matching_fallback_evaluation_handoff_write_once; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER matching_fallback_evaluation_handoff_write_once BEFORE DELETE OR UPDATE ON public.matching_fallback_evaluation_handoff FOR EACH ROW EXECUTE FUNCTION public.reject_matching_fallback_evaluation_handoff_mutation();
-
-
---
--- Name: matching_fallback_lookup_receipt matching_fallback_lookup_receipt_immutable; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER matching_fallback_lookup_receipt_immutable BEFORE DELETE OR UPDATE ON public.matching_fallback_lookup_receipt FOR EACH ROW EXECUTE FUNCTION public.reject_matching_fallback_lookup_receipt_mutation();
 
 
 --
@@ -10026,14 +9773,6 @@ ALTER TABLE ONLY public.incoming_match_canonical_dependency
 
 
 --
--- Name: incoming_match_evaluation incoming_match_evaluation_frozen_seal_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.incoming_match_evaluation
-    ADD CONSTRAINT incoming_match_evaluation_frozen_seal_fk FOREIGN KEY (frozen_run_id, frozen_wait_revision, frozen_seal_digest) REFERENCES public.matching_fallback_authority_seal(run_id, wait_revision, authority_digest) ON DELETE RESTRICT;
-
-
---
 -- Name: incoming_match_evaluation_location incoming_match_evaluation_location_group_id_file_member_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10202,14 +9941,6 @@ ALTER TABLE ONLY public.matching_acquisition
 
 
 --
--- Name: matching_acquisition_seal matching_acquisition_seal_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_acquisition_seal
-    ADD CONSTRAINT matching_acquisition_seal_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_acquisition(run_id) ON DELETE CASCADE;
-
-
---
 -- Name: matching_apply_receipt matching_apply_receipt_apply_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10218,27 +9949,11 @@ ALTER TABLE ONLY public.matching_apply_receipt
 
 
 --
--- Name: matching_apply_receipt matching_apply_receipt_request_input_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_apply_receipt
-    ADD CONSTRAINT matching_apply_receipt_request_input_fk FOREIGN KEY (apply_operation_id, input_sha256) REFERENCES public.matching_apply_request(apply_operation_id, input_sha256) DEFERRABLE;
-
-
---
 -- Name: matching_apply_request matching_apply_request_apply_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.matching_apply_request
     ADD CONSTRAINT matching_apply_request_apply_operation_id_fkey FOREIGN KEY (apply_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
-
---
--- Name: matching_apply_request matching_apply_request_frozen_seal_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_apply_request
-    ADD CONSTRAINT matching_apply_request_frozen_seal_fk FOREIGN KEY (parent_run_id, seal_wait_revision, seal_digest) REFERENCES public.matching_fallback_authority_seal(run_id, wait_revision, authority_digest) DEFERRABLE;
 
 
 --
@@ -10255,78 +9970,6 @@ ALTER TABLE ONLY public.matching_apply_request
 
 ALTER TABLE ONLY public.matching_delivery
     ADD CONSTRAINT matching_delivery_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
-
-
---
--- Name: matching_fallback_authority_seal matching_fallback_authority_seal_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_authority_seal
-    ADD CONSTRAINT matching_fallback_authority_seal_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
-
-
---
--- Name: matching_fallback_calculation_receipt matching_fallback_calculation__run_id_acquisition_revision_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_calculation_receipt
-    ADD CONSTRAINT matching_fallback_calculation__run_id_acquisition_revision_fkey FOREIGN KEY (run_id, acquisition_revision) REFERENCES public.matching_acquisition_phase(run_id, revision) ON DELETE RESTRICT;
-
-
---
--- Name: matching_fallback_calculation_receipt matching_fallback_calculation_receipt_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_calculation_receipt
-    ADD CONSTRAINT matching_fallback_calculation_receipt_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE RESTRICT;
-
-
---
--- Name: matching_fallback_evaluation_handoff matching_fallback_evaluation_handoff_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_evaluation_handoff
-    ADD CONSTRAINT matching_fallback_evaluation_handoff_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE RESTRICT;
-
-
---
--- Name: matching_fallback_evaluation_handoff matching_fallback_evaluation_handoff_run_id_wait_revision_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_evaluation_handoff
-    ADD CONSTRAINT matching_fallback_evaluation_handoff_run_id_wait_revision_fkey FOREIGN KEY (run_id, wait_revision) REFERENCES public.matching_fallback_authority_seal(run_id, wait_revision) ON DELETE RESTRICT;
-
-
---
--- Name: matching_fallback_lookup_receipt matching_fallback_lookup_receipt_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_lookup_receipt
-    ADD CONSTRAINT matching_fallback_lookup_receipt_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id) ON DELETE RESTRICT;
-
-
---
--- Name: matching_fallback_lookup_receipt matching_fallback_lookup_receipt_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_lookup_receipt
-    ADD CONSTRAINT matching_fallback_lookup_receipt_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
-
---
--- Name: matching_fallback_lookup_receipt matching_fallback_lookup_receipt_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_lookup_receipt
-    ADD CONSTRAINT matching_fallback_lookup_receipt_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
-
-
---
--- Name: matching_fallback_lookup_receipt matching_fallback_lookup_receipt_run_id_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_fallback_lookup_receipt
-    ADD CONSTRAINT matching_fallback_lookup_receipt_run_id_request_id_fkey FOREIGN KEY (run_id, request_id) REFERENCES public.matching_provider_dependency(parent_run_id, request_id) ON DELETE CASCADE;
 
 
 --
@@ -10383,6 +10026,9 @@ ALTER TABLE ONLY public.matching_fallback_search_receipt
 
 ALTER TABLE ONLY public.matching_fallback_search_receipt
     ADD CONSTRAINT matching_fallback_search_receipt_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.matching_fallback_stage_fact
+    ADD CONSTRAINT matching_fallback_stage_fact_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
 
 
 --
@@ -10919,6 +10565,10 @@ ALTER TABLE ONLY public.publication_automatic_album
 
 ALTER TABLE ONLY public.publication_execution_claim
     ADD CONSTRAINT publication_execution_claim_operation_fkey FOREIGN KEY (operation_id, application_attempt, river_job_id) REFERENCES public.operation(id, attempt, river_job_id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.publication_first_lyrics_result
+    ADD CONSTRAINT publication_first_lyrics_result_position_id_fkey
+    FOREIGN KEY (position_id) REFERENCES public.release_track(id) ON DELETE CASCADE;
 
 
 --

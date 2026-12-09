@@ -116,7 +116,6 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 		} else {
 			copyClient.Transport = &governedTransport{base: baseTransport, gate: gate}
 		}
-		copyClient.Timeout = RequestTimeout
 		httpClient = &copyClient
 	}
 	if options.SelfHostedThrottle && !IsPublicHost(endpointHost(endpoint)) {
@@ -143,6 +142,10 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 	}
 	// Only direct lookups suppress redirects; searches retain the configured policy.
 	copyClient := *httpClient
+	// All provider calls use callContext. A second deadline on the HTTP client
+	// can cancel the transport before our context records the deadline cause.
+	// The SDK flattens the resulting HTTP client timeout into a string.
+	copyClient.Timeout = 0
 	previousRedirect := copyClient.CheckRedirect
 	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok && collector.directLookup {
@@ -186,11 +189,8 @@ func (e *EntityReplacementError) Error() string {
 
 func (p *Provider) lookupStatus(c *responseCollector, kind, id string) error {
 	c.mu.Lock()
-	status, location, requestURL, preWireError := c.status, c.location, c.requestURL, c.preWireError
+	status, location, requestURL := c.status, c.location, c.requestURL
 	c.mu.Unlock()
-	if preWireError != nil {
-		return preWireError
-	}
 	switch status {
 	case 0, http.StatusOK:
 		return nil
@@ -733,19 +733,48 @@ func cloneRaw(raw json.RawMessage) json.RawMessage {
 // a working MusicBrainz server. Malformed responses and request errors are not outages.
 var ErrTemporarilyUnavailable = errors.New("musicbrainz is temporarily unavailable")
 
+// ErrLookupAdmissionTimeout is the adapter's own deadline expiring before
+// dispatch. It may be retried by River but is not evidence of a provider outage.
+var ErrLookupAdmissionTimeout = errors.New("musicbrainz lookup timed out waiting for provider capacity")
+
+type availabilityError struct{ reason string }
+
+func (e *availabilityError) Error() string { return e.reason }
+func (*availabilityError) Unwrap() error   { return ErrTemporarilyUnavailable }
+
+// UnavailableReason returns a safe diagnostic without provider URLs, bodies,
+// request parameters or upstream transport errors.
+func UnavailableReason(err error) string {
+	var unavailable *availabilityError
+	if errors.As(err, &unavailable) {
+		return unavailable.reason
+	}
+	if errors.Is(err, ErrTemporarilyUnavailable) {
+		return "MusicBrainz is temporarily unavailable."
+	}
+	return ""
+}
+
 func safeProviderError(ctx context.Context, _ error) error {
+	providerDeadline := errors.Is(context.Cause(ctx), errMusicBrainzRequestDeadline)
 	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
 		collector.mu.Lock()
-		err := collector.preWireError
+		err, unavailable, dispatched := collector.preWireError, collector.unavailable, collector.dispatched
 		collector.mu.Unlock()
+		if collector.directLookup && durableLookupRetries(ctx) {
+			if ctx.Err() != nil && !providerDeadline {
+				return ctx.Err()
+			}
+			if !dispatched && providerDeadline && (err == nil || isRequestTimeout(ctx, err)) {
+				return ErrLookupAdmissionTimeout
+			}
+		}
 		if err != nil {
 			return err
 		}
-	}
-	dispatchedFailure := ctx.Err() == nil || errors.Is(context.Cause(ctx), errMusicBrainzRequestDeadline)
-	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok &&
-		dispatchedFailure && collector.wasUnavailable() {
-		return ErrTemporarilyUnavailable
+		if unavailable != nil && (ctx.Err() == nil || providerDeadline) {
+			return unavailable
+		}
 	}
 	if ctx.Err() != nil {
 		return errors.New("musicbrainz request timed out")

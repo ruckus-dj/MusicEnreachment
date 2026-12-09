@@ -1,0 +1,421 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
+	"github.com/uptrace/bun"
+)
+
+// ErrCurrentFallbackScopeChanged means the current provider or logical query
+// no longer matches the scope in which this run's search facts were accepted.
+var ErrCurrentFallbackScopeChanged = fmt.Errorf("current fallback query scope changed: %w", ErrIncomingMatchConflict)
+
+type CurrentFallbackRanker func([]IncomingGroupingCapture, []MatchingRelease) ([]string, error)
+
+type CurrentFallbackStageInput struct {
+	Index      int
+	Fact       MatchingFallbackStageFact
+	Shortlist  []string
+	Projection ProviderMatchingSnapshot
+	Witness    CurrentFallbackScoredStageV1
+	Target     CurrentArtistCalculationInput // Selected graph and materialization for the common writer.
+}
+
+// CurrentFallbackCalculationInput is detached from its delivery. Only the
+// selected scoring releases have mandatory direct recording cards. The final
+// stage's complete release/track inventory is retained separately for review.
+type CurrentFallbackCalculationInput struct {
+	Target          CurrentArtistCalculationInput
+	Stages          []CurrentFallbackStageInput
+	ReviewInventory []MatchingRelease
+	Exhausted       bool
+	PlanSHA256      string
+	NextStage       *policy.TypedFallbackQueryStage
+}
+
+type CurrentFallbackCalculationStart struct {
+	CurrentFallbackCalculationInput
+	Order    int64
+	Revision int64
+}
+
+type CurrentFallbackCalculationResult struct {
+	Witness   CurrentFallbackInputV1
+	MemberIDs []uuid.UUID
+	Evidence  json.RawMessage
+}
+
+type currentFallbackStageRanker func(int, []IncomingGroupingCapture, []MatchingRelease) ([]string, error)
+
+func currentFallbackRanker(rank CurrentFallbackRanker) currentFallbackStageRanker {
+	if rank == nil {
+		return nil
+	}
+	return func(_ int, captures []IncomingGroupingCapture, releases []MatchingRelease) ([]string, error) {
+		return rank(captures, releases)
+	}
+}
+
+type currentFallbackCalculationRoute struct {
+	GroupID    uuid.UUID       `bun:"group_id"`
+	Phase      string          `bun:"phase"`
+	Revision   int64           `bun:"revision"`
+	PhaseInput json.RawMessage `bun:"input"`
+	Intent     json.RawMessage `bun:"intent"`
+}
+
+type currentFallbackSelection struct {
+	StageIndex *int `json:"stage_index"`
+}
+
+func (route currentFallbackCalculationRoute) selection(plan policy.TypedFallbackQueryPlan) (currentFallbackSelection, error) {
+	var selection currentFallbackSelection
+	if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
+		return selection, fmt.Errorf("decode current fallback stage: %w", err)
+	}
+	if selection.StageIndex == nil {
+		if len(plan.Stages) == 0 {
+			return selection, nil
+		}
+	} else if *selection.StageIndex >= 0 && *selection.StageIndex < len(plan.Stages) {
+		return selection, nil
+	}
+	return selection, errors.New("current fallback stage is outside the logical query plan")
+}
+
+func readCurrentFallbackCalculationRoute(ctx context.Context, tx bun.Tx, runID uuid.UUID) (currentFallbackCalculationRoute, error) {
+	var route currentFallbackCalculationRoute
+	err := tx.NewRaw(`SELECT target.group_id,phase.phase,phase.revision,phase.input,acquisition.intent
+		FROM matching_acquisition acquisition
+		JOIN matching_run run ON run.id=acquisition.run_id
+		JOIN matching_acquisition_phase phase ON phase.run_id=run.id AND phase.revision=acquisition.revision AND phase.phase=acquisition.current_phase
+		JOIN matching_run_target target ON target.run_id=run.id
+		WHERE run.id=? AND run.operation_id=run.id AND run.quiesced_at IS NULL
+			AND acquisition.intent_version=3 AND run.immutable_plan->>'mode'='automatic'
+			AND (SELECT count(*) FROM matching_run_target WHERE run_id=run.id)=1`, runID).Scan(ctx, &route)
+	return route, err
+}
+
+type CurrentFallbackInputMissing struct {
+	StageIndex int
+	Search     bool
+	Releases   []string
+	Recordings []string
+	factSHA256 string
+	rankSHA256 string
+	shortlist  []string
+	required   []string
+}
+
+func (missing CurrentFallbackInputMissing) Error() string {
+	return "current fallback calculation inputs are not ready"
+}
+
+func (repository *SetupManagerRepository) ReadCurrentFallbackCalculationStart(ctx context.Context, runID uuid.UUID, rank CurrentFallbackRanker) (CurrentFallbackCalculationStart, error) {
+	return repository.readCurrentFallbackInputs(ctx, runID, rank, true)
+}
+
+func (repository *SetupManagerRepository) ReadCurrentFallbackReadiness(ctx context.Context, runID uuid.UUID, rank CurrentFallbackRanker) (CurrentFallbackCalculationStart, error) {
+	return repository.readCurrentFallbackInputs(ctx, runID, rank, false)
+}
+
+func (repository *SetupManagerRepository) readCurrentFallbackInputs(ctx context.Context, runID uuid.UUID, rank CurrentFallbackRanker, scoring bool) (CurrentFallbackCalculationStart, error) {
+	var start CurrentFallbackCalculationStart
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		route, err := readCurrentFallbackCalculationRoute(ctx, tx, runID)
+		if err != nil {
+			return fmt.Errorf("read current fallback calculation route: %w", err)
+		}
+		if scoring && route.Phase != MatchingAcquisitionCurrentFallbackCalculation || !scoring && route.Phase != MatchingAcquisitionCurrentFallbackWait {
+			return ErrIncomingMatchConflict
+		}
+		start.Revision = route.Revision
+		start.CurrentFallbackCalculationInput, err = readCurrentFallbackCalculationInputTx(ctx, tx, runID, route, currentFallbackRanker(rank))
+		if err != nil {
+			return err
+		}
+		if scoring {
+			if err := tx.NewRaw(`SELECT nextval('public.incoming_match_calculation_start_seq')`).Scan(ctx, &start.Order); err != nil {
+				return fmt.Errorf("allocate current fallback calculation order: %w", err)
+			}
+		}
+		return nil
+	})
+	return start, err
+}
+
+func readCurrentFallbackCalculationForCommitTx(ctx context.Context, tx bun.Tx, runID uuid.UUID, start CurrentFallbackCalculationStart) (CurrentFallbackCalculationInput, error) {
+	route, err := readCurrentFallbackCalculationRoute(ctx, tx, runID)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (route.Phase != MatchingAcquisitionCurrentFallbackCalculation && route.Phase != MatchingAcquisitionCurrentFallbackWait || route.Revision != start.Revision) {
+		return CurrentFallbackCalculationInput{}, ErrIncomingMatchConflict
+	}
+	if err != nil {
+		return CurrentFallbackCalculationInput{}, err
+	}
+	return readCurrentFallbackCalculationInputTx(ctx, tx, runID, route, func(index int, _ []IncomingGroupingCapture, releases []MatchingRelease) ([]string, error) {
+		for _, stage := range start.Stages {
+			if stage.Index != index {
+				continue
+			}
+			for _, id := range stage.Shortlist {
+				if !slices.ContainsFunc(releases, func(release MatchingRelease) bool { return release.ProviderKey == id }) {
+					return nil, ErrCurrentFallbackScopeChanged
+				}
+			}
+			return stage.Shortlist, nil
+		}
+		return nil, ErrCurrentFallbackScopeChanged
+	})
+}
+
+func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID uuid.UUID, route currentFallbackCalculationRoute, rank currentFallbackStageRanker) (CurrentFallbackCalculationInput, error) {
+	var input CurrentFallbackCalculationInput
+	var intent MatchingAcquisitionIntent
+	var plan policy.TypedFallbackQueryPlan
+	if json.Unmarshal(route.Intent, &intent) != nil || intent.FallbackProviderSource == nil || json.Unmarshal(intent.FallbackQueryPlan, &plan) != nil || rank == nil {
+		return input, errors.New("invalid current fallback calculation intent")
+	}
+	selection, err := route.selection(plan)
+	if err != nil {
+		return input, err
+	}
+	input.Target, err = readCurrentMatchingCalculationTargetTx(ctx, tx, route.GroupID)
+	if err != nil {
+		return input, err
+	}
+	var owned bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM incoming_matching_generation generation JOIN matching_run_target target ON target.group_id=generation.group_id
+		WHERE target.group_id=? AND target.run_id=? AND generation.current_run_id=target.run_id
+		  AND generation.high_water=target.target_generation
+	)`, route.GroupID, runID).Scan(ctx, &owned); err != nil {
+		return input, err
+	}
+	if !owned {
+		return input, ErrIncomingMatchConflict
+	}
+	source, err := readCurrentArtistSource(ctx, tx, true)
+	if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
+		return input, ErrCurrentFallbackScopeChanged
+	}
+	if err != nil {
+		return input, err
+	}
+	acceptedSource := intent.FallbackProviderSource
+	if acceptedSource.ID != source.ID || acceptedSource.Endpoint != source.Endpoint ||
+		acceptedSource.ProviderID != source.ProviderID || acceptedSource.ConfigurationIdentity != source.ConfigurationIdentity {
+		return input, ErrCurrentFallbackScopeChanged
+	}
+	input.Target.Projection.Source = source
+	if err := validateCurrentFallbackPlan(ctx, tx, input.Target, plan); err != nil {
+		return input, err
+	}
+	input.PlanSHA256, err = digestCurrentArtistValues("melo:matching:fallback:plan:v1", plan)
+	if err != nil {
+		return input, err
+	}
+	if selection.StageIndex == nil {
+		input.Exhausted = true // An actual no-query plan, not an absent result.
+		return input, nil
+	}
+	lastStage := *selection.StageIndex
+	input.Exhausted = lastStage+1 == len(plan.Stages)
+	if !input.Exhausted {
+		input.NextStage = &plan.Stages[lastStage+1]
+	}
+	firstStage := lastStage
+	if input.Exhausted {
+		firstStage = 0 // Recalculate earlier stages with their effective inputs.
+	}
+	for i := firstStage; i <= lastStage; i++ {
+		fact, err := readMatchingFallbackStageFact(ctx, tx, runID, i)
+		if err != nil {
+			return input, err
+		}
+		if fact == nil {
+			return input, CurrentFallbackInputMissing{StageIndex: i, Search: true}
+		}
+		if fact.Stage != plan.Stages[i] {
+			return input, ErrCurrentFallbackScopeChanged
+		}
+		releases, missing, err := readCurrentFallbackReleaseUniverse(ctx, tx, source, fact.Result.ReleaseIDs)
+		if err != nil {
+			return input, err
+		}
+		if len(missing) != 0 {
+			return input, CurrentFallbackInputMissing{StageIndex: i, Releases: missing}
+		}
+		shortlist, err := rank(i, input.Target.ScoringCaptures, releases)
+		if err != nil {
+			return input, err
+		}
+		if input.Exhausted && i == lastStage {
+			input.ReviewInventory = releases
+		}
+		stage := CurrentFallbackStageInput{Index: i, Fact: *fact, Shortlist: shortlist}
+		stage.Witness.StageIndex = i
+		stage.Witness.RankedReleaseIDs = append([]string{}, shortlist...)
+		slices.Sort(stage.Witness.RankedReleaseIDs)
+		stage.Witness.StageFactSHA256, err = digestCurrentArtistValues("melo:matching:fallback:stage-fact:v1", fact)
+		if err != nil {
+			return input, err
+		}
+		stage.Witness.RankInputsSHA256, err = currentFallbackRankInputsSHA256(releases)
+		if err != nil {
+			return input, err
+		}
+		stage.Projection.Source = source
+		if len(shortlist) > MatchingReleaseShortlistLimit {
+			return input, errors.New("current fallback calculation shortlist exceeds its limit")
+		}
+		for _, release := range releases {
+			if slices.Contains(shortlist, release.ProviderKey) {
+				release.Tracks = slices.Clone(release.Tracks)
+				stage.Projection.Releases = append(stage.Projection.Releases, release)
+			}
+		}
+		if len(stage.Projection.Releases) != len(shortlist) {
+			return input, errors.New("current fallback shortlist is not part of the accepted release universe")
+		}
+		required, err := MatchingRequiredRecordingIDs(stage.Projection.Releases)
+		if err != nil {
+			return input, err
+		}
+		recordings, missing, err := readCurrentMatchingRecordingCards(ctx, tx, source, required)
+		if err != nil {
+			return input, err
+		}
+		if len(missing) != 0 {
+			return input, CurrentFallbackInputMissing{StageIndex: i, Recordings: missing, factSHA256: stage.Witness.StageFactSHA256,
+				rankSHA256: stage.Witness.RankInputsSHA256, shortlist: slices.Clone(shortlist), required: required}
+		}
+		applyCanonicalMatchingTrackProjections(stage.Projection.Releases, recordings)
+		stage.Projection.ProjectionEntities = recordings
+		stage.Target = input.Target
+		stage.Target.Projection = stage.Projection
+		stage.Target.Witness.ReleaseIDs = stage.Witness.RankedReleaseIDs
+		if err := readCurrentArtistMaterializations(ctx, tx, &stage.Target); err != nil {
+			return input, err
+		}
+		stage.Witness.EffectiveGraphSHA256, err = currentArtistGraphDigest(stage.Target)
+		if err != nil {
+			return input, err
+		}
+		input.Stages = append(input.Stages, stage)
+	}
+	return input, nil
+}
+
+// Keep in step with matchingCanonicalReleaseHeader: only header inputs and
+// the count of direct normalized positions contribute to ranking.
+func currentFallbackRankInputsSHA256(releases []MatchingRelease) (string, error) {
+	type header struct {
+		ID, Title, Disambiguation, Date string
+		Artists                         []struct {
+			Name       string `json:"name"`
+			JoinPhrase string `json:"joinphrase"`
+		}
+		Labels []struct {
+			CatalogNumber string `json:"catalog-number"`
+		}
+		Positions int
+	}
+	headers := make([]header, 0, len(releases))
+	for _, release := range releases {
+		var raw struct {
+			Title          string          `json:"title"`
+			Disambiguation string          `json:"disambiguation"`
+			Date           string          `json:"date"`
+			Artists        json.RawMessage `json:"artist-credit"`
+			Labels         json.RawMessage `json:"label-info"`
+		}
+		if err := json.Unmarshal(release.Fields, &raw); err != nil {
+			return "", fmt.Errorf("decode current fallback rank header: %w", err)
+		}
+		value := header{ID: release.ProviderKey, Title: raw.Title, Disambiguation: raw.Disambiguation, Date: raw.Date, Positions: len(release.Tracks)}
+		if raw.Artists != nil {
+			if err := json.Unmarshal(raw.Artists, &value.Artists); err != nil {
+				return "", fmt.Errorf("decode current fallback rank artists: %w", err)
+			}
+		}
+		if raw.Labels != nil {
+			if err := json.Unmarshal(raw.Labels, &value.Labels); err != nil {
+				return "", fmt.Errorf("decode current fallback rank labels: %w", err)
+			}
+		}
+		headers = append(headers, value)
+	}
+	return digestCurrentArtistValues("melo:matching:fallback:rank:v1", headers)
+}
+
+func validateCurrentFallbackPlan(ctx context.Context, tx bun.Tx, target CurrentArtistCalculationInput, plan policy.TypedFallbackQueryPlan) error {
+	var members []uuid.UUID
+	seen := make(map[uuid.UUID]bool)
+	for _, capture := range target.Captures {
+		if !seen[capture.VariantID] {
+			members = append(members, capture.VariantID)
+			seen[capture.VariantID] = true
+		}
+	}
+	metadata, err := captureMatchingAdmissionMetadata(ctx, tx, []MatchingTarget{{GroupID: target.GroupID}}, members)
+	if err != nil {
+		return err
+	}
+	tags := make([]map[string][]string, 0, len(metadata))
+	for _, member := range metadata {
+		var values map[string][]string
+		if err := json.Unmarshal(member.Tags, &values); err != nil {
+			return fmt.Errorf("decode current fallback search tags: %w", err)
+		}
+		tags = append(tags, values)
+	}
+	live, artistBearing := policy.PlanFallbackQueries(tags)
+	if artistBearing || live.SchemaVersion != plan.SchemaVersion || !slices.Equal(live.Stages, plan.Stages) {
+		return ErrCurrentFallbackScopeChanged
+	}
+	return nil
+}
+
+func readCurrentFallbackReleaseUniverse(ctx context.Context, tx bun.Tx, source ProviderSource, ids []string) ([]MatchingRelease, []string, error) {
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	var releases []MatchingRelease
+	if err := readMatchingReleases(ctx, tx, source.ID, source.ProviderID, ids, &releases); err != nil {
+		return nil, nil, fmt.Errorf("read current fallback release universe: %w", err)
+	}
+	present := make(map[string]bool, len(releases))
+	for i := range releases {
+		release := &releases[i]
+		if !release.Complete || !canonicalMatchingReleaseComplete(*release) {
+			continue
+		}
+		evidence, err := json.Marshal(release.FieldEvidence)
+		if err != nil {
+			return nil, nil, fmt.Errorf("encode current fallback release evidence: %w", err)
+		}
+		fields, usable, err := canonicalMatchingDirectFields("release", release.Name, release.Fields, evidence, release.Complete)
+		if err != nil {
+			return nil, nil, err
+		}
+		if usable {
+			present[release.ProviderKey] = true
+			release.Fields = fields
+			canonicalMatchingReleaseCredits(release)
+		}
+	}
+	var missing []string
+	for _, id := range ids {
+		if !present[id] {
+			missing = append(missing, id)
+		}
+	}
+	return releases, missing, nil
+}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -47,6 +48,10 @@ type CurrentOperationRow struct {
 	TargetLabel           string              `bun:"target_label"`
 	TargetRef             *OperationTargetRef `bun:"-"`
 	MatchingRecheckMember bool                `bun:"matching_recheck_member"`
+	RetryScheduledAt      *time.Time          `bun:"retry_scheduled_at"`
+	DisplayState          string              `bun:"display_state"`
+
+	ReconciliationDependency *PublicationReconciliationDependency `bun:"-"`
 }
 
 type currentOperationTargetRow struct {
@@ -66,7 +71,7 @@ type currentOperationTargetRow struct {
 func (repo *SetupManagerRepository) ListCurrentOperations(
 	ctx context.Context, filter CurrentOperationsFilter,
 ) ([]CurrentOperationRow, int, error) {
-	states, kinds, err := currentOperationsScope(filter)
+	displayStates, kinds, err := currentOperationsScope(filter)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -76,6 +81,8 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 	}
 	query := strings.TrimSpace(filter.Query)
 	needsTargets := query != "" || order.field == "target"
+	filterByExecution := filter.Status != "all" && filter.Status != "failed"
+	projectBeforePage := filterByExecution || order.field == "state"
 	offset := int64(filter.Offset)
 	rows := make([]currentOperationTargetRow, 0, currentOperationsPageSize)
 	var total int64
@@ -83,12 +90,11 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 		Isolation: sql.LevelRepeatableRead,
 		ReadOnly:  true,
 	}, func(ctx context.Context, tx bun.Tx) error {
-		filtered := func(withTargets bool) *bun.SelectQuery {
+		filtered := func(withTargets, withExecution bool) *bun.SelectQuery {
 			// A retry can use a new operation ID. Keep the old failure in
 			// history, but do not list it as current once newer work owns
 			// the steps and no retryable failure still belongs to the old ID.
 			base := tx.NewSelect().TableExpr("operation AS op").
-				Where("op.state IN (?)", bun.List(states)).
 				Where(`NOT EXISTS (SELECT 1 FROM matching_run retired
 					WHERE retired.operation_id=op.id AND retired.quiesced_at IS NOT NULL)`).
 				// Fenced v2 single-target runs can be superseded by a newer
@@ -130,6 +136,20 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 			if len(kinds) != 0 {
 				base.Where("op.kind IN (?)", bun.List(kinds))
 			}
+			switch filter.Status {
+			case "failed":
+				base.Where("op.state='failed'")
+			case "running", "queued":
+				base.Where("op.state IN ('queued','running')")
+			default:
+				base.Where("op.state IN ('queued','running','failed')")
+			}
+			if withExecution {
+				base.Join(currentOperationExecution)
+			}
+			if filterByExecution {
+				base.Where("execution.display_state IN (?)", bun.List(displayStates))
+			}
 			if withTargets {
 				base.Join(currentOperationTargets)
 			}
@@ -139,7 +159,7 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 			return base
 		}
 		var countErr error
-		total, countErr = filtered(query != "").Count(ctx)
+		total, countErr = filtered(query != "", filterByExecution).Count(ctx)
 		if countErr != nil {
 			return fmt.Errorf("count current operations: %w", countErr)
 		}
@@ -149,31 +169,38 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 		// Target labels are resolved for the entire filtered set when the order
 		// or the query depends on them. Otherwise they are resolved only for the
 		// chosen page after the cheap columns have ordered and cut it.
-		var page *bun.SelectQuery
+		page := filtered(needsTargets, projectBeforePage).ColumnExpr("op.*")
+		if projectBeforePage {
+			page.ColumnExpr("execution.display_state, execution.retry_scheduled_at")
+		}
 		if needsTargets {
-			page = filtered(true).ColumnExpr("op.*").
-				ColumnExpr(currentOperationTargetLabel + " AS target_label").
+			page.ColumnExpr(currentOperationTargetLabel + " AS target_label").
 				ColumnExpr(currentOperationTargetRefs)
 		} else {
-			page = filtered(false).ColumnExpr("op.*")
-			applyCurrentOperationsOrder(page, order).
+			applyCurrentOperationsOrder(page, order, "execution").
 				Limit(currentOperationsPageSize).Offset(offset)
 		}
 		selectPage := tx.NewSelect().TableExpr("(?) AS op", page).ColumnExpr("op.*").
 			ColumnExpr(`op.state='failed' AND EXISTS (SELECT 1 FROM matching_local_recheck_publication m
 				WHERE m.operation_id=op.id AND m.committed_at IS NULL AND EXISTS (
 					SELECT 1 FROM matching_local_recheck_publication done
-					WHERE done.recheck_id=m.recheck_id AND done.committed_at IS NOT NULL)) AS matching_recheck_member`)
+						WHERE done.recheck_id=m.recheck_id AND done.committed_at IS NOT NULL)) AS matching_recheck_member`)
+		if !projectBeforePage {
+			selectPage.Join(currentOperationExecution).ColumnExpr("execution.display_state, execution.retry_scheduled_at")
+		}
 		if !needsTargets {
 			selectPage.Join(currentOperationTargets).
 				ColumnExpr(currentOperationTargetLabel + " AS target_label").
 				ColumnExpr(currentOperationTargetRefs)
 		}
-		applyCurrentOperationsOrder(selectPage, order)
+		applyCurrentOperationsOrder(selectPage, order, "op")
 		if needsTargets {
 			selectPage.Limit(currentOperationsPageSize).Offset(offset)
 		}
-		return selectPage.Scan(ctx, &rows)
+		if err := selectPage.Scan(ctx, &rows); err != nil {
+			return err
+		}
+		return loadCurrentOperationReconciliationDependencies(ctx, tx, rows)
 	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("list current operations: %w", err)
@@ -216,10 +243,11 @@ func currentOperationsOrderFor(filter CurrentOperationsFilter) (currentOperation
 // applyCurrentOperationsOrder orders a query that exposes the read model as
 // `op`, including `target_label` once it has been resolved. Equal ordering keys
 // fall back to the newest operation so pages stay deterministic.
-func applyCurrentOperationsOrder(query *bun.SelectQuery, order currentOperationsOrder) *bun.SelectQuery {
+func applyCurrentOperationsOrder(query *bun.SelectQuery, order currentOperationsOrder, executionAlias string) *bun.SelectQuery {
 	switch order.field {
 	case "state":
-		return query.OrderExpr("CASE op.state WHEN 'failed' THEN 0 WHEN 'running' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END " + order.direction).
+		return query.OrderExpr("CASE ? WHEN 'failed' THEN 0 WHEN 'unconfirmed' THEN 1 WHEN 'running' THEN 2 "+
+			"WHEN 'waiting_retry' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END "+order.direction, bun.Ident(executionAlias+".display_state")).
 			OrderExpr("op.created_at DESC, op.id DESC")
 	case "operation":
 		expression, args := currentOperationKindSortExpr(order.locale)
@@ -237,14 +265,16 @@ func currentOperationsScope(filter CurrentOperationsFilter) ([]string, []string,
 	if filter.Offset < 0 {
 		return nil, nil, fmt.Errorf("current operations offset must be nonnegative")
 	}
-	var states []string
+	var displayStates []string
 	switch filter.Status {
 	case "", "attention":
-		states = []string{"failed", "running"}
-	case "all":
-		states = []string{"failed", "running", "queued"}
-	case "failed", "running", "queued":
-		states = []string{filter.Status}
+		displayStates = []string{"failed", "unconfirmed", "running", "waiting_retry"}
+	case "all", "failed":
+		// These filters only need durable-state predicates.
+	case "queued":
+		displayStates = []string{"queued", "waiting_dependency", "waiting_retry"}
+	case "running":
+		displayStates = []string{"running"}
 	default:
 		return nil, nil, fmt.Errorf("invalid current operations status")
 	}
@@ -263,7 +293,7 @@ func currentOperationsScope(filter CurrentOperationsFilter) ([]string, []string,
 	default:
 		return nil, nil, fmt.Errorf("invalid current operations kind")
 	}
-	return states, kinds, nil
+	return displayStates, kinds, nil
 }
 
 func (row currentOperationTargetRow) targetRef() *OperationTargetRef {

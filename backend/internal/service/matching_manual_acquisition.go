@@ -91,14 +91,12 @@ func (evaluator *MatchingEvaluationService) prepareManualReleaseReview(
 		}
 		evidenceKeys[member.FileMemberID] = []string{snapshot.CacheKey}
 	}
-	input := persistence.MatchingAcquisitionEvaluationInput{
-		SchemaVersion: 1, GroupIDs: []uuid.UUID{snapshot.GroupID},
-		ReleaseIDs:              []string{snapshot.SelectedReleaseMBID.String()},
-		EvidenceCacheKeysByFile: evidenceKeys,
-	}
-	prepared, err := evaluator.prepareSealed(ctx, input, nil, func(_ context.Context, _, _ []string) (persistence.ProviderMatchingSnapshot, error) {
-		return providerSnapshot, nil
-	}, nil)
+	prepared, err := evaluator.prepareManualSealed(ctx,
+		[]uuid.UUID{snapshot.GroupID},
+		[]string{snapshot.SelectedReleaseMBID.String()},
+		evidenceKeys,
+		providerSnapshot,
+	)
 	if err != nil {
 		return prepared, err
 	}

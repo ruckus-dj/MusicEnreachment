@@ -17,6 +17,7 @@ import type {
   MatchingManualBody,
   MatchingManualConfirmBody,
   MatchingManualPreview,
+  MatchingManualRecordingBody,
   MatchingReview,
   OperationResponse,
 } from "../../api/generated/client.schemas";
@@ -802,6 +803,225 @@ it("keeps the same-group lock but ignores a stale preview error after a URL rele
   expect(
     screen.queryByText("Failure from old preview"),
   ).not.toBeInTheDocument();
+});
+
+it("shows the selected edition reason instead of the generic preview error", async () => {
+  setup(review(), "ru", undefined, false, {
+    view: "matching",
+    groupId: ids.group,
+    releaseId: ids.releaseOne,
+  });
+  server.use(
+    http.post("/api/incoming-groups/:groupId/matching/preview", () =>
+      HttpResponse.json(
+        {
+          type: "urn:melotrove:matching:selected-edition-recording-data-required",
+          detail:
+            "Recording data for the selected edition is not ready. No changes were saved.",
+        },
+        { status: 409 },
+      ),
+    ),
+  );
+  await chooseRelease();
+  assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначений" }),
+  );
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Данные записей выбранного издания ещё не готовы. Изменения не сохранены.",
+  );
+  expect(screen.queryByText(/Не удалось создать предпросмотр/)).toBeNull();
+});
+
+it("shows the selected edition reason instead of the generic confirm conflict", async () => {
+  setup(review(), "ru", undefined, false, {
+    view: "matching",
+    groupId: ids.group,
+    releaseId: ids.releaseOne,
+  });
+  await chooseRelease();
+  assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначений" }),
+  );
+  await screen.findByRole("heading", { name: "Предпросмотр назначений" });
+
+  server.use(
+    http.post("/api/incoming-groups/:groupId/matching/confirm", () =>
+      HttpResponse.json(
+        {
+          type: "urn:melotrove:matching:selected-edition-recording-data-required",
+          detail:
+            "Recording data for the selected edition is not ready. No changes were saved.",
+        },
+        { status: 409 },
+      ),
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить связи" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Данные записей выбранного издания ещё не готовы. Изменения не сохранены.",
+  );
+  expect(screen.queryByText(/Данные оценки или группы изменились/)).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: "Сохранить связи" }),
+  ).not.toBeInTheDocument();
+});
+
+it("loads selected edition recordings then retries the unchanged preview", async () => {
+  const previewBodies: MatchingManualBody[] = [];
+  const prepareBodies: MatchingManualRecordingBody[] = [];
+  const pollParams: URLSearchParams[] = [];
+  let previewCalls = 0;
+  setup(review(), "ru", undefined, false, {
+    view: "matching",
+    groupId: ids.group,
+    releaseId: ids.releaseOne,
+  });
+  server.use(
+    http.post(
+      "/api/incoming-groups/:groupId/matching/preview",
+      async ({ request }) => {
+        previewBodies.push((await request.json()) as MatchingManualBody);
+        previewCalls += 1;
+        if (previewCalls === 1) {
+          return HttpResponse.json(
+            {
+              type: "urn:melotrove:matching:selected-edition-recording-data-required",
+              detail: "Recording data is not ready.",
+            },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json(preview(1));
+      },
+    ),
+    http.post(
+      "/api/incoming-groups/:groupId/matching/selected-edition-recordings",
+      async ({ request }) => {
+        prepareBodies.push(
+          (await request.json()) as MatchingManualRecordingBody,
+        );
+        return HttpResponse.json({
+          state: "pending",
+          missing_recording_ids: ["recording-one"],
+        });
+      },
+    ),
+    http.get(
+      "/api/incoming-groups/:groupId/matching/selected-edition-recordings",
+      ({ request }) => {
+        pollParams.push(new URL(request.url).searchParams);
+        return HttpResponse.json({ state: "ready", missing_recording_ids: [] });
+      },
+    ),
+  );
+  await chooseRelease();
+  assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначений" }),
+  );
+  await screen.findByRole("alert");
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Загрузить записи выбранного издания",
+    }),
+  );
+  expect(
+    screen.getByRole("button", { name: "Загружаем записи…" }),
+  ).toBeDisabled();
+  await screen.findByRole(
+    "heading",
+    { name: "Предпросмотр назначений" },
+    { timeout: 3000 },
+  );
+
+  expect(previewCalls).toBe(2);
+  expect(previewBodies[1]).toEqual(previewBodies[0]);
+  expect(prepareBodies).toEqual([
+    {
+      expected_evaluation_revision: "evaluation-1",
+      provider_release_id: ids.releaseOne,
+    },
+  ]);
+  expect(pollParams).toHaveLength(1);
+  expect(pollParams[0].get("expected_evaluation_revision")).toBe(
+    "evaluation-1",
+  );
+  expect(pollParams[0].get("provider_release_id")).toBe(ids.releaseOne);
+});
+
+it("keeps the exact prepare action available when recordings are incomplete", async () => {
+  const prepareBodies: MatchingManualRecordingBody[] = [];
+  let pollCalls = 0;
+  setup(review(), "ru", undefined, false, {
+    view: "matching",
+    groupId: ids.group,
+    releaseId: ids.releaseOne,
+  });
+  server.use(
+    http.post("/api/incoming-groups/:groupId/matching/preview", () =>
+      HttpResponse.json(
+        {
+          type: "urn:melotrove:matching:selected-edition-recording-data-required",
+          detail: "Recording data is not ready.",
+        },
+        { status: 409 },
+      ),
+    ),
+    http.post(
+      "/api/incoming-groups/:groupId/matching/selected-edition-recordings",
+      async ({ request }) => {
+        prepareBodies.push(
+          (await request.json()) as MatchingManualRecordingBody,
+        );
+        return HttpResponse.json({
+          state: "incomplete",
+          missing_recording_ids: ["recording-one"],
+        });
+      },
+    ),
+    http.get(
+      "/api/incoming-groups/:groupId/matching/selected-edition-recordings",
+      () => {
+        pollCalls += 1;
+        return HttpResponse.json({ state: "ready", missing_recording_ids: [] });
+      },
+    ),
+  );
+  await chooseRelease();
+  assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначений" }),
+  );
+  await screen.findByRole("alert");
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Загрузить записи выбранного издания",
+    }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Часть записей выбранного издания всё ещё отсутствует",
+  );
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Загрузить записи выбранного издания",
+    }),
+  );
+  await waitFor(() => expect(prepareBodies).toHaveLength(2));
+
+  expect(prepareBodies[0]).toEqual(prepareBodies[1]);
+  expect(prepareBodies[0]).toEqual({
+    expected_evaluation_revision: "evaluation-1",
+    provider_release_id: ids.releaseOne,
+  });
+  expect(pollCalls).toBe(0);
 });
 
 it("changes locale without resetting assignments, preview, feedback, or queries", async () => {

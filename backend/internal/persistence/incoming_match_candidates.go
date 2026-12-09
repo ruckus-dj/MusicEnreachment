@@ -130,6 +130,17 @@ type IncomingMatchEvaluation struct {
 	Groups                     []IncomingMatchGroupEvaluation
 }
 
+const MatchingArtistCurrentResultKind = "artist_current_v1"
+
+// CurrentArtistInputV1 identifies the current facts consumed by a calculation.
+// The release shortlist is sorted and unique; an empty shortlist is encoded as [].
+type CurrentArtistInputV1 struct {
+	ReleaseIDs           []string `json:"release_ids"`
+	ActiveGroupRevision  string   `json:"active_group_revision"`
+	TargetSHA256         string   `json:"target_sha256"`
+	EffectiveGraphSHA256 string   `json:"effective_graph_sha256"`
+}
+
 type IncomingMatchEvaluationHeader struct {
 	GroupID                       uuid.UUID
 	EvaluationRevision            string
@@ -154,12 +165,12 @@ type IncomingMatchEvaluationHeader struct {
 	TargetRunID                   uuid.UUID
 	TargetCapture                 json.RawMessage
 	TargetCaptureDigest           []byte
-	FrozenAuthorityVersion        *int
-	FrozenRunID                   *uuid.UUID
-	FrozenWaitRevision            *int64
-	FrozenSealDigest              []byte
 	CanonicalDependencies         *MatchingCanonicalDependencies
 	CanonicalReviewStale          bool
+	ResultKind                    string                  `json:",omitempty"`
+	CalcOrder                     *int64                  `json:",omitempty"`
+	CurrentArtistInput            *CurrentArtistInputV1   `json:",omitempty"`
+	CurrentFallbackInput          *CurrentFallbackInputV1 `json:",omitempty"`
 }
 
 type IncomingMatchReviewSnapshot struct {
@@ -169,6 +180,22 @@ type IncomingMatchReviewSnapshot struct {
 	AuthorityMode                     string
 	AuthorityRevision                 int64
 	CurrentLinkedManualMediaSourceIDs []uuid.UUID
+	CurrentArtist                     *IncomingMatchCurrentReviewInputs
+	CurrentFallback                   *IncomingMatchFallbackReviewInputs
+}
+
+// IncomingMatchCurrentReviewInputs shares the snapshot of the review header
+// and active members; scoring these values needs no second repository read.
+type IncomingMatchCurrentReviewInputs struct {
+	Captures   []IncomingGroupingCapture
+	Projection ProviderMatchingSnapshot
+}
+
+// IncomingMatchFallbackReviewInputs describe the single visible ranked
+// selection and its own accepted search stage, read with the review layout.
+type IncomingMatchFallbackReviewInputs struct {
+	IncomingMatchCurrentReviewInputs
+	Fact MatchingFallbackStageFact
 }
 
 type IncomingMatchCandidateRepository struct {
@@ -897,34 +924,17 @@ func equalOptionalBytes(left, right []byte) bool {
 	return string(left) == string(right)
 }
 
-func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
-	return lockAndValidateMatchProviderTx(ctx, tx, evaluation, false)
-}
-
-// lockAndValidateSealedMatchingProvider is shared by durable publication and
-// apply. Artist runs compare exact accepted responses and semantic projections:
-// a sibling lookup can advance observation order without changing any values.
+// lockAndValidateSealedMatchingProvider validates the live provider scope.
+// The manual publisher separately validates its immutable lookup receipt.
 func lockAndValidateSealedMatchingProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
-	if evaluation.TargetFenceVersion == 2 && evaluation.TargetRunID != uuid.Nil {
-		artist, err := hasAcceptedArtistResponses(ctx, tx, evaluation.TargetRunID)
-		if err != nil {
-			return fmt.Errorf("read accepted artist response scope: %w", err)
-		}
-		if artist {
-			return lockAndValidateMatchProviderTx(ctx, tx, evaluation, true)
-		}
-	}
 	return lockAndValidateMatchProvider(ctx, tx, evaluation)
 }
 
-func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation, acceptedArtist bool) error {
+func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
 	fence := evaluation.Provider
 	versioned, err := canonicalProviderFenceVersion(evaluation)
 	if err != nil {
 		return err
-	}
-	if acceptedArtist && (evaluation.TargetFenceVersion != 2 || evaluation.TargetRunID == uuid.Nil) {
-		return ErrIncomingMatchConflict
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 		return fmt.Errorf("replace incoming matches: lock provider configuration: %w", err)
@@ -946,19 +956,12 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 	if revision, ok := queryRevisions[fence.CacheKey]; !ok || !equalOptionalString(revision, fence.CacheRevision) {
 		return ErrIncomingMatchConflict
 	}
-	keys := make([]string, 0, len(queryRevisions))
 	liveKeys := make([]string, 0, len(queryRevisions))
 	for key := range queryRevisions {
 		if key == "" {
 			return ErrIncomingMatchConflict
 		}
-		keys = append(keys, key)
-		if acceptedArtist && !strings.HasPrefix(key, "release-lookup:") {
-			// Discovery is validated against the run-owned receipt and phase
-			// provenance below, not the mutable shared search cache.
-			continue
-		}
-		if legacyMatchingDiscoveryWithoutProvenance(acceptedArtist, evaluation.TargetFenceVersion, key) {
+		if legacyMatchingDiscoveryWithoutProvenance(evaluation.TargetFenceVersion, key) {
 			// Legacy discovery has no owned proof; it must be replanned.
 			return ErrMatchingDiscoveryProvenanceMissing
 		}
@@ -966,7 +969,6 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			liveKeys = append(liveKeys, key)
 		}
 	}
-	sort.Strings(keys)
 	sort.Strings(liveKeys)
 	for _, key := range liveKeys {
 		var storedRevision sql.NullString
@@ -1086,19 +1088,7 @@ func lockAndValidateMatchProviderTx(ctx context.Context, tx bun.Tx, evaluation I
 			slog.String("observed_provider_source_id", snapshot.Source.ID.String()), slog.Int("expected_release_count", len(releaseKeys)),
 			slog.Int("observed_release_count", len(snapshot.Releases)), slog.Bool("snapshot_unavailable", err != nil))
 	}
-	if acceptedArtist {
-		acceptedSource := ProviderSource{
-			ID: fence.ProviderSourceID, ProviderID: fence.ProviderID, Namespace: fence.Namespace,
-			Endpoint: fence.Endpoint, ConfigurationIdentity: fence.ConfigurationIdentity,
-		}
-		if versioned {
-			if err := validateCanonicalArtistReceiptOwnership(ctx, tx, evaluation.TargetRunID, acceptedSource, releaseKeys, keys); err != nil {
-				return fmt.Errorf("replace incoming matches: validate accepted artist responses: %w", err)
-			}
-		} else if _, err := validateAcceptedMatchingArtistResponsesTx(ctx, tx, evaluation.TargetRunID, acceptedSource, snapshot, keys); err != nil {
-			return fmt.Errorf("replace incoming matches: validate accepted artist responses: %w", err)
-		}
-	} else if !versioned && snapshot.AcceptedProjectionRevision != fence.AcceptedProjectionRevision {
+	if !versioned && snapshot.AcceptedProjectionRevision != fence.AcceptedProjectionRevision {
 		attrs := []slog.Attr{slog.String("provider_source_id", fence.ProviderSourceID.String()),
 			slog.String("expected_revision", fence.AcceptedProjectionRevision), slog.String("observed_revision", snapshot.AcceptedProjectionRevision)}
 		return matchConflict("provider_projection_revision", append(attrs, matchingProjectionDiagnostics(fence.ObservedProjection, snapshot)...)...)
@@ -1168,25 +1158,8 @@ func canonicalProviderFenceVersion(evaluation IncomingMatchEvaluation) (bool, er
 	return true, nil
 }
 
-// Keep the run-owned receipt and discovery provenance proof without comparing
-// the receipt to a mutable shared response or its legacy projection digest.
-func validateCanonicalArtistReceiptOwnership(ctx context.Context, tx bun.Tx, runID uuid.UUID, source ProviderSource, releaseKeys, keys []string) error {
-	// Reconstruct from the sealed discovery and hydration manifests, which name
-	// exact requests. A compact header and a full lookup may share a cache key.
-	snapshot, err := readCanonicalAcceptedArtistMatchingSnapshot(ctx, tx, runID, releaseKeys, keys)
-	if err != nil {
-		return err
-	}
-	if snapshot.Source.ID != source.ID || snapshot.Source.ProviderID != source.ProviderID ||
-		snapshot.Source.Namespace != source.Namespace || snapshot.Source.Endpoint != source.Endpoint ||
-		snapshot.Source.ConfigurationIdentity != source.ConfigurationIdentity {
-		return errors.New("accepted artist matching source differs from seal")
-	}
-	return nil
-}
-
-func legacyMatchingDiscoveryWithoutProvenance(acceptedArtist bool, targetFenceVersion int, key string) bool {
-	return !acceptedArtist && targetFenceVersion != 2 &&
+func legacyMatchingDiscoveryWithoutProvenance(targetFenceVersion int, key string) bool {
+	return targetFenceVersion != 2 &&
 		(strings.HasPrefix(key, "artist-search:") || strings.HasPrefix(key, "artist-release-browse:") || strings.HasPrefix(key, "artist-discography:") ||
 			strings.HasPrefix(key, "release-search:") || strings.HasPrefix(key, "recording-search:"))
 }
@@ -1220,16 +1193,24 @@ func nullableBytes(value []byte) any {
 	return value
 }
 
+func readIncomingMatchEvaluationHeader(ctx context.Context, db bun.IDB, groupID uuid.UUID) (IncomingMatchEvaluationHeader, error) {
+	var header IncomingMatchEvaluationHeader
+	err := db.NewRaw(`SELECT group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch,
+		policy_version, provider_id, provider_source_id, provider_configuration_identity, provider_namespace, provider_endpoint,
+		cache_key, cache_revision, provider_snapshot_revision, provider_fences, evaluated_at,
+		matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest,
+		canonical_dependencies, canonical_review_stale,
+		result_kind, calc_order, current_artist_input, current_fallback_input
+		FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &header)
+	return header, err
+}
+
 // Get returns the current evaluation authority, including evaluated-empty.
 func (repository *IncomingMatchCandidateRepository) Get(ctx context.Context, groupID uuid.UUID) (*IncomingMatchEvaluationHeader, []IncomingMatchCandidate, error) {
 	var header IncomingMatchEvaluationHeader
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		err := tx.NewRaw(`SELECT group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch,
-		policy_version, provider_id, provider_source_id, provider_configuration_identity, provider_namespace, provider_endpoint,
-		cache_key, cache_revision, provider_snapshot_revision, provider_fences, evaluated_at,
-		matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest,
-		frozen_authority_version, frozen_run_id, frozen_wait_revision, frozen_seal_digest, canonical_dependencies, canonical_review_stale
-		FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &header)
+		var err error
+		header, err = readIncomingMatchEvaluationHeader(ctx, tx, groupID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -1263,12 +1244,7 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 			WHERE member.group_id=? ORDER BY identity.media_variant_id`, groupID).Scan(ctx, &result.CurrentLinkedManualMediaSourceIDs); err != nil {
 			return fmt.Errorf("get incoming match review manual links: %w", err)
 		}
-		var header IncomingMatchEvaluationHeader
-		err := tx.NewRaw(`SELECT group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch,
-			policy_version, provider_id, provider_source_id, provider_configuration_identity, provider_namespace, provider_endpoint,
-			cache_key, cache_revision, provider_snapshot_revision, provider_fences, evaluated_at,
-			matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest,
-			frozen_authority_version, frozen_run_id, frozen_wait_revision, frozen_seal_digest, canonical_dependencies, canonical_review_stale FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &header)
+		header, err := readIncomingMatchEvaluationHeader(ctx, tx, groupID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -1295,6 +1271,31 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 			return err
 		}
 		if current {
+			switch header.ResultKind {
+			case MatchingArtistCurrentResultKind:
+				graph, err := readArtistCurrentReviewProjection(ctx, tx, header.CurrentArtistInput, nil)
+				if err != nil {
+					return err
+				}
+				header.EvaluationEvidence, err = currentArtistDisplayEvidence(header.EvaluationEvidence, graph)
+				if err != nil {
+					return err
+				}
+				captures, err := readActiveReviewCaptures(ctx, tx, activity)
+				if err != nil {
+					return err
+				}
+				result.CurrentArtist = &IncomingMatchCurrentReviewInputs{Captures: captures, Projection: graph}
+			case MatchingFallbackCurrentResultKind:
+				captures, err := readActiveReviewCaptures(ctx, tx, activity)
+				if err != nil {
+					return err
+				}
+				header.EvaluationEvidence, result.CurrentFallback, err = readFallbackCurrentReviewEvidence(ctx, tx, header, result.Members, captures)
+				if err != nil {
+					return err
+				}
+			}
 			result.Header = &header
 		}
 		return nil

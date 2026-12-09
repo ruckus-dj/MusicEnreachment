@@ -82,6 +82,14 @@ export const incomingMessages = {
       "Group or matching mode changed. Refresh them before trying again.",
     confirmConflict:
       "Evaluation or group data changed. Your draft is saved; refresh the evaluation manually before creating a new preview.",
+    selectedEditionRecordingDataRequired:
+      "The selected edition's recording data is not ready yet. No changes were saved.",
+    selectedEditionRecordingDataIncomplete:
+      "Some recordings for the selected edition are still missing. Load them again, then retry the preview.",
+    selectedEditionRecordingDataError:
+      "Could not load the selected edition's recording data. Try again.",
+    loadSelectedEditionRecordings: "Load recordings for this edition",
+    loadSelectedEditionRecordingsPending: "Loading recordings…",
     draftTargetsChanged:
       "Some edited positions moved or are missing in the refreshed evaluation. Your edits are saved. Review the new layout before previewing.",
     groupsLoadError: "Could not load groups.",
@@ -220,6 +228,14 @@ export const incomingMessages = {
       "Данные группы или режима изменились. Обновите их вручную перед новой попыткой.",
     confirmConflict:
       "Данные оценки или группы изменились. Черновик сохранён; обновите оценку вручную перед новым предпросмотром.",
+    selectedEditionRecordingDataRequired:
+      "Данные записей выбранного издания ещё не готовы. Изменения не сохранены.",
+    selectedEditionRecordingDataIncomplete:
+      "Часть записей выбранного издания всё ещё отсутствует. Загрузите их ещё раз, затем повторите предпросмотр.",
+    selectedEditionRecordingDataError:
+      "Не удалось загрузить данные записей выбранного издания. Повторите попытку.",
+    loadSelectedEditionRecordings: "Загрузить записи выбранного издания",
+    loadSelectedEditionRecordingsPending: "Загружаем записи…",
     draftTargetsChanged:
       "В обновлённой оценке некоторые изменённые позиции переместились или исчезли. Черновик сохранён. Проверьте новую раскладку перед предпросмотром.",
     groupsLoadError: "Не удалось загрузить группы.",

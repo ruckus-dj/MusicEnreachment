@@ -154,6 +154,52 @@ export interface SourceAnalysisArtifactCleanupItemResult {
   state: string;
 }
 
+/**
+ * Current list presentation and filter state, not the durable operation state.
+ */
+export type OperationResponseDisplayState = typeof OperationResponseDisplayState[keyof typeof OperationResponseDisplayState];
+
+
+export const OperationResponseDisplayState = {
+  failed: 'failed',
+  running: 'running',
+  queued: 'queued',
+  waiting_retry: 'waiting_retry',
+  waiting_dependency: 'waiting_dependency',
+  unconfirmed: 'unconfirmed',
+} as const;
+
+export type PublicationReconciliationDependencyDisplayState = typeof PublicationReconciliationDependencyDisplayState[keyof typeof PublicationReconciliationDependencyDisplayState];
+
+
+export const PublicationReconciliationDependencyDisplayState = {
+  failed: 'failed',
+  running: 'running',
+  queued: 'queued',
+  waiting_retry: 'waiting_retry',
+  waiting_dependency: 'waiting_dependency',
+  unconfirmed: 'unconfirmed',
+  succeeded: 'succeeded',
+} as const;
+
+export type PublicationReconciliationDependencyKind = typeof PublicationReconciliationDependencyKind[keyof typeof PublicationReconciliationDependencyKind];
+
+
+export const PublicationReconciliationDependencyKind = {
+  blocking_publication: 'blocking_publication',
+  successor: 'successor',
+} as const;
+
+export interface PublicationReconciliationDependency {
+  display_state: PublicationReconciliationDependencyDisplayState;
+  kind: PublicationReconciliationDependencyKind;
+  operation_id: string;
+  retry_scheduled_at?: string;
+  safe_error?: string;
+  stage: string;
+  state: string;
+}
+
 export interface OperationTargetRef {
   artist_id?: string;
   group_id?: string;
@@ -172,10 +218,19 @@ export interface OperationResponse {
   /** @nullable */
   cleanup_results?: SourceAnalysisArtifactCleanupItemResult[] | null;
   created_at: string;
+  /** Current list presentation and filter state, not the durable operation state. */
+  display_state?: OperationResponseDisplayState;
   finished_at?: string;
   id: string;
   kind: string;
   matching_recheck_member?: boolean;
+  /** Related work for a publication reconciliation parked behind a retained attempt. Only populated by the current list; not a retry authorization. */
+  reconciliation_dependency?: PublicationReconciliationDependency;
+  /**
+     * Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume.
+     * @nullable
+     */
+  retry_scheduled_at?: string | null;
   safe_error?: string;
   stage: string;
   started_at?: string;
@@ -2064,6 +2119,31 @@ export interface MatchingManualPreview {
   selected_release: MatchingReviewRelease;
 }
 
+export interface MatchingManualRecordingBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** @minLength 1 */
+  expected_evaluation_revision: string;
+  provider_release_id: string;
+}
+
+export type MatchingManualRecordingReadinessState = typeof MatchingManualRecordingReadinessState[keyof typeof MatchingManualRecordingReadinessState];
+
+
+export const MatchingManualRecordingReadinessState = {
+  ready: 'ready',
+  pending: 'pending',
+  incomplete: 'incomplete',
+} as const;
+
+export interface MatchingManualRecordingReadiness {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** @nullable */
+  missing_recording_ids: string[] | null;
+  state: MatchingManualRecordingReadinessState;
+}
+
 export interface MatchingRecheckAbandonmentPosition {
   committed: boolean;
   operation_id: string;
@@ -2174,6 +2254,18 @@ export interface OperationsBody {
   operations: OperationResponse[] | null;
 }
 
+export type OperationsPipelineArtworkFailureReason = typeof OperationsPipelineArtworkFailureReason[keyof typeof OperationsPipelineArtworkFailureReason];
+
+
+export const OperationsPipelineArtworkFailureReason = {
+  automatic_album_cover_unavailable: 'automatic_album_cover_unavailable',
+} as const;
+
+export interface OperationsPipelineArtworkFailure {
+  reason: OperationsPipelineArtworkFailureReason;
+  release_id: string;
+}
+
 export interface OperationsPipelineRunning {
   kind: string;
   operation_id?: string;
@@ -2189,9 +2281,53 @@ export interface OperationsPipelinePool {
   running: OperationsPipelineRunning[] | null;
 }
 
+export type OperationsPipelineLyricsFailureReason = typeof OperationsPipelineLyricsFailureReason[keyof typeof OperationsPipelineLyricsFailureReason];
+
+
+export const OperationsPipelineLyricsFailureReason = {
+  automatic_album_lyrics_unavailable: 'automatic_album_lyrics_unavailable',
+} as const;
+
+export interface OperationsPipelineLyricsFailure {
+  reason: OperationsPipelineLyricsFailureReason;
+  release_id: string;
+}
+
+export type OperationsPipelineManualFailureReason = typeof OperationsPipelineManualFailureReason[keyof typeof OperationsPipelineManualFailureReason];
+
+
+export const OperationsPipelineManualFailureReason = {
+  automatic_album_manual_source_required: 'automatic_album_manual_source_required',
+  automatic_album_manual_lyrics_required: 'automatic_album_manual_lyrics_required',
+} as const;
+
+export interface OperationsPipelineManualFailure {
+  position_id: string;
+  reason: OperationsPipelineManualFailureReason;
+  release_id: string;
+}
+
 export interface OperationsPipelineStage {
+  /**
+     * @maxItems 10
+     * @nullable
+     */
+  artwork_failures?: OperationsPipelineArtworkFailure[] | null;
+  artwork_failures_truncated?: boolean;
   errors: number;
+  /**
+     * @maxItems 10
+     * @nullable
+     */
+  lyrics_failures?: OperationsPipelineLyricsFailure[] | null;
+  lyrics_failures_truncated?: boolean;
   manual: number;
+  /**
+     * @maxItems 10
+     * @nullable
+     */
+  manual_failures?: OperationsPipelineManualFailure[] | null;
+  manual_failures_truncated?: boolean;
   name: string;
   pending: number;
 }
@@ -2850,6 +2986,14 @@ query: string;
 limit?: number;
 };
 
+export type GetIncomingGroupMatchingSelectedEditionRecordingsParams = {
+/**
+ * @minLength 1
+ */
+expected_evaluation_revision: string;
+provider_release_id: string;
+};
+
 export type SearchLibraryArtistReferencesParams = {
 /**
  * @minimum 1
@@ -3028,6 +3172,9 @@ export const ListOperationsToolDiscovery = {
 } as const;
 
 export type ListCurrentOperationsParams = {
+/**
+ * Filters the current display state: running requires active delivery, queued includes waiting dependencies and retry backoff, and attention includes failures, running work, retry backoff and unconfirmed execution.
+ */
 status?: ListCurrentOperationsStatus;
 kind?: ListCurrentOperationsKind;
 /**

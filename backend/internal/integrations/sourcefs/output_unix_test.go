@@ -64,3 +64,26 @@ func TestOutputCreateDirExclusiveDoesNotAdoptSymlink(t *testing.T) {
 		t.Fatalf("outside directory changed: entries=%v error=%v", entries, err)
 	}
 }
+
+func TestOutputCreateDirExclusiveRemainsPrivate(t *testing.T) {
+	t.Parallel()
+
+	root, err := NewOutputOpener().OpenRoot(t.Context(), unixTempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	child, err := root.CreateDirExclusive(t.Context(), "private")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = child.Close() }()
+	info, err := child.Stat(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode&0o077 != 0 {
+		t.Errorf("private child has group or other permissions: %04o", mode)
+	}
+}

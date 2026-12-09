@@ -448,6 +448,12 @@ func isCompoundDiscographyOperation(operation *persistence.Operation) bool {
 // ExecuteDurableOperation reloads immutable intent from persistence and only
 // applies provider data while the saved configuration/source fence still matches.
 func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context, operations *Operations, id uuid.UUID, jobID int64) error {
+	return service.ExecuteDurableOperationDelivery(ctx, operations, id, jobID, 0, 0)
+}
+
+// ExecuteDurableOperationDelivery adds River's bounded retry budget for
+// transient failures of direct MusicBrainz lookups.
+func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context.Context, operations *Operations, id uuid.UUID, jobID int64, riverAttempt, riverMaxAttempts int) error {
 	operation, err := service.operations.GetOperation(ctx, id)
 	if err != nil {
 		return err
@@ -455,6 +461,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 	if operation.RiverJobID == nil || *operation.RiverJobID != jobID || operation.State == "succeeded" || operation.State == "failed" {
 		return nil
 	}
+	boundedLookup := isDirectMusicBrainzLookupKind(operation.Kind) && riverAttempt > 0 && riverMaxAttempts > 0
 	provideractivity.MarkWaitingLimit(operation.ID)
 	defer provideractivity.Clear(operation.ID)
 	ctx = provideractivity.WithOperation(ctx, operation.ID)
@@ -466,7 +473,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			return err
 		}
 		defer release()
-		if delay := service.fetchGate.cooldownRemaining(key); delay > 0 {
+		if delay := service.fetchGate.cooldownRemaining(key); delay > 0 && !boundedLookup {
 			// This delivery has not contacted the provider. Keep it retryable
 			// without claiming it or starting a durable TTL failure cooldown.
 			return river.JobSnooze(delay)
@@ -586,15 +593,6 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 		if captured {
 			return succeed("provider_result_reused")
 		}
-		receipt, err := service.cache.ReplayAutomaticFallbackLookupReceipt(ctx, persistence.ProviderDeliveryFence{
-			OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch,
-		})
-		if err != nil {
-			return service.failProviderOperation(ctx, operations, operation, epoch, err)
-		}
-		if receipt != nil {
-			return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_fallback_lookup_reused")
-		}
 	}
 	if operation.Kind == "provider_artist_search" || operation.Kind == "provider_release_search" || operation.Kind == "provider_artist_release_browse" {
 		captured, err := service.cache.HasCapturedManualPickerSearchResult(ctx, persistence.ProviderDeliveryFence{
@@ -619,6 +617,12 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 				cacheUsable = musicbrainz.ValidateLookupPayload("release", intent.MBID, response.Payload) == nil
 			case "provider_recording_lookup":
 				cacheUsable = musicbrainz.ValidateLookupPayload("recording", intent.MBID, response.Payload) == nil
+				if cacheUsable {
+					cacheUsable, err = service.cache.CanReuseRecordingLookupForMatching(ctx, operation.ID, response, intent.MBID, *operation.ProviderConfigurationIdentity)
+					if err != nil {
+						return service.failProviderOperation(ctx, operations, operation, epoch, err)
+					}
+				}
 			case "provider_artist_lookup":
 				cacheUsable = musicbrainz.ValidateLookupPayload("artist", intent.MBID, response.Payload) == nil
 				if cacheUsable {
@@ -645,14 +649,6 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			if err != nil {
 				return service.failProviderOperation(ctx, operations, operation, epoch, err)
 			}
-			if operation.Kind == "provider_release_lookup" {
-				_, err = service.cache.CaptureSuccessfulAutomaticFallbackLookupReuse(ctx, persistence.ProviderDeliveryFence{
-					OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch,
-				}, response)
-				if err != nil {
-					return service.failProviderOperation(ctx, operations, operation, epoch, err)
-				}
-			}
 			return succeed("provider_cache_reused")
 		}
 	}
@@ -671,6 +667,20 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("provider source changed"))
 	}
 	fetchKey := providerFetchKey{source.ID, config.Identity, *operation.ProviderCacheKey}
+	var lookupDeadline time.Time
+	if boundedLookup {
+		started := operations.now()
+		if operation.StartedAt != nil {
+			started = *operation.StartedAt
+		}
+		lookupDeadline = started.Add(musicBrainzLookupRetryWindow)
+		if !operations.now().Before(lookupDeadline) {
+			return service.failProviderOperation(ctx, operations, operation, epoch, errMusicBrainzLookupDeadline)
+		}
+		if delay := service.fetchGate.cooldownRemaining(fetchKey); delay > 0 {
+			return service.snoozeMusicBrainzLookup(ctx, operations, operation, artistDelivery, lookupDeadline, delay)
+		}
+	}
 	ticket := persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, CacheKey: *operation.ProviderCacheKey, ConfigurationIdentity: config.Identity}
 	provider, err := service.factory.MusicBrainzForConfig(ctx, config)
 	if err != nil {
@@ -703,17 +713,31 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 		})
 	}
 	if !intent.TTLRefresh && !intent.InitialAcquisition && !intent.RematchCandidate && !isDiscoveryKey(ticket.CacheKey) {
-		ticket, err = service.cache.BeginRefresh(ctx, source.ID, ticket.CacheKey, config.Identity)
-		if err != nil {
-			return service.failProviderOperation(ctx, operations, operation, epoch, err)
+		if boundedLookup {
+			ctx = musicbrainz.WithPreWireCheck(ctx, func(ctx context.Context) error {
+				var err error
+				ticket, err = service.cache.BeginRefresh(ctx, source.ID, *operation.ProviderCacheKey, config.Identity)
+				return err
+			})
+		} else {
+			ticket, err = service.cache.BeginRefresh(ctx, source.ID, ticket.CacheKey, config.Identity)
+			if err != nil {
+				return service.failProviderOperation(ctx, operations, operation, epoch, err)
+			}
 		}
 	}
 	var payload []byte
 	var revision string
 	var graph persistence.ProviderGraph
+	requestCtx := ctx
+	if boundedLookup {
+		var cancel context.CancelFunc
+		requestCtx, cancel = context.WithDeadlineCause(musicbrainz.WithDurableLookupRetries(ctx), lookupDeadline, errMusicBrainzLookupDeadline)
+		defer cancel()
+	}
 	switch operation.Kind {
 	case "provider_artist_lookup":
-		result, fetchErr := provider.LookupArtist(ctx, intent.MBID)
+		result, fetchErr := provider.LookupArtist(requestCtx, intent.MBID)
 		err = fetchErr
 		if err == nil {
 			payload = result.Raw
@@ -722,7 +746,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			}
 		}
 	case "provider_release_lookup":
-		result, fetchErr := provider.LookupRelease(ctx, intent.MBID)
+		result, fetchErr := provider.LookupRelease(requestCtx, intent.MBID)
 		err = fetchErr
 		if err == nil {
 			payload = result.Raw
@@ -731,7 +755,7 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			}
 		}
 	case "provider_recording_lookup":
-		result, fetchErr := provider.LookupRecording(ctx, intent.MBID)
+		result, fetchErr := provider.LookupRecording(requestCtx, intent.MBID)
 		err = fetchErr
 		if err == nil {
 			payload = result.Raw
@@ -778,8 +802,26 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 			return issueErr
 		}
 	}
+	if boundedLookup && err != nil {
+		if errors.Is(context.Cause(requestCtx), errMusicBrainzLookupDeadline) {
+			return service.failProviderOperation(ctx, operations, operation, epoch, errMusicBrainzLookupDeadline)
+		}
+		var cooldown *musicbrainz.LookupCooldownError
+		if errors.As(err, &cooldown) && ctx.Err() == nil {
+			return service.snoozeMusicBrainzLookup(ctx, operations, operation, artistDelivery, lookupDeadline, cooldown.Remaining)
+		}
+	}
 	if !intent.TTLRefresh && ctx.Err() == nil && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) && !isDiscoveryKey(fetchKey.cacheKey) {
 		service.fetchGate.pause(fetchKey)
+	}
+	retryReason := musicBrainzLookupRetryReason(err)
+	if ctx.Err() == nil && retryReason != "" && canRetryMusicBrainzLookup(operation.Kind, riverAttempt, riverMaxAttempts) {
+		if err := service.releaseMusicBrainzLookupDelivery(ctx, artistDelivery); err != nil {
+			return err
+		}
+		// Returning an error lets River back off and count the retry on this
+		// same job. Do not settle the operation or wake matching yet.
+		return errors.New(retryReason)
 	}
 	if err == nil && len(payload) == 0 {
 		err = fmt.Errorf("MusicBrainz response body is missing")
@@ -804,14 +846,74 @@ func (service *ProviderFetchService) ExecuteDurableOperation(ctx context.Context
 
 func (service *ProviderFetchService) failProviderOperation(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch int64, cause error) error {
 	stage := "provider_fetch_failed"
-	if errors.Is(cause, musicbrainz.ErrTemporarilyUnavailable) && ctx.Err() == nil {
+	safe := "MusicBrainz request failed; cached data was retained."
+	if reason := musicbrainz.UnavailableReason(cause); reason != "" && ctx.Err() == nil {
 		stage = persistence.MusicBrainzUnavailableStage
+		safe = reason + " Cached data was retained. Retry the operation when MusicBrainz is available."
+	} else if errors.Is(cause, musicbrainz.ErrLookupAdmissionTimeout) {
+		safe = musicBrainzLookupAdmissionTimeoutMessage + " Cached data was retained. Retry when provider load is lower."
+	} else if errors.Is(cause, errMusicBrainzLookupDeadline) {
+		safe = "The MusicBrainz lookup retry window expired. Cached data was retained. Retry when MusicBrainz is available."
 	}
-	if err := operations.FailForProviderDelivery(ctx, operation, epoch, stage, "MusicBrainz request failed; cached data was retained."); err != nil {
+	if err := operations.FailForProviderDelivery(ctx, operation, epoch, stage, safe); err != nil {
 		return err
 	}
 	// The safe user-facing failure is persisted; do not make River retry a settled operation.
 	return nil
+}
+
+// This deadline is per durable attempt, not per River delivery. StartedAt is
+// retained across redelivery and reset by an explicit operation retry.
+const musicBrainzLookupRetryWindow = 2 * time.Minute
+const musicBrainzLookupAdmissionTimeoutMessage = "The MusicBrainz lookup timed out waiting for provider capacity."
+
+var errMusicBrainzLookupDeadline = errors.New("MusicBrainz lookup retry window expired")
+
+func (service *ProviderFetchService) snoozeMusicBrainzLookup(ctx context.Context, operations *Operations, operation *persistence.Operation, fence persistence.ProviderDeliveryFence, deadline time.Time, delay time.Duration) error {
+	remaining := deadline.Sub(operations.now())
+	if remaining <= 0 {
+		return service.failProviderOperation(ctx, operations, operation, fence.ExecutionEpoch, errMusicBrainzLookupDeadline)
+	}
+	if err := service.releaseMusicBrainzLookupDelivery(ctx, fence); err != nil {
+		return err
+	}
+	// No wire attempt was made. At the deadline the original delivery
+	// wakes and fails the operation rather than extending the cooldown wait.
+	return river.JobSnooze(min(remaining, delay))
+}
+
+func (service *ProviderFetchService) releaseMusicBrainzLookupDelivery(ctx context.Context, fence persistence.ProviderDeliveryFence) error {
+	released, err := service.cache.ReleaseMusicBrainzLookupDeliveryForRetry(ctx, fence)
+	if err != nil {
+		return err
+	}
+	if !released {
+		return errors.New("MusicBrainz lookup no longer owns its delivery claim")
+	}
+	return nil
+}
+
+// Only direct lookups have fenced terminal recovery for this job kind if River
+// cancels or discards the delivery before the worker can settle it.
+func canRetryMusicBrainzLookup(kind string, attempt, maxAttempts int) bool {
+	const maxLookupAttempts = 3
+	return isDirectMusicBrainzLookupKind(kind) && attempt > 0 && attempt < min(maxLookupAttempts, maxAttempts)
+}
+
+func musicBrainzLookupRetryReason(err error) string {
+	if errors.Is(err, musicbrainz.ErrLookupAdmissionTimeout) {
+		return musicBrainzLookupAdmissionTimeoutMessage
+	}
+	return musicbrainz.UnavailableReason(err)
+}
+
+func isDirectMusicBrainzLookupKind(kind string) bool {
+	switch kind {
+	case "provider_release_lookup", "provider_recording_lookup", "provider_artist_lookup":
+		return true
+	default:
+		return false
+	}
 }
 
 // executeArtistDiscographyOperation performs the compound artist-release browse

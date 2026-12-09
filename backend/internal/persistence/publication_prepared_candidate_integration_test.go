@@ -83,7 +83,7 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate := validPreparedCandidateForTest()
+	candidate := validPreparedCandidateForTest(t)
 	candidate.InputsDigest = PublicationPreparedCandidateInputsDigest(attempt)
 	candidate.Result.Observation.RelativePath = input.AudioUpgrade.Current.RelativePath
 	candidate.Result.Observation.QualityPolicyVersion = input.QualityPolicyVersion

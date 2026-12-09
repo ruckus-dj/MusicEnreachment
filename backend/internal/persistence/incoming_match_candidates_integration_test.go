@@ -130,6 +130,11 @@ func (inserter *localMatchingPublicationReconcileInserter) InsertTx(ctx context.
 
 func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, configureRelease ...func(json.RawMessage) json.RawMessage) *incomingMatchFixture {
 	t.Helper()
+	return newIncomingMatchFixtureWithPaths(t, ctx, db, []string{"album/one.flac", "album/two.flac"}, configureRelease...)
+}
+
+func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun.DB, paths []string, configureRelease ...func(json.RawMessage) json.RawMessage) *incomingMatchFixture {
+	t.Helper()
 	inventory := persistence.NewSourceInventoryRepository(db)
 	root := createInventoryRoot(t, ctx, inventory, "/srv/incoming-match-candidates")
 	root.ProcessingMode = service.SourceProcessingModeStaged
@@ -138,7 +143,7 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 	}
 	establishInventory(t, ctx, db, root)
 	var works []*persistence.SourceAnalysisWork
-	for _, path := range []string{"album/one.flac", "album/two.flac"} {
+	for _, path := range paths {
 		location := insertAnalysisLocation(t, ctx, db, root.ID, path, 4096, probeMtime())
 		work := normalizedWork(t, ctx, inventory, root, location, false,
 			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"},
@@ -212,15 +217,15 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 	if err != nil {
 		t.Fatalf("read persisted groups: %v", err)
 	}
-	if len(groups) != 1 || len(groups[0].Members) != 2 {
-		t.Fatalf("real captures grouped as %#v, want one group with both files", groups)
+	if len(groups) != 1 || len(groups[0].Members) != len(paths) {
+		t.Fatalf("real captures grouped as %#v, want one group with %d files", groups, len(paths))
 	}
 	groupSnapshot, err := service.NewIncomingGroups(grouping).Snapshot(ctx)
 	if err != nil {
 		t.Fatalf("read service grouping snapshot: %v", err)
 	}
-	if len(groupSnapshot.Groups) != 1 || len(groupSnapshot.Groups[0].Members) != 2 {
-		t.Fatalf("service grouping snapshot = %+v, want one group with both files", groupSnapshot.Groups)
+	if len(groupSnapshot.Groups) != 1 || len(groupSnapshot.Groups[0].Members) != len(paths) {
+		t.Fatalf("service grouping snapshot = %+v, want one group with %d files", groupSnapshot.Groups, len(paths))
 	}
 	groupRevision, err := service.IncomingGroupsRevision(groupSnapshot.Groups)
 	if err != nil {

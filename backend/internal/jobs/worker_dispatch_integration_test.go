@@ -141,7 +141,7 @@ func TestInstallationWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	}
 }
 
-func TestMoveWorkerRiverRecoversPublishedTargetBeforeOwnershipJournalPostgreSQL(t *testing.T) {
+func TestMoveWorkerRiverPreservesTargetWithoutCompletedPublicationPostgreSQL(t *testing.T) {
 	t.Parallel()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	databaseURL := testpostgres.URL(t, database)
@@ -205,11 +205,17 @@ func TestMoveWorkerRiverRecoversPublishedTargetBeforeOwnershipJournalPostgreSQL(
 	if err != nil {
 		t.Fatalf("write pre-publication journal: %v", err)
 	}
-	if publication.Files[0].Owned {
-		t.Fatal("fixture journal already claims publication ownership")
+	info, err := os.Lstat(payloadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp := observeToolFile(info)
+	publication.Files[0].Payload = &stamp
+	if err := saveMovePublication(staging, publication); err != nil {
+		t.Fatal(err)
 	}
 	// This durable fixture represents a process stop after os.Link created the
-	// target but before the publication record could mark that target as owned.
+	// target but before the publication record marked the link complete.
 	if err := os.MkdirAll(filepath.Dir(file.TargetPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +230,7 @@ func TestMoveWorkerRiverRecoversPublishedTargetBeforeOwnershipJournalPostgreSQL(
 	worker.SetMoveWorker(NewMoveWorker(boundaryRepository, workerOperations, registry, platform, tools.NewLifecycle(&dispatchRunner{})))
 	session := newDispatchRiverSession(t, ctx, databaseURL, database, worker)
 	defer session.close(t)
-	events, cancelEvents := session.client.Subscribe(river.EventKindJobCompleted)
+	events, cancelEvents := session.client.Subscribe(river.EventKindJobFailed, river.EventKindJobCompleted)
 	defer cancelEvents()
 	snapshot, err := json.Marshal(preflight.Snapshot)
 	if err != nil {
@@ -235,17 +241,27 @@ func TestMoveWorkerRiverRecoversPublishedTargetBeforeOwnershipJournalPostgreSQL(
 		InputSnapshot: snapshot,
 	}
 	if err := repository.CreateOperationAndEnqueue(ctx, operation, session.client,
-		service.OperationJobArgs{OperationID: operationID}, nil); err != nil {
+		service.OperationJobArgs{OperationID: operationID}, &river.InsertOpts{MaxAttempts: 1}); err != nil {
 		t.Fatalf("enqueue publication recovery delivery: %v", err)
 	}
-	awaitRiverCompletion(t, ctx, events, *operation.RiverJobID)
-	assertOperationState(t, ctx, repository, operationID, "succeeded")
+	select {
+	case event := <-events:
+		if event == nil || event.Job == nil || event.Job.ID != *operation.RiverJobID || event.Kind != river.EventKindJobFailed ||
+			len(event.Job.Errors) == 0 || !strings.Contains(event.Job.Errors[len(event.Job.Errors)-1].Error, "move the file aside") {
+			t.Fatalf("expected actionable publication conflict, got %#v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	currentRoot, exists, err := registry.GetToolsDirectory(ctx)
-	if err != nil || !exists || currentRoot != newRoot {
+	if err != nil || !exists || currentRoot != oldRoot {
 		t.Fatalf("root after publication-journal recovery = %q, %v, %v", currentRoot, exists, err)
 	}
-	if _, err := os.Stat(staging); !os.IsNotExist(err) {
-		t.Fatalf("publication recovery left staging: %v", err)
+	if got, err := os.ReadFile(file.TargetPath); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("ambiguous target changed: %q, %v", got, err)
+	}
+	if _, err := os.Stat(staging); err != nil {
+		t.Fatalf("publication recovery discarded staging: %v", err)
 	}
 }
 

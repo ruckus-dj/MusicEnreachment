@@ -2,7 +2,6 @@ package persistence
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -141,13 +140,12 @@ func (repository *SetupManagerRepository) AdmitObsoletePublicationOutputCleanupT
 	}
 	if request.Epoch == uuid.Nil || request.PositionID == uuid.Nil || request.Generation == uuid.Nil ||
 		request.NamespaceClaimID == uuid.Nil || request.RelativePath == "" || request.NativePath == "" ||
-		request.FileSize < 0 || len(request.SHA256) != sha256.Size || request.ModifiedAt.IsZero() {
+		request.FileSize < 0 || request.ModifiedAt.IsZero() {
 		return nil, errors.New("admit obsolete publication output cleanup: invalid output authority")
 	}
 	if !frozenPublicationRelativePath(request.RelativePath) || !filepath.IsAbs(request.NativePath) ||
-		!validCleanupDirectoryIdentity(request.OutputRootIdentity) || !validCleanupDirectoryIdentity(request.ParentIdentity) ||
-		request.OutputRootIdentity.Platform != request.ParentIdentity.Platform {
-		return nil, errors.New("admit obsolete publication output cleanup: invalid path or directory identity")
+		filepath.Clean(request.NativePath) != request.NativePath {
+		return nil, errors.New("admit obsolete publication output cleanup: invalid path")
 	}
 	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 		return nil, fmt.Errorf("admit obsolete publication output cleanup: lock output admission gate: %w", err)
@@ -219,20 +217,11 @@ func (repository *SetupManagerRepository) AdmitObsoletePublicationOutputCleanupT
 	if err := repository.CreateOperationWith(ctx, tx, operation); err != nil {
 		return nil, fmt.Errorf("admit obsolete publication output cleanup: create operation: %w", err)
 	}
-	rootIdentity, err := json.Marshal(request.OutputRootIdentity)
-	if err != nil {
-		return nil, fmt.Errorf("admit obsolete publication output cleanup: encode output root identity: %w", err)
-	}
-	parentIdentity, err := json.Marshal(request.ParentIdentity)
-	if err != nil {
-		return nil, fmt.Errorf("admit obsolete publication output cleanup: encode parent identity: %w", err)
-	}
 	row := &ObsoletePublicationOutputCleanup{
 		OperationID: operationID, Epoch: request.Epoch, PositionID: request.PositionID,
 		Generation: request.Generation, RelativePath: request.RelativePath, NativePath: request.NativePath,
-		OutputRootIdentity: rootIdentity, ParentIdentity: parentIdentity,
 		NamespaceClaimID: request.NamespaceClaimID, FileSize: request.FileSize,
-		ModifiedAt: request.ModifiedAt.UTC(), SHA256: append([]byte(nil), request.SHA256...), State: "queued",
+		ModifiedAt: request.ModifiedAt.UTC(), State: "queued",
 	}
 	if _, err := tx.NewInsert().Model(row).Exec(ctx); err != nil {
 		return nil, fmt.Errorf("admit obsolete publication output cleanup: create authority: %w", err)
@@ -249,8 +238,4 @@ func (repository *SetupManagerRepository) AdmitObsoletePublicationOutputCleanupT
 		return nil, fmt.Errorf("admit obsolete publication output cleanup: bind River job: %w", err)
 	}
 	return operation, nil
-}
-
-func validCleanupDirectoryIdentity(identity PublicationDirectoryIdentity) bool {
-	return identity.Platform != "" && identity.Volume != "" && identity.FileID != ""
 }

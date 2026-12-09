@@ -44,7 +44,7 @@ func TestLegacyMatchingDiscoveryFenceClassifiesMissingProvenance(t *testing.T) {
 				CacheRevisions: map[string]*string{tc.key: &revision},
 			}}
 			err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				return lockAndValidateMatchProviderTx(ctx, tx, evaluation, false)
+				return lockAndValidateMatchProvider(ctx, tx, evaluation)
 			})
 			if !errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingDiscoveryProvenanceMissing) != tc.wantMissing {
 				t.Fatalf("provider fence error=%v, missing provenance=%t", err, tc.wantMissing)

@@ -4,7 +4,7 @@ package persistence
 
 import (
 	"context"
-	"crypto/sha256"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -76,14 +76,12 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 	if _, err := db.NewInsert().Model(&PublicationNamespaceReservation{NamespaceClaimID: obsoleteClaim, PositionID: position, Generation: obsoleteGeneration}).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256([]byte("old output"))
 	var cleanupOperation *Operation
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var err error
 		cleanupOperation, err = repository.AdmitObsoletePublicationOutputCleanupTx(ctx, tx, ObsoletePublicationOutputCleanupAdmission{
 			Epoch: epoch, PositionID: position, Generation: obsoleteGeneration, RelativePath: "obsolete.flac", NativePath: filepath.Join(oldRoot, "obsolete.flac"), NamespaceClaimID: obsoleteClaim,
-			OutputRootIdentity: PublicationDirectoryIdentity{Platform: "unix", Volume: "volume", FileID: "root"}, ParentIdentity: PublicationDirectoryIdentity{Platform: "unix", Volume: "volume", FileID: "parent"},
-			FileSize: 10, ModifiedAt: time.Now().UTC(), SHA256: digest[:],
+			FileSize: 10, ModifiedAt: time.Now().UTC(),
 		}, obsoleteCleanupTestInserter{}, func(id uuid.UUID) river.JobArgs { return ObsoletePublicationOutputCleanupJobArgs{OperationID: id} }, nil)
 		return err
 	}); err != nil {
@@ -91,6 +89,12 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 	}
 	recheck := seedMatchingRecheckBatch(t, db)
 	publish, candidate := uuid.New(), uuid.New()
+	prepared := validPreparedCandidateForTest(t)
+	prepared.OutputPath = oldRoot
+	preparedJSON, err := json.Marshal(prepared)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		job, err := newSourceRepublishRiverClient(t, ctx, db).InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: publish}, nil)
 		if err != nil {
@@ -102,8 +106,8 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO track_publication_attempt
-			(operation_id,position_id,epoch,expected_generation,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
-			VALUES (?,?,?,?,?,'rewrite','queued','{}','{}')`, publish, position, epoch, generation, candidate).Exec(ctx); err != nil {
+			(operation_id,position_id,epoch,expected_generation,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest,prepared_candidate)
+			VALUES (?,?,?,?,?,'rewrite','queued','{}','{}',?::jsonb)`, publish, position, epoch, generation, candidate, string(preparedJSON)).Exec(ctx); err != nil {
 			return err
 		}
 		_, err = tx.NewRaw(`INSERT INTO matching_local_recheck_publication(operation_id,recheck_id,output_epoch,position_id,
@@ -124,6 +128,21 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	staging, err := repository.ListRetiredPublicationStaging(ctx)
+	if err != nil || len(staging) != 1 || staging[0].Token != token || staging[0].OldRoot != oldRoot || len(staging[0].Directories) != 1 {
+		t.Fatalf("retired staging evidence = %+v, %v", staging, err)
+	}
+	entry := staging[0].Directories[0]
+	identity := prepared.Result.InstalledOwnership.Identity
+	if entry.OutputPath != oldRoot || entry.DirectoryName != prepared.DirectoryName || entry.FileName != prepared.FileName ||
+		entry.MTime == nil || *entry.MTime != *identity.MTime || entry.SizeBytes == nil || *entry.SizeBytes != *identity.SizeBytes {
+		t.Fatalf("retired staging file metadata = %+v", entry)
+	}
+	var fields int
+	if err := db.NewRaw(`SELECT count(*) FROM output_reset_journal, jsonb_object_keys(cleanup_outcomes->'publication_staging'->0)
+		WHERE token=?`, token).Scan(ctx, &fields); err != nil || fields != 5 {
+		t.Fatalf("retired staging metadata fields = %d, %v", fields, err)
 	}
 	var retired bool
 	if err := db.NewRaw(`SELECT NOT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)

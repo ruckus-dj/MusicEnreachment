@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 const matchingCatalogPageSize = 100
@@ -23,6 +22,18 @@ var ErrInvalidMatchingAcquisitionResponse = errors.New("invalid accepted matchin
 // provider child registered to it settled with a terminal failure. The parent
 // must not read a failed dependency as a successful acquisition step.
 var ErrMatchingAcquisitionProviderFailed = errors.New("matching acquisition provider dependency failed")
+
+var ErrMatchingAcquisitionRecordingCardsUnavailable = persistence.ErrMatchingRecordingCardsUnavailable
+
+// MatchingAcquisitionDependencyFailure carries the request that prevented the
+// acquisition from advancing. The worker persists it with the terminal parent.
+type MatchingAcquisitionDependencyFailure struct {
+	RequestID uuid.UUID
+	cause     error
+}
+
+func (failure MatchingAcquisitionDependencyFailure) Error() string { return failure.cause.Error() }
+func (failure MatchingAcquisitionDependencyFailure) Unwrap() error { return failure.cause }
 
 // ErrMatchingAcquisitionReceiptMissing means an immutable acquisition cannot
 // continue without re-admission; retrying the same delivery cannot create its
@@ -47,10 +58,6 @@ type matchingAcquisitionProvider interface {
 	PrepareOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error)
 }
 
-type matchingAcquisitionEvaluationSealReader interface {
-	GetMatchingAcquisitionEvaluationSeal(context.Context, uuid.UUID) (persistence.MatchingAcquisitionEvaluationInput, bool, error)
-}
-
 // matchingArtistResponseReader returns the immutable response accepted for one
 // durable artist-search, catalog-browse, or release-lookup request. Acquisition
 // ranking must read those bytes, not a newer payload later stored under the same
@@ -59,43 +66,8 @@ type matchingArtistResponseReader interface {
 	GetMatchingArtistResponse(context.Context, uuid.UUID, uuid.UUID) (*persistence.MatchingArtistResponse, error)
 }
 
-type matchingAcquisitionSealWriter interface {
-	SealMatchingAcquisitionEvaluation(context.Context, persistence.RiverInserter, uuid.UUID, persistence.MatchingAcquisitionSealRequest) (int64, bool, error)
-}
-
-type matchingAcquisitionCatalogKeyReader interface {
-	GetMatchingAcquisitionCatalogCacheKeys(context.Context, uuid.UUID) ([]string, error)
-}
-
 type matchingAcquisitionCaptureReader interface {
 	GetMatchingAcquisitionMetadataCapture(context.Context, uuid.UUID, string) ([]persistence.MatchingAcquisitionCapturedMember, string, bool, error)
-}
-
-// Catalog phase provenance is needed here because a provider cache scope may be
-// replaced after admission. Ranking must consume the bytes accepted by each
-// durable phase, not a newer response found under the same key.
-type matchingFallbackSearchReceiptReader interface {
-	GetMatchingFallbackSearchReceipt(context.Context, uuid.UUID, uuid.UUID) (*persistence.MatchingFallbackSearchReceipt, error)
-}
-
-type matchingFallbackCalculationReceiptReader interface {
-	GetMatchingFallbackCalculationReceipt(context.Context, uuid.UUID, int64) (*persistence.MatchingFallbackCalculationReceipt, error)
-}
-
-type matchingFallbackCalculationPreparer interface {
-	LoadMatchingFallbackCalculationContext(context.Context, uuid.UUID, int64) (persistence.MatchingFallbackCalculationContext, bool, error)
-}
-
-type matchingFallbackApplicabilityAdvancer interface {
-	AdvanceFallbackApplicabilityAndContinueForDelivery(context.Context, persistence.RiverInserter, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64, *persistence.MatchingProviderRequest, []persistence.MatchingProviderRequest) (bool, error)
-}
-
-type matchingFallbackHydrationCompleter interface {
-	CompleteFallbackHydrationForDelivery(context.Context, persistence.RiverInserter, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64) (bool, error)
-}
-
-type matchingEmptyFallbackPlanCompleter interface {
-	CompleteEmptyFallbackPlanAndContinueForDelivery(context.Context, persistence.RiverInserter, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64) (bool, error)
 }
 
 type matchingDeliveryReleaseHydrationStarter interface {
@@ -112,6 +84,51 @@ type MatchingAcquisitionService struct {
 
 func NewMatchingAcquisitionService(repository matchingAcquisitionRepository, providers matchingAcquisitionProvider, river persistence.RiverInserter) *MatchingAcquisitionService {
 	return &MatchingAcquisitionService{repository: repository, providers: providers, river: river}
+}
+
+func (acquisition *MatchingAcquisitionService) ContinueCurrentArtistCalculationWake(ctx context.Context, runID uuid.UUID, jobID int64, riverAttempt int) (bool, bool, error) {
+	writer, ok := acquisition.repository.(interface {
+		ContinueCurrentArtistCalculationForWake(context.Context, persistence.RiverInserter, uuid.UUID, int64, int) (bool, bool, error)
+	})
+	if !ok {
+		return false, false, nil
+	}
+	return writer.ContinueCurrentArtistCalculationForWake(ctx, acquisition.river, runID, jobID, riverAttempt)
+}
+
+// DispatchCurrentArtistHydration routes the selected artist shortlist before
+// legacy recording-wave receipts, statuses, and timestamps can veto it.
+func (acquisition *MatchingAcquisitionService) DispatchCurrentArtistHydration(
+	ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, jobID int64, claim persistence.MatchingDeliveryClaim,
+) (changed, handled bool, err error) {
+	if snapshot.Intent.SchemaVersion != 2 {
+		return false, false, nil
+	}
+	switch snapshot.Phase {
+	case persistence.MatchingAcquisitionArtistRecordingHydration:
+	case persistence.MatchingAcquisitionReleaseHydration:
+		var phase struct {
+			RankedReleaseIDs []string `json:"ranked_release_ids"`
+		}
+		if err := json.Unmarshal(snapshot.Input, &phase); err != nil {
+			return false, true, fmt.Errorf("decode current artist shortlist: %w", err)
+		}
+		// Nonempty selections still need the acquisition step that starts
+		// canonical recording hydration. [] explicitly selects no slots.
+		if phase.RankedReleaseIDs == nil || len(phase.RankedReleaseIDs) != 0 {
+			return false, false, nil
+		}
+	default:
+		return false, false, nil
+	}
+	writer, ok := acquisition.repository.(interface {
+		DispatchCurrentArtistCalculationForHydration(context.Context, persistence.RiverInserter, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64) (bool, error)
+	})
+	if !ok {
+		return false, true, fmt.Errorf("current artist calculation dispatcher is unavailable")
+	}
+	changed, err = writer.DispatchCurrentArtistCalculationForHydration(ctx, acquisition.river, runID, attempt, jobID, claim, snapshot.Revision)
+	return changed, true, err
 }
 
 // HydrateShortlist accepts an explicit caller-selected shortlist of catalog
@@ -167,34 +184,6 @@ func (acquisition *MatchingAcquisitionService) HydrateShortlist(ctx context.Cont
 	return starter.StartMatchingReleaseHydration(ctx, acquisition.river, runID, expectedRevision, phase, children)
 }
 
-// EvaluationSeal returns only the persisted write-once handoff. It is separate
-// from Advance so a sealed continuation cannot be mistaken for an acquisition
-// page or decoded as the legacy caller-authored evaluation plan.
-func (acquisition *MatchingAcquisitionService) EvaluationSeal(ctx context.Context, runID uuid.UUID) (persistence.MatchingAcquisitionEvaluationInput, bool, error) {
-	if acquisition == nil || acquisition.repository == nil {
-		return persistence.MatchingAcquisitionEvaluationInput{}, false, fmt.Errorf("matching acquisition service is unavailable")
-	}
-	snapshot, exists, err := acquisition.repository.GetMatchingAcquisition(ctx, runID)
-	if err != nil || !exists {
-		return persistence.MatchingAcquisitionEvaluationInput{}, false, err
-	}
-	if snapshot.Phase != "evaluation_sealed" {
-		return persistence.MatchingAcquisitionEvaluationInput{}, false, nil
-	}
-	reader, ok := acquisition.repository.(matchingAcquisitionEvaluationSealReader)
-	if !ok {
-		return persistence.MatchingAcquisitionEvaluationInput{}, false, fmt.Errorf("matching acquisition seal reader is unavailable")
-	}
-	input, exists, err := reader.GetMatchingAcquisitionEvaluationSeal(ctx, runID)
-	if err != nil {
-		return persistence.MatchingAcquisitionEvaluationInput{}, false, err
-	}
-	if !exists {
-		return persistence.MatchingAcquisitionEvaluationInput{}, false, fmt.Errorf("matching acquisition evaluation seal is missing")
-	}
-	return input, true, nil
-}
-
 func (acquisition *MatchingAcquisitionService) Advance(ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
 	if acquisition == nil || acquisition.repository == nil || acquisition.providers == nil || acquisition.river == nil {
 		return false, false, fmt.Errorf("matching acquisition service is unavailable")
@@ -212,57 +201,17 @@ func (acquisition *MatchingAcquisitionService) Advance(ctx context.Context, runI
 			return false, true, nil
 		}
 	}
-	if snapshot.FailedProviderDependency {
-		return false, true, ErrMatchingAcquisitionProviderFailed
+	if changed, handled, err := acquisition.DispatchCurrentArtistHydration(ctx, snapshot, runID, attempt, riverJobID, claim); handled || err != nil {
+		return changed, handled, err
 	}
-	if snapshot.Intent.SchemaVersion == 3 && snapshot.Phase == "waiting_policy" {
-		var output struct {
-			State  string `json:"state"`
-			Reason string `json:"reason"`
-		}
-		if json.Unmarshal(snapshot.Output, &output) != nil || output.State != "waiting_policy" || output.Reason != "fallback_plan_empty" || len(snapshot.Intent.FallbackQueryPlan) == 0 || len(snapshot.Intent.InitialProviderInputs) != 0 {
-			return false, true, fmt.Errorf("saved empty fallback plan disposition is invalid")
-		}
-		completer, ok := acquisition.repository.(matchingEmptyFallbackPlanCompleter)
-		if !ok {
-			return false, true, fmt.Errorf("empty fallback plan persistence is unavailable")
-		}
-		changed, err := completer.CompleteEmptyFallbackPlanAndContinueForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision)
-		return changed, true, err
-	}
-	if snapshot.Intent.SchemaVersion == 3 && snapshot.Phase == "fallback_search" {
-		return acquisition.advanceFallbackSearch(ctx, snapshot, runID, attempt, riverJobID, claim)
-	}
-	if snapshot.Intent.SchemaVersion == 3 && snapshot.Phase == persistence.MatchingAcquisitionFallbackHydration {
-		var hydration struct {
-			CalculationRevision int64 `json:"calculation_revision"`
-		}
-		if err := json.Unmarshal(snapshot.Input, &hydration); err != nil {
-			return false, true, fmt.Errorf("decode fallback hydration target: %w", err)
-		}
-		if hydration.CalculationRevision != 0 {
-			advancer, ok := acquisition.repository.(matchingFallbackApplicabilityAdvancer)
-			if !ok {
-				return false, true, fmt.Errorf("fallback review hydration persistence is unavailable")
-			}
-			changed, err := advancer.AdvanceFallbackApplicabilityAndContinueForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision, nil, nil)
-			return changed, true, err
-		}
-		completer, ok := acquisition.repository.(matchingFallbackHydrationCompleter)
-		if !ok {
-			return false, true, fmt.Errorf("fallback hydration persistence is unavailable")
-		}
-		changed, err := completer.CompleteFallbackHydrationForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision)
-		return changed, true, err
+	if snapshot.FailedProviderRequestID != nil {
+		return false, true, MatchingAcquisitionDependencyFailure{RequestID: *snapshot.FailedProviderRequestID, cause: ErrMatchingAcquisitionProviderFailed}
 	}
 	if snapshot.Phase == "catalog_ready" {
 		return false, true, fmt.Errorf("legacy catalog ranking is unsupported: %w", ErrMatchingAcquisitionReceiptMissing)
 	}
 	if snapshot.Phase == persistence.MatchingAcquisitionReleaseHydration {
-		return acquisition.sealReleaseHydration(ctx, snapshot, runID, attempt, riverJobID, claim)
-	}
-	if snapshot.Phase == persistence.MatchingAcquisitionFallbackApplicability {
-		return acquisition.advanceFallbackApplicability(ctx, snapshot, runID, attempt, riverJobID, claim)
+		return acquisition.hydrateArtistRecordings(ctx, snapshot, runID, attempt, riverJobID, claim)
 	}
 	if snapshot.Phase == "admitted" {
 		return acquisition.startArtistBrowse(ctx, snapshot, runID, attempt, riverJobID, claim)
@@ -277,162 +226,6 @@ func (acquisition *MatchingAcquisitionService) Advance(ctx context.Context, runI
 		return false, true, fmt.Errorf("matching acquisition phase is unsupported")
 	}
 	return acquisition.advanceCatalogPage(ctx, snapshot, runID, attempt, riverJobID, claim)
-}
-
-// advanceFallbackSearch derives only release lookup requests from the immutable
-// receipt for stage zero. Ranking and applicability remain later engine stages.
-func (acquisition *MatchingAcquisitionService) advanceFallbackSearch(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
-	var phaseInput, phaseOutput struct {
-		StageIndex    int       `json:"stage_index"`
-		RequestID     uuid.UUID `json:"request_id"`
-		CanonicalMode string    `json:"canonical_mode"`
-	}
-	if len(snapshot.Input) > 0 && json.Unmarshal(snapshot.Input, &phaseInput) != nil ||
-		json.Unmarshal(snapshot.Output, &phaseOutput) != nil {
-		return false, true, fmt.Errorf("saved fallback search stage is invalid")
-	}
-	if phaseOutput.CanonicalMode != persistence.MatchingCanonicalFallbackMode {
-		return false, true, fmt.Errorf("unsupported fallback search mode")
-	}
-	stageIndex := phaseInput.StageIndex
-	if stageIndex == 0 {
-		stageIndex = phaseOutput.StageIndex
-	}
-	if stageIndex < 0 {
-		return false, true, fmt.Errorf("saved fallback search stage is invalid")
-	}
-	var searchID uuid.UUID
-	if stageIndex == 0 {
-		if len(snapshot.Intent.InitialProviderInputs) != 1 {
-			return false, true, fmt.Errorf("saved fallback search intent is invalid")
-		}
-		searchID = snapshot.Intent.InitialProviderInputs[0].OperationID
-	} else {
-		if phaseOutput.RequestID == uuid.Nil {
-			return false, true, fmt.Errorf("saved fallback stage request is invalid")
-		}
-		searchID = phaseOutput.RequestID
-	}
-	reader, ok := acquisition.repository.(matchingFallbackSearchReceiptReader)
-	if !ok {
-		return false, true, fmt.Errorf("fallback search receipt reader is unavailable")
-	}
-	receipt, err := reader.GetMatchingFallbackSearchReceipt(ctx, runID, searchID)
-	if err != nil {
-		return false, true, err
-	}
-	if receipt == nil {
-		return false, true, fmt.Errorf("fallback search: %w", ErrMatchingAcquisitionReceiptMissing)
-	}
-	if receipt.StageIndex != stageIndex || receipt.RunID != runID || receipt.RequestID != searchID {
-		return false, true, fmt.Errorf("immutable fallback search receipt is mismatched")
-	}
-	var plan policy.TypedFallbackQueryPlan
-	if json.Unmarshal(snapshot.Intent.FallbackQueryPlan, &plan) != nil || stageIndex >= len(plan.Stages) {
-		return false, true, fmt.Errorf("saved fallback query plan stage is invalid")
-	}
-	kind, _, valid := policy.ProviderKindForFallbackStage(plan.Stages[stageIndex].Kind)
-	if !valid {
-		return false, true, fmt.Errorf("saved fallback query plan kind is invalid")
-	}
-	return acquisition.advanceCanonicalFallbackSearch(ctx, snapshot, runID, attempt, riverJobID, claim, kind, *receipt)
-}
-
-func (acquisition *MatchingAcquisitionService) advanceFallbackApplicability(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
-	receiptReader, ok := acquisition.repository.(matchingFallbackCalculationReceiptReader)
-	if !ok {
-		return false, true, fmt.Errorf("fallback calculation receipt reader is unavailable")
-	}
-	receipt, err := receiptReader.GetMatchingFallbackCalculationReceipt(ctx, runID, snapshot.Revision)
-	if err != nil {
-		return false, true, err
-	}
-	if receipt == nil {
-		preparer, ok := acquisition.repository.(matchingFallbackCalculationPreparer)
-		if !ok {
-			return false, true, fmt.Errorf("fallback calculation persistence is unavailable")
-		}
-		stage, exists, err := preparer.LoadMatchingFallbackCalculationContext(ctx, runID, snapshot.Revision)
-		if err != nil || !exists {
-			return false, true, err
-		}
-		if stage.CanonicalUniverse == nil || stage.CanonicalData == nil {
-			return false, true, fmt.Errorf("unsupported fallback calculation context")
-		}
-		shortlist, decision, err := calculateCanonicalFallbackLayoutDecision(ctx, stage)
-		if err != nil {
-			return false, true, err
-		}
-		digest, err := persistence.MatchingFallbackCalculationInputDigest(stage)
-		if err != nil {
-			return false, true, err
-		}
-		recorder, ok := acquisition.repository.(matchingCanonicalFallbackCalculationRecorder)
-		if !ok {
-			return false, true, fmt.Errorf("canonical fallback calculation persistence is unavailable")
-		}
-		recorded, err := recorder.RecordCanonicalMatchingFallbackCalculationForDelivery(ctx, runID, attempt, riverJobID, claim, snapshot.Revision, digest, shortlist.RankedReleaseIDs, decision)
-		if err != nil || !recorded {
-			return false, true, err
-		}
-		receipt, err = receiptReader.GetMatchingFallbackCalculationReceipt(ctx, runID, snapshot.Revision)
-		if err != nil {
-			return false, true, err
-		}
-	}
-	if receipt == nil || receipt.RunID != runID || receipt.AcquisitionRevision != snapshot.Revision {
-		return false, true, fmt.Errorf("saved fallback calculation receipt is unavailable or mismatched")
-	}
-	var stageContext persistence.MatchingFallbackCalculationContext
-	if json.Unmarshal(receipt.Context, &stageContext) != nil || stageContext.CanonicalUniverse == nil || stageContext.CanonicalData == nil {
-		return false, true, fmt.Errorf("unsupported fallback calculation receipt")
-	}
-	var prepared *persistence.MatchingProviderRequest
-	var review []persistence.MatchingProviderRequest
-	if receipt.LayoutDecision.Status == persistence.MatchingLayoutDecisionNone {
-		var plan struct {
-			Stages []struct {
-				Kind, Query   string
-				Offset, Limit int
-			} `json:"stages"`
-		}
-		if err := json.Unmarshal(snapshot.Intent.FallbackQueryPlan, &plan); err != nil || receipt.StageIndex < 0 || receipt.StageIndex >= len(plan.Stages) {
-			return false, true, fmt.Errorf("saved fallback plan stage is invalid")
-		}
-		if receipt.StageIndex+1 < len(plan.Stages) {
-			stage := plan.Stages[receipt.StageIndex+1]
-			kind, _, valid := fallbackProviderKind(stage.Kind)
-			if !valid || stage.Offset != 0 || stage.Limit != 10 {
-				return false, true, fmt.Errorf("saved next fallback stage is invalid")
-			}
-			operation, err := acquisition.providers.PrepareOperation(ctx, kind, stage.Query, 0, 10, false)
-			if err != nil {
-				return false, true, err
-			}
-			if operation.ProviderCacheKey == nil {
-				return false, true, fmt.Errorf("prepared fallback search has no cache scope")
-			}
-			request := persistence.MatchingProviderRequest{Operation: operation, Args: ProviderFetchOperationArgs{OperationID: operation.ID}}
-			prepared = &request
-		}
-	}
-	advancer, ok := acquisition.repository.(matchingFallbackApplicabilityAdvancer)
-	if !ok {
-		return false, true, fmt.Errorf("fallback applicability delivery persistence is unavailable")
-	}
-	changed, err := advancer.AdvanceFallbackApplicabilityAndContinueForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision, prepared, review)
-	return changed, true, err
-}
-
-func fallbackProviderKind(stage string) (string, string, bool) {
-	switch stage {
-	case "album", "album_track":
-		return "release_search", stage, true
-	case "track":
-		return "recording_search", stage, true
-	default:
-		return "", "", false
-	}
 }
 
 // fallbackSearchReleaseKeys validates the search envelope and returns every
@@ -504,26 +297,20 @@ func fallbackSearchReleaseKeys(kind string, payload json.RawMessage) ([]string, 
 	return result, nil
 }
 
-func (acquisition *MatchingAcquisitionService) sealReleaseHydration(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
+func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
 	var phaseInput struct {
 		ReleaseIDs            []string                                   `json:"release_ids"`
 		CanonicalMode         string                                     `json:"canonical_mode"`
 		CanonicalDependencies *persistence.MatchingCanonicalDependencies `json:"canonical_dependencies"`
 		RankedReleaseIDs      []string                                   `json:"ranked_release_ids"`
 	}
-	var phaseOutput struct {
-		CanonicalMode string `json:"canonical_mode"`
-		Lookups       []struct {
-			ReleaseID string    `json:"release_id"`
-			RequestID uuid.UUID `json:"request_id"`
-			CacheKey  string    `json:"cache_key"`
-		} `json:"lookups"`
-	}
+	var phaseOutput persistence.MatchingArtistHydrationOutput
 	if json.Unmarshal(snapshot.Input, &phaseInput) != nil || json.Unmarshal(snapshot.Output, &phaseOutput) != nil {
 		return false, true, fmt.Errorf("saved matching release hydration manifest is invalid")
 	}
 	if phaseInput.CanonicalMode != "canonical_artist_v1" || phaseOutput.CanonicalMode != phaseInput.CanonicalMode ||
-		phaseInput.CanonicalDependencies == nil || len(phaseInput.ReleaseIDs) != 0 {
+		phaseInput.CanonicalDependencies == nil || len(phaseInput.ReleaseIDs) != 0 ||
+		phaseOutput.RecordingLookups != nil {
 		return false, true, fmt.Errorf("unsupported or invalid canonical release hydration manifest")
 	}
 	phaseInput.ReleaseIDs = append([]string(nil), phaseInput.RankedReleaseIDs...)
@@ -531,10 +318,8 @@ func (acquisition *MatchingAcquisitionService) sealReleaseHydration(ctx context.
 	if len(phaseInput.ReleaseIDs) == 0 || len(phaseInput.ReleaseIDs) > 10 || len(phaseInput.ReleaseIDs) != len(phaseOutput.Lookups) {
 		return false, true, fmt.Errorf("saved matching release hydration manifest is invalid")
 	}
-	lookupKeys := make([]string, 0, len(phaseOutput.Lookups))
-	lookupDigests := make(map[string]string, len(phaseOutput.Lookups))
-	sets := make([]persistence.MatchingCanonicalDependencies, 0, len(phaseOutput.Lookups)+1)
-	sets = append(sets, *phaseInput.CanonicalDependencies)
+	releases := make([]persistence.MatchingRelease, 0, len(phaseOutput.Lookups))
+	provenance := make([]matchingArtistReleaseReceipt, 0, len(phaseOutput.Lookups))
 	for index, lookup := range phaseOutput.Lookups {
 		id, err := canonicalMBID(lookup.ReleaseID)
 		if err != nil || id == uuid.Nil.String() || id != lookup.ReleaseID || id != phaseInput.ReleaseIDs[index] ||
@@ -548,8 +333,7 @@ func (acquisition *MatchingAcquisitionService) sealReleaseHydration(ctx context.
 		if err := musicbrainz.ValidateLookupPayload("release", id, response.Payload); err != nil {
 			return false, true, fmt.Errorf("accepted selected release response is malformed: %w", ErrInvalidMatchingAcquisitionResponse)
 		}
-		deps, err := canonicalSelectedReleaseDependencies(id, response)
-		if err != nil {
+		if _, err := canonicalSelectedReleaseDependencies(id, response); err != nil {
 			return false, true, err
 		}
 		found := false
@@ -562,46 +346,23 @@ func (acquisition *MatchingAcquisitionService) sealReleaseHydration(ctx context.
 		if !found {
 			return false, true, fmt.Errorf("canonical release header reference is missing")
 		}
-		sets = append(sets, *deps)
-		lookupKeys = append(lookupKeys, lookup.CacheKey)
+		releases = append(releases, response.Projection.Releases[0])
 		payloadDigest := sha256.Sum256(response.Payload)
-		lookupDigests[lookup.CacheKey] = fmt.Sprintf("%x", payloadDigest[:])
+		provenance = append(provenance, matchingArtistReleaseReceipt{RequestID: lookup.RequestID, CacheKey: lookup.CacheKey, PayloadSHA: fmt.Sprintf("%x", payloadDigest[:])})
 	}
-	groupIDs := make([]uuid.UUID, 0, len(snapshot.Intent.Targets))
-	for _, target := range snapshot.Intent.Targets {
-		groupIDs = append(groupIDs, target.GroupID)
+	required, err := persistence.MatchingRequiredRecordingIDs(releases)
+	if err != nil {
+		return false, true, fmt.Errorf("selected release recording identities are invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
-	if len(groupIDs) == 0 {
-		return false, true, fmt.Errorf("saved matching acquisition has no target groups")
-	}
-	keyReader, ok := acquisition.repository.(matchingAcquisitionCatalogKeyReader)
+	reader, ok := acquisition.repository.(matchingRequiredRecordingCardsReader)
 	if !ok {
-		return false, true, fmt.Errorf("matching acquisition catalog key reader is unavailable")
+		return false, true, fmt.Errorf("matching artist recording cards reader is unavailable")
 	}
-	catalogKeys, err := keyReader.GetMatchingAcquisitionCatalogCacheKeys(ctx, runID)
+	_, missing, err := reader.ReadMatchingRequiredRecordingCards(ctx, phaseInput.CanonicalDependencies.Scope, required)
 	if err != nil {
 		return false, true, err
 	}
-	input := persistence.MatchingAcquisitionEvaluationInput{
-		SchemaVersion: 2, GroupIDs: groupIDs, ReleaseIDs: append([]string(nil), phaseInput.ReleaseIDs...), CatalogCacheKeys: catalogKeys,
-		ReleaseLookupCacheKeys: lookupKeys, ReleaseLookupPayloadSHA256: lookupDigests,
-	}
-	deps, err := persistence.MergeMatchingCanonicalDependencies(sets...)
-	if err != nil {
-		return false, true, fmt.Errorf("canonical release hydration dependencies changed: %w: %w", ErrMatchingAcquisitionReceiptMissing, err)
-	}
-	input.CanonicalDependencies = &deps
-	writer, ok := acquisition.repository.(matchingAcquisitionSealWriter)
-	if !ok {
-		return false, true, fmt.Errorf("matching acquisition seal writer is unavailable")
-	}
-	_, changed, err := writer.SealMatchingAcquisitionEvaluation(ctx, acquisition.river, runID, persistence.MatchingAcquisitionSealRequest{
-		ExpectedRevision: snapshot.Revision, Input: input, Delivery: &claim, RiverJobID: riverJobID, Attempt: attempt,
-	})
-	if errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) {
-		return false, true, fmt.Errorf("canonical release hydration dependencies changed: %w: %w", ErrMatchingAcquisitionReceiptMissing, err)
-	}
-	return changed, true, err
+	return acquisition.startArtistRecordingHydration(ctx, snapshot, runID, attempt, riverJobID, claim, phaseOutput, provenance, missing)
 }
 
 // acceptedArtistResponse reads one immutable accepted response by its durable

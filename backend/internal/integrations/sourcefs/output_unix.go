@@ -163,6 +163,10 @@ func (d *unixOutputDir) OpenExistingDir(ctx context.Context, name string) (Outpu
 }
 
 func (d *unixOutputDir) CreateDirExclusive(ctx context.Context, name string) (OutputDirectory, error) {
+	return d.CreateDirExclusiveWithMode(ctx, name, 0o700)
+}
+
+func (d *unixOutputDir) CreateDirExclusiveWithMode(ctx context.Context, name string, perm fs.FileMode) (OutputDirectory, error) {
 	if err := validateOutputComponent(name); err != nil {
 		return nil, err
 	}
@@ -175,7 +179,7 @@ func (d *unixOutputDir) CreateDirExclusive(ctx context.Context, name string) (Ou
 		return nil, os.ErrClosed
 	}
 	parent := int(d.file.Fd())
-	if err := unix.Mkdirat(parent, name, 0o700); err != nil {
+	if err := unix.Mkdirat(parent, name, uint32(perm.Perm())); err != nil {
 		d.mu.Unlock()
 		if errors.Is(err, unix.EEXIST) {
 			return nil, errors.Join(fs.ErrExist, err)
@@ -496,7 +500,9 @@ func (d *unixOutputDir) RemoveOwnedRegular(ctx context.Context, name string, exp
 	if child.Mode&unix.S_IFMT != unix.S_IFREG {
 		return ErrNotRegular
 	}
-	if !sameUnixFileInfo(expected, &child) {
+	mtime := expected.ModTime()
+	if !sameUnixFileInfo(expected, &child) || expected.Size() != child.Size ||
+		mtime.Unix() != int64(child.Mtim.Sec) || int64(mtime.Nanosecond()) != int64(child.Mtim.Nsec) {
 		return errors.New("sourcefs: output namespace changed")
 	}
 	if err := ctx.Err(); err != nil {

@@ -86,15 +86,30 @@ export function RowActionMenu({
   useEffect(() => {
     if (isOpen || pendingActionId === null) return;
     const action = actions.find((item) => item.id === pendingActionId);
-    setPendingActionId(null);
-    if (!action || action.href || action.isDisabled || action.isPending) return;
-    const trigger = triggerRef.current;
-    if (trigger) {
-      // Enter the confirmation with the persistent row control as the invoker
-      // so React Aria restores focus there when the dialog closes.
-      trigger.focus({ preventScroll: true });
+    const row = triggerRef.current?.closest('[role="row"]');
+    function dispatch() {
+      setPendingActionId(null);
+      if (!action || action.href || action.isDisabled || action.isPending)
+        return;
+      const trigger = triggerRef.current;
+      if (!trigger) return;
+      const { activeElement, body } = trigger.ownerDocument;
+      if (!row || activeElement === body || activeElement === row) {
+        trigger.focus({ preventScroll: true });
+      }
       action.onAction?.(trigger);
     }
+    if (!row) {
+      dispatch();
+      return;
+    }
+
+    // Let the popover restore focus and the grid apply its row-focus update
+    // before focusing the button that owns the action.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(dispatch);
+    });
+    return () => cancelAnimationFrame(frame);
   }, [actions, isOpen, pendingActionId]);
 
   if (actions.length === 0) return null;

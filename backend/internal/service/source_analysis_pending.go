@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type sourceAnalysisPendingRepository interface {
@@ -22,7 +23,9 @@ type sourceAnalysisPendingRepository interface {
 
 type sourceAnalysisPendingCacheRepository interface {
 	SourceAnalysisCacheLookup
-	ReusePendingSourceAnalysisCache(context.Context, uuid.UUID, uuid.UUID, persistence.SourceStepName, uuid.UUID, string) (bool, error)
+	ReusePendingSourceAnalysisCache(
+		context.Context, uuid.UUID, uuid.UUID, persistence.SourceStepName, uuid.UUID, string, settings.Platform,
+	) (bool, error)
 }
 
 // sourceAnalysisPendingBatchRepository is the optional batch counterpart of the
@@ -75,8 +78,10 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 		}
 		_ = applied
 	}
-	// Retained cache reuse is phase-wide and precedes every availability check.
+	// Try cache reuse before failing any retained steps for unavailable tools.
+	// Fingerprints need no tool; probes need the currently active version.
 	owners := make(map[uuid.UUID]struct{})
+	cacheCandidates := make(map[persistence.SourceStepName][]persistence.SourceAnalysisPendingWork)
 	for _, intent := range retained {
 		if owner := retainedRecoveryOwner(intent); owner != uuid.Nil {
 			owners[owner] = struct{}{}
@@ -85,9 +90,24 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			continue
 		}
 		step := persistence.SourceStepName(intent.Step.Step)
-		selection, version := retainedCacheSelection(intent.Snapshot, step)
-		if version != "" {
-			if _, err := s.reusePendingCache(ctx, []persistence.SourceAnalysisPendingWork{intent.Pending}, step, selection); err != nil {
+		if step == persistence.SourceStepFingerprint || step == persistence.SourceStepProbe {
+			cacheCandidates[step] = append(cacheCandidates[step], intent.Pending)
+		}
+	}
+	if candidates := cacheCandidates[persistence.SourceStepFingerprint]; len(candidates) != 0 {
+		if _, err := s.reusePendingCache(ctx, candidates, persistence.SourceStepFingerprint, ""); err != nil {
+			return nil, err
+		}
+	}
+	var deferredRetainedProbes map[uuid.UUID]bool
+	if candidates := cacheCandidates[persistence.SourceStepProbe]; len(candidates) != 0 {
+		selections, err := s.selectedTools(ctx, persistence.SourceStepProbe)
+		if err != nil && !errors.Is(err, ErrSourceAnalysisToolUnavailable) {
+			return nil, err
+		}
+		if err == nil {
+			deferredRetainedProbes, err = s.reusePendingCache(ctx, candidates, persistence.SourceStepProbe, selections[0].VersionBanner)
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -103,6 +123,9 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 	recoveryGroups := make(map[uuid.UUID][]retainedSourceAnalysisIntent)
 	indexed := make(map[string]struct{})
 	for _, intent := range latestRetained {
+		if intent.Step.Step == string(persistence.SourceStepProbe) && deferredRetainedProbes[intent.Pending.Work.ID] {
+			continue
+		}
 		owner := retainedRecoveryOwner(intent)
 		if owner == uuid.Nil {
 			continue
@@ -119,7 +142,7 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			if *intent.Snapshot.CacheOnlyReuse || intent.Step.Step == string(persistence.SourceStepSHA256) {
 				continue
 			}
-			available, checkErr := s.retainedToolAvailable(ctx, intent.Snapshot, persistence.SourceStepName(intent.Step.Step))
+			available, checkErr := s.retainedToolAvailable(ctx, persistence.SourceStepName(intent.Step.Step))
 			if checkErr != nil {
 				return nil, checkErr
 			}
@@ -134,10 +157,13 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 		}
 	}
 	for _, intent := range latestRetained {
+		if intent.Step.Step == string(persistence.SourceStepProbe) && deferredRetainedProbes[intent.Pending.Work.ID] {
+			continue
+		}
 		if retainedRecoveryOwner(intent) != uuid.Nil || *intent.Snapshot.CacheOnlyReuse || intent.Step.Step == string(persistence.SourceStepSHA256) {
 			continue
 		}
-		available, checkErr := s.retainedToolAvailable(ctx, intent.Snapshot, persistence.SourceStepName(intent.Step.Step))
+		available, checkErr := s.retainedToolAvailable(ctx, persistence.SourceStepName(intent.Step.Step))
 		if checkErr != nil {
 			return nil, checkErr
 		}
@@ -158,8 +184,18 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 	}
 	latestByID := pendingWorkMap(latest)
 	for _, intent := range retained {
+		if intent.Step.Step == string(persistence.SourceStepProbe) && deferredRetainedProbes[intent.Pending.Work.ID] {
+			continue
+		}
 		fresh, exists := latestByID[intent.Pending.Work.ID]
 		if !exists || !hasPendingStep(fresh, intent.Step.Step) {
+			continue
+		}
+		// Revalidate the exact current work identity and file at the admission
+		// boundary, same as ordinary work: the retained snapshot may predate a
+		// long cache preflight or a scan that replaced this work version. Stale
+		// work stays out of the queue until inventory/dispatch re-admits it.
+		if fresh.Work.SHA256Enabled != intent.Pending.Work.SHA256Enabled || !samePendingSourceIdentity(intent.Pending, fresh) || !pendingSourceFileCurrent(ctx, fresh) {
 			continue
 		}
 		operation, enqueueErr := s.enqueueFromSnapshot(ctx, intent.Snapshot, intent.Step.Step, *intent.Snapshot.RerunTarget, fresh.Root.ID, fresh.Location.ID)
@@ -186,6 +222,7 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 		}
 		steps := pendingSteps(cohort)
 		selections := make(map[persistence.SourceStepName][]persistence.SourceAnalysisToolSelection)
+		var deferredProbes map[uuid.UUID]bool
 		for _, step := range []persistence.SourceStepName{persistence.SourceStepProbe, persistence.SourceStepFingerprint} {
 			if !steps[step] {
 				continue
@@ -193,8 +230,12 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			selection, selectErr := s.selectedTools(ctx, step)
 			if selectErr == nil {
 				selections[step] = selection
-				if _, cacheErr := s.reusePendingCache(ctx, cohort, step, selection[0]); cacheErr != nil {
+				deferred, cacheErr := s.reusePendingCache(ctx, cohort, step, selection[0].VersionBanner)
+				if cacheErr != nil {
 					return firstOperation, cacheErr
+				}
+				if step == persistence.SourceStepProbe {
+					deferredProbes = deferred
 				}
 				continue
 			}
@@ -240,9 +281,18 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			cacheOnly, rerun := false, false
 			snapshot := persistence.SourceAnalysisOperationSnapshot{SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeBatch, WorkIDs: []uuid.UUID{fresh.Work.ID}, RerunTarget: &rerun, SHA256Enabled: &fresh.Work.SHA256Enabled, CacheOnlyReuse: &cacheOnly}
 			for _, row := range fresh.Steps {
+				if row.Step == string(persistence.SourceStepProbe) && deferredProbes[fresh.Work.ID] {
+					continue
+				}
 				snapshot.SelectedSteps = append(snapshot.SelectedSteps, persistence.SourceAnalysisStepSelection{WorkID: fresh.Work.ID, Step: persistence.SourceStepName(row.Step)})
 			}
+			if len(snapshot.SelectedSteps) == 0 {
+				continue
+			}
 			for step, selection := range selections {
+				if step == persistence.SourceStepProbe && deferredProbes[fresh.Work.ID] {
+					continue
+				}
 				if hasPendingStep(fresh, string(step)) {
 					snapshot.Tools = append(snapshot.Tools, selection...)
 				}
@@ -313,7 +363,7 @@ func retainedRecoveryOwner(intent retainedSourceAnalysisIntent) uuid.UUID {
 	return *intent.Step.LastOperationID
 }
 
-func (s *SourceAnalysisOperations) retainedToolAvailable(ctx context.Context, snapshot persistence.SourceAnalysisOperationSnapshot, step persistence.SourceStepName) (bool, error) {
+func (s *SourceAnalysisOperations) retainedToolAvailable(ctx context.Context, step persistence.SourceStepName) (bool, error) {
 	_, err := s.selectedTools(ctx, step)
 	if errors.Is(err, ErrSourceAnalysisToolUnavailable) {
 		return false, nil
@@ -432,12 +482,19 @@ func (s *SourceAnalysisOperations) DispatchPending(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func (s *SourceAnalysisOperations) reusePendingCache(ctx context.Context, works []persistence.SourceAnalysisPendingWork, step persistence.SourceStepName, selection persistence.SourceAnalysisToolSelection) (bool, error) {
+// reusePendingCache returns the work IDs whose probe needs a new dispatch pass
+// because the active version changed between cache lookup and application.
+func (s *SourceAnalysisOperations) reusePendingCache(
+	ctx context.Context,
+	works []persistence.SourceAnalysisPendingWork,
+	step persistence.SourceStepName,
+	probeVersion string,
+) (map[uuid.UUID]bool, error) {
 	repository, ok := s.repository.(sourceAnalysisPendingCacheRepository)
 	if !ok {
-		return false, fmt.Errorf("reuse pending source analysis: cache repository is unavailable")
+		return nil, fmt.Errorf("reuse pending source analysis: cache repository is unavailable")
 	}
-	applied := false
+	var deferred map[uuid.UUID]bool
 	for _, pending := range works {
 		requested := false
 		for _, row := range pending.Steps {
@@ -448,20 +505,19 @@ func (s *SourceAnalysisOperations) reusePendingCache(ctx context.Context, works 
 		}
 		detail, err := s.repository.ReadSourceLocationDetail(ctx, pending.Root.ID, pending.Location.ID)
 		if err != nil {
-			return false, fmt.Errorf("read pending cache identity: %w", err)
+			return nil, fmt.Errorf("read pending cache identity: %w", err)
 		}
-		if detail.Work == nil || detail.Work.ID != pending.Work.ID || detail.SHAVariant == nil || len(detail.SHAVariant.SourceSHA256) != sha256.Size {
+		if detail == nil || detail.Work == nil || detail.Work.ID != pending.Work.ID ||
+			detail.SHAVariant == nil || len(detail.SHAVariant.SourceSHA256) != sha256.Size {
 			continue
 		}
 		var digest [sha256.Size]byte
 		copy(digest[:], detail.SHAVariant.SourceSHA256)
 		var resultID uuid.UUID
-		version := selection.Version
 		if step == persistence.SourceStepProbe {
-			version = selection.VersionBanner
-			result, hit, err := repository.LookupSourceProbe(ctx, digest, version, persistence.SourceAnalysisPolicyVersion)
+			result, hit, err := repository.LookupSourceProbe(ctx, digest, probeVersion, persistence.SourceAnalysisPolicyVersion)
 			if err != nil {
-				return false, fmt.Errorf("lookup pending probe cache: %w", err)
+				return nil, fmt.Errorf("lookup pending probe cache: %w", err)
 			}
 			if hit && result != nil {
 				resultID = result.ID
@@ -469,50 +525,36 @@ func (s *SourceAnalysisOperations) reusePendingCache(ctx context.Context, works 
 		} else {
 			result, hit, err := repository.LookupSourceFingerprint(ctx, digest)
 			if err != nil {
-				return false, fmt.Errorf("lookup pending fingerprint cache: %w", err)
+				return nil, fmt.Errorf("lookup pending fingerprint cache: %w", err)
 			}
 			if hit && result != nil {
 				resultID = result.ID
-				version = result.FPCalcVersion
 			}
 		}
-		if resultID != uuid.Nil {
-			changed, err := repository.ReusePendingSourceAnalysisCache(ctx, pending.Root.ID, pending.Work.ID, step, resultID, version)
-			if err != nil {
-				return false, fmt.Errorf("reuse pending analysis cache: %w", err)
+		if resultID == uuid.Nil || !pendingSourceFileCurrent(ctx, pending) {
+			continue
+		}
+		_, err = repository.ReusePendingSourceAnalysisCache(
+			ctx,
+			pending.Root.ID,
+			pending.Work.ID,
+			step,
+			resultID,
+			probeVersion,
+			s.platform.Platform,
+		)
+		if errors.Is(err, persistence.ErrPendingSourceProbeVersionChanged) {
+			if deferred == nil {
+				deferred = make(map[uuid.UUID]bool)
 			}
-			applied = applied || changed
+			deferred[pending.Work.ID] = true
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reuse pending analysis cache: %w", err)
 		}
 	}
-	return applied, nil
-}
-
-func retainedCacheSelection(snapshot persistence.SourceAnalysisOperationSnapshot, step persistence.SourceStepName) (persistence.SourceAnalysisToolSelection, string) {
-	selection := persistence.SourceAnalysisToolSelection{}
-	version := ""
-	for _, tool := range snapshot.Tools {
-		if step == persistence.SourceStepProbe && tool.Executable == "ffprobe" {
-			selection = tool
-			version = tool.VersionBanner
-			break
-		}
-		if step == persistence.SourceStepFingerprint && tool.Executable == "fpcalc" {
-			selection = tool
-			version = tool.Version
-			break
-		}
-	}
-	if version == "" {
-		switch step {
-		case persistence.SourceStepProbe:
-			version = snapshot.CacheOnlyFFProbeVersion
-		case persistence.SourceStepFingerprint:
-			version = snapshot.CacheOnlyFPCalcVersion
-		}
-		selection.VersionBanner = version
-		selection.Version = version
-	}
-	return selection, version
+	return deferred, nil
 }
 
 func pendingSteps(works []persistence.SourceAnalysisPendingWork) map[persistence.SourceStepName]bool {

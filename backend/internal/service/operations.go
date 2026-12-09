@@ -61,11 +61,13 @@ type OperationSnapshot struct {
 	TargetSourceRootID     *uuid.UUID
 	TargetSourceLocationID *uuid.UUID
 	TargetIdentity         string
-	// TargetLabel and TargetRef describe the current-operations target. They are
-	// empty on the legacy snapshot path.
+	// TargetLabel through DisplayState are populated only by the current list.
+	// Dispatch facts do not override the durable State or Stage.
 	TargetLabel           string
 	TargetRef             *OperationTargetRef
 	MatchingRecheckMember bool
+	RetryScheduledAt      *time.Time
+	DisplayState          string
 	BytesCompleted        int64
 	BytesTotal            *int64
 	SafeError             *string
@@ -73,6 +75,19 @@ type OperationSnapshot struct {
 	StartedAt             *time.Time
 	FinishedAt            *time.Time
 	UpdatedAt             time.Time
+
+	// ReconciliationDependency is a current-list explanation, not a command.
+	ReconciliationDependency *PublicationReconciliationDependency
+}
+
+type PublicationReconciliationDependency struct {
+	Kind             string     `json:"kind" enum:"blocking_publication,successor"`
+	OperationID      uuid.UUID  `json:"operation_id"`
+	State            string     `json:"state"`
+	DisplayState     string     `json:"display_state" enum:"failed,running,queued,waiting_retry,waiting_dependency,unconfirmed,succeeded"`
+	Stage            string     `json:"stage"`
+	SafeError        *string    `json:"safe_error,omitempty"`
+	RetryScheduledAt *time.Time `json:"retry_scheduled_at,omitempty"`
 }
 
 // OperationTargetRef is the JSON shape of a current-operation target identity.
@@ -338,6 +353,14 @@ func (s *Operations) ListCurrentSnapshots(ctx context.Context, query CurrentOper
 		snapshot.TargetLabel = rows[index].TargetLabel
 		snapshot.TargetRef = operationTargetRef(rows[index].TargetRef)
 		snapshot.MatchingRecheckMember = rows[index].MatchingRecheckMember
+		snapshot.RetryScheduledAt = rows[index].RetryScheduledAt
+		snapshot.DisplayState = rows[index].DisplayState
+		if dependency := rows[index].ReconciliationDependency; dependency != nil {
+			snapshot.ReconciliationDependency = &PublicationReconciliationDependency{
+				Kind: dependency.Kind, OperationID: dependency.OperationID, State: dependency.State, DisplayState: dependency.DisplayState,
+				Stage: dependency.Stage, SafeError: dependency.SafeError, RetryScheduledAt: dependency.RetryScheduledAt,
+			}
+		}
 		snapshots = append(snapshots, snapshot)
 	}
 	return snapshots, total, nil

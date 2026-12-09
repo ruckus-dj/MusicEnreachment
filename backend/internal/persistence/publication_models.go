@@ -58,18 +58,20 @@ const (
 
 type TrackPublicationAttempt struct {
 	bun.BaseModel       `bun:"table:track_publication_attempt"`
-	OperationID         uuid.UUID                  `bun:"operation_id,pk,type:uuid"`
-	PositionID          uuid.UUID                  `bun:"position_id,type:uuid"`
-	Epoch               uuid.UUID                  `bun:"epoch,type:uuid"`
-	ExpectedGeneration  *uuid.UUID                 `bun:"expected_generation,type:uuid,nullzero"`
-	CandidateGeneration uuid.UUID                  `bun:"candidate_generation,type:uuid"`
-	IntentKind          string                     `bun:"intent_kind"`
-	Phase               string                     `bun:"phase"`
-	ResumeMode          string                     `bun:"resume_mode,default:'prepare'"`
-	MatchingConfidence  *float64                   `bun:"matching_confidence,nullzero"`
-	FrozenInputs        json.RawMessage            `bun:"frozen_inputs,type:jsonb,nullzero"`
-	NamespaceManifest   json.RawMessage            `bun:"namespace_manifest,type:jsonb"`
-	PreparedLyrics      *PublicationPreparedLyrics `bun:"prepared_lyrics,type:jsonb,nullzero"`
+	OperationID         uuid.UUID                     `bun:"operation_id,pk,type:uuid"`
+	PositionID          uuid.UUID                     `bun:"position_id,type:uuid"`
+	Epoch               uuid.UUID                     `bun:"epoch,type:uuid"`
+	ExpectedGeneration  *uuid.UUID                    `bun:"expected_generation,type:uuid,nullzero"`
+	CandidateGeneration uuid.UUID                     `bun:"candidate_generation,type:uuid"`
+	IntentKind          string                        `bun:"intent_kind"`
+	Phase               string                        `bun:"phase"`
+	ResumeMode          string                        `bun:"resume_mode,default:'prepare'"`
+	MatchingConfidence  *float64                      `bun:"matching_confidence,nullzero"`
+	FrozenInputs        json.RawMessage               `bun:"frozen_inputs,type:jsonb,nullzero"`
+	NamespaceManifest   json.RawMessage               `bun:"namespace_manifest,type:jsonb"`
+	PreparedLyrics      *PublicationPreparedLyrics    `bun:"prepared_lyrics,type:jsonb,nullzero"`
+	CurrentFirstScope   *CurrentFirstPublicationScope `bun:"current_first_scope,type:jsonb,nullzero"`
+	CurrentFirstStart   *CurrentFirstPublicationStart `bun:"current_first_start,type:jsonb,nullzero"`
 	// PreparedCandidate is the exact private first-publication candidate that
 	// was durably prepared before installation. It is live recovery authority,
 	// not history: the result transaction consumes it together with the attempt.
@@ -115,38 +117,31 @@ type PublicationNamespaceReservation struct {
 // ObsoletePublicationOutputCleanup is live authority for removing one exact
 // superseded output. It is deleted when settled; it is not a cleanup history.
 type ObsoletePublicationOutputCleanup struct {
-	bun.BaseModel      `bun:"table:obsolete_publication_output_cleanup"`
-	OperationID        uuid.UUID       `bun:"operation_id,pk,type:uuid"`
-	Epoch              uuid.UUID       `bun:"epoch,type:uuid"`
-	PositionID         uuid.UUID       `bun:"position_id,type:uuid"`
-	Generation         uuid.UUID       `bun:"generation,type:uuid"`
-	RelativePath       string          `bun:"relative_path"`
-	NativePath         string          `bun:"native_path"`
-	OutputRootIdentity json.RawMessage `bun:"output_root_identity,type:jsonb"`
-	ParentIdentity     json.RawMessage `bun:"parent_identity,type:jsonb"`
-	NamespaceClaimID   uuid.UUID       `bun:"namespace_claim_id,type:uuid"`
-	FileSize           int64           `bun:"file_size"`
-	ModifiedAt         time.Time       `bun:"modified_at"`
-	SHA256             []byte          `bun:"sha256"`
-	State              string          `bun:"state"`
-	SafeError          *string         `bun:"safe_error,nullzero"`
+	bun.BaseModel    `bun:"table:obsolete_publication_output_cleanup"`
+	OperationID      uuid.UUID `bun:"operation_id,pk,type:uuid"`
+	Epoch            uuid.UUID `bun:"epoch,type:uuid"`
+	PositionID       uuid.UUID `bun:"position_id,type:uuid"`
+	Generation       uuid.UUID `bun:"generation,type:uuid"`
+	RelativePath     string    `bun:"relative_path"`
+	NativePath       string    `bun:"native_path"`
+	NamespaceClaimID uuid.UUID `bun:"namespace_claim_id,type:uuid"`
+	FileSize         int64     `bun:"file_size"`
+	ModifiedAt       time.Time `bun:"modified_at"`
+	State            string    `bun:"state"`
+	SafeError        *string   `bun:"safe_error,nullzero"`
 }
 
 // ObsoletePublicationOutputCleanupAdmission is the caller-frozen authority for
-// one output from a superseded publication. The caller supplies native identity
-// evidence only after validating it against the actual filesystem observation.
+// one output from a superseded publication, identified by path, mtime and size.
 type ObsoletePublicationOutputCleanupAdmission struct {
-	Epoch              uuid.UUID
-	PositionID         uuid.UUID
-	Generation         uuid.UUID
-	RelativePath       string
-	NativePath         string
-	OutputRootIdentity PublicationDirectoryIdentity
-	ParentIdentity     PublicationDirectoryIdentity
-	NamespaceClaimID   uuid.UUID
-	FileSize           int64
-	ModifiedAt         time.Time
-	SHA256             []byte
+	Epoch            uuid.UUID
+	PositionID       uuid.UUID
+	Generation       uuid.UUID
+	RelativePath     string
+	NativePath       string
+	NamespaceClaimID uuid.UUID
+	FileSize         int64
+	ModifiedAt       time.Time
 }
 
 // SourceCleanupItem is a live cleanup decision, not a historical source log.

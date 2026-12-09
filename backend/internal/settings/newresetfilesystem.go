@@ -4,20 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 )
 
 type ResetDirectoryRecord struct {
-	Path     string `json:"path"`
-	Phase    string `json:"phase"`
-	Identity string `json:"identity,omitempty"`
+	Path      string `json:"path"`
+	Phase     string `json:"phase"`
+	MTime     *int64 `json:"mtime,omitempty"`
+	SizeBytes *int64 `json:"size_bytes,omitempty"`
 }
 
-// ResetFilesystem creates output directories and verifies durable OS identities
-// before removing anything during recovery.
+// ResetFilesystem creates output directories and checks their recorded metadata
+// before removing empty directories during recovery.
 type ResetFilesystem struct{}
 
 // PlannedDirectories returns only missing directories that preparation may
@@ -29,17 +33,14 @@ func (f *ResetFilesystem) PlannedDirectories(root string, directories []string) 
 			return nil, fmt.Errorf("logical output directory must be a normalized descendant of the output directory")
 		}
 		for path := requested; ; path = filepath.Dir(path) {
-			info, err := os.Lstat(path)
+			dir, err := sourcefs.NewOutputOpener().OpenRoot(context.Background(), path)
 			if err == nil {
-				if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-					return nil, fmt.Errorf("logical output path is not a directory")
-				}
-				if _, err := durableDirectoryIdentity(path, info); err != nil {
-					return nil, fmt.Errorf("filesystem does not support durable output directory identities: %w", err)
+				if err := dir.Close(); err != nil {
+					return nil, err
 				}
 				break
 			}
-			if !os.IsNotExist(err) {
+			if !errors.Is(err, fs.ErrNotExist) {
 				return nil, fmt.Errorf("inspect logical output directory: %w", err)
 			}
 			if path == filepath.Dir(path) {
@@ -60,7 +61,7 @@ func NewResetFilesystem() *ResetFilesystem {
 	return &ResetFilesystem{}
 }
 
-// PrepareDurable persists each intent before mkdir and the verified identity
+// PrepareDurable persists each intent before mkdir and the observed metadata
 // immediately afterward. Missing root ancestors are created one at a time; an
 // existing ancestor is only inspected and is never adopted as owned.
 func (f *ResetFilesystem) PrepareDurable(ctx context.Context, root string, directories []string, record func(ResetDirectoryRecord) error) error {
@@ -89,15 +90,13 @@ func (f *ResetFilesystem) prepare(ctx context.Context, root string, directories 
 	return nil
 }
 
-func (f *ResetFilesystem) createMissing(ctx context.Context, path string, record func(ResetDirectoryRecord) error) error {
-	info, err := os.Lstat(path)
+func (f *ResetFilesystem) createMissing(ctx context.Context, path string, record func(ResetDirectoryRecord) error) (resultErr error) {
+	opener := sourcefs.NewOutputOpener()
+	existing, err := opener.OpenRoot(ctx, path)
 	if err == nil {
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("logical output path is not a directory")
-		}
-		return nil
+		return existing.Close()
 	}
-	if !os.IsNotExist(err) {
+	if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("inspect logical output directory: %w", err)
 	}
 	parent := filepath.Dir(path)
@@ -107,38 +106,50 @@ func (f *ResetFilesystem) createMissing(ctx context.Context, path string, record
 	if err := f.createMissing(ctx, parent, record); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	parentDir, err := opener.OpenRoot(ctx, parent)
+	if err != nil {
 		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, parentDir.Close()) }()
+	creator, ok := parentDir.(sourcefs.OutputDirectoryModeCreator)
+	if !ok {
+		return errors.New("native output directory creation with permissions is unavailable")
 	}
 	if err := record(ResetDirectoryRecord{Path: path, Phase: "intent"}); err != nil {
 		return fmt.Errorf("record logical output directory intent: %w", err)
 	}
-	if err := os.Mkdir(path, 0o755); err != nil {
+	if err := parentDir.Verify(ctx); err != nil {
+		return err
+	}
+	// Published output may be read by another user, such as Navidrome.
+	child, err := creator.CreateDirExclusiveWithMode(ctx, filepath.Base(path), 0o755)
+	if err != nil {
 		return fmt.Errorf("create logical output directory: %w", err)
 	}
-	info, err = os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	defer func() { resultErr = errors.Join(resultErr, child.Close()) }()
+	info, err := child.Stat(ctx)
+	if err != nil {
 		return fmt.Errorf("verify created logical output directory: %w", err)
 	}
-	identity, err := durableDirectoryIdentity(path, info)
-	if err != nil {
-		return fmt.Errorf("read created output directory identity: %w", err)
-	}
-	if err := record(ResetDirectoryRecord{Path: path, Phase: "created", Identity: identity}); err != nil {
-		return fmt.Errorf("record created output directory identity: %w", err)
+	mtime, size := info.ModTime().UnixNano(), info.Size()
+	if err := record(ResetDirectoryRecord{Path: path, Phase: "created", MTime: &mtime, SizeBytes: &size}); err != nil {
+		return fmt.Errorf("record created output directory metadata: %w", err)
 	}
 	return nil
 }
 
-// RollbackManifest removes only directories with a durable created identity,
-// matching current identity, and no contents. An intent with no matching created
-// record is ambiguous because the process may have crashed between mkdir and
-// recording the result.
+// RollbackManifest removes only empty directories that match recorded metadata.
+// An intent with no created record is ambiguous because the process may have
+// crashed between mkdir and recording the result.
 func (f *ResetFilesystem) RollbackManifest(ctx context.Context, records []ResetDirectoryRecord) error {
 	var result error
 	created := make(map[string]struct{}, len(records))
+	touchedParents := make(map[string]struct{}, len(records))
 	for _, record := range records {
-		if record.Phase == "created" && record.Identity != "" {
+		if record.Phase == "intent" || record.Phase == "created" {
+			touchedParents[filepath.Dir(record.Path)] = struct{}{}
+		}
+		if record.Phase == "created" && record.MTime != nil && record.SizeBytes != nil {
 			created[record.Path] = struct{}{}
 		}
 	}
@@ -152,54 +163,71 @@ func (f *ResetFilesystem) RollbackManifest(ctx context.Context, records []ResetD
 				continue
 			}
 		}
-		if r.Phase != "created" || r.Identity == "" {
-			result = errors.Join(result, fmt.Errorf("cannot prove ownership of output directory %q", r.Path))
-			continue
-		}
-		current, err := os.Lstat(r.Path)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			result = errors.Join(result, fmt.Errorf("inspect owned output directory: %w", err))
-			continue
-		}
-		if !current.IsDir() || current.Mode()&os.ModeSymlink != 0 {
-			result = errors.Join(result, fmt.Errorf("output directory ownership changed for %q", r.Path))
-			continue
-		}
-		identity, err := durableDirectoryIdentity(r.Path, current)
-		if err != nil || identity != r.Identity {
-			result = errors.Join(result, fmt.Errorf("output directory ownership changed for %q", r.Path))
-			continue
-		}
-		// Recheck immediately before removal. This narrows the rename/swap
-		// window but is not an atomic defense against hostile concurrent actors.
-		latest, err := os.Lstat(r.Path)
-		if err != nil || !latest.IsDir() || latest.Mode()&os.ModeSymlink != 0 {
-			result = errors.Join(result, fmt.Errorf("output directory ownership changed for %q", r.Path))
-			continue
-		}
-		latestIdentity, err := durableDirectoryIdentity(r.Path, latest)
-		if err != nil || latestIdentity != r.Identity {
-			result = errors.Join(result, fmt.Errorf("output directory ownership changed for %q", r.Path))
-			continue
-		}
-		entries, err := os.ReadDir(r.Path)
-		if err != nil {
-			result = errors.Join(result, fmt.Errorf("inspect owned output directory: %w", err))
-			continue
-		}
-		if len(entries) != 0 {
-			result = errors.Join(result, fmt.Errorf("owned output directory is not empty: %q", r.Path))
-			continue
-		}
-		if err := os.Remove(r.Path); err != nil {
-			result = errors.Join(result, fmt.Errorf("remove owned output directory: %w", err))
-			continue
+		_, touched := touchedParents[r.Path]
+		if err := removeResetDirectory(ctx, r, touched); err != nil {
+			result = errors.Join(result, fmt.Errorf("preserving output directory %q: %w", r.Path, err))
 		}
 	}
 	return result
+}
+
+func removeResetDirectory(ctx context.Context, r ResetDirectoryRecord, touched bool) (resultErr error) {
+	parentPath := filepath.Dir(r.Path)
+	if !filepath.IsAbs(r.Path) || filepath.Clean(r.Path) != r.Path || parentPath == r.Path {
+		return errors.New("invalid output reset directory path")
+	}
+	parent, err := sourcefs.NewOutputOpener().OpenRoot(ctx, parentPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, parent.Close()) }()
+	traversal, canOpen := parent.(sourcefs.OutputDirectoryTraversal)
+	cleanup, canRemove := parent.(sourcefs.OutputCleanup)
+	if !canOpen || !canRemove {
+		return errors.New("native output directory cleanup is unavailable")
+	}
+	name := filepath.Base(r.Path)
+	child, err := traversal.OpenExistingDir(ctx, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, child.Close()) }()
+	if r.Phase != "created" || r.MTime == nil || r.SizeBytes == nil || *r.SizeBytes < 0 {
+		return errors.New("output reset did not record complete creation metadata")
+	}
+	if touched {
+		// Creating/removing a child can change its parent's mtime or size.
+		// Never refresh or infer ownership of that parent during recovery.
+		slog.WarnContext(ctx, "preserving output reset directory whose creation metadata may have changed during child creation", "path", r.Path)
+		return nil
+	}
+	parentIdentity, err := parent.Identity(ctx)
+	if err != nil {
+		return err
+	}
+	childIdentity, err := child.Identity(ctx)
+	if err != nil {
+		return err
+	}
+	if err := parent.Verify(ctx); err != nil {
+		return err
+	}
+	info, err := child.Stat(ctx)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.ModTime().UnixNano() != *r.MTime || info.Size() != *r.SizeBytes {
+		return errors.New("directory metadata changed since creation")
+	}
+	// The IDs are from the currently pinned handles, not the journal. Removal
+	// is handle-relative and empty-directory-only even if unrelated data appears.
+	return cleanup.RemoveEmptyChildDir(ctx, name, parentIdentity, childIdentity)
 }
 
 // RollbackManifestForRoot rejects records outside the new root and the bounded,

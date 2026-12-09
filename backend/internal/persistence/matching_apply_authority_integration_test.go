@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -114,11 +115,12 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	operationID := uuid.New()
 	intent, err := json.Marshal(struct {
 		SchemaVersion      int       `json:"schema_version"`
+		Mode               string    `json:"mode"`
+		ApplyOperationID   uuid.UUID `json:"apply_operation_id"`
 		ParentRunID        uuid.UUID `json:"parent_run_id"`
 		GroupID            uuid.UUID `json:"group_id"`
 		EvaluationRevision string    `json:"evaluation_revision"`
-		ExecutionEpoch     int64     `json:"execution_epoch"`
-	}{1, parentID, fixture.group.ID, header.EvaluationRevision, executionEpoch})
+	}{persistence.CurrentArtistApplySchemaVersion, persistence.MatchingArtistCurrentResultKind, operationID, parentID, fixture.group.ID, header.EvaluationRevision})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +129,8 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if err := setup.CreateOperationAndEnqueue(ctx, operation, riverClient, persistence.MatchingApplyOperationArgs{OperationID: operationID}, nil); err != nil {
 		t.Fatalf("create durable apply operation and delivery: %v", err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO matching_apply_request(group_id,parent_run_id,evaluation_revision,apply_operation_id) VALUES (?,?,?,?)`, fixture.group.ID, parentID, header.EvaluationRevision, operationID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO matching_apply_request(group_id,parent_run_id,evaluation_revision,apply_operation_id,schema_version)
+		VALUES (?,?,?,?,?)`, fixture.group.ID, parentID, header.EvaluationRevision, operationID, persistence.CurrentArtistApplySchemaVersion).Exec(ctx); err != nil {
 		t.Fatalf("persist apply request: %v", err)
 	}
 	jobID := *operation.RiverJobID
@@ -282,6 +285,22 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if err != nil || !slices.Equal(replayed.ConfirmedSources, receipt.ConfirmedSources) {
 		t.Fatalf("replay after unlink = %+v, err=%v; want the original receipt", replayed, err)
 	}
+	// Give the pending delivery an exact current result identity. Its
+	// automatic decision predates the manual promotion and unlink.
+	input, err := json.Marshal(persistence.CurrentArtistInputV1{
+		ReleaseIDs: fixture.releaseKeys, ActiveGroupRevision: fixture.group.Revision,
+		TargetSHA256: strings.Repeat("a", 64), EffectiveGraphSHA256: strings.Repeat("b", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET result_kind=?, calc_order=nextval('incoming_match_calculation_start_seq'),
+		current_artist_input=?::jsonb, fence_version=3, target_run_id=?, provider_fences=NULL,
+		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,canonical_dependencies=NULL,
+		canonical_review_stale=false WHERE group_id=?`,
+		persistence.MatchingArtistCurrentResultKind, string(input), parentID, fixture.group.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	beforeCounts := matchingApplyPersistedCounts(t, ctx, db, fixture.provider)
 	var linksBefore int
@@ -290,16 +309,16 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	}
 	worker := jobs.NewMatchingApplyWorker(setup, service.NewOperations(setup))
 	job := &river.Job[persistence.MatchingApplyOperationArgs]{JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1}, Args: persistence.MatchingApplyOperationArgs{OperationID: operationID}}
-	if err := worker.Work(ctx, job); err == nil {
-		t.Fatal("unmarked old matching apply job was accepted")
+	if err := worker.Work(ctx, job); err != nil {
+		t.Fatalf("deliver current apply after manual unlink: %v", err)
 	}
 	completed, err := setup.GetOperation(ctx, operationID)
-	if err != nil || completed.State != "queued" || completed.Stage != "queued" {
-		t.Fatalf("old apply operation = %+v, err=%v; want unchanged queued operation", completed, err)
+	if err != nil || completed.State != "succeeded" || completed.Stage != "review_required" {
+		t.Fatalf("old apply operation = %+v, err=%v; want review required", completed, err)
 	}
 	var applyReceipts int
-	if err := db.NewRaw(`SELECT count(*) FROM matching_apply_receipt WHERE apply_operation_id=?`, operationID).Scan(ctx, &applyReceipts); err != nil || applyReceipts != 0 {
-		t.Fatalf("apply receipts=%d err=%v, want none", applyReceipts, err)
+	if err := db.NewRaw(`SELECT count(*) FROM matching_apply_receipt WHERE apply_operation_id=? AND outcome='review_required'`, operationID).Scan(ctx, &applyReceipts); err != nil || applyReceipts != 1 {
+		t.Fatalf("apply receipts=%d err=%v, want one review-required receipt", applyReceipts, err)
 	}
 	var linksAfter int
 	if err := db.NewRaw(`SELECT count(*) FROM track_source WHERE media_variant_id=?`, sourceID).Scan(ctx, &linksAfter); err != nil || linksAfter != 0 {
@@ -310,8 +329,8 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	}
 
 	job.Attempt = 2
-	if err := worker.Work(ctx, job); err == nil {
-		t.Fatal("redelivered unmarked apply job was accepted")
+	if err := worker.Work(ctx, job); err != nil {
+		t.Fatalf("redeliver completed apply: %v", err)
 	}
 	if replayCounts := matchingApplyPersistedCounts(t, ctx, db, fixture.provider); replayCounts != beforeCounts {
 		t.Fatalf("redelivered apply changed materialized counts: before=%+v after=%+v", beforeCounts, replayCounts)

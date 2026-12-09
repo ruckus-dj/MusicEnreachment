@@ -39,12 +39,23 @@ type incomingActiveGroupFence struct {
 }
 
 func incomingEvaluationMatchesActiveMembers(ctx context.Context, db bun.IDB, header IncomingMatchEvaluationHeader, fence incomingActiveGroupFence) (bool, error) {
-	revision := fence.RawRevision
-	if header.MatchingAuthorityMode == "manual_review" && header.FrozenAuthorityVersion == nil {
-		revision = fence.ActiveRevision
-	}
-	if revision != header.GroupRevision || len(fence.ActiveMembers) == 0 {
+	if len(fence.ActiveMembers) == 0 {
 		return false, nil
+	}
+	if header.ResultKind == MatchingArtistCurrentResultKind || header.ResultKind == MatchingFallbackCurrentResultKind {
+		// Current display reads use the actual active membership, not the
+		// revision observed by the previous calculation.
+		if header.CurrentArtistInput == nil && header.CurrentFallbackInput == nil {
+			return false, nil
+		}
+	} else {
+		revision := fence.RawRevision
+		if header.MatchingAuthorityMode == "manual_review" {
+			revision = fence.ActiveRevision
+		}
+		if revision != header.GroupRevision {
+			return false, nil
+		}
 	}
 	var evaluated []uuid.UUID
 	if err := db.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, header.GroupID).Scan(ctx, &evaluated); err != nil {

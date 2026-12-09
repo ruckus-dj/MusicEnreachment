@@ -2,7 +2,6 @@ package jobs
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -28,29 +27,21 @@ func TestMatchingWorkerAdmissionCutover(t *testing.T) {
 	transient := errors.New("database unavailable")
 	for _, tc := range []struct {
 		name        string
-		version     int
-		plan        string
 		mode        string
 		hasRequests bool
 		err         error
 		wantFail    int
 	}{
-		{name: "unmarked artist", version: 2, hasRequests: true, wantFail: 1},
-		{name: "unmarked fallback", version: 3, plan: `{"schema_version":1,"stages":[{}]}`, hasRequests: true, wantFail: 1},
-		{name: "empty fallback", version: 3, plan: `{"schema_version":1,"stages":[]}`},
-		{name: "empty fallback with requests", version: 3, plan: `{"schema_version":1,"stages":[]}`, hasRequests: true, wantFail: 1},
-		{name: "marked artist", version: 2, mode: "canonical_artist_v1", hasRequests: true},
-		{name: "marked fallback", version: 3, mode: persistence.MatchingCanonicalFallbackMode, hasRequests: true},
-		{name: "read error", version: 2, err: transient},
+		{name: "unmarked artist", hasRequests: true, wantFail: 1},
+		{name: "marked artist", mode: "canonical_artist_v1", hasRequests: true},
+		{name: "read error", err: transient},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			op := matchingWorkerTestOperation()
 			base := &matchingWorkerTestRepository{operation: op, outcome: persistence.MatchingDeliveryClaimed, consume: true}
 			repo := &admissionWorkerRepository{missingReceiptRepository: &missingReceiptRepository{
 				matchingWorkerTestRepository: base,
-				snapshot: persistence.MatchingAcquisitionSnapshot{Intent: persistence.MatchingAcquisitionIntent{
-					SchemaVersion: tc.version, FallbackQueryPlan: json.RawMessage(tc.plan),
-				}},
+				snapshot:                     persistence.MatchingAcquisitionSnapshot{Intent: persistence.MatchingAcquisitionIntent{SchemaVersion: 2}},
 			}, mode: tc.mode, hasRequests: tc.hasRequests, err: tc.err}
 			worker := NewMatchingEvaluationWorker(repo, &service.MatchingEvaluationService{}, service.NewOperations(&matchingOperationTestRepository{op: op})).
 				WithAcquisition(service.NewMatchingAcquisitionService(repo, missingReceiptProvider{}, missingReceiptRiver{}))

@@ -37,11 +37,31 @@ export interface OperationsPendingAction {
   action: OperationCommandKind;
 }
 
+export type OperationsDisplayState =
+  | "failed"
+  | "running"
+  | "queued"
+  | "waiting_retry"
+  | "waiting_dependency"
+  | "unconfirmed"
+  | "succeeded";
+
 export interface OperationsScreenRow {
   id: string;
   kind: string;
   state: string;
+  displayState?: OperationsDisplayState;
   stage?: string;
+  retryScheduledAt?: string | number | null;
+  reconciliationDependency?: {
+    kind: "blocking_publication" | "successor";
+    operationId: string;
+    state: string;
+    displayState?: OperationsDisplayState;
+    stage: string;
+    safeError?: string;
+    retryScheduledAt?: string | number | null;
+  };
   targetLabel?: string;
   targetHref?: string;
   targetDetail?: string;

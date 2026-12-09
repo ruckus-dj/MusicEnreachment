@@ -29,6 +29,48 @@ type artistHeaderLookup struct {
 	CacheKey  string    `json:"cache_key"`
 }
 
+type matchingRequiredRecordingCardsReader interface {
+	ReadMatchingRequiredRecordingCards(context.Context, persistence.MatchingCanonicalScope, []string) (persistence.MatchingCanonicalDependencies, []string, error)
+}
+
+type matchingArtistReleaseReceipt struct {
+	RequestID  uuid.UUID `json:"request_id"`
+	CacheKey   string    `json:"cache_key"`
+	PayloadSHA string    `json:"payload_sha256"`
+}
+
+func (acquisition *MatchingAcquisitionService) startArtistRecordingHydration(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot,
+	runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim,
+	output persistence.MatchingArtistHydrationOutput, provenance []matchingArtistReleaseReceipt, missing []string,
+) (bool, bool, error) {
+	children := make([]persistence.MatchingProviderRequest, 0, len(missing))
+	lookups := make([]persistence.MatchingRecordingLookup, 0, len(missing))
+	for _, id := range missing {
+		child, err := acquisition.providers.PrepareOperation(ctx, "recording_lookup", id, 0, 0, false)
+		if err != nil {
+			return false, true, err
+		}
+		if child == nil || child.ID == uuid.Nil || child.ProviderCacheKey == nil || *child.ProviderCacheKey != "recording-lookup:"+id {
+			return false, true, fmt.Errorf("prepared recording lookup has an invalid cache scope")
+		}
+		children = append(children, persistence.MatchingProviderRequest{Operation: child, Args: ProviderFetchOperationArgs{OperationID: child.ID}})
+		lookups = append(lookups, persistence.MatchingRecordingLookup{RecordingID: id, RequestID: child.ID})
+	}
+	output.RecordingLookups = &lookups
+	encodedOutput, err := json.Marshal(output)
+	if err != nil {
+		return false, true, err
+	}
+	encodedProvenance, err := json.Marshal(provenance)
+	if err != nil {
+		return false, true, err
+	}
+	phase := persistence.MatchingAcquisitionPhase{Revision: snapshot.Revision + 1, Phase: persistence.MatchingAcquisitionArtistRecordingHydration,
+		Input: snapshot.Input, Output: encodedOutput, ResponseProvenance: encodedProvenance}
+	changed, err := acquisition.repository.AdvanceMatchingAcquisitionForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision, phase, children)
+	return changed, true, err
+}
+
 type artistHeaderWave struct {
 	CanonicalMode   string                                      `json:"canonical_mode"`
 	ArtistMBID      string                                      `json:"artist_mbid"`
@@ -47,6 +89,9 @@ func canonicalSelectedReleaseDependencies(id string, receipt *persistence.Matchi
 		return nil, fmt.Errorf("selected canonical release receipt is invalid")
 	}
 	projection := receipt.Projection
+	if projection.ReleaseProjectionVersion < 0 || projection.ReleaseProjectionVersion > 1 {
+		return nil, fmt.Errorf("selected canonical release projection version is invalid")
+	}
 	deps := projection.CanonicalDependencies
 	if projection.Source.ID != deps.Scope.ProviderSourceID || projection.Source.ConfigurationIdentity != deps.Scope.ConfigurationIdentity ||
 		len(projection.Releases) != 1 || projection.Releases[0].ProviderKey != id || !projection.Releases[0].Complete {

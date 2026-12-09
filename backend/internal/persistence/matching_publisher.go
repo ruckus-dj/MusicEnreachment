@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -109,16 +108,11 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 			return fmt.Errorf("publish matching evaluation: delivery is not registered or was already consumed")
 		}
 		var unsettled int
-		if err := tx.NewRaw(`SELECT count(*) FROM matching_provider_dependency WHERE parent_run_id=? AND terminal_outcome IS NULL`, operationID).Scan(ctx, &unsettled); err != nil {
+		if err := countPendingNonRecordingWaveDependencies(ctx, tx, operationID, &unsettled); err != nil {
 			return fmt.Errorf("publish matching evaluation: validate provider dependencies: %w", err)
 		}
 		if unsettled != 0 {
 			return fmt.Errorf("publish matching evaluation: provider dependencies are still pending")
-		}
-		if repository.riverInserter != nil {
-			if err := repository.enqueueEligibleMatchingApplies(ctx, tx, operationID, run.ExecutionEpoch, evaluation); err != nil {
-				return fmt.Errorf("publish matching evaluation: admit automatic applies: %w", err)
-			}
 		}
 		now := time.Now().UTC()
 		operation.State, operation.Stage = "succeeded", "succeeded"
@@ -148,125 +142,6 @@ func (repository *SetupManagerRepository) PublishMatchingEvaluationForDelivery(
 		return nil
 	})
 	return changed, err
-}
-
-type matchingApplyIntent struct {
-	SchemaVersion      int       `json:"schema_version"`
-	Authority          string    `json:"authority"`
-	ParentRunID        uuid.UUID `json:"parent_run_id"`
-	GroupID            uuid.UUID `json:"group_id"`
-	EvaluationRevision string    `json:"evaluation_revision"`
-	ExecutionEpoch     int64     `json:"execution_epoch"`
-}
-
-const canonicalArtistApplyAuthority = "canonical_artist_v1"
-
-func decodeCanonicalArtistApplyIntent(raw json.RawMessage) (matchingApplyIntent, error) {
-	var intent matchingApplyIntent
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&intent); err != nil || decoder.Decode(new(any)) != io.EOF ||
-		intent.SchemaVersion != 1 || intent.Authority != canonicalArtistApplyAuthority ||
-		intent.ParentRunID == uuid.Nil || intent.GroupID == uuid.Nil ||
-		intent.EvaluationRevision == "" || intent.ExecutionEpoch < 1 {
-		return matchingApplyIntent{}, fmt.Errorf("invalid canonical artist apply snapshot")
-	}
-	return intent, nil
-}
-
-func validateCanonicalArtistApplyAdmission(ctx context.Context, tx bun.Tx, operationID uuid.UUID, intent matchingApplyIntent) error {
-	var admitted bool
-	if err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM matching_apply_request request
-		JOIN matching_acquisition acquisition ON acquisition.run_id=request.parent_run_id AND acquisition.intent_version=2
-		JOIN matching_acquisition_phase phase ON phase.run_id=acquisition.run_id AND phase.revision=0
-		WHERE request.apply_operation_id=? AND request.group_id=? AND request.parent_run_id=?
-		AND request.evaluation_revision=? AND request.schema_version=1
-		AND phase.phase='admitted' AND phase.output->>'canonical_mode'='canonical_artist_v1'
-	)`, operationID, intent.GroupID, intent.ParentRunID, intent.EvaluationRevision).Scan(ctx, &admitted); err != nil {
-		return fmt.Errorf("validate canonical artist apply admission: %w", err)
-	}
-	if !admitted {
-		return fmt.Errorf("canonical artist apply admission does not match snapshot")
-	}
-	return nil
-}
-
-func (repository *SetupManagerRepository) enqueueEligibleMatchingApplies(ctx context.Context, tx bun.Tx, runID uuid.UUID, executionEpoch int64, evaluation IncomingMatchEvaluation) error {
-	var manualRun bool
-	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM manual_matching_admission WHERE run_id=?)`, runID).Scan(ctx, &manualRun); err != nil {
-		return fmt.Errorf("check manual matching authority: %w", err)
-	}
-	if manualRun {
-		return nil
-	}
-	for _, group := range evaluation.Groups {
-		var header struct {
-			Revision string          `bun:"evaluation_revision"`
-			Evidence json.RawMessage `bun:"evaluation_evidence"`
-		}
-		if err := tx.NewRaw(`SELECT evaluation_revision, evaluation_evidence FROM incoming_match_evaluation WHERE group_id=?`, group.GroupID).Scan(ctx, &header); err != nil {
-			return fmt.Errorf("read persisted decision for group %s: %w", group.GroupID, err)
-		}
-		reviewOnly, err := matchingProviderRefreshReviewOnly(header.Evidence)
-		if err != nil {
-			return fmt.Errorf("read persisted decision for group %s: %w", group.GroupID, err)
-		}
-		if reviewOnly {
-			continue
-		}
-		outcome, err := decodeMatchingApplyOutcome(header.Evidence)
-		if err != nil {
-			return fmt.Errorf("decode persisted decision for group %s: %w", group.GroupID, err)
-		}
-		// Only existing uniquely qualified assignments are automatic. Review,
-		// tie, and infeasible partial-layout decisions remain manual work.
-		if outcome.GroupID != group.GroupID || outcome.Outcome != "unique" {
-			if err := recordScanPipelineMatchingReview(ctx, tx, runID, group.GroupID); err != nil {
-				return err
-			}
-			continue
-		}
-		_, err = decodePersistedMatchingDecision(header.Evidence)
-		if err != nil {
-			return fmt.Errorf("decode unique persisted decision for group %s: %w", group.GroupID, err)
-		}
-		var alreadyRequested bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_apply_request WHERE group_id=? AND evaluation_revision=?)`, group.GroupID, header.Revision).Scan(ctx, &alreadyRequested); err != nil {
-			return fmt.Errorf("check existing apply request: %w", err)
-		}
-		if alreadyRequested {
-			continue
-		}
-		var canonicalArtist bool
-		if err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM matching_acquisition acquisition
-			JOIN matching_acquisition_phase phase ON phase.run_id=acquisition.run_id AND phase.revision=0
-			WHERE acquisition.run_id=? AND acquisition.intent_version=2
-			AND phase.phase='admitted' AND phase.output->>'canonical_mode'='canonical_artist_v1'
-		)`, runID).Scan(ctx, &canonicalArtist); err != nil {
-			return fmt.Errorf("check canonical artist apply authority: %w", err)
-		}
-		if !canonicalArtist {
-			return fmt.Errorf("canonical artist apply admission is required")
-		}
-		operationID := uuid.New()
-		snapshot, err := json.Marshal(matchingApplyIntent{
-			SchemaVersion: 1, Authority: canonicalArtistApplyAuthority, ParentRunID: runID, GroupID: group.GroupID,
-			EvaluationRevision: header.Revision, ExecutionEpoch: executionEpoch,
-		})
-		if err != nil {
-			return fmt.Errorf("encode apply snapshot: %w", err)
-		}
-		operation := &Operation{ID: operationID, Kind: MatchingApplyOperationKind, State: "queued", Stage: "queued", InputSnapshot: snapshot}
-		if err := repository.createOperationAndEnqueueTx(ctx, tx, operation, repository.riverInserter, MatchingApplyOperationArgs{OperationID: operationID}, nil); err != nil {
-			return err
-		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_apply_request(group_id,parent_run_id,evaluation_revision,apply_operation_id) VALUES (?,?,?,?)`, group.GroupID, runID, header.Revision, operationID).Exec(ctx); err != nil {
-			return fmt.Errorf("persist apply request: %w", err)
-		}
-	}
-	return nil
 }
 
 type matchingPublisherGeneration struct {
@@ -301,69 +176,6 @@ type matchingPublisherQueryScope struct {
 		Release   string `json:"release"`
 		Recording string `json:"recording"`
 	} `json:"search_keys_by_file"`
-}
-
-// GetMatchingAcquisitionEvaluationSeal returns the immutable evaluator handoff
-// only while its acquisition ledger still points at the sealing phase. The
-// digest and accepted-catalog manifest are rechecked on every read.
-func (repository *SetupManagerRepository) GetMatchingAcquisitionEvaluationSeal(ctx context.Context, runID uuid.UUID) (MatchingAcquisitionEvaluationInput, bool, error) {
-	var input MatchingAcquisitionEvaluationInput
-	var exists bool
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		var row struct {
-			Input           []byte `bun:"input"`
-			InputDigest     []byte `bun:"input_digest"`
-			CatalogDigest   []byte `bun:"catalog_digest"`
-			SealedRevision  int64  `bun:"acquisition_revision"`
-			CurrentRevision int64  `bun:"revision"`
-			CurrentPhase    string `bun:"current_phase"`
-			PhaseName       string `bun:"phase"`
-		}
-		err := tx.NewRaw(`SELECT seal.input, seal.input_digest, seal.catalog_digest,
-			seal.acquisition_revision, acquisition.revision, acquisition.current_phase, phase.phase
-			FROM matching_acquisition_seal seal
-			JOIN matching_acquisition acquisition ON acquisition.run_id=seal.run_id
-			JOIN matching_acquisition_phase phase ON phase.run_id=seal.run_id AND phase.revision=acquisition.revision
-			WHERE seal.run_id=?`, runID).Scan(ctx, &row)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read matching acquisition evaluation seal: %w", err)
-		}
-		if row.CurrentPhase != "evaluation_sealed" || row.PhaseName != "evaluation_sealed" || row.SealedRevision != row.CurrentRevision {
-			return fmt.Errorf("read matching acquisition evaluation seal: ledger phase does not match immutable seal")
-		}
-		if err := json.Unmarshal(row.Input, &input); err != nil {
-			return fmt.Errorf("read matching acquisition evaluation seal: decode input: %w", err)
-		}
-		_, _, digest, err := canonicalMatchingAcquisitionInput(input)
-		if err != nil || !equalDigest(row.InputDigest, digest[:]) {
-			return fmt.Errorf("read matching acquisition evaluation seal: input digest or encoding is invalid")
-		}
-		catalogDigest, _, err := matchingAcquisitionCatalogManifest(ctx, tx, runID)
-		if err != nil {
-			return fmt.Errorf("read matching acquisition evaluation seal: accepted catalog manifest: %w", err)
-		}
-		if !equalDigest(row.CatalogDigest, catalogDigest[:]) {
-			return fmt.Errorf("read matching acquisition evaluation seal: accepted catalog manifest changed")
-		}
-		if input.SchemaVersion == 2 {
-			if validateMatchingCatalogCacheKeys(ctx, tx, runID, input.CatalogCacheKeys) != nil || row.SealedRevision < 2 ||
-				validateMatchingReleaseHydration(ctx, tx, runID, row.SealedRevision-1, input.ReleaseIDs, input.ReleaseLookupCacheKeys, input.ReleaseLookupPayloadSHA256) != nil {
-				return fmt.Errorf("read matching acquisition evaluation seal: accepted hydration manifest changed")
-			}
-			if err := validateSealedCanonicalHydration(ctx, tx, runID, row.SealedRevision-1, input); err != nil {
-				return err
-			}
-		}
-		exists = true
-		return nil
-	})
-	if err != nil {
-		return MatchingAcquisitionEvaluationInput{}, false, err
-	}
-	return input, exists, nil
 }
 
 type matchingPublisherPlanProvider struct {
@@ -404,56 +216,6 @@ func validateMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID uuid.U
 	if err := json.Unmarshal(run.Plan, &plan); err != nil {
 		return fmt.Errorf("publish matching evaluation: decode admitted plan: %w", err)
 	}
-	var schema struct {
-		SchemaVersion       int    `json:"schema_version"`
-		TargetCaptureDigest string `json:"target_capture_digest"`
-		PolicyVersion       string `json:"policy_version"`
-	}
-	if json.Unmarshal(run.Plan, &schema) == nil && schema.SchemaVersion == 4 {
-		if run.FenceVersion != 2 || evaluation.TargetFenceVersion != 2 || evaluation.TargetCaptureDigest == "" || evaluation.TargetCaptureDigest != schema.TargetCaptureDigest ||
-			evaluation.PolicyVersion != schema.PolicyVersion || evaluation.PolicyVersion != run.PolicyVersion ||
-			len(evaluation.Groups) != 1 || evaluation.ScopeVersion != 4 {
-			return fmt.Errorf("publish matching evaluation: target-fenced evaluation differs from admitted run")
-		}
-		var target struct {
-			GroupID  uuid.UUID       `bun:"group_id"`
-			Revision string          `bun:"captured_group_revision"`
-			Capture  json.RawMessage `bun:"target_capture"`
-			Digest   []byte          `bun:"target_capture_digest"`
-		}
-		// Read the immutable capture unlocked: lockAndValidateMatchingPrelude
-		// takes the matching_run_target row lock under the source-mutation gate
-		// and revalidates this derived capture, its digest, the group authority,
-		// and the target generation before any write. Locking the target here,
-		// before the gate, inverts the shared admission lock order.
-		if err := tx.NewRaw(`SELECT group_id,captured_group_revision,target_capture,target_capture_digest FROM matching_run_target WHERE run_id=?`, runID).Scan(ctx, &target); err != nil || target.GroupID != evaluation.Groups[0].GroupID || target.Revision != evaluation.Groups[0].GroupRevision || len(target.Capture) == 0 || !equalDigest(target.Digest, mustDecodeSHA256(schema.TargetCaptureDigest)) {
-			return fmt.Errorf("publish matching evaluation: evaluated target differs from immutable capture")
-		}
-		canonicalCapture, captureDigest, err := automaticArtistTargetCaptureDigest(target.Capture)
-		if err != nil || !equalDigest(target.Digest, captureDigest[:]) {
-			return fmt.Errorf("publish matching evaluation: immutable target capture is invalid")
-		}
-		if evaluation.TargetRunID != uuid.Nil && evaluation.TargetRunID != runID {
-			return fmt.Errorf("publish matching evaluation: caller target run differs from immutable run")
-		}
-		if len(evaluation.TargetCapture) != 0 {
-			callerCapture, err := canonicalMatchingJSON(evaluation.TargetCapture)
-			if err != nil || !bytes.Equal(callerCapture, canonicalCapture) {
-				return fmt.Errorf("publish matching evaluation: caller target capture differs from immutable capture")
-			}
-		}
-		evaluation.TargetRunID = runID
-		evaluation.TargetCapture = canonicalCapture
-		evaluation.TargetCaptureDigest = schema.TargetCaptureDigest
-		if err := validateSealedMatchingEvaluation(ctx, tx, runID, *evaluation); err != nil {
-			return err
-		}
-		if evaluation.Provider.ProviderSourceID != run.ProviderSourceID || evaluation.Provider.ConfigurationIdentity != run.ConfigurationIdentity {
-			return fmt.Errorf("publish matching evaluation: provider identity differs from admitted plan")
-		}
-		evaluation.MatchingAuthorityMode = "automatic"
-		return captureMatchingRunTargetAuthorities(ctx, tx, runID, evaluation)
-	}
 	if plan.SchemaVersion != 2 && plan.SchemaVersion != 3 {
 		return fmt.Errorf("publish matching evaluation: admitted plan schema version is unsupported")
 	}
@@ -480,11 +242,7 @@ func validateMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID uuid.U
 			return fmt.Errorf("publish matching evaluation: evaluated group differs from admitted target")
 		}
 	}
-	if evaluation.ScopeVersion == 4 {
-		if err := validateSealedMatchingEvaluation(ctx, tx, runID, *evaluation); err != nil {
-			return err
-		}
-	} else if err := validateMatchingPlanQueryScope(plan.Scope, *evaluation); err != nil {
+	if err := validateMatchingPlanQueryScope(plan.Scope, *evaluation); err != nil {
 		return err
 	}
 	if evaluation.Provider.ProviderSourceID != run.ProviderSourceID || evaluation.Provider.ConfigurationIdentity != run.ConfigurationIdentity {
@@ -691,190 +449,6 @@ func sameManualMembers(left, right []IncomingMatchMemberFence) bool {
 		}
 	}
 	return true
-}
-
-func validateSealedMatchingEvaluation(ctx context.Context, tx bun.Tx, runID uuid.UUID, evaluation IncomingMatchEvaluation) error {
-	var row struct {
-		Input         []byte `bun:"input"`
-		InputDigest   []byte `bun:"input_digest"`
-		CatalogDigest []byte `bun:"catalog_digest"`
-		Revision      int64  `bun:"acquisition_revision"`
-		Current       int64  `bun:"revision"`
-		Phase         string `bun:"current_phase"`
-		PhaseName     string `bun:"phase"`
-	}
-	if err := tx.NewRaw(`SELECT seal.input, seal.input_digest, seal.catalog_digest, seal.acquisition_revision,
-		acquisition.revision, acquisition.current_phase, phase.phase
-		FROM matching_acquisition_seal seal
-		JOIN matching_acquisition acquisition ON acquisition.run_id=seal.run_id
-		JOIN matching_acquisition_phase phase ON phase.run_id=seal.run_id AND phase.revision=acquisition.revision
-		WHERE seal.run_id=? FOR SHARE OF seal, acquisition, phase`, runID).Scan(ctx, &row); err != nil {
-		return fmt.Errorf("publish matching evaluation: read sealed catalog scope: %w", err)
-	}
-	if row.Phase != "evaluation_sealed" || row.PhaseName != row.Phase || row.Revision != row.Current {
-		return fmt.Errorf("publish matching evaluation: acquisition seal is not current")
-	}
-	var input MatchingAcquisitionEvaluationInput
-	if err := json.Unmarshal(row.Input, &input); err != nil {
-		return fmt.Errorf("publish matching evaluation: decode sealed scope: %w", err)
-	}
-	_, _, digest, err := canonicalMatchingAcquisitionInput(input)
-	if err != nil || !equalDigest(row.InputDigest, digest[:]) {
-		return fmt.Errorf("publish matching evaluation: sealed scope digest is invalid")
-	}
-	if input.CanonicalDependencies != nil {
-		if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *input.CanonicalDependencies); err != nil {
-			return fmt.Errorf("publish matching evaluation: sealed canonical dependencies changed: %w", err)
-		}
-		for _, group := range evaluation.Groups {
-			if group.CanonicalDependencies == nil || !canonicalDependenciesValid(*group.CanonicalDependencies) {
-				return fmt.Errorf("publish matching evaluation: evaluated canonical dependencies are missing")
-			}
-			merged, err := MergeMatchingCanonicalDependencies(*input.CanonicalDependencies, *group.CanonicalDependencies)
-			if err != nil {
-				return fmt.Errorf("publish matching evaluation: evaluated canonical dependencies changed: %w", err)
-			}
-			mergedJSON, _ := json.Marshal(merged)
-			evaluatedJSON, _ := json.Marshal(group.CanonicalDependencies)
-			if !matchingJSONEqual(mergedJSON, evaluatedJSON) {
-				return fmt.Errorf("publish matching evaluation: evaluated canonical dependencies omit sealed observations")
-			}
-		}
-	}
-	catalogDigest, acceptedIDs, err := matchingAcquisitionCatalogManifest(ctx, tx, runID)
-	if err != nil {
-		return fmt.Errorf("publish matching evaluation: read accepted catalog manifest: %w", err)
-	}
-	if !equalDigest(row.CatalogDigest, catalogDigest[:]) {
-		return fmt.Errorf("publish matching evaluation: accepted catalog manifest changed")
-	}
-	if len(input.ReleaseIDs) == 0 || len(input.ReleaseIDs) > 10 || len(evaluation.Provider.ReleaseKeys) != len(input.ReleaseIDs) {
-		return fmt.Errorf("publish matching evaluation: evaluated releases differ from sealed selection")
-	}
-	for index, releaseID := range input.ReleaseIDs {
-		if _, ok := acceptedIDs[releaseID]; !ok || evaluation.Provider.ReleaseKeys[index] != releaseID {
-			return fmt.Errorf("publish matching evaluation: evaluated release is outside sealed catalog scope")
-		}
-	}
-	memberIDs := make(map[uuid.UUID]bool)
-	if len(input.GroupIDs) != len(evaluation.Groups) {
-		return fmt.Errorf("publish matching evaluation: evaluated groups differ from sealed scope")
-	}
-	evaluatedGroups := make(map[uuid.UUID]bool, len(evaluation.Groups))
-	for _, group := range evaluation.Groups {
-		evaluatedGroups[group.GroupID] = true
-		for _, member := range group.Members {
-			memberIDs[member.FileMemberID] = true
-		}
-	}
-	for _, groupID := range input.GroupIDs {
-		if !evaluatedGroups[groupID] {
-			return fmt.Errorf("publish matching evaluation: evaluated group is outside sealed scope")
-		}
-	}
-	if input.SchemaVersion == 1 && len(input.EvidenceCacheKeysByFile) != len(memberIDs) || input.SchemaVersion == 2 && len(input.EvidenceCacheKeysByFile) != 0 {
-		return fmt.Errorf("publish matching evaluation: sealed response provenance does not cover evaluated files")
-	}
-	var provenanceRows []struct {
-		ResponseProvenance []byte `bun:"response_provenance"`
-	}
-	if err := tx.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase
-		WHERE run_id=? AND phase IN ('artist_catalog_page','catalog_ready') ORDER BY revision`, runID).Scan(ctx, &provenanceRows); err != nil {
-		return fmt.Errorf("publish matching evaluation: read accepted response provenance: %w", err)
-	}
-	acceptedCacheKeys := make(map[string]bool)
-	acceptedArtist, err := hasAcceptedArtistResponses(ctx, tx, runID)
-	if err != nil {
-		return fmt.Errorf("publish matching evaluation: read artist receipt authority: %w", err)
-	}
-	for _, row := range provenanceRows {
-		var provenance []matchingAcquisitionResponseProvenance
-		if err := json.Unmarshal(row.ResponseProvenance, &provenance); err != nil || len(provenance) != 1 || provenance[0].CacheKey == "" {
-			return fmt.Errorf("publish matching evaluation: accepted response provenance is invalid")
-		}
-		acceptedCacheKeys[provenance[0].CacheKey] = true
-		if acceptedArtist {
-			if _, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance[0]); err != nil {
-				return fmt.Errorf("publish matching evaluation: validate artist discovery receipt: %w", err)
-			}
-		}
-	}
-	if input.SchemaVersion == 2 {
-		if validateMatchingCatalogCacheKeys(ctx, tx, runID, input.CatalogCacheKeys) != nil || row.Revision < 2 ||
-			validateMatchingReleaseHydration(ctx, tx, runID, row.Revision-1, input.ReleaseIDs, input.ReleaseLookupCacheKeys, input.ReleaseLookupPayloadSHA256) != nil {
-			return fmt.Errorf("publish matching evaluation: accepted hydration provenance is invalid")
-		}
-		if err := validateSealedCanonicalHydration(ctx, tx, runID, row.Revision-1, input); err != nil {
-			return err
-		}
-		for _, key := range input.ReleaseLookupCacheKeys {
-			acceptedCacheKeys[key] = true
-		}
-	}
-	if len(acceptedCacheKeys) == 0 {
-		return fmt.Errorf("publish matching evaluation: accepted response provenance is empty")
-	}
-	expectedCacheKeys := make(map[string]bool, len(acceptedCacheKeys))
-	if acceptedArtist {
-		// Canonical artist snapshots include the owned discovery receipts as well
-		// as selected lookup receipts. Legacy artist snapshots fence only lookups.
-		if input.CanonicalDependencies != nil {
-			for _, key := range input.CatalogCacheKeys {
-				expectedCacheKeys[key] = true
-			}
-		}
-		for _, key := range input.ReleaseLookupCacheKeys {
-			expectedCacheKeys[key] = true
-		}
-	} else {
-		for key := range acceptedCacheKeys {
-			expectedCacheKeys[key] = true
-		}
-	}
-	for memberID, keys := range input.EvidenceCacheKeysByFile {
-		if !memberIDs[memberID] || len(keys) == 0 {
-			return fmt.Errorf("publish matching evaluation: sealed response provenance contains an invalid member")
-		}
-		if len(keys) != len(acceptedCacheKeys) {
-			return fmt.Errorf("publish matching evaluation: sealed response provenance differs from accepted catalog pages")
-		}
-		seenKeys := make(map[string]bool, len(keys))
-		for _, key := range keys {
-			if !acceptedCacheKeys[key] || seenKeys[key] {
-				return fmt.Errorf("publish matching evaluation: sealed response key is not an accepted catalog page")
-			}
-			seenKeys[key] = true
-		}
-	}
-	if len(expectedCacheKeys) != len(evaluation.Provider.CacheRevisions) {
-		return fmt.Errorf("publish matching evaluation: accepted response fences differ from sealed provenance")
-	}
-	for key := range expectedCacheKeys {
-		if _, exists := evaluation.Provider.CacheRevisions[key]; !exists {
-			return fmt.Errorf("publish matching evaluation: sealed accepted response fence is missing")
-		}
-	}
-	var releaseIDs []uuid.UUID
-	if len(input.ReleaseIDs) > 0 {
-		if err := tx.NewRaw(`SELECT release.id FROM provider_release release JOIN provider_source_entity entity
-			ON entity.provider_id=release.provider_id AND entity.provider_key=release.provider_key
-			WHERE entity.provider_source_id=? AND entity.provider_id=? AND entity.entity_kind='release' AND entity.provider_key IN (?)
-			ORDER BY entity.provider_key`, evaluation.Provider.ProviderSourceID, evaluation.Provider.ProviderID, bun.List(input.ReleaseIDs)).Scan(ctx, &releaseIDs); err != nil {
-			return fmt.Errorf("publish matching evaluation: resolve selected release graph: %w", err)
-		}
-	}
-	selected := make(map[uuid.UUID]bool, len(releaseIDs))
-	for _, id := range releaseIDs {
-		selected[id] = true
-	}
-	for _, group := range evaluation.Groups {
-		for _, candidate := range group.Candidates {
-			if !selected[candidate.ReleaseID] {
-				return fmt.Errorf("publish matching evaluation: candidate is outside sealed release selection")
-			}
-		}
-	}
-	return nil
 }
 
 func validateMatchingPlanQueryScope(scope matchingPublisherQueryScope, evaluation IncomingMatchEvaluation) error {

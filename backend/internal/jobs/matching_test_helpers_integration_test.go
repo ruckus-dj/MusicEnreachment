@@ -19,13 +19,17 @@ func setMatchingRiverJobRunning(t *testing.T, ctx context.Context, database *bun
 	}
 }
 
-func assertLiveMatchingReview(t *testing.T, ctx context.Context, db *bun.DB, groupID uuid.UUID, stored []persistence.IncomingMatchCandidate) {
+func assertLiveMatchingReview(t *testing.T, ctx context.Context, db *bun.DB, groupID uuid.UUID, stored []persistence.IncomingMatchCandidate, expectedCandidates ...int) {
 	t.Helper()
 	if len(stored) != 0 {
 		t.Fatalf("review unexpectedly persisted scores: %+v", stored)
 	}
+	wantCount := 1
+	if len(expectedCandidates) > 0 {
+		wantCount = expectedCandidates[0]
+	}
 	review, err := service.NewMatchingReviewService(persistence.NewIncomingMatchCandidateRepository(db)).Get(ctx, groupID)
-	if err != nil || !review.Evaluated || review.AutomaticAssignment == nil || len(review.Candidates) != 1 || len(review.Candidates[0].Positions) != 1 {
+	if err != nil || !review.Evaluated || review.AutomaticAssignment == nil || len(review.Candidates) != wantCount || len(review.Candidates[0].Positions) != 1 {
 		t.Fatalf("live matching review=%+v err=%v", review, err)
 	}
 	position := review.Candidates[0].Positions[0]

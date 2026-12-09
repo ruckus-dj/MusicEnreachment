@@ -36,17 +36,11 @@ type incomingGroupsRefresher interface {
 	RefreshIfNeeded(context.Context) error
 }
 
-type publicationAlbumArtworkDeferrer interface {
-	DeferAutomaticAlbumArtwork(context.Context, uuid.UUID, uuid.UUID, string, persistence.RiverInserter) error
-}
-
 type PublicationAutoAlbumWorker struct {
 	river.WorkerDefaults[persistence.PublicationAutoAlbumArgs]
 	repository publicationAutoAlbumRepository
 	service    publicationAutoAlbumAdmitter
 	groups     incomingGroupsRefresher
-	artwork    publicationAlbumArtworkDeferrer
-	river      persistence.RiverInserter
 }
 
 func NewPublicationAutoAlbumWorker(repository publicationAutoAlbumRepository, publications publicationAutoAlbumAdmitter) *PublicationAutoAlbumWorker {
@@ -55,11 +49,6 @@ func NewPublicationAutoAlbumWorker(repository publicationAutoAlbumRepository, pu
 
 func (worker *PublicationAutoAlbumWorker) SetIncomingGroupsRefresher(groups incomingGroupsRefresher) {
 	worker.groups = groups
-}
-
-func (worker *PublicationAutoAlbumWorker) SetArtworkDeferrer(artwork publicationAlbumArtworkDeferrer, client persistence.RiverInserter) {
-	worker.artwork = artwork
-	worker.river = client
 }
 
 func (*PublicationAutoAlbumWorker) Timeout(*river.Job[persistence.PublicationAutoAlbumArgs]) time.Duration {
@@ -100,16 +89,32 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	if errors.Is(err, service.ErrAutomaticAlbumPrerequisitesPending) {
 		return nil
 	}
-	var artworkRequired *service.PublicationAlbumArtworkRequiredError
-	if errors.As(err, &artworkRequired) {
-		if worker.artwork == nil {
-			err = errors.New("automatic album artwork handoff is unavailable")
-		} else {
-			err = worker.artwork.DeferAutomaticAlbumArtwork(ctx, id, job.Args.Delivery, artworkRequired.ReleaseMBID, worker.river)
-			if err == nil {
-				return nil
-			}
+	if errors.Is(err, persistence.ErrAutomaticAlbumFirstLyricsUnavailable) || errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverUnavailable) {
+		// The dispatcher already durably settled this logical demand.
+		return river.JobCancel(err)
+	}
+	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) || errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) {
+		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+	}
+	if errors.Is(err, service.ErrAutomaticAlbumCurrentManualSourceRequired) || errors.Is(err, service.ErrAutomaticAlbumCurrentManualLyricsRequired) {
+		var decision *service.AutomaticAlbumManualDecision
+		settler, ok := worker.service.(interface {
+			SettleAutomaticAlbumManualDecision(context.Context, *service.AutomaticAlbumManualDecision) (bool, error)
+		})
+		if !ok || !errors.As(err, &decision) || decision == nil || decision.Request.ApplyOperationID != id || decision.Request.Delivery != job.Args.Delivery {
+			// A bare reason has no authority to settle an exact position.
+			return river.JobSnooze(publicationAutoAlbumTransientSnooze)
 		}
+		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		settled, settleErr := settler.SettleAutomaticAlbumManualDecision(settleCtx, decision)
+		if settleErr != nil {
+			return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+		}
+		if !settled {
+			return nil
+		}
+		return river.JobCancel(err)
 	}
 	// A stale job belongs to a replaced album delivery. It must not admit,
 	// defer, or settle the newer request.
@@ -137,9 +142,9 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 
 func (worker *PublicationAutoAlbumWorker) deliver(ctx context.Context, id, delivery uuid.UUID) error {
 	if handoff, ok := worker.repository.(interface {
-		AutomaticAlbumCoverAlreadyReleased(context.Context, uuid.UUID, uuid.UUID) (bool, error)
+		AutomaticAlbumPositionsAlreadyDispatched(context.Context, uuid.UUID, uuid.UUID) (bool, error)
 	}); ok {
-		ready, err := handoff.AutomaticAlbumCoverAlreadyReleased(ctx, id, delivery)
+		ready, err := handoff.AutomaticAlbumPositionsAlreadyDispatched(ctx, id, delivery)
 		if err != nil {
 			return err
 		}
@@ -200,7 +205,7 @@ func transientPublicationAutoAlbum(err error) bool {
 		return false
 	}
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, service.ErrProviderArtworkPending) ||
-		errors.Is(err, service.ErrPublicationAlbumCoverChanged) ||
+		errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) ||
 		errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
 		return true
 	}

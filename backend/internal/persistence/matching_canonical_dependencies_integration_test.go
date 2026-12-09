@@ -91,41 +91,20 @@ func TestMatchingCanonicalDataAndValidation(t *testing.T) {
 			return validateMatchingCanonicalDependenciesTx(ctx, tx, data.Dependencies)
 		})
 	}
-	seal := MatchingFallbackSealAuthority{SourceID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint,
-		SourceConfiguration: "config", RunProviderConfiguration: "config", CanonicalDependencies: &data.Dependencies}
-	validateSeal := func() error {
-		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			return recheckFrozenFallbackProviderHistory(ctx, tx, seal)
-		})
-	}
 	if err = validate(); err != nil {
 		t.Fatal(err)
 	}
-	if err = validateSeal(); err != nil {
-		t.Fatalf("sealed canonical facts: %v", err)
-	}
-	seal.Endpoint = "https://other.example/ws/2"
-	if err = validateSeal(); !errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
-		t.Fatalf("sealed endpoint mismatch: %v", err)
-	}
-	seal.Endpoint = source.Endpoint
 	if _, err = db.ExecContext(ctx, `UPDATE provider_source_entity SET last_successful_check_at=now() WHERE provider_source_id=?`, source.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err = validate(); err != nil {
 		t.Fatalf("no-op: %v", err)
 	}
-	if err = validateSeal(); err != nil {
-		t.Fatalf("sealed no-op: %v", err)
-	}
 	if _, err = db.ExecContext(ctx, `UPDATE provider_source_entity SET name='Changed',content_revision=2 WHERE provider_source_id=?`, source.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err = validate(); !errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
 		t.Fatalf("changed entity: %v", err)
-	}
-	if err = validateSeal(); !errors.Is(err, ErrMatchingCanonicalDependenciesStale) || !errors.Is(err, ErrIncomingMatchConflict) {
-		t.Fatalf("sealed changed entity: %v", err)
 	}
 	if _, err = db.ExecContext(ctx, `UPDATE provider_source_entity SET name='Artist',content_revision=1 WHERE provider_source_id=?`, source.ID); err != nil {
 		t.Fatal(err)
@@ -135,9 +114,6 @@ func TestMatchingCanonicalDataAndValidation(t *testing.T) {
 	}
 	if err = validate(); !errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
 		t.Fatalf("changed membership: %v", err)
-	}
-	if err = validateSeal(); !errors.Is(err, ErrMatchingCanonicalDependenciesStale) || !errors.Is(err, ErrIncomingMatchConflict) {
-		t.Fatalf("sealed changed membership: %v", err)
 	}
 	if _, err = db.ExecContext(ctx, `UPDATE provider_artist_discography SET content_revision=1 WHERE provider_source_id=?`, source.ID); err != nil {
 		t.Fatal(err)

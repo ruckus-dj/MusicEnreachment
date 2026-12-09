@@ -269,6 +269,61 @@ const pendingLabels = {
   abandon: "abandoning",
 } as const;
 
+function operationRetrySchedule(
+  row: Pick<OperationsScreenRow, "state" | "retryScheduledAt">,
+  locale: Locale,
+) {
+  if (!hasOperationRetry(row)) return undefined;
+  return operationsScreenCopy[locale].retryScheduledFor(
+    formatOperationTimestamp(row.retryScheduledAt, locale),
+  );
+}
+
+function hasOperationRetry(
+  row: Pick<OperationsScreenRow, "state" | "retryScheduledAt">,
+) {
+  return (
+    row.retryScheduledAt != null &&
+    (row.state === "running" || row.state === "queued")
+  );
+}
+
+function operationPresentationState(
+  row: Pick<OperationsScreenRow, "state" | "displayState" | "retryScheduledAt">,
+) {
+  return (
+    row.displayState ?? (hasOperationRetry(row) ? "waiting_retry" : row.state)
+  );
+}
+
+function operationDisplayLabel(state: string, locale: Locale) {
+  const copy = operationsScreenCopy[locale];
+  switch (state) {
+    case "waiting_retry":
+      return copy.waitingForRetry;
+    case "waiting_dependency":
+      return copy.waitingForDependency;
+    case "unconfirmed":
+      return copy.unconfirmedExecution;
+    default:
+      return operationStateLabel(state, locale);
+  }
+}
+
+function operationDisplayDetail(
+  row: Pick<OperationsScreenRow, "displayState" | "stage">,
+  state: string,
+  locale: Locale,
+) {
+  const copy = operationsScreenCopy[locale];
+  if (state === "unconfirmed") return copy.noConfirmedDelivery;
+  if (row.displayState === "queued") return copy.waitingToStart;
+  if (state === "waiting_retry" || state === "waiting_dependency") return;
+  if (row.stage && !(state === "running" && row.stage === "queued")) {
+    return operationStageLabel(row.stage, locale);
+  }
+}
+
 export function presentOperationRow(
   row: OperationsScreenRow,
   locale: Locale,
@@ -279,8 +334,21 @@ export function presentOperationRow(
   ) => void,
 ): OperationsListRow {
   const copy = operationsScreenCopy[locale];
-  const state = operationStateLabel(row.state, locale);
-  const stage = row.stage ? operationStageLabel(row.stage, locale) : undefined;
+  const retrySchedule = operationRetrySchedule(row, locale);
+  const displayState = operationPresentationState(row);
+  const dependency = row.reconciliationDependency;
+  const dependencyState = dependency
+    ? operationPresentationState(dependency)
+    : undefined;
+  const dependencyRetry = dependency
+    ? operationRetrySchedule(dependency, locale)
+    : undefined;
+  const state = dependency
+    ? dependency.kind === "blocking_publication"
+      ? copy.blocked
+      : copy.superseded
+    : operationDisplayLabel(displayState, locale);
+  const stage = operationDisplayDetail(row, displayState, locale);
   const failed = row.state === "failed";
   return {
     id: row.id,
@@ -289,15 +357,41 @@ export function presentOperationRow(
     targetDetail: row.targetDetail,
     operation: operationKindLabel(row.kind, locale),
     state,
-    stateTone: failed
-      ? "error"
-      : row.state === "running" || row.state === "queued"
-        ? "info"
-        : "neutral",
-    stage: row.kind === "install" && state === stage ? undefined : stage,
-    progress: measuredProgressLabel(row, locale),
+    stateTone: dependency
+      ? "neutral"
+      : failed
+        ? "error"
+        : displayState === "running" || displayState === "queued"
+          ? "info"
+          : "neutral",
+    stage:
+      dependency || (row.kind === "install" && state === stage)
+        ? undefined
+        : stage,
+    retrySchedule,
+    relatedOperation:
+      dependency && dependencyState
+        ? {
+            label:
+              dependency.kind === "blocking_publication"
+                ? copy.blockingPublication
+                : copy.newerReconciliation,
+            state: operationDisplayLabel(dependencyState, locale),
+            detail:
+              dependencyRetry ??
+              operationDisplayDetail(dependency, dependencyState, locale),
+            safeError:
+              dependency.state === "failed" ? dependency.safeError : undefined,
+            reference: `${copy.relatedOperationId}: ${dependency.operationId}`,
+            trackLabel: copy.reviewTrackPublication,
+          }
+        : undefined,
+    progress:
+      displayState === "running"
+        ? measuredProgressLabel(row, locale)
+        : undefined,
     created: formatOperationTimestamp(row.createdAt, locale),
-    error: failed ? row.safeError : undefined,
+    error: failed && !dependency ? row.safeError : undefined,
     actions: failed
       ? row.actions?.map((action) => {
           if (action.kind === "reviewRemoval") {

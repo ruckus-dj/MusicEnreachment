@@ -2,29 +2,23 @@ package persistence
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 )
 
-func validPreparedCandidateForTest() PublicationPreparedCandidate {
+func validPreparedCandidateForTest(t *testing.T) PublicationPreparedCandidate {
+	t.Helper()
 	const digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	size := int64(10)
 	mtime := int64(20)
 	return PublicationPreparedCandidate{
+		OutputPath:    filepath.Clean(t.TempDir()),
 		DirectoryName: uuid.NewString(),
 		FileName:      "candidate.m4a",
-		OutputIdentity: PublicationDirectoryIdentity{
-			Platform: "unix", Volume: "volume", FileID: "output",
-		},
-		DirectoryIdentity: PublicationDirectoryIdentity{
-			Platform: "unix", Volume: "volume", FileID: "directory",
-		},
-		FileIdentity: PublicationDirectoryIdentity{
-			Platform: "unix", Volume: "volume", FileID: "file",
-		},
-		InputsDigest: digest,
+		InputsDigest:  digest,
 		Result: PublicationResult{
 			Observation: PublicationStageObservation{
 				Version:       1,
@@ -47,7 +41,7 @@ func validPreparedCandidateForTest() PublicationPreparedCandidate {
 }
 
 func TestPublicationPreparedCandidateValidate(t *testing.T) {
-	candidate := validPreparedCandidateForTest()
+	candidate := validPreparedCandidateForTest(t)
 	if err := candidate.Validate(); err != nil {
 		t.Fatalf("valid prepared candidate rejected: %v", err)
 	}
@@ -60,9 +54,8 @@ func TestPublicationPreparedCandidateValidate(t *testing.T) {
 		{name: "non canonical directory uuid", mutate: func(c *PublicationPreparedCandidate) { c.DirectoryName = strings.ToUpper(c.DirectoryName) }},
 		{name: "file traversal", mutate: func(c *PublicationPreparedCandidate) { c.FileName = "../candidate.m4a" }},
 		{name: "file backslash", mutate: func(c *PublicationPreparedCandidate) { c.FileName = `dir\candidate.m4a` }},
-		{name: "missing output identity", mutate: func(c *PublicationPreparedCandidate) { c.OutputIdentity.FileID = "" }},
-		{name: "missing directory identity", mutate: func(c *PublicationPreparedCandidate) { c.DirectoryIdentity.Platform = "" }},
-		{name: "missing file identity", mutate: func(c *PublicationPreparedCandidate) { c.FileIdentity.FileID = "" }},
+		{name: "relative output path", mutate: func(c *PublicationPreparedCandidate) { c.OutputPath = "output" }},
+		{name: "unclean output path", mutate: func(c *PublicationPreparedCandidate) { c.OutputPath += string(filepath.Separator) + ".." }},
 		{name: "invalid inputs digest", mutate: func(c *PublicationPreparedCandidate) { c.InputsDigest = "short" }},
 		{name: "observation without payload digest", mutate: func(c *PublicationPreparedCandidate) { c.Result.Observation.PayloadSHA256 = "" }},
 		{name: "observation without size", mutate: func(c *PublicationPreparedCandidate) { c.Result.Observation.Ownership.ExpectedSize = nil }},
@@ -72,12 +65,33 @@ func TestPublicationPreparedCandidateValidate(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			candidate := validPreparedCandidateForTest()
+			candidate := validPreparedCandidateForTest(t)
 			test.mutate(&candidate)
 			if err := candidate.Validate(); err == nil {
 				t.Fatal("invalid prepared candidate was accepted")
 			}
 		})
+	}
+}
+
+func TestPublicationPreparedCandidateHasOnlyPathAndResultFields(t *testing.T) {
+	candidate := validPreparedCandidateForTest(t)
+	encoded, err := json.Marshal(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"output_path", "directory_name", "file_name", "result", "inputs_digest"}
+	if len(fields) != len(want) {
+		t.Fatalf("prepared publication JSON has %d fields, want %d", len(fields), len(want))
+	}
+	for _, field := range want {
+		if _, ok := fields[field]; !ok {
+			t.Errorf("prepared publication JSON is missing %s", field)
+		}
 	}
 }
 
@@ -115,7 +129,7 @@ func TestPublicationPreparedCandidateInputsDigestCanonicalizesJSONBReadbacks(t *
 }
 
 func TestSamePublicationPreparedResultRequiresCandidateMTime(t *testing.T) {
-	prepared := validPreparedCandidateForTest().Result
+	prepared := validPreparedCandidateForTest(t).Result
 	actual := prepared
 	if !samePublicationPreparedResult(prepared, actual) {
 		t.Fatal("identical prepared result was rejected")
@@ -153,7 +167,7 @@ func TestPublicationPreparedCandidateInputsDigestBindsUpgradeCurrent(t *testing.
 
 func TestPreparedUpgradeResultSeparatesCleanupProof(t *testing.T) {
 	input := PublicationInputs{AudioUpgrade: &PublicationAudioUpgradeInput{}}
-	prepared := validPreparedCandidateForTest().Result
+	prepared := validPreparedCandidateForTest(t).Result
 	actual := prepared
 	actual.ObsoleteOutputCleanup = &ObsoletePublicationOutputCleanupAdmission{}
 	if err := validateUpgradeCandidateResult(input, prepared); err != nil {

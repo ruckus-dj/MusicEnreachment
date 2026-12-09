@@ -413,6 +413,9 @@ func (transport *providerArtworkIntegrationTransport) RoundTrip(request *http.Re
 	case request.URL.Scheme == "https" && request.URL.Host == "coverartarchive.org" && request.URL.Path == "/release/"+transport.mbid:
 		return providerArtworkIntegrationResponse(request, http.StatusOK, "application/json", []byte(transport.listing)), nil
 	case request.URL.Scheme == "https" && request.URL.Host == "coverartarchive.org" && request.URL.Path == "/release/"+transport.mbid+"/front":
+		if transport.frontImageID == "" {
+			return providerArtworkIntegrationResponse(request, http.StatusNotFound, "text/plain", nil), nil
+		}
 		return providerArtworkIntegrationRedirect(request, transport.archiveURL(transport.frontImageID)), nil
 	case request.URL.Scheme == "https" && request.URL.Host == "coverartarchive.org" && strings.HasPrefix(request.URL.Path, "/release/"+transport.mbid+"/"):
 		id := strings.TrimPrefix(request.URL.Path, "/release/"+transport.mbid+"/")

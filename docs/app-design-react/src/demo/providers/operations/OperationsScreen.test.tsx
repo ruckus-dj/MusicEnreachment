@@ -1,4 +1,11 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { libraryPositionHref } from "../../../ui/features/library/libraryDetailRoute";
 import {
@@ -371,6 +378,7 @@ it("keeps a requested page until the host can report an authoritative total", ()
 });
 
 it("keeps a committed dismissal's focus result through the semantic screen model", async () => {
+  vi.useRealTimers();
   let settle!: (result: "removed") => void;
   const dismiss = vi.fn(
     () =>
@@ -398,7 +406,7 @@ it("keeps a committed dismissal's focus result through the semantic screen model
   const trigger = screen.getByRole("button", { name: "Actions: Tools folder" });
   fireEvent.click(trigger);
   fireEvent.click(screen.getByRole("menuitem", { name: "Dismiss" }));
-  expect(dismiss).toHaveBeenCalledOnce();
+  await waitFor(() => expect(dismiss).toHaveBeenCalledOnce());
   expect(trigger).toHaveFocus();
 
   await act(async () => settle("removed"));

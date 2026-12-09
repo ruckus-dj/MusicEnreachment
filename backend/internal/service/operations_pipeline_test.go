@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"database/sql"
+	"reflect"
 	"testing"
 	"time"
 
@@ -170,7 +171,7 @@ func TestOperationsPipelineReadBuildsBoundedSnapshot(t *testing.T) {
 		t.Fatalf("stages = %+v", run.Stages)
 	}
 	for index := range wantStages {
-		if run.Stages[index] != wantStages[index] {
+		if !reflect.DeepEqual(run.Stages[index], wantStages[index]) {
 			t.Fatalf("stage %d = %+v, want %+v", index, run.Stages[index], wantStages[index])
 		}
 	}

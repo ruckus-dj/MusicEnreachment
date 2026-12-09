@@ -58,12 +58,12 @@ func TestRetainedPendingStepKeepsOnlyIntentAndSeparatesNeverAdmittedWork(t *test
 	if len(malformed) != 0 || len(intents) != 1 || len(ordinary) != 1 || ordinary[0].Work.ID != neverAdmitted.Work.ID {
 		t.Fatalf("ordinary=%+v intents=%+v malformed=%+v", ordinary, intents, malformed)
 	}
-	selection, version := retainedCacheSelection(intents[0].Snapshot, persistence.SourceStepFingerprint)
-	if selection != (persistence.SourceAnalysisToolSelection{}) || version != "" {
-		t.Fatalf("retained cache selection=%+v version=%q, want no durable tool pin", selection, version)
+	snapshot := intents[0].Snapshot
+	if len(snapshot.Tools) != 0 || snapshot.CacheOnlyFPCalcVersion != "" {
+		t.Fatalf("retained snapshot contains a historical tool pin: %+v", snapshot)
 	}
 	if got := intents[0].Snapshot.CacheOnlyReuse; got == nil || *got {
-		t.Fatal("ordinary pinned-tool selection was not retained")
+		t.Fatal("retained step should not be cache-only")
 	}
 }
 

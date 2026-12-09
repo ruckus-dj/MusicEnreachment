@@ -3,6 +3,8 @@ package lrclib
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +37,22 @@ type Metadata struct {
 	Duration float64
 }
 
+// ExactLookupKey identifies the exact query as sent to the lookup endpoint.
+// It contains no local authority, delivery, or timestamp information.
+func (metadata Metadata) ExactLookupKey() string {
+	digest := sha256.Sum256([]byte("lrclib-exact-get:v1:" + metadata.lookupValues().Encode()))
+	return hex.EncodeToString(digest[:])
+}
+
+func (metadata Metadata) lookupValues() url.Values {
+	return url.Values{
+		"artist_name": {metadata.Artist},
+		"track_name":  {metadata.Title},
+		"album_name":  {metadata.Album},
+		"duration":    {strconv.FormatFloat(metadata.Duration, 'f', -1, 64)},
+	}
+}
+
 // Track is one LRCLIB result. Lyrics is populated only from valid synced lyrics;
 // plain lyrics are intentionally never exposed as publishable text.
 type Track struct {
@@ -48,11 +66,29 @@ type Track struct {
 	Instrumental bool    `json:"instrumental"`
 }
 
-// LookupResult distinguishes a missing/sync-less match from an HTTP failure.
+// identified reports whether a 200 response carries the identity LRCLIB
+// guarantees for every matched lyrics record: a stable ID, the track title and
+// artist, and a positive duration. A degraded or empty payload is not a matched
+// record and must never be classified as a definitive absence.
+func (track Track) identified() bool {
+	return track.ID > 0 && strings.TrimSpace(track.TrackName) != "" && strings.TrimSpace(track.ArtistName) != "" && track.Duration > 0
+}
+
+type LookupOutcome string
+
+const (
+	LookupFound          LookupOutcome = "found"
+	LookupNotFound       LookupOutcome = "not_found"
+	LookupNoSyncedLyrics LookupOutcome = "no_synced_lyrics"
+	LookupInstrumental   LookupOutcome = "instrumental"
+)
+
+// LookupResult distinguishes a missing/sync-less match from a failed lookup.
 type LookupResult struct {
-	Found  bool
-	Lyrics string
-	Track  Track
+	Outcome LookupOutcome
+	Found   bool
+	Lyrics  string
+	Track   Track
 }
 
 // SearchQuery contains only fields explicitly supplied for a user-directed
@@ -102,23 +138,40 @@ func (c *Client) Lookup(ctx context.Context, metadata Metadata) (LookupResult, e
 	if math.IsNaN(metadata.Duration) || math.IsInf(metadata.Duration, 0) {
 		return LookupResult{}, errors.New("invalid lrclib duration")
 	}
-	values := url.Values{
-		"artist_name": {metadata.Artist}, "track_name": {metadata.Title},
-		"album_name": {metadata.Album}, "duration": {strconv.FormatFloat(metadata.Duration, 'f', -1, 64)},
+	var reply struct {
+		Track
+		Synced json.RawMessage `json:"syncedLyrics"`
 	}
-	var track Track
-	found, err := c.get(ctx, "/api/get", values, &track, true)
-	if err != nil || !found {
+	found, err := c.get(ctx, "/api/get", metadata.lookupValues(), &reply, true)
+	if err != nil {
 		return LookupResult{}, err
+	}
+	if !found {
+		return LookupResult{Outcome: LookupNotFound}, nil
+	}
+	track := reply.Track
+	if reply.Synced != nil {
+		if err := json.Unmarshal(reply.Synced, &track.SyncedLyrics); err != nil {
+			return LookupResult{}, errors.New("invalid lrclib synced lyrics")
+		}
 	}
 	lyrics, err := usableSyncedLyrics(track.SyncedLyrics)
 	if err != nil {
 		return LookupResult{}, errors.New("invalid lrclib synced lyrics")
 	}
-	if lyrics == "" || track.Instrumental {
-		return LookupResult{Track: track}, nil
+	if track.Instrumental {
+		if !track.identified() {
+			return LookupResult{}, errors.New("invalid lrclib response")
+		}
+		return LookupResult{Outcome: LookupInstrumental, Track: track}, nil
 	}
-	return LookupResult{Found: true, Lyrics: lyrics, Track: track}, nil
+	if lyrics == "" {
+		if !track.identified() || reply.Synced == nil {
+			return LookupResult{}, errors.New("invalid lrclib response")
+		}
+		return LookupResult{Outcome: LookupNoSyncedLyrics, Track: track}, nil
+	}
+	return LookupResult{Outcome: LookupFound, Found: true, Lyrics: lyrics, Track: track}, nil
 }
 
 // Search returns provider candidates without selecting a winner.

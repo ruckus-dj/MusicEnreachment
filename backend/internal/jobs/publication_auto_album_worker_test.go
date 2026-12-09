@@ -86,6 +86,31 @@ func TestPublicationAutoAlbumWorkerRejectsJobWithoutDelivery(t *testing.T) {
 	}
 }
 
+func TestPublicationAutoAlbumWorkerCannotSettleBareManualReason(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		err  error
+	}{
+		{"source", service.ErrAutomaticAlbumCurrentManualSourceRequired},
+		{"lyrics", service.ErrAutomaticAlbumCurrentManualLyricsRequired},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			job := publicationAutoAlbumTestJob(1, 5)
+			repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
+				return &persistence.PublicationAutoAlbumRequest{ApplyOperationID: job.Args.ApplyOperationID, Delivery: job.Args.Delivery}, nil
+			}}
+			admitter := &publicationAutoAlbumWorkerAdmitter{admit: func(int) error { return scenario.err }}
+			var snooze *river.JobSnoozeError
+			if err := NewPublicationAutoAlbumWorker(repository, admitter).Work(t.Context(), job); !errors.As(err, &snooze) {
+				t.Fatalf("unscoped manual reason should retry without settling: %v", err)
+			}
+			if len(repository.completions) != 0 {
+				t.Fatalf("unscoped manual reason consumed the grant: %v", repository.completions)
+			}
+		})
+	}
+}
+
 func TestPublicationAutoAlbumWorkerRefreshesStaleReadOnce(t *testing.T) {
 	id := uuid.New()
 	request := &persistence.PublicationAutoAlbumRequest{ApplyOperationID: id}
@@ -306,7 +331,7 @@ func TestTransientPublicationAutoAlbumClassification(t *testing.T) {
 	}{
 		{name: "dirty grouping", err: persistence.ErrMatchingTargetNeedsRefresh, want: true},
 		{name: "provider pending", err: fmt.Errorf("%w: %w", service.ErrPublicationArtwork, service.ErrProviderArtworkPending), want: true},
-		{name: "selected cover changed", err: service.ErrPublicationAlbumCoverChanged, want: true},
+		{name: "selected cover changed", err: persistence.ErrPublicationAlbumArtworkChanged, want: true},
 		{name: "real artwork failure", err: fmt.Errorf("%w: invalid original", service.ErrPublicationArtwork), want: false},
 		{name: "ordinary admission failure", err: errors.New("admission failed"), want: false},
 	}

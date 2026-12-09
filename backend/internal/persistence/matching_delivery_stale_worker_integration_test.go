@@ -3,6 +3,7 @@
 package persistence_test
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -148,6 +149,98 @@ func TestMatchingWorkerRequestsFreshMatchingOnlyForAutomaticGroupPostgreSQL(t *t
 			var followup bool
 			if err := f.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM scan_pipeline_match_followup
 				WHERE parent_run_id=? AND group_id=? AND generation=?)`, f.runID, groupID, want).Scan(f.ctx, &followup); err != nil || followup != (mode == "automatic") {
+				t.Fatalf("scan follow-up = %v, %v", followup, err)
+			}
+		})
+	}
+}
+
+func TestMatchingDeliveryCanonicalStaleSettlementPostgreSQL(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		newer       bool
+		manual      bool
+		wantAdvance bool
+	}{
+		{name: "request a fresh generation", wantAdvance: true},
+		{name: "follow the pending generation", newer: true},
+		{name: "leave manual authority alone", manual: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAutomaticMatchingTargetFenceFixture(t)
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := f.db.ExecContext(f.ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var groupID uuid.UUID
+			if err := f.db.NewRaw(`SELECT group_id FROM matching_run_target WHERE run_id=?`, f.runID).Scan(f.ctx, &groupID); err != nil {
+				t.Fatal(err)
+			}
+			exec(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, f.jobID)
+			claim, outcome, err := f.repository.ClaimMatchingDelivery(f.ctx, f.runID, 1, f.jobID, 1)
+			if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+				t.Fatalf("claim delivery: claim=%+v outcome=%v err=%v", claim, outcome, err)
+			}
+			if tc.newer {
+				exec(`UPDATE incoming_matching_generation
+					SET requested_generation=GREATEST(requested_generation,reconciled_generation)+1 WHERE group_id=?`, groupID)
+			} else {
+				exec(`UPDATE incoming_matching_generation SET reconciled_generation=requested_generation WHERE group_id=?`, groupID)
+			}
+			if tc.manual {
+				exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, groupID)
+			}
+			readRequested := func() int64 {
+				t.Helper()
+				var generation int64
+				if err := f.db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(f.ctx, &generation); err != nil {
+					t.Fatal(err)
+				}
+				return generation
+			}
+			before := readRequested()
+			failure := persistence.StaleArtistMatchingFailure{
+				SafeMessage: "test stale canonical data",
+				Cause:       fmt.Errorf("changed hydration: %w", persistence.ErrMatchingCanonicalDependenciesStale),
+			}
+			wrongClaim := claim
+			wrongClaim.ExecutionEpoch++
+			if changed, err := f.repository.RefreshStaleArtistMatchingDelivery(f.ctx, f.runID, 1, f.jobID, wrongClaim, failure); err != nil || changed {
+				t.Fatalf("wrong owner: changed=%v err=%v", changed, err)
+			}
+			if got := readRequested(); got != before {
+				t.Fatalf("wrong owner changed requested generation: got %d want %d", got, before)
+			}
+			if changed, err := f.repository.RefreshStaleArtistMatchingDelivery(f.ctx, f.runID, 1, f.jobID, claim, failure); err != nil || !changed {
+				t.Fatalf("settle current delivery: changed=%v err=%v", changed, err)
+			}
+			op, err := f.repository.GetOperation(f.ctx, f.runID)
+			if err != nil || op.State != "succeeded" || op.Stage != "stale" || op.SafeError != nil {
+				t.Fatalf("stale operation = %+v, %v; want non-failed terminal stale", op, err)
+			}
+			var runState string
+			var consumed bool
+			if err := f.db.NewRaw(`SELECT run.state, delivery.consumed_at IS NOT NULL
+				FROM matching_run run JOIN matching_delivery delivery ON delivery.run_id=run.id
+				WHERE run.id=? AND delivery.river_job_id=?`, f.runID, f.jobID).Scan(f.ctx, &runState, &consumed); err != nil || runState != "succeeded" || !consumed {
+				t.Fatalf("stale run = %q, consumed=%v, err=%v", runState, consumed, err)
+			}
+			want := before
+			if tc.wantAdvance {
+				want++
+			}
+			if changed, err := f.repository.RefreshStaleArtistMatchingDelivery(f.ctx, f.runID, 1, f.jobID, claim, failure); err != nil || changed {
+				t.Fatalf("replayed delivery: changed=%v err=%v", changed, err)
+			}
+			if got := readRequested(); got != want {
+				t.Fatalf("requested generation = %d; want %d", got, want)
+			}
+			var followup bool
+			if err := f.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM scan_pipeline_match_followup
+				WHERE parent_run_id=? AND group_id=? AND generation=?)`, f.runID, groupID, want).Scan(f.ctx, &followup); err != nil || followup == tc.manual {
 				t.Fatalf("scan follow-up = %v, %v", followup, err)
 			}
 		})

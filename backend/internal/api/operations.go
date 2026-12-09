@@ -32,7 +32,7 @@ type OperationsBody struct {
 }
 
 type CurrentOperationsInput struct {
-	Status    string `query:"status" default:"attention" enum:"attention,all,failed,running,queued"`
+	Status    string `query:"status" default:"attention" enum:"attention,all,failed,running,queued" doc:"Filters the current display state: running requires active delivery, queued includes waiting dependencies and retry backoff, and attention includes failures, running work, retry backoff and unconfirmed execution."`
 	Kind      string `query:"kind" required:"false" enum:"publication,analysis,removal,matching"`
 	Query     string `query:"q" maxLength:"200"`
 	Offset    int    `query:"offset" minimum:"0" maximum:"1000000"`
@@ -84,10 +84,32 @@ type OperationsPipelineSubprocesses struct {
 }
 
 type OperationsPipelineStage struct {
-	Name    string `json:"name"`
-	Pending int    `json:"pending"`
-	Errors  int    `json:"errors"`
-	Manual  int    `json:"manual"`
+	Name                     string                             `json:"name"`
+	Pending                  int                                `json:"pending"`
+	Errors                   int                                `json:"errors"`
+	Manual                   int                                `json:"manual"`
+	ArtworkFailures          []OperationsPipelineArtworkFailure `json:"artwork_failures,omitempty" maxItems:"10"`
+	ArtworkFailuresTruncated bool                               `json:"artwork_failures_truncated,omitempty"`
+	LyricsFailures           []OperationsPipelineLyricsFailure  `json:"lyrics_failures,omitempty" maxItems:"10"`
+	LyricsFailuresTruncated  bool                               `json:"lyrics_failures_truncated,omitempty"`
+	ManualFailures           []OperationsPipelineManualFailure  `json:"manual_failures,omitempty" maxItems:"10"`
+	ManualFailuresTruncated  bool                               `json:"manual_failures_truncated,omitempty"`
+}
+
+type OperationsPipelineArtworkFailure struct {
+	Reason    string    `json:"reason" enum:"automatic_album_cover_unavailable"`
+	ReleaseID uuid.UUID `json:"release_id"`
+}
+
+type OperationsPipelineLyricsFailure struct {
+	Reason    string    `json:"reason" enum:"automatic_album_lyrics_unavailable"`
+	ReleaseID uuid.UUID `json:"release_id"`
+}
+
+type OperationsPipelineManualFailure struct {
+	Reason     string    `json:"reason" enum:"automatic_album_manual_source_required,automatic_album_manual_lyrics_required"`
+	ReleaseID  uuid.UUID `json:"release_id"`
+	PositionID uuid.UUID `json:"position_id"`
 }
 
 type OperationsPipelineRun struct {
@@ -118,6 +140,8 @@ type OperationResponse struct {
 	TargetLabel            string                                            `json:"target_label,omitempty"`
 	TargetRef              *service.OperationTargetRef                       `json:"target_ref,omitempty"`
 	MatchingRecheckMember  bool                                              `json:"matching_recheck_member,omitempty"`
+	RetryScheduledAt       *time.Time                                        `json:"retry_scheduled_at,omitempty" nullable:"true" doc:"Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume."`
+	DisplayState           string                                            `json:"display_state,omitempty" enum:"failed,running,queued,waiting_retry,waiting_dependency,unconfirmed" doc:"Current list presentation and filter state, not the durable operation state."`
 	BytesCompleted         int64                                             `json:"bytes_completed"`
 	BytesTotal             *int64                                            `json:"bytes_total,omitempty"`
 	SafeError              *string                                           `json:"safe_error,omitempty"`
@@ -126,6 +150,8 @@ type OperationResponse struct {
 	FinishedAt             *time.Time                                        `json:"finished_at,omitempty"`
 	UpdatedAt              time.Time                                         `json:"updated_at"`
 	CleanupResults         []service.SourceAnalysisArtifactCleanupItemResult `json:"cleanup_results,omitempty"`
+
+	ReconciliationDependency *service.PublicationReconciliationDependency `json:"reconciliation_dependency,omitempty" doc:"Related work for a publication reconciliation parked behind a retained attempt. Only populated by the current list; not a retry authorization."`
 }
 
 // operationReadAdmission bounds both active reads and requests waiting for one.
@@ -266,8 +292,29 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 		for _, run := range snapshot.Runs {
 			stages := make([]OperationsPipelineStage, 0, len(run.Stages))
 			for _, stage := range run.Stages {
+				failures := make([]OperationsPipelineArtworkFailure, 0, len(stage.ArtworkFailures))
+				for _, failure := range stage.ArtworkFailures {
+					failures = append(failures, OperationsPipelineArtworkFailure{
+						Reason: string(failure.Reason), ReleaseID: failure.ReleaseID,
+					})
+				}
+				lyricsFailures := make([]OperationsPipelineLyricsFailure, 0, len(stage.LyricsFailures))
+				for _, failure := range stage.LyricsFailures {
+					lyricsFailures = append(lyricsFailures, OperationsPipelineLyricsFailure{
+						Reason: string(failure.Reason), ReleaseID: failure.ReleaseID,
+					})
+				}
+				manualFailures := make([]OperationsPipelineManualFailure, 0, len(stage.ManualFailures))
+				for _, failure := range stage.ManualFailures {
+					manualFailures = append(manualFailures, OperationsPipelineManualFailure{
+						Reason: string(failure.Reason), ReleaseID: failure.ReleaseID, PositionID: failure.PositionID,
+					})
+				}
 				stages = append(stages, OperationsPipelineStage{
 					Name: stage.Name, Pending: stage.Pending, Errors: stage.Errors, Manual: stage.Manual,
+					ArtworkFailures: failures, ArtworkFailuresTruncated: stage.ArtworkFailuresTruncated,
+					LyricsFailures: lyricsFailures, LyricsFailuresTruncated: stage.LyricsFailuresTruncated,
+					ManualFailures: manualFailures, ManualFailuresTruncated: stage.ManualFailuresTruncated,
 				})
 			}
 			runs = append(runs, OperationsPipelineRun{
@@ -374,9 +421,13 @@ func operationResponse(snapshot service.OperationSnapshot) OperationResponse {
 		TargetLabel:            snapshot.TargetLabel,
 		TargetRef:              snapshot.TargetRef,
 		MatchingRecheckMember:  snapshot.MatchingRecheckMember,
+		RetryScheduledAt:       snapshot.RetryScheduledAt,
+		DisplayState:           snapshot.DisplayState,
 		BytesCompleted:         snapshot.BytesCompleted, BytesTotal: snapshot.BytesTotal,
 		SafeError: snapshot.SafeError, CreatedAt: snapshot.CreatedAt,
 		StartedAt: snapshot.StartedAt, FinishedAt: snapshot.FinishedAt, UpdatedAt: snapshot.UpdatedAt,
+
+		ReconciliationDependency: snapshot.ReconciliationDependency,
 	}
 }
 

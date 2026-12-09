@@ -179,7 +179,9 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	identity, info, digest, err := observePublicationCandidate(ctx, work.dir, fileName, true)
+	// Verify the prepared bytes against the inspector's audio evidence before
+	// handing it off. Installation does not rehash for filesystem identity.
+	info, digest, err := observePublicationCandidate(ctx, work.dir, fileName, true)
 	if err != nil {
 		return err
 	}
@@ -193,19 +195,10 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 	if err := syncer.SyncExistingRegular(ctx, fileName, info); err != nil {
 		return fmt.Errorf("sync prepared publication candidate: %w", err)
 	}
-	// This second name allocates no audio storage. It pins the native file
-	// identity across the rename and rules out inode reuse after target
-	// deletion, including replacement with a byte-identical copy.
-	if err := os.Link(filepath.Join(work.absolute, fileName), filepath.Join(work.absolute, publicationStagingWitness)); err != nil {
-		return fmt.Errorf("retain publication candidate identity witness: %w", err)
-	}
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
-	if err := verifyPublicationCandidateMeasurement(ctx, work.dir, publicationStagingWitness, identity, info); err != nil {
-		return err
-	}
-	if err := work.removeFilesExcept(ctx, fileName, publicationStagingWriterLock, publicationStagingWitness); err != nil {
+	if err := work.removeFilesExcept(ctx, fileName, publicationStagingWriterLock); err != nil {
 		return err
 	}
 	if err := syncPublicationDirectories(ctx, work.dir, staging.dir, staging.analysis, root); err != nil {
@@ -224,12 +217,10 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		prepared.CoverEmbedding.Generation = guard.CandidateGeneration
 	}
 	receipt := persistence.PublicationPreparedCandidate{
-		DirectoryName:     work.name,
-		FileName:          fileName,
-		OutputIdentity:    persistence.PublicationDirectoryIdentity(staging.rootIdentity),
-		DirectoryIdentity: persistence.PublicationDirectoryIdentity(work.identity),
-		FileIdentity:      persistence.PublicationDirectoryIdentity(identity),
-		InputsDigest:      persistence.PublicationPreparedCandidateInputsDigest(attempt),
+		OutputPath:    filepath.Clean(outputPath),
+		DirectoryName: work.name,
+		FileName:      fileName,
+		InputsDigest:  persistence.PublicationPreparedCandidateInputsDigest(attempt),
 		Result: persistence.PublicationResult{
 			Observation:          prepared.Observation,
 			PreservedAudioSHA256: prepared.PreservedAudioSHA256,
@@ -258,6 +249,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	attempt *persistence.TrackPublicationAttempt,
 	input persistence.PublicationInputs,
 	guard persistence.PublicationDeliveryGuard,
+	outputPath string,
 	root sourcefs.OutputDirectory,
 ) (resultErr error) {
 	store, ok := executor.repository.(publicationCandidateStore)
@@ -275,6 +267,9 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		receipt.InputsDigest != persistence.PublicationPreparedCandidateInputsDigest(attempt) {
 		return persistence.ErrPublicationAdmissionConflict
 	}
+	if receipt.OutputPath != filepath.Clean(outputPath) {
+		return errors.New("publication output path changed after preparation")
+	}
 	var predecessorPath string
 	var predecessorOwnership persistence.PublicationFileIdentity
 	if refresh {
@@ -284,11 +279,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			return persistence.ErrPublicationAdmissionConflict
 		}
 		predecessorPath, predecessorOwnership = input.Rewrite.RelativePath, input.Rewrite.Ownership
-	} else if input.AudioUpgrade == nil {
-		if err := checkFirstPublicationCandidateCurrent(ctx, store, guard); err != nil {
-			return err
-		}
-	} else {
+	} else if input.AudioUpgrade != nil {
 		expected, targetErr := audioUpgradeTargetRelativePath(input.AudioUpgrade.Current.RelativePath, input.Format, inputAudioFacts(input).AudioSourceFacts())
 		if input.Validate() != nil || targetErr != nil || expected != manifest.RelativePath ||
 			attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != input.AudioUpgrade.Current.Generation {
@@ -296,80 +287,103 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		}
 		predecessorPath, predecessorOwnership = input.AudioUpgrade.Current.RelativePath, input.AudioUpgrade.Current.Ownership
 	}
-	if input.Audio != nil {
-		if _, err := executor.openSimpleAudioSource(ctx, guard, *input.Audio); err != nil {
-			return err
-		}
+	samePath := predecessorPath != "" && predecessorPath == manifest.RelativePath
+	recorded := receipt.Result.InstalledOwnership.Identity
+	if samePath && recorded.SizeBytes != nil && predecessorOwnership.SizeBytes != nil &&
+		*recorded.SizeBytes == *predecessorOwnership.SizeBytes && recorded.MTime != nil && predecessorOwnership.MTime != nil &&
+		*recorded.MTime == *predecessorOwnership.MTime {
+		return river.JobCancel(errors.New("cannot distinguish the prepared file from CURRENT by size and modification time; prepare a new candidate before retrying"))
 	}
-	staging, err := openPublicationStaging(ctx, root, "", false)
+	// Reopen the private staging path without links. The configured path and
+	// guarded epoch bind the root, not its mount identity.
+	staging, err := openPublicationStaging(ctx, root, outputPath, false)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return river.JobCancel(errors.New("publication staging tree is missing; inspect the reserved target and restore the staging tree before retrying"))
+		}
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, staging.close()) }()
-	if staging.rootIdentity != sourcefs.DirectoryIdentity(receipt.OutputIdentity) {
-		return errors.New("publication output directory changed after preparation")
-	}
 	work, err := staging.openCandidate(ctx, receipt.DirectoryName)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return river.JobCancel(errors.New("publication staging directory is missing; inspect the reserved target and restore its staging directory before retrying"))
+		}
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, work.dir.Close()) }()
-	if work.identity != sourcefs.DirectoryIdentity(receipt.DirectoryIdentity) {
-		return errors.New("publication candidate directory changed after preparation")
+	info, _, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, false)
+	alreadyMoved := errors.Is(err, fs.ErrNotExist)
+	if err != nil && !alreadyMoved {
+		return fmt.Errorf("read prepared publication candidate: %w", err)
 	}
-	// Target path creation is deliberately left to the installer.
-	parent, err := openPublicationTargetParent(ctx, root, manifest.RelativePath, nodes)
+	var createdParent sourcefs.OutputDirectory
+	if !alreadyMoved {
+		if !refresh && input.AudioUpgrade == nil {
+			if err := checkFirstPublicationCandidateCurrent(ctx, store, guard); err != nil {
+				return err
+			}
+		}
+		if input.Audio != nil {
+			if _, err := executor.openSimpleAudioSource(ctx, guard, *input.Audio); err != nil {
+				return err
+			}
+		}
+		createdParent, err = openPublicationTargetParent(ctx, root, manifest.RelativePath, nodes)
+		if err != nil {
+			return err
+		}
+		if createdParent != root {
+			defer func() { resultErr = errors.Join(resultErr, createdParent.Close()) }()
+		}
+	}
+	parent, chain, err := openExistingPublicationParent(ctx, root, manifest.RelativePath)
 	if err != nil {
-		return err
-	}
-	if parent != root {
-		defer func() { resultErr = errors.Join(resultErr, parent.Close()) }()
-	}
-	_, chain, err := openExistingPublicationParent(ctx, root, manifest.RelativePath)
-	if err != nil {
+		if alreadyMoved && errors.Is(err, fs.ErrNotExist) {
+			return river.JobCancel(errors.New("prepared publication is missing from staging and the reserved target"))
+		}
 		return err
 	}
 	defer closeOutputChain(chain)
+	if createdParent != nil {
+		parent = createdParent
+	}
 	parentIdentity, err := parent.Identity(ctx)
 	if err != nil {
 		return err
 	}
-	if parentIdentity.Volume != work.identity.Volume || parentIdentity.Platform != work.identity.Platform {
+	if !alreadyMoved && (parentIdentity.Volume != work.identity.Volume || parentIdentity.Platform != work.identity.Platform) {
 		return errors.New("publication target is not on the candidate filesystem")
 	}
 	targetName := path.Base(manifest.RelativePath)
 	candidateParent, candidateName := work.dir, receipt.FileName
-	native, info, digest, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, true)
-	alreadyMoved := errors.Is(err, fs.ErrNotExist)
 	if alreadyMoved {
-		// The receipt can outlive an atomic rename. Byte equality alone cannot
-		// adopt somebody else's file, even if they copied the exact contents.
+		// The original private leaf is gone. Inspect only the reserved final
+		// path, without creating parents or treating another name as evidence.
 		candidateParent, candidateName = parent, targetName
-		native, info, digest, err = observePublicationCandidate(ctx, parent, targetName, true)
+		info, _, err = observePublicationCandidate(ctx, parent, targetName, false)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, sourcefs.ErrNotRegular) || errors.Is(err, sourcefs.ErrLink) {
+				return river.JobCancel(fmt.Errorf("prepared publication is missing and the reserved target cannot be recovered: %w", err))
+			}
+			return fmt.Errorf("read reserved publication target for settlement: %w", err)
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("read publication installation candidate: %w", err)
-	}
-	recorded := receipt.Result.InstalledOwnership.Identity
-	if native != sourcefs.DirectoryIdentity(receipt.FileIdentity) || digest != recorded.SHA256 ||
-		recorded.SizeBytes == nil || info.Size() != *recorded.SizeBytes ||
-		recorded.MTime == nil || info.ModTime().UnixMicro() != *recorded.MTime {
+	if !matchesPreparedPublicationStamp(info, recorded) {
+		if alreadyMoved {
+			return river.JobCancel(errors.New("reserved target does not match the prepared file; inspect the target before retrying"))
+		}
 		return errors.New("publication installation candidate does not match the prepared file")
-	}
-	if err := verifyPublicationCandidateMeasurement(ctx, work.dir, publicationStagingWitness, native, info); err != nil {
-		return err
 	}
 	mutation, ok := parent.(sourcefs.OutputMutation)
 	if !ok {
 		return errors.New("native publication installation is unavailable")
 	}
 	result := receipt.Result
-	result.ProviderRefreshNativeRecovery = refresh && alreadyMoved
+	result.PreparedCandidateRecovery = alreadyMoved
 	var oldInfo fs.FileInfo
 	var oldParent sourcefs.OutputDirectory
 	var oldChain []recoveryDirectory
-	var oldMutation sourcefs.OutputMutation
-	samePath := predecessorPath != "" && predecessorPath == manifest.RelativePath
 	if predecessorPath != "" && (!alreadyMoved || !samePath) {
 		oldPath := predecessorPath
 		oldParent, oldChain, err = openExistingPublicationParent(ctx, root, oldPath)
@@ -377,11 +391,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			return err
 		}
 		defer closeOutputChain(oldChain)
-		oldMutation, ok = oldParent.(sourcefs.OutputMutation)
-		if !ok {
-			return errors.New("native current publication inspection is unavailable")
-		}
-		oldInfo, err = reopenFrozenAudioUpgradePredecessor(ctx, oldMutation, path.Base(oldPath), predecessorOwnership)
+		oldInfo, err = readPreparedPublicationPredecessor(ctx, oldParent, path.Base(oldPath), predecessorOwnership)
 		if err != nil {
 			return err
 		}
@@ -390,17 +400,9 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			if readErr != nil || previous == nil || previous.Publication.RelativePath != oldPath {
 				return errors.Join(readErr, persistence.ErrPublicationAdmissionConflict)
 			}
-			outputPath, configured, outputErr := executor.registry.GetOutputDirectory(ctx)
-			if outputErr != nil || !configured {
-				return errors.Join(outputErr, errors.New("publication output directory is unavailable"))
-			}
-			result.ObsoleteOutputCleanup, err = captureObsoletePublicationOutput(ctx, root, outputPath, previous.Publication, previous.NamespaceClaimID)
+			result.ObsoleteOutputCleanup, err = captureObsoletePublicationOutputAtParent(ctx, root, outputPath, previous.Publication, previous.NamespaceClaimID, oldParent)
 			if err != nil {
 				return err
-			}
-			oldParentID, identityErr := oldParent.Identity(ctx)
-			if identityErr != nil || oldParentID != sourcefs.DirectoryIdentity(result.ObsoleteOutputCleanup.ParentIdentity) {
-				return errors.Join(identityErr, errors.New("audio-upgrade current parent changed"))
 			}
 		}
 	}
@@ -415,23 +417,20 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		if err := work.verify(ctx); err != nil {
 			return err
 		}
-		if err := verifyPublicationCandidateMeasurement(ctx, work.dir, publicationStagingWitness, native, info); err != nil {
+		if err := verifyPublicationCandidateMeasurement(ctx, candidateParent, candidateName, info); err != nil {
 			return err
 		}
-		if err := verifyPublicationCandidateMeasurement(ctx, candidateParent, candidateName, native, info); err != nil {
-			return err
-		}
-		if result.ProviderRefreshNativeRecovery {
-			// Recovery never performs a rename. Recheck that the prepared source
-			// is still absent while the target remains the measured native inode.
-			_, _, _, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, false)
+		if alreadyMoved {
+			// Recheck both sides while holding the result authority. Recovery
+			// only settles the result; it never renames or overwrites a file.
+			_, _, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, false)
 			if !errors.Is(err, fs.ErrNotExist) {
 				return errors.Join(err, errors.New("publication recovery candidate unexpectedly exists"))
 			}
 		}
 		// The guarded transaction holds database authority, but an external
-		// writer may have changed the source while the candidate was hashed.
-		if audio := input.Audio; audio != nil {
+		// writer may have changed the source since its earlier inspection.
+		if audio := input.Audio; audio != nil && !alreadyMoved {
 			if _, err := resolveSimpleAudioSourcePath(ctx, audio.ConfiguredRootPath, audio.RelativePath, audio.SizeBytes, audio.MTime); err != nil {
 				return err
 			}
@@ -440,30 +439,32 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			if err := verifyPublicationParentChain(ctx, root, oldChain); err != nil {
 				return err
 			}
-			current, err := reopenFrozenAudioUpgradePredecessor(ctx, oldMutation, path.Base(predecessorPath), predecessorOwnership)
+			current, err := readPreparedPublicationPredecessor(ctx, oldParent, path.Base(predecessorPath), predecessorOwnership)
 			if err != nil || !samePublicationCandidateMeasurement(oldInfo, current) {
-				return errors.Join(err, errors.New("audio-upgrade current publication changed"))
+				return errors.Join(err, errors.New("current publication changed before settlement"))
 			}
 		}
-		if !alreadyMoved {
-			if samePath {
-				replacer, ok := parent.(sourcefs.OutputAtomicReplace)
-				if !ok {
-					return errors.New("native atomic publication replacement is unavailable")
-				}
-				if err := replacer.AtomicReplaceExisting(ctx, work.dir, receipt.FileName, info, targetName, oldInfo); err != nil {
-					return fmt.Errorf("replace current publication with prepared candidate: %w", err)
-				}
-			} else if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
-				return fmt.Errorf("install prepared publication without replacing the target: %w", err)
+		if alreadyMoved {
+			return verifyPublicationParentChain(ctx, root, chain)
+		}
+		if samePath {
+			replacer, ok := parent.(sourcefs.OutputAtomicReplace)
+			if !ok {
+				return errors.New("native atomic publication replacement is unavailable")
 			}
+			if err := replacer.AtomicReplaceExisting(ctx, work.dir, receipt.FileName, info, targetName, oldInfo); err != nil {
+				return fmt.Errorf("replace current publication with prepared candidate: %w", err)
+			}
+		} else if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
+			return fmt.Errorf("install prepared publication without replacing the target: %w", err)
 		}
 		// Once the native mutation has happened, finish the identity and
 		// durability checks even if River cancels this delivery. PostgreSQL may
-		// still roll back; a later delivery can recover from the same receipt.
+		// still roll back; a later delivery can settle the exact reserved
+		// tuple from this receipt if the private candidate is gone.
 		nativeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if err := verifyPublicationCandidateMeasurement(nativeCtx, parent, targetName, native, info); err != nil {
+		if err := verifyPublicationCandidateMeasurement(nativeCtx, parent, targetName, info); err != nil {
 			return err
 		}
 		if err := syncPublicationDirectories(nativeCtx, work.dir); err != nil {
@@ -477,18 +478,19 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		return verifyPublicationParentChain(nativeCtx, root, chain)
 	})
 	if err != nil || !committed {
+		if err == nil && alreadyMoved {
+			return river.JobCancel(errors.New("publication recovery authority changed; inspect the reserved target before starting another publication"))
+		}
 		return errors.Join(err, errors.New("prepared publication result was not committed"))
 	}
 	// The receipt is consumed only after a successful commit. Cleanup is
 	// best-effort and must not turn a committed publication into a failure.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	outputPath, configured, cleanupErr := executor.registry.GetOutputDirectory(cleanupCtx)
-	if cleanupErr == nil && configured {
-		cleanupErr = removeCommittedPublicationStaging(cleanupCtx, store, outputPath, *receipt, info)
-	}
-	if cleanupErr != nil {
-		slog.WarnContext(cleanupCtx, "clean committed publication staging", "error", cleanupErr)
+	if !alreadyMoved {
+		if cleanupErr := work.sweepCommittedPublication(cleanupCtx, store); cleanupErr != nil {
+			slog.WarnContext(cleanupCtx, "clean committed publication staging", "error", cleanupErr)
+		}
 	}
 	return nil
 }
@@ -505,42 +507,54 @@ func checkFirstPublicationCandidateCurrent(ctx context.Context, store publicatio
 }
 
 func observePublicationCandidate(ctx context.Context, dir sourcefs.OutputDirectory, name string, hash bool) (
-	_ sourcefs.DirectoryIdentity, _ fs.FileInfo, _ string, resultErr error,
+	_ fs.FileInfo, _ string, resultErr error,
 ) {
 	mutation, ok := dir.(sourcefs.OutputMutation)
 	if !ok {
-		return sourcefs.DirectoryIdentity{}, nil, "", errors.New("native publication candidate inspection is unavailable")
+		return nil, "", errors.New("native publication candidate inspection is unavailable")
 	}
 	file, err := mutation.OpenExistingRegular(ctx, name)
 	if err != nil {
-		return sourcefs.DirectoryIdentity{}, nil, "", err
+		return nil, "", err
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
-	identity, err := sourcefs.RegularFileIdentity(ctx, file)
-	if err != nil {
-		return identity, nil, "", err
-	}
 	info, err := file.Stat(ctx)
 	if err != nil || !hash {
-		return identity, info, "", err
+		return info, "", err
 	}
 	if info.Size() > publicationStagingFinalBytes {
-		return identity, nil, "", errors.New("publication candidate exceeds the preparation size limit")
+		return nil, "", errors.New("publication candidate exceeds the preparation size limit")
 	}
 	digest, err := digestRegular(ctx, file)
 	if err != nil {
-		return identity, nil, "", err
+		return nil, "", err
 	}
 	after, err := file.Stat(ctx)
 	if err != nil || !samePublicationCandidateMeasurement(info, after) {
-		return identity, nil, "", errors.Join(err, errors.New("publication candidate changed during checksum verification"))
+		return nil, "", errors.Join(err, errors.New("publication candidate changed during checksum verification"))
 	}
-	return identity, after, digest, nil
+	return after, digest, nil
 }
 
-func verifyPublicationCandidateMeasurement(ctx context.Context, dir sourcefs.OutputDirectory, name string, identity sourcefs.DirectoryIdentity, expected fs.FileInfo) error {
-	actualIdentity, actual, _, err := observePublicationCandidate(ctx, dir, name, false)
-	if err != nil || actualIdentity != identity || !samePublicationCandidateMeasurement(expected, actual) {
+func matchesPreparedPublicationStamp(info fs.FileInfo, stamp persistence.PublicationFileIdentity) bool {
+	return info != nil && info.Mode().IsRegular() && stamp.SizeBytes != nil && info.Size() == *stamp.SizeBytes &&
+		stamp.MTime != nil && info.ModTime().UnixMicro() == *stamp.MTime
+}
+
+func readPreparedPublicationPredecessor(ctx context.Context, parent sourcefs.OutputDirectory, name string, ownership persistence.PublicationFileIdentity) (fs.FileInfo, error) {
+	info, _, err := observePublicationCandidate(ctx, parent, name, false)
+	if err != nil {
+		return nil, fmt.Errorf("read current publication before replacement: %w", err)
+	}
+	if !matchesPreparedPublicationStamp(info, ownership) {
+		return nil, errors.New("current publication file version changed before replacement")
+	}
+	return info, nil
+}
+
+func verifyPublicationCandidateMeasurement(ctx context.Context, dir sourcefs.OutputDirectory, name string, expected fs.FileInfo) error {
+	actual, _, err := observePublicationCandidate(ctx, dir, name, false)
+	if err != nil || !samePublicationCandidateMeasurement(expected, actual) {
 		return errors.Join(err, errors.New("publication candidate changed before settlement"))
 	}
 	return nil

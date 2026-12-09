@@ -1,0 +1,147 @@
+package persistence
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func TestCurrentArtistScoringProbeUsesExactEffectiveDuration(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name, probe string
+		duration    *int64
+		malformed   bool
+	}{
+		{name: "empty", probe: `{}`},
+		{name: "non-audio", probe: `{"format":{"duration":1},"streams":[{"codec_type":"video"}]}`, malformed: true},
+		{name: "number", probe: `{"format":{"duration":12.0035},"streams":[{"codec_type":"audio"}]}`, duration: new(int64(12004))},
+		{name: "equivalent string and irrelevant probe details", probe: `{"format":{"duration":" 120035e-4 ","bit_rate":"9999"},"streams":[{"codec_type":"audio","codec_name":"flac"}]}`, duration: new(int64(12004))},
+		{name: "exact below half", probe: `{"format":{"duration":"12.003499999999999999"},"streams":[{"codec_type":"audio"}]}`, duration: new(int64(12003))},
+		{name: "absence differs from measured zero", probe: `{"format":{"duration":"0.000001"},"streams":[{"codec_type":"audio"}]}`, duration: new(int64(0))},
+		{name: "overflow", probe: `{"format":{"duration":"9223372036854775.8075"},"streams":[{"codec_type":"audio"}]}`},
+		{name: "invalid signs", probe: `{"format":{"duration":"+-1"},"streams":[{"codec_type":"audio"}]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := currentArtistScoringProbe(json.RawMessage(tt.probe))
+			want := currentArtistProbe{DurationMS: tt.duration, Malformed: tt.malformed}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("probe = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestCurrentArtistScoringTagsUseCorrectedValuesNotReportMetadata(t *testing.T) {
+	t.Parallel()
+	observed := json.RawMessage(`{"ALBUM":["Raw album"],"ARTIST":["Artist"],"TRACKNUMBER":["01"],"GENRE":["Unrelated"]}`)
+	corrected := json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[
+		{"key":"ALBUM","index":0,"original":"Raw album","replacement":"Corrected album"}]},"user_revision":"old"}`)
+	got, err := currentArtistScoringTags(observed, corrected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A correction with the same effective value must compare equal to a
+	// native spelling, even if the tag alias or numeric spelling differs.
+	want, err := currentArtistScoringTags(json.RawMessage(`{"album":["Corrected album"],"ARTIST":["Artist"],"TRACK":["1"]}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) || len(got.Album) != 1 || got.Album[0] != "Corrected album" {
+		t.Fatalf("effective source tags = %+v, want %+v", got, want)
+	}
+}
+
+func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *testing.T) {
+	t.Parallel()
+	first := IncomingGroupingCapture{
+		VariantID: uuid.UUID{1}, LocationID: uuid.UUID{2}, WorkID: uuid.UUID{3},
+		RelativePath: "edition/one.flac", CaptureAnalysisID: new(uuid.UUID{4}),
+		MetadataWinner: new(uuid.UUID{4}), ProbeWinner: new(uuid.UUID{5}), Ready: true,
+		Tags:               json.RawMessage(`{"ALBUM":["Album"],"TRACKNUMBER":["01"]}`),
+		ProbeResult:        json.RawMessage(`{"format":{"duration":1},"streams":[{"codec_type":"audio"}]}`),
+		MetadataProvenance: json.RawMessage(`{"source":"first"}`),
+		Fingerprint:        new("same"), FingerprintResultID: new(uuid.UUID{6}), FingerprintWinner: new(uuid.UUID{6}),
+		FingerprintDuration: new(1.0), FingerprintVersion: new("version"),
+		FingerprintAlgorithmNamespace: new("test"), FingerprintAlgorithmID: new(int16(1)),
+		FingerprintParserVersion: new(1),
+	}
+	second := first
+	second.LocationID, second.WorkID, second.RelativePath = uuid.UUID{7}, uuid.UUID{8}, "second-folder/one.flac"
+	second.CaptureAnalysisID, second.MetadataWinner, second.ProbeWinner = new(uuid.UUID{9}), new(uuid.UUID{9}), new(uuid.UUID{10})
+	second.FingerprintResultID, second.FingerprintWinner = new(uuid.UUID{11}), new(uuid.UUID{11})
+	second.MetadataProvenance = json.RawMessage(`{"source":"second"}`)
+	second.Tags = json.RawMessage(`{"album":["Album"],"TRACK":["1"],"GENRE":["Unrelated"]}`)
+	second.TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[]},"user_revision":"new"}`)
+	second.ProbeResult = json.RawMessage(`{"format":{"duration":"1.00001","bit_rate":"123"},"streams":[{"codec_type":"audio","codec_name":"flac"}]}`)
+
+	input := CurrentArtistCalculationInput{
+		GroupID: uuid.UUID{12}, Captures: []IncomingGroupingCapture{first, second},
+		Locations: []IncomingGroupingMemberLocation{
+			{VariantID: first.VariantID, LocationID: first.LocationID, WorkID: first.WorkID, RelativePath: first.RelativePath, Mtime: time.Unix(1, 0)},
+			{VariantID: second.VariantID, LocationID: second.LocationID, WorkID: second.WorkID, RelativePath: second.RelativePath, Mtime: time.Unix(1, 0)},
+		},
+	}
+	read := func() (string, []IncomingGroupingCapture) {
+		t.Helper()
+		digest, captures, err := projectCurrentArtistTarget(input, "0.7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return digest, captures
+	}
+	baseline, scoring := read()
+	// All locations remain available to the solver, but only the scoring copy
+	// shares the representative observation needed by the legacy comparator.
+	if len(scoring) != 2 || scoring[1].LocationID != second.LocationID || scoring[1].RelativePath != second.RelativePath ||
+		scoring[0].CaptureAnalysisID != scoring[1].CaptureAnalysisID ||
+		!bytes.Equal(scoring[0].TagEncoding, scoring[1].TagEncoding) ||
+		!bytes.Equal(scoring[0].ProbeResult, scoring[1].ProbeResult) ||
+		!SameAcoustIDFingerprintIdentity(scoring[0], scoring[1]) || input.Captures[1].CaptureAnalysisID != second.CaptureAnalysisID {
+		t.Fatalf("equivalent locations were not normalized for scoring without changing authority: %+v", scoring)
+	}
+	input.Captures[0].CaptureAnalysisID = new(uuid.UUID{13})
+	input.Captures[0].MetadataWinner = new(uuid.UUID{13})
+	input.Captures[0].ProbeWinner = new(uuid.UUID{14})
+	input.Captures[0].FingerprintWinner = new(uuid.UUID{15})
+	input.Locations[0].InventoryPath = "/different-inventory-only-field"
+	if got, _ := read(); got != baseline {
+		t.Fatal("equivalent winner IDs or incidental inventory path changed witness")
+	}
+
+	for _, conflict := range []struct {
+		name string
+		edit func(*IncomingGroupingCapture)
+	}{
+		{"effective tags", func(c *IncomingGroupingCapture) { c.Tags = json.RawMessage(`{"ALBUM":["different"]}`) }},
+		{"effective duration", func(c *IncomingGroupingCapture) {
+			c.ProbeResult = json.RawMessage(`{"format":{"duration":2},"streams":[{"codec_type":"audio"}]}`)
+		}},
+		{"source content", func(c *IncomingGroupingCapture) { c.SourceSHA256 = []byte{1} }},
+	} {
+		t.Run(conflict.name, func(t *testing.T) {
+			conflict.edit(&input.Captures[1])
+			if _, _, err := projectCurrentArtistTarget(input, "0.7"); !errors.Is(err, ErrIncomingMatchConflict) {
+				t.Fatalf("disagreeing locations returned %v", err)
+			}
+			input.Captures[1] = second
+		})
+	}
+	input.Captures[1].Fingerprint = new("different")
+	if got, scoring := read(); got == baseline || SameAcoustIDFingerprintIdentity(scoring[0], scoring[1]) {
+		t.Fatal("a fingerprint that changes the selector's conflict outcome was not witnessed")
+	}
+	input.Captures[1] = second
+	if restored, _ := read(); restored != baseline {
+		t.Fatal("restoring equivalent values did not restore the witness")
+	}
+	input.Locations[0].Mtime = time.Unix(2, 0)
+	if moved, _ := read(); moved == baseline {
+		t.Fatal("physical source replacement did not change witness")
+	}
+}

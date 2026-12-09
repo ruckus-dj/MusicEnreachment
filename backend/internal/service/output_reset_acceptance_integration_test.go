@@ -228,12 +228,7 @@ func TestOutputResetProcessCrashChild(t *testing.T) {
 	_, err = repository.RunOutputResetRequest(context.Background(), persistence.OutputResetRequest{
 		ExpectedOldRoot: input.OldRoot, ExpectedToolsRoot: input.ToolsRoot, NewRoot: input.NewRoot, AllowedDirectories: allowed,
 		Prepare: func(ctx context.Context, record func(persistence.OutputResetDirectory) error) error {
-			if err := filesystem.PrepareDurable(ctx, input.NewRoot, []string{input.NewRoot}, func(entry settings.ResetDirectoryRecord) error {
-				if err := record(persistence.OutputResetDirectory{Path: entry.Path, Phase: entry.Phase, Identity: entry.Identity}); err != nil {
-					return err
-				}
-				return nil
-			}); err != nil {
+			if err := filesystem.PrepareDurable(ctx, input.NewRoot, []string{input.NewRoot}, record); err != nil {
 				return err
 			}
 			if _, err := fmt.Fprintln(os.Stdout, "durable-prepare-complete"); err != nil {
@@ -350,15 +345,15 @@ func TestOutputResetProcessCrashAfterDurablePrepareRecoversOwnedDirectories(t *t
 	created := make(map[string]struct{}, len(plannedDirectories))
 	for _, record := range manifest {
 		if record.Phase == "created" {
-			if record.Identity == "" {
-				t.Fatalf("created directory has no durable identity: %+v", record)
+			if record.MTime == nil || record.SizeBytes == nil {
+				t.Fatalf("created directory has no durable metadata: %+v", record)
 			}
 			created[record.Path] = struct{}{}
 		}
 	}
 	for _, path := range plannedDirectories {
 		if _, ok := created[path]; !ok {
-			t.Fatalf("crash journal is missing the created identity for %q: %+v", path, manifest)
+			t.Fatalf("crash journal is missing the creation metadata for %q: %+v", path, manifest)
 		}
 	}
 	currentRuntime, err := registry.ReadRuntimeSettings(ctx)
@@ -380,16 +375,23 @@ func TestOutputResetProcessCrashAfterDurablePrepareRecoversOwnedDirectories(t *t
 			t.Fatalf("recovery %d: %v", i+1, err)
 		}
 	}
+	parents := make(map[string]bool)
+	for path := range created {
+		parents[filepath.Dir(path)] = true
+	}
 	for _, record := range manifest {
 		if record.Phase != "created" {
+			continue
+		}
+		if parents[record.Path] {
+			if _, err := os.Stat(record.Path); err != nil {
+				t.Fatalf("crash-created directory with changed parent metadata was not preserved: %q: %v", record.Path, err)
+			}
 			continue
 		}
 		if _, err := os.Stat(record.Path); !os.IsNotExist(err) {
 			t.Fatalf("crash-created owned directory %q survived recovery: %v", record.Path, err)
 		}
-	}
-	if _, err := os.Stat(newRoot); !os.IsNotExist(err) {
-		t.Fatalf("crash-created output root survived recovery: %v", err)
 	}
 	if info, err := os.Stat(foreign); err != nil || !info.IsDir() {
 		t.Fatalf("foreign directory changed: info=%v err=%v", info, err)

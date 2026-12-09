@@ -23,48 +23,54 @@ func matchingCanonicalReleaseHeaders(entities []persistence.MatchingCanonicalEnt
 		if err != nil || id == uuid.Nil.String() {
 			return nil, fmt.Errorf("invalid canonical release identity %q", entity.Ref.MBID)
 		}
-		fields, err := matchingCanonicalFields(entity.Fields)
+		header, err := matchingCanonicalReleaseHeader(id, entity.Fields)
 		if err != nil {
-			return nil, fmt.Errorf("canonical release %q: %w", id, err)
-		}
-		// Exclude even malformed browse counts; they are not direct evidence.
-		delete(fields, "track-count")
-		directFields, err := json.Marshal(fields)
-		if err != nil {
-			return nil, fmt.Errorf("encode canonical release %q: %w", id, err)
-		}
-		var release musicBrainzMatchingReleaseHeader
-		if err := json.Unmarshal(directFields, &release); err != nil {
-			return nil, fmt.Errorf("decode canonical release %q: %w", id, err)
-		}
-		if strings.TrimSpace(release.Title) == "" {
-			return nil, fmt.Errorf("canonical release %q is missing its title", id)
-		}
-		release.ID = id
-		// The provider's release-level track-count is a browse hint, not the
-		// accepted direct collection. Never use it as a substitute.
-		release.TrackCount = nil
-		if raw, ok := fields["normalized_tracks"]; ok {
-			var tracks []json.RawMessage
-			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &tracks) != nil {
-				return nil, fmt.Errorf("canonical release %q has invalid normalized tracks", id)
-			}
-			for _, track := range tracks {
-				var object map[string]json.RawMessage
-				if err := json.Unmarshal(track, &object); err != nil || object == nil {
-					return nil, fmt.Errorf("canonical release %q has invalid normalized track", id)
-				}
-			}
-			count := len(tracks)
-			release.TrackCount = &count
-		}
-		header, err := release.shortlistHeader()
-		if err != nil {
-			return nil, fmt.Errorf("canonical release %q: %w", id, err)
+			return nil, err
 		}
 		headers = append(headers, header)
 	}
 	return headers, nil
+}
+
+func matchingCanonicalReleaseHeader(id string, payload json.RawMessage) (MatchingReleaseHeader, error) {
+	fields, err := matchingCanonicalFields(payload)
+	if err != nil {
+		return MatchingReleaseHeader{}, fmt.Errorf("canonical release %q: %w", id, err)
+	}
+	// Exclude even malformed browse counts; they are not direct evidence.
+	delete(fields, "track-count")
+	directFields, err := json.Marshal(fields)
+	if err != nil {
+		return MatchingReleaseHeader{}, fmt.Errorf("encode canonical release %q: %w", id, err)
+	}
+	var release musicBrainzMatchingReleaseHeader
+	if err := json.Unmarshal(directFields, &release); err != nil {
+		return MatchingReleaseHeader{}, fmt.Errorf("decode canonical release %q: %w", id, err)
+	}
+	if strings.TrimSpace(release.Title) == "" {
+		return MatchingReleaseHeader{}, fmt.Errorf("canonical release %q is missing its title", id)
+	}
+	release.ID = id
+	// Count only the accepted direct collection, not an external count hint.
+	if raw, ok := fields["normalized_tracks"]; ok {
+		var tracks []json.RawMessage
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &tracks) != nil {
+			return MatchingReleaseHeader{}, fmt.Errorf("canonical release %q has invalid normalized tracks", id)
+		}
+		for _, track := range tracks {
+			var object map[string]json.RawMessage
+			if err := json.Unmarshal(track, &object); err != nil || object == nil {
+				return MatchingReleaseHeader{}, fmt.Errorf("canonical release %q has invalid normalized track", id)
+			}
+		}
+		count := len(tracks)
+		release.TrackCount = &count
+	}
+	header, err := release.shortlistHeader()
+	if err != nil {
+		return MatchingReleaseHeader{}, fmt.Errorf("canonical release %q: %w", id, err)
+	}
+	return header, nil
 }
 
 func matchingCanonicalArtistName(entity persistence.MatchingCanonicalEntity) (string, error) {

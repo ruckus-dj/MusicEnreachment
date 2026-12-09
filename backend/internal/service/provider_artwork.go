@@ -149,7 +149,11 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 		if err != nil || !shouldCheckProviderFront(state, time.Now()) {
 			return err
 		}
-		if found, err := service.ensureAppleMusicFront(ctx, mbid); found || err != nil {
+		found, unresolved, writeErr := service.ensureAppleMusicFront(ctx, mbid)
+		if found || writeErr != nil {
+			return writeErr
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
@@ -172,6 +176,9 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 		}
 		if !result.Found {
 			service.discardArtworkResume(ctx, mbid, result.OriginalID)
+			if unresolved != nil {
+				return errors.Join(unresolved, service.store.RecordCoverArtArchiveFrontError(ctx, mbid, "exact edition Apple Music artwork check failed"))
+			}
 			return service.store.MarkCoverArtArchiveFrontAbsent(ctx, mbid)
 		}
 		if result.Reused {
@@ -191,7 +198,8 @@ func shouldCheckProviderFront(state persistence.CoverArtArchiveRelease, now time
 	case persistence.CoverArtArchiveUnchecked:
 		return true
 	case persistence.CoverArtArchiveFrontAbsent:
-		return state.FrontCheckedAt == nil || !now.Before(state.FrontCheckedAt.Add(persistence.CoverArtArchiveFrontAbsentTTL))
+		return !state.FrontAbsenceVerified || state.FrontError != nil ||
+			state.FrontCheckedAt == nil || !now.Before(state.FrontCheckedAt.Add(persistence.CoverArtArchiveFrontAbsentTTL))
 	default:
 		return false
 	}
@@ -307,23 +315,13 @@ const publicationArtworkPreparationTimeout = 20 * time.Second
 func (service *ProviderArtwork) PrepareForPublication(ctx context.Context, releaseID uuid.UUID) error {
 	bounded, cancel := context.WithTimeout(ctx, publicationArtworkPreparationTimeout)
 	defer cancel()
-	return service.prepareForPublication(bounded, releaseID, nil)
+	return service.prepareForPublication(bounded, releaseID)
 }
 
-// PrepareForAutomaticAlbum selects artwork only from saved inputs. If the
-// archive is not ready, the album worker hands off its durable intent separately.
-// An empty expected edition means the local release is not linked.
-func (service *ProviderArtwork) PrepareForAutomaticAlbum(ctx context.Context, releaseID uuid.UUID, expectedMBID uuid.UUID) error {
-	return service.prepareForPublication(ctx, releaseID, &expectedMBID)
-}
-
-func (service *ProviderArtwork) prepareForPublication(bounded context.Context, releaseID uuid.UUID, albumEdition *uuid.UUID) error {
+func (service *ProviderArtwork) prepareForPublication(bounded context.Context, releaseID uuid.UUID) error {
 	mbid, linked, err := service.store.ReadReleaseMusicBrainzReleaseID(bounded, releaseID)
 	if err != nil {
 		return err
-	}
-	if albumEdition != nil && (linked != (*albumEdition != uuid.Nil) || linked && mbid != albumEdition.String()) {
-		return persistence.ErrPublicationAlbumEditionChanged
 	}
 	if linked {
 		state, err := service.store.ReadCoverArtArchiveRelease(bounded, mbid)
@@ -331,9 +329,6 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 			return err
 		}
 		if shouldCheckProviderFront(state, time.Now()) {
-			if albumEdition != nil {
-				return &PublicationAlbumArtworkRequiredError{ReleaseMBID: mbid}
-			}
 			if service.editions == nil {
 				return errors.New("release artwork scheduler is unavailable")
 			}
@@ -348,9 +343,6 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 		return err
 	}
 	if current != mbid || linked != stillLinked {
-		if albumEdition != nil {
-			return persistence.ErrPublicationAlbumEditionChanged
-		}
 		return ErrProviderArtworkPending
 	}
 	if err := service.acquisition.ensureForEdition(bounded, releaseID, mbid); err != nil {

@@ -9,6 +9,51 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// SelectAutomaticFirstCover selects exactly the cached edition front. It
+// never changes a manual or existing nonmatching effective selection.
+func (repository *LibraryRepository) SelectAutomaticFirstCover(ctx context.Context, releaseID, editionID uuid.UUID, revision int64, data []byte, mime string) error {
+	if editionID == uuid.Nil {
+		return ErrPublicationAlbumEditionChanged
+	}
+	if err := validateNewReleaseCoverImage(uuid.New(), data, mime); err != nil {
+		return err
+	}
+	digest := sha256.Sum256(data)
+	_, err := repository.mutateReleaseCover(ctx, releaseID, revision, func(tx bun.Tx, cover ReleaseCover) error {
+		mbid, linked, err := readReleaseMusicBrainzReleaseID(ctx, tx, releaseID, true)
+		if err != nil {
+			return err
+		}
+		if !linked || mbid != editionID.String() {
+			return ErrPublicationAlbumEditionChanged
+		}
+		if cover.Mode != "automatic" || cover.AcquisitionOwner != nil {
+			return ErrReleaseCoverConflict
+		}
+		if cover.SelectedGeneration != nil {
+			previous, err := readAutomaticFirstSourceCoverDecision(ctx, tx, releaseID)
+			if err != nil {
+				return err
+			}
+			if previous == nil || previous.SelectedGeneration != *cover.SelectedGeneration {
+				return ErrReleaseCoverConflict
+			}
+		}
+		front, err := readAutomaticFirstCoverFront(ctx, tx, editionID)
+		if err != nil {
+			return err
+		}
+		if front.Status != CoverArtArchiveFrontPresent || string(front.Digest) != string(digest[:]) {
+			return ErrPublicationAlbumArtworkChanged
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=?,
+			selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,automatic_source_cover=NULL,warning=NULL,updated_at=now() WHERE release_id=?`,
+			uuid.New(), data, mime, digest[:], len(data), releaseID)
+		return err
+	})
+	return err
+}
+
 // RecordAutomaticReleaseCoverSelection commits a complete acquisition result.
 // There is no intermediate owner to strand on worker cancellation: the durable
 // reconciliation delivery may simply repeat the lookup after a failure.

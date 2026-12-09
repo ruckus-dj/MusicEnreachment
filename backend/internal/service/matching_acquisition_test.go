@@ -76,6 +76,9 @@ func (provider *matchingAcquisitionProviderFixture) PrepareOperation(_ context.C
 	if kind == "artist_lookup" {
 		key = "artist-lookup:" + artist
 	}
+	if kind == "recording_lookup" {
+		key = "recording-lookup:" + artist
+	}
 	if discography {
 		key = "artist-discography:" + artist
 		kind = "artist_release_browse"

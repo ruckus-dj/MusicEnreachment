@@ -2,6 +2,7 @@ package sourcefs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -10,6 +11,13 @@ import (
 	"runtime"
 	"testing"
 )
+
+func TestDirectoryIdentityCannotBePersisted(t *testing.T) {
+	identity := DirectoryIdentity{Platform: "linux", Volume: "36", FileID: "154"}
+	if _, err := json.Marshal(identity); err == nil {
+		t.Fatal("native filesystem handle identity was serialized")
+	}
+}
 
 func TestOutputCapabilityCreateWriteReadAndExclusive(t *testing.T) {
 	ctx := context.Background()

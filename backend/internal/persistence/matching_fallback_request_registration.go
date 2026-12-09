@@ -46,30 +46,16 @@ func registerFallbackRequest(ctx context.Context, tx bun.Tx, runID uuid.UUID, st
 	if err := json.Unmarshal(canonical, &input); err != nil {
 		return fmt.Errorf("register fallback request: decode input: %w", err)
 	}
-	valid := false
-	switch role {
-	case "search":
-		valid = input.SchemaVersion == 1 && input.Query != "" && input.Offset == 0 && input.Limit == 10 &&
-			(operation.Kind == "provider_release_search" || operation.Kind == "provider_recording_search")
-	case "lookup":
-		mbid, parseErr := uuid.Parse(input.MBID)
-		valid = input.SchemaVersion == 1 && parseErr == nil && mbid != uuid.Nil && mbid.String() == input.MBID && operation.Kind == "provider_release_lookup" && input.Query == "" && input.Offset == 0 && input.Limit == 0
-	}
-	if !valid {
+	if role != "search" || input.SchemaVersion != 1 || input.Query == "" || input.Offset != 0 || input.Limit != 10 ||
+		(operation.Kind != "provider_release_search" && operation.Kind != "provider_recording_search") {
 		return fmt.Errorf("register fallback request: role, provider kind, and canonical input do not match")
 	}
-	if role == "search" {
-		prefix := "release-search"
-		if operation.Kind == "provider_recording_search" {
-			prefix = "recording-search"
-		}
-		if input.Offset != 0 || input.Limit != 10 || *operation.ProviderCacheKey != fmt.Sprintf("%s:%d:%d:%s", prefix, input.Offset, input.Limit, input.Query) {
-			return fmt.Errorf("register fallback request: search cache key differs from input")
-		}
-	} else {
-		if *operation.ProviderCacheKey != "release-lookup:"+input.MBID {
-			return fmt.Errorf("register fallback request: lookup cache key differs from input")
-		}
+	prefix := "release-search"
+	if operation.Kind == "provider_recording_search" {
+		prefix = "recording-search"
+	}
+	if *operation.ProviderCacheKey != fmt.Sprintf("%s:%d:%d:%s", prefix, input.Offset, input.Limit, input.Query) {
+		return fmt.Errorf("register fallback request: search cache key differs from input")
 	}
 	digest := sha256.Sum256(canonical)
 	_, err = tx.NewRaw(`INSERT INTO matching_fallback_request_registration
@@ -145,15 +131,6 @@ func fallbackStageMatchesRequest(intent MatchingAcquisitionIntent, role, kind st
 		_, cachePrefix, ok := policy.ProviderKindForFallbackStage(stage.Kind)
 		return ok && queryStageIdentity(intent, stageIndex, kind,
 			fmt.Sprintf("%s:%d:%d:%s", cachePrefix, stage.Offset, stage.Limit, stage.Query), input)
-	}
-	if role == "lookup" {
-		var request struct {
-			SchemaVersion int    `json:"schema_version"`
-			MBID          string `json:"mbid"`
-		}
-		var parsed policy.TypedFallbackQueryPlan
-		return kind == "provider_release_lookup" && json.Unmarshal(input, &request) == nil && request.SchemaVersion == 1 && request.MBID != "" &&
-			json.Unmarshal(intent.FallbackQueryPlan, &parsed) == nil && len(parsed.Stages) > 0
 	}
 	return false
 }

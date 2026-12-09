@@ -55,6 +55,22 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	if operation.State == "succeeded" || operation.State == "failed" {
 		return nil
 	}
+	if worker.acquisition != nil {
+		handled, changed, err := worker.acquisition.ContinueCurrentFallbackWake(ctx, operation.ID, job.ID, job.Attempt)
+		if changed {
+			worker.operations.Notify(operation.ID)
+		}
+		if handled || err != nil {
+			return err
+		}
+		handled, changed, err = worker.acquisition.ContinueCurrentArtistCalculationWake(ctx, operation.ID, job.ID, job.Attempt)
+		if changed {
+			worker.operations.Notify(operation.ID)
+		}
+		if handled || err != nil {
+			return err
+		}
+	}
 	claim, outcome, err := worker.repository.ClaimMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, job.Attempt)
 	if err != nil {
 		return err
@@ -71,8 +87,20 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	default:
 		return fmt.Errorf("matching delivery claim outcome is invalid")
 	}
-	// Manual plans have their own immutable schema; do not decode them as
-	// automatic acquisition intents while selecting the frozen fallback path.
+	if operation.Stage == persistence.MatchingRecordingRetryStage {
+		repository, ok := worker.repository.(interface {
+			RestartRequiredRecordingMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim) (bool, error)
+		})
+		if !ok {
+			return fmt.Errorf("required recording retry repository is unavailable")
+		}
+		changed, err := repository.RestartRequiredRecordingMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim)
+		if changed {
+			worker.operations.Notify(operation.ID)
+		}
+		return err
+	}
+	// Manual plans have their own immutable schema, not automatic acquisition intents.
 	var mode struct {
 		Mode string `json:"mode"`
 	}
@@ -86,35 +114,29 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 		if err != nil {
 			return err
 		}
-		if exists && (snapshot.Intent.SchemaVersion == 2 || snapshot.Intent.SchemaVersion == 3) {
-			emptyFallback := false
-			if snapshot.Intent.SchemaVersion == 3 && len(snapshot.Intent.InitialProviderInputs) == 0 {
-				var plan struct {
-					SchemaVersion int               `json:"schema_version"`
-					Stages        []json.RawMessage `json:"stages"`
-				}
-				emptyFallback = json.Unmarshal(snapshot.Intent.FallbackQueryPlan, &plan) == nil && plan.SchemaVersion == 1 && len(plan.Stages) == 0
-			}
+		if exists && snapshot.Intent.SchemaVersion == 2 {
 			admission, ok := worker.repository.(interface {
 				GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error)
 			})
 			if !ok {
 				return fmt.Errorf("matching acquisition admission reader is unavailable")
 			}
-			admittedMode, hasRequests, err := admission.GetMatchingAcquisitionAdmissionMode(ctx, operation.ID)
+			admittedMode, _, err := admission.GetMatchingAcquisitionAdmissionMode(ctx, operation.ID)
 			if err != nil {
 				return err
 			}
-			expected := "canonical_artist_v1"
-			if snapshot.Intent.SchemaVersion == 3 {
-				expected = persistence.MatchingCanonicalFallbackMode
-			}
-			if admittedMode != expected && (!emptyFallback || hasRequests) {
+			if admittedMode != "canonical_artist_v1" {
 				return worker.handleLegacyMatchingPublicationError(ctx, operation, claim, job.ID, persistence.ErrMatchingDiscoveryProvenanceMissing)
 			}
 		}
-		if exists && snapshot.Phase == persistence.MatchingAcquisitionFallbackEvaluationSealed {
-			return worker.workFrozenFallbackEvaluation(ctx, operation, claim, job.ID, snapshot)
+		if exists && worker.acquisition != nil {
+			changed, handled, err := worker.acquisition.DispatchCurrentArtistHydration(ctx, snapshot, operation.ID, operation.Attempt, job.ID, claim)
+			if changed {
+				worker.operations.Notify(operation.ID)
+			}
+			if handled || err != nil {
+				return err
+			}
 		}
 	}
 	var runFence persistence.MatchingRunFenceSnapshot
@@ -131,74 +153,6 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	if hasRunFence && runFence.Version == 2 && worker.acquisition == nil {
 		return worker.failInvalidPlan(ctx, operation, claim, job.ID)
 	}
-	if worker.acquisition != nil {
-		sealed, exists, err := worker.acquisition.EvaluationSeal(ctx, operation.ID)
-		if err != nil {
-			changed, failErr := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, "The sealed matching evaluation input is invalid or unavailable.")
-			if failErr != nil {
-				return failErr
-			}
-			if changed {
-				worker.operations.Notify(operation.ID)
-			}
-			return nil
-		}
-		if exists {
-			if consumed, err := worker.repository.ConsumePendingMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim); err != nil {
-				return err
-			} else if consumed {
-				worker.operations.Notify(operation.ID)
-				return nil
-			}
-			var prepared service.PreparedMatchingEvaluation
-			if reader, ok := worker.repository.(interface {
-				GetMatchingRunFence(context.Context, uuid.UUID) (persistence.MatchingRunFenceSnapshot, bool, error)
-			}); ok {
-				fence, exists, fenceErr := reader.GetMatchingRunFence(ctx, operation.ID)
-				if fenceErr != nil {
-					return fenceErr
-				}
-				if exists && fence.Version == 2 {
-					prepared, err = worker.evaluator.PrepareSealedForRun(ctx, reader, operation.ID, sealed)
-				} else {
-					prepared, err = worker.evaluator.PrepareSealed(ctx, sealed)
-				}
-			} else {
-				prepared, err = worker.evaluator.PrepareSealed(ctx, sealed)
-			}
-			if err != nil {
-				if errors.Is(err, service.ErrMatchingGroupingDirty) {
-					return worker.snoozeDirtyGrouping(ctx, operation, claim, job.ID)
-				}
-				if hasRunFence && runFence.Version == 2 && errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) {
-					return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "prepare_evaluation", err)
-				}
-				if len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict) {
-					return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "prepare_evaluation", err)
-				}
-				if errors.Is(err, service.ErrMatchingEvaluationDeferred) {
-					changed, failErr := worker.repository.FailMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, "The sealed matching input is no longer ready for evaluation.")
-					if failErr != nil {
-						return failErr
-					}
-					if changed {
-						worker.operations.Notify(operation.ID)
-					}
-					return nil
-				}
-				return err
-			}
-			changed, err := worker.evaluator.PublishForDelivery(ctx, worker.repository, prepared, operation.ID, operation.Attempt, job.ID, claim.ExecutionEpoch)
-			if err != nil {
-				return worker.handleSealedMatchingPublicationError(ctx, operation, claim, job.ID, runFence, hasRunFence, err)
-			}
-			if changed {
-				worker.operations.Notify(operation.ID)
-			}
-			return nil
-		}
-	}
-
 	if hasRunFence && runFence.Version == 2 {
 		if consumed, err := worker.repository.ConsumePendingMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim); err != nil {
 			return err
@@ -208,6 +162,35 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 		}
 		changed, acquired, err := worker.acquisition.Advance(ctx, operation.ID, operation.Attempt, job.ID, claim)
 		if err != nil {
+			var dependencyFailure service.MatchingAcquisitionDependencyFailure
+			if errors.As(err, &dependencyFailure) {
+				repository, ok := worker.repository.(interface {
+					FailMatchingDeliveryForProviderDependency(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, uuid.UUID, bool) (bool, error)
+				})
+				if !ok {
+					return fmt.Errorf("matching provider dependency failure repository is unavailable")
+				}
+				recordingFailure := errors.Is(err, service.ErrMatchingAcquisitionRecordingCardsUnavailable)
+				changed, err := repository.FailMatchingDeliveryForProviderDependency(ctx, operation.ID, operation.Attempt, job.ID, claim,
+					dependencyFailure.RequestID, recordingFailure)
+				if changed {
+					worker.operations.Notify(operation.ID)
+				}
+				return err
+			}
+			if errors.Is(err, service.ErrMatchingAcquisitionRecordingCardsUnavailable) {
+				repository, ok := worker.repository.(interface {
+					FailRequiredRecordingMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim) (bool, error)
+				})
+				if !ok {
+					return fmt.Errorf("required recording failure repository is unavailable")
+				}
+				changed, err := repository.FailRequiredRecordingMatchingDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim)
+				if changed {
+					worker.operations.Notify(operation.ID)
+				}
+				return err
+			}
 			var safeError string
 			switch {
 			case errors.Is(err, service.ErrMatchingAcquisitionReceiptMissing):
@@ -219,8 +202,6 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			case errors.Is(err, service.ErrInvalidMatchingAcquisitionResponse):
 				slog.WarnContext(ctx, "accepted matching acquisition response is invalid", "operation", operation.ID, "cause", err)
 				safeError = "The accepted provider response is invalid for matching."
-			case errors.Is(err, service.ErrMatchingAcquisitionProviderFailed):
-				safeError = "A required provider response failed, so matching cannot continue."
 			default:
 				return err
 			}
@@ -245,99 +226,6 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	return worker.failInvalidPlan(ctx, operation, claim, job.ID)
 }
 
-func (worker *MatchingEvaluationWorker) workFrozenFallbackEvaluation(
-	ctx context.Context,
-	operation *persistence.Operation,
-	claim persistence.MatchingDeliveryClaim,
-	jobID int64,
-	snapshot persistence.MatchingAcquisitionSnapshot,
-) error {
-	if worker.acquisition == nil || snapshot.Revision < 2 {
-		return fmt.Errorf("sealed fallback evaluation is unavailable")
-	}
-	current, ok := worker.repository.(interface {
-		IsMatchingDeliveryCurrent(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim) (bool, error)
-	})
-	if !ok {
-		return fmt.Errorf("sealed fallback delivery fence is unavailable")
-	}
-	valid, err := current.IsMatchingDeliveryCurrent(ctx, operation.ID, operation.Attempt, jobID, claim)
-	if err != nil || !valid {
-		return err
-	}
-	sealReader, ok := worker.repository.(interface {
-		GetMatchingFallbackAuthoritySeal(context.Context, uuid.UUID, int64) (persistence.MatchingFallbackSealAuthority, bool, error)
-	})
-	if !ok {
-		return fmt.Errorf("sealed fallback authority reader is unavailable")
-	}
-	waitReader, ok := worker.repository.(interface {
-		GetCurrentMatchingFallbackEvaluationWaitRevision(context.Context, uuid.UUID) (int64, bool, error)
-	})
-	if !ok {
-		return fmt.Errorf("current fallback evaluation wait reader is unavailable")
-	}
-	waitRevision, exists, err := waitReader.GetCurrentMatchingFallbackEvaluationWaitRevision(ctx, operation.ID)
-	if err != nil {
-		return err
-	}
-	if !exists || waitRevision+1 != snapshot.Revision {
-		return fmt.Errorf("sealed fallback evaluation wait is not current")
-	}
-	prepared, exists, err := service.PrepareFrozenFallbackEvaluation(ctx, sealReader, operation.ID, waitRevision)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return fmt.Errorf("sealed fallback authority is unavailable")
-	}
-	publication, err := service.SerializeFrozenFallbackEvaluation(prepared)
-	if err != nil {
-		return err
-	}
-	groupID := publication.Authority.GroupID
-	revisionReader, ok := worker.repository.(interface {
-		Get(context.Context, uuid.UUID) (*persistence.IncomingMatchEvaluationHeader, []persistence.IncomingMatchCandidate, error)
-	})
-	if !ok {
-		return fmt.Errorf("sealed fallback evaluation revision reader is unavailable")
-	}
-	header, _, err := revisionReader.Get(ctx, groupID)
-	if err != nil {
-		return err
-	}
-	expected := map[uuid.UUID]*string{groupID: nil}
-	if header != nil {
-		revision := header.EvaluationRevision
-		expected[groupID] = &revision
-	}
-	publisher, ok := worker.repository.(interface {
-		PublishFrozenMatchingEvaluationForDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, persistence.FrozenMatchingPublication, map[uuid.UUID]*string) (bool, error)
-	})
-	if !ok {
-		return fmt.Errorf("sealed fallback publication persistence is unavailable")
-	}
-	changed, err := publisher.PublishFrozenMatchingEvaluationForDelivery(ctx, operation.ID, operation.Attempt, jobID, claim, publication, expected)
-	if err != nil {
-		return err
-	}
-	if changed {
-		worker.operations.Notify(operation.ID)
-	}
-	return nil
-}
-
-func (worker *MatchingEvaluationWorker) handleSealedMatchingPublicationError(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64, runFence persistence.MatchingRunFenceSnapshot, hasRunFence bool, cause error) error {
-	if errors.Is(cause, persistence.ErrMatchingDiscoveryProvenanceMissing) {
-		return worker.handleLegacyMatchingPublicationError(ctx, operation, claim, jobID, cause)
-	}
-	if (hasRunFence && runFence.Version == 2 && errors.Is(cause, persistence.ErrMatchingCanonicalDependenciesStale)) ||
-		(len(runFence.LayoutTarget) != 0 && errors.Is(cause, persistence.ErrIncomingMatchConflict)) {
-		return worker.refreshStaleArtistDelivery(ctx, operation, claim, jobID, runFence.GroupID, "publish_evaluation", cause)
-	}
-	return cause
-}
-
 func (worker *MatchingEvaluationWorker) refreshStaleArtistDelivery(ctx context.Context, operation *persistence.Operation, claim persistence.MatchingDeliveryClaim, jobID int64, groupID uuid.UUID, phase string, cause error) error {
 	repository, ok := worker.repository.(interface {
 		RefreshStaleArtistMatchingDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, persistence.StaleArtistMatchingFailure) (bool, error)
@@ -346,7 +234,7 @@ func (worker *MatchingEvaluationWorker) refreshStaleArtistDelivery(ctx context.C
 		return fmt.Errorf("artist matching refresh repository is unavailable")
 	}
 	changed, err := repository.RefreshStaleArtistMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim,
-		persistence.StaleArtistMatchingFailure{SafeMessage: "The accepted matching evidence changed. Matching will be evaluated again."})
+		persistence.StaleArtistMatchingFailure{SafeMessage: "The accepted matching evidence changed. Matching will be evaluated again.", Cause: cause})
 	if err == nil && changed {
 		persistence.LogMatchingRejection(ctx, phase, cause,
 			slog.String("run_id", operation.ID.String()), slog.String("group_id", groupID.String()),

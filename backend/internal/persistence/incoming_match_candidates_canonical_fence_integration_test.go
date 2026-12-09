@@ -50,7 +50,7 @@ func TestCanonicalProviderFenceIgnoresWireRevisionButRejectsContentDrift(t *test
 	}, Groups: []IncomingMatchGroupEvaluation{{CanonicalDependencies: &deps}}}
 	validate := func() error {
 		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			return lockAndValidateMatchProviderTx(ctx, tx, evaluation, false)
+			return lockAndValidateMatchProvider(ctx, tx, evaluation)
 		})
 	}
 	if err := validate(); err != nil {

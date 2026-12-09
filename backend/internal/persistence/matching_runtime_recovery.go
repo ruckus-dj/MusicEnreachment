@@ -23,8 +23,8 @@ type matchingRuntimeRecoveryCandidate struct {
 	CurrentJob *int64    `bun:"current_river_job_id"`
 }
 
-// RecoverMatchingRuntime repairs eligible automatic fallback waits and sealed
-// evaluation wakes left behind by a crashed or restarted worker.
+// RecoverMatchingRuntime repairs eligible automatic fallback and current
+// artist deliveries left behind by a crashed or restarted worker.
 func (repository *SetupManagerRepository) RecoverMatchingRuntime(ctx context.Context, client RiverInserter) error {
 	return repository.recoverMatchingRuntime(ctx, client, 0)
 }
@@ -56,22 +56,13 @@ func (repository *SetupManagerRepository) recoverMatchingRuntime(ctx context.Con
 		SELECT run.id AS run_id, operation.attempt AS operation_attempt, acquisition.revision,
 			acquisition.current_phase, run.current_river_job_id
 		FROM matching_run run
-		JOIN operation ON operation.id=run.operation_id
+			JOIN operation ON operation.id=run.operation_id
 			JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
 			LEFT JOIN river_job job ON job.id=run.current_river_job_id
 			WHERE operation.kind='matching_evaluation_v1' AND run.quiesced_at IS NULL
-			AND (
-				(run.state='waiting_policy' AND operation.state='running'
-				 AND acquisition.current_phase IN ('pending_seal','fallback_review_wait')
-				 AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency dependency
-					WHERE dependency.parent_run_id=run.id AND dependency.terminal_outcome IS NULL)
-				 AND EXISTS (SELECT 1 FROM matching_delivery delivery
-					WHERE delivery.run_id=run.id AND delivery.river_job_id=run.current_river_job_id
-					AND delivery.operation_attempt=operation.attempt AND delivery.consumed_at IS NOT NULL))
-				OR (acquisition.current_phase='fallback_evaluation_sealed'
-				 AND operation.state IN ('queued','running')
-				 AND (job.id IS NULL OR job.state IN ('completed','cancelled','discarded')))
-			)
+			AND acquisition.current_phase IN ('artist_current_calculation','fallback_current_wait','fallback_current_calculation')
+			AND operation.state IN ('queued','running') AND run.current_river_job_id=operation.river_job_id
+			AND (job.id IS NULL OR job.state IN ('completed','cancelled','discarded'))
 			AND (? = 0 OR EXISTS (
 				SELECT 1 FROM matching_delivery terminal_delivery
 				JOIN river_job terminal_job ON terminal_job.id=terminal_delivery.river_job_id
@@ -85,31 +76,20 @@ func (repository *SetupManagerRepository) recoverMatchingRuntime(ctx context.Con
 		return fmt.Errorf("recover matching runtime: list candidates: %w", err)
 	}
 	for _, candidate := range candidates {
-		if candidate.Phase == MatchingAcquisitionFallbackEvaluationSealed {
-			if _, err := repository.recoverSealedMatchingWake(ctx, client, candidate); err != nil {
-				return fmt.Errorf("recover matching runtime: recover sealed fallback wake: %w", err)
-			}
+		if candidate.CurrentJob == nil || jobID != 0 && *candidate.CurrentJob != jobID {
 			continue
 		}
-		eligible, err := repository.matchingFallbackWaitStillEligible(ctx, candidate)
-		if err != nil {
-			return fmt.Errorf("recover matching runtime: check fallback wait freshness: %w", err)
-		}
-		if !eligible {
-			continue
-		}
-		if _, _, err := repository.ContinueMatchingFallbackSeal(ctx, client, candidate.RunID, candidate.Attempt, candidate.Revision); err != nil {
-			// A second terminal notification or catch-up may have continued the
-			// same wait after the freshness check. Only suppress that race when
-			// the candidate is demonstrably no longer eligible.
-			stillEligible, checkErr := repository.matchingFallbackWaitStillEligible(ctx, candidate)
-			if checkErr != nil {
-				return fmt.Errorf("recover matching runtime: recheck fallback wait after continuation: %w", errors.Join(err, checkErr))
+		switch candidate.Phase {
+		case MatchingAcquisitionCurrentFallbackWait, MatchingAcquisitionCurrentFallbackCalculation:
+			if err := repository.recoverCurrentFallbackDelivery(ctx, client, candidate); err != nil {
+				return fmt.Errorf("recover matching runtime: recover current fallback delivery: %w", err)
 			}
-			if !stillEligible {
-				continue
+		case MatchingAcquisitionCurrentArtistCalculation:
+			if _, err := repository.dispatchCurrentArtistCalculation(ctx, client, candidate.RunID, currentArtistDispatch{
+				JobID: *candidate.CurrentJob, Recovery: true,
+			}); err != nil {
+				return fmt.Errorf("recover matching runtime: recover current artist delivery: %w", err)
 			}
-			return fmt.Errorf("recover matching runtime: continue fallback seal: %w", err)
 		}
 	}
 	return nil
@@ -283,6 +263,7 @@ func matchingObsoleteQuiescenceCandidateRunIDs(ctx context.Context, db bun.IDB, 
 		args = append(args, bun.List(groupIDs))
 	}
 	query += `acquisition.intent_version IN (2,3)
+		  AND acquisition.current_phase<>'artist_current_calculation'
 		  AND parent.kind='matching_evaluation_v1' AND parent.state IN ('queued','running','failed')
 		  AND run.state IN ('queued','running','waiting_provider') AND run.quiesced_at IS NULL
 		  AND target.reconciliation_generation IS NOT NULL
@@ -340,6 +321,7 @@ func quiesceObsoleteAutomaticMatchingRun(ctx context.Context, db bun.IDB, runID 
 		}
 		var proof struct {
 			IntentVersion           int        `bun:"intent_version"`
+			CurrentPhase            string     `bun:"current_phase"`
 			Mode                    string     `bun:"mode"`
 			Request                 int64      `bun:"reconciliation_generation"`
 			TargetHighWater         int64      `bun:"target_generation"`
@@ -357,7 +339,7 @@ func quiesceObsoleteAutomaticMatchingRun(ctx context.Context, db bun.IDB, runID 
 			CurrentProviderIdentity string     `bun:"current_provider_identity"`
 			SourceIdentity          string     `bun:"source_identity"`
 		}
-		if err := tx.NewRaw(`SELECT acquisition.intent_version,
+		if err := tx.NewRaw(`SELECT acquisition.intent_version, acquisition.current_phase,
 			run.immutable_plan->>'mode' AS mode,
 			target.reconciliation_generation, target.target_generation, generation.requested_generation, generation.high_water,
 			generation.current_run_id, run.state, parent.state AS operation_state, run.quiesced_at,
@@ -375,7 +357,8 @@ func quiesceObsoleteAutomaticMatchingRun(ctx context.Context, db bun.IDB, runID 
 			}
 			return fmt.Errorf("read obsolete matching proof: %w", err)
 		}
-		if proof.QuiescedAt != nil || (proof.IntentVersion != 2 && proof.IntentVersion != 3) || proof.Mode != "automatic" ||
+		if proof.QuiescedAt != nil || proof.CurrentPhase == MatchingAcquisitionCurrentArtistCalculation ||
+			(proof.IntentVersion != 2 && proof.IntentVersion != 3) || proof.Mode != "automatic" ||
 			proof.Request <= 0 || proof.Requested <= proof.Request || proof.HighWater <= proof.TargetHighWater || proof.CurrentRun != nil && *proof.CurrentRun == runID ||
 			proof.ProviderIdentity == "" || proof.ProviderIdentity != proof.CurrentProviderIdentity || proof.ProviderIdentity != proof.SourceIdentity ||
 			(proof.State != "queued" && proof.State != "running" && proof.State != "waiting_provider") ||
@@ -493,42 +476,15 @@ func cancelObsoleteMatchingDeliveries(ctx context.Context, tx bun.Tx, runID uuid
 	return true, nil
 }
 
-func (repository *SetupManagerRepository) matchingFallbackWaitStillEligible(ctx context.Context, candidate matchingRuntimeRecoveryCandidate) (bool, error) {
-	var eligible bool
-	err := repository.db.NewRaw(`SELECT EXISTS (
-		SELECT 1
-		FROM matching_run run
-		JOIN operation ON operation.id=run.operation_id
-		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
-		WHERE run.id=? AND operation.kind='matching_evaluation_v1'
-			AND operation.state='running' AND operation.attempt=?
-			AND run.state='waiting_policy'
-			AND run.current_river_job_id=operation.river_job_id
-			AND acquisition.revision=?
-			AND acquisition.current_phase=?
-			AND ((acquisition.current_phase='pending_seal' AND operation.stage='pending_seal')
-				OR (acquisition.current_phase='fallback_review_wait' AND operation.stage='review_pending'))
-			AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency dependency
-				WHERE dependency.parent_run_id=run.id AND dependency.terminal_outcome IS NULL)
-			AND EXISTS (SELECT 1 FROM matching_delivery delivery
-				WHERE delivery.run_id=run.id AND delivery.river_job_id=run.current_river_job_id
-				AND delivery.operation_attempt=operation.attempt AND delivery.consumed_at IS NOT NULL)
-	)`, candidate.RunID, candidate.Attempt, candidate.Revision, candidate.Phase).Scan(ctx, &eligible)
-	if err != nil {
-		return false, fmt.Errorf("query current fallback wait: %w", err)
-	}
-	return eligible, nil
-}
-
 // IsMatchingRuntimeScannerOwnedOperation protects quiesced runs from generic
-// interruption recovery and retains the narrow automatic fallback exemption.
+// interruption recovery and leaves current matching deliveries to matching recovery.
 func (repository *SetupManagerRepository) IsMatchingRuntimeScannerOwnedOperation(ctx context.Context, operationID uuid.UUID) (bool, error) {
 	var owned bool
 	err := repository.db.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM matching_run run
 		LEFT JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
 		WHERE run.operation_id=? AND (run.quiesced_at IS NOT NULL OR
-			(acquisition.intent_version=3 AND acquisition.current_phase IN ('pending_seal','fallback_review_wait','fallback_evaluation_sealed')))
+			acquisition.current_phase IN ('artist_current_calculation','fallback_current_wait','fallback_current_calculation'))
 	)`, operationID).Scan(ctx, &owned)
 	if err != nil {
 		return false, fmt.Errorf("check scanner-owned matching operation: %w", err)
@@ -719,142 +675,4 @@ func validateAutomaticArtistReviewPublicationEvidence(ctx context.Context, tx bu
 		return ErrIncomingMatchConflict
 	}
 	return nil
-}
-
-func (repository *SetupManagerRepository) recoverSealedMatchingWake(ctx context.Context, client RiverInserter, candidate matchingRuntimeRecoveryCandidate) (bool, error) {
-	recovered := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("recover sealed matching wake: lock output gate: %w", err)
-		}
-		var source struct {
-			ID       uuid.UUID `bun:"provider_source_id"`
-			Identity string    `bun:"provider_configuration_identity"`
-		}
-		if err := tx.NewRaw(`SELECT provider_source_id,provider_configuration_identity FROM matching_run WHERE id=?`, candidate.RunID).Scan(ctx, &source); err != nil {
-			return fmt.Errorf("recover sealed matching wake: read source fence: %w", err)
-		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("recover sealed matching wake: lock source mutation gate: %w", err)
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return fmt.Errorf("recover sealed matching wake: lock provider configuration: %w", err)
-		}
-		operation, err := repository.GetOperationForUpdate(ctx, tx, candidate.RunID)
-		if err != nil {
-			return err
-		}
-		var run struct {
-			State       string     `bun:"state"`
-			SourceID    uuid.UUID  `bun:"provider_source_id"`
-			Identity    string     `bun:"provider_configuration_identity"`
-			Fence       int        `bun:"fence_version"`
-			Epoch       int64      `bun:"execution_epoch"`
-			CurrentJob  *int64     `bun:"current_river_job_id"`
-			ActiveJob   *int64     `bun:"active_river_job_id"`
-			ActiveEpoch *int64     `bun:"active_execution_epoch"`
-			ActiveTry   *int       `bun:"active_river_attempt"`
-			QuiescedAt  *time.Time `bun:"quiesced_at"`
-		}
-		if err := tx.NewRaw(`SELECT state,provider_source_id,provider_configuration_identity,fence_version,execution_epoch,
-				current_river_job_id,active_river_job_id,active_execution_epoch,active_river_attempt,quiesced_at
-				FROM matching_run WHERE id=? FOR UPDATE`, candidate.RunID).Scan(ctx, &run); err != nil {
-			return fmt.Errorf("recover sealed matching wake: lock run: %w", err)
-		}
-		if run.QuiescedAt != nil {
-			return nil
-		}
-		if operation.Kind != "matching_evaluation_v1" || operation.Attempt != candidate.Attempt ||
-			(operation.State != "queued" && operation.State != "running") || operation.RiverJobID == nil ||
-			run.CurrentJob == nil || *run.CurrentJob != *operation.RiverJobID ||
-			(run.State != "queued" && run.State != "running") {
-			return nil
-		}
-		var handoff struct {
-			WaitRevision int64  `bun:"wait_revision"`
-			Digest       []byte `bun:"seal_digest"`
-			JobID        int64  `bun:"river_job_id"`
-			Attempt      int    `bun:"operation_attempt"`
-		}
-		if err := tx.NewRaw(`SELECT wait_revision,seal_digest,river_job_id,operation_attempt
-			FROM matching_fallback_evaluation_handoff WHERE run_id=?`, candidate.RunID).Scan(ctx, &handoff); err != nil {
-			return fmt.Errorf("recover sealed matching wake: read immutable handoff: %w", err)
-		}
-		if handoff.Attempt != operation.Attempt || handoff.JobID != *run.CurrentJob || len(handoff.Digest) != 32 {
-			return nil
-		}
-		var acquisition struct {
-			Phase    string `bun:"current_phase"`
-			Revision int64  `bun:"revision"`
-		}
-		if err := tx.NewRaw(`SELECT current_phase,revision FROM matching_acquisition WHERE run_id=? FOR UPDATE`, candidate.RunID).Scan(ctx, &acquisition); err != nil {
-			return fmt.Errorf("recover sealed matching wake: lock acquisition: %w", err)
-		}
-		if acquisition.Phase != MatchingAcquisitionFallbackEvaluationSealed || acquisition.Revision != handoff.WaitRevision+1 {
-			return nil
-		}
-		var handoffRegistered bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_delivery WHERE run_id=? AND river_job_id=?
-			AND operation_attempt=?)`, candidate.RunID, handoff.JobID, handoff.Attempt).Scan(ctx, &handoffRegistered); err != nil {
-			return fmt.Errorf("recover sealed matching wake: check original handoff registration: %w", err)
-		}
-		if !handoffRegistered {
-			return nil
-		}
-		if err := validateCurrentFallbackHandoffAuthority(ctx, tx, candidate.RunID, run.SourceID, run.Identity, run.Fence); err != nil {
-			return fmt.Errorf("recover sealed matching wake: validate current authority: %w", err)
-		}
-		jobID := handoff.JobID
-		var state string
-		err = tx.NewRaw(`SELECT state FROM river_job WHERE id=? AND kind='matching_evaluation_v1'
-				AND queue=? AND args=jsonb_build_object('operation_id', ?::text) FOR UPDATE`, jobID, MatchingLocalQueue, candidate.RunID.String()).Scan(ctx, &state)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("recover sealed matching wake: lock current River job: %w", err)
-		}
-		if state != "completed" && state != "cancelled" && state != "discarded" {
-			return nil
-		}
-		// A dead current delivery may still have a durable claim left by a
-		// crashed worker. Retiring it is safe only when any recorded owner names
-		// this exact delivery; an unrelated owner is never displaced here.
-		if run.ActiveJob != nil && *run.ActiveJob != jobID {
-			return nil
-		}
-		retrier, ok := client.(RiverRetrier)
-		if !ok {
-			return fmt.Errorf("recover sealed matching wake: River retry is unavailable")
-		}
-		retried, err := retrier.JobRetryTx(ctx, tx.Tx, jobID)
-		if err != nil {
-			return fmt.Errorf("recover sealed matching wake: rearm River job: %w", err)
-		}
-		if retried == nil || retried.ID != jobID || retried.State != "available" {
-			return fmt.Errorf("recover sealed matching wake: River did not rearm the registered job")
-		}
-		// The handoff proves the original job and operation attempt. Keep
-		// both, fencing the old execution with a new run epoch and River try.
-		if _, err := tx.NewRaw(`UPDATE matching_delivery SET consumed_at=NULL WHERE run_id=? AND river_job_id=? AND operation_attempt=?`,
-			candidate.RunID, jobID, operation.Attempt).Exec(ctx); err != nil {
-			return fmt.Errorf("recover sealed matching wake: rearm delivery registration: %w", err)
-		}
-		now := time.Now().UTC()
-		if _, err := tx.NewRaw(`UPDATE matching_run SET state='queued',execution_epoch=execution_epoch+1,
-			active_river_job_id=NULL,active_river_attempt=NULL,active_execution_epoch=NULL,updated_at=? WHERE id=?`, now, candidate.RunID).Exec(ctx); err != nil {
-			return fmt.Errorf("recover sealed matching wake: advance execution fence: %w", err)
-		}
-		operation.State, operation.Stage = "queued", "queued"
-		operation.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "updated_at").WherePK().Exec(ctx); err != nil {
-			return fmt.Errorf("recover sealed matching wake: queue operation: %w", err)
-		}
-		recovered = true
-		return nil
-	})
-	if err != nil {
-		return false, err
-	}
-	return recovered, nil
 }

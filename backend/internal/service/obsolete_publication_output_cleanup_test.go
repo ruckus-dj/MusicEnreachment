@@ -2,13 +2,11 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
@@ -76,44 +74,7 @@ func obsoleteCleanupFixture(t *testing.T, relative string, contents []byte) (str
 	if err != nil {
 		t.Fatal(err)
 	}
-	opener := sourcefs.NewOutputOpener()
-	dir, err := opener.OpenRoot(context.Background(), root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := dir.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	rootID, err := dir.Identity(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	parent := dir
-	parts := strings.Split(filepath.FromSlash(relative), string(filepath.Separator))
-	parts = parts[:len(parts)-1]
-	for _, part := range parts {
-		tr := parent.(sourcefs.OutputDirectoryTraversal)
-		child, e := tr.OpenExistingDir(context.Background(), part)
-		if e != nil {
-			t.Fatal(e)
-		}
-		parent = child
-		t.Cleanup(func() {
-			if err := child.Close(); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-	parentID, err := parent.Identity(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	rootJSON, _ := json.Marshal(persistence.PublicationDirectoryIdentity{Platform: rootID.Platform, Volume: rootID.Volume, FileID: rootID.FileID})
-	parentJSON, _ := json.Marshal(persistence.PublicationDirectoryIdentity{Platform: parentID.Platform, Volume: parentID.Volume, FileID: parentID.FileID})
-	hash := sha256.Sum256(contents)
-	return root, persistence.ObsoletePublicationOutputCleanup{RelativePath: relative, NativePath: path, OutputRootIdentity: rootJSON, ParentIdentity: parentJSON, FileSize: info.Size(), ModifiedAt: info.ModTime(), SHA256: hash[:]}
+	return root, persistence.ObsoletePublicationOutputCleanup{RelativePath: relative, NativePath: path, FileSize: info.Size(), ModifiedAt: info.ModTime()}
 }
 
 func TestObsoletePublicationOutputCleanupRemovesOnlyExactOwnedOutput(t *testing.T) {
@@ -132,7 +93,7 @@ func TestObsoletePublicationOutputCleanupRemovesOnlyExactOwnedOutput(t *testing.
 	}
 }
 
-func TestObsoletePublicationOutputCleanupMissingLeafSucceedsButChangedHashDoesNot(t *testing.T) {
+func TestObsoletePublicationOutputCleanupChecksFileVersion(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
 		root, a := obsoleteCleanupFixture(t, "album/track.mp3", []byte("before"))
 		if err := os.Remove(a.NativePath); err != nil {
@@ -143,38 +104,67 @@ func TestObsoletePublicationOutputCleanupMissingLeafSucceedsButChangedHashDoesNo
 			t.Fatal(err)
 		}
 	})
-	t.Run("same-size different-content", func(t *testing.T) {
-		root, a := obsoleteCleanupFixture(t, "album/track.mp3", []byte("before"))
-		if err := os.WriteFile(a.NativePath, []byte("change"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(a.NativePath, a.ModifiedAt, a.ModifiedAt); err != nil {
-			t.Fatal(err)
-		}
-		r := newCleanupExecuteRunner(t, root, a)
-		if err := r.Execute(context.Background(), uuid.MustParse("00000000-0000-4000-8000-000000000001"), 1); err == nil {
-			t.Fatal("expected changed hash rejection")
-		}
-		if _, err := os.Stat(a.NativePath); err != nil {
-			t.Fatal("changed file was removed")
-		}
-	})
+	for _, tt := range []struct {
+		name, contents string
+		mtimeDelta     time.Duration
+		remove         bool
+	}{
+		{name: "changed mtime", contents: "before", mtimeDelta: time.Second},
+		{name: "changed size", contents: "longer than before"},
+		{name: "same version under new directories", contents: "change", remove: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, a := obsoleteCleanupFixture(t, "album/track.mp3", []byte("before"))
+			if tt.remove {
+				moved := filepath.Join(t.TempDir(), "old-root")
+				if err := os.Rename(root, moved); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Dir(a.NativePath), 0700); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if _, err := os.Stat(filepath.Join(moved, "album", "track.mp3")); err != nil {
+						t.Errorf("file outside configured root was removed: %v", err)
+					}
+				}()
+			}
+			if err := os.WriteFile(a.NativePath, []byte(tt.contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			mtime := a.ModifiedAt.Add(tt.mtimeDelta)
+			if err := os.Chtimes(a.NativePath, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			r := newCleanupExecuteRunner(t, root, a)
+			err := r.Execute(t.Context(), uuid.MustParse("00000000-0000-4000-8000-000000000001"), 1)
+			if (err == nil) != tt.remove {
+				t.Fatalf("cleanup: %v, want removal %t", err, tt.remove)
+			}
+			_, err = os.Stat(a.NativePath)
+			if tt.remove && !errors.Is(err, os.ErrNotExist) || !tt.remove && err != nil {
+				t.Fatalf("stat after cleanup: %v, want removal %t", err, tt.remove)
+			}
+		})
+	}
 }
 
-func TestObsoletePublicationOutputCleanupRejectsFrozenWrongParent(t *testing.T) {
+func TestObsoletePublicationOutputCleanupRejectsSymlinkParent(t *testing.T) {
 	root, a := obsoleteCleanupFixture(t, "Artist/Album/track.mp3", []byte("same output"))
-	var identity persistence.PublicationDirectoryIdentity
-	if err := json.Unmarshal(a.ParentIdentity, &identity); err != nil {
+	target := filepath.Join(t.TempDir(), "outside")
+	parent := filepath.Dir(a.NativePath)
+	if err := os.Rename(parent, target); err != nil {
 		t.Fatal(err)
 	}
-	identity.FileID = "wrong-parent"
-	a.ParentIdentity, _ = json.Marshal(identity)
+	if err := os.Symlink(target, parent); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
 	runner := newCleanupExecuteRunner(t, root, a)
 	err := runner.Execute(context.Background(), uuid.MustParse("00000000-0000-4000-8000-000000000001"), 1)
 	if err == nil {
-		t.Fatal("expected frozen parent identity rejection")
+		t.Fatal("expected symlink parent rejection")
 	}
-	if _, err := os.Stat(a.NativePath); err != nil {
+	if _, err := os.Stat(filepath.Join(target, "track.mp3")); err != nil {
 		t.Fatalf("output was removed: %v", err)
 	}
 }

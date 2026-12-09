@@ -1,49 +1,14 @@
 package persistence
 
 import (
-	"encoding/json"
 	"errors"
 	"sort"
 
 	"github.com/google/uuid"
 )
 
-// FrozenMatchingPublication is a self-contained, immutable publication payload
-// for a frozen fallback evaluation. It is deliberately separate from the
-// mutable incoming-match candidate persistence contract.
-type FrozenMatchingPublication struct {
-	Authority             FrozenMatchingAuthorityIdentity `json:"authority"`
-	Evaluation            FrozenMatchingEvaluation        `json:"evaluation"`
-	Inventory             FrozenMatchingReviewInventory   `json:"inventory"`
-	CanonicalDependencies *MatchingCanonicalDependencies  `json:"canonical_dependencies,omitempty"`
-}
-
-type FrozenMatchingAuthorityIdentity struct {
-	SealSchemaVersion        int                            `json:"seal_schema_version"`
-	RunID                    uuid.UUID                      `json:"run_id"`
-	WaitRevision             int64                          `json:"wait_revision"`
-	SealDigest               string                         `json:"seal_digest"`
-	SealDisposition          string                         `json:"seal_disposition"`
-	TargetFenceVersion       int                            `json:"target_fence_version"`
-	TargetCaptureDigest      string                         `json:"target_capture_digest"`
-	TargetCapture            json.RawMessage                `json:"target_capture"`
-	Intent                   MatchingAcquisitionIntent      `json:"intent"`
-	SourceID                 uuid.UUID                      `json:"source_id"`
-	ProviderID               uuid.UUID                      `json:"provider_id"`
-	Endpoint                 string                         `json:"endpoint"`
-	SourceConfiguration      string                         `json:"source_configuration"`
-	RunProviderConfiguration string                         `json:"run_provider_configuration"`
-	RunSourceID              uuid.UUID                      `json:"run_source_id"`
-	RunProviderID            uuid.UUID                      `json:"run_provider_id"`
-	RunEndpoint              string                         `json:"run_endpoint"`
-	RunConfiguration         string                         `json:"run_configuration"`
-	CalculationStageIndex    int                            `json:"calculation_stage_index"`
-	FullEvaluationContext    json.RawMessage                `json:"full_evaluation_context,omitempty"`
-	GroupID                  uuid.UUID                      `json:"group_id"`
-	GroupRevision            string                         `json:"group_revision"`
-	GroupAuthority           IncomingGroupMatchingAuthority `json:"group_authority"`
-}
-
+// FrozenMatchingEvaluation is the selected layout and assignments built from
+// the provider projection supplied to Local recheck.
 type FrozenMatchingEvaluation struct {
 	Outcome         string                     `json:"outcome"`
 	Decision        string                     `json:"decision"`
@@ -126,19 +91,3 @@ func BuildFrozenMatchingLayoutEvaluation(decision *MatchingLayoutDecision, relea
 
 // FrozenMatchingReviewInventory preserves the full captured target and provider
 // layouts. It is intentionally not a projection of only selected candidates.
-type FrozenMatchingReviewInventory struct {
-	GroupID          uuid.UUID                           `json:"group_id"`
-	GroupRevision    string                              `json:"group_revision"`
-	Members          []FrozenMatchingReviewMember        `json:"members"`
-	Releases         []MatchingRelease                   `json:"releases"`
-	CapturedMetadata []MatchingAcquisitionCapturedMember `json:"captured_metadata"`
-	Captures         []IncomingGroupingCapture           `json:"captures"`
-}
-
-type FrozenMatchingReviewMember struct {
-	FileMemberID uuid.UUID       `json:"file_member_id"`
-	WorkID       uuid.UUID       `json:"work_id"`
-	SourceSHA256 []byte          `json:"source_sha256"`
-	Tags         json.RawMessage `json:"tags"`
-	Locations    json.RawMessage `json:"locations"`
-}

@@ -102,7 +102,7 @@ func (repository *SetupManagerRepository) GetMatchingAcquisitionCatalogPhases(ct
 	if !canonical {
 		return nil, fmt.Errorf("read matching acquisition catalog phases: unsupported noncanonical catalog")
 	}
-	if currentPhase != MatchingAcquisitionReleaseHydration && currentPhase != "evaluation_sealed" {
+	if currentPhase != MatchingAcquisitionReleaseHydration && currentPhase != MatchingAcquisitionArtistRecordingHydration && currentPhase != "evaluation_sealed" {
 		return nil, fmt.Errorf("read matching acquisition catalog phases: canonical catalog completion phase changed")
 	}
 	if _, _, err := matchingCanonicalArtistCatalogManifest(ctx, tx, runID); err != nil {

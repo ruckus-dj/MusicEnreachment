@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -30,10 +31,12 @@ func (service *ProviderArtwork) WithAppleMusic(releaseURLs releaseArtworkURLRead
 	return service
 }
 
-func (service *ProviderArtwork) ensureAppleMusicFront(ctx context.Context, mbid string) (bool, error) {
+// An unresolved check allows a real CAA front to win, but not a negative CAA
+// response to certify provider-wide absence.
+func (service *ProviderArtwork) ensureAppleMusicFront(ctx context.Context, mbid string) (found bool, unresolved, writeErr error) {
 	store, ok := service.store.(appleMusicFrontStore)
 	if !ok || service.releaseURLs == nil || service.appleMusic == nil {
-		return false, nil
+		return false, nil, nil
 	}
 
 	// Reserve the fallback's usual request budget even when MusicBrainz or
@@ -42,7 +45,7 @@ func (service *ProviderArtwork) ensureAppleMusicFront(ctx context.Context, mbid 
 	defer cancel()
 	relations, err := service.releaseURLs.LookupReleaseURLRelations(lookupCtx, mbid)
 	if err != nil {
-		return false, ctx.Err()
+		return false, fmt.Errorf("check exact edition Apple Music link: %w", err), nil
 	}
 	for _, relation := range relations {
 		sourceURL, isAlbum := applemusic.NormalizeAlbumURL(relation.URL)
@@ -58,15 +61,18 @@ func (service *ProviderArtwork) ensureAppleMusicFront(ctx context.Context, mbid 
 			return coverart.Result{Found: true, MIME: image.MIME, Size: int64(size)}, err
 		})
 		if err != nil {
+			if !errors.Is(err, applemusic.ErrArtworkNotFound) {
+				unresolved = fmt.Errorf("check exact edition Apple Music artwork: %w", err)
+			}
 			if lookupCtx.Err() != nil {
 				break
 			}
 			continue
 		}
 		if err := store.SaveAppleMusicReleaseFront(ctx, mbid, sourceURL, data, result.MIME); err != nil {
-			return false, fmt.Errorf("save Apple Music release front: %w", err)
+			return false, nil, fmt.Errorf("save Apple Music release front: %w", err)
 		}
-		return true, nil
+		return true, nil, nil
 	}
-	return false, ctx.Err()
+	return false, unresolved, nil
 }

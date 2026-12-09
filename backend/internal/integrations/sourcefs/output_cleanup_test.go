@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
@@ -78,6 +79,29 @@ func TestOutputCleanupRemovesOnlyOwnedEntries(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(path, "foreign")); err != nil {
 		t.Fatalf("replacement was not preserved: %v", err)
+	}
+
+	changedFile, err := root.CreateExclusive(ctx, "changed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := changedFile.Stat(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := changedFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	changedPath := filepath.Join(path, "changed")
+	mtime := changed.ModTime().Add(time.Second)
+	if err := os.Chtimes(changedPath, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.RemoveOwnedRegular(ctx, "changed", parentID, changed); err == nil {
+		t.Fatal("removed a file modified in place after its snapshot")
+	}
+	if _, err := os.Stat(changedPath); err != nil {
+		t.Fatalf("modified file was not preserved: %v", err)
 	}
 
 	if err := os.Mkdir(filepath.Join(path, "link-target"), 0o700); err != nil {

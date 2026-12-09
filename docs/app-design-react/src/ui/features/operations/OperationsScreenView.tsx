@@ -252,6 +252,7 @@ export function OperationsScreenView({
         copy={copy}
         locale={locale}
         rows={listRows}
+        rowActionsPageKey={JSON.stringify([hash, search])}
         status={read?.kind}
         error={
           read?.kind === "error"

@@ -335,9 +335,48 @@ func TestMoveWorkerResumesAfterCleanupBeforeSuccessRecord(t *testing.T) {
 	}
 }
 
-func TestMoveWorkerRestoresOldRootWhenPostSwitchCleanupFails(t *testing.T) {
+func TestMoveWorkerResumesWithPublishedTargetAtExpectedTuple(t *testing.T) {
 	t.Parallel()
-	oldRoot, _, operation, installation, snapshot := newMoveFixture(t, false, true)
+	for _, test := range []struct {
+		name  string
+		delta time.Duration
+		state string
+	}{
+		{name: "equivalent tuple", state: "succeeded"},
+		{name: "same bytes with stale mtime", delta: -time.Hour, state: "failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, false)
+			repository := &moveWorkerRepository{
+				workerRepository: &workerRepository{operation: operation, installation: installation},
+				root:             oldRoot,
+				finishErr:        errors.New("stop after root switch"),
+			}
+			if err := dispatchMove(t, repository, oldRoot); err == nil || repository.root != newRoot {
+				t.Fatalf("interrupted move did not reach new root: %s %v", repository.root, err)
+			}
+			target := snapshot.Files[0].TargetPath
+			want := replaceToolFileForTest(t, target, test.delta)
+			repository.finishErr = nil
+			if test.delta != 0 {
+				moveTargetsAsideForTest(t, snapshot.Files[1:])
+			}
+			if err := dispatchMove(t, repository, newRoot); err != nil {
+				t.Fatal(err)
+			}
+			if operation.State != test.state {
+				t.Fatalf("resumed state = %s, want %s", operation.State, test.state)
+			}
+			if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("replacement target was changed: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestMoveWorkerPreservesStaleSourceWhenPostSwitchCleanupFails(t *testing.T) {
+	t.Parallel()
+	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, true)
 	repository := &moveWorkerRepository{
 		workerRepository: &workerRepository{operation: operation, installation: installation},
 		root:             oldRoot,
@@ -349,19 +388,14 @@ func TestMoveWorkerRestoresOldRootWhenPostSwitchCleanupFails(t *testing.T) {
 	}
 	worker := jobs.NewMoveWorker(repository, service.NewOperations(repository),
 		moveWorkerSettings{root: oldRoot}, tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(moveCommandRunner{}))
-	if err := worker.Work(context.Background(), operation); err != nil {
-		t.Fatal(err)
+	if err := worker.Work(context.Background(), operation); err == nil {
+		t.Fatal("rollback accepted a stale source tuple")
 	}
-	if repository.root != oldRoot || operation.State != "failed" {
-		t.Fatalf("failed move left root=%s operation=%s", repository.root, operation.State)
+	if repository.root != newRoot || operation.Stage != "rollback_pending" {
+		t.Fatalf("expected blocked rollback, root=%s stage=%s", repository.root, operation.Stage)
 	}
-	for _, file := range snapshot.Files {
-		if digest, err := tools.SHA256File(file.SourcePath); err != nil || digest != file.SHA256 {
-			t.Errorf("old managed executable not restored: %s hash=%s err=%v", file.Executable, digest, err)
-		}
-	}
-	if _, err := os.Lstat(snapshot.Files[0].TargetPath); !os.IsNotExist(err) {
-		t.Fatalf("new target remains after rollback: %v", err)
+	if got, err := os.ReadFile(snapshot.Files[1].SourcePath); err != nil || string(got) != "changed during cleanup" {
+		t.Fatalf("stale source changed: %q, %v", got, err)
 	}
 }
 
@@ -393,48 +427,7 @@ func TestReconcilePartialMovePublicationRestoresConfirmedTargetOnRetry(t *testin
 	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, true, true)
 	operation.State, operation.Stage = "running", "commit_targets"
 	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: oldRoot}
-	staging, err := tools.EnsureOperationStaging(newRoot, operation.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	publication := struct {
-		OperationID uuid.UUID `json:"operation_id"`
-		NewRoot     string    `json:"new_root"`
-		Files       []struct {
-			Target string `json:"target"`
-			SHA256 string `json:"sha256"`
-			Owned  bool   `json:"owned"`
-		} `json:"files"`
-	}{OperationID: operation.ID, NewRoot: newRoot}
-	for _, file := range snapshot.Files {
-		contents, err := os.ReadFile(file.SourcePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		payload := filepath.Join(staging, "payload", file.RelativePath, file.Executable)
-		if err := os.MkdirAll(filepath.Dir(payload), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(payload, contents, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		digest, err := tools.SHA256File(payload)
-		if err != nil {
-			t.Fatal(err)
-		}
-		publication.Files = append(publication.Files, struct {
-			Target string `json:"target"`
-			SHA256 string `json:"sha256"`
-			Owned  bool   `json:"owned"`
-		}{Target: filepath.Clean(file.TargetPath), SHA256: digest})
-	}
-	journal, err := json.Marshal(publication)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(staging, "publication.json"), journal, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	staging := seedMovePublication(t, newRoot, operation.ID, snapshot, true)
 	conflict := snapshot.Files[0]
 	backup := filepath.Join(staging, "target-backups", "0")
 	if err := os.MkdirAll(filepath.Dir(backup), 0o700); err != nil {
@@ -472,6 +465,7 @@ func TestReconcilePartialMovePublicationRestoresConfirmedTargetOnRetry(t *testin
 	}
 	worker := jobs.NewMoveWorker(repository, operations, moveWorkerSettings{root: oldRoot},
 		tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(moveCommandRunner{}))
+	moveTargetsAsideForTest(t, snapshot.Files[:1])
 	if err := worker.Work(context.Background(), retried); err != nil {
 		t.Fatalf("rollback partial publication on retry: %v", err)
 	}
@@ -534,6 +528,7 @@ func TestReconcilePostSwitchMovePreservesStagingAndRetryRollsBack(t *testing.T) 
 		t.Fatalf("retry stage/state = %s/%s; want queued/retry:switched", retried.State, retried.Stage)
 	}
 	worker = jobs.NewMoveWorker(repository, operations, moveWorkerSettings{root: newRoot}, platform, tools.NewLifecycle(moveCommandRunner{}))
+	moveTargetsAsideForTest(t, snapshot.Files)
 	if err := worker.Work(context.Background(), retried); err != nil {
 		t.Fatalf("rollback retry failed: %v", err)
 	}
@@ -598,6 +593,7 @@ func TestMoveWorkerVersionlessSwitchedSnapshotRollsBackBeforeForward(t *testing.
 	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: newRoot}
 	worker := jobs.NewMoveWorker(repository, service.NewOperations(repository),
 		moveWorkerSettings{root: newRoot}, tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(moveCommandRunner{}))
+	moveTargetsAsideForTest(t, snapshot.Files)
 	if err := worker.Work(context.Background(), operation); err != nil {
 		t.Fatal(err)
 	}
@@ -660,6 +656,7 @@ func testMoveWorkerVersionlessInterruptedMoveRestoresStagedBackup(t *testing.T, 
 	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: activeRoot}
 	worker := jobs.NewMoveWorker(repository, service.NewOperations(repository),
 		moveWorkerSettings{root: activeRoot}, tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(moveCommandRunner{}))
+	moveTargetsAsideForTest(t, snapshot.Files)
 	if err := worker.Work(context.Background(), operation); err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +745,71 @@ func TestMoveWorkerRollbackPreservesByteIdenticalTargetAddedAfterCommitStage(t *
 	}
 }
 
-func TestInstallationWorkerRollsBackPublishedTargetAfterResumedVerificationFailure(t *testing.T) {
+func TestMoveWorkerPreservesForeignTargetAtExactJournaledTuple(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name      string
+		completed bool
+	}{
+		{name: "publication intent without a link"},
+		{name: "replacement after completed link", completed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, false)
+			staging := seedMovePublication(t, newRoot, operation.ID, snapshot, true)
+			publication, err := jobs.LoadMovePublicationForTest(staging, operation.ID, snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := snapshot.Files[0]
+			payload := filepath.Join(staging, "payload", file.RelativePath, file.Executable)
+			root := oldRoot
+			operation.State, operation.Stage = "running", "commit_targets"
+			if test.completed {
+				root, operation.Stage = newRoot, "rollback_pending"
+				if err := os.Link(payload, file.TargetPath); err != nil {
+					t.Fatal(err)
+				}
+				replaceToolFileForTest(t, file.TargetPath, 0)
+			} else {
+				publication.Files[0].Linked = false
+				if err := jobs.SaveMovePublicationForTest(staging, publication); err != nil {
+					t.Fatal(err)
+				}
+				data, err := os.ReadFile(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(file.TargetPath, data, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Lstat(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(file.TargetPath, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.Lstat(file.TargetPath)
+			if err != nil || jobs.ObserveToolFileForTest(before) != *publication.Files[0].Payload {
+				t.Fatalf("fixture target does not match the journaled tuple: %v", err)
+			}
+			repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: root}
+			for range 2 {
+				if err := dispatchMove(t, repository, root); err == nil || !strings.Contains(err.Error(), "move the file aside") {
+					t.Fatalf("expected actionable conflict, got %v", err)
+				}
+			}
+			after, err := os.Lstat(file.TargetPath)
+			if err != nil || !os.SameFile(before, after) || repository.root != root {
+				t.Fatalf("ambiguous target or active root changed: %s %v", repository.root, err)
+			}
+		})
+	}
+}
+
+func TestInstallationWorkerPreservesPublishedTargetAfterResumedVerificationFailure(t *testing.T) {
 	t.Parallel()
 	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, false)
 	operation.State, operation.Stage = "running", "commit_targets"
@@ -766,20 +827,20 @@ func TestInstallationWorkerRollsBackPublishedTargetAfterResumedVerificationFailu
 	dispatcher := jobs.NewInstallationWorker(repository, operations, nil, runtimeSettings, platform, nil)
 	dispatcher.SetMoveWorker(jobs.NewMoveWorker(repository, operations, runtimeSettings, platform, tools.NewLifecycle(runner)))
 
-	if err := dispatcher.Work(context.Background(), workerJob(operation.ID)); err != nil {
-		t.Fatal(err)
+	if err := dispatcher.Work(context.Background(), workerJob(operation.ID)); err == nil || !strings.Contains(err.Error(), "move the file aside") {
+		t.Fatalf("expected actionable rollback conflict, got %v", err)
 	}
 	if runner.calls != 0 {
 		t.Fatalf("failed resumed move executed %d ready installation binaries", runner.calls)
 	}
-	if operation.State != "failed" || repository.root != oldRoot {
+	if operation.State != "running" || repository.root != oldRoot {
 		t.Fatalf("resumed failure state=%s root=%s", operation.State, repository.root)
 	}
-	if _, err := os.Lstat(first.TargetPath); !os.IsNotExist(err) {
-		t.Fatalf("operation-owned target survived failed resumed verification: %v", err)
+	if _, err := os.Lstat(first.TargetPath); err != nil {
+		t.Fatalf("ambiguous target deleted after failed resumed verification: %v", err)
 	}
-	if _, err := os.Lstat(staging); !os.IsNotExist(err) {
-		t.Fatalf("rollback staging remains: %v", err)
+	if _, err := os.Lstat(staging); err != nil {
+		t.Fatalf("rollback staging was lost: %v", err)
 	}
 }
 
@@ -801,7 +862,13 @@ func TestInstallationWorkerResumesRollbackAfterEachConfirmedOriginalRestore(t *t
 		root:             oldRoot,
 		rollbackErr:      errors.New("interrupt before old-root transaction"),
 		afterCommit: func() {
-			if err := os.WriteFile(snapshot.Files[1].SourcePath, []byte("changed during cleanup"), 0o755); err != nil {
+			staging := filepath.Join(newRoot, ".staging", operation.ID.String())
+			record, err := jobs.LoadMoveRestoreRecordForTest(filepath.Join(staging, "old-source-restore-1.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			original, _ := jobs.MoveRestorePathsForTest(snapshot.Files[1].SourcePath, record.Token)
+			if err := os.Remove(original); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -814,6 +881,11 @@ func TestInstallationWorkerResumesRollbackAfterEachConfirmedOriginalRestore(t *t
 	}
 	if repository.root != newRoot || operation.Stage != "rollback_pending" {
 		t.Fatalf("interrupted rollback root=%s stage=%s", repository.root, operation.Stage)
+	}
+	moveTargetsAsideForTest(t, snapshot.Files)
+	wantRollbackError := repository.rollbackErr
+	if err := dispatchMove(t, repository, newRoot); !errors.Is(err, wantRollbackError) {
+		t.Fatalf("rollback did not restore confirmed originals before root transaction: %v", err)
 	}
 	for index, file := range snapshot.Files {
 		backup := filepath.Join(newRoot, ".staging", operation.ID.String(), "target-backups", strconv.Itoa(index))
@@ -840,7 +912,7 @@ func TestInstallationWorkerRedeliveryCleansInterruptedOldSourceRestoreTemporary(
 	t.Parallel()
 	for _, checkpoint := range []string{
 		"original_journaled", "original_linked", "source_allocated", "partial_copy", "copy_complete", "ready_recorded",
-		"source_removed", "source_published", "before_old_root_transaction", "rolled_back",
+		"source_removed", "witness_recreated", "source_published", "before_old_root_transaction", "rolled_back",
 		"original_witness_cleaned", "witnesses_cleaned", "main_staging_cleaned",
 	} {
 		t.Run(checkpoint, func(t *testing.T) {
@@ -860,10 +932,6 @@ func TestInstallationWorkerRedeliveryCleansInterruptedOldSourceRestoreTemporary(
 				witnesses = append(witnesses, original, backup)
 			}
 			file := snapshot.Files[0]
-			beforeSource, err := os.Lstat(file.SourcePath)
-			if err != nil {
-				t.Fatal(err)
-			}
 			sourceBytes, err := os.ReadFile(file.SourcePath)
 			if err != nil {
 				t.Fatal(err)
@@ -883,10 +951,10 @@ func TestInstallationWorkerRedeliveryCleansInterruptedOldSourceRestoreTemporary(
 				root, operation.Stage = oldRoot, "prepare_restore"
 				if checkpoint != "ready_recorded" {
 					record.Ready = false
+					record.Backup = nil
 				}
 				switch checkpoint {
 				case "original_journaled", "original_linked", "source_allocated":
-					record.Identity = nil
 					if err := os.Remove(backup); err != nil {
 						t.Fatal(err)
 					}
@@ -917,18 +985,19 @@ func TestInstallationWorkerRedeliveryCleansInterruptedOldSourceRestoreTemporary(
 				if err := os.Remove(file.SourcePath); err != nil {
 					t.Fatal(err)
 				}
-				if checkpoint != "source_removed" {
+				if checkpoint == "witness_recreated" {
+					replaceToolFileForTest(t, backup, 0)
+					if err := os.Remove(original); err != nil {
+						t.Fatal(err)
+					}
+				} else if checkpoint != "source_removed" {
 					if err := os.Link(backup, file.SourcePath); err != nil {
 						t.Fatal(err)
 					}
 				}
 			}
-			if checkpoint == "before_old_root_transaction" || checkpoint == "rolled_back" || checkpoint == "original_witness_cleaned" || checkpoint == "witnesses_cleaned" || checkpoint == "main_staging_cleaned" {
-				for _, file := range snapshot.Files {
-					if err := os.Remove(file.TargetPath); err != nil {
-						t.Fatal(err)
-					}
-				}
+			if !preSwitch {
+				moveTargetsAsideForTest(t, snapshot.Files)
 			}
 			if checkpoint == "rolled_back" || checkpoint == "original_witness_cleaned" || checkpoint == "witnesses_cleaned" || checkpoint == "main_staging_cleaned" {
 				root, operation.Stage = oldRoot, "rolled_back"
@@ -954,13 +1023,6 @@ func TestInstallationWorkerRedeliveryCleansInterruptedOldSourceRestoreTemporary(
 			if err := os.WriteFile(unrelated, []byte("operator data"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			var ambiguous os.FileInfo
-			if checkpoint == "source_allocated" {
-				ambiguous, err = os.Lstat(backup)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
 			repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: root}
 
 			// When the real dispatcher redelivers, then repeats the terminal delivery.
@@ -973,7 +1035,7 @@ func TestInstallationWorkerRedeliveryCleansInterruptedOldSourceRestoreTemporary(
 
 			// Then no clean process-stop image is left running/rollback_pending.
 			wantState, wantRoot := "failed", oldRoot
-			if preSwitch && checkpoint != "source_allocated" {
+			if preSwitch {
 				wantState, wantRoot = "succeeded", newRoot
 			}
 			if operation.State != wantState || repository.root != wantRoot {
@@ -988,18 +1050,7 @@ func TestInstallationWorkerRedeliveryCleansInterruptedOldSourceRestoreTemporary(
 					t.Fatalf("acting root executable invalid: %s %s %v", path, digest, err)
 				}
 			}
-			if checkpoint == "source_allocated" {
-				if after, err := os.Lstat(file.SourcePath); err != nil || !os.SameFile(beforeSource, after) {
-					t.Fatalf("pre-switch allocation modified the active source: %v", err)
-				}
-				if after, err := os.Lstat(backup); err != nil || !os.SameFile(ambiguous, after) || after.Size() != 0 {
-					t.Fatalf("unproven witness was adopted or deleted: %v", err)
-				}
-			}
 			for _, path := range append(witnesses, staging) {
-				if checkpoint == "source_allocated" && path == backup {
-					continue
-				}
 				if _, err := os.Lstat(path); !os.IsNotExist(err) {
 					t.Fatalf("owned artifact remains: %s %v", path, err)
 				}
@@ -1017,7 +1068,7 @@ func TestInstallationWorkerOldSourceStagingCollisionPreservesUnknownData(t *test
 		t.Run(fmt.Sprintf("source_%d", collisionIndex), func(t *testing.T) {
 			// Given the two independent queued-move collision images from R5.
 			// Source 0 needs restoration; source 1 is never restored.
-			oldRoot, _, operation, installation, snapshot := newMoveFixture(t, false, true)
+			oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, true)
 			collision := filepath.Join(filepath.Dir(snapshot.Files[collisionIndex].SourcePath),
 				fmt.Sprintf(".melotrove-restore-%s-%d.staging", operation.ID, collisionIndex))
 			if err := os.Mkdir(collision, 0o755); err != nil {
@@ -1031,7 +1082,16 @@ func TestInstallationWorkerOldSourceStagingCollisionPreservesUnknownData(t *test
 				workerRepository: &workerRepository{operation: operation, installation: installation},
 				root:             oldRoot,
 				afterCommit: func() {
-					if err := os.WriteFile(snapshot.Files[0].SourcePath, []byte("changed during cleanup"), 0o755); err != nil {
+					staging := filepath.Join(newRoot, ".staging", operation.ID.String())
+					record, err := jobs.LoadMoveRestoreRecordForTest(filepath.Join(staging, "old-source-restore-0.json"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					original, _ := jobs.MoveRestorePathsForTest(snapshot.Files[0].SourcePath, record.Token)
+					if err := os.Remove(original); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(snapshot.Files[0].SourcePath); err != nil {
 						t.Fatal(err)
 					}
 				},
@@ -1039,6 +1099,11 @@ func TestInstallationWorkerOldSourceStagingCollisionPreservesUnknownData(t *test
 
 			// When the production dispatcher runs the queued move and rollback.
 			err := dispatchMove(t, repository, oldRoot)
+			if err == nil || !strings.Contains(err.Error(), "move the file aside") {
+				t.Fatalf("expected actionable rollback conflict, got %v", err)
+			}
+			moveTargetsAsideForTest(t, snapshot.Files)
+			err = dispatchMove(t, repository, newRoot)
 
 			// Then neither a used nor an unused derived path grants ownership.
 			got, readErr := os.ReadFile(unknown)
@@ -1069,6 +1134,15 @@ func dispatchMove(t *testing.T, repository *moveWorkerRepository, root string) e
 	return err
 }
 
+func moveTargetsAsideForTest(t *testing.T, files []service.MoveFileIdentity) {
+	t.Helper()
+	for _, file := range files {
+		if err := os.Rename(file.TargetPath, file.TargetPath+".operator-retained"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestInstallationWorkerPreparesSourceWitnessesBeforeSwitch(t *testing.T) {
 	t.Parallel()
 	// Given a queued move whose root transaction observes the actual disk state.
@@ -1094,15 +1168,15 @@ func TestInstallationWorkerPreparesSourceWitnessesBeforeSwitch(t *testing.T) {
 					return err
 				}
 				var record struct {
-					Token    uuid.UUID       `json:"token"`
-					Source   json.RawMessage `json:"source"`
-					Identity json.RawMessage `json:"identity"`
-					Ready    bool            `json:"ready"`
+					Token  uuid.UUID       `json:"token"`
+					Source json.RawMessage `json:"source"`
+					Backup json.RawMessage `json:"backup"`
+					Ready  bool            `json:"ready"`
 				}
 				if err := json.Unmarshal(raw, &record); err != nil {
 					return err
 				}
-				if !record.Ready || len(record.Source) == 0 || len(record.Identity) == 0 {
+				if !record.Ready || len(record.Source) == 0 || len(record.Backup) == 0 {
 					t.Errorf("root switch reached without durable source-local restoration proof for %d: %s", index, raw)
 					return errors.New("source restoration proof is not ready")
 				}
@@ -1143,7 +1217,7 @@ func TestInstallationWorkerPreparesSourceWitnessesBeforeSwitch(t *testing.T) {
 	}
 }
 
-func TestInstallationWorkerFailsBeforeSwitchForUnprovenWitness(t *testing.T) {
+func TestInstallationWorkerPreservesUnleasedRecoveryDirectory(t *testing.T) {
 	t.Parallel()
 	for _, index := range []int{0, 1} {
 		for _, witnessKind := range []string{"original", "copy"} {
@@ -1159,16 +1233,16 @@ func TestInstallationWorkerFailsBeforeSwitchForUnprovenWitness(t *testing.T) {
 						t.Fatal(err)
 					}
 					original, backup := jobs.MoveRestorePathsForTest(file.SourcePath, record.Token)
+					dir := filepath.Dir(original)
+					if err := os.Rename(dir, dir+".retained"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
 					collision := original
 					if witnessKind == "copy" {
 						collision = backup
-						record.Identity, record.Ready = nil, false
-						if err := jobs.SaveMoveRestoreRecordForTest(journal, record); err != nil {
-							t.Fatal(err)
-						}
-					}
-					if err := os.Rename(collision, collision+".retained"); err != nil {
-						t.Fatal(err)
 					}
 					want, err := os.ReadFile(file.SourcePath)
 					if err != nil {
@@ -1196,15 +1270,13 @@ func TestInstallationWorkerFailsBeforeSwitchForUnprovenWitness(t *testing.T) {
 						afterCommit:      func() { switched = true },
 					}
 
-					// A pre-switch allocation without identity must resolve, not wait.
-					if err := dispatchMove(t, repository, oldRoot); err != nil {
-						t.Fatal(err)
+					// Neither the journaled directory name nor equal bytes proves
+					// that this directory was reserved by the worker.
+					if err := dispatchMove(t, repository, oldRoot); err == nil || !strings.Contains(err.Error(), "has no matching lease") {
+						t.Fatalf("expected lease conflict, got %v", err)
 					}
-					if err := dispatchMove(t, repository, oldRoot); err != nil {
-						t.Fatal(err)
-					}
-					if switched || operation.State != "failed" || repository.root != oldRoot {
-						t.Fatalf("unproven preparation did not terminate before switch: %t %s %s", switched, operation.State, repository.root)
+					if switched || repository.root != oldRoot {
+						t.Fatalf("unleased preparation switched roots: %t %s %s", switched, operation.State, repository.root)
 					}
 					for _, file := range snapshot.Files {
 						if digest, err := tools.SHA256File(file.SourcePath); err != nil || digest != file.SHA256 {
@@ -1212,21 +1284,20 @@ func TestInstallationWorkerFailsBeforeSwitchForUnprovenWitness(t *testing.T) {
 						}
 					}
 
-					// The persisted input of an explicit retry uses a fresh nonce;
-					// the same operation can complete without clearing operator data.
-					operation.State, operation.Stage = "queued", "queued"
-					operation.StartedAt, operation.FinishedAt, operation.SafeError = nil, nil, nil
-					if err := dispatchMove(t, repository, oldRoot); err != nil {
-						t.Fatal(err)
-					}
-					if operation.State != "succeeded" || repository.root != newRoot {
-						t.Fatalf("retry was blocked by abandoned unproven names: %s %s", operation.State, repository.root)
-					}
 					if got, err := os.ReadFile(unknown); err != nil || !bytes.Equal(got, want) {
 						t.Fatalf("operator contents changed: %q %v", got, err)
 					}
 					if after, err := os.Lstat(unknown); err != nil || !os.SameFile(before, after) {
 						t.Fatalf("operator inode changed: %v", err)
+					}
+					if err := os.Rename(dir, dir+".operator-retained"); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(dir+".retained", dir); err != nil {
+						t.Fatal(err)
+					}
+					if err := dispatchMove(t, repository, oldRoot); err != nil || repository.root != newRoot {
+						t.Fatalf("cleared lease conflict did not allow retry: %s %v", repository.root, err)
 					}
 				})
 			}
@@ -1411,7 +1482,7 @@ func TestInstallationWorkerResumesSourceCleanupAfterEachUnlink(t *testing.T) {
 
 func TestInstallationWorkerPreservesAliasOfPreparedRestoreWitness(t *testing.T) {
 	t.Parallel()
-	// Given an operator alias of a prepared copy after source publication.
+	// Given an operator alias of a prepared copy before source publication.
 	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, true)
 	operation.State, operation.Stage = "running", "rollback_pending"
 	staging := seedMovePublication(t, newRoot, operation.ID, snapshot, true)
@@ -1422,9 +1493,6 @@ func TestInstallationWorkerPreservesAliasOfPreparedRestoreWitness(t *testing.T) 
 	}
 	_, backup := jobs.MoveRestorePathsForTest(file.SourcePath, record.Token)
 	if err := os.Remove(file.SourcePath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(backup, file.SourcePath); err != nil {
 		t.Fatal(err)
 	}
 	alias := filepath.Join(filepath.Dir(file.SourcePath), "operator-alias")
@@ -1460,7 +1528,7 @@ func TestInstallationWorkerPreservesAliasOfPreparedRestoreWitness(t *testing.T) 
 	}
 }
 
-func TestInstallationWorkerFailsSafelyForAliasedPartialWitness(t *testing.T) {
+func TestInstallationWorkerResumesLeasedPartialWitnessWithoutOverwritingAlias(t *testing.T) {
 	t.Parallel()
 	// Given a pre-switch copy that became aliased before its interrupted write.
 	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, true)
@@ -1471,7 +1539,7 @@ func TestInstallationWorkerFailsSafelyForAliasedPartialWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record.Ready = false
+	record.Ready, record.Backup = false, nil
 	if err := jobs.SaveMoveRestoreRecordForTest(journal, record); err != nil {
 		t.Fatal(err)
 	}
@@ -1494,8 +1562,8 @@ func TestInstallationWorkerFailsSafelyForAliasedPartialWitness(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Then preparation fails terminally without affecting the active old root.
-	if operation.State != "failed" || repository.root != oldRoot {
+	// Then preparation completes without truncating the aliased partial file.
+	if operation.State != "succeeded" || repository.root != newRoot {
 		t.Fatalf("aliased preparation did not resolve: %s %s", operation.State, repository.root)
 	}
 	if got, err := os.ReadFile(alias); err != nil || string(got) != "operator partial-copy data" {
@@ -1505,8 +1573,8 @@ func TestInstallationWorkerFailsSafelyForAliasedPartialWitness(t *testing.T) {
 		t.Fatalf("operator alias replaced: %v", err)
 	}
 	for _, file := range snapshot.Files {
-		if digest, err := tools.SHA256File(file.SourcePath); err != nil || digest != file.SHA256 {
-			t.Fatalf("old root source changed: %s %v", digest, err)
+		if digest, err := tools.SHA256File(file.TargetPath); err != nil || digest != file.SHA256 {
+			t.Fatalf("new root target changed: %s %v", digest, err)
 		}
 	}
 }
@@ -1597,10 +1665,9 @@ func TestInstallationWorkerRejectsUnknownOldSourceRestoreEvidence(t *testing.T) 
 	}
 }
 
-func TestInstallationWorkerPreservesReusedWitnessInodeNumber(t *testing.T) {
+func TestInstallationWorkerPreservesStaleWitnessOnCleanup(t *testing.T) {
 	t.Parallel()
-	// Given an old cleanup record whose device/inode number now names another
-	// incarnation. Seed the reused numbers directly, without timing inode reuse.
+	// Given the same bytes at the expected witness path but a stale mtime.
 	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, false)
 	operation.State, operation.Stage = "running", "rolled_back"
 	staging := seedMovePublication(t, newRoot, operation.ID, snapshot, true)
@@ -1610,31 +1677,17 @@ func TestInstallationWorkerPreservesReusedWitnessInodeNumber(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, backup := jobs.MoveRestorePathsForTest(snapshot.Files[0].SourcePath, record.Token)
-	if err := os.Remove(backup); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(backup, []byte("operator replacement"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	identity, err := jobs.InspectMoveRestoreIdentityForTest(backup)
-	if err != nil {
-		t.Fatal(err)
-	}
-	identity.Created--
-	record.Identity = &identity
-	if err := jobs.SaveMoveRestoreRecordForTest(journal, record); err != nil {
-		t.Fatal(err)
-	}
+	want := replaceToolFileForTest(t, backup, -time.Hour)
 	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: oldRoot}
 
-	// When cleanup resumes after an unlink and a reused native inode number.
+	// When terminal cleanup resumes.
 	if err := dispatchMove(t, repository, oldRoot); err != nil {
 		t.Fatal(err)
 	}
 
-	// Then creation identity, not the stale number, prevents deleting operator data.
-	if got, err := os.ReadFile(backup); err != nil || string(got) != "operator replacement" {
-		t.Fatalf("reused inode was deleted: %q %v", got, err)
+	// The stale tuple prevents deleting the replacement.
+	if got, err := os.ReadFile(backup); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("replacement was deleted: %q %v", got, err)
 	}
 	if operation.State != "failed" || repository.root != oldRoot {
 		t.Fatalf("cleanup did not terminate: %s %s", operation.State, repository.root)
@@ -1644,7 +1697,7 @@ func TestInstallationWorkerPreservesReusedWitnessInodeNumber(t *testing.T) {
 func TestInstallationWorkerRestorationPreservesOperatorHardlinkAlias(t *testing.T) {
 	t.Parallel()
 	// Given an operator hardlink to a source that changes after the root switch.
-	oldRoot, _, operation, installation, snapshot := newMoveFixture(t, false, true)
+	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, false, true)
 	source := snapshot.Files[0].SourcePath
 	alias := filepath.Join(filepath.Dir(source), "operator-alias")
 	if err := os.Link(source, alias); err != nil {
@@ -1660,27 +1713,27 @@ func TestInstallationWorkerRestorationPreservesOperatorHardlinkAlias(t *testing.
 		},
 	}
 
-	// When rollback restores the managed pathname from the retained payload.
-	if err := dispatchMove(t, repository, oldRoot); err != nil {
-		t.Fatal(err)
+	// When the stale managed pathname blocks rollback.
+	if err := dispatchMove(t, repository, oldRoot); err == nil {
+		t.Fatal("expected blocked rollback, got success")
 	}
 
-	// Then its fresh allocation must not overwrite the operator's alias.
+	// Neither pathname may be overwritten.
 	if got, err := os.ReadFile(alias); err != nil || string(got) != "changed during cleanup" {
 		t.Fatalf("operator hardlink alias changed: %q, %v", got, err)
 	}
-	if digest, err := tools.SHA256File(source); err != nil || digest != snapshot.Files[0].SHA256 {
-		t.Fatalf("managed source was not restored: %s, %v", digest, err)
+	if got, err := os.ReadFile(source); err != nil || string(got) != "changed during cleanup" {
+		t.Fatalf("stale source changed: %q, %v", got, err)
 	}
-	if operation.State != "failed" || repository.root != oldRoot {
-		t.Fatalf("rollback state=%s root=%s", operation.State, repository.root)
+	if operation.Stage != "rollback_pending" || repository.root != newRoot {
+		t.Fatalf("rollback stage=%s root=%s", operation.Stage, repository.root)
 	}
 }
 
-func TestInstallationWorkerPreservesByteEqualUnknownConfirmedRestoreTemporary(t *testing.T) {
+func TestInstallationWorkerRestoresConfirmedBackupWithoutTouchingExternalTemporary(t *testing.T) {
 	t.Parallel()
 	// Given a confirmed backup and an independent, byte-equal restore temporary.
-	_, newRoot, operation, installation, snapshot := newMoveFixture(t, true, false)
+	oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, true, false)
 	operation.State, operation.Stage = "running", "rollback_pending"
 	staging := seedMovePublication(t, newRoot, operation.ID, snapshot, true)
 	target := snapshot.Files[0].TargetPath
@@ -1699,118 +1752,27 @@ func TestInstallationWorkerPreservesByteEqualUnknownConfirmedRestoreTemporary(t 
 	if err := os.WriteFile(temporary, original, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	backupInfo, err := os.Lstat(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := backupInfo.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(temporary, stale, stale); err != nil {
+		t.Fatal(err)
+	}
 	repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: newRoot}
 
-	// When the actual dispatcher reaches the existing confirmed-restore guard.
+	// Restoration links directly from private staging and does not use this name.
 	err = dispatchMove(t, repository, newRoot)
 
-	// Then R4 must still reject content equality as ownership.
-	if err == nil || operation.Stage != "rollback_pending" || repository.root != newRoot {
-		t.Fatalf("unknown confirmed temporary accepted: stage=%s root=%s error=%v", operation.Stage, repository.root, err)
+	if err != nil || operation.State != "failed" || repository.root != oldRoot {
+		t.Fatalf("confirmed backup was not restored: state=%s root=%s error=%v", operation.State, repository.root, err)
 	}
 	if got, err := os.ReadFile(temporary); err != nil || !bytes.Equal(got, original) {
 		t.Fatalf("unknown confirmed temporary changed: %q, %v", got, err)
 	}
-	if _, err := os.Lstat(staging); err != nil {
-		t.Fatalf("confirmed recovery staging lost: %v", err)
-	}
-}
-
-func TestInstallationWorkerRedeliveryCleansInterruptedRestoreTemporary(t *testing.T) {
-	t.Parallel()
-	for _, restoredCount := range []int{1, 2} {
-		t.Run(fmt.Sprintf("after_%d_confirmed_originals", restoredCount), func(t *testing.T) {
-			oldRoot, newRoot, operation, installation, snapshot := newMoveFixture(t, true, false)
-			secondConflict := snapshot.Files[1].TargetPath
-			if err := os.WriteFile(secondConflict, []byte("second confirmed original"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			snapshot.ConfirmedConflicts = append(snapshot.ConfirmedConflicts, secondConflict)
-			raw, err := json.Marshal(snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			operation.InputSnapshot = raw
-			operation.State, operation.Stage = "running", "rollback_pending"
-			staging := seedMovePublication(t, newRoot, operation.ID, snapshot, true)
-			backupDir := filepath.Join(staging, "target-backups")
-			if err := os.MkdirAll(backupDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			backups := make([]string, len(snapshot.Files))
-			for index, file := range snapshot.Files {
-				backups[index] = filepath.Join(backupDir, strconv.Itoa(index))
-				if err := os.Rename(file.TargetPath, backups[index]); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Link(filepath.Join(staging, "payload", file.RelativePath, file.Executable), file.TargetPath); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			// Simulate a process stop immediately after Link and before Rename
-			// during reverse-order restore. Production owns this name via staging.
-			index := len(snapshot.Files) - 1
-			target := snapshot.Files[index].TargetPath
-			if err := os.Remove(target); err != nil {
-				t.Fatal(err)
-			}
-			temporary := filepath.Join(filepath.Dir(target),
-				fmt.Sprintf(".melotrove-restore-%s-%d", operation.ID, index))
-			if err := os.Link(backups[index], temporary); err != nil {
-				t.Fatal(err)
-			}
-			temporaryInfo, err := os.Lstat(temporary)
-			if err != nil {
-				t.Fatal(err)
-			}
-			backupInfo, err := os.Lstat(backups[index])
-			if err != nil || !os.SameFile(temporaryInfo, backupInfo) {
-				t.Fatalf("interrupted restore temporary is not the backup inode: temporary=%v backup=%v error=%v", temporaryInfo, backupInfo, err)
-			}
-			unrelatedTemporary := filepath.Join(filepath.Dir(target), ".melotrove-restore-unrelated")
-			if err := os.WriteFile(unrelatedTemporary, []byte("leave this file alone"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			for n := 1; n < restoredCount; n++ {
-				index = len(snapshot.Files) - 1 - n
-				target = snapshot.Files[index].TargetPath
-				if err := os.Remove(target); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Link(backups[index], target); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			repository := &moveWorkerRepository{workerRepository: &workerRepository{operation: operation, installation: installation}, root: newRoot}
-			operations := service.NewOperations(repository)
-			platform := tools.Platform{GOOS: "linux", GOARCH: "amd64"}
-			runtimeSettings := moveWorkerSettings{root: newRoot}
-			dispatcher := jobs.NewInstallationWorker(repository, operations, nil, runtimeSettings, platform, nil)
-			dispatcher.SetMoveWorker(jobs.NewMoveWorker(repository, operations, runtimeSettings, platform, tools.NewLifecycle(moveCommandRunner{})))
-			if err := dispatcher.Work(context.Background(), workerJob(operation.ID)); err != nil {
-				t.Fatal(err)
-			}
-			if operation.State != "failed" || repository.root != oldRoot {
-				t.Fatalf("rollback state=%s root=%s", operation.State, repository.root)
-			}
-			for index, want := range []string{"old unknown target", "second confirmed original"} {
-				got, err := os.ReadFile(snapshot.Files[index].TargetPath)
-				if err != nil || string(got) != want {
-					t.Errorf("confirmed original %d: %q, %v", index, got, err)
-				}
-			}
-			if _, err := os.Lstat(staging); !os.IsNotExist(err) {
-				t.Fatalf("operation staging remains after terminal rollback: %v", err)
-			}
-			if _, err := os.Lstat(temporary); !os.IsNotExist(err) {
-				t.Errorf("owned restore temporary survived terminal rollback: %s: %v", temporary, err)
-			}
-			if content, err := os.ReadFile(unrelatedTemporary); err != nil || string(content) != "leave this file alone" {
-				t.Errorf("unrelated similarly prefixed file was changed: %q, %v", content, err)
-			}
-		})
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("confirmed target was not restored: %q, %v", got, err)
 	}
 }
 
@@ -1849,7 +1811,7 @@ func TestInstallationWorkerRollbackDoesNotAdoptByteIdenticalUnknownConflictTarge
 	dispatcher.SetMoveWorker(jobs.NewMoveWorker(repository, service.NewOperations(repository), runtimeSettings, platform, tools.NewLifecycle(moveCommandRunner{})))
 
 	err = dispatcher.Work(context.Background(), workerJob(operation.ID))
-	if err == nil || !strings.Contains(err.Error(), "unknown target blocks restoration") {
+	if err == nil || !strings.Contains(err.Error(), "move the file aside") {
 		t.Fatalf("byte-identical unknown target was adopted: %v", err)
 	}
 	if operation.State != "running" || repository.root != newRoot {
@@ -1866,7 +1828,10 @@ func seedMovePublication(t *testing.T, root string, operationID uuid.UUID, snaps
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := make([]jobsMovePublicationFile, len(snapshot.Files))
+	publication, err := jobs.NewMovePublicationForTest(staging, operationID, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for index, file := range snapshot.Files {
 		if err := os.MkdirAll(filepath.Dir(file.TargetPath), 0o755); err != nil {
 			t.Fatal(err)
@@ -1882,29 +1847,23 @@ func seedMovePublication(t *testing.T, root string, operationID uuid.UUID, snaps
 		if err := os.WriteFile(payload, data, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		files[index] = jobsMovePublicationFile{Target: filepath.Clean(file.TargetPath), SHA256: file.SHA256, Owned: owned}
+		if owned {
+			info, err := os.Lstat(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stamp := jobs.ObserveToolFileForTest(info)
+			publication.Files[index].Payload = &stamp
+			publication.Files[index].Linked = true
+		}
 	}
-	raw, err := json.Marshal(struct {
-		OperationID uuid.UUID                 `json:"operation_id"`
-		NewRoot     string                    `json:"new_root"`
-		Files       []jobsMovePublicationFile `json:"files"`
-	}{OperationID: operationID, NewRoot: root, Files: files})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(staging, "publication.json"), raw, 0o600); err != nil {
+	if err := jobs.SaveMovePublicationForTest(staging, publication); err != nil {
 		t.Fatal(err)
 	}
 	if err := jobs.RecordMoveSourcesForTest(snapshot, staging); err != nil {
 		t.Fatal(err)
 	}
 	return staging
-}
-
-type jobsMovePublicationFile struct {
-	Target string `json:"target"`
-	SHA256 string `json:"sha256"`
-	Owned  bool   `json:"owned"`
 }
 
 func TestInstallationWorkerRedeliveryCleansSucceededMoveStaging(t *testing.T) {
@@ -2010,12 +1969,17 @@ func newMoveFixture(t *testing.T, confirmed, removeOld bool) (string, string, *p
 		if err != nil {
 			t.Fatal(err)
 		}
+		info, err := os.Lstat(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mtime := info.ModTime().UnixNano()
 		files = append(files, service.MoveFileIdentity{
 			InstallationID: installation.ID, PackageKind: tools.PackageFFmpeg, ReleaseIdentity: "8.0",
 			Version:      installation.Version,
 			RelativePath: installation.RelativePath, Executable: name,
 			SourcePath: source, TargetPath: filepath.Join(newRoot, installation.RelativePath, name),
-			Size: int64(len(content)), SHA256: digest,
+			Size: int64(len(content)), MTime: &mtime, SHA256: digest,
 		})
 	}
 	if err := os.WriteFile(filepath.Join(sourceDir, "operator-note.txt"), []byte("old note"), 0o644); err != nil {

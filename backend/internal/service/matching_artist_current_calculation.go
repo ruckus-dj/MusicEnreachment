@@ -1,0 +1,69 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+)
+
+// CalculateCurrentArtistResult scores the detached current artist input with
+// the incoming two-pass selector. It supplies no cache or acquisition receipts
+// as search evidence and returns no legacy publication fences.
+func CalculateCurrentArtistResult(ctx context.Context, input persistence.CurrentArtistCalculationInput) (persistence.CurrentArtistCalculationResult, error) {
+	var result persistence.CurrentArtistCalculationResult
+	if input.GroupID == uuid.Nil {
+		return result, fmt.Errorf("current artist calculation requires a group")
+	}
+	captures, shortlist, projection := input.ScoringCaptures, input.Witness.ReleaseIDs, input.Projection
+	layout, err := calculateIncomingMatchingLayoutStage(ctx, captures, shortlist, projection.Releases, input.PairThreshold,
+		func() ([]MatchingInput, error) {
+			return BuildLayoutMatchingInputs(captures, projection, nil, nil)
+		})
+	if err != nil {
+		return result, err
+	}
+	// Scoring copies retain the representative's observed raw tags for review,
+	// but avoid treating equivalent location observations as conflicting tags.
+	view, err := incomingFilesFromCaptures(captures)
+	if err != nil {
+		return result, err
+	}
+	members := make([]persistence.IncomingMatchMemberFence, 0, len(view.Files))
+	memberIDs := make([]uuid.UUID, 0, len(view.Files))
+	for _, file := range view.Files {
+		members = append(members, persistence.IncomingMatchMemberFence{FileMemberID: file.VariantID})
+		memberIDs = append(memberIDs, file.VariantID)
+	}
+	core := matchingLayoutReviewCore(projection.Releases, nil, layout)
+	decision := MatchingEvaluationDecision{
+		Version: matchingDecisionVersion, GroupID: input.GroupID, PolicyVersion: MatchingPolicyVersion,
+		Outcome: core.Outcome, Assignments: []MatchingDecisionAssignment{},
+	}
+	if layout.ProviderReleaseID != nil {
+		decision.SelectedRelease = &MatchingDecisionSelectedRelease{
+			ProviderReleaseID: *layout.ProviderReleaseID, ProviderReleaseKey: layout.Decision.ReleaseID,
+		}
+		decision.Assignments = matchingLayoutReviewAssignments(projection.Releases, layout)
+		if len(decision.Assignments) != len(layout.Assignments) {
+			return result, fmt.Errorf("current artist calculation omitted selected assignments")
+		}
+		decision.SplitLeftovers = layout.SplitLeftovers
+	}
+	evidence, err := json.Marshal(map[string]any{
+		"schema_version": 1, "group_decision": core.Decision, "decision_reason": core.Reason,
+		"selected_release_key": layout.Decision.ReleaseID, "evaluation_decision": decision,
+		"review_proposal": makeMatchingReviewProposal(MatchingEvaluationSnapshot{
+			Grouping: IncomingGroupingSnapshot{Files: view.Files}, Provider: projection,
+		}, IncomingGroup{ID: input.GroupID}, members, shortlist, layout.Decision.ReleaseID),
+	})
+	if err != nil {
+		return result, fmt.Errorf("encode current artist result evidence: %w", err)
+	}
+	return persistence.CurrentArtistCalculationResult{
+		GroupID: input.GroupID, ReleaseIDs: slices.Clone(shortlist), MemberIDs: memberIDs, Evidence: evidence,
+	}, nil
+}

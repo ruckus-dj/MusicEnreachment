@@ -5,14 +5,18 @@ package persistence_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
 
@@ -29,6 +33,24 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
 	)
+	retain := func(step persistence.SourceStepName, rerun bool) {
+		t.Helper()
+		stepName := string(step)
+		input := persistence.SourceAnalysisOperationSnapshot{
+			Mode: persistence.SourceAnalysisModeSingleStep, WorkIDs: []uuid.UUID{work.ID},
+			TargetWorkID: &work.ID, TargetStep: &stepName, RerunTarget: &rerun,
+		}
+		raw, err := persistence.ProjectSourceAnalysisStepSnapshot(input, work.ID, step)
+		if err != nil {
+			t.Fatalf("project retained %s intent: %v", step, err)
+		}
+		if _, err := database.NewRaw(`UPDATE source_analysis_step SET input_snapshot=?::jsonb WHERE work_id=? AND step=?`,
+			string(raw), work.ID, step).Exec(ctx); err != nil {
+			t.Fatalf("retain %s intent: %v", step, err)
+		}
+	}
+	retain(persistence.SourceStepProbe, false)
+	retain(persistence.SourceStepFingerprint, true)
 
 	digest, _ := hex.DecodeString("7a00000000000000000000000000000000000000000000000000000000000000")
 	originalOperation := uuid.New()
@@ -49,7 +71,16 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if _, err := database.NewRaw(`UPDATE source_location SET probe_status='not_analyzed' WHERE id=?`, location.ID).Exec(ctx); err != nil {
 		t.Fatalf("reset probe status before cache reuse: %v", err)
 	}
-	probeVersion := "ffprobe 8.0"
+	platform := settings.Platform{GOOS: "darwin", GOARCH: "arm64"}
+	originalInstallation := insertAnalysisInstallation(t, ctx, database, "pending-cache-original")
+	replacement := insertAnalysisInstallation(t, ctx, database, "pending-cache-replacement")
+	if _, err := database.NewRaw(`UPDATE tool_installation SET version=?, executable_verification_output=?::jsonb WHERE id=?`,
+		canonicalVerifiedFixtureVersion(t, tools.PackageFFmpeg, "8.0"),
+		string(verifiedExecutableVersionMetadata(t, tools.PackageFFmpeg, platform.GOOS, "8.0")), replacement).Exec(ctx); err != nil {
+		t.Fatalf("record the replacement's verified version: %v", err)
+	}
+	setActiveAnalysisFFmpeg(t, ctx, database, originalInstallation)
+	probeVersion := "ffprobe version 7.1.2"
 	analysisPolicy, audioStreams := persistence.SourceAnalysisPolicyVersion, 1
 	probeVariant := &persistence.SourceMediaVariant{
 		ID: shaVariantID, AnalysisPolicyVersion: &analysisPolicy, FFProbeVersion: &probeVersion,
@@ -64,6 +95,40 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if _, err := database.NewRaw(`INSERT INTO media_probe_cache(source_sha256,ffprobe_version,analysis_policy_version,result_id) VALUES(?,?,?,?)`, digest, probeVersion, analysisPolicy, probeVariantID).Exec(ctx); err != nil {
 		t.Fatalf("register promoted canonical probe cache result: %v", err)
 	}
+	lookedUp, hit, err := repository.LookupSourceProbe(ctx, [sha256.Size]byte(digest), probeVersion, analysisPolicy)
+	if err != nil || !hit || lookedUp == nil || lookedUp.ID != probeVariantID {
+		t.Fatalf("lookup active probe cache = %+v, %t, %v; want %s", lookedUp, hit, err, probeVariantID)
+	}
+	// Commit a new active installation after the cache lookup and while the
+	// reuse transaction is waiting on the same package lock as activation.
+	err = runQueryRace(t, ctx, database,
+		"SELECT pg_advisory_xact_lock(1297371734, 101)", "pg_advisory_xact_lock_shared(1297371734, 101)",
+		func(ctx context.Context, tx bun.Tx) error {
+			_, err := tx.NewRaw(`UPDATE app_setting SET setting_value=? WHERE setting_name=?`,
+				replacement.String(), settings.ActiveFFmpegInstallationKey).Exec(ctx)
+			return err
+		},
+		func(ctx context.Context) error {
+			reused, err := repository.ReusePendingSourceAnalysisCache(
+				ctx, root.ID, work.ID, persistence.SourceStepProbe, lookedUp.ID, probeVersion, platform,
+			)
+			if reused {
+				t.Error("selected an obsolete probe cache result after activation changed")
+			}
+			return err
+		})
+	if !errors.Is(err, persistence.ErrPendingSourceProbeVersionChanged) {
+		t.Fatalf("reuse after changing active installation = %v, want pending cache version mismatch", err)
+	}
+	var cleanPending bool
+	if err := database.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM source_analysis_step s JOIN source_location l ON l.id=?
+		WHERE s.work_id=? AND s.step='probe' AND s.state='pending' AND s.safe_error IS NULL
+		AND s.success_probe_variant_id IS NULL AND l.probe_status='not_analyzed'
+	)`, location.ID, work.ID).Scan(ctx, &cleanPending); err != nil || !cleanPending {
+		t.Fatalf("probe left pending without obsolete artifacts = %t, %v", cleanPending, err)
+	}
+	setActiveAnalysisFFmpeg(t, ctx, database, originalInstallation)
 	move := &persistence.Operation{
 		ID: uuid.New(), Kind: "move_tools_root", State: "queued", Stage: "queued",
 		InputSnapshot: mustFixtureJSON(t, struct {
@@ -80,8 +145,15 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if err := database.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &jobsBefore); err != nil {
 		t.Fatalf("count baseline River jobs before cache reuse: %v", err)
 	}
+	if reused, err := repository.ReusePendingSourceAnalysisCache(
+		ctx, root.ID, work.ID, persistence.SourceStepProbe, probeVariantID, "ffprobe 7.0", platform,
+	); !errors.Is(err, persistence.ErrPendingSourceProbeVersionChanged) || reused {
+		t.Fatalf("reuse retained probe under an incompatible banner = %t, %v; want pending version mismatch", reused, err)
+	}
 	for i := 0; i < 2; i++ {
-		reused, err := repository.ReusePendingSourceAnalysisCache(ctx, root.ID, work.ID, persistence.SourceStepProbe, probeVariantID, "ffprobe 8.0")
+		reused, err := repository.ReusePendingSourceAnalysisCache(
+			ctx, root.ID, work.ID, persistence.SourceStepProbe, probeVariantID, probeVersion, platform,
+		)
 		if err != nil {
 			t.Fatalf("reuse cached probe (attempt %d): %v", i, err)
 		}
@@ -125,17 +197,47 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if fpState != "pending" {
 		t.Fatalf("fingerprint state = %q; want pending", fpState)
 	}
-	if reused, err := repository.ReusePendingSourceAnalysisCache(ctx, root.ID, work.ID, persistence.SourceStepFingerprint, uuid.New(), "1.5.1"); err != nil || reused {
+	fingerprintID := uuid.New()
+	if _, err := database.NewRaw(`INSERT INTO media_fingerprint_result
+		(id, fpcalc_version, version_banner, algorithm_namespace, algorithm_id, fingerprint,
+		 reported_duration, calculated_at, applied_operation_id, parser_contract_version, source_sha256, winning_result_id)
+		VALUES (?, '1.4.0', 'fpcalc version 1.4.0', 'chromaprint', 1, 'cached-fingerprint', 1, ?, ?, 1, ?, ?)`,
+		fingerprintID, inspected, originalOperation, digest, fingerprintID).Exec(ctx); err != nil {
+		t.Fatalf("insert canonical fingerprint cache: %v", err)
+	}
+	if reused, err := repository.ReusePendingSourceAnalysisCache(
+		ctx, root.ID, work.ID, persistence.SourceStepFingerprint, fingerprintID, "", settings.Platform{},
+	); err != nil || reused {
+		t.Fatalf("reuse valid fingerprint for explicit rerun = %t, %v; want false without error", reused, err)
+	}
+	retain(persistence.SourceStepFingerprint, false)
+	if reused, err := repository.ReusePendingSourceAnalysisCache(
+		ctx, root.ID, work.ID, persistence.SourceStepFingerprint, uuid.New(), "", settings.Platform{},
+	); err != nil || reused {
 		t.Fatalf("reuse missing fingerprint cache = %t, %v; want false without error", reused, err)
 	}
 	if _, err := database.NewRaw(`UPDATE source_location SET size_bytes=size_bytes+1 WHERE id=?`, location.ID).Exec(ctx); err != nil {
 		t.Fatalf("change current location stat: %v", err)
 	}
-	if reused, err := repository.ReusePendingSourceAnalysisCache(ctx, root.ID, work.ID, persistence.SourceStepFingerprint, uuid.New(), "1.5.1"); err != nil || reused {
+	if reused, err := repository.ReusePendingSourceAnalysisCache(
+		ctx, root.ID, work.ID, persistence.SourceStepFingerprint, fingerprintID, "", settings.Platform{},
+	); err != nil || reused {
 		t.Fatalf("reuse after current stat changed = %t, %v; want false without error", reused, err)
 	}
 	if _, err := database.NewRaw(`UPDATE source_location SET size_bytes=? WHERE id=?`, location.SizeBytes, location.ID).Exec(ctx); err != nil {
 		t.Fatalf("restore current location stat: %v", err)
+	}
+	if reused, err := repository.ReusePendingSourceAnalysisCache(
+		ctx, root.ID, work.ID, persistence.SourceStepFingerprint, fingerprintID, "", settings.Platform{},
+	); err != nil || !reused {
+		t.Fatalf("reuse valid retained fingerprint with no fpcalc version argument = %t, %v; want true", reused, err)
+	}
+	if err := database.NewRaw(`SELECT state,success_fingerprint_result_id,success_reuse_origin
+		FROM source_analysis_step WHERE work_id=? AND step='fingerprint'`, work.ID).Scan(ctx, &fpState, &selected, &origin); err != nil {
+		t.Fatalf("read selected fingerprint: %v", err)
+	}
+	if fpState != "succeeded" || selected != fingerprintID || origin != "sha256" {
+		t.Fatalf("fingerprint selection = state %q, id %s, origin %q", fpState, selected, origin)
 	}
 	var canonicalID uuid.UUID
 	if err := database.NewRaw(`SELECT media_variant_id FROM source_location WHERE id=?`, location.ID).Scan(ctx, &canonicalID); err != nil || canonicalID != shaVariantID {
@@ -159,7 +261,9 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if _, err := database.NewRaw(`UPDATE source_analysis_step SET state='failed',safe_error='prior failure' WHERE work_id=? AND step='probe'`, work.ID).Exec(ctx); err != nil {
 		t.Fatalf("mark probe failed: %v", err)
 	}
-	if reused, err := repository.ReusePendingSourceAnalysisCache(ctx, root.ID, work.ID, persistence.SourceStepProbe, probeVariantID, "ffprobe 8.0"); err != nil || reused {
+	if reused, err := repository.ReusePendingSourceAnalysisCache(
+		ctx, root.ID, work.ID, persistence.SourceStepProbe, probeVariantID, probeVersion, platform,
+	); err != nil || reused {
 		t.Fatalf("reuse failed probe = %t, %v; want false without error", reused, err)
 	}
 	if _, err := database.NewRaw(`DELETE FROM operation WHERE id=?`, move.ID).Exec(ctx); err != nil {

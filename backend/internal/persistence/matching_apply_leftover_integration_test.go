@@ -20,7 +20,6 @@ import (
 type leftoverTestMember struct {
 	id        uuid.UUID
 	workID    uuid.UUID
-	sourceSHA string
 	locations []IncomingGroupingMemberLocation
 }
 
@@ -34,27 +33,13 @@ type leftoverTestFixture struct {
 	initialLocations []IncomingGroupingMemberLocation
 }
 
-type leftoverTestTargetCapture struct {
-	SchemaVersion int                        `json:"schema_version"`
-	GroupID       uuid.UUID                  `json:"group_id"`
-	Members       []leftoverTestTargetMember `json:"members"`
-}
-
-type leftoverTestTargetMember struct {
-	VariantID    uuid.UUID                        `json:"variant_id"`
-	Ready        bool                             `json:"ready"`
-	SourceSHA256 string                           `json:"source_sha256"`
-	Locations    []IncomingGroupingMemberLocation `json:"locations"`
-}
-
 // seedLeftoverTestGroup writes one captured group exactly as the grouping
-// projection would persist it. The immutable target capture always marks both
-// members ready; omittedReady/omittedPresent optionally make the live database
-// membership stale behind that capture.
+// projection would persist it. The current decision omits the second member;
+// omittedReady and omittedPresent can make that live membership stale.
 func seedLeftoverTestGroup(t *testing.T, ctx context.Context, db *bun.DB, omittedReady, omittedPresent bool) leftoverTestFixture {
 	t.Helper()
 	mtime := time.Date(2026, time.November, 29, 10, 30, 0, 123456000, time.UTC)
-	kept := leftoverTestMember{id: uuid.New(), workID: uuid.New(), sourceSHA: strings.Repeat("a", 64)}
+	kept := leftoverTestMember{id: uuid.New(), workID: uuid.New()}
 	kept.locations = []IncomingGroupingMemberLocation{
 		{
 			VariantID: kept.id, RootID: uuid.New(), WorkID: kept.workID, LocationID: uuid.New(),
@@ -67,7 +52,7 @@ func seedLeftoverTestGroup(t *testing.T, ctx context.Context, db *bun.DB, omitte
 			SizeBytes: 102, Mtime: mtime.Add(time.Minute),
 		},
 	}
-	omitted := leftoverTestMember{id: uuid.New(), workID: uuid.New(), sourceSHA: strings.Repeat("b", 64)}
+	omitted := leftoverTestMember{id: uuid.New(), workID: uuid.New()}
 	omitted.locations = []IncomingGroupingMemberLocation{
 		{
 			VariantID: omitted.id, RootID: uuid.New(), WorkID: omitted.workID, LocationID: uuid.New(),
@@ -119,34 +104,6 @@ func seedLeftoverTestGroup(t *testing.T, ctx context.Context, db *bun.DB, omitte
 		t.Fatalf("seed captured leftover group: %v", err)
 	}
 	return fixture
-}
-
-func (fixture leftoverTestFixture) snapshot(t *testing.T) MatchingApplyInputSnapshotV2 {
-	t.Helper()
-	target := leftoverTestTargetCapture{
-		SchemaVersion: 2,
-		GroupID:       fixture.groupID,
-		Members: []leftoverTestTargetMember{
-			{VariantID: fixture.kept.id, Ready: true, SourceSHA256: fixture.kept.sourceSHA, Locations: fixture.kept.locations},
-			{VariantID: fixture.omitted.id, Ready: true, SourceSHA256: fixture.omitted.sourceSHA, Locations: fixture.omitted.locations},
-		},
-	}
-	raw, err := json.Marshal(target)
-	if err != nil {
-		t.Fatalf("encode captured matching target: %v", err)
-	}
-	return MatchingApplyInputSnapshotV2{
-		Authority: MatchingApplySnapshotAuthorityV2{
-			GroupID:             fixture.groupID,
-			TargetCaptureDigest: fixture.seed,
-		},
-		TargetCapture: raw,
-		Omitted: []MatchingApplySnapshotOmittedMember{{
-			FileMemberID: fixture.omitted.id,
-			WorkID:       fixture.omitted.workID,
-			SourceSHA256: fixture.omitted.sourceSHA,
-		}},
-	}
 }
 
 func readLeftoverTestGroups(t *testing.T, ctx context.Context, db *bun.DB) map[uuid.UUID]IncomingGroupingGroup {
@@ -219,12 +176,12 @@ func assertLeftoverTestNoAuthority(t *testing.T, ctx context.Context, db *bun.DB
 	}
 }
 
-// TestPersistFrozenMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL
+// TestPersistMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL
 // exercises the persistence boundary directly: the omitted ready member is
 // detached from the captured group, all of its location fences and work
 // identities move to a new manual review group, the kept member is untouched,
 // and the grouping projection is marked stale.
-func TestPersistFrozenMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t *testing.T) {
+func TestPersistMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
@@ -236,7 +193,7 @@ func TestPersistFrozenMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t
 	}
 
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return persistFrozenMatchingLeftoverGroup(ctx, tx, fixture.snapshot(t))
+		return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []uuid.UUID{fixture.omitted.id}, fixture.omitted.locations)
 	}); err != nil {
 		t.Fatalf("persist frozen matching leftover group: %v", err)
 	}
@@ -319,11 +276,11 @@ func TestPersistFrozenMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t
 	}
 }
 
-// TestPersistFrozenMatchingLeftoverGroupRejectsStaleMembershipPostgreSQL
+// TestPersistMatchingLeftoverGroupRejectsStaleMembershipPostgreSQL
 // proves a changed live membership fails with ErrIncomingMatchConflict and
 // leaves the captured group, its fences, and the grouping epoch byte-for-byte
 // unchanged.
-func TestPersistFrozenMatchingLeftoverGroupRejectsStaleMembershipPostgreSQL(t *testing.T) {
+func TestPersistMatchingLeftoverGroupRejectsStaleMembershipPostgreSQL(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name           string
@@ -343,7 +300,7 @@ func TestPersistFrozenMatchingLeftoverGroupRejectsStaleMembershipPostgreSQL(t *t
 			}
 
 			err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				return persistFrozenMatchingLeftoverGroup(ctx, tx, fixture.snapshot(t))
+				return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []uuid.UUID{fixture.omitted.id}, fixture.omitted.locations)
 			})
 			if !errors.Is(err, ErrIncomingMatchConflict) {
 				t.Fatalf("stale leftover error = %v; want ErrIncomingMatchConflict", err)
@@ -368,11 +325,11 @@ func TestPersistFrozenMatchingLeftoverGroupRejectsStaleMembershipPostgreSQL(t *t
 	}
 }
 
-// TestPersistFrozenMatchingLeftoverGroupRollsBackPartialDetachPostgreSQL forces
+// TestPersistMatchingLeftoverGroupRollsBackPartialDetachPostgreSQL forces
 // a failure after the omitted member was already deleted and the review group
 // was inserted. The surrounding transaction must restore the original
 // membership and fences and leave no review group or authority behind.
-func TestPersistFrozenMatchingLeftoverGroupRollsBackPartialDetachPostgreSQL(t *testing.T) {
+func TestPersistMatchingLeftoverGroupRollsBackPartialDetachPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
@@ -400,7 +357,7 @@ $function$`); err != nil {
 	}
 
 	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return persistFrozenMatchingLeftoverGroup(ctx, tx, fixture.snapshot(t))
+		return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []uuid.UUID{fixture.omitted.id}, fixture.omitted.locations)
 	})
 	if err == nil || !strings.Contains(err.Error(), "persist review authority") {
 		t.Fatalf("review authority failure = %v; want a persisted-authority error", err)

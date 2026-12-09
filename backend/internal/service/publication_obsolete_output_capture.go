@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,8 +19,14 @@ import (
 )
 
 // captureObsoletePublicationOutput freezes cleanup authority only when the
-// existing output still exactly matches its current publication witness.
-func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputDirectory, outputRoot string, previous persistence.TrackPublication, namespaceClaimID uuid.UUID) (_ *persistence.ObsoletePublicationOutputCleanupAdmission, resultErr error) {
+// existing output still matches its registered path, mtime and size.
+func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputDirectory, outputRoot string, previous persistence.TrackPublication, namespaceClaimID uuid.UUID) (*persistence.ObsoletePublicationOutputCleanupAdmission, error) {
+	return captureObsoletePublicationOutputAtParent(ctx, root, outputRoot, previous, namespaceClaimID, nil)
+}
+
+// expectedParent, when supplied, is a live handle held by the caller. It
+// ensures the path still traverses that same directory during this operation.
+func captureObsoletePublicationOutputAtParent(ctx context.Context, root sourcefs.OutputDirectory, outputRoot string, previous persistence.TrackPublication, namespaceClaimID uuid.UUID, expectedParent sourcefs.OutputDirectory) (_ *persistence.ObsoletePublicationOutputCleanupAdmission, resultErr error) {
 	if ctx == nil || root == nil || namespaceClaimID == uuid.Nil || previous.Epoch == uuid.Nil || previous.PositionID == uuid.Nil || previous.Generation == uuid.Nil {
 		return nil, errors.New("obsolete publication output identity is incomplete")
 	}
@@ -40,7 +44,7 @@ func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputD
 	if err := decoder.Decode(&trailing); err != io.EOF {
 		return nil, errors.New("decode current publication ownership: trailing JSON")
 	}
-	if ownership.Version != persistence.PublicationCurrentOwnershipVersion || ownership.Identity.SizeBytes == nil || *ownership.Identity.SizeBytes < 0 || ownership.Identity.MTime == nil || !validReplacementDigest(ownership.Identity.SHA256) {
+	if ownership.Version != persistence.PublicationCurrentOwnershipVersion || ownership.Identity.SizeBytes == nil || *ownership.Identity.SizeBytes < 0 || ownership.Identity.MTime == nil {
 		return nil, errors.New("current publication ownership is incomplete")
 	}
 	relative := filepath.FromSlash(previous.RelativePath)
@@ -56,11 +60,6 @@ func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputD
 	if err := root.Verify(ctx); err != nil {
 		return nil, fmt.Errorf("verify output root: %w", err)
 	}
-	rootID, err := root.Identity(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("identify output root: %w", err)
-	}
-	rootIdentity := persistence.PublicationDirectoryIdentity{Platform: rootID.Platform, Volume: rootID.Volume, FileID: rootID.FileID}
 	parent := root
 	opened := make([]sourcefs.OutputDirectory, 0)
 	type childIdentity struct {
@@ -98,9 +97,15 @@ func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputD
 			return nil, errors.New("output filesystem does not support safe traversal")
 		}
 	}
-	parentID, err := parent.Identity(ctx)
-	if err != nil {
-		return nil, err
+	if expectedParent != nil {
+		actualID, err := parent.Identity(ctx)
+		if err != nil {
+			return nil, err
+		}
+		expectedID, err := expectedParent.Identity(ctx)
+		if err != nil || actualID != expectedID {
+			return nil, errors.Join(err, errors.New("obsolete output parent changed"))
+		}
 	}
 	verifyChain := func() error {
 		if err := root.Verify(ctx); err != nil {
@@ -122,7 +127,8 @@ func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputD
 	if !ok {
 		return nil, errors.New("output filesystem does not support safe file access")
 	}
-	file, err := mutation.OpenExistingRegular(ctx, components[len(components)-1])
+	leaf := components[len(components)-1]
+	file, err := mutation.OpenExistingRegular(ctx, leaf)
 	if err != nil {
 		return nil, fmt.Errorf("open existing obsolete output: %w", err)
 	}
@@ -134,19 +140,19 @@ func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputD
 	if !before.Mode().IsRegular() || before.Size() != *ownership.Identity.SizeBytes || before.ModTime().UnixMicro() != *ownership.Identity.MTime {
 		return nil, errors.New("obsolete output does not match current publication metadata")
 	}
-	hash := sha256.New()
-	if err := file.Borrow(ctx, func(native *os.File) error { _, err := io.Copy(hash, native); return err }); err != nil {
-		return nil, fmt.Errorf("hash obsolete output: %w", err)
+	// Reopen the leaf by name so an open descriptor alone cannot vouch for
+	// a path that was replaced during this observation.
+	current, err := mutation.OpenExistingRegular(ctx, leaf)
+	if err != nil {
+		return nil, fmt.Errorf("reopen existing obsolete output: %w", err)
 	}
-	if hex.EncodeToString(hash.Sum(nil)) != ownership.Identity.SHA256 {
-		return nil, errors.New("obsolete output does not match current publication hash")
-	}
-	after, err := file.Stat(ctx)
+	defer func() { resultErr = errors.Join(resultErr, current.Close()) }()
+	after, err := current.Stat(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(before, after) || before.Size() != after.Size() || before.ModTime().UnixMicro() != after.ModTime().UnixMicro() {
-		return nil, errors.New("obsolete output changed while hashing")
+	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return nil, errors.New("obsolete output changed during observation")
 	}
 	if err := verifyChain(); err != nil {
 		return nil, err
@@ -154,9 +160,7 @@ func captureObsoletePublicationOutput(ctx context.Context, root sourcefs.OutputD
 	return &persistence.ObsoletePublicationOutputCleanupAdmission{
 		Epoch: previous.Epoch, PositionID: previous.PositionID, Generation: previous.Generation,
 		RelativePath: previous.RelativePath, NativePath: nativePath, NamespaceClaimID: namespaceClaimID,
-		OutputRootIdentity: rootIdentity,
-		ParentIdentity:     persistence.PublicationDirectoryIdentity{Platform: parentID.Platform, Volume: parentID.Volume, FileID: parentID.FileID},
-		FileSize:           after.Size(), ModifiedAt: time.UnixMicro(after.ModTime().UnixMicro()).UTC(), SHA256: hash.Sum(nil),
+		FileSize: after.Size(), ModifiedAt: time.UnixMicro(after.ModTime().UnixMicro()).UTC(),
 	}, nil
 }
 
@@ -189,7 +193,7 @@ func captureSourceRepublishObsoleteOutput(
 		return nil, nil, errors.New("decode current publication ownership: trailing JSON")
 	}
 	if ownership.Version != persistence.PublicationCurrentOwnershipVersion || ownership.Identity.SizeBytes == nil || *ownership.Identity.SizeBytes < 0 ||
-		ownership.Identity.MTime == nil || !validReplacementDigest(ownership.Identity.SHA256) {
+		ownership.Identity.MTime == nil {
 		return nil, nil, errors.New("current publication ownership is incomplete")
 	}
 	relative := filepath.FromSlash(previous.RelativePath)
@@ -205,11 +209,6 @@ func captureSourceRepublishObsoleteOutput(
 	if err := root.Verify(ctx); err != nil {
 		return nil, nil, fmt.Errorf("verify output root: %w", err)
 	}
-	rootID, err := root.Identity(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("identify output root: %w", err)
-	}
-	rootIdentity := persistence.PublicationDirectoryIdentity{Platform: rootID.Platform, Volume: rootID.Volume, FileID: rootID.FileID}
 	parent := root
 	opened := make([]sourcefs.OutputDirectory, 0)
 	type childIdentity struct {
@@ -276,36 +275,18 @@ func captureSourceRepublishObsoleteOutput(
 	if err := verifyChain(); err != nil {
 		return nil, nil, err
 	}
-	parentID, err := parent.Identity(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := verifyChain(); err != nil {
-		return nil, nil, err
-	}
-	digest, err := hex.DecodeString(ownership.Identity.SHA256)
-	if err != nil {
-		return nil, nil, errors.New("current publication ownership hash is invalid")
-	}
 	if err := closeOpened(); err != nil {
 		return nil, nil, fmt.Errorf("close obsolete source-republish parent chain: %w", err)
 	}
 	return &persistence.ObsoletePublicationOutputCleanupAdmission{
 		Epoch: previous.Epoch, PositionID: previous.PositionID, Generation: previous.Generation,
 		RelativePath: previous.RelativePath, NativePath: nativePath, NamespaceClaimID: namespaceClaimID,
-		OutputRootIdentity: rootIdentity,
-		ParentIdentity:     persistence.PublicationDirectoryIdentity{Platform: parentID.Platform, Volume: parentID.Volume, FileID: parentID.FileID},
-		FileSize:           *ownership.Identity.SizeBytes,
-		ModifiedAt:         time.UnixMicro(*ownership.Identity.MTime).UTC(),
-		SHA256:             digest,
+		FileSize: *ownership.Identity.SizeBytes, ModifiedAt: time.UnixMicro(*ownership.Identity.MTime).UTC(),
 	}, nil, nil
 }
 
 func persistencePathPortable(value string) bool {
-	if value == "" || !utf8.ValidString(value) || strings.Contains(value, `\`) || strings.ContainsRune(value, 0) || strings.HasPrefix(value, "/") {
-		return false
-	}
-	if len(value) >= 2 && ((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= 'A' && value[0] <= 'Z')) && value[1] == ':' {
+	if value == "" || value == "." || !utf8.ValidString(value) || strings.ContainsAny(value, `\:`) || strings.ContainsRune(value, 0) || strings.HasPrefix(value, "/") {
 		return false
 	}
 	path := filepath.FromSlash(value)

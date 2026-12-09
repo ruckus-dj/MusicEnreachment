@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -121,12 +120,11 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 		if err != nil {
 			t.Fatalf("stat native publication output %s: %v", item.path, err)
 		}
-		digest := sha256.Sum256(item.content)
 		size, modified := info.Size(), info.ModTime().UnixMicro()
 		ownership, err := json.Marshal(persistence.PublicationCurrentOwnership{
 			Version: persistence.PublicationCurrentOwnershipVersion,
 			Identity: persistence.PublicationFileIdentity{
-				SizeBytes: &size, MTime: &modified, SHA256: hex.EncodeToString(digest[:]),
+				SizeBytes: &size, MTime: &modified,
 			},
 		})
 		if err != nil {
@@ -172,8 +170,8 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 	}
 	var originalSecondWitness json.RawMessage
 	for _, raw := range admittedSnapshot.OwnershipWitnesses {
-		var witness persistence.LibraryDeletionPublicationWitness
-		if err := json.Unmarshal(raw, &witness); err != nil {
+		witness, err := persistence.DecodeLibraryDeletionPublicationWitness(raw)
+		if err != nil {
 			t.Fatalf("decode admitted publication witness: %v", err)
 		}
 		if witness.PositionID == positionTwoID {
@@ -271,11 +269,12 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 	if err := os.WriteFile(filepath.Join(outputRoot, outputTwo), []byte("replacement data!"), 0o600); err != nil {
 		t.Fatalf("replace second output after preview: %v", err)
 	}
-	if err := os.Chtimes(filepath.Join(outputRoot, outputTwo), mtime, mtime); err != nil {
+	changedMtime := mtime.Add(time.Second)
+	if err := os.Chtimes(filepath.Join(outputRoot, outputTwo), changedMtime, changedMtime); err != nil {
 		t.Fatal(err)
 	}
-	if err := deletion.ExecuteDelivery(ctx, operation.ID, thirdJobID, 1); err == nil || !strings.Contains(err.Error(), "frozen publication output hash changed") {
-		t.Fatalf("native replacement failure = %v, want frozen publication hash mismatch", err)
+	if err := deletion.ExecuteDelivery(ctx, operation.ID, thirdJobID, 1); err == nil || !strings.Contains(err.Error(), "registered output metadata changed") {
+		t.Fatalf("native replacement failure = %v, want frozen publication version mismatch", err)
 	}
 	replacement := []byte("replacement data!")
 	if got, err := os.ReadFile(filepath.Join(outputRoot, outputTwo)); err != nil || string(got) != string(replacement) {
@@ -307,7 +306,7 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 	if !bytes.Equal(retainedSecondWitness, originalSecondWitness) {
 		t.Fatalf("partial failure changed the original second publication witness: got %s, want %s", retainedSecondWitness, originalSecondWitness)
 	}
-	originalFrozen, err := decodeLibraryDeletionFrozenOutput(originalSecondWitness)
+	originalFrozen, err := persistence.DecodeLibraryDeletionPublicationWitness(originalSecondWitness)
 	if err != nil {
 		t.Fatalf("decode original second native witness: %v", err)
 	}
@@ -315,7 +314,13 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 	if err := db.NewSelect().Model(&retainedCurrent).Where("position_id=?", positionTwoID).Scan(ctx); err != nil {
 		t.Fatalf("read retained CURRENT publication: %v", err)
 	}
-	if retainedCurrent.Generation != originalFrozen.Generation || retainedCurrent.RelativePath != originalFrozen.RelativePath || !bytes.Equal(retainedCurrent.Ownership, originalFrozen.Ownership) {
+	var retainedOwnership persistence.PublicationCurrentOwnership
+	if err := json.Unmarshal(retainedCurrent.Ownership, &retainedOwnership); err != nil {
+		t.Fatal(err)
+	}
+	if retainedCurrent.Generation != originalFrozen.Generation || retainedCurrent.RelativePath != originalFrozen.RelativePath ||
+		retainedOwnership.Identity.SizeBytes == nil || *retainedOwnership.Identity.SizeBytes != *originalFrozen.FileSize ||
+		retainedOwnership.Identity.MTime == nil || *retainedOwnership.Identity.MTime != *originalFrozen.ModifiedAt {
 		t.Fatalf("partial failure changed original CURRENT authority: %+v", retainedCurrent)
 	}
 	var currentCount int

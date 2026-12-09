@@ -64,7 +64,7 @@ func TestPreWireCheckRunsAfterPublicAdmission(t *testing.T) {
 	if err := <-done; !errors.Is(err, skip) {
 		t.Fatalf("pre-wire error = %v", err)
 	}
-	if !checked.Load() || wire.Load() || collector.wasUnavailable() {
+	if !checked.Load() || wire.Load() || collector.unavailable != nil {
 		t.Fatal("pre-wire refusal reached network or recorded an outage")
 	}
 	if err := safeProviderError(ctx, errors.New("wrapped")); !errors.Is(err, skip) {

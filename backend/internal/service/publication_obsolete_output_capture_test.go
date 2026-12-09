@@ -2,12 +2,12 @@ package service
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
@@ -41,7 +41,7 @@ func TestCaptureObsoletePublicationOutputRequiresExactCurrentWitness(t *testing.
 	size, modified := oldAuthority.FileSize, oldAuthority.ModifiedAt.UnixMicro()
 	var ownership persistence.PublicationCurrentOwnership
 	ownership.Version = persistence.PublicationCurrentOwnershipVersion
-	ownership.Identity = persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified, SHA256: hex.EncodeToString(oldAuthority.SHA256)}
+	ownership.Identity = persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified}
 	rawOwnership, err := json.Marshal(ownership)
 	if err != nil {
 		t.Fatal(err)
@@ -52,16 +52,16 @@ func TestCaptureObsoletePublicationOutputRequiresExactCurrentWitness(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.PositionID != previous.PositionID || got.Epoch != previous.Epoch || got.Generation != previous.Generation || got.RelativePath != relative || got.NamespaceClaimID != claim || got.FileSize != size || got.ModifiedAt.UnixMicro() != modified || hex.EncodeToString(got.SHA256) != ownership.Identity.SHA256 {
+	if got.PositionID != previous.PositionID || got.Epoch != previous.Epoch || got.Generation != previous.Generation || got.RelativePath != relative || got.NativePath != oldAuthority.NativePath || got.NamespaceClaimID != claim || got.FileSize != size || got.ModifiedAt.UnixMicro() != modified {
 		t.Fatalf("captured authority differs from current witness: %+v", got)
 	}
 }
 
-func TestCaptureObsoletePublicationOutputRejectsChangedHashAndMissingFile(t *testing.T) {
+func TestCaptureObsoletePublicationOutputRejectsChangedMtimeAndMissingFile(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		remove bool
-	}{{name: "changed hash"}, {name: "missing", remove: true}} {
+	}{{name: "changed mtime"}, {name: "missing", remove: true}} {
 		t.Run(test.name, func(t *testing.T) {
 			const relative = "Album/track.mp3"
 			rootPath, authority := obsoleteCleanupFixture(t, relative, []byte("original"))
@@ -69,11 +69,9 @@ func TestCaptureObsoletePublicationOutputRejectsChangedHashAndMissingFile(t *tes
 				if err := os.Remove(filepath.Join(rootPath, filepath.FromSlash(relative))); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := os.WriteFile(filepath.Join(rootPath, filepath.FromSlash(relative)), []byte("modified"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if !test.remove {
-				if err := os.Chtimes(authority.NativePath, authority.ModifiedAt, authority.ModifiedAt); err != nil {
+			} else {
+				changed := authority.ModifiedAt.Add(time.Second)
+				if err := os.Chtimes(authority.NativePath, changed, changed); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -87,7 +85,7 @@ func TestCaptureObsoletePublicationOutputRejectsChangedHashAndMissingFile(t *tes
 				}
 			}()
 			size, modified := authority.FileSize, authority.ModifiedAt.UnixMicro()
-			ownership, _ := json.Marshal(persistence.PublicationCurrentOwnership{Version: persistence.PublicationCurrentOwnershipVersion, Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified, SHA256: hex.EncodeToString(authority.SHA256)}})
+			ownership, _ := json.Marshal(persistence.PublicationCurrentOwnership{Version: persistence.PublicationCurrentOwnershipVersion, Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified}})
 			previous := persistence.TrackPublication{PositionID: uuid.New(), Epoch: uuid.New(), Generation: uuid.New(), RelativePath: relative, Ownership: ownership}
 			if got, err := captureObsoletePublicationOutput(context.Background(), root, rootPath, previous, uuid.New()); err == nil || got != nil {
 				t.Fatalf("capture = (%v, %v), want failure", got, err)
@@ -111,7 +109,7 @@ func TestCaptureObsoletePublicationOutputRejectsWrongParent(t *testing.T) {
 		}
 	}()
 	size, modified := authority.FileSize, authority.ModifiedAt.UnixMicro()
-	ownership, err := json.Marshal(persistence.PublicationCurrentOwnership{Version: persistence.PublicationCurrentOwnershipVersion, Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified, SHA256: hex.EncodeToString(authority.SHA256)}})
+	ownership, err := json.Marshal(persistence.PublicationCurrentOwnership{Version: persistence.PublicationCurrentOwnershipVersion, Identity: persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &modified}})
 	if err != nil {
 		t.Fatal(err)
 	}

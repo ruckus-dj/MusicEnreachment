@@ -58,11 +58,6 @@ type FirstPublicationAdmission struct {
 	SourceSelection        *FirstPublicationSourceSelection
 	AutomaticAlbum         *PublicationAutoAlbumRequest
 	AutomaticAlbumPosition *AutomaticAlbumPositionAdmission
-	// AutomaticAlbumEditionMBID is the exact MusicBrainz edition the service
-	// prepared for the grant; uuid.Nil means the release was unlinked. Admission
-	// re-reads the binding under its locks and rejects a relink instead of
-	// admitting a differently shaped grant.
-	AutomaticAlbumEditionMBID uuid.UUID
 	// Receipt optionally binds an explicit ordinary first publication to the
 	// exact association recorded by a saved matching confirmation. When present,
 	// the receipt and live association are re-proven inside the admission
@@ -72,19 +67,20 @@ type FirstPublicationAdmission struct {
 
 type AutomaticAlbumPositionAdmission struct {
 	Execution   AutomaticAlbumJobExecution
-	Fingerprint string
 	Lyrics      PublicationPreparedLyrics
+	CurrentData bool
+	Namespace   *CurrentFirstPublicationNamespace
 }
 
 type firstPublicationAdmissionHook struct {
-	digest                 string
-	prepare                PrepareFirstPublicationAdmission
-	sourceSelection        *FirstPublicationSourceSelection
-	coverInput             *PublicationAttemptCoverInput
-	automaticAlbum         *PublicationAutoAlbumRequest
-	automaticAlbumEdition  uuid.UUID
-	automaticAlbumPosition *AutomaticAlbumPositionAdmission
-	receipt                *MatchingReceiptPublicationSource
+	digest                   string
+	prepare                  PrepareFirstPublicationAdmission
+	sourceSelection          *FirstPublicationSourceSelection
+	coverInput               *PublicationAttemptCoverInput
+	automaticAlbum           *PublicationAutoAlbumRequest
+	automaticAlbumPosition   *AutomaticAlbumPositionAdmission
+	selectCurrentAlbumSource bool
+	receipt                  *MatchingReceiptPublicationSource
 }
 
 // AdmitFirstPublicationFromPreview binds native namespace planning to this same
@@ -137,10 +133,14 @@ func (repository *SetupManagerRepository) admitFirstPublicationFromPreview(ctx c
 			return uuid.Nil, fmt.Errorf("admit first publication: invalid matching receipt admission: %w", ErrPublicationAdmissionConflict)
 		}
 	}
+	if (first.AutomaticAlbum != nil) != (first.AutomaticAlbumPosition != nil) {
+		return uuid.Nil, ErrPublicationAdmissionConflict
+	}
 	var albumPosition *AutomaticAlbumPositionAdmission
 	if first.AutomaticAlbumPosition != nil {
 		position := *first.AutomaticAlbumPosition
-		if first.AutomaticAlbum == nil || position.Execution.ID <= 0 || position.Execution.Attempt <= 0 || position.Fingerprint == "" || position.Lyrics.Validate() != nil {
+		if !position.CurrentData || position.Execution.ID <= 0 || position.Execution.Attempt <= 0 ||
+			position.Lyrics.Validate() != nil {
 			return uuid.Nil, fmt.Errorf("admit first publication: invalid automatic album position receipt: %w", ErrPublicationAdmissionConflict)
 		}
 		albumPosition = &position
@@ -155,7 +155,7 @@ func (repository *SetupManagerRepository) admitFirstPublicationFromPreview(ctx c
 		copyReceipt := *first.Receipt
 		receipt = &copyReceipt
 	}
-	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, automaticAlbum: first.AutomaticAlbum, automaticAlbumEdition: first.AutomaticAlbumEditionMBID, automaticAlbumPosition: albumPosition, receipt: receipt}
+	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, automaticAlbum: first.AutomaticAlbum, automaticAlbumPosition: albumPosition, receipt: receipt}
 	return repository.AdmitPublication(ctx, request, client)
 }
 
@@ -289,6 +289,7 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 	if hook == nil || hook.prepare == nil {
 		return nil, fmt.Errorf("admit first publication: missing planner")
 	}
+	currentAlbum := hook.automaticAlbumPosition != nil && hook.automaticAlbumPosition.CurrentData
 	if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, hook.sourceSelection != nil, "admit first publication"); err != nil {
 		return nil, err
 	}
@@ -315,12 +316,6 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 		if err := validatePublicationAutoAlbum(ctx, tx, request, hook.automaticAlbum); err != nil {
 			return nil, err
 		}
-		// The service prepared one exact edition (or an unlinked Local grant).
-		// Re-read the binding under the same transaction locks before allowing
-		// the saved artwork to authorize installation.
-		if err := validateAutomaticAlbumArtworkGrant(ctx, tx, request.ExpectedReleaseID, hook.automaticAlbumEdition); err != nil {
-			return nil, err
-		}
 		if hook.automaticAlbumPosition != nil {
 			expected := hook.automaticAlbumPosition
 			ready, err := lockAutomaticAlbumReadyPosition(ctx, tx, AutomaticAlbumPositionArgs{
@@ -331,8 +326,7 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 			if err != nil {
 				return nil, err
 			}
-			if ready == nil || ready.Input.PositionID != request.PositionID ||
-				ready.Input.Fingerprint != expected.Fingerprint || ready.Lyrics != expected.Lyrics {
+			if ready == nil {
 				return nil, fmt.Errorf("admit first publication: automatic album position changed: %w", ErrPublicationAdmissionConflict)
 			}
 		}
@@ -343,6 +337,34 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 			return nil, fmt.Errorf("admit first publication: context changed: %w", ErrPublicationAdmissionConflict)
 		}
 		return nil, fmt.Errorf("admit first publication: read context: %w", err)
+	}
+	if currentAlbum {
+		if hook.sourceSelection == nil || request.Source == nil {
+			return nil, ErrPublicationAdmissionConflict
+		}
+		eligible, selected := false, false
+		for _, association := range snapshot.Context.SourceAssociations {
+			if association.Selected && (association.DecisionMethod == "manual" || association.ID != hook.sourceSelection.AssociationID) {
+				return nil, ErrAutomaticAlbumCurrentSourceChanged
+			}
+			if association.ID == hook.sourceSelection.AssociationID && association.MediaVariantID == request.Source.MediaVariantID {
+				eligible = association.Compatible && association.DecisionMethod == "automatic"
+				selected = association.Selected
+			}
+		}
+		if !eligible {
+			return nil, ErrAutomaticAlbumCurrentSourceChanged
+		}
+		if !selected {
+			// A compatible automatic candidate may become selected in the
+			// same transaction as admission, never over a competing choice.
+			witness := cloneFirstPublicationSourceSelection(FirstPublicationSourceSelection{
+				AssociationID: hook.sourceSelection.AssociationID,
+				Associations:  snapshot.Context.SourceAssociations,
+			})
+			hook.sourceSelection = &witness
+			hook.selectCurrentAlbumSource = true
+		}
 	}
 	snapshot.Settings = make(map[string]string)
 	var settings []AppSetting
@@ -388,6 +410,15 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 	if err != nil {
 		return nil, fmt.Errorf("admit first publication: prepare native namespace: %w", err)
 	}
+	if currentAlbum {
+		ready, err := automaticAlbumCurrentCover(ctx, tx, snapshot.Context)
+		if err != nil {
+			return nil, err
+		}
+		if !ready {
+			return nil, ErrAutomaticAlbumCurrentCoverNotReady
+		}
+	}
 	if err := validatePublicationManifest(manifest); err != nil {
 		return nil, err
 	}
@@ -412,7 +443,7 @@ func lockFirstPublicationAdmissionReadGuards(ctx context.Context, tx bun.Tx, sou
 		}
 	}
 	tables := []string{
-		"app_setting", "local_artist", "local_recording", "local_release", "local_track", "media_variant", "release_publication_cover",
+		"app_setting", "local_artist", "local_recording", "local_release", "local_track", "media_metadata_result", "media_variant", "release_publication_cover",
 		"provider", "provider_artist", "provider_local_artist", "publication_namespace_claim", "publication_namespace_reservation", "release_artist", "release_track",
 		"source_analysis_step", "source_analysis_work", "source_location", "source_root", "source_work_variant_identity",
 		"tool_installation", "track_artist", "track_source",

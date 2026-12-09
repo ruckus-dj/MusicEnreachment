@@ -35,18 +35,7 @@ func (service *LibraryPublications) prepareSelectedCoverDerivative(ctx context.C
 
 type publicationArtworkPreparer interface {
 	PrepareForPublication(context.Context, uuid.UUID) error
-	PrepareForAutomaticAlbum(context.Context, uuid.UUID, uuid.UUID) error
 }
-
-// PublicationAlbumArtworkRequiredError asks the album worker to persist a
-// handoff to the shared cover job instead of retrying admission while it waits.
-type PublicationAlbumArtworkRequiredError struct {
-	ReleaseMBID string
-}
-
-func (*PublicationAlbumArtworkRequiredError) Error() string { return ErrProviderArtworkPending.Error() }
-
-func (*PublicationAlbumArtworkRequiredError) Unwrap() error { return ErrProviderArtworkPending }
 
 // WithPublicationArtwork installs the artwork preparation service.
 func (service *LibraryPublications) WithPublicationArtwork(artwork publicationArtworkPreparer) *LibraryPublications {

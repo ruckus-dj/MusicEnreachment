@@ -5,6 +5,8 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,7 +35,28 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := uuid.New()
-	snapshot, err := json.Marshal(map[string]any{"schema_version": 1, "parent_run_id": parentID, "group_id": fixture.group.ID, "evaluation_revision": "revision", "execution_epoch": 1})
+	candidates := persistence.NewIncomingMatchCandidateRepository(db)
+	if err := candidates.Replace(ctx, fixture.evaluation(nil)); err != nil {
+		t.Fatal(err)
+	}
+	header, _ := mustIncomingMatchResult(t, ctx, candidates, fixture.group.ID)
+	witness, err := json.Marshal(persistence.CurrentArtistInputV1{
+		ReleaseIDs: fixture.releaseKeys, ActiveGroupRevision: fixture.group.Revision,
+		TargetSHA256: strings.Repeat("a", 64), EffectiveGraphSHA256: strings.Repeat("b", 64),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET result_kind=?,calc_order=nextval('incoming_match_calculation_start_seq'),
+		current_artist_input=?::jsonb,fence_version=3,target_run_id=?,provider_fences=NULL,
+		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL WHERE group_id=?`,
+		persistence.MatchingArtistCurrentResultKind, string(witness), parentID, fixture.group.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal(map[string]any{
+		"schema_version": persistence.CurrentArtistApplySchemaVersion, "mode": persistence.MatchingArtistCurrentResultKind,
+		"apply_operation_id": id, "parent_run_id": parentID, "group_id": fixture.group.ID, "evaluation_revision": header.EvaluationRevision,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +64,8 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 	if err := setup.CreateOperationAndEnqueue(ctx, op, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO matching_apply_request(group_id,parent_run_id,evaluation_revision,apply_operation_id) VALUES (?,?,?,?)`, fixture.group.ID, parentID, "revision", id).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO matching_apply_request(group_id,parent_run_id,evaluation_revision,apply_operation_id,schema_version)
+		VALUES (?,?,?,?,?)`, fixture.group.ID, parentID, header.EvaluationRevision, id, persistence.CurrentArtistApplySchemaVersion).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	jobID := *op.RiverJobID
@@ -82,15 +106,28 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 	}
 	assertState("running", op.Attempt, true)
 	setState("failed", "failed", "discarded")
-	if _, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false); err == nil {
-		t.Fatal("retry accepted an unmarked apply snapshot")
+	setRevision := func(revision string) {
+		t.Helper()
+		if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET evaluation_revision=? WHERE group_id=?`, revision, fixture.group.ID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRevision("newer-current-result")
+	if got, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false); got != nil || !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("retry accepted superseded result: operation=%+v err=%v", got, err)
 	}
 	assertState("discarded", op.Attempt, true)
+	setRevision(header.EvaluationRevision)
+	if got, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false); err != nil || got == nil {
+		t.Fatalf("retry did not accept current result: operation=%+v err=%v", got, err)
+	}
+	assertState("available", op.Attempt+1, false)
+	setState("failed", "failed", "discarded")
 	if _, err := db.NewRaw(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome) VALUES (?,?,'applied')`, id, fixture.group.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := setup.RequeueMatchingApplyOperation(ctx, id, client, persistence.MatchingApplyOperationArgs{OperationID: id}, nil, false); err == nil {
-		t.Fatal("retry accepted an unmarked apply snapshot with a receipt")
+		t.Fatal("retry accepted a settled current apply")
 	}
-	assertState("discarded", op.Attempt, true)
+	assertState("discarded", op.Attempt+1, true)
 }

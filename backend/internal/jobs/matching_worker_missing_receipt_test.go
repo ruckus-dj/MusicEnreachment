@@ -18,7 +18,6 @@ type missingReceiptRepository struct {
 	*matchingWorkerTestRepository
 	snapshot persistence.MatchingAcquisitionSnapshot
 	artist   *persistence.MatchingArtistResponse
-	fallback *persistence.MatchingFallbackSearchReceipt
 	readErr  error
 	refresh  int
 	park     int
@@ -29,9 +28,6 @@ func (r *missingReceiptRepository) GetMatchingAcquisition(context.Context, uuid.
 }
 
 func (r *missingReceiptRepository) GetMatchingAcquisitionAdmissionMode(context.Context, uuid.UUID) (string, bool, error) {
-	if r.snapshot.Intent.SchemaVersion == 3 {
-		return persistence.MatchingCanonicalFallbackMode, true, nil
-	}
 	return "canonical_artist_v1", true, nil
 }
 
@@ -41,10 +37,6 @@ func (r *missingReceiptRepository) GetMatchingRunFence(context.Context, uuid.UUI
 
 func (r *missingReceiptRepository) GetMatchingArtistResponse(context.Context, uuid.UUID, uuid.UUID) (*persistence.MatchingArtistResponse, error) {
 	return r.artist, r.readErr
-}
-
-func (r *missingReceiptRepository) GetMatchingFallbackSearchReceipt(context.Context, uuid.UUID, uuid.UUID) (*persistence.MatchingFallbackSearchReceipt, error) {
-	return r.fallback, r.readErr
 }
 
 func (*missingReceiptRepository) AdvanceMatchingAcquisitionForDelivery(context.Context, persistence.RiverInserter, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64, persistence.MatchingAcquisitionPhase, []persistence.MatchingProviderRequest) (bool, error) {
@@ -77,41 +69,27 @@ func TestMatchingWorkerMissingReceiptReplansWithoutRetryingTransientErrors(t *te
 	transient := errors.New("database temporarily unavailable")
 	for _, tc := range []struct {
 		name        string
-		version     int
 		artist      *persistence.MatchingArtistResponse
-		fallback    *persistence.MatchingFallbackSearchReceipt
 		readErr     error
 		wantRefresh int
 		wantPark    int
 		wantErr     error
 		wantInvalid bool
 	}{
-		{name: "legacy artist missing", version: 2, wantRefresh: 1},
-		{name: "legacy fallback missing", version: 3, wantRefresh: 1},
-		{name: "transient artist read", version: 2, readErr: transient, wantErr: transient},
-		{name: "transient fallback read", version: 3, readErr: transient, wantErr: transient},
-		{name: "foreign artist receipt", version: 2, artist: &persistence.MatchingArtistResponse{Kind: "provider_artist_search", CacheKey: "foreign", Payload: json.RawMessage(`{"artists":[]}`)}, wantInvalid: true},
-		{name: "foreign fallback receipt", version: 3, fallback: &persistence.MatchingFallbackSearchReceipt{RunID: uuid.New(), RequestID: uuid.New()}, wantInvalid: true},
-		{name: "owned current artist", version: 2, artist: &persistence.MatchingArtistResponse{Kind: "provider_artist_search", CacheKey: "artist-search:0:10:artist", Payload: json.RawMessage(`{"artists":[],"count":0,"offset":0}`)}, wantPark: 1},
+		{name: "artist receipt missing", wantRefresh: 1},
+		{name: "transient artist read", readErr: transient, wantErr: transient},
+		{name: "foreign artist receipt", artist: &persistence.MatchingArtistResponse{Kind: "provider_artist_search", CacheKey: "foreign", Payload: json.RawMessage(`{"artists":[]}`)}, wantInvalid: true},
+		{name: "owned current artist", artist: &persistence.MatchingArtistResponse{Kind: "provider_artist_search", CacheKey: "artist-search:0:10:artist", Payload: json.RawMessage(`{"artists":[],"count":0,"offset":0}`)}, wantPark: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			op := matchingWorkerTestOperation()
 			requestID := uuid.New()
 			request := persistence.MatchingAcquisitionProviderRequest{OperationID: requestID, Kind: "provider_artist_search", CacheKey: "artist-search:0:10:artist", Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":10}`)}
-			phase := "admitted"
-			if tc.version == 3 {
-				phase = "fallback_search"
-				request.Kind = "provider_release_search"
-			}
-			output := json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`)
-			if tc.version == 3 {
-				output = json.RawMessage(`{"canonical_mode":"canonical_fallback_v1"}`)
-			}
 			repo := &missingReceiptRepository{
 				matchingWorkerTestRepository: &matchingWorkerTestRepository{operation: op, outcome: persistence.MatchingDeliveryClaimed},
-				snapshot: persistence.MatchingAcquisitionSnapshot{Phase: phase, Input: json.RawMessage(`{}`), Output: output,
-					Intent: persistence.MatchingAcquisitionIntent{SchemaVersion: tc.version, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{request}}},
-				artist: tc.artist, fallback: tc.fallback, readErr: tc.readErr,
+				snapshot: persistence.MatchingAcquisitionSnapshot{Phase: "admitted", Input: json.RawMessage(`{}`), Output: json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`),
+					Intent: persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{request}}},
+				artist: tc.artist, readErr: tc.readErr,
 			}
 			worker := NewMatchingEvaluationWorker(repo, &service.MatchingEvaluationService{}, service.NewOperations(&matchingOperationTestRepository{op: op})).
 				WithAcquisition(service.NewMatchingAcquisitionService(repo, missingReceiptProvider{}, missingReceiptRiver{}))

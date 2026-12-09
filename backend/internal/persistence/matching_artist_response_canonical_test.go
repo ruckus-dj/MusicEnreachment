@@ -20,12 +20,16 @@ func TestAppendCanonicalArtistProjection(t *testing.T) {
 	receipt := &MatchingArtistResponse{
 		Kind: "provider_release_lookup", CacheKey: key, Payload: payload,
 		Projection: &ProviderMatchingSnapshot{
-			Source:   ProviderSource{ID: sourceID, ProviderID: providerID, ConfigurationIdentity: "config"},
-			Releases: []MatchingRelease{{ID: uuid.New(), ProviderKey: releaseID.String(), Complete: true}},
+			Source: ProviderSource{ID: sourceID, ProviderID: providerID, ConfigurationIdentity: "config"},
+			Releases: []MatchingRelease{{
+				ID: uuid.New(), ProviderKey: releaseID.String(), Complete: true, Name: "Release",
+				Fields: json.RawMessage(`{"artist-credit":[],"normalized_artist_credits":[],"media":[],"normalized_tracks":[]}`),
+			}},
 			Responses: map[string]*ProviderCachedResponse{key: {
 				ProviderSourceID: sourceID, ProviderID: providerID, CacheKey: key, Payload: payload,
 			}},
-			CanonicalDependencies: &deps,
+			CanonicalDependencies: &deps, ReleaseProjectionVersion: 1,
+			ProjectionEntities: []MatchingProjectionEntity{{Kind: "release", ProviderKey: releaseID.String()}},
 		},
 	}
 	result := ProviderMatchingSnapshot{Responses: make(map[string]*ProviderCachedResponse)}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.OpenMigrated(t)
+	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
 	repository := NewSetupManagerRepository(db)
 
@@ -342,6 +343,143 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 	if archiveBeyondTotal != 2 || len(archiveBeyondPage) != 0 {
 		t.Fatalf("search sorted archive beyond total/page = %d/%d; want 2/0",
 			archiveBeyondTotal, len(archiveBeyondPage))
+	}
+}
+
+func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	repository := NewSetupManagerRepository(db)
+	scheduledAt := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC)
+
+	for _, tt := range []struct {
+		name        string
+		state       string
+		jobState    string
+		wrongOwner  bool
+		replacedJob bool
+		wrongKind   bool
+		claim       bool
+		display     string
+		wantRetry   bool
+	}{
+		{name: "running operation waiting for retry", state: "running", jobState: "retryable", display: "waiting_retry", wantRetry: true},
+		{name: "queued operation waiting for retry", state: "queued", jobState: "retryable", display: "waiting_retry", wantRetry: true},
+		{name: "active worker", state: "running", jobState: "running", claim: true, display: "running"},
+		{name: "worker has not claimed the attempt", state: "running", jobState: "running", display: "queued"},
+		{name: "scheduled first attempt", state: "queued", jobState: "scheduled", display: "queued"},
+		{name: "pending handoff", state: "running", jobState: "pending", display: "queued"},
+		{name: "failed operation", state: "failed", jobState: "retryable", display: "failed"},
+		{name: "no registered job", state: "running", display: "unconfirmed"},
+		{name: "wrong owner", state: "running", jobState: "retryable", wrongOwner: true, display: "unconfirmed"},
+		{name: "wrong kind", state: "running", jobState: "running", wrongKind: true, display: "unconfirmed"},
+		{name: "handoff while prior delivery is still retryable", state: "running", jobState: "retryable", replacedJob: true, display: "queued"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
+			operationID := fixture.guard.OperationID
+			owner := operationID
+			if tt.wrongOwner {
+				owner = uuid.New()
+			}
+			kind := "publish_track_v1"
+			if tt.wrongKind {
+				kind = "operation_v1"
+			}
+			var jobID *int64
+			if tt.jobState != "" {
+				jobID = &fixture.guard.RiverJobID
+				if _, err := db.NewRaw(`UPDATE river_job SET state=?::river_job_state,kind=?,
+					args=jsonb_build_object('operation_id',?::text),scheduled_at=? WHERE id=?`,
+					tt.jobState, kind, owner, scheduledAt, jobID).Exec(ctx); err != nil {
+					t.Fatalf("update fixture delivery: %v", err)
+				}
+			}
+			if tt.claim {
+				if outcome, err := repository.ClaimPublicationDelivery(ctx, fixture.guard); err != nil || outcome != PublicationDeliveryAcquired {
+					t.Fatalf("acquire publication execution claim: outcome=%q err=%v", outcome, err)
+				}
+			}
+			if tt.replacedJob {
+				var replacementID int64
+				if err := db.NewRaw(`INSERT INTO river_job(kind,args,state,queue)
+					VALUES ('publish_track_v1',jsonb_build_object('operation_id',?::text),'available','publication') RETURNING id`,
+					operationID).Scan(ctx, &replacementID); err != nil {
+					t.Fatalf("insert replacement delivery: %v", err)
+				}
+				jobID = &replacementID
+			}
+			stage := "preparing"
+			var finishedAt *time.Time
+			var safeError any
+			if tt.state == "failed" {
+				stage = "failed"
+				finishedAt = &scheduledAt
+				safeError = "fixture failure"
+			}
+			if _, err := db.NewRaw(`UPDATE operation SET state=?, stage=?, river_job_id=?, finished_at=?, safe_error=? WHERE id=?`,
+				tt.state, stage, jobID, finishedAt, safeError, operationID).Exec(ctx); err != nil {
+				t.Fatalf("update fixture operation: %v", err)
+			}
+			rows, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+				Status: "all", Kind: "publication",
+			})
+			if err != nil || len(rows) != total {
+				t.Fatalf("list current operations: rows=%v total=%d err=%v", rows, total, err)
+			}
+			index := slices.IndexFunc(rows, func(row CurrentOperationRow) bool { return row.ID == operationID })
+			if index < 0 {
+				t.Fatalf("operation %s missing from %s filter", operationID, tt.state)
+			}
+			row := rows[index]
+			if row.State != tt.state || row.Stage != stage || row.DisplayState != tt.display {
+				t.Fatalf("unexpected operation state/stage/display state: %s %s %s", row.State, row.Stage, row.DisplayState)
+			}
+			if tt.wantRetry {
+				if row.RetryScheduledAt == nil || !row.RetryScheduledAt.Equal(scheduledAt) {
+					t.Fatalf("retry schedule = %v, want %v", row.RetryScheduledAt, scheduledAt)
+				}
+			} else if row.RetryScheduledAt != nil {
+				t.Fatalf("retry schedule = %v, want no retry metadata", row.RetryScheduledAt)
+			}
+		})
+	}
+	for _, tt := range []struct {
+		filter string
+		want   []string
+	}{
+		{filter: "attention", want: []string{"failed", "unconfirmed", "unconfirmed", "unconfirmed", "running", "waiting_retry", "waiting_retry"}},
+		{filter: "queued", want: []string{"waiting_retry", "waiting_retry", "queued", "queued", "queued", "queued"}},
+		{filter: "running", want: []string{"running"}},
+		{filter: "failed", want: []string{"failed"}},
+	} {
+		t.Run(tt.filter, func(t *testing.T) {
+			rows, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+				Status: tt.filter, Kind: "publication", Sort: "state", Direction: "asc",
+			})
+			if err != nil || total != len(tt.want) {
+				t.Fatalf("total=%d, want %d (error %v)", total, len(tt.want), err)
+			}
+			var display []string
+			for _, row := range rows {
+				display = append(display, row.DisplayState)
+			}
+			if !slices.Equal(display, tt.want) {
+				t.Fatalf("ordered display states=%v, want %v", display, tt.want)
+			}
+		})
+	}
+	rows, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
+		Status: "queued", Kind: "publication", Sort: "state", Direction: "asc", Offset: 2,
+	})
+	if err != nil || total != 6 || len(rows) != 4 {
+		t.Fatalf("queued second slice: rows=%v total=%d err=%v", rows, total, err)
+	}
+	for _, row := range rows {
+		if row.DisplayState != "queued" {
+			t.Fatalf("queued display sort applied after offset: %+v", row)
+		}
 	}
 }
 

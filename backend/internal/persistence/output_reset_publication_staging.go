@@ -9,9 +9,11 @@ import (
 )
 
 type RetiredPublicationStagingDirectory struct {
-	DirectoryName     string                       `json:"directory_name"`
-	OutputIdentity    PublicationDirectoryIdentity `json:"output_identity"`
-	DirectoryIdentity PublicationDirectoryIdentity `json:"directory_identity"`
+	OutputPath    string `json:"output_path"`
+	DirectoryName string `json:"directory_name"`
+	FileName      string `json:"file_name"`
+	MTime         *int64 `json:"mtime"`
+	SizeBytes     *int64 `json:"size_bytes"`
 }
 
 type RetiredPublicationStaging struct {
@@ -20,7 +22,7 @@ type RetiredPublicationStaging struct {
 	Directories []RetiredPublicationStagingDirectory `bun:"directories,type:jsonb"`
 }
 
-// ListRetiredPublicationStaging reads only the native identities transferred
+// ListRetiredPublicationStaging reads only the prepared-file metadata transferred
 // by committed output resets, not a list of arbitrary former output roots.
 func (repository *SetupManagerRepository) ListRetiredPublicationStaging(ctx context.Context) ([]RetiredPublicationStaging, error) {
 	var pending []RetiredPublicationStaging

@@ -30,6 +30,57 @@ it("derives localized labels and rounds measured download progress down", () => 
   ).toBe("Supplied title");
 });
 
+it("hides stale progress while waiting for the registered retry", () => {
+  const retryScheduledAt = Date.UTC(2026, 11, 8, 12, 15);
+  const retrying = { ...download, retryScheduledAt };
+  expect(presentOperationRow(retrying, "en")).toMatchObject({
+    state: "Waiting for retry",
+    stateTone: "neutral",
+    retrySchedule: `Retry scheduled for ${new Date(retryScheduledAt).toLocaleString("en")}`,
+    stage: undefined,
+    progress: undefined,
+    actions: undefined,
+  });
+  expect(
+    presentOperationRow({ ...retrying, state: "failed" }, "en"),
+  ).toMatchObject({ state: "Failed", retrySchedule: undefined });
+});
+
+it("uses the current projection instead of suggesting a dormant phase is running", () => {
+  const preparing: OperationsScreenRow = {
+    id: "publication",
+    kind: "publish_track_v1",
+    state: "running",
+    stage: "preparing",
+  };
+  expect(
+    presentOperationRow({ ...preparing, displayState: "queued" }, "ru"),
+  ).toMatchObject({
+    state: "В очереди",
+    stage: "Ожидает запуска",
+  });
+  expect(
+    presentOperationRow({ ...preparing, displayState: "running" }, "ru"),
+  ).toMatchObject({
+    state: "Выполняется",
+    stage: "Подготовка публикации",
+  });
+  expect(
+    presentOperationRow(
+      {
+        ...preparing,
+        kind: "matching_evaluation_v1",
+        stage: "waiting_provider",
+        displayState: "waiting_dependency",
+      },
+      "en",
+    ),
+  ).toMatchObject({
+    state: "Waiting for provider data",
+    stage: undefined,
+  });
+});
+
 it("omits unmeasurable or stale progress and does not display raw codes", () => {
   expect(
     presentOperationRow({ ...download, stage: "extract" }, "en").progress,

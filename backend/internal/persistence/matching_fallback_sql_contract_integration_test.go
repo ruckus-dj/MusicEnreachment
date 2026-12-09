@@ -7,14 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -24,6 +23,22 @@ import (
 
 func TestFallbackAcceptedReceiptIsStableAcrossDiscoverySQLPostgreSQL(t *testing.T) {
 	t.Parallel()
+	t.Run("recording hits", func(t *testing.T) {
+		t.Parallel()
+		testFallbackStageFactAcceptance(t, json.RawMessage(`{"created":"2026-10-12T00:00:00Z","count":2,"offset":0,"recordings":[
+			{"id":"00000000-0000-4000-8000-000000000001","title":"Fallback Track","score":0,"releases":[
+				{"id":"00000000-0000-4000-8000-000000000004"},{"id":"00000000-0000-4000-8000-000000000003"},
+				{"id":"00000000-0000-4000-8000-000000000004"}]},
+			{"id":"00000000-0000-4000-8000-000000000002","releases":[]}]}`), 2)
+	})
+	t.Run("explicit empty", func(t *testing.T) {
+		t.Parallel()
+		testFallbackStageFactAcceptance(t, json.RawMessage(`{"count":0,"offset":0,"recordings":[]}`), 0)
+	})
+}
+
+func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hitCount int) {
+	t.Helper()
 	f := seedFallbackSQLRun(t, true)
 	ctx := f.ctx
 	acquisition, exists, err := f.repository.GetMatchingAcquisition(ctx, f.runID)
@@ -52,8 +67,11 @@ func TestFallbackAcceptedReceiptIsStableAcrossDiscoverySQLPostgreSQL(t *testing.
 		t.Fatal(err)
 	}
 	ticket := persistence.ProviderRefreshTicket{ProviderSourceID: f.sourceID, ProviderID: providerID, CacheKey: f.cacheKey, ConfigurationIdentity: f.identity}
-	accepted := json.RawMessage(`{"created":"2026-10-12T00:00:00Z","count":1,"offset":0,"recordings":[{"id":"recording-a","title":"Fallback Track"}]}`)
 	fence := persistence.ProviderDeliveryFence{OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch}
+	fact, err := cache.GetMatchingFallbackStageFact(ctx, f.runID, 0)
+	if err != nil || fact != nil {
+		t.Fatalf("unexecuted stage returned a fact: %+v, %v", fact, err)
+	}
 	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
 		Ticket: ticket, FetchedAt: time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), Payload: accepted,
 		Graph: persistence.ProviderGraph{}, Delivery: &fence,
@@ -63,6 +81,22 @@ func TestFallbackAcceptedReceiptIsStableAcrossDiscoverySQLPostgreSQL(t *testing.
 	receipt, err := f.repository.GetMatchingFallbackSearchReceipt(ctx, f.runID, operation.ID)
 	if err != nil || receipt == nil {
 		t.Fatalf("read accepted receipt: receipt=%+v err=%v", receipt, err)
+	}
+	var plan policy.TypedFallbackQueryPlan
+	if err := json.Unmarshal(acquisition.Intent.FallbackQueryPlan, &plan); err != nil {
+		t.Fatal(err)
+	}
+	fact, err = cache.GetMatchingFallbackStageFact(ctx, f.runID, 0)
+	if err != nil || fact == nil || fact.Stage != plan.Stages[0] || len(fact.Result.Hits) != hitCount ||
+		fact.Result.Hits == nil || fact.Result.ReleaseIDs == nil || len(fact.Result.ReleaseIDs) != hitCount {
+		t.Fatalf("accepted logical search fact: %+v, %v", fact, err)
+	}
+	if hitCount > 0 {
+		hit, withoutScore := fact.Result.Hits[0], fact.Result.Hits[1]
+		if hit.Score == nil || *hit.Score != 0 || withoutScore.Score != nil || len(hit.ReleaseIDs) != 2 ||
+			hit.ReleaseIDs[0] >= hit.ReleaseIDs[1] {
+			t.Fatalf("search hit scores and associations were not normalized: %+v", fact)
+		}
 	}
 	wantDigest := sha256.Sum256(receipt.Payload)
 	if receipt.PayloadSHA256 != hex.EncodeToString(wantDigest[:]) || receipt.ExecutionEpoch != epoch {
@@ -85,55 +119,17 @@ func TestFallbackAcceptedReceiptIsStableAcrossDiscoverySQLPostgreSQL(t *testing.
 		after.CacheGeneration != receipt.CacheGeneration || string(after.Payload) != string(receipt.Payload) {
 		t.Fatalf("later discovery changed the receipt or created shared cache: before=%+v after=%+v current=%+v err=%v cacheErr=%v", receipt, after, current, err, cacheErr)
 	}
-}
-
-func TestFallbackSealRejectsSQLMutationAndRetainsDigestPostgreSQL(t *testing.T) {
-	t.Parallel()
-	f := seedFallbackSQLRun(t, false)
-	ctx := f.ctx
-	parent, err := f.repository.GetOperation(ctx, f.runID)
-	if err != nil || parent.RiverJobID == nil {
-		t.Fatalf("read admitted parent delivery: operation=%+v err=%v", parent, err)
+	saved, err := cache.GetMatchingFallbackStageFact(ctx, f.runID, 0)
+	if err != nil || saved == nil || !reflect.DeepEqual(saved, fact) {
+		t.Fatalf("later discovery changed the accepted fact: %+v, %v", saved, err)
 	}
-	if _, err := f.db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *parent.RiverJobID).Exec(ctx); err != nil {
-		t.Fatalf("make admitted parent delivery claimable: %v", err)
+	if _, err := f.db.NewRaw(`UPDATE matching_fallback_stage_fact
+		SET fact=jsonb_set(fact,'{stage,query}',to_jsonb('different query'::text))
+		WHERE run_id=? AND stage_index=0`, f.runID).Exec(ctx); err != nil {
+		t.Fatal(err)
 	}
-	claim, outcome, err := f.repository.ClaimMatchingDelivery(ctx, f.runID, parent.Attempt, *parent.RiverJobID, 1)
-	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
-		t.Fatalf("claim admitted parent delivery: claim=%+v outcome=%v err=%v", claim, outcome, err)
-	}
-	client := openScanEnqueueRiver(t, f.db)
-	changed, err := f.repository.CompleteEmptyFallbackPlanForDelivery(ctx, client, f.runID, parent.Attempt, *parent.RiverJobID, claim, 0)
-	if err != nil || !changed {
-		t.Fatalf("persist valid empty-plan wait: changed=%v err=%v", changed, err)
-	}
-	acquisition, found, err := f.repository.GetMatchingAcquisition(ctx, f.runID)
-	if err != nil || !found || acquisition.Phase != "fallback_review_wait" {
-		t.Fatalf("read persisted fallback review wait: acquisition=%+v found=%v err=%v", acquisition, found, err)
-	}
-	seal, sealed, err := f.repository.SealMatchingFallbackAuthority(ctx, f.runID, acquisition.Revision)
-	if err != nil || !sealed || seal.Digest == "" {
-		t.Fatalf("seal persisted fallback wait: seal=%+v sealed=%v err=%v", seal, sealed, err)
-	}
-	for _, mutation := range []struct {
-		name  string
-		query string
-	}{
-		{name: "update", query: `UPDATE matching_fallback_authority_seal SET authority='{}'::jsonb WHERE run_id=? AND wait_revision=?`},
-		{name: "delete", query: `DELETE FROM matching_fallback_authority_seal WHERE run_id=? AND wait_revision=?`},
-	} {
-		if _, err := f.db.NewRaw(mutation.query, f.runID, acquisition.Revision).Exec(ctx); err == nil {
-			t.Fatalf("seal %s bypass was accepted", mutation.name)
-		} else {
-			var postgresErr *pgconn.PgError
-			if !errors.As(err, &postgresErr) || postgresErr.SQLState() != "P0001" {
-				t.Fatalf("seal %s failed with unexpected error: %v", mutation.name, err)
-			}
-		}
-		retained, exists, err := f.repository.GetMatchingFallbackAuthoritySeal(ctx, f.runID, acquisition.Revision)
-		if err != nil || !exists || retained.Digest != seal.Digest {
-			t.Fatalf("seal digest changed after rejected %s: retained=%+v exists=%v err=%v", mutation.name, retained, exists, err)
-		}
+	if replayed, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, fence); err == nil || replayed != nil {
+		t.Fatalf("replayed a receipt whose logical stage fact had changed: %+v, %v", replayed, err)
 	}
 }
 
@@ -146,6 +142,7 @@ type fallbackSQLRun struct {
 	sourceID   uuid.UUID
 	cacheKey   string
 	identity   string
+	admission  persistence.AutomaticFallbackMatchingAdmission
 }
 
 // seedFallbackSQLRun establishes one real CURRENT metadata capture and group,
@@ -282,14 +279,15 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool) fallbackSQLRun {
 	}
 	runID := uuid.New()
 	parent := &persistence.Operation{ID: runID, Kind: "matching_evaluation_v1", State: "queued", Stage: "queued", InputSnapshot: json.RawMessage(`{}`), Attempt: 1}
-	admitted, err := repository.AdmitAutomaticFallbackMatchingRun(ctx, client, persistence.AutomaticFallbackMatchingAdmission{
+	admission := persistence.AutomaticFallbackMatchingAdmission{
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: runID}, Provider: providerRequest,
 		Source:  persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: identity},
 		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", PolicyVersion: service.MatchingPolicyVersion, Plan: plan,
 		EventID: eventID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
-	})
+	}
+	admitted, err := repository.AdmitAutomaticFallbackMatchingRun(ctx, client, admission)
 	if err != nil || admitted.AlreadyAdmitted || admitted.Operation == nil {
 		t.Fatalf("admit durable fallback SQL fixture: result=%+v err=%v", admitted, err)
 	}
-	return fallbackSQLRun{ctx: ctx, db: db, repository: repository, runID: runID, requestID: requestID, sourceID: source.ID, cacheKey: cacheKey, identity: identity}
+	return fallbackSQLRun{ctx: ctx, db: db, repository: repository, runID: runID, requestID: requestID, sourceID: source.ID, cacheKey: cacheKey, identity: identity, admission: admission}
 }

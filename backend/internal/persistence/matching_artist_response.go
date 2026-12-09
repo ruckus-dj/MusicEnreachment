@@ -7,31 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"reflect"
-	"sort"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
-
-func equalSortedStrings(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	l := append([]string(nil), left...)
-	r := append([]string(nil), right...)
-	sort.Strings(l)
-	sort.Strings(r)
-	for index := range l {
-		if l[index] != r[index] {
-			return false
-		}
-	}
-	return true
-}
 
 func hasAcceptedArtistResponses(ctx context.Context, tx bun.Tx, runID uuid.UUID) (bool, error) {
 	var frozen bool
@@ -140,202 +122,6 @@ func (repository *ProviderCacheRepository) CaptureMatchingArtistDiscography(ctx 
 	})
 }
 
-// GetAcceptedArtistMatchingSnapshot uses the exact release lookups accepted by
-// the run. Only after proving their current semantic equivalence does it issue
-// the live provider fence used by review and materialization.
-func (repository *SetupManagerRepository) GetAcceptedArtistMatchingSnapshot(
-	ctx context.Context, runID uuid.UUID, releaseKeys, responseKeys []string,
-) (ProviderMatchingSnapshot, error) {
-	var result ProviderMatchingSnapshot
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		var source ProviderSource
-		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.namespace,source.endpoint,source.configuration_identity
-			FROM matching_run run JOIN provider_source source ON source.id=run.provider_source_id
-			JOIN app_setting config ON config.setting_name='musicbrainz_config_identity'
-				AND config.setting_value=run.provider_configuration_identity
-			WHERE run.id=? AND source.configuration_identity=run.provider_configuration_identity`, runID).Scan(ctx, &source); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrIncomingMatchConflict
-			}
-			return fmt.Errorf("read accepted artist matching source: %w", err)
-		}
-		lookupKeys := make([]string, 0, len(responseKeys))
-		for _, key := range responseKeys {
-			if strings.HasPrefix(key, "release-lookup:") {
-				lookupKeys = append(lookupKeys, key)
-			}
-		}
-		current, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, source.ConfigurationIdentity, releaseKeys, lookupKeys, false)
-		if err != nil {
-			return err
-		}
-		frozenReleases, err := validateAcceptedMatchingArtistResponsesTx(ctx, tx, runID, source, current, responseKeys)
-		if err != nil {
-			return err
-		}
-		result = current
-		result.ObservedProjection = &current
-		result.Releases = make([]MatchingRelease, 0, len(releaseKeys))
-		for _, key := range releaseKeys {
-			release := frozenReleases[key]
-			if release.ID == uuid.Nil {
-				return fmt.Errorf("accepted artist matching release %q is missing", key)
-			}
-			result.Releases = append(result.Releases, release)
-		}
-		return nil
-	})
-	return result, err
-}
-
-// GetCanonicalAcceptedArtistMatchingSnapshot reconstructs the sealed shortlist
-// from run-owned receipts, without consulting the mutable provider cache.
-func (repository *SetupManagerRepository) GetCanonicalAcceptedArtistMatchingSnapshot(
-	ctx context.Context, runID uuid.UUID, releaseKeys, responseKeys []string,
-) (ProviderMatchingSnapshot, error) {
-	var result ProviderMatchingSnapshot
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		var err error
-		result, err = readCanonicalAcceptedArtistMatchingSnapshot(ctx, tx, runID, releaseKeys, responseKeys)
-		return err
-	})
-	return result, err
-}
-
-func readCanonicalAcceptedArtistMatchingSnapshot(
-	ctx context.Context, tx bun.Tx, runID uuid.UUID, releaseKeys, responseKeys []string,
-) (ProviderMatchingSnapshot, error) {
-	var result ProviderMatchingSnapshot
-	err := func() error {
-		var row struct {
-			Input         []byte    `bun:"input"`
-			InputDigest   []byte    `bun:"input_digest"`
-			CatalogDigest []byte    `bun:"catalog_digest"`
-			Revision      int64     `bun:"acquisition_revision"`
-			SourceID      uuid.UUID `bun:"provider_source_id"`
-			ProviderID    uuid.UUID `bun:"provider_id"`
-			Identity      string    `bun:"provider_configuration_identity"`
-			Phase         string    `bun:"phase"`
-		}
-		if err := tx.NewRaw(`SELECT seal.input,seal.input_digest,seal.catalog_digest,seal.acquisition_revision,
-			run.provider_source_id,source.provider_id,run.provider_configuration_identity,phase.phase
-			FROM matching_acquisition_seal seal
-			JOIN matching_run run ON run.id=seal.run_id
-			JOIN provider_source source ON source.id=run.provider_source_id
-			JOIN matching_acquisition_phase phase ON phase.run_id=seal.run_id AND phase.revision=seal.acquisition_revision
-			WHERE seal.run_id=?`, runID).Scan(ctx, &row); err != nil {
-			return fmt.Errorf("read canonical artist seal: %w", err)
-		}
-		var input MatchingAcquisitionEvaluationInput
-		if json.Unmarshal(row.Input, &input) != nil || row.Phase != "evaluation_sealed" || row.Revision < 2 {
-			return errors.New("canonical artist seal is invalid")
-		}
-		input, _, digest, err := canonicalMatchingAcquisitionInput(input)
-		if err != nil || !equalDigest(row.InputDigest, digest[:]) || input.CanonicalDependencies == nil ||
-			input.CanonicalDependencies.Scope != (MatchingCanonicalScope{ProviderSourceID: row.SourceID, ConfigurationIdentity: row.Identity}) {
-			return errors.New("canonical artist seal identity is invalid")
-		}
-		expectedKeys := append(append([]string(nil), input.CatalogCacheKeys...), input.ReleaseLookupCacheKeys...)
-		if !equalSortedStrings(releaseKeys, input.ReleaseIDs) || !equalSortedStrings(responseKeys, expectedKeys) {
-			return errors.New("canonical artist requested scope differs from seal")
-		}
-		catalogDigest, catalogIDs, err := matchingCanonicalArtistCatalogManifest(ctx, tx, runID)
-		if err != nil || !equalDigest(row.CatalogDigest, catalogDigest[:]) {
-			return errors.New("canonical artist catalog manifest differs from seal")
-		}
-		var phase struct {
-			Input  []byte `bun:"input"`
-			Output []byte `bun:"output"`
-		}
-		if err := tx.NewRaw(`SELECT input,output FROM matching_acquisition_phase WHERE run_id=? AND revision=? AND phase=?`,
-			runID, row.Revision-1, MatchingAcquisitionReleaseHydration).Scan(ctx, &phase); err != nil {
-			return fmt.Errorf("read canonical artist hydration manifest: %w", err)
-		}
-		var proof struct {
-			Mode   string                         `json:"canonical_mode"`
-			Ranked []string                       `json:"ranked_release_ids"`
-			Deps   *MatchingCanonicalDependencies `json:"canonical_dependencies"`
-		}
-		var manifest struct {
-			Lookups []struct {
-				ReleaseID string    `json:"release_id"`
-				RequestID uuid.UUID `json:"request_id"`
-				CacheKey  string    `json:"cache_key"`
-			} `json:"lookups"`
-		}
-		if json.Unmarshal(phase.Input, &proof) != nil || json.Unmarshal(phase.Output, &manifest) != nil ||
-			proof.Mode != "canonical_artist_v1" || proof.Deps == nil || !canonicalDependenciesValid(*proof.Deps) ||
-			!equalSortedStrings(proof.Ranked, input.ReleaseIDs) || len(manifest.Lookups) != len(input.ReleaseIDs) {
-			return errors.New("canonical artist hydration manifest is invalid")
-		}
-		result.Responses = make(map[string]*ProviderCachedResponse, len(expectedKeys))
-		entities := make(map[MatchingCanonicalKey]MatchingProjectionEntity)
-		sets := make([]MatchingCanonicalDependencies, 0, len(manifest.Lookups))
-		for i, lookup := range manifest.Lookups {
-			if lookup.ReleaseID != input.ReleaseIDs[i] || lookup.RequestID == uuid.Nil ||
-				lookup.CacheKey != "release-lookup:"+lookup.ReleaseID || !containsString(input.ReleaseLookupCacheKeys, lookup.CacheKey) {
-				return errors.New("canonical artist lookup manifest differs from seal")
-			}
-			if _, ok := catalogIDs[lookup.ReleaseID]; !ok {
-				return errors.New("canonical artist selected release is outside catalog")
-			}
-			receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, matchingAcquisitionResponseProvenance{
-				RequestID: lookup.RequestID, CacheKey: lookup.CacheKey, PayloadSHA: input.ReleaseLookupPayloadSHA256[lookup.CacheKey],
-			})
-			if err != nil {
-				return fmt.Errorf("read canonical artist selected receipt: %w", err)
-			}
-			if err := appendCanonicalArtistProjection(&result, entities, &sets, receipt, row.SourceID, row.ProviderID, row.Identity, lookup.ReleaseID); err != nil {
-				return err
-			}
-		}
-		merged, err := MergeMatchingCanonicalDependencies(sets...)
-		if err != nil {
-			return fmt.Errorf("merge canonical artist selected observations: %w", err)
-		}
-		combined, err := MergeMatchingCanonicalDependencies(*proof.Deps, merged)
-		if err != nil || !reflect.DeepEqual(combined, *input.CanonicalDependencies) {
-			return errors.New("canonical artist seal differs from owned observations")
-		}
-		result.CanonicalDependencies = &merged
-		for _, entity := range entities {
-			result.ProjectionEntities = append(result.ProjectionEntities, entity)
-		}
-		sort.Slice(result.ProjectionEntities, func(i, j int) bool {
-			a, b := result.ProjectionEntities[i], result.ProjectionEntities[j]
-			return canonicalKeyLess(MatchingCanonicalKey{Kind: a.Kind, MBID: a.ProviderKey}, MatchingCanonicalKey{Kind: b.Kind, MBID: b.ProviderKey})
-		})
-		// Discovery responses are owned by the first three historical phases.
-		var phases []struct {
-			Provenance []byte `bun:"response_provenance"`
-		}
-		if err := tx.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase WHERE run_id=? AND revision BETWEEN 1 AND 3 ORDER BY revision`, runID).Scan(ctx, &phases); err != nil {
-			return err
-		}
-		for _, phase := range phases {
-			var provenance []matchingAcquisitionResponseProvenance
-			if json.Unmarshal(phase.Provenance, &provenance) != nil || len(provenance) != 1 || !containsString(input.CatalogCacheKeys, provenance[0].CacheKey) {
-				return errors.New("canonical artist catalog response scope differs from seal")
-			}
-			receipt, err := validateAcceptedMatchingArtistResponse(ctx, tx, runID, provenance[0])
-			if err != nil || result.Responses[provenance[0].CacheKey] != nil {
-				return errors.New("canonical artist catalog receipt is invalid")
-			}
-			result.Responses[receipt.CacheKey] = &ProviderCachedResponse{ProviderSourceID: row.SourceID, ProviderID: row.ProviderID,
-				CacheKey: receipt.CacheKey, Payload: receipt.Payload, Revision: receipt.Revision}
-		}
-		if len(result.Responses) != len(expectedKeys) {
-			return errors.New("canonical artist owned response scope is incomplete")
-		}
-		result.AcceptedProjectionRevision = acceptedProjectionRevision(result.Releases, result.ProjectionEntities, result.Responses)
-		return nil
-	}()
-	if err != nil {
-		return ProviderMatchingSnapshot{}, err
-	}
-	return result, nil
-}
-
 func appendCanonicalArtistProjection(result *ProviderMatchingSnapshot, entities map[MatchingCanonicalKey]MatchingProjectionEntity,
 	sets *[]MatchingCanonicalDependencies, receipt *MatchingArtistResponse, sourceID, providerID uuid.UUID, identity, releaseID string,
 ) error {
@@ -343,6 +129,9 @@ func appendCanonicalArtistProjection(result *ProviderMatchingSnapshot, entities 
 		return errors.New("canonical artist selected receipt is not a full release lookup")
 	}
 	projection := receipt.Projection
+	if projection.ReleaseProjectionVersion != 0 && projection.ReleaseProjectionVersion != 1 {
+		return errors.New("canonical artist selected receipt version is invalid")
+	}
 	key := "release-lookup:" + releaseID
 	response := projection.Responses[key]
 	if receipt.CacheKey != key || projection.Source.ID != sourceID || projection.Source.ProviderID != providerID ||
@@ -370,10 +159,9 @@ func appendCanonicalArtistProjection(result *ProviderMatchingSnapshot, entities 
 	if !hasRelease || releaseRef.Absent || releaseRef.ContentRevision <= 0 {
 		return errors.New("canonical artist selected receipt lacks its release reference")
 	}
-	for _, track := range projection.Releases[0].Tracks {
-		if _, ok := refs[MatchingCanonicalKey{Kind: "recording", MBID: track.RecordingProviderKey}]; !ok {
-			return errors.New("canonical artist selected receipt lacks a recording reference")
-		}
+	if !canonicalMatchingReleaseComplete(projection.Releases[0]) ||
+		projection.ReleaseProjectionVersion == 1 && (len(refs) != 1 || len(projection.ProjectionEntities) != 1) {
+		return errors.New("canonical artist selected receipt lacks an owned release layout")
 	}
 	for _, entity := range projection.ProjectionEntities {
 		entityKey := MatchingCanonicalKey{Kind: entity.Kind, MBID: entity.ProviderKey}
@@ -381,111 +169,19 @@ func appendCanonicalArtistProjection(result *ProviderMatchingSnapshot, entities 
 		if !validCanonicalKey(entityKey) || !ok || ref.Absent {
 			return errors.New("canonical artist selected projection has invalid entity identity")
 		}
+		if entity.Kind != "release" {
+			continue
+		}
 		if _, ok := entities[entityKey]; !ok {
 			entities[entityKey] = entity
 		}
 	}
 	result.Releases = append(result.Releases, projection.Releases[0])
 	result.Responses[key] = response
-	*sets = append(*sets, *projection.CanonicalDependencies)
+	deps := *projection.CanonicalDependencies
+	deps.Entities = []MatchingCanonicalEntityRef{releaseRef}
+	*sets = append(*sets, deps)
 	return nil
-}
-
-// validateAcceptedMatchingArtistResponsesTx proves that every accepted artist
-// response bound to the run still describes the same current provider data.
-// Accepted payloads, revisions and lookup identities stay exact; release
-// projections compare normalized values instead of the aggregate projection
-// digest, because a sibling request can re-accept a shared release, recording or
-// artist and advance only its observation order.
-func validateAcceptedMatchingArtistResponsesTx(
-	ctx context.Context, tx bun.Tx, runID uuid.UUID, source ProviderSource,
-	current ProviderMatchingSnapshot, responseKeys []string,
-) (map[string]MatchingRelease, error) {
-	var dependencies []struct {
-		RequestID uuid.UUID `bun:"request_id"`
-		CacheKey  string    `bun:"cache_key"`
-	}
-	if err := tx.NewRaw(`SELECT dependency.request_id, dependency.cache_key `+artistResponseScope+`
-		AND dependency.parent_run_id=? AND dependency.terminal_outcome='succeeded'
-		AND child.state='succeeded' AND dependency.cache_key IN (?)`,
-		runID, bun.List(responseKeys)).Scan(ctx, &dependencies); err != nil {
-		return nil, fmt.Errorf("read accepted artist matching dependencies: %w", err)
-	}
-	requests := make(map[string]uuid.UUID, len(dependencies))
-	for _, dependency := range dependencies {
-		if requests[dependency.CacheKey] != uuid.Nil {
-			return nil, errors.New("accepted artist matching response key is ambiguous")
-		}
-		requests[dependency.CacheKey] = dependency.RequestID
-	}
-	frozenReleases := make(map[string]MatchingRelease, len(responseKeys))
-	for _, key := range responseKeys {
-		receipt, err := getMatchingArtistResponse(ctx, tx, runID, requests[key], key, nil)
-		if err != nil {
-			return nil, err
-		}
-		if receipt == nil {
-			return nil, fmt.Errorf("accepted artist matching response %q is missing", key)
-		}
-		if receipt.Kind != "provider_release_lookup" {
-			var phases []struct {
-				Provenance []byte `bun:"response_provenance"`
-			}
-			if err := tx.NewRaw(`SELECT response_provenance FROM matching_acquisition_phase
-				WHERE run_id=? AND phase IN ('artist_catalog_page','catalog_ready')`, runID).Scan(ctx, &phases); err != nil {
-				return nil, fmt.Errorf("read accepted artist discovery provenance: %w", err)
-			}
-			found := false
-			for _, phase := range phases {
-				var provenance []matchingAcquisitionResponseProvenance
-				if json.Unmarshal(phase.Provenance, &provenance) != nil || len(provenance) != 1 {
-					return nil, errors.New("accepted artist discovery provenance is invalid")
-				}
-				if provenance[0].RequestID == requests[key] && provenance[0].CacheKey == key {
-					if found || fmt.Sprintf("%x", sha256.Sum256(receipt.Payload)) != provenance[0].PayloadSHA {
-						return nil, errors.New("accepted artist discovery receipt differs from provenance")
-					}
-					found = true
-				}
-			}
-			if !found {
-				return nil, errors.New("accepted artist discovery provenance is missing")
-			}
-			continue
-		}
-		accepted := current.Responses[key]
-		if accepted == nil || !matchingJSONEqual(accepted.Payload, receipt.Payload) ||
-			!equalOptionalString(accepted.Revision, receipt.Revision) {
-			attrs := []slog.Attr{slog.String("cache_key_sha256", matchingDiagnosticHash(key)),
-				slog.String("request_id", requests[key].String()), slog.Any("expected_revision", receipt.Revision)}
-			if accepted != nil {
-				attrs = append(attrs, slog.Any("observed_revision", accepted.Revision), matchingJSONDiff(receipt.Payload, accepted.Payload))
-			} else {
-				attrs = append(attrs, slog.Bool("response_missing", true))
-			}
-			return nil, matchConflict("accepted_artist_response", attrs...)
-		}
-		frozen := receipt.Projection
-		releaseKey := strings.TrimPrefix(key, "release-lookup:")
-		if frozen == nil || frozen.Source.ID != source.ID || len(frozen.Releases) != 1 ||
-			frozen.Releases[0].ProviderKey != releaseKey || !frozen.Releases[0].Complete {
-			return nil, errors.New("accepted artist matching release projection is invalid")
-		}
-		lookup, err := readMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, source.ConfigurationIdentity, []string{releaseKey}, []string{key}, false)
-		if err != nil {
-			return nil, err
-		}
-		release := frozen.Releases[0]
-		if err := compareFallbackLayoutProjections(*frozen, lookup); err != nil {
-			if errors.Is(err, ErrIncomingMatchConflict) {
-				attrs := []slog.Attr{slog.String("release_id", releaseKey), slog.String("request_id", requests[key].String())}
-				return nil, matchConflict("accepted_artist_release_projection", append(attrs, matchingProjectionDiagnostics(frozen, lookup)...)...)
-			}
-			return nil, fmt.Errorf("check accepted artist matching release: %w", err)
-		}
-		frozenReleases[releaseKey] = release
-	}
-	return frozenReleases, nil
 }
 
 func validateAcceptedMatchingArtistResponse(
@@ -790,8 +486,8 @@ func captureMatchingArtistResponse(ctx context.Context, tx bun.Tx, fence Provide
 					Discographies: []MatchingCanonicalDiscographyRef{},
 				}
 			} else {
-				projection, err := readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, source.Endpoint, source.ConfigurationIdentity,
-					[]string{releaseKey}, []string{key}, false)
+				projection, err := readCanonicalMatchingProjection(ctx, tx, source.Endpoint, source.ConfigurationIdentity,
+					[]string{releaseKey}, []string{key}, false, true)
 				if err != nil {
 					return err
 				}

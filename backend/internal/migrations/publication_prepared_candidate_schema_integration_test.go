@@ -4,6 +4,7 @@ package migrations_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -31,6 +32,37 @@ func TestPublicationPreparedCandidateSchemaPostgreSQL(t *testing.T) {
 		WHERE conrelid='public.track_publication_attempt'::regclass
 		AND conname='track_publication_attempt_prepared_candidate_object'`).Scan(ctx, &constraints); err != nil || constraints != 1 {
 		t.Fatalf("prepared_candidate object constraint count = %d, %v; want one", constraints, err)
+	}
+	if _, err := database.ExecContext(ctx, `CREATE TABLE current_first_shape
+		(LIKE track_publication_attempt INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`); err != nil {
+		t.Fatal(err)
+	}
+	candidate := `{"output_path":"/media","directory_name":"` + uuid.NewString() + `","file_name":"candidate.m4a",
+		"result":{},"inputs_digest":"` + strings.Repeat("a", 64) + `"}`
+	for _, test := range []struct {
+		name                             string
+		kind                             string
+		expected, scope, start, prepared any
+		constraint                       string
+	}{
+		{name: "legacy receipt", kind: "audio", prepared: candidate},
+		{name: "ready for claim", kind: "audio", scope: "{}"},
+		{name: "prepared from start", kind: "audio", scope: "{}", start: "{}", prepared: candidate},
+		{name: "start without scope", kind: "audio", start: "{}", constraint: "track_publication_attempt_current_first_start_check"},
+		{name: "prepared without start", kind: "audio", scope: "{}", prepared: candidate, constraint: "track_publication_attempt_current_first_start_check"},
+		{name: "scope on overwrite", kind: "audio", expected: uuid.New(), scope: "{}", constraint: "track_publication_attempt_current_first_scope_check"},
+		{name: "scope on rewrite", kind: "rewrite", scope: "{}", constraint: "track_publication_attempt_current_first_scope_check"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := database.ExecContext(ctx, `INSERT INTO current_first_shape
+				(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest,
+				 expected_generation,current_first_scope,current_first_start,prepared_candidate)
+				VALUES (?,?,?,?,?,'queued','{}','{}',?,?::jsonb,?::jsonb,?::jsonb)`,
+				uuid.New(), uuid.New(), uuid.New(), uuid.New(), test.kind, test.expected, test.scope, test.start, test.prepared)
+			if test.constraint == "" && err != nil || test.constraint != "" && (err == nil || !strings.Contains(err.Error(), test.constraint)) {
+				t.Fatalf("constraint = %q; error = %v", test.constraint, err)
+			}
+		})
 	}
 }
 
@@ -67,8 +99,7 @@ func TestPublicationPreparedCandidateRollbackRefusesRetainedAuthorityPostgreSQL(
 			operationID, positionID, epoch); err != nil {
 			return err
 		}
-		candidate := `{"directory_name":"` + uuid.NewString() + `","file_name":"candidate.m4a",
-			"output_identity":{},"directory_identity":{},"file_identity":{},
+		candidate := `{"output_path":"/media","directory_name":"` + uuid.NewString() + `","file_name":"candidate.m4a",
 			"result":{},"inputs_digest":"` + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" + `"}`
 		_, err := tx.ExecContext(ctx, `INSERT INTO track_publication_attempt
 			(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest,prepared_candidate)
@@ -77,6 +108,11 @@ func TestPublicationPreparedCandidateRollbackRefusesRetainedAuthorityPostgreSQL(
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE track_publication_attempt
+		SET prepared_candidate=prepared_candidate || '{"file_identity":{"volume":"36","file_id":"154"}}'::jsonb
+		WHERE operation_id=?`, operationID); err == nil {
+		t.Fatal("prepared candidate accepted a native filesystem identifier")
 	}
 	if _, err := migrations.RollbackLastGroup(ctx, database); err == nil {
 		t.Fatal("rollback discarded retained prepared candidate authority")

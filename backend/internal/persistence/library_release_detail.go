@@ -120,6 +120,7 @@ type LibrarySourceLocationDetail struct {
 type LibraryRepository struct {
 	db              bun.IDB
 	artistPhotoJobs RiverInserter
+	firstCoverWakes RiverInserter
 }
 
 func NewLibraryRepository(db *bun.DB) *LibraryRepository {

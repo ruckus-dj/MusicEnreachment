@@ -1,0 +1,232 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+// CurrentArtistCalculationInput combines the live logical target with the
+// selected provider graph. Materializations hold provider facts (including
+// provenance), not local mapping or write authority.
+type CurrentArtistCalculationInput struct {
+	GroupID           uuid.UUID
+	GroupRevision     string
+	GroupingEpoch     int64
+	AuthorityMode     string
+	AuthorityRevision int64
+	Captures          []IncomingGroupingCapture
+	// ScoringCaptures are calculation-only copies. Equivalent locations of
+	// the same member share the representative's comparison evidence, so
+	// legacy raw-equality guards cannot mistake a re-observation for drift.
+	// Use Captures, not these copies, for authority or materialization.
+	ScoringCaptures  []IncomingGroupingCapture
+	Locations        []IncomingGroupingMemberLocation
+	PairThreshold    float64
+	Projection       ProviderMatchingSnapshot
+	Materializations []FrozenMaterialization
+	RecordingIDs     map[string]uuid.UUID
+	Witness          CurrentArtistInputV1
+}
+
+// CurrentArtistCalculationStart holds the detached inputs and their start order.
+// The publisher must independently validate delivery ownership and current input.
+type CurrentArtistCalculationStart struct {
+	CurrentArtistCalculationInput
+	Order int64
+}
+
+// ReadCurrentArtistCalculationStart reads a coherent set of current values and
+// allocates their order before releasing the locks. Scoring happens after this
+// short transaction. No admission capture, seal, or provider receipt is read.
+func (repository *SetupManagerRepository) ReadCurrentArtistCalculationStart(ctx context.Context, groupID uuid.UUID, releaseIDs []string) (CurrentArtistCalculationStart, error) {
+	var start CurrentArtistCalculationStart
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		input, err := readCurrentArtistCalculationInputTx(ctx, tx, groupID, releaseIDs)
+		if err != nil {
+			return err
+		}
+		start.CurrentArtistCalculationInput = input
+		if err := tx.NewRaw(`SELECT nextval('public.incoming_match_calculation_start_seq')`).Scan(ctx, &start.Order); err != nil {
+			return fmt.Errorf("allocate current artist calculation order: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return CurrentArtistCalculationStart{}, err
+	}
+	return start, nil
+}
+
+// readCurrentArtistCalculationInputTx is the write-fence counterpart of the
+// start read. The caller must take any output admission gate first and keep
+// this read's locks through the write. It must not lock evaluation rows first.
+func readCurrentArtistCalculationInputTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, releaseIDs []string) (CurrentArtistCalculationInput, error) {
+	input := CurrentArtistCalculationInput{GroupID: groupID}
+	if groupID == uuid.Nil || len(releaseIDs) > MatchingReleaseShortlistLimit || !slices.IsSorted(releaseIDs) {
+		return input, errors.New("current artist calculation requires a group and a bounded sorted shortlist")
+	}
+	for i, id := range releaseIDs {
+		if !validCanonicalID(id) || i > 0 && id == releaseIDs[i-1] {
+			return input, errors.New("current artist calculation has invalid release identities")
+		}
+	}
+	input, err := readCurrentMatchingCalculationTargetTx(ctx, tx, groupID)
+	if err != nil {
+		return input, err
+	}
+	input.Witness.ReleaseIDs = append([]string{}, releaseIDs...)
+	source, err := readCurrentArtistSource(ctx, tx, true)
+	if err != nil {
+		return input, err
+	}
+	input.Projection = ProviderMatchingSnapshot{Source: source}
+	if len(releaseIDs) != 0 {
+		input.Projection, err = readCurrentArtistMatchingProjection(ctx, tx, source, releaseIDs)
+		if err != nil {
+			return input, err
+		}
+		for _, release := range input.Projection.Releases {
+			if !release.Complete {
+				return input, ErrMatchingCanonicalGraphUnavailable
+			}
+		}
+		if err := readCurrentArtistMaterializations(ctx, tx, &input); err != nil {
+			return input, err
+		}
+	}
+	input.Witness.EffectiveGraphSHA256, err = currentArtistGraphDigest(input)
+	return input, err
+}
+
+func readCurrentMatchingCalculationTargetTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID) (CurrentArtistCalculationInput, error) {
+	input := CurrentArtistCalculationInput{GroupID: groupID}
+	if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
+		return input, err
+	}
+	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		return input, fmt.Errorf("lock current matching source mutations: %w", err)
+	}
+	if err := lockToolsMoveGateShared(ctx, tx); err != nil {
+		return input, fmt.Errorf("lock current matching settings: %w", err)
+	}
+	threshold, err := matchingLayoutTargetPairThreshold(ctx, tx)
+	if err != nil {
+		return input, err
+	}
+	input.PairThreshold, err = parseMatchingLayoutPairThreshold(threshold)
+	if err != nil {
+		return input, err
+	}
+	if err := readCurrentArtistTargetTx(ctx, tx, &input); err != nil {
+		return input, err
+	}
+	input.Witness.TargetSHA256, input.ScoringCaptures, err = projectCurrentArtistTarget(input, threshold)
+	return input, err
+}
+
+func readCurrentArtistTargetTx(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput) error {
+	return readCurrentArtistTargetWithAuthorityTx(ctx, tx, input, false)
+}
+
+func readCurrentArtistTargetWithAuthorityTx(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, allowManual bool) error {
+	// Scope locks to the same group/root rows as the layout target reader.
+	if err := lockMatchingLayoutTargetRoots(ctx, tx, input.GroupID); err != nil {
+		return err
+	}
+	var dirty bool
+	if err := tx.NewRaw(`SELECT revision, needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR SHARE`).
+		Scan(ctx, &input.GroupingEpoch, &dirty); err != nil {
+		return fmt.Errorf("read current artist grouping state: %w", err)
+	}
+	if dirty {
+		return ErrMatchingTargetNeedsRefresh
+	}
+	err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR SHARE`, input.GroupID).Scan(ctx, &input.GroupRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrIncomingMatchConflict
+	}
+	if err != nil {
+		return fmt.Errorf("read current artist group: %w", err)
+	}
+	authority, err := lockIncomingGroupMatchingAuthority(ctx, tx, input.GroupID)
+	if err != nil {
+		return err
+	}
+	if authority.Mode != "automatic" && (!allowManual || authority.Mode != "manual") {
+		return ErrIncomingMatchConflict
+	}
+	input.AuthorityMode, input.AuthorityRevision = authority.Mode, authority.Revision
+	activity, err := ReadIncomingMembershipActivity(ctx, tx, input.GroupID)
+	if err != nil {
+		return err
+	}
+	if err := requireActiveIncomingMembers(activity, activity.ActiveReady); err != nil {
+		return err
+	}
+	input.Witness.ActiveGroupRevision = IncomingActiveRevision(input.GroupRevision, activity.ReadyCount, activity.ActiveReady)
+	target := automaticArtistTargetCapture{GroupID: input.GroupID}
+	members := make(map[uuid.UUID]int, len(activity.ActiveReady))
+	for _, id := range activity.ActiveReady {
+		members[id] = len(target.Members)
+		target.Members = append(target.Members, automaticArtistTargetMember{VariantID: id, Ready: true})
+	}
+	var locationIDs []uuid.UUID
+	for _, location := range activity.ActiveLocations {
+		if i, ok := members[location.VariantID]; ok {
+			target.Members[i].Locations = append(target.Members[i].Locations, location)
+			input.Locations = append(input.Locations, location)
+			locationIDs = append(locationIDs, location.LocationID)
+		}
+	}
+	if len(locationIDs) == 0 {
+		return ErrIncomingMatchConflict
+	}
+	captures, err := loadIncomingGroupingCapturesForLocations(ctx, tx, locationIDs)
+	if err != nil {
+		return err
+	}
+	for _, capture := range captures {
+		if i, ok := members[capture.VariantID]; ok {
+			target.Members[i].Captures = append(target.Members[i].Captures, capture)
+		}
+	}
+	input.Captures, err = matchingLayoutTargetReadyCaptures(target)
+	return err
+}
+
+// readCurrentArtistSource requires a repeatable-read snapshot when lock is false.
+func readCurrentArtistSource(ctx context.Context, tx bun.Tx, lock bool) (ProviderSource, error) {
+	if lock {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+			return ProviderSource{}, fmt.Errorf("lock current artist provider configuration: %w", err)
+		}
+	}
+	current, ok, err := catalogMusicBrainzSource(ctx, tx)
+	if err != nil {
+		return ProviderSource{}, err
+	}
+	if !ok {
+		return ProviderSource{}, ErrMatchingCanonicalGraphUnavailable
+	}
+	suffix := ""
+	if lock {
+		suffix = " FOR SHARE"
+	}
+	var source ProviderSource
+	err = tx.NewRaw(`SELECT id, provider_id, namespace, endpoint, configuration_identity FROM provider_source
+		WHERE id=? AND provider_id=? AND endpoint=? AND configuration_identity=?`+suffix,
+		current.ID, current.ProviderID, current.Endpoint, current.ConfigurationIdentity).Scan(ctx, &source)
+	if errors.Is(err, sql.ErrNoRows) {
+		return source, ErrMatchingCanonicalGraphUnavailable
+	}
+	if err != nil {
+		return source, fmt.Errorf("read current artist provider source: %w", err)
+	}
+	return source, nil
+}

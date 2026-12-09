@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -85,9 +83,4 @@ func automaticLyricsRetryLookupInputs(capture metadata.Capture, probedDuration f
 	lookup := initialLyricsLookupMetadata(capture)
 	lookup.Duration = probedDuration
 	return tags, lookup
-}
-
-func validReplacementDigest(value string) bool {
-	decoded, err := hex.DecodeString(value)
-	return err == nil && len(decoded) == sha256.Size && hex.EncodeToString(decoded) == value
 }

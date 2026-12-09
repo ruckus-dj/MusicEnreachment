@@ -70,9 +70,13 @@ func (executor *PublicationExecutor) simplePublicationPreparation(
 			coverInput = &receipt
 		}
 	}
+	lyrics := attempt.PreparedLyrics
+	if attempt.CurrentFirstStart != nil {
+		lyrics = &attempt.CurrentFirstStart.Lyrics
+	}
 	return PublicationSimplePreparation{
 		Commands: commands.PublicationCommandRunner(), FFmpegPath: toolPair.FFmpeg, FFprobePath: toolPair.FFprobe,
 		Validator: validator, Metadata: writer, MetadataReader: metadata.Reader{},
-		PreparedLyrics: attempt.PreparedLyrics, CoverInput: coverInput,
+		PreparedLyrics: lyrics, CoverInput: coverInput,
 	}, nil
 }

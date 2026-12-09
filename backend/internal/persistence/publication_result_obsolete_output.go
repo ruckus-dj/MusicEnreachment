@@ -2,7 +2,6 @@ package persistence
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -70,31 +69,18 @@ func validateObsoletePublicationOutputCleanup(proof *ObsoletePublicationOutputCl
 		return errors.New("commit publication result: superseded output cleanup proof is required")
 	}
 	var ownership PublicationCurrentOwnership
-	if err := decodeStrictJSON(previous.Ownership, &ownership); err != nil || !validInstalledPublicationOwnership(ownership) {
+	if err := decodeStrictJSON(previous.Ownership, &ownership); err != nil || ownership.Version != PublicationCurrentOwnershipVersion {
 		return errors.New("commit publication result: current output ownership is invalid")
 	}
 	identity := ownership.Identity
-	digest, err := hex.DecodeString(identity.SHA256)
-	if err != nil || identity.SizeBytes == nil || identity.MTime == nil ||
+	if identity.SizeBytes == nil || *identity.SizeBytes < 0 || identity.MTime == nil ||
 		proof.Epoch != previous.Epoch || proof.PositionID != previous.PositionID || proof.Generation != previous.Generation ||
 		proof.RelativePath != previous.RelativePath || proof.FileSize != *identity.SizeBytes || proof.ModifiedAt.UnixMicro() != *identity.MTime ||
-		proof.NamespaceClaimID == uuid.Nil || len(digest) != len(proof.SHA256) || !equalBytes(digest, proof.SHA256) {
+		proof.NamespaceClaimID == uuid.Nil {
 		return errors.New("commit publication result: obsolete output cleanup proof does not match CURRENT")
 	}
 	if attempt == nil || proof.PositionID != attempt.PositionID || proof.Generation == attempt.CandidateGeneration {
 		return errors.New("commit publication result: obsolete output cleanup proof has invalid generation")
 	}
 	return nil
-}
-
-func equalBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

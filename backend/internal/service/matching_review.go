@@ -157,22 +157,36 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 				}
 			}
 			for _, release := range proposal.Releases {
-				positions := append([]MatchingReviewLayoutPosition(nil), release.Positions...)
-				if snapshot.Header.FrozenAuthorityVersion != nil && *snapshot.Header.FrozenAuthorityVersion == persistence.MatchingFrozenAuthorityVersion {
-					for index := range positions {
-						positions[index].Medium--
-						positions[index].Position--
-					}
-				}
 				result.Releases = append(result.Releases, MatchingReviewRelease{
 					ProviderReleaseID: release.ProviderReleaseID, ReleaseID: release.ReleaseID,
 					Title: release.Title, TracklistComplete: release.TracklistComplete,
-					Positions: positions,
+					Positions: append([]MatchingReviewLayoutPosition(nil), release.Positions...),
 				})
 			}
 		}
 	}
 	result.AutomaticAssignment = automaticReviewAssignment(snapshot.Header.EvaluationEvidence, groupID, snapshot.Members, savedSelectedRelease)
+	if snapshot.Header.ResultKind == persistence.MatchingFallbackCurrentResultKind {
+		if snapshot.CurrentFallback != nil && savedSelectedRelease != nil {
+			candidates, err := scoreCurrentFallbackReview(ctx, result, *snapshot.CurrentFallback, selectedReleaseID)
+			if err != nil {
+				return MatchingReview{}, err
+			}
+			result.Candidates = candidates
+		}
+		return result, nil
+	}
+	if snapshot.Header.ResultKind == persistence.MatchingArtistCurrentResultKind {
+		if snapshot.CurrentArtist == nil {
+			return MatchingReview{}, fmt.Errorf("current artist review inputs are missing")
+		}
+		candidates, err := scoreMatchingReview(result, snapshot.CurrentArtist.Captures, snapshot.CurrentArtist.Projection, nil)
+		if err != nil {
+			return MatchingReview{}, err
+		}
+		result.Candidates = candidates
+		return result, nil
+	}
 	if reader, ok := s.reader.(matchingReviewInputReader); ok {
 		candidates, err := readScoredMatchingReview(ctx, reader, result, snapshot.Header.EvaluationEvidence)
 		if err != nil {

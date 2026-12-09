@@ -124,9 +124,7 @@ func (s *OutputReset) ResetRuntime(ctx context.Context, expectedTools, expectedO
 		}
 		var semantics settings.FilesystemSemantics
 		prepare := func(ctx context.Context, record func(persistence.OutputResetDirectory) error) error {
-			if err := s.filesystem.PrepareDurable(ctx, newRoot, directories, func(entry settings.ResetDirectoryRecord) error {
-				return record(persistence.OutputResetDirectory{Path: entry.Path, Phase: entry.Phase, Identity: entry.Identity})
-			}); err != nil {
+			if err := s.filesystem.PrepareDurable(ctx, newRoot, directories, record); err != nil {
 				return err
 			}
 			semantics, err = s.probeOutput(newRoot, false)

@@ -20,8 +20,13 @@ import (
 var errInstallConflict = errors.New("installation target changed after preflight")
 
 type installPublicationFile struct {
-	Name   string `json:"name"`
-	SHA256 string `json:"sha256"`
+	Name     string         `json:"name"`
+	SHA256   string         `json:"sha256"`
+	File     *toolFileStamp `json:"file"`
+	Original *toolFileStamp `json:"original,omitempty"`
+	Linking  bool           `json:"linking,omitempty"`
+	Linked   bool           `json:"linked,omitempty"`
+	Restored bool           `json:"restored,omitempty"`
 }
 
 type installPublication struct {
@@ -98,6 +103,10 @@ func loadInstallPublication(staging string, operation *persistence.Operation, in
 		return nil, fmt.Errorf("%w: decode installation publication: %w", errInvalidInstallPublicationEvidence, err)
 	}
 	expected := tools.ExpectedExecutables(snapshot.PackageKind, goos)
+	relative, err := tools.ManagedRelativePath(snapshot.PackageKind, snapshot.ReleaseIdentity)
+	if err != nil {
+		return nil, err
+	}
 	if publication.OperationID != operation.ID || publication.InstallationID != installation.ID ||
 		publication.Root != root || publication.PackageKind != snapshot.PackageKind ||
 		publication.Release != snapshot.ReleaseIdentity ||
@@ -111,7 +120,12 @@ func loadInstallPublication(staging string, operation *persistence.Operation, in
 	}
 	for index, name := range expected {
 		file := publication.Files[index]
-		if file.Name != name || len(file.SHA256) != 64 {
+		target := installTarget(root, relative, name)
+		confirmedIndex := sort.SearchStrings(confirmed, target)
+		isConfirmed := confirmedIndex < len(confirmed) && confirmed[confirmedIndex] == target
+		if file.Name != name || len(file.SHA256) != 64 || file.File == nil || file.File.Type != 0 ||
+			(file.Original != nil) != isConfirmed || (file.Linked && !file.Linking) ||
+			(file.Restored && file.Original == nil) {
 			return nil, fmt.Errorf("%w: installation publication executable identity changed", errInvalidInstallPublicationEvidence)
 		}
 		if _, err := hex.DecodeString(file.SHA256); err != nil {
@@ -170,6 +184,11 @@ func prepareInstallPublication(staging string, operation *persistence.Operation,
 	}
 	for _, name := range tools.ExpectedExecutables(snapshot.PackageKind, goos) {
 		candidate := installCandidate(staging, relative, name)
+		info, err := inspectToolFile(staging, candidate, false)
+		if err != nil {
+			return nil, err
+		}
+		stamp := observeToolFile(info)
 		digest, err := tools.SHA256File(candidate)
 		if err != nil {
 			return nil, fmt.Errorf("hash verified executable: %w", err)
@@ -178,7 +197,16 @@ func prepareInstallPublication(staging string, operation *persistence.Operation,
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return nil, fmt.Errorf("prepare executable destination: %w", err)
 		}
-		publication.Files = append(publication.Files, installPublicationFile{Name: name, SHA256: digest})
+		record := installPublicationFile{Name: name, SHA256: digest, File: &stamp}
+		if index := sort.SearchStrings(confirmed, target); index < len(confirmed) && confirmed[index] == target {
+			info, err := inspectToolFile(root, target, true)
+			if err != nil {
+				return nil, err
+			}
+			original := observeToolFile(info)
+			record.Original = &original
+		}
+		publication.Files = append(publication.Files, record)
 	}
 	if err := saveInstallPublication(staging, publication); err != nil {
 		return nil, err
@@ -224,62 +252,65 @@ func (worker *InstallationWorker) publishInstallFiles(ctx context.Context, stagi
 	if err != nil {
 		return err
 	}
-	confirmed := make(map[string]struct{}, len(publication.Confirmed))
-	for _, path := range publication.Confirmed {
-		confirmed[path] = struct{}{}
-	}
-	for _, file := range publication.Files {
+	for index := range publication.Files {
+		file := &publication.Files[index]
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		target := installTarget(publication.Root, relative, file.Name)
+		backup := installBackup(staging, file.Name)
+		targetInfo, targetErr := inspectToolFile(publication.Root, target, true)
+		if targetErr != nil && !os.IsNotExist(targetErr) {
+			return targetErr
+		}
+		if file.Linking && file.File.matches(targetInfo) {
+			if !file.Linked {
+				return fmt.Errorf("%w: %w", errInstallConflict, ambiguousToolTarget(target))
+			}
+			if file.Original != nil {
+				info, err := inspectToolFile(staging, backup, true)
+				if err != nil || !file.Original.matches(info) {
+					return fmt.Errorf("%w: confirmed original backup changed", errInstallConflict)
+				}
+			}
+			if err := tools.VerifySHA256(target, file.SHA256); err != nil {
+				return fmt.Errorf("%w: published executable failed integrity verification: %v", errInstallConflict, err)
+			}
+			continue
+		}
 		candidate := installCandidate(staging, relative, file.Name)
+		info, err := inspectToolFile(staging, candidate, false)
+		if err != nil {
+			return err
+		}
+		if !file.File.matches(info) {
+			return fmt.Errorf("%w: verified executable metadata changed", errInstallConflict)
+		}
 		if err := tools.VerifySHA256(candidate, file.SHA256); err != nil {
 			return fmt.Errorf("verified executable changed during publication: %w", err)
 		}
-		target := installTarget(publication.Root, relative, file.Name)
-		backup := installBackup(staging, file.Name)
-		_, isConfirmed := confirmed[target]
-		targetInfo, targetErr := os.Lstat(target)
-		if targetErr == nil {
-			candidateInfo, err := os.Lstat(candidate)
-			if err != nil {
-				return err
-			}
-			if targetInfo.Mode().IsRegular() && os.SameFile(targetInfo, candidateInfo) {
-				if isConfirmed {
-					if _, err := os.Lstat(backup); err != nil {
-						return fmt.Errorf("%w: confirmed original backup is missing", errInstallConflict)
-					}
-				}
-				continue
-			}
-		} else if !os.IsNotExist(targetErr) {
-			return targetErr
-		}
-		if isConfirmed {
-			if _, err := os.Lstat(backup); os.IsNotExist(err) {
-				if targetErr != nil {
-					return fmt.Errorf("%w: confirmed original disappeared", errInstallConflict)
-				}
-				if err := os.MkdirAll(filepath.Dir(backup), 0o700); err != nil {
-					return err
-				}
-				if err := os.Rename(target, backup); err != nil {
-					return err
-				}
-			} else if err != nil {
-				return err
-			} else if targetErr == nil {
-				return fmt.Errorf("%w: another file appeared at confirmed target", errInstallConflict)
+		if file.Original != nil {
+			if err := stageToolConflict(staging, target, backup, targetInfo, file.Original, file.Linking); err != nil {
+				return fmt.Errorf("%w: %v", errInstallConflict, err)
 			}
 		} else if targetErr == nil {
 			return fmt.Errorf("%w: unknown executable exists", errInstallConflict)
+		}
+		if !file.Linking || file.Linked {
+			file.Linking, file.Linked = true, false
+			if err := saveInstallPublication(staging, publication); err != nil {
+				return err
+			}
 		}
 		if err := os.Link(candidate, target); err != nil {
 			if os.IsExist(err) {
 				return fmt.Errorf("%w: executable appeared during publication", errInstallConflict)
 			}
 			return fmt.Errorf("%w: cannot link verified executable: %v", errInstallConflict, err)
+		}
+		file.Linked = true
+		if err := saveInstallPublication(staging, publication); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -310,7 +341,7 @@ func (worker *InstallationWorker) rollbackInstallPublication(ctx context.Context
 	return nil
 }
 
-// rollbackInstallFiles performs only ownership-checked filesystem rollback. It
+// rollbackInstallFiles only restores backups into empty destinations. It
 // deliberately makes no operation state transition so recovery and queued retry
 // staging retirement can use it safely.
 func (worker *InstallationWorker) rollbackInstallFiles(ctx context.Context, root, staging string, publication *installPublication) error {
@@ -322,34 +353,46 @@ func (worker *InstallationWorker) rollbackInstallFiles(ctx context.Context, root
 		return err
 	}
 	for index := len(publication.Files) - 1; index >= 0; index-- {
-		file := publication.Files[index]
-		candidate := installCandidate(staging, relative, file.Name)
+		file := &publication.Files[index]
 		target := installTarget(root, relative, file.Name)
 		backup := installBackup(staging, file.Name)
-		candidateInfo, err := os.Lstat(candidate)
-		if err != nil {
-			return fmt.Errorf("read publication ownership witness: %w", err)
+		backupInfo, backupErr := inspectToolFile(staging, backup, true)
+		if backupErr == nil && !file.Original.matches(backupInfo) {
+			return fmt.Errorf("confirmed installation backup changed")
 		}
-		if targetInfo, err := os.Lstat(target); err == nil {
-			if targetInfo.Mode().IsRegular() && os.SameFile(candidateInfo, targetInfo) {
-				if err := os.Remove(target); err != nil {
-					return err
+		if backupErr != nil && !os.IsNotExist(backupErr) {
+			return backupErr
+		}
+		if backupInfo == nil && file.Original != nil && file.Linking && !file.Restored {
+			return fmt.Errorf("confirmed installation backup %q is missing; recover the backup before retrying", backup)
+		}
+		if targetInfo, err := inspectToolFile(root, target, true); err == nil {
+			if !file.Restored || !file.Original.matches(targetInfo) {
+				if (file.Linking && file.File.matches(targetInfo)) || backupInfo != nil {
+					return ambiguousToolTarget(target)
 				}
-			} else if _, backupErr := os.Lstat(backup); backupErr == nil {
-				return fmt.Errorf("unknown executable blocks restoration of confirmed original")
+				continue
 			}
 		} else if !os.IsNotExist(err) {
 			return err
-		}
-		if _, err := os.Lstat(backup); err == nil {
-			if _, err := os.Lstat(target); !os.IsNotExist(err) {
-				return fmt.Errorf("unknown executable blocks restoration of confirmed original")
-			}
-			if err := os.Rename(backup, target); err != nil {
+		} else if backupInfo != nil {
+			if err := os.Link(backup, target); err != nil {
+				if os.IsExist(err) {
+					return ambiguousToolTarget(target)
+				}
 				return err
 			}
-		} else if !os.IsNotExist(err) {
-			return err
+			file.Restored = true
+			if err := saveInstallPublication(staging, publication); err != nil {
+				return err
+			}
+		}
+		// Once restoration is journaled, consume only the private backup.
+		// Terminal cleanup must not remove the journal ahead of a live backup.
+		if backupInfo != nil {
+			if err := os.Remove(backup); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 	}
 	return nil

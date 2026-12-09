@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -125,6 +126,14 @@ func TestRiverTerminalListenerCommittedAndReconnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitID(id)
+
+	for _, terminal := range []string{"cancelled", "discarded"} {
+		id := insert((persistence.AutomaticAlbumFirstCoverArgs{}).Kind())
+		if _, err := db.DB.ExecContext(ctx, `UPDATE river_job SET state=$1,finalized_at=now() WHERE id=$2`, terminal, id); err != nil {
+			t.Fatal(err)
+		}
+		waitID(id)
+	}
 
 	// A failed individual handler forces reconnect and a catch-up. Commit a
 	// second job in the retry interval, when no listener is subscribed.

@@ -464,12 +464,14 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		}
 		request.NamespaceManifest = manifest
 		if request.firstAdmission.sourceSelection != nil {
-			pipelineParent := uuid.Nil
-			if request.firstAdmission.automaticAlbum != nil {
-				pipelineParent = operationID
-			}
-			if err := repository.applyFirstPublicationSourceSelection(ctx, tx, request.PositionID, epoch, pipelineParent, *request.Source, *input.Audio, *request.firstAdmission.sourceSelection); err != nil {
-				return uuid.Nil, err
+			if albumPosition := request.firstAdmission.automaticAlbumPosition; albumPosition == nil || !albumPosition.CurrentData || request.firstAdmission.selectCurrentAlbumSource {
+				pipelineParent := uuid.Nil
+				if request.firstAdmission.automaticAlbum != nil {
+					pipelineParent = operationID
+				}
+				if err := repository.applyFirstPublicationSourceSelection(ctx, tx, request.PositionID, epoch, pipelineParent, *request.Source, *input.Audio, *request.firstAdmission.sourceSelection); err != nil {
+					return uuid.Nil, err
+				}
 			}
 			if err := validateAndLockPublicationSource(ctx, tx, request.PositionID, *request.Source, *input.Audio); err != nil {
 				return uuid.Nil, err
@@ -590,6 +592,15 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		Nodes   []PublicationNamespaceNode `json:"nodes"`
 	}{Version: 1, Nodes: request.NamespaceManifest})
 	attempt := &TrackPublicationAttempt{OperationID: operationID, PositionID: request.PositionID, Epoch: epoch, ExpectedGeneration: request.ExpectedGeneration, CandidateGeneration: request.CandidateGeneration, IntentKind: request.IntentKind, Phase: "queued", ResumeMode: PublicationResumeModePrepare, MatchingConfidence: matchingConfidence, FrozenInputs: frozenInputs, NamespaceManifest: manifest, PreparedLyrics: preparedLyrics}
+	if hook := request.firstAdmission; hook != nil && hook.automaticAlbumPosition != nil && hook.automaticAlbumPosition.CurrentData {
+		if hook.automaticAlbumPosition.Namespace == nil {
+			return uuid.Nil, errors.New("admit current first publication: namespace witness is missing")
+		}
+		attempt.CurrentFirstScope = &CurrentFirstPublicationScope{
+			Version: 1, Album: *hook.automaticAlbum, PositionID: request.PositionID,
+			AssociationID: hook.sourceSelection.AssociationID, Namespace: *hook.automaticAlbumPosition.Namespace,
+		}
+	}
 	if _, err := tx.NewInsert().Model(attempt).Exec(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: create attempt: %w", err)
 	}

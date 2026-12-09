@@ -1,15 +1,10 @@
 package service
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -80,24 +75,23 @@ func (runner *ObsoletePublicationOutputCleanupRunner) Execute(ctx context.Contex
 	return fmt.Errorf("execute obsolete publication output cleanup: %w", err)
 }
 
-func (runner *ObsoletePublicationOutputCleanupRunner) remove(ctx context.Context, authority persistence.ObsoletePublicationOutputCleanup, outputDirectory string) (resultErr error) {
+func (runner *ObsoletePublicationOutputCleanupRunner) remove(ctx context.Context, authority persistence.ObsoletePublicationOutputCleanup, outputDirectory string) error {
+	if authority.ModifiedAt.IsZero() {
+		return errors.New("output authority is missing mtime")
+	}
+	return removeRegisteredOutput(ctx, runner.opener, outputDirectory, authority.RelativePath, authority.NativePath, authority.FileSize, authority.ModifiedAt.UnixMicro())
+}
+
+// removeRegisteredOutput checks a caller-authorized file version under the
+// expected path. Directory IDs and file handles below are current-process
+// guards against path swaps, not part of the frozen authority.
+func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, outputDirectory, relativePath, nativePath string, size, mtime int64) (resultErr error) {
 	rootPath := filepath.Clean(outputDirectory)
-	relativePath := filepath.FromSlash(authority.RelativePath)
-	if !filepath.IsAbs(rootPath) || filepath.Clean(authority.NativePath) != filepath.Join(rootPath, filepath.Clean(relativePath)) || filepath.IsAbs(relativePath) {
+	if !filepath.IsAbs(rootPath) || !persistencePathPortable(relativePath) ||
+		nativePath != filepath.Join(rootPath, filepath.FromSlash(relativePath)) || size < 0 {
 		return errors.New("output authority path does not match runtime output directory")
 	}
-	rel := filepath.Clean(relativePath)
-	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return errors.New("invalid output authority path")
-	}
-	var expectedRoot, expectedParent persistence.PublicationDirectoryIdentity
-	if err := decodeCleanupIdentity(authority.OutputRootIdentity, &expectedRoot); err != nil {
-		return err
-	}
-	if err := decodeCleanupIdentity(authority.ParentIdentity, &expectedParent); err != nil {
-		return err
-	}
-	root, err := runner.opener.OpenRoot(ctx, rootPath)
+	root, err := opener.OpenRoot(ctx, rootPath)
 	if err != nil {
 		return fmt.Errorf("open output root: %w", err)
 	}
@@ -105,14 +99,7 @@ func (runner *ObsoletePublicationOutputCleanupRunner) remove(ctx context.Context
 	if err := root.Verify(ctx); err != nil {
 		return err
 	}
-	identity, err := root.Identity(ctx)
-	if err != nil {
-		return err
-	}
-	if !sameCleanupIdentity(identity, expectedRoot) {
-		return errors.New("output root identity changed")
-	}
-	components := strings.Split(rel, string(filepath.Separator))
+	components := strings.Split(relativePath, "/")
 	parent := root
 	opened := []sourcefs.OutputDirectory{}
 	type pinnedChild struct {
@@ -153,9 +140,6 @@ func (runner *ObsoletePublicationOutputCleanupRunner) remove(ctx context.Context
 	if err != nil {
 		return err
 	}
-	if !sameCleanupIdentity(parentIdentity, expectedParent) {
-		return errors.New("output parent identity changed")
-	}
 	verifyNamespace := func() error {
 		if err := root.Verify(ctx); err != nil {
 			return err
@@ -188,27 +172,6 @@ func (runner *ObsoletePublicationOutputCleanupRunner) remove(ctx context.Context
 		return fmt.Errorf("open obsolete output: %w", err)
 	}
 	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
-	info, err := file.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() != authority.FileSize || info.ModTime().UnixMicro() != authority.ModifiedAt.UnixMicro() {
-		return errors.New("obsolete output metadata changed")
-	}
-	hash := sha256.New()
-	if err := file.Borrow(ctx, func(handle *os.File) error { _, copyErr := io.Copy(hash, handle); return copyErr }); err != nil {
-		return fmt.Errorf("hash obsolete output: %w", err)
-	}
-	if !equalBytes(hash.Sum(nil), authority.SHA256) {
-		return errors.New("obsolete output hash changed")
-	}
-	after, err := file.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, after) || info.Size() != after.Size() || info.ModTime().UnixMicro() != after.ModTime().UnixMicro() {
-		return errors.New("obsolete output changed while hashing")
-	}
 	if err := verifyNamespace(); err != nil {
 		return err
 	}
@@ -216,26 +179,12 @@ func (runner *ObsoletePublicationOutputCleanupRunner) remove(ctx context.Context
 	if !ok {
 		return errors.New("output filesystem does not support safe removal")
 	}
-	return cleanup.RemoveOwnedRegular(ctx, leaf, parentIdentity, after)
-}
-
-func decodeCleanupIdentity(raw json.RawMessage, identity *persistence.PublicationDirectoryIdentity) error {
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(identity); err != nil {
-		return fmt.Errorf("decode output directory identity: %w", err)
+	info, err := file.Stat(ctx)
+	if err != nil {
+		return err
 	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return errors.New("decode output directory identity: trailing data")
+	if !info.Mode().IsRegular() || info.Size() != size || info.ModTime().UnixMicro() != mtime {
+		return errors.New("registered output metadata changed")
 	}
-	if identity.Platform == "" || identity.Volume == "" || identity.FileID == "" {
-		return errors.New("output directory identity is incomplete")
-	}
-	return nil
+	return cleanup.RemoveOwnedRegular(ctx, leaf, parentIdentity, info)
 }
-
-func sameCleanupIdentity(actual sourcefs.DirectoryIdentity, expected persistence.PublicationDirectoryIdentity) bool {
-	return actual.Platform == expected.Platform && actual.Volume == expected.Volume && actual.FileID == expected.FileID
-}
-
-func equalBytes(a, b []byte) bool { return bytes.Equal(a, b) }

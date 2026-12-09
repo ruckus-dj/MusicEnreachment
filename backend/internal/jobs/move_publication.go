@@ -5,18 +5,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 type movePublicationFile struct {
-	Target string `json:"target"`
-	SHA256 string `json:"sha256"`
-	Owned  bool   `json:"owned"`
+	Target   string         `json:"target"`
+	Payload  *toolFileStamp `json:"payload,omitempty"`
+	Original *toolFileStamp `json:"original,omitempty"`
+	Linked   bool           `json:"linked,omitempty"`
+	Restored bool           `json:"restored,omitempty"`
 }
 
 type movePublication struct {
+	Version     int                   `json:"version"`
 	OperationID uuid.UUID             `json:"operation_id"`
 	NewRoot     string                `json:"new_root"`
 	Files       []movePublicationFile `json:"files"`
@@ -46,12 +51,15 @@ func loadMovePublication(staging string, operationID uuid.UUID, snapshot service
 	if err := json.Unmarshal(raw, &publication); err != nil {
 		return nil, fmt.Errorf("decode move publication: %w", err)
 	}
-	if publication.OperationID != operationID || publication.NewRoot != snapshot.NewRoot || len(publication.Files) != len(snapshot.Files) {
+	if publication.Version != 2 || publication.OperationID != operationID || publication.NewRoot != snapshot.NewRoot || len(publication.Files) != len(snapshot.Files) {
 		return nil, fmt.Errorf("move publication identity changed")
 	}
 	for index, file := range snapshot.Files {
 		record := publication.Files[index]
-		if record.Target != filepath.Clean(file.TargetPath) || record.SHA256 != file.SHA256 {
+		if record.Target != filepath.Clean(file.TargetPath) ||
+			(record.Payload != nil && (record.Payload.Type != 0 || record.Payload.Size != file.Size)) ||
+			(record.Original != nil) != slices.Contains(snapshot.ConfirmedConflicts, record.Target) ||
+			(record.Linked && record.Payload == nil) || (record.Restored && record.Original == nil) {
 			return nil, fmt.Errorf("move publication executable identity changed")
 		}
 	}
@@ -60,15 +68,23 @@ func loadMovePublication(staging string, operationID uuid.UUID, snapshot service
 
 func newMovePublication(staging string, operationID uuid.UUID, snapshot service.MoveSnapshot) (*movePublication, error) {
 	publication := &movePublication{
+		Version:     2,
 		OperationID: operationID,
 		NewRoot:     snapshot.NewRoot,
 		Files:       make([]movePublicationFile, len(snapshot.Files)),
 	}
 	for index, file := range snapshot.Files {
-		publication.Files[index] = movePublicationFile{
-			Target: filepath.Clean(file.TargetPath),
-			SHA256: file.SHA256,
+		target := filepath.Clean(file.TargetPath)
+		record := movePublicationFile{Target: target}
+		if slices.Contains(snapshot.ConfirmedConflicts, target) {
+			info, err := inspectToolFile(snapshot.NewRoot, target, true)
+			if err != nil {
+				return nil, err
+			}
+			original := observeToolFile(info)
+			record.Original = &original
 		}
+		publication.Files[index] = record
 	}
 	if err := saveMovePublication(staging, publication); err != nil {
 		return nil, err
@@ -103,34 +119,25 @@ func saveMovePublication(staging string, publication *movePublication) error {
 	return nil
 }
 
-func moveFileWasPublished(file service.MoveFileIdentity, staging string, index int) (bool, error) {
-	targetInfo, err := os.Lstat(file.TargetPath)
-	if os.IsNotExist(err) {
-		return false, nil
+func verifyPublishedMoveTargets(snapshot service.MoveSnapshot, publication *movePublication) error {
+	if publication == nil {
+		return fmt.Errorf("missing move publication journal")
 	}
-	if err != nil {
-		return false, err
-	}
-	payload := filepath.Join(staging, "payload", file.RelativePath, file.Executable)
-	payloadInfo, err := os.Lstat(payload)
-	if err != nil {
-		return false, fmt.Errorf("inspect move publication witness %d: %w", index, err)
-	}
-	return targetInfo.Mode().IsRegular() && os.SameFile(targetInfo, payloadInfo), nil
-}
-
-func ownedMoveTargets(snapshot service.MoveSnapshot, staging string, publication *movePublication) ([]string, error) {
-	owned := make([]string, 0, len(snapshot.Files))
 	for index, file := range snapshot.Files {
-		published, err := moveFileWasPublished(file, staging, index)
+		info, err := inspectToolFile(snapshot.NewRoot, file.TargetPath, false)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if publication.Files[index].Owned || published {
-			if published {
-				owned = append(owned, filepath.Clean(file.TargetPath))
-			}
+		record := publication.Files[index]
+		if record.Payload.matches(info) && !record.Linked {
+			return ambiguousToolTarget(file.TargetPath)
+		}
+		if !record.Payload.matches(info) {
+			return fmt.Errorf("published move target changed")
+		}
+		if err := tools.VerifySHA256(file.TargetPath, file.SHA256); err != nil {
+			return err
 		}
 	}
-	return owned, nil
+	return nil
 }

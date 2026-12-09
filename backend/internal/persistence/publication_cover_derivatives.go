@@ -108,7 +108,10 @@ func (repository *LibraryRepository) SavePublicationCoverDerivativeReady(ctx con
 	if repository == nil || repository.db == nil {
 		return errors.New("save publication cover derivative: library repository is unavailable")
 	}
-	return SavePublicationCoverDerivativeReady(ctx, repository.db, originalSHA256, png)
+	if png == nil {
+		return SavePublicationCoverDerivativeReady(ctx, repository.db, originalSHA256, png)
+	}
+	return repository.SavePublicationCoverDerivativeAndWake(ctx, repository.db, originalSHA256, png)
 }
 
 // SavePublicationCoverDerivativeUnusable durably records that the current
@@ -124,7 +127,24 @@ func (repository *LibraryRepository) SavePublicationCoverDerivativeUnusable(ctx 
 	if repository == nil || repository.db == nil {
 		return errors.New("save publication cover derivative: library repository is unavailable")
 	}
-	return SavePublicationCoverDerivativeUnusable(ctx, repository.db, originalSHA256)
+	return repository.SavePublicationCoverDerivativeAndWake(ctx, repository.db, originalSHA256, nil)
+}
+
+// SavePublicationCoverDerivativeAndWake applies the same write-once contract
+// on the derivative lock's connection and wakes exact selected digests.
+func (repository *LibraryRepository) SavePublicationCoverDerivativeAndWake(ctx context.Context, database bun.IDB, originalSHA256, png []byte) error {
+	return database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		if png == nil {
+			err = SavePublicationCoverDerivativeUnusable(ctx, tx, originalSHA256)
+		} else {
+			err = SavePublicationCoverDerivativeReady(ctx, tx, originalSHA256, png)
+		}
+		if err != nil {
+			return err
+		}
+		return repository.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{digest: originalSHA256})
+	})
 }
 
 func savePublicationCoverDerivativeReadyVersion(ctx context.Context, database bun.IDB, originalSHA256 []byte, version int, png []byte) error {

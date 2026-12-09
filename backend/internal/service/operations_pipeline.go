@@ -70,10 +70,16 @@ type PipelineSubprocesses struct {
 
 // PipelineStage reports one automatic stage of a scan attempt.
 type PipelineStage struct {
-	Name    string
-	Pending int
-	Errors  int
-	Manual  int
+	Name                     string
+	Pending                  int
+	Errors                   int
+	Manual                   int
+	ArtworkFailures          []persistence.ScanPipelineArtworkFailure
+	ArtworkFailuresTruncated bool
+	LyricsFailures           []persistence.ScanPipelineLyricsFailure
+	LyricsFailuresTruncated  bool
+	ManualFailures           []persistence.ScanPipelinePublicationManualFailure
+	ManualFailuresTruncated  bool
 }
 
 // PipelineRun is one recent scan attempt. FinishedAt is set only after the
@@ -250,7 +256,13 @@ func pipelineRunStages(status persistence.ScanPipelineStatus) []PipelineStage {
 		{Name: "analysis", Pending: status.Pending, Errors: status.Failed},
 		{Name: "grouping", Pending: groupingPending},
 		{Name: "matching", Pending: status.Matching.Pending, Errors: status.Matching.TerminalErrors, Manual: status.Matching.ManualRequired},
-		{Name: "publication", Pending: status.Publication.Pending, Errors: status.Publication.TerminalErrors, Manual: status.Publication.ManualRequired},
+		{
+			Name: "publication", Pending: status.Publication.Pending, Errors: status.Publication.TerminalErrors,
+			Manual: status.Publication.ManualRequired, ArtworkFailures: status.ArtworkFailures,
+			ArtworkFailuresTruncated: status.ArtworkFailuresTruncated,
+			LyricsFailures:           status.LyricsFailures, LyricsFailuresTruncated: status.LyricsFailuresTruncated,
+			ManualFailures: status.ManualFailures, ManualFailuresTruncated: status.ManualFailuresTruncated,
+		},
 	}
 }
 

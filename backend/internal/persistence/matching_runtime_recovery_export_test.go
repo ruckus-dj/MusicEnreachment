@@ -18,14 +18,14 @@ type MatchingRuntimeRecoveryCandidateForTest struct {
 	CurrentJob *int64
 }
 
-// RecoverSealedMatchingWakeForTest invokes the production transaction using a
+// RecoverCurrentFallbackDeliveryForTest invokes the production transaction using a
 // previously captured candidate, bypassing only the outer candidate query.
-func (repository *SetupManagerRepository) RecoverSealedMatchingWakeForTest(
+func (repository *SetupManagerRepository) RecoverCurrentFallbackDeliveryForTest(
 	ctx context.Context,
 	client RiverInserter,
 	candidate MatchingRuntimeRecoveryCandidateForTest,
-) (bool, error) {
-	return repository.recoverSealedMatchingWake(ctx, client, matchingRuntimeRecoveryCandidate{
+) error {
+	return repository.recoverCurrentFallbackDelivery(ctx, client, matchingRuntimeRecoveryCandidate{
 		RunID: candidate.RunID, Attempt: candidate.Attempt, Revision: candidate.Revision,
 		Phase: candidate.Phase, CurrentJob: candidate.CurrentJob,
 	})

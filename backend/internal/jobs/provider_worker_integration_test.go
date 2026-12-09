@@ -4,8 +4,6 @@ package jobs
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -237,19 +235,11 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		time.Now().Add(-time.Duration(settings.DefaultMusicBrainzMetadataTTLHours+1)*time.Hour), *accepted.ProviderSourceID, releaseID); err != nil {
 		t.Fatal(err)
 	}
-	var beforeReceipts int
-	if err := db.NewRaw(`SELECT count(*) FROM matching_fallback_lookup_receipt`).Scan(ctx, &beforeReceipts); err != nil {
-		t.Fatal(err)
-	}
 	releaseBody.Store(partial)
 	beforeRequests := requests.Load()
 	failedLookup := startLookup(true)
 	if failedLookup.State != "failed" || requests.Load() <= beforeRequests || readProjection(*accepted.ProviderSourceID) != beforeProjection {
 		t.Fatalf("partial refresh state=%s, calls=%d, projection changed=%t", failedLookup.State, requests.Load()-beforeRequests, readProjection(*accepted.ProviderSourceID) != beforeProjection)
-	}
-	var afterReceipts int
-	if err := db.NewRaw(`SELECT count(*) FROM matching_fallback_lookup_receipt`).Scan(ctx, &afterReceipts); err != nil || afterReceipts != beforeReceipts {
-		t.Fatalf("partial lookup receipts before=%d after=%d err=%v", beforeReceipts, afterReceipts, err)
 	}
 	if _, err := db.NewRaw(`UPDATE provider_response_cache SET payload=?::jsonb WHERE provider_source_id=? AND cache_key=?`, partial, *accepted.ProviderSourceID, *accepted.ProviderCacheKey).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -342,7 +332,7 @@ func TestProviderFetchWorkerArtistLookupPostgreSQL(t *testing.T) {
 // Exercise an actual registered fallback lookup, not just an unrelated explicit
 // lookup: the accepted receipt remains authoritative across a later failed
 // delivery and a legacy cache entry.
-func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
+func TestCurrentFallbackLookupsPreserveAcceptedReleaseProjectionPostgreSQL(t *testing.T) {
 	t.Parallel()
 	fixture := newAnalysisDispatchFixtureWithMetadata(t)
 	db := fixture.database
@@ -490,62 +480,35 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	if op := runProvider(search.ID); op.State != "succeeded" {
 		t.Fatalf("fallback search state=%s/%s", op.State, op.Stage)
 	}
-	var wakeID int64
-	if err := db.NewRaw(`SELECT river_job_id FROM matching_delivery WHERE run_id=? AND consumed_at IS NULL ORDER BY river_job_id DESC LIMIT 1`, parentID).Scan(ctx, &wakeID); err != nil {
-		t.Fatal(err)
+	parent, err := repo.GetOperation(ctx, parentID)
+	if err != nil || parent == nil || parent.RiverJobID == nil {
+		t.Fatalf("read current fallback delivery: operation=%+v err=%v", parent, err)
 	}
+	wakeID := *parent.RiverJobID
 	setMatchingRiverJobRunning(t, ctx, db, wakeID)
-	claim, outcome, err := repo.ClaimMatchingDelivery(ctx, parentID, 1, wakeID, 1)
-	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
-		t.Fatalf("claim matching wake: %+v %v %v", claim, outcome, err)
-	}
 	acquisition := service.NewMatchingAcquisitionService(repo, fetch, client)
-	changed, handled, err := acquisition.Advance(ctx, parentID, 1, wakeID, claim)
+	handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, parentID, wakeID, 1)
 	if err != nil || !handled || !changed {
-		t.Fatalf("advance fallback: changed=%t handled=%t err=%v", changed, handled, err)
+		t.Fatalf("advance current fallback: changed=%t handled=%t err=%v", changed, handled, err)
 	}
-	snapshot, exists, err := repo.GetMatchingAcquisition(ctx, parentID)
-	if err != nil || !exists || snapshot.Phase != persistence.MatchingAcquisitionFallbackHydration {
-		t.Fatalf("fallback hydration=%+v exists=%t err=%v", snapshot, exists, err)
+	var lookups []struct {
+		RequestID uuid.UUID `bun:"request_id"`
+		CacheKey  string    `bun:"cache_key"`
 	}
-	var manifest struct {
-		Lookups []struct {
-			RequestID uuid.UUID `json:"request_id"`
-			ReleaseID string    `json:"release_id"`
-		} `json:"lookups"`
+	if err := db.NewRaw(`SELECT dependency.request_id,dependency.cache_key FROM matching_provider_dependency dependency
+		JOIN operation child ON child.id=dependency.request_id WHERE dependency.parent_run_id=? AND child.kind='provider_release_lookup'`, parentID).Scan(ctx, &lookups); err != nil || len(lookups) != 3 {
+		t.Fatalf("current fallback lookup dependencies=%+v err=%v", lookups, err)
 	}
-	if err := json.Unmarshal(snapshot.Output, &manifest); err != nil || len(manifest.Lookups) != 3 {
-		t.Fatalf("lookup manifest=%s err=%v", snapshot.Output, err)
+	byRelease := make(map[string]uuid.UUID, len(lookups))
+	for _, lookup := range lookups {
+		byRelease[strings.TrimPrefix(lookup.CacheKey, "release-lookup:")] = lookup.RequestID
 	}
-	var lookupID, partialLookupID, pregapLookupID uuid.UUID
-	for _, lookup := range manifest.Lookups {
-		switch lookup.ReleaseID {
-		case releaseID:
-			lookupID = lookup.RequestID
-		case partialReleaseID:
-			partialLookupID = lookup.RequestID
-		case pregapReleaseID:
-			pregapLookupID = lookup.RequestID
-		}
-	}
+	lookupID, partialLookupID, pregapLookupID := byRelease[releaseID], byRelease[partialReleaseID], byRelease[pregapReleaseID]
 	if lookupID == uuid.Nil || partialLookupID == uuid.Nil || pregapLookupID == uuid.Nil {
-		t.Fatalf("missing registered lookup in %s", snapshot.Output)
+		t.Fatalf("missing lookup in %+v", lookups)
 	}
 	if op := runProvider(lookupID); op.State != "succeeded" || op.Stage != "provider_response_saved" {
 		t.Fatalf("fallback lookup state=%s/%s", op.State, op.Stage)
-	}
-	receipt, err := repo.GetMatchingFallbackLookupReceipt(ctx, parentID, lookupID)
-	if err != nil || receipt == nil || receipt.PayloadSHA256 == "" || receipt.ProjectionSHA256 == "" || receipt.AcceptedAt == "" {
-		t.Fatalf("accepted lookup receipt=%+v err=%v", receipt, err)
-	}
-	payloadHash, projectionHash := sha256.Sum256(receipt.Payload), sha256.Sum256(receipt.AcceptedProjection)
-	if receipt.PayloadSHA256 != hex.EncodeToString(payloadHash[:]) || receipt.ProjectionSHA256 != hex.EncodeToString(projectionHash[:]) ||
-		!strings.Contains(string(receipt.Payload), `"Receipt Track"`) || !strings.Contains(string(receipt.AcceptedProjection), releaseID) {
-		t.Fatalf("accepted receipt content or hashes invalid: %+v", receipt)
-	}
-	receiptJSON, err := json.Marshal(receipt)
-	if err != nil {
-		t.Fatal(err)
 	}
 	var acceptedProjection string
 	if err := db.NewRaw(`SELECT fields::text FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, *search.ProviderSourceID, releaseID).Scan(ctx, &acceptedProjection); err != nil {
@@ -569,30 +532,18 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	if op := runProvider(pregapLookupID); op.State != "succeeded" || op.Stage != "provider_cache_reused" || pregapRequests.Load() != 0 {
 		t.Fatalf("pregap cache delivery=%s/%s network calls=%d", op.State, op.Stage, pregapRequests.Load())
 	}
-	pregapReceipt, err := repo.GetMatchingFallbackLookupReceipt(ctx, parentID, pregapLookupID)
-	if err != nil || pregapReceipt == nil {
-		t.Fatalf("pregap receipt=%+v err=%v", pregapReceipt, err)
-	}
-	var accepted persistence.ProviderMatchingSnapshot
-	if err := json.Unmarshal(pregapReceipt.AcceptedProjection, &accepted); err != nil || len(accepted.Releases) != 1 {
-		t.Fatalf("pregap accepted projection=%s err=%v", pregapReceipt.AcceptedProjection, err)
-	}
-	tracks := accepted.Releases[0].Tracks
-	if len(tracks) != 2 || tracks[0].Position != 0 || tracks[0].DisplayedNumber != "0" || tracks[0].RecordingProviderKey != "90000000-0000-4000-8000-0000000000f9" ||
-		tracks[1].Position != 1 || tracks[1].RecordingProviderKey != "90000000-0000-4000-8000-0000000000f7" {
-		t.Fatalf("pregap accepted positions=%+v", tracks)
-	}
 	var fields struct {
 		Tracks []persistence.ProviderNormalizedTrack `json:"normalized_tracks"`
 	}
-	if err := json.Unmarshal(accepted.Releases[0].Fields, &fields); err != nil || len(fields.Tracks) != 2 ||
-		fields.Tracks[0].Position != 0 || fields.Tracks[0].DisplayedNumber != "0" ||
-		fields.Tracks[1].Position != 1 || fields.Tracks[1].DisplayedNumber != "1" {
-		t.Fatalf("pregap normalized tracks=%+v err=%v", fields.Tracks, err)
-	}
-	pregapReceiptJSON, err := json.Marshal(pregapReceipt)
-	if err != nil {
+	var pregapFields []byte
+	if err := db.NewRaw(`SELECT fields FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		*search.ProviderSourceID, pregapReleaseID).Scan(ctx, &pregapFields); err != nil {
 		t.Fatal(err)
+	}
+	if err := json.Unmarshal(pregapFields, &fields); err != nil || len(fields.Tracks) != 2 ||
+		fields.Tracks[0].Position != 0 || fields.Tracks[0].DisplayedNumber != "0" || fields.Tracks[0].RecordingProviderKey != "90000000-0000-4000-8000-0000000000f9" ||
+		fields.Tracks[1].Position != 1 || fields.Tracks[1].DisplayedNumber != "1" || fields.Tracks[1].RecordingProviderKey != "90000000-0000-4000-8000-0000000000f7" {
+		t.Fatalf("pregap normalized tracks=%+v err=%v", fields.Tracks, err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET last_successful_check_at=? WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
 		time.Now().Add(-time.Duration(settings.DefaultMusicBrainzMetadataTTLHours+1)*time.Hour), *search.ProviderSourceID, pregapReleaseID); err != nil {
@@ -605,16 +556,7 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	if op := runProvider(pregapRefresh.ID); op.State != "succeeded" || op.Stage != "provider_response_saved" || pregapRequests.Load() != 1 {
 		t.Fatalf("pregap refresh=%s/%s network calls=%d", op.State, op.Stage, pregapRequests.Load())
 	}
-	pregapAfter, err := repo.GetMatchingFallbackLookupReceipt(ctx, parentID, pregapLookupID)
-	if err != nil || pregapAfter == nil {
-		t.Fatalf("pregap receipt after refresh=%+v err=%v", pregapAfter, err)
-	}
-	pregapAfterJSON, err := json.Marshal(pregapAfter)
-	if err != nil || string(pregapAfterJSON) != string(pregapReceiptJSON) {
-		t.Fatalf("pregap receipt changed: before=%s after=%s err=%v", pregapReceiptJSON, pregapAfterJSON, err)
-	}
-	// Also refresh the same release as the accepted receipt, so the projection
-	// preservation assertion exercises a genuine overwrite attempt.
+	// An invalid refresh must not overwrite the accepted provider projection.
 	partialFirst.Store(true)
 	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET last_successful_check_at=? WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
 		time.Now().Add(-time.Duration(settings.DefaultMusicBrainzMetadataTTLHours+1)*time.Hour), *search.ProviderSourceID, releaseID); err != nil {
@@ -631,21 +573,9 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	if op := runProvider(partialLookupID); op.State != "failed" {
 		t.Fatalf("partial lookup state=%s/%s", op.State, op.Stage)
 	}
-	after, err := repo.GetMatchingFallbackLookupReceipt(ctx, parentID, lookupID)
-	if err != nil || after == nil {
-		t.Fatalf("read preserved receipt=%+v err=%v", after, err)
-	}
-	afterJSON, err := json.Marshal(after)
-	if err != nil || string(afterJSON) != string(receiptJSON) {
-		t.Fatalf("receipt changed: before=%s after=%s err=%v", receiptJSON, afterJSON, err)
-	}
 	var projection string
-	var count int
 	if err := db.NewRaw(`SELECT fields::text FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, *search.ProviderSourceID, releaseID).Scan(ctx, &projection); err != nil || projection != acceptedProjection {
 		t.Fatalf("accepted projection changed: %v", err)
-	}
-	if err := db.NewRaw(`SELECT count(*) FROM matching_fallback_lookup_receipt WHERE request_id=?`, partialLookupID).Scan(ctx, &count); err != nil || count != 0 {
-		t.Fatalf("partial delivery receipt count=%d err=%v", count, err)
 	}
 	// Legacy cache mutation simulates data accepted by an older version; the
 	// subsequent delivery itself still uses the real worker and network.
@@ -664,14 +594,6 @@ func TestFallbackLookupReceiptSurvivesPartialDeliveryPostgreSQL(t *testing.T) {
 	recovered, err := cache.GetCurrentCachedResponse(ctx, *search.ProviderSourceID, "release-lookup:"+partialReleaseID, *search.ProviderConfigurationIdentity)
 	if err != nil || recovered == nil || !strings.Contains(string(recovered.Payload), `"Recovered"`) {
 		t.Fatalf("recovered cache=%+v err=%v", recovered, err)
-	}
-	after, err = repo.GetMatchingFallbackLookupReceipt(ctx, parentID, lookupID)
-	if err != nil || after == nil {
-		t.Fatalf("read receipt after recovery=%+v err=%v", after, err)
-	}
-	afterJSON, err = json.Marshal(after)
-	if err != nil || string(afterJSON) != string(receiptJSON) {
-		t.Fatalf("recovery changed receipt: before=%s after=%s err=%v", receiptJSON, afterJSON, err)
 	}
 }
 

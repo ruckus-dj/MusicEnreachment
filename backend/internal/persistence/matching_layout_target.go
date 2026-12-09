@@ -271,7 +271,7 @@ func matchingLayoutTargetPairThreshold(ctx context.Context, tx bun.Tx) (string, 
 	return readMatchingLayoutPairThreshold(ctx, tx, true)
 }
 
-func readMatchingLayoutPairThreshold(ctx context.Context, tx bun.Tx, lock bool) (string, error) {
+func readMatchingLayoutPairThreshold(ctx context.Context, tx bun.IDB, lock bool) (string, error) {
 	threshold := *appsettings.DefaultRuntimeSettingsExpected().MatchingPairThreshold
 	var stored string
 	query := `SELECT setting_value FROM app_setting WHERE setting_name=?`

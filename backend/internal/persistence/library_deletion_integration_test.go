@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -91,8 +92,8 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, []any{sharedVariant}},
 			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata) VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, []any{targetSourceID, targetTrack, targetVariant}},
 			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata) VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, []any{sharedSourceID, foreignTrack, sharedVariant}},
-			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'root/target.flac','{"size":11}','{}','{}','{}',1,now())`, []any{targetPosition, epoch, targetGeneration}},
-			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'root/foreign.flac','{"size":12}','{}','{}','{}',1,now())`, []any{foreignPosition, epoch, foreignGeneration}},
+			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'root/target.flac','{"version":1,"identity":{"size_bytes":11,"mtime":20}}','{}','{}','{}',1,now())`, []any{targetPosition, epoch, targetGeneration}},
+			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'root/foreign.flac','{"version":1,"identity":{"size_bytes":12,"mtime":20}}','{}','{}','{}',1,now())`, []any{foreignPosition, epoch, foreignGeneration}},
 		} {
 			if _, err := tx.ExecContext(ctx, query.sql, query.args...); err != nil {
 				return err
@@ -147,10 +148,16 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			}
 		}
 		witnesses := make([]json.RawMessage, 0, len(publications))
+		root := t.TempDir()
 		for _, publication := range publications {
+			var ownership PublicationCurrentOwnership
+			if err := decodeStrictJSON(publication.Ownership, &ownership); err != nil {
+				t.Fatal(err)
+			}
 			raw, err := json.Marshal(LibraryDeletionPublicationWitness{
 				PositionID: publication.PositionID, Epoch: publication.Epoch, Generation: publication.Generation,
-				RelativePath: publication.RelativePath, Ownership: publication.Ownership,
+				RelativePath: publication.RelativePath, OutputRoot: root, NativePath: filepath.Join(root, filepath.FromSlash(publication.RelativePath)),
+				FileSize: ownership.Identity.SizeBytes, ModifiedAt: ownership.Identity.MTime,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -445,7 +452,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		{artistTargetPosition2, artistTargetGeneration2, "artist-root/two.flac", 14},
 	} {
 		if _, err := db.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-			VALUES (?,?,?,?::text,jsonb_build_object('size',?), '{}','{}','{}',1,now())`, publication.positionID, epoch,
+			VALUES (?,?,?,?::text,jsonb_build_object('version',1,'identity',jsonb_build_object('size_bytes',?::bigint,'mtime',20)), '{}','{}','{}',1,now())`, publication.positionID, epoch,
 			publication.generation, publication.path, publication.bytes).Exec(ctx); err != nil {
 			t.Fatalf("seed artist CURRENT publication %s: %v", publication.positionID, err)
 		}

@@ -32,21 +32,6 @@ func (fixture *artworkPreparationFixture) PrepareForPublication(ctx context.Cont
 	return fixture.err
 }
 
-func (fixture *artworkPreparationFixture) PrepareForAutomaticAlbum(ctx context.Context, releaseID, _ uuid.UUID) error {
-	return fixture.PrepareForPublication(ctx, releaseID)
-}
-
-type splitArtworkPreparationFixture struct {
-	artworkPreparationFixture
-	automaticCalls int
-	automaticErr   error
-}
-
-func (fixture *splitArtworkPreparationFixture) PrepareForAutomaticAlbum(context.Context, uuid.UUID, uuid.UUID) error {
-	fixture.automaticCalls++
-	return fixture.automaticErr
-}
-
 func TestPrepareFirstCoverUsesNarrowPrimaryArtworkContract(t *testing.T) {
 	releaseID, positionID := uuid.New(), uuid.New()
 	repository := &coverPreparationRepository{snapshots: []*persistence.LibraryFirstPublicationContext{
@@ -249,10 +234,6 @@ func (fixture *relinkingArtworkFixture) PrepareForPublication(context.Context, u
 	return nil
 }
 
-func (fixture *relinkingArtworkFixture) PrepareForAutomaticAlbum(ctx context.Context, releaseID, _ uuid.UUID) error {
-	return fixture.PrepareForPublication(ctx, releaseID)
-}
-
 func TestAdmitFirstRejectsRelinkDuringArtworkPreparation(t *testing.T) {
 	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
 	oldMBID, newMBID := uuid.New(), uuid.New()
@@ -283,110 +264,18 @@ func TestAdmitFirstRejectsRelinkDuringArtworkPreparation(t *testing.T) {
 	}
 }
 
-func TestAdmitAutomaticAlbumPropagatesPendingArtwork(t *testing.T) {
-	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
-	repository.snapshot.EffectiveCover = persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}
-	repository.authoritative.EffectiveCover = repository.snapshot.EffectiveCover
-	repository.snapshot.Sources[0].Selected = true
-	repository.snapshot.Sources[1].Selected = false
-	for index := range repository.snapshot.SourceAssociations {
-		repository.snapshot.SourceAssociations[index].DecisionMethod = "automatic"
-		repository.snapshot.SourceAssociations[index].Selected = index == 0
-	}
-	request := persistence.PublicationAutoAlbumRequest{
-		OutputEpoch: guard.OutputEpoch, ReleaseID: releaseID,
-		Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: positionID, WorkIDs: []uuid.UUID{repository.snapshot.Sources[0].Input.WorkID}}},
-	}
-	edition := uuid.New()
-	repository.snapshot.ArtworkEditionMBID = edition
-	artwork := &artworkPreparationFixture{err: &PublicationAlbumArtworkRequiredError{ReleaseMBID: edition.String()}}
-	prerequisites := &automaticAlbumPrerequisiteFixture{}
-	service := newLibraryPublications(&automaticAlbumAdmissionRepository{repository, prerequisites}, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
-	err := service.AdmitAutomaticAlbum(context.Background(), request)
-	var pending *PublicationAlbumArtworkRequiredError
-	if !errors.As(err, &pending) || pending.ReleaseMBID != edition.String() {
-		t.Fatalf("automatic album error = %v, want artwork handoff for %s", err, edition)
-	}
-	if artwork.calls != 1 {
-		t.Fatalf("automatic album artwork calls = %d", artwork.calls)
-	}
-	if prerequisites.begins != 1 || prerequisites.marks != 0 || repository.manualCalls != 0 {
-		t.Fatalf("pending artwork: begins=%d marks=%d admissions=%d", prerequisites.begins, prerequisites.marks, repository.manualCalls)
-	}
-}
-
-func TestAdmitAutomaticAlbumReplansAfterArtworkEditionChanges(t *testing.T) {
-	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
-	edition := uuid.New()
-	repository.snapshot.ArtworkEditionMBID = edition
-	repository.snapshot.Sources[0].Selected = true
-	repository.snapshot.Sources[1].Selected = false
-	for index := range repository.snapshot.SourceAssociations {
-		repository.snapshot.SourceAssociations[index].DecisionMethod = "automatic"
-		repository.snapshot.SourceAssociations[index].Selected = index == 0
-	}
-	request := persistence.PublicationAutoAlbumRequest{
-		OutputEpoch: guard.OutputEpoch, ReleaseID: releaseID,
-		Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: positionID, WorkIDs: []uuid.UUID{repository.snapshot.Sources[0].Input.WorkID}}},
-	}
-	artwork := &relinkingArtworkFixture{repository: repository, mbid: uuid.New()}
-	prerequisites := &automaticAlbumPrerequisiteFixture{onMark: func(got uuid.UUID) error {
-		if got != repository.snapshot.ArtworkEditionMBID {
-			return persistence.ErrPublicationAlbumEditionChanged
-		}
-		return nil
-	}}
-	service := newLibraryPublications(&automaticAlbumAdmissionRepository{repository, prerequisites}, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).
-		WithPublicationArtwork(artwork)
-	if err := service.AdmitAutomaticAlbum(t.Context(), request); !errors.Is(err, persistence.ErrPublicationAlbumEditionChanged) {
-		t.Fatalf("admission after relink = %v, want a fresh album plan", err)
-	}
-	if prerequisites.begins != 1 || prerequisites.marks != 1 || prerequisites.edition != edition || repository.manualCalls != 0 {
-		t.Fatalf("edition guard: prerequisites=%#v admissions=%d", prerequisites, repository.manualCalls)
-	}
-}
-
-func TestAutomaticAlbumAdmissionUsesOnlySavedArtworkPath(t *testing.T) {
-	repository, runtime, releaseID, positionID, guard := automaticAdmissionFixture(t)
-	repository.snapshot.EffectiveCover = persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}
-	repository.authoritative.EffectiveCover = repository.snapshot.EffectiveCover
-	repository.snapshot.Sources[0].Selected = true
-	repository.snapshot.Sources[1].Selected = false
-	for index := range repository.snapshot.SourceAssociations {
-		repository.snapshot.SourceAssociations[index].DecisionMethod = "automatic"
-		repository.snapshot.SourceAssociations[index].Selected = index == 0
-	}
-	request := persistence.PublicationAutoAlbumRequest{
-		OutputEpoch: guard.OutputEpoch, ReleaseID: releaseID,
-		Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: positionID, WorkIDs: []uuid.UUID{repository.snapshot.Sources[0].Input.WorkID}}},
-	}
-	pending := &PublicationAlbumArtworkRequiredError{ReleaseMBID: uuid.NewString()}
-	artwork := &splitArtworkPreparationFixture{automaticErr: pending}
-	prerequisites := &automaticAlbumPrerequisiteFixture{}
-	service := newLibraryPublications(&automaticAlbumAdmissionRepository{repository, prerequisites}, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"}).WithPublicationArtwork(artwork)
-	if err := service.AdmitAutomaticAlbum(t.Context(), request); !errors.Is(err, pending) {
-		t.Fatalf("automatic preparation result = %v, want the cover handoff", err)
-	}
-	if artwork.automaticCalls != 1 || artwork.calls != 0 {
-		t.Fatalf("automatic/interactive artwork calls = %d/%d, want 1/0", artwork.automaticCalls, artwork.calls)
-	}
-	if prerequisites.begins != 1 || prerequisites.marks != 0 || repository.manualCalls != 0 {
-		t.Fatalf("pending artwork: begins=%d marks=%d admissions=%d", prerequisites.begins, prerequisites.marks, repository.manualCalls)
-	}
-}
-
 func TestManualCoverPreparationUsesInteractiveArtworkBudget(t *testing.T) {
 	releaseID, positionID := uuid.New(), uuid.New()
 	repository := &coverPreparationRepository{snapshots: []*persistence.LibraryFirstPublicationContext{
 		firstPublicationCoverSnapshot(releaseID, positionID, persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}),
 		refreshedCoverSnapshot(releaseID, positionID),
 	}}
-	artwork := &splitArtworkPreparationFixture{}
+	artwork := &artworkPreparationFixture{}
 	service := newLibraryPublications(repository, firstPreviewSettings{}, nil, tools.Platform{}).WithPublicationArtwork(artwork)
 	if _, err := service.prepareFirstCover(context.Background(), releaseID, positionID, repository.snapshots[0]); err != nil {
 		t.Fatal(err)
 	}
-	if artwork.automaticCalls != 0 || artwork.calls != 1 {
-		t.Fatalf("automatic/interactive artwork calls = %d/%d, want 0/1", artwork.automaticCalls, artwork.calls)
+	if artwork.calls != 1 {
+		t.Fatalf("interactive artwork calls = %d, want 1", artwork.calls)
 	}
 }

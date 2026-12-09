@@ -20,6 +20,7 @@ import type {
 import { useI18n } from "../../app/i18n/host";
 import { incomingGroupMatchingHref } from "../../ui/features/incoming/incomingGroupsRoute";
 import {
+  type LibraryPositionTab,
   libraryPositionHref,
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
@@ -77,11 +78,29 @@ function pageShowsState(
       return true;
     case "failed":
     case "running":
-    case "queued":
       return state === status;
+    case "queued":
+      return (
+        state === "queued" ||
+        state === "waiting_dependency" ||
+        state === "waiting_retry"
+      );
     default:
-      return state === "failed" || state === "running";
+      return (
+        state === "failed" ||
+        state === "running" ||
+        state === "waiting_retry" ||
+        state === "unconfirmed"
+      );
   }
+}
+
+// A retry response is a durable snapshot, not a current-list projection. A
+// durable "running" row without display_state must not be presented as active
+// work on its own; mark it unconfirmed until the authoritative list projects it.
+function retryDisplayState(operation: OperationResponse) {
+  if (operation.display_state) return operation.display_state;
+  return operation.state === "running" ? "unconfirmed" : operation.state;
 }
 
 function reconcilePage(
@@ -94,11 +113,15 @@ function reconcilePage(
   const operations = current.data.operations ?? [];
   const previous = operations.find((operation) => operation.id === id);
   if (!previous) return current;
+  const nextDisplayState = next ? retryDisplayState(next) : undefined;
   const staysInResult =
-    next?.id === id && pageShowsState(next.state, page.status);
+    next?.id === id &&
+    nextDisplayState !== undefined &&
+    pageShowsState(nextDisplayState, page.status);
   if (
     staysInResult &&
-    (page.sort !== "state" || previous.state === next.state)
+    (page.sort !== "state" ||
+      (previous.display_state ?? previous.state) === nextDisplayState)
   ) {
     return {
       ...current,
@@ -108,6 +131,9 @@ function reconcilePage(
           operation.id === id
             ? {
                 ...next,
+                ...(next.display_state === undefined && next.state === "running"
+                  ? { display_state: "unconfirmed" as const }
+                  : {}),
                 target_label: next.target_label ?? operation.target_label,
                 target_ref: next.target_ref ?? operation.target_ref,
               }
@@ -129,7 +155,10 @@ function reconcilePage(
   };
 }
 
-function targetHref(ref: OperationTargetRef | undefined) {
+function targetHref(
+  ref: OperationTargetRef | undefined,
+  positionTab?: LibraryPositionTab,
+) {
   if (!ref) return undefined;
   const {
     group_id: groupId,
@@ -142,7 +171,7 @@ function targetHref(ref: OperationTargetRef | undefined) {
   if (ref.kind === "group" && groupId)
     return incomingGroupMatchingHref(groupId);
   if (ref.kind === "position" && releaseId && positionId)
-    return libraryPositionHref(releaseId, positionId);
+    return libraryPositionHref(releaseId, positionId, { tab: positionTab });
   if (ref.kind === "release" && releaseId) return libraryReleaseHref(releaseId);
   if (ref.kind === "artist" && artistId)
     return libraryArtistRouteHref(artistId);
@@ -223,6 +252,7 @@ function operationRow(
   actionsAvailable: boolean,
 ): OperationsScreenRow {
   const failed = operation.state === "failed";
+  const dependency = operation.reconciliation_dependency;
   const actions: OperationsRowAction[] = [];
 
   const canRetry =
@@ -255,11 +285,27 @@ function operationRow(
   return {
     id: operation.id,
     targetLabel: operation.target_label,
-    targetHref: targetHref(operation.target_ref),
+    targetHref: targetHref(
+      operation.target_ref,
+      dependency ? "publication" : undefined,
+    ),
     tool: toolInstallIdentity(operation),
     kind: operation.kind,
     state: operation.state,
+    displayState: operation.display_state,
     stage: operation.stage,
+    retryScheduledAt: operation.retry_scheduled_at,
+    reconciliationDependency: dependency
+      ? {
+          kind: dependency.kind,
+          operationId: dependency.operation_id,
+          state: dependency.state,
+          displayState: dependency.display_state,
+          stage: dependency.stage,
+          safeError: dependency.safe_error,
+          retryScheduledAt: dependency.retry_scheduled_at,
+        }
+      : undefined,
     progress: {
       completed: operation.bytes_completed,
       total: operation.bytes_total,
@@ -361,7 +407,27 @@ export function useOperationsModel({
           attempt: run.attempt,
           target: run.target,
           finishedAt: run.finished_at,
-          stages: run.stages ?? [],
+          stages: (run.stages ?? []).map((stage) => ({
+            name: stage.name,
+            pending: stage.pending,
+            errors: stage.errors,
+            manual: stage.manual,
+            artworkFailures: stage.artwork_failures?.map((failure) => ({
+              reason: failure.reason,
+              releaseId: failure.release_id,
+            })),
+            artworkFailuresTruncated: stage.artwork_failures_truncated,
+            lyricsFailureReleaseIds: stage.lyrics_failures?.map(
+              (failure) => failure.release_id,
+            ),
+            lyricsFailuresTruncated: stage.lyrics_failures_truncated,
+            manualFailures: stage.manual_failures?.map((failure) => ({
+              reason: failure.reason,
+              releaseId: failure.release_id,
+              positionId: failure.position_id,
+            })),
+            manualFailuresTruncated: stage.manual_failures_truncated,
+          })),
         })),
       }
     : { status: pipelineQuery.isPending ? "loading" : "error" };

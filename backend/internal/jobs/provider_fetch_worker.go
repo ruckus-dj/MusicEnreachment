@@ -35,10 +35,10 @@ func (*ProviderFetchWorker) Timeout(job *river.Job[service.ProviderFetchOperatio
 }
 
 func (worker *ProviderFetchWorker) Work(ctx context.Context, job *river.Job[service.ProviderFetchOperationArgs]) error {
-	if worker.fetch == nil || worker.operations == nil || job == nil || job.Args.OperationID == uuid.Nil {
+	if worker.fetch == nil || worker.operations == nil || job == nil || job.JobRow == nil || job.Args.OperationID == uuid.Nil {
 		return fmt.Errorf("provider fetch worker is not configured")
 	}
-	return worker.fetch.ExecuteDurableOperation(ctx, worker.operations, job.Args.OperationID, job.ID)
+	return worker.fetch.ExecuteDurableOperationDelivery(ctx, worker.operations, job.Args.OperationID, job.ID, job.Attempt, job.MaxAttempts)
 }
 
 var _ river.Worker[service.ProviderFetchOperationArgs] = (*ProviderFetchWorker)(nil)

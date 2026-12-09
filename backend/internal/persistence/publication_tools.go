@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/uptrace/bun"
 )
@@ -36,7 +37,7 @@ func (repository *SetupManagerRepository) PublicationToolsForDelivery(ctx contex
 		if !ok || (attempt.Phase != "preparing" && attempt.Phase != "staged") {
 			return nil
 		}
-		input, err := DecodePublicationInputs(attempt.FrozenInputs)
+		input, err := publicationExecutionInputs(attempt)
 		if err != nil {
 			return fmt.Errorf("resolve publication tools: decode frozen inputs: %w", err)
 		}
@@ -68,6 +69,9 @@ func (repository *SetupManagerRepository) PublicationToolsForDelivery(ctx contex
 				return nil
 			}
 			return fmt.Errorf("resolve publication tools: read tools root: %w", err)
+		}
+		if attempt.CurrentFirstStart != nil && filepath.Clean(root) != attempt.CurrentFirstStart.ToolsRoot {
+			return nil
 		}
 		valid = true
 		return nil

@@ -44,6 +44,25 @@ export interface OperationsPipelineStage {
   pending: number;
   errors: number;
   manual: number;
+  artworkFailures?: readonly OperationsPipelineArtworkFailure[];
+  artworkFailuresTruncated?: boolean;
+  lyricsFailureReleaseIds?: readonly string[];
+  lyricsFailuresTruncated?: boolean;
+  manualFailures?: readonly OperationsPipelineManualFailure[];
+  manualFailuresTruncated?: boolean;
+}
+
+export interface OperationsPipelineManualFailure {
+  reason:
+    | "automatic_album_manual_source_required"
+    | "automatic_album_manual_lyrics_required";
+  releaseId: string;
+  positionId: string;
+}
+
+export interface OperationsPipelineArtworkFailure {
+  reason: "automatic_album_cover_unavailable";
+  releaseId: string;
 }
 
 export interface OperationsPipelineRun {

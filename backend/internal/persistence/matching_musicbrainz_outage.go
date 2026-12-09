@@ -41,6 +41,7 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 			AND generation.high_water=target.target_generation
 			AND run.immutable_plan->>'mode'='automatic'
 			AND run.state='failed' AND parent.state='failed' AND run.quiesced_at IS NULL
+			AND acquisition.current_phase <> ?
 			AND EXISTS (
 				SELECT 1 FROM matching_provider_dependency dependency
 				JOIN operation child ON child.id=dependency.request_id
@@ -49,6 +50,8 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 					AND child.state='failed' AND child.stage=?
 					AND child.provider_source_id=run.provider_source_id
 					AND child.provider_configuration_identity=run.provider_configuration_identity
+					AND (acquisition.current_phase<>'fallback_current_wait'
+						OR (dependency.parent_failure_at IS NOT NULL AND child.kind IN ('provider_release_search','provider_recording_search','provider_release_lookup')))
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM matching_provider_dependency dependency
@@ -56,7 +59,8 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 				WHERE dependency.parent_run_id=run.id
 					AND dependency.terminal_outcome='failed'
 					AND (child.stage IS DISTINCT FROM ? OR child.state IS DISTINCT FROM 'failed')
-			)`, groupID, MusicBrainzUnavailableStage, MusicBrainzUnavailableStage).Scan(ctx, &runID)
+			)`, groupID, MatchingAcquisitionArtistRecordingHydration,
+		MusicBrainzUnavailableStage, MusicBrainzUnavailableStage).Scan(ctx, &runID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, nil
 	}

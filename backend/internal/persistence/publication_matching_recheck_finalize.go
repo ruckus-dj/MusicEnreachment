@@ -1,11 +1,8 @@
 package persistence
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -341,7 +338,7 @@ func matchingRecheckMovedMemberMatchesCurrent(member publicationMatchingRecheckM
 	}
 	return current.PositionID == witness.PositionID && current.Epoch == witness.OutputEpoch &&
 		current.Generation == witness.Generation && current.RelativePath == witness.RelativePath &&
-		publicationCurrentMatchesWitness(current, witness.Current, witness.OutputEpoch)
+		publicationCurrentMatchesWitnessFileVersion(current, witness.Current, witness.OutputEpoch)
 }
 
 func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
@@ -423,7 +420,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 		if !exists || member.CommittedAt == nil || member.SamePath || member.OutputEpoch != epoch {
 			return ErrPublicationAdmissionConflict
 		}
-		current, witness, err := lockMatchingRecheckMovedCurrentTx(ctx, tx, member)
+		current, witness, err := lockMatchingRecheckMovedCurrentWith(ctx, tx, member, publicationCurrentMatchesWitnessFileVersion)
 		if err != nil {
 			return err
 		}
@@ -485,7 +482,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 
 // validateMatchingRecheckMovedOutputProof requires the native evidence returned
 // by capture to describe the exact predecessor CURRENT and claim, including the
-// frozen owned bytes.
+// frozen file version.
 func validateMatchingRecheckMovedOutputProof(
 	member *publicationMatchingRecheckMember,
 	current TrackPublication,
@@ -504,18 +501,10 @@ func validateMatchingRecheckMovedOutputProof(
 	if ownership.SizeBytes == nil || *ownership.SizeBytes < 0 || ownership.MTime == nil {
 		return ErrPublicationAdmissionConflict
 	}
-	digest, err := hex.DecodeString(ownership.SHA256)
-	if err != nil || len(digest) != sha256.Size {
-		return ErrPublicationAdmissionConflict
-	}
 	if proof.Epoch != current.Epoch || proof.PositionID != current.PositionID ||
 		proof.Generation != current.Generation || proof.NamespaceClaimID != *member.PredecessorClaimID ||
 		proof.RelativePath != current.RelativePath || !filepath.IsAbs(proof.NativePath) ||
-		proof.FileSize != *ownership.SizeBytes || proof.ModifiedAt.UnixMicro() != *ownership.MTime ||
-		!bytes.Equal(proof.SHA256, digest) ||
-		!validCleanupDirectoryIdentity(proof.OutputRootIdentity) ||
-		!validCleanupDirectoryIdentity(proof.ParentIdentity) ||
-		proof.OutputRootIdentity.Platform != proof.ParentIdentity.Platform {
+		proof.FileSize != *ownership.SizeBytes || proof.ModifiedAt.UnixMicro() != *ownership.MTime {
 		return ErrPublicationAdmissionConflict
 	}
 	return nil
@@ -535,10 +524,12 @@ func lockMatchingRecheckMovedDestinationTx(
 	if err != nil {
 		return fmt.Errorf("lock matching recheck moved destination: %w", err)
 	}
+	var expectedOwnership PublicationCurrentOwnership
 	if destination.PositionID != member.PositionID || destination.Epoch != member.OutputEpoch ||
 		destination.Generation != member.CandidateGeneration || destination.RelativePath == "" ||
 		destination.RelativePath == predecessor.RelativePath || destination.RelativePath != checked.destination.RelativePath ||
-		!sameJSONValue(destination.Ownership, checked.destination.Ownership) {
+		decodeStrictJSON(checked.destination.Ownership, &expectedOwnership) != nil || expectedOwnership.Version != PublicationCurrentOwnershipVersion ||
+		!matchesRegisteredPublicationVersion(destination.Ownership, expectedOwnership.Identity) {
 		return ErrPublicationAdmissionConflict
 	}
 	claimID, err := matchingRecheckMovedDestinationClaim(ctx, tx, destination)

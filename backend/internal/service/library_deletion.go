@@ -7,9 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -82,17 +79,6 @@ type LibraryDeletionPreview struct {
 	persistencePreview persistence.LibraryDeletionPreview
 	witnesses          []json.RawMessage
 	expiresAt          time.Time
-}
-
-type libraryDeletionFrozenOutput struct {
-	persistence.LibraryDeletionPublicationWitness
-	OutputRoot         string                                   `json:"output_root"`
-	NativePath         string                                   `json:"native_path"`
-	OutputRootIdentity persistence.PublicationDirectoryIdentity `json:"output_root_identity"`
-	ParentIdentity     persistence.PublicationDirectoryIdentity `json:"parent_identity"`
-	FileSize           int64                                    `json:"file_size"`
-	ModifiedAt         int64                                    `json:"modified_at_unix_micro"`
-	SHA256             string                                   `json:"sha256"`
 }
 
 // LibraryDeletionService owns only publication cleanup and library row removal.
@@ -169,14 +155,11 @@ func (service *LibraryDeletionService) Preview(ctx context.Context, kind string,
 				}
 				fact.Capturable = true
 				facts = append(facts, fact)
-				witness := libraryDeletionFrozenOutput{
-					LibraryDeletionPublicationWitness: persistence.LibraryDeletionPublicationWitness{
-						PositionID: current.PositionID, Epoch: current.Epoch, Generation: current.Generation,
-						RelativePath: current.RelativePath, Ownership: append(json.RawMessage(nil), current.Ownership...),
-					},
-					OutputRoot: outputRoot, NativePath: captured.NativePath,
-					OutputRootIdentity: captured.OutputRootIdentity, ParentIdentity: captured.ParentIdentity,
-					FileSize: captured.FileSize, ModifiedAt: captured.ModifiedAt.UnixMicro(), SHA256: hex.EncodeToString(captured.SHA256),
+				mtime := captured.ModifiedAt.UnixMicro()
+				witness := persistence.LibraryDeletionPublicationWitness{
+					PositionID: current.PositionID, Epoch: current.Epoch, Generation: current.Generation,
+					RelativePath: current.RelativePath, OutputRoot: filepath.Clean(outputRoot), NativePath: captured.NativePath,
+					FileSize: &captured.FileSize, ModifiedAt: &mtime,
 				}
 				raw, marshalErr := json.Marshal(witness)
 				if marshalErr != nil {
@@ -313,11 +296,11 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 	for _, positionID := range slices.Clone(snapshot.ResidualPublicationIDs) {
 		settled, settleErr := service.repository.SettleLibraryDeletionPublication(ctx, guard, positionID,
 			func(callbackCtx context.Context, raw json.RawMessage) error {
-				witness, err := decodeLibraryDeletionFrozenOutput(raw)
+				witness, err := persistence.DecodeLibraryDeletionPublicationWitness(raw)
 				if err != nil {
 					return fmt.Errorf("decode frozen output authority: %w", err)
 				}
-				return service.removeFrozenOutput(callbackCtx, witness)
+				return removeRegisteredOutput(callbackCtx, service.opener, witness.OutputRoot, witness.RelativePath, witness.NativePath, *witness.FileSize, *witness.ModifiedAt)
 			})
 		if settleErr != nil {
 			return service.fail(ctx, guard, settleErr)
@@ -375,159 +358,6 @@ func (service *LibraryDeletionService) fail(ctx context.Context, guard persisten
 		}
 	}
 	return fmt.Errorf("library deletion failed: %w", cause)
-}
-
-func (service *LibraryDeletionService) removeFrozenOutput(ctx context.Context, witness libraryDeletionFrozenOutput) (resultErr error) {
-	rootPath := filepath.Clean(witness.OutputRoot)
-	relativePath := filepath.FromSlash(witness.RelativePath)
-	if !filepath.IsAbs(rootPath) || !persistencePathPortable(witness.RelativePath) ||
-		filepath.Clean(witness.NativePath) != filepath.Join(rootPath, filepath.Clean(relativePath)) {
-		return errors.New("frozen library deletion path is invalid")
-	}
-	root, err := service.opener.OpenRoot(ctx, rootPath)
-	if err != nil {
-		return fmt.Errorf("open frozen output root: %w", err)
-	}
-	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
-	if err := root.Verify(ctx); err != nil {
-		return err
-	}
-	rootID, err := root.Identity(ctx)
-	if err != nil {
-		return err
-	}
-	if !sameCleanupIdentity(rootID, witness.OutputRootIdentity) {
-		return errors.New("frozen output root identity changed")
-	}
-	components := strings.Split(filepath.Clean(relativePath), string(filepath.Separator))
-	parent := root
-	opened := make([]sourcefs.OutputDirectory, 0, len(components)-1)
-	type pinnedChild struct {
-		name     string
-		identity sourcefs.DirectoryIdentity
-	}
-	chain := make([]pinnedChild, 0, len(components)-1)
-	defer func() {
-		for index := len(opened) - 1; index >= 0; index-- {
-			resultErr = errors.Join(resultErr, opened[index].Close())
-		}
-	}()
-	var traversal sourcefs.OutputDirectoryTraversal
-	if traversal, _ = root.(sourcefs.OutputDirectoryTraversal); traversal == nil {
-		return errors.New("output filesystem does not support safe traversal")
-	}
-	for _, component := range components[:len(components)-1] {
-		child, openErr := traversal.OpenExistingDir(ctx, component)
-		if openErr != nil {
-			return fmt.Errorf("open frozen output parent: %w", openErr)
-		}
-		opened = append(opened, child)
-		identity, identityErr := child.Identity(ctx)
-		if identityErr != nil {
-			return identityErr
-		}
-		if err := parent.VerifyChild(ctx, component, identity); err != nil {
-			return err
-		}
-		chain = append(chain, pinnedChild{name: component, identity: identity})
-		parent = child
-		traversal, _ = child.(sourcefs.OutputDirectoryTraversal)
-		if traversal == nil {
-			return errors.New("output filesystem does not support safe traversal")
-		}
-	}
-	parentID, err := parent.Identity(ctx)
-	if err != nil {
-		return err
-	}
-	if !sameCleanupIdentity(parentID, witness.ParentIdentity) {
-		return errors.New("frozen output parent identity changed")
-	}
-	verifyNamespace := func() error {
-		if err := root.Verify(ctx); err != nil {
-			return err
-		}
-		ancestor := root
-		for index, item := range chain {
-			if err := ancestor.VerifyChild(ctx, item.name, item.identity); err != nil {
-				return err
-			}
-			ancestor = opened[index]
-		}
-		return nil
-	}
-	if err := verifyNamespace(); err != nil {
-		return err
-	}
-	mutation, ok := parent.(sourcefs.OutputMutation)
-	if !ok {
-		return errors.New("output filesystem does not support safe removal")
-	}
-	leaf := components[len(components)-1]
-	file, err := mutation.OpenExistingRegular(ctx, leaf)
-	if errors.Is(err, fs.ErrNotExist) {
-		return verifyNamespace()
-	}
-	if err != nil {
-		return fmt.Errorf("open frozen publication output: %w", err)
-	}
-	defer func() { resultErr = errors.Join(resultErr, file.Close()) }()
-	info, err := file.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() != witness.FileSize || info.ModTime().UnixMicro() != witness.ModifiedAt {
-		return errors.New("frozen publication output metadata changed")
-	}
-	hash := sha256.New()
-	if err := file.Borrow(ctx, func(handle *os.File) error { _, copyErr := io.Copy(hash, handle); return copyErr }); err != nil {
-		return fmt.Errorf("hash frozen publication output: %w", err)
-	}
-	if hex.EncodeToString(hash.Sum(nil)) != witness.SHA256 {
-		return errors.New("frozen publication output hash changed")
-	}
-	after, err := file.Stat(ctx)
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, after) || info.Size() != after.Size() || info.ModTime().UnixMicro() != after.ModTime().UnixMicro() {
-		return errors.New("frozen publication output changed while hashing")
-	}
-	if err := verifyNamespace(); err != nil {
-		return err
-	}
-	cleanup, ok := parent.(sourcefs.OutputCleanup)
-	if !ok {
-		return errors.New("output filesystem does not support owned removal")
-	}
-	return cleanup.RemoveOwnedRegular(ctx, leaf, parentID, after)
-}
-
-func decodeLibraryDeletionFrozenOutput(raw json.RawMessage) (libraryDeletionFrozenOutput, error) {
-	var witness libraryDeletionFrozenOutput
-	decoder := json.NewDecoder(strings.NewReader(string(raw)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&witness); err != nil {
-		return witness, err
-	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		return witness, errors.New("frozen output authority has trailing data")
-	}
-	var ownership persistence.PublicationCurrentOwnership
-	if err := json.Unmarshal(witness.Ownership, &ownership); err != nil {
-		return witness, fmt.Errorf("decode frozen CURRENT ownership: %w", err)
-	}
-	if witness.PositionID == uuid.Nil || witness.Epoch == uuid.Nil || witness.Generation == uuid.Nil ||
-		witness.RelativePath == "" || witness.OutputRoot == "" || witness.NativePath == "" ||
-		witness.FileSize < 0 || !validReplacementDigest(witness.SHA256) ||
-		witness.OutputRootIdentity.Platform == "" || witness.OutputRootIdentity.Volume == "" || witness.OutputRootIdentity.FileID == "" ||
-		witness.ParentIdentity.Platform != witness.OutputRootIdentity.Platform || witness.ParentIdentity.Volume == "" || witness.ParentIdentity.FileID == "" ||
-		ownership.Version != persistence.PublicationCurrentOwnershipVersion || ownership.Identity.SizeBytes == nil ||
-		*ownership.Identity.SizeBytes != witness.FileSize || ownership.Identity.MTime == nil || *ownership.Identity.MTime != witness.ModifiedAt ||
-		!strings.EqualFold(ownership.Identity.SHA256, witness.SHA256) {
-		return witness, errors.New("frozen output authority is incomplete or inconsistent")
-	}
-	return witness, nil
 }
 
 func (service *LibraryDeletionService) validateDependencies(ctx context.Context) error {

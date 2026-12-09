@@ -487,7 +487,7 @@ func (repository *SetupManagerRepository) CheckPublicationSourceHoldForDelivery(
 			}
 			return fmt.Errorf("check publication source hold: read attempt: %w", err)
 		}
-		input, err := DecodePublicationInputs(publicationAttempt.FrozenInputs)
+		input, err := publicationExecutionInputs(&publicationAttempt)
 		if err != nil {
 			return fmt.Errorf("check publication source hold: decode frozen inputs: %w", err)
 		}

@@ -3,16 +3,21 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -22,248 +27,198 @@ func (prerequisiteFailInserter) InsertTx(context.Context, *sql.Tx, river.JobArgs
 	return nil, errors.New("injected enqueue failure")
 }
 
-func TestAutomaticAlbumPrerequisitesFanInPostgreSQL(t *testing.T) {
-	for _, name := range []string{"lyrics_first", "cover_first", "concurrent"} {
-		coverFirst := name == "cover_first"
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ctx := t.Context()
-			db := testpostgres.OpenMigratedWithRiver(t)
-			client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
-				river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[persistence.AutomaticAlbumLyricsArgs]) error { return nil }))
-				river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[persistence.AutomaticAlbumPositionArgs]) error { return nil }))
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer listener.Close()
-			repo := persistence.NewSetupManagerRepository(db)
-			applyID, edition := uuid.New(), uuid.New()
-			releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, applyID, edition.String())
-			// An unlinked edition has a definitive no-cover answer.
-			if _, err := db.NewRaw(`DELETE FROM provider_local_release WHERE local_release_id=?`, releaseID).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-			positions := []persistence.PublicationAutoAlbumPosition{{PositionID: uuid.New()}, {PositionID: uuid.New()}}
-			scope, err := json.Marshal(positions)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var epoch uuid.UUID
-			var layout json.RawMessage
-			if err := db.NewRaw(`UPDATE publication_automatic_album SET scope=?::jsonb WHERE apply_operation_id=? RETURNING output_epoch,local_layout`, string(scope), applyID).Scan(ctx, &epoch, &layout); err != nil {
-				t.Fatal(err)
-			}
-			request := persistence.PublicationAutoAlbumRequest{ApplyOperationID: applyID, Delivery: delivery, OutputEpoch: epoch, ReleaseID: releaseID, Scope: positions, LocalLayout: layout}
-			inputs := []persistence.AutomaticAlbumPositionInput{
-				{PositionID: positions[0].PositionID, Fingerprint: "one", LyricsInput: json.RawMessage(`{}`)},
-				{PositionID: positions[1].PositionID, Fingerprint: "two", LyricsInput: json.RawMessage(`{}`)},
-			}
-			for i := 0; i < 2; i++ {
-				if err := repo.BeginAutomaticAlbumPrerequisites(ctx, request, inputs, client); err != nil {
-					t.Fatalf("begin %d: %v", i, err)
-				}
-			}
-			jobID := func(kind string, position uuid.UUID) int64 {
-				t.Helper()
-				var id int64
-				if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args->>'apply_operation_id'=? AND args->>'position_id'=?`, kind, applyID.String(), position.String()).Scan(ctx, &id); err != nil {
-					t.Fatalf("read %s job: %v", kind, err)
-				}
-				return id
-			}
-			execution := func(id int64) persistence.AutomaticAlbumJobExecution {
-				t.Helper()
-				var e persistence.AutomaticAlbumJobExecution
-				e.ID = id
-				if err := db.NewRaw(`SELECT attempt,attempted_at FROM river_job WHERE id=?`, id).Scan(ctx, &e.Attempt, &e.AttemptedAt); err != nil {
-					t.Fatal(err)
-				}
-				return e
-			}
-			count := func(kind string) int {
-				t.Helper()
-				var n int
-				if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?`, kind, applyID.String()).Scan(ctx, &n); err != nil {
-					t.Fatal(err)
-				}
-				return n
-			}
-			if n := count((persistence.AutomaticAlbumLyricsArgs{}).Kind()); n != 2 {
-				t.Fatalf("lyrics jobs after duplicate begin: %d", n)
-			}
-			lyricsID := jobID((persistence.AutomaticAlbumLyricsArgs{}).Kind(), positions[0].PositionID)
-			if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, lyricsID).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-			lyricsArgs := persistence.AutomaticAlbumLyricsArgs{ApplyOperationID: applyID, Delivery: delivery, PositionID: positions[0].PositionID}
-			receipt := persistence.PublicationPreparedLyrics{Source: "none"}
-			cover := func(inserter persistence.RiverInserter) error {
-				return repo.MarkAutomaticAlbumCoverReady(ctx, applyID, delivery, uuid.Nil, inserter)
-			}
-			settle := func(id int64, inserter persistence.RiverInserter) error {
-				e := execution(lyricsID)
-				e.ID = id
-				return repo.SettleAutomaticAlbumLyrics(ctx, lyricsArgs, e, receipt, inserter)
-			}
-			if err := settle(lyricsID+1000000, client); err != nil {
-				t.Fatal(err)
-			}
-			var prepared bool
-			if err := db.NewRaw(`SELECT COALESCE(jsonb_exists(scope->0->'prerequisites', 'prepared'), false) FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &prepared); err != nil || prepared {
-				t.Fatalf("stale lyrics owner persisted receipt: %v, %v", prepared, err)
-			}
-			staleLyrics := execution(lyricsID)
-			if _, err := db.NewRaw(`UPDATE river_job SET attempt=2,attempted_at=clock_timestamp() WHERE id=?`, lyricsID).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-			wrongLyricsTime := execution(lyricsID)
-			wrongLyricsTime.AttemptedAt = nil
-			if input, err := repo.ReadAutomaticAlbumLyricsInput(ctx, lyricsArgs, wrongLyricsTime); err != nil || input != nil {
-				t.Fatalf("wrong lyrics timestamp read = %+v, %v", input, err)
-			}
-			if err := repo.SettleAutomaticAlbumLyrics(ctx, lyricsArgs, wrongLyricsTime, receipt, client); err != nil {
-				t.Fatal(err)
-			}
-			if input, err := repo.ReadAutomaticAlbumLyricsInput(ctx, lyricsArgs, staleLyrics); err != nil || input != nil {
-				t.Fatalf("stale lyrics attempt read = %+v, %v", input, err)
-			}
-			if err := repo.SettleAutomaticAlbumLyrics(ctx, lyricsArgs, staleLyrics, receipt, client); err != nil {
-				t.Fatal(err)
-			}
-			if err := repo.FailAutomaticAlbumLyrics(ctx, lyricsArgs, staleLyrics); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.NewRaw(`SELECT COALESCE(jsonb_exists(scope->0->'prerequisites', 'prepared'), false) FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &prepared); err != nil || prepared {
-				t.Fatalf("stale lyrics attempt changed grant: %v, %v", prepared, err)
-			}
-			if name == "concurrent" {
-				exact := execution(lyricsID)
-				start := make(chan struct{})
-				results := make(chan error, 2)
-				go func() {
-					<-start
-					results <- repo.SettleAutomaticAlbumLyrics(ctx, lyricsArgs, exact, receipt, client)
-				}()
-				go func() {
-					<-start
-					results <- cover(client)
-				}()
-				close(start)
-				for range 2 {
-					if err := <-results; err != nil {
-						t.Fatalf("concurrent predecessor settlement: %v", err)
-					}
-				}
-			} else if coverFirst {
-				if err := cover(client); err != nil {
-					t.Fatal(err)
-				}
-			} else if err := settle(lyricsID, client); err != nil {
-				t.Fatal(err)
-			}
-			if n := count((persistence.AutomaticAlbumPositionArgs{}).Kind()); name != "concurrent" && n != 0 {
-				t.Fatalf("position jobs before both prerequisites: %d", n)
-			}
-			// A failed second handoff must not commit either readiness or a job.
-			if name != "concurrent" {
-				if coverFirst {
-					err = settle(lyricsID, prerequisiteFailInserter{})
-				} else {
-					err = cover(prerequisiteFailInserter{})
-				}
-				if err == nil {
-					t.Fatal("expected enqueue failure")
-				}
-				if n := count((persistence.AutomaticAlbumPositionArgs{}).Kind()); n != 0 {
-					t.Fatalf("position jobs after failed enqueue: %d", n)
-				}
-				if coverFirst {
-					err = settle(lyricsID, client)
-				} else {
-					err = cover(client)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := settle(lyricsID, client); err != nil {
-				t.Fatal(err)
-			}
-			if err := cover(client); err != nil {
-				t.Fatal(err)
-			}
-			if n := count((persistence.AutomaticAlbumPositionArgs{}).Kind()); n != 1 {
-				t.Fatalf("position jobs after duplicate readiness: %d", n)
-			}
-			if err := repo.CompletePublicationAutoAlbumDelivery(ctx, applyID, delivery, true); err != nil {
-				t.Fatal(err)
-			}
-			if ready, err := repo.AutomaticAlbumCoverAlreadyReleased(ctx, applyID, delivery); err != nil || !ready {
-				t.Fatalf("replayed planner interfered with ready child: ready=%v err=%v", ready, err)
-			}
-			positionArgs := persistence.AutomaticAlbumPositionArgs{ApplyOperationID: applyID, Delivery: delivery, PositionID: positions[0].PositionID}
-			positionID := jobID(positionArgs.Kind(), positions[0].PositionID)
-			if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, positionArgs, persistence.AutomaticAlbumJobExecution{ID: positionID, Attempt: 1}); err != nil || ready != nil {
-				t.Fatalf("non-running position read = %+v, %v", ready, err)
-			}
-			if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, positionID).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, positionArgs, persistence.AutomaticAlbumJobExecution{ID: positionID + 1000000, Attempt: 1}); err != nil || ready != nil {
-				t.Fatalf("stale position read = %+v, %v", ready, err)
-			}
-			stalePosition := execution(positionID)
-			if _, err := db.NewRaw(`UPDATE river_job SET attempt=2,attempted_at=clock_timestamp() WHERE id=?`, positionID).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-			wrongPositionTime := execution(positionID)
-			wrongPositionTime.AttemptedAt = nil
-			if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, positionArgs, wrongPositionTime); err != nil || ready != nil {
-				t.Fatalf("wrong position timestamp read = %+v, %v", ready, err)
-			}
-			if err := repo.CompleteAutomaticAlbumReadyPosition(ctx, positionArgs, wrongPositionTime, true); err != nil {
-				t.Fatal(err)
-			}
-			if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, positionArgs, stalePosition); err != nil || ready != nil {
-				t.Fatalf("stale position attempt read = %+v, %v", ready, err)
-			}
-			if err := repo.CompleteAutomaticAlbumReadyPosition(ctx, positionArgs, stalePosition, true); err != nil {
-				t.Fatal(err)
-			}
-			ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, positionArgs, execution(positionID))
-			if err != nil || ready == nil || ready.Lyrics != receipt {
-				t.Fatalf("persisted no-lyrics receipt = %+v, %v", ready, err)
-			}
-			if err := repo.CompleteAutomaticAlbumReadyPosition(ctx, positionArgs, persistence.AutomaticAlbumJobExecution{ID: positionID + 1000000, Attempt: 1}, false); err != nil {
-				t.Fatal(err)
-			}
-			if err := repo.CompleteAutomaticAlbumReadyPosition(ctx, positionArgs, execution(positionID), false); err != nil {
-				t.Fatal(err)
-			}
-			var grants int
-			if err := db.NewRaw(`SELECT count(*) FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &grants); err != nil || grants != 1 {
-				t.Fatalf("grant before last position = %d, %v", grants, err)
-			}
-			secondLyricsID := jobID(lyricsArgs.Kind(), positions[1].PositionID)
-			if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, secondLyricsID).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-			lyricsArgs.PositionID = positions[1].PositionID
-			if err := repo.SettleAutomaticAlbumLyrics(ctx, lyricsArgs, execution(secondLyricsID), receipt, client); err != nil {
-				t.Fatal(err)
-			}
-			positionArgs.PositionID = positions[1].PositionID
-			secondID := jobID(positionArgs.Kind(), positions[1].PositionID)
-			if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, secondID).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err := repo.CompleteAutomaticAlbumReadyPosition(ctx, positionArgs, execution(secondID), false); err != nil {
-				t.Fatal(err)
-			}
-			if err := db.NewRaw(`SELECT count(*) FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &grants); err != nil || grants != 0 {
-				t.Fatalf("grant after last position = %d, %v", grants, err)
-			}
+type automaticAlbumPositionAdmitFunc func(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution) error
+
+func (f automaticAlbumPositionAdmitFunc) AdmitAutomaticAlbumPosition(ctx context.Context, args persistence.AutomaticAlbumPositionArgs, execution persistence.AutomaticAlbumJobExecution) error {
+	return f(ctx, args, execution)
+}
+
+func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[persistence.AutomaticAlbumPositionArgs]) error { return nil }))
+		river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[persistence.PublicationAutoAlbumArgs]) error { return nil }))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	repo := persistence.NewSetupManagerRepository(db)
+	applyID, edition := uuid.New(), uuid.New()
+	releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, applyID, edition.String())
+	position, consumed := uuid.New(), uuid.New()
+	scope := []persistence.PublicationAutoAlbumPosition{{PositionID: position}, {PositionID: consumed}}
+	encoded, err := json.Marshal(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := persistence.PublicationAutoAlbumRequest{ApplyOperationID: applyID, Delivery: delivery, ReleaseID: releaseID, Scope: scope}
+	if _, err := db.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+		VALUES (?,'matching_evaluation_v1','succeeded','succeeded','{}',now())`, applyID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`UPDATE publication_automatic_album SET scope=jsonb_set(?::jsonb,'{1,prerequisites}','{"current_data":true,"done":true}'), local_layout=jsonb_build_object(
+		'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
+		'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb) WHERE apply_operation_id=?
+		RETURNING output_epoch,local_layout`, string(encoded), applyID).Scan(ctx, &request.OutputEpoch, &request.LocalLayout); err != nil {
+		t.Fatal(err)
+	}
+	if released, err := repo.AutomaticAlbumPositionsAlreadyDispatched(ctx, applyID, delivery); err != nil || released {
+		t.Fatalf("consumed sibling blocked the returned slot: released=%t, err=%v", released, err)
+	}
+	if positions, err := repo.ReadAutomaticAlbumConsumedPositions(ctx, applyID, delivery); err != nil || len(positions) != 1 || positions[0] != consumed {
+		t.Fatalf("consumed scope = %v, %v", positions, err)
+	}
+	if _, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{consumed}, client); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+		t.Fatalf("consumed sibling could be dispatched again: %v", err)
+	}
+	if _, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{position}, prerequisiteFailInserter{}); err == nil {
+		t.Fatal("expected atomic insertion failure")
+	}
+	for range 2 {
+		if dispatched, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{position}, client); err != nil || !dispatched {
+			t.Fatalf("dispatch = %t, %v", dispatched, err)
+		}
+	}
+	var jobIDs []int64
+	args := persistence.AutomaticAlbumPositionArgs{ApplyOperationID: applyID, Delivery: delivery, PositionID: position}
+	if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?`, args.Kind(), applyID.String()).Scan(ctx, &jobIDs); err != nil || len(jobIDs) != 1 {
+		t.Fatalf("position deliveries=%v, error=%v", jobIDs, err)
+	}
+	var bareRouting bool
+	if err := db.NewRaw(`SELECT NOT jsonb_exists_any(scope->0->'prerequisites', ARRAY['input','prepared','cover_ready','lyrics_job_id'])
+		FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &bareRouting); err != nil || !bareRouting {
+		t.Fatalf("durable scope recorded asset payload: bare routing=%t, error=%v", bareRouting, err)
+	}
+	if err := repo.CompletePublicationAutoAlbumDelivery(ctx, applyID, delivery, true); err != nil {
+		t.Fatal(err)
+	}
+	var execution persistence.AutomaticAlbumJobExecution
+	execution.ID = jobIDs[0]
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+		WHERE id=? RETURNING attempt,attempted_at`, execution.ID).Scan(ctx, &execution.Attempt, &execution.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, args, execution)
+	if err != nil || ready == nil || !ready.CurrentData {
+		t.Fatalf("ready = %+v, error=%v", ready, err)
+	}
+	deliver := func(args persistence.AutomaticAlbumPositionArgs, execution persistence.AutomaticAlbumJobExecution, outcome error) error {
+		t.Helper()
+		worker := NewAutomaticAlbumPositionWorker(automaticAlbumPositionAdmitFunc(func(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution) error {
+			return outcome
+		}), repo, nil)
+		return worker.Work(ctx, &river.Job[persistence.AutomaticAlbumPositionArgs]{
+			JobRow: &rivertype.JobRow{ID: execution.ID, Attempt: execution.Attempt, MaxAttempts: execution.Attempt, AttemptedAt: execution.AttemptedAt},
+			Args:   args,
 		})
 	}
+	for _, pending := range []error{service.ErrAutomaticAlbumCurrentSourcePending, service.ErrAutomaticAlbumCurrentPositionBusy} {
+		var snooze *river.JobSnoozeError
+		if err := deliver(args, execution, pending); !errors.As(err, &snooze) {
+			t.Fatalf("%v should leave a reconsideration delivery even on the last attempt: %v", pending, err)
+		}
+	}
+	var unfinished bool
+	if err := db.NewRaw(`SELECT completed_at IS NULL FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &unfinished); err != nil || !unfinished {
+		t.Fatalf("scan attribution was falsely completed after source loss: unfinished=%t err=%v", unfinished, err)
+	}
+	if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, args, execution); err != nil || ready == nil {
+		t.Fatalf("source loss settled durable album demand: %+v, %v", ready, err)
+	}
+	var activeAttempt bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM track_publication_attempt WHERE position_id=?)`, position).
+		Scan(ctx, &activeAttempt); err != nil || activeAttempt {
+		t.Fatalf("source loss admitted a publication: active=%t err=%v", activeAttempt, err)
+	}
+	if err := repo.RedispatchCurrentAutomaticAlbumPosition(ctx, args, execution, client); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := repo.ReadAutomaticAlbumReadyPosition(ctx, args, execution); err != nil || ready != nil {
+		t.Fatalf("superseded position can still run: %+v, %v", ready, err)
+	}
+	var freshDelivery uuid.UUID
+	if err := db.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?
+		AND NOT jsonb_exists(scope->0, 'prerequisites') AND scope->1->'prerequisites' @> '{"current_data":true,"done":true}'`,
+		applyID).Scan(ctx, &freshDelivery); err != nil || freshDelivery == delivery {
+		t.Fatalf("dispatcher demand was not restored: fresh=%s, error=%v", freshDelivery, err)
+	}
+	request.Delivery, args.Delivery = freshDelivery, freshDelivery
+	if dispatched, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{position}, client); err != nil || !dispatched {
+		t.Fatalf("fresh dispatch = %t, %v", dispatched, err)
+	}
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+		WHERE kind=? AND args->>'delivery'=? RETURNING id,attempt,attempted_at`, args.Kind(), freshDelivery.String()).
+		Scan(ctx, &execution.ID, &execution.Attempt, &execution.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, execution.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecoverTerminalAutomaticAlbumChildren(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var terminalPositionSettled bool
+	if err := db.NewRaw(`SELECT completed_at IS NOT NULL AND failed
+		AND NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id=?)
+		FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID, applyID).Scan(ctx, &terminalPositionSettled); err != nil || !terminalPositionSettled {
+		t.Fatalf("terminal position was not settled as failed: settled=%t err=%v", terminalPositionSettled, err)
+	}
+}
+
+func TestCurrentAutomaticAlbumCoverUsesExactFrontPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigrated(t)
+	repo := persistence.NewSetupManagerRepository(db)
+	library := persistence.NewLibraryRepository(db)
+	edition := uuid.New()
+	snapshot := &persistence.LibraryFirstPublicationContext{
+		ArtworkEditionMBID:  edition,
+		EffectiveCoverInput: persistence.PublicationAttemptCoverInput{ReleaseID: uuid.New(), Mode: "automatic", State: "absent"},
+	}
+	expectReady := func(want bool) {
+		t.Helper()
+		if got, err := repo.ReadAutomaticAlbumCurrentCover(ctx, snapshot); err != nil || got != want {
+			t.Fatalf("current cover ready = %t, %v; want %t", got, err, want)
+		}
+	}
+	expectReady(false)
+	if err := library.RecordCoverArtArchiveFrontError(ctx, edition.String(), "temporary failure"); err != nil {
+		t.Fatal(err)
+	}
+	expectReady(false)
+	if err := library.MarkCoverArtArchiveFrontAbsent(ctx, edition.String()); err != nil {
+		t.Fatal(err)
+	}
+	expectReady(true)
+	snapshot.EffectiveCoverInput.Mode = "manual"
+	expectReady(false) // A draft is not an applied selection or a no-cover decision.
+	snapshot.EffectiveCoverInput.Mode = "automatic"
+	if err := library.RecordCoverArtArchiveFrontError(ctx, edition.String(), "later refresh failed"); err != nil {
+		t.Fatal(err)
+	}
+	expectReady(false)
+
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := library.SaveCoverArtArchiveFront(ctx, edition.String(), "1", data.Bytes(), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	expectReady(false) // The front exists, but it is not selected.
+	generation := uuid.New()
+	snapshot.EffectiveCoverInput.State, snapshot.EffectiveCoverInput.Generation = "value", &generation
+	digest := sha256.Sum256(data.Bytes())
+	snapshot.EffectiveCoverInput.SHA256 = digest[:]
+	expectReady(false) // Selected, but the derivative is pending.
+	snapshot.EffectiveCoverInput.Derivative.State = persistence.PublicationCoverDerivativeReady
+	expectReady(true)
+	snapshot.ArtworkEditionMBID = uuid.New()
+	expectReady(false) // The selection belongs to a different edition.
+	snapshot.EffectiveCoverInput.Mode = "manual"
+	expectReady(true) // An explicit effective manual choice takes precedence.
 }

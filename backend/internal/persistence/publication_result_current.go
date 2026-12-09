@@ -306,9 +306,28 @@ func providerTagCurrent(current TrackPublication, input PublicationInputs, epoch
 // path, ownership, audio, metadata tags, and assets.
 func publicationCurrentMatchesWitness(current TrackPublication, witness PublicationCurrentWitness, epoch uuid.UUID) bool {
 	var ownership PublicationCurrentOwnership
+	return decodePublicationCurrentContract(current.Ownership, &ownership) == nil &&
+		sameJSONValue(mustPublicationJSON(ownership.Identity), mustPublicationJSON(witness.Ownership)) &&
+		publicationCurrentMatchesWitnessProjection(current, witness, epoch)
+}
+
+func publicationCurrentMatchesWitnessFileVersion(current TrackPublication, witness PublicationCurrentWitness, epoch uuid.UUID) bool {
+	return matchesRegisteredPublicationVersion(current.Ownership, witness.Ownership) &&
+		publicationCurrentMatchesWitnessProjection(current, witness, epoch)
+}
+
+func matchesRegisteredPublicationVersion(raw []byte, expected PublicationFileIdentity) bool {
+	var ownership PublicationCurrentOwnership
+	if decodeStrictJSON(raw, &ownership) != nil || ownership.Version != PublicationCurrentOwnershipVersion {
+		return false
+	}
+	actual := ownership.Identity
+	return actual.SizeBytes != nil && *actual.SizeBytes >= 0 && actual.MTime != nil &&
+		sameOptionalInt64(actual.SizeBytes, expected.SizeBytes) && sameOptionalInt64(actual.MTime, expected.MTime)
+}
+
+func publicationCurrentMatchesWitnessProjection(current TrackPublication, witness PublicationCurrentWitness, epoch uuid.UUID) bool {
 	if current.Epoch != epoch || current.Generation != witness.Generation || current.RelativePath != witness.RelativePath ||
-		decodePublicationCurrentContract(current.Ownership, &ownership) != nil ||
-		!sameJSONValue(mustPublicationJSON(ownership.Identity), mustPublicationJSON(witness.Ownership)) ||
 		!sameJSONValue(current.ActualAssets, mustPublicationJSON(witness.Assets)) {
 		return false
 	}

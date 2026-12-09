@@ -45,7 +45,7 @@ func (prepared PublicationPreparedLyrics) Validate() error {
 			return errors.New("absent prepared lyrics must have no text, digest, or unsupported warning")
 		}
 		return nil
-	case "source", "lrclib":
+	case "source", "lrclib", "manual":
 		if prepared.WarningCode != "" {
 			return errors.New("prepared lyrics with text must not carry a resolution warning")
 		}

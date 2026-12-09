@@ -40,12 +40,12 @@ func insertMatchingCurrentSchemaScope(t *testing.T, ctx context.Context, databas
 		t.Fatalf("create current-schema matching run: %v", err)
 	}
 	if _, err := database.NewRaw(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase,revision)
-		VALUES (?,3,'{}'::jsonb,?,'fallback_applicability',1)`, runID, make([]byte, 32)).Exec(ctx); err != nil {
+		VALUES (?,3,'{}'::jsonb,?,'fallback_current_wait',1)`, runID, make([]byte, 32)).Exec(ctx); err != nil {
 		t.Fatalf("create current-schema acquisition: %v", err)
 	}
 	if _, err := database.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
-		VALUES (?,1,'fallback_applicability','{"stage_index":0}'::jsonb,'{"stage_index":0}'::jsonb,'[]'::jsonb)`, runID).Exec(ctx); err != nil {
-		t.Fatalf("create current-schema applicability phase: %v", err)
+		VALUES (?,1,'fallback_current_wait','{"stage_index":0}'::jsonb,'{"stage_index":0}'::jsonb,'[]'::jsonb)`, runID).Exec(ctx); err != nil {
+		t.Fatalf("create current-schema fallback wait phase: %v", err)
 	}
 	return runID, 1
 }

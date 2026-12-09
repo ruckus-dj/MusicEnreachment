@@ -1080,40 +1080,94 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 	// The classifier locks matching_run before writing quiesced_at; taking the same
 	// row lock here fences a fresh wake when the parent is quiesced or has
 	// completed. Provider outcome settlement remains truthful either way.
+	parentIDs := `SELECT dependency.parent_run_id FROM matching_provider_dependency dependency
+		WHERE dependency.request_id=? AND dependency.terminal_outcome IS NULL`
+	args := []any{operation.ID}
+	if operation.State == "succeeded" && operation.Kind == "provider_recording_lookup" {
+		// An independent request can supply the exact card awaited by a
+		// recording wave, without settling any of that wave's own requests.
+		parentIDs += ` UNION
+			SELECT acquisition.run_id
+			FROM matching_acquisition acquisition
+			JOIN matching_run target ON target.id=acquisition.run_id
+			JOIN matching_acquisition_phase phase ON phase.run_id=acquisition.run_id AND phase.revision=acquisition.revision
+			WHERE target.provider_source_id=? AND target.provider_configuration_identity=?
+				AND target.state IN ('running','waiting_provider') AND target.quiesced_at IS NULL
+				AND phase.phase='artist_recording_hydration'
+				AND (
+					(phase.output->>'recording_hydration_deadline' IS NOT NULL AND EXISTS (
+						SELECT 1 FROM jsonb_array_elements(phase.output->'recording_lookups') lookup
+						WHERE ('recording-lookup:' || (lookup->>'recording_id'))=?))
+					OR (phase.phase='artist_recording_hydration' AND phase.output->>'handoff_recheck_deadline' IS NOT NULL AND EXISTS (
+						SELECT 1 FROM jsonb_array_elements_text(phase.output->'handoff_recording_ids') recording(id)
+						WHERE ('recording-lookup:' || recording.id)=?))
+				)`
+		args = append(args, operation.ProviderSourceID, operation.ProviderConfigurationIdentity, operation.ProviderCacheKey, operation.ProviderCacheKey)
+	}
+	if operation.State == "succeeded" && (operation.Kind == "provider_recording_lookup" || operation.Kind == "provider_release_lookup") {
+		// An unrelated lookup can repair a selected card after acquisition.
+		// Match its logical identity against the selected current layout, not
+		// a recording ID or projection revision saved when computation parked.
+		parentIDs += ` UNION
+			SELECT acquisition.run_id
+			FROM matching_acquisition acquisition
+			JOIN matching_run target ON target.id=acquisition.run_id
+			JOIN matching_acquisition_phase phase ON phase.run_id=target.id AND phase.revision=acquisition.revision
+			WHERE target.provider_source_id=? AND target.provider_configuration_identity=?
+				AND target.state='waiting_provider' AND target.quiesced_at IS NULL
+				AND acquisition.current_phase='artist_current_calculation'
+				AND (
+					(?='provider_release_lookup' AND EXISTS (
+						SELECT 1 FROM jsonb_array_elements_text(phase.input->'release_ids') selection(id)
+						WHERE ('release-lookup:' || selection.id)=?
+					)) OR (?='provider_recording_lookup' AND EXISTS (
+						SELECT 1 FROM provider_source_release_track track
+						JOIN provider_release edition ON edition.id=track.release_id AND edition.provider_id=track.provider_id
+						JOIN provider_recording recording ON recording.id=track.recording_id AND recording.provider_id=track.provider_id
+						JOIN provider_source_entity card ON card.provider_source_id=track.provider_source_id
+							AND card.provider_id=track.provider_id AND card.entity_kind='release' AND card.provider_key=edition.provider_key
+						WHERE track.provider_source_id=target.provider_source_id AND track.present
+							AND jsonb_exists(phase.input->'release_ids', edition.provider_key)
+							AND ('recording-lookup:' || recording.provider_key)=?
+							AND COALESCE((card.field_evidence->'__tracks'->>'authority')::integer,-1)=track.authority
+							AND COALESCE((card.field_evidence->'__tracks'->>'fetch_order')::bigint,-1)=track.fetch_order
+					))
+				)`
+		args = append(args, operation.ProviderSourceID, operation.ProviderConfigurationIdentity,
+			operation.Kind, operation.ProviderCacheKey, operation.Kind, operation.ProviderCacheKey)
+	}
 	parents := make([]matchingDependencyWake, 0)
-	if err := tx.NewRaw(`SELECT dependency.parent_run_id,
-			(run.quiesced_at IS NOT NULL OR run.state='succeeded') AS skip_wake
-		FROM matching_provider_dependency dependency
-		JOIN matching_run run ON run.id=dependency.parent_run_id
-		WHERE dependency.request_id=? AND dependency.terminal_outcome IS NULL
-		ORDER BY dependency.parent_run_id FOR UPDATE OF run`, operation.ID).Scan(ctx, &parents); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := tx.NewRaw(`SELECT run.id AS parent_run_id,
+			(run.quiesced_at IS NOT NULL OR run.state='succeeded' OR EXISTS (
+				SELECT 1 FROM matching_acquisition acquisition
+				JOIN operation current ON current.id=run.operation_id
+				JOIN matching_delivery delivery ON delivery.run_id=run.id AND delivery.operation_attempt=current.attempt
+				JOIN river_job wake ON wake.id=delivery.river_job_id
+				WHERE acquisition.run_id=run.id AND acquisition.current_phase='artist_current_calculation'
+					AND run.state='waiting_provider' AND delivery.consumed_at IS NULL
+					AND wake.kind='matching_evaluation_v1' AND wake.state IN ('available','pending')
+					AND wake.args=jsonb_build_object('operation_id', current.id::text)
+			)) AS skip_wake
+		FROM matching_run run JOIN (`+parentIDs+`) parent ON parent.parent_run_id=run.id
+		ORDER BY run.id FOR UPDATE OF run`, args...).Scan(ctx, &parents); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("lock matching parents for dependency settlement: %w", err)
 	}
-	dependencies := make([]matchingDependencyWake, 0)
-	if err := tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now() WHERE request_id=? AND terminal_outcome IS NULL RETURNING parent_run_id`, operation.State, operation.ID).Scan(ctx, &dependencies); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
+	if _, err := tx.NewRaw(`UPDATE matching_provider_dependency SET terminal_outcome=?, settled_at=now()
+		WHERE request_id=? AND terminal_outcome IS NULL`, operation.State, operation.ID).Exec(ctx); err != nil {
 		return fmt.Errorf("settle matching provider dependencies: %w", err)
 	}
-	if len(dependencies) == 0 {
+	if len(parents) == 0 {
 		return nil
 	}
 	if client == nil {
 		return fmt.Errorf("matching dependency settlement requires a River client")
 	}
-	skipWake := make(map[uuid.UUID]struct{}, len(parents))
 	for _, parent := range parents {
 		if parent.SkipWake {
-			skipWake[parent.RunID] = struct{}{}
-		}
-	}
-	for _, dependency := range dependencies {
-		if _, skip := skipWake[dependency.RunID]; skip {
 			continue
 		}
 		var parentID uuid.UUID
-		if err := tx.NewRaw(`SELECT operation_id FROM matching_run WHERE id=?`, dependency.RunID).Scan(ctx, &parentID); err != nil {
+		if err := tx.NewRaw(`SELECT operation_id FROM matching_run WHERE id=?`, parent.RunID).Scan(ctx, &parentID); err != nil {
 			return fmt.Errorf("load matching parent for dependency wake: %w", err)
 		}
 		inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: parentID}, nil)
@@ -1121,7 +1175,7 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 			return fmt.Errorf("enqueue matching dependency wake: %w", err)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt)
-				SELECT ?, ?, attempt FROM operation WHERE id=? ON CONFLICT (river_job_id) DO NOTHING`, dependency.RunID, inserted.Job.ID, parentID).Exec(ctx); err != nil {
+				SELECT ?, ?, attempt FROM operation WHERE id=? ON CONFLICT (river_job_id) DO NOTHING`, parent.RunID, inserted.Job.ID, parentID).Exec(ctx); err != nil {
 			return fmt.Errorf("record matching dependency wake: %w", err)
 		}
 	}
@@ -1685,33 +1739,22 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 			}
 			return fmt.Errorf("requeue matching apply: current River delivery is not terminal")
 		}
-		var discriminator struct {
-			SchemaVersion int `json:"schema_version"`
+		intent, err := decodeCurrentArtistApplyIntent(current.InputSnapshot, id)
+		if err != nil {
+			return fmt.Errorf("requeue matching apply: %w", err)
 		}
-		if err := json.Unmarshal(current.InputSnapshot, &discriminator); err != nil {
-			return fmt.Errorf("requeue matching apply: immutable snapshot is invalid")
+		if err := validateCurrentArtistApplyAdmission(ctx, tx, intent); err != nil {
+			return fmt.Errorf("requeue matching apply: %w", err)
 		}
-		var intent matchingApplyIntent
-		var snapshotV2 MatchingApplyInputSnapshotV2
-		switch discriminator.SchemaVersion {
-		case 1:
-			intent, err = decodeCanonicalArtistApplyIntent(current.InputSnapshot)
-			if err != nil {
-				return fmt.Errorf("requeue matching apply: %w", err)
-			}
-			if err := validateCanonicalArtistApplyAdmission(ctx, tx, id, intent); err != nil {
-				return fmt.Errorf("requeue matching apply: %w", err)
-			}
-		case 2:
-			var err error
-			snapshotV2, err = DecodeMatchingApplyInputSnapshotV2(current.InputSnapshot)
-			if err != nil || snapshotV2.Authority.GroupID == uuid.Nil || snapshotV2.Authority.ParentRunID == uuid.Nil || snapshotV2.Authority.EvaluationRevision == "" {
-				return fmt.Errorf("requeue matching apply: immutable schema-2 snapshot is invalid")
-			}
-			intent = matchingApplyIntent{SchemaVersion: 2, GroupID: snapshotV2.Authority.GroupID,
-				ParentRunID: snapshotV2.Authority.ParentRunID, EvaluationRevision: snapshotV2.Authority.EvaluationRevision}
-		default:
-			return fmt.Errorf("requeue matching apply: immutable snapshot schema is unsupported")
+		var exact bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM incoming_match_evaluation
+			WHERE group_id=? AND evaluation_revision=? AND target_run_id=? AND result_kind=?
+		)`, intent.GroupID, intent.EvaluationRevision, intent.ParentRunID, intent.Mode).Scan(ctx, &exact); err != nil {
+			return fmt.Errorf("requeue matching apply: check current result: %w", err)
+		}
+		if !exact {
+			return nil
 		}
 		var receipt bool
 		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?)`, id, intent.GroupID).Scan(ctx, &receipt); err != nil {
@@ -1719,204 +1762,6 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		}
 		if receipt {
 			return fmt.Errorf("requeue matching apply: operation already has a receipt")
-		}
-		var requested bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_apply_request WHERE group_id=? AND apply_operation_id=? AND parent_run_id=? AND evaluation_revision=?)`, intent.GroupID, id, intent.ParentRunID, intent.EvaluationRevision).Scan(ctx, &requested); err != nil {
-			return fmt.Errorf("requeue matching apply: validate request: %w", err)
-		}
-		if !requested {
-			return fmt.Errorf("requeue matching apply: request does not match immutable snapshot")
-		}
-		if discriminator.SchemaVersion == 1 {
-			var authoritative bool
-			if err := tx.NewRaw(`SELECT EXISTS (
-				SELECT 1 FROM matching_run run
-				JOIN matching_run_target target ON target.run_id=run.id AND target.group_id=?
-				JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-				JOIN incoming_match_evaluation evaluation ON evaluation.group_id=target.group_id
-				WHERE run.id=? AND run.execution_epoch=? AND run.state='succeeded'
-				AND generation.current_run_id=run.id AND generation.high_water=target.target_generation
-				AND evaluation.evaluation_revision=? AND evaluation.fence_version=2 AND evaluation.target_run_id=run.id
-				AND NOT evaluation.canonical_review_stale
-				AND COALESCE((SELECT mode FROM incoming_group_matching_authority WHERE group_id=target.group_id),'automatic')='automatic'
-				AND COALESCE((SELECT revision FROM incoming_group_matching_authority WHERE group_id=target.group_id),0)=target.authority_revision
-			)`, intent.GroupID, intent.ParentRunID, intent.ExecutionEpoch, intent.EvaluationRevision).Scan(ctx, &authoritative); err != nil {
-				return fmt.Errorf("requeue matching apply: validate canonical artist authority: %w", err)
-			}
-			if !authoritative {
-				return nil
-			}
-		}
-		if discriminator.SchemaVersion == 2 {
-			inputDigest, err := MatchingApplyInputSnapshotV2Digest(snapshotV2)
-			if err != nil {
-				return fmt.Errorf("requeue matching apply: digest immutable schema-2 snapshot: %w", err)
-			}
-			var request struct {
-				Version       int    `bun:"schema_version"`
-				InputSHA      []byte `bun:"input_sha256"`
-				Authority     int    `bun:"frozen_authority_version"`
-				ParentEpoch   int64  `bun:"parent_execution_epoch"`
-				WaitRevision  int64  `bun:"seal_wait_revision"`
-				SealDigest    []byte `bun:"seal_digest"`
-				TargetCapture []byte `bun:"target_capture_sha256"`
-			}
-			if err := tx.NewRaw(`SELECT schema_version,input_sha256,frozen_authority_version,parent_execution_epoch,
-				seal_wait_revision,seal_digest,target_capture_sha256 FROM matching_apply_request WHERE apply_operation_id=?`, id).Scan(ctx, &request); err != nil {
-				return fmt.Errorf("requeue matching apply: read schema-2 request binding: %w", err)
-			}
-			if request.Version != 2 || request.Authority != snapshotV2.Authority.AuthorityVersion ||
-				request.WaitRevision != snapshotV2.Authority.WaitRevision ||
-				!equalDigest(request.InputSHA, mustDecodeHexDigest(inputDigest)) ||
-				!equalDigest(request.SealDigest, mustDecodeHexDigest(snapshotV2.Authority.SealDigest)) ||
-				!equalDigest(request.TargetCapture, mustDecodeHexDigest(snapshotV2.Authority.TargetCaptureDigest)) {
-				return fmt.Errorf("requeue matching apply: schema-2 request binding differs from immutable snapshot")
-			}
-			var parentPublication struct {
-				State      string `bun:"state"`
-				RunState   string `bun:"run_state"`
-				Epoch      int64  `bun:"execution_epoch"`
-				CurrentJob *int64 `bun:"current_river_job_id"`
-				JobID      *int64 `bun:"river_job_id"`
-				Attempt    int    `bun:"attempt"`
-			}
-			if err := tx.NewRaw(`SELECT operation.state,run.state AS run_state,run.execution_epoch,run.current_river_job_id,
-					operation.river_job_id,operation.attempt
-					FROM matching_run run JOIN operation ON operation.id=run.operation_id
-					WHERE run.id=? AND operation.kind='matching_evaluation_v1' FOR UPDATE OF run,operation`, intent.ParentRunID).Scan(ctx, &parentPublication); err != nil {
-				return fmt.Errorf("requeue matching apply: read parent publication authority: %w", err)
-			}
-			if parentPublication.State != "succeeded" || parentPublication.RunState != "succeeded" || parentPublication.JobID == nil ||
-				parentPublication.CurrentJob == nil || *parentPublication.CurrentJob != *parentPublication.JobID || parentPublication.Epoch < 1 ||
-				request.ParentEpoch != parentPublication.Epoch {
-				return fmt.Errorf("requeue matching apply: parent publication epoch is not authoritative")
-			}
-			var parentDelivered bool
-			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_delivery delivery JOIN river_job job ON job.id=delivery.river_job_id
-					WHERE delivery.run_id=? AND delivery.river_job_id=? AND delivery.operation_attempt=?
-					AND delivery.consumed_at IS NOT NULL AND job.state IN ('completed','cancelled','discarded'))`,
-				intent.ParentRunID, *parentPublication.JobID, parentPublication.Attempt).Scan(ctx, &parentDelivered); err != nil {
-				return fmt.Errorf("requeue matching apply: verify terminal parent delivery: %w", err)
-			}
-			if !parentDelivered {
-				return fmt.Errorf("requeue matching apply: terminal parent delivery receipt is missing")
-			}
-			var currentConfiguration string
-			err = tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &currentConfiguration)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			if err != nil {
-				return fmt.Errorf("requeue matching apply: read current MusicBrainz configuration: %w", err)
-			}
-			if currentConfiguration != snapshotV2.Source.RunConfiguration {
-				return nil
-			}
-			seal, found, err := buildMatchingFallbackSealAuthority(ctx, tx, intent.ParentRunID, request.WaitRevision, true)
-			if err != nil {
-				return err
-			}
-			if !found || !supportedFrozenApplyAuthority(seal, snapshotV2.Authority.SealDigest) {
-				return fmt.Errorf("requeue matching apply: unsupported or mismatched canonical frozen authority")
-			}
-			calculation, err := matchingApplyHistoricalCalculationContext(ctx, tx, seal, intent.ParentRunID, request.WaitRevision)
-			if err != nil {
-				return err
-			}
-			if err := recheckFrozenFallbackProviderHistory(ctx, tx, seal); err != nil {
-				if errors.Is(err, ErrIncomingMatchConflict) {
-					return nil
-				}
-				return err
-			}
-			if _, err := RecheckMatchingLayoutTargetTx(ctx, tx, intent.GroupID, MatchingLayoutPolicyVersion, seal.Intent.LayoutTarget); err != nil {
-				if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
-					return nil
-				}
-				return err
-			}
-			var currentSource struct {
-				ProviderID            uuid.UUID `bun:"provider_id"`
-				Endpoint              string    `bun:"endpoint"`
-				ConfigurationIdentity string    `bun:"configuration_identity"`
-			}
-			err = tx.NewRaw(`SELECT provider_id,endpoint,configuration_identity FROM provider_source WHERE id=? FOR SHARE`, snapshotV2.Source.ID).Scan(ctx, &currentSource)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
-			}
-			if err != nil {
-				return fmt.Errorf("requeue matching apply: read current provider source: %w", err)
-			}
-			if currentSource.ProviderID != snapshotV2.Source.ProviderID || currentSource.Endpoint != snapshotV2.Source.Endpoint ||
-				currentSource.ConfigurationIdentity != snapshotV2.Source.ConfigurationIdentity {
-				return nil
-			}
-			var currentAuthority struct {
-				Mode             string     `bun:"mode"`
-				Revision         int64      `bun:"revision"`
-				CapturedRevision *int64     `bun:"authority_revision"`
-				GroupRevision    string     `bun:"group_revision"`
-				CapturedGroup    *string    `bun:"captured_group_revision"`
-				CurrentRun       *uuid.UUID `bun:"current_run_id"`
-				Generation       *int64     `bun:"high_water"`
-				TargetGeneration *int64     `bun:"target_generation"`
-				TargetRunID      *uuid.UUID `bun:"target_run_id"`
-				TargetDigest     []byte     `bun:"target_capture_digest"`
-			}
-			err = tx.NewRaw(`SELECT COALESCE(authority.mode,'automatic') AS mode,COALESCE(authority.revision,0) AS revision,
-				target.authority_revision,group_row.revision AS group_revision,target.captured_group_revision,
-				generation.current_run_id,generation.high_water,target.target_generation,target.run_id AS target_run_id,target.target_capture_digest AS target_capture_digest
-				FROM incoming_group group_row
-				LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=group_row.id
-				LEFT JOIN matching_run_target target ON target.run_id=? AND target.group_id=group_row.id
-				LEFT JOIN incoming_matching_generation generation ON generation.group_id=group_row.id
-				WHERE group_row.id=? FOR UPDATE OF group_row`, intent.ParentRunID, intent.GroupID).Scan(ctx, &currentAuthority)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil // A removed or stale target is not safe to re-enqueue.
-			}
-			if err != nil {
-				return fmt.Errorf("requeue matching apply: read current target authority: %w", err)
-			}
-			if currentAuthority.Mode != "automatic" || currentAuthority.CapturedRevision == nil || currentAuthority.Revision != *currentAuthority.CapturedRevision ||
-				currentAuthority.CapturedGroup == nil || currentAuthority.GroupRevision != *currentAuthority.CapturedGroup || currentAuthority.CurrentRun == nil ||
-				*currentAuthority.CurrentRun != intent.ParentRunID || currentAuthority.Generation == nil || currentAuthority.TargetGeneration == nil ||
-				*currentAuthority.Generation != *currentAuthority.TargetGeneration || currentAuthority.TargetRunID == nil ||
-				*currentAuthority.TargetRunID != intent.ParentRunID ||
-				!equalDigest(currentAuthority.TargetDigest, mustDecodeHexDigest(snapshotV2.Authority.TargetCaptureDigest)) {
-				return nil
-			}
-			var currentEvaluation struct {
-				Revision         string          `bun:"evaluation_revision"`
-				Evidence         json.RawMessage `bun:"evaluation_evidence"`
-				AuthorityVersion *int            `bun:"frozen_authority_version"`
-				FrozenRunID      *uuid.UUID      `bun:"frozen_run_id"`
-				WaitRevision     *int64          `bun:"frozen_wait_revision"`
-				SealDigest       []byte          `bun:"frozen_seal_digest"`
-			}
-			err = tx.NewRaw(`SELECT evaluation_revision,evaluation_evidence,frozen_authority_version,frozen_run_id,
-				frozen_wait_revision,frozen_seal_digest FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, intent.GroupID).Scan(ctx, &currentEvaluation)
-			if errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("requeue matching apply: current published evaluation is missing")
-			}
-			if err != nil {
-				return fmt.Errorf("requeue matching apply: read current published evaluation: %w", err)
-			}
-			if currentEvaluation.Revision != snapshotV2.Authority.EvaluationRevision {
-				return nil // A newer publication should be reviewed, not applied from this retry.
-			}
-			if currentEvaluation.AuthorityVersion == nil || *currentEvaluation.AuthorityVersion != snapshotV2.Authority.AuthorityVersion ||
-				currentEvaluation.FrozenRunID == nil || *currentEvaluation.FrozenRunID != snapshotV2.Authority.ParentRunID ||
-				currentEvaluation.WaitRevision == nil || *currentEvaluation.WaitRevision != snapshotV2.Authority.WaitRevision ||
-				!equalDigest(currentEvaluation.SealDigest, mustDecodeHexDigest(snapshotV2.Authority.SealDigest)) {
-				return nil
-			}
-			decision, err := decodePersistedMatchingDecision(currentEvaluation.Evidence)
-			if err != nil {
-				return fmt.Errorf("requeue matching apply: current published decision is invalid: %w", err)
-			}
-			if err := ValidateMatchingApplyInputSnapshotV2(snapshotV2, seal, calculation, intent.EvaluationRevision, decision); err != nil {
-				return fmt.Errorf("requeue matching apply: published decision differs from sealed snapshot: %w", err)
-			}
 		}
 		if !recoverActive {
 			if err := preserveScanPipelineOperationEnd(ctx, tx, current); err != nil {
@@ -2104,6 +1949,13 @@ func (repository *SetupManagerRepository) retireObsoleteQuiescedMatchingRun(ctx 
 		if !eligible {
 			return nil
 		}
+		canRetire, err := freezeScansBeforeMatchingRetirement(ctx, tx, runID)
+		if err != nil {
+			return fmt.Errorf("preserve scan status before retiring obsolete matching run %s: %w", runID, err)
+		}
+		if !canRetire {
+			return nil
+		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id, cleanup_cutoff, authorization_kind)
 			VALUES (?, LEAST(?, transaction_timestamp() - interval '24 hours'), 'obsolete_quiesced')`, runID, before).Exec(ctx); err != nil {
 			return fmt.Errorf("authorize obsolete quiesced matching run %s: %w", runID, err)
@@ -2112,10 +1964,6 @@ func (repository *SetupManagerRepository) retireObsoleteQuiescedMatchingRun(ctx 
 			{"apply receipts", `DELETE FROM matching_apply_receipt receipt USING matching_apply_request request WHERE request.parent_run_id=? AND request.apply_operation_id=receipt.apply_operation_id`},
 			{"apply requests", `DELETE FROM matching_apply_request WHERE parent_run_id=?`},
 			{"fallback search receipts", `DELETE FROM matching_fallback_search_receipt WHERE run_id=?`},
-			{"fallback lookup receipts", `DELETE FROM matching_fallback_lookup_receipt WHERE run_id=?`},
-			{"fallback evaluation handoffs", `DELETE FROM matching_fallback_evaluation_handoff WHERE run_id=?`},
-			{"fallback authority seals", `DELETE FROM matching_fallback_authority_seal WHERE run_id=?`},
-			{"fallback calculation receipts", `DELETE FROM matching_fallback_calculation_receipt WHERE run_id=?`},
 			{"acquisition phases", `DELETE FROM matching_acquisition_phase WHERE run_id=?`},
 			{"fallback request registrations", `DELETE FROM matching_fallback_request_registration WHERE run_id=?`},
 			{"provider dependencies", `DELETE FROM matching_provider_dependency WHERE parent_run_id=?`},
@@ -2152,12 +2000,13 @@ func obsoleteQuiescedMatchingRunRetirementEligible(ctx context.Context, tx bun.T
 		      AND generation.current_run_id IS DISTINCT FROM run.id)
 		  AND NOT EXISTS (SELECT 1 FROM incoming_matching_generation generation WHERE generation.current_run_id=run.id)
 		  AND NOT EXISTS (SELECT 1 FROM incoming_match_evaluation evaluation
-		    WHERE evaluation.target_run_id=run.id OR evaluation.frozen_run_id=run.id)
+		    WHERE evaluation.target_run_id=run.id)
 		  AND NOT EXISTS (SELECT 1 FROM matching_delivery delivery WHERE delivery.run_id=run.id AND delivery.consumed_at IS NULL)
 		  AND NOT EXISTS (SELECT 1 FROM matching_delivery delivery JOIN river_job job ON job.id=delivery.river_job_id
 		    WHERE delivery.run_id=run.id AND job.state IN ('available','pending','running','retryable','scheduled'))
-		  AND NOT EXISTS (SELECT 1 FROM matching_acquisition_seal seal JOIN river_job job ON job.id=seal.river_job_id
-		    WHERE seal.run_id=run.id AND job.state IN ('available','pending','running','retryable','scheduled'))
+		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request
+		    JOIN publication_automatic_album album ON album.receipt_operation_id=request.apply_operation_id
+		    WHERE request.parent_run_id=run.id)
 		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request LEFT JOIN operation child ON child.id=request.apply_operation_id
 		    LEFT JOIN river_job job ON job.id=child.river_job_id WHERE request.parent_run_id=run.id AND
 		      (child.id IS NULL OR child.state NOT IN ('succeeded','failed') OR child.finished_at IS NULL
@@ -2220,6 +2069,13 @@ func (repository *SetupManagerRepository) retireAutomaticFallbackProof(ctx conte
 		if !eligible {
 			return nil
 		}
+		canRetire, err := freezeScansBeforeMatchingRetirement(ctx, tx, runID)
+		if err != nil {
+			return fmt.Errorf("preserve scan status before retiring fallback run %s: %w", runID, err)
+		}
+		if !canRetire {
+			return nil
+		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id, cleanup_cutoff)
 			VALUES (?, LEAST(?, transaction_timestamp() - interval '24 hours'))`, runID, before).Exec(ctx); err != nil {
 			return fmt.Errorf("authorize fallback run %s retirement: %w", runID, err)
@@ -2231,10 +2087,6 @@ func (repository *SetupManagerRepository) retireAutomaticFallbackProof(ctx conte
 			{"apply receipts", `DELETE FROM matching_apply_receipt receipt USING matching_apply_request request WHERE request.parent_run_id=? AND request.apply_operation_id=receipt.apply_operation_id`},
 			{"apply requests", `DELETE FROM matching_apply_request WHERE parent_run_id=?`},
 			{"fallback search receipts", `DELETE FROM matching_fallback_search_receipt WHERE run_id=?`},
-			{"fallback lookup receipts", `DELETE FROM matching_fallback_lookup_receipt WHERE run_id=?`},
-			{"fallback evaluation handoffs", `DELETE FROM matching_fallback_evaluation_handoff WHERE run_id=?`},
-			{"fallback authority seals", `DELETE FROM matching_fallback_authority_seal WHERE run_id=?`},
-			{"fallback calculation receipts", `DELETE FROM matching_fallback_calculation_receipt WHERE run_id=?`},
 			{"fallback acquisition phases", `DELETE FROM matching_acquisition_phase WHERE run_id=?`},
 			{"fallback request registrations", `DELETE FROM matching_fallback_request_registration WHERE run_id=?`},
 			{"provider dependencies", `DELETE FROM matching_provider_dependency WHERE parent_run_id=?`},
@@ -2265,8 +2117,11 @@ func fallbackRunRetirementEligible(ctx context.Context, tx bun.Tx, runID uuid.UU
 		  AND run.state='succeeded'
 		  AND NOT EXISTS (SELECT 1 FROM incoming_matching_generation generation WHERE generation.current_run_id=run.id)
 		  AND NOT EXISTS (SELECT 1 FROM matching_run_target target JOIN incoming_match_evaluation evaluation
-		    ON evaluation.target_run_id=run.id OR evaluation.frozen_run_id=run.id WHERE target.run_id=run.id)
+		    ON evaluation.target_run_id=run.id WHERE target.run_id=run.id)
 		  AND NOT EXISTS (SELECT 1 FROM matching_delivery delivery WHERE delivery.run_id=run.id AND delivery.consumed_at IS NULL)
+		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request
+		    JOIN publication_automatic_album album ON album.receipt_operation_id=request.apply_operation_id
+		    WHERE request.parent_run_id=run.id)
 		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request JOIN operation child ON child.id=request.apply_operation_id
 		    LEFT JOIN river_job job ON job.id=child.river_job_id WHERE request.parent_run_id=run.id AND
 			      (child.state <> 'succeeded' OR child.finished_at IS NULL OR child.finished_at >= LEAST(?::timestamptz, transaction_timestamp() - interval '24 hours')

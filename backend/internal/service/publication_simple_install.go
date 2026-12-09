@@ -536,6 +536,8 @@ func (executor *PublicationExecutor) openSimpleAudioSource(ctx context.Context, 
 	return inputPath, nil
 }
 
+var errHeldPublicationSourceStamp = errors.New("held publication source changed before preparation")
+
 func resolveSimpleAudioSourcePath(ctx context.Context, rootPath, relativePath string, size int64, mtime time.Time) (string, error) {
 	root, err := sourcefs.NewOpener().OpenRoot(ctx, rootPath)
 	if err != nil {
@@ -552,7 +554,7 @@ func resolveSimpleAudioSourcePath(ctx context.Context, rootPath, relativePath st
 		return "", fmt.Errorf("inspect held publication source: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Size() != size || !info.ModTime().UTC().Truncate(time.Microsecond).Equal(mtime) {
-		return "", errors.New("held publication source changed before preparation")
+		return "", errHeldPublicationSourceStamp
 	}
 	return filepath.Join(rootPath, filepath.FromSlash(relativePath)), nil
 }

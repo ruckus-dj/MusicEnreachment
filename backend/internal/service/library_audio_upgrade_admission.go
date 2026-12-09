@@ -144,7 +144,7 @@ func (service *LibraryPublications) admitAutomaticAudioUpgrade(
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
 	after, err := captureObsoletePublicationOutput(ctx, root, runtimeSettings.OutputDirectory, current.Record, claimID)
-	if err != nil || before.FileSize != after.FileSize || before.ModifiedAt != after.ModifiedAt || !reflect.DeepEqual(before.SHA256, after.SHA256) || before.NativePath != after.NativePath {
+	if err != nil || before.FileSize != after.FileSize || !before.ModifiedAt.Equal(after.ModifiedAt) || before.NativePath != after.NativePath {
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
 	}
 

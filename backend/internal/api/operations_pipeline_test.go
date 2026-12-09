@@ -120,8 +120,18 @@ func newAPIPipeline(scanID uuid.UUID, providerOperationID uuid.UUID, finished *t
 						ScanFinishedAt: finished, Failed: 1,
 					},
 					Matching:    persistence.ScanPipelineStageStatus{Pending: 2, ManualRequired: 1},
-					Publication: persistence.ScanPipelineStageStatus{TerminalErrors: 1},
-					FinishedAt:  finished,
+					Publication: persistence.ScanPipelineStageStatus{TerminalErrors: 1, ManualRequired: 1},
+					ArtworkFailures: []persistence.ScanPipelineArtworkFailure{{
+						Reason: persistence.ScanPipelineAutomaticAlbumCoverUnavailable, ReleaseID: scanID,
+					}},
+					LyricsFailures: []persistence.ScanPipelineLyricsFailure{{
+						Reason: persistence.ScanPipelineAutomaticAlbumLyricsUnavailable, ReleaseID: scanID,
+					}},
+					LyricsFailuresTruncated: true,
+					ManualFailures: []persistence.ScanPipelinePublicationManualFailure{{
+						Reason: persistence.ScanPipelineAutomaticAlbumManualSourceRequired, ReleaseID: scanID, PositionID: providerOperationID,
+					}},
+					FinishedAt: finished,
 				},
 			},
 		},
@@ -167,16 +177,11 @@ func TestGetOperationsPipelineReturnsTheBoundedSnapshot(t *testing.T) {
 			Limit int `json:"limit"`
 		} `json:"subprocesses"`
 		Runs []struct {
-			ScanID     uuid.UUID  `json:"scan_id"`
-			Attempt    int        `json:"attempt"`
-			Target     string     `json:"target"`
-			FinishedAt *time.Time `json:"finished_at"`
-			Stages     []struct {
-				Name    string `json:"name"`
-				Pending int    `json:"pending"`
-				Errors  int    `json:"errors"`
-				Manual  int    `json:"manual"`
-			} `json:"stages"`
+			ScanID     uuid.UUID                     `json:"scan_id"`
+			Attempt    int                           `json:"attempt"`
+			Target     string                        `json:"target"`
+			FinishedAt *time.Time                    `json:"finished_at"`
+			Stages     []api.OperationsPipelineStage `json:"stages"`
 		} `json:"runs"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
@@ -199,6 +204,25 @@ func TestGetOperationsPipelineReturnsTheBoundedSnapshot(t *testing.T) {
 		body.Runs[0].Stages[1].Name != "analysis" || body.Runs[0].Stages[1].Errors != 1 ||
 		body.Runs[0].Stages[3].Name != "matching" || body.Runs[0].Stages[3].Manual != 1 {
 		t.Fatalf("stages = %#v", body.Runs[0].Stages)
+	}
+	publication := body.Runs[0].Stages[4]
+	if publication.Name != "publication" || publication.Errors != 1 || len(publication.ArtworkFailures) != 1 ||
+		publication.ArtworkFailures[0] != (api.OperationsPipelineArtworkFailure{
+			Reason: "automatic_album_cover_unavailable", ReleaseID: scanID,
+		}) || len(body.Runs[0].Stages[3].ArtworkFailures) != 0 {
+		t.Fatalf("publication artwork failure was not included exactly once: %+v", publication)
+	}
+	if len(publication.LyricsFailures) != 1 || !publication.LyricsFailuresTruncated ||
+		publication.LyricsFailures[0] != (api.OperationsPipelineLyricsFailure{
+			Reason: "automatic_album_lyrics_unavailable", ReleaseID: scanID,
+		}) || len(body.Runs[0].Stages[3].LyricsFailures) != 0 {
+		t.Fatalf("publication lyrics failure was not included exactly once: %+v", publication)
+	}
+	if publication.Manual != 1 || len(publication.ManualFailures) != 1 ||
+		publication.ManualFailures[0] != (api.OperationsPipelineManualFailure{
+			Reason: "automatic_album_manual_source_required", ReleaseID: scanID, PositionID: providerOperationID,
+		}) || len(body.Runs[0].Stages[3].ManualFailures) != 0 {
+		t.Fatalf("publication manual review lost its exact position: %+v", publication)
 	}
 	spec := humaAPI.OpenAPI()
 	operation := spec.Paths["/operations/pipeline"].Get

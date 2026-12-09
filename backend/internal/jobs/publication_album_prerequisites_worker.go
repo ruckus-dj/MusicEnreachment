@@ -10,37 +10,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
-type automaticAlbumLyricsPreparer interface {
-	PrepareAutomaticAlbumLyrics(context.Context, persistence.AutomaticAlbumLyricsArgs, persistence.AutomaticAlbumJobExecution) error
-}
-
-type automaticAlbumLyricsFailureRecorder interface {
-	FailAutomaticAlbumLyrics(context.Context, persistence.AutomaticAlbumLyricsArgs, persistence.AutomaticAlbumJobExecution) error
-}
-
-type AutomaticAlbumLyricsWorker struct {
-	river.WorkerDefaults[persistence.AutomaticAlbumLyricsArgs]
-	preparer automaticAlbumLyricsPreparer
-	failures automaticAlbumLyricsFailureRecorder
-}
-
-func NewAutomaticAlbumLyricsWorker(preparer automaticAlbumLyricsPreparer, failures automaticAlbumLyricsFailureRecorder) *AutomaticAlbumLyricsWorker {
-	return &AutomaticAlbumLyricsWorker{preparer: preparer, failures: failures}
-}
-
-func (worker *AutomaticAlbumLyricsWorker) Work(ctx context.Context, job *river.Job[persistence.AutomaticAlbumLyricsArgs]) error {
-	execution := persistence.AutomaticAlbumJobExecution{ID: job.ID, Attempt: job.Attempt, AttemptedAt: job.AttemptedAt}
-	err := worker.preparer.PrepareAutomaticAlbumLyrics(ctx, job.Args, execution)
-	if err == nil || ctx.Err() != nil || job.MaxAttempts < 1 || job.Attempt < job.MaxAttempts {
-		return err
-	}
-	if err := worker.failures.FailAutomaticAlbumLyrics(ctx, job.Args, execution); err != nil {
-		// Do not exhaust the only delivery before its terminal outcome is durable.
-		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
-	}
-	return err
-}
-
 type automaticAlbumPositionAdmitter interface {
 	AdmitAutomaticAlbumPosition(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution) error
 }
@@ -74,6 +43,9 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) || errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) {
+		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
+	}
 	if errors.Is(err, persistence.ErrPublicationAdmissionConflict) ||
 		errors.Is(err, persistence.ErrPublicationPositionNotFound) ||
 		errors.Is(err, persistence.ErrPublicationAlbumDeliveryStale) ||
@@ -84,8 +56,8 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 	if err != nil && (job.MaxAttempts < 1 || job.Attempt < job.MaxAttempts) {
 		return err
 	}
-	if errors.Is(err, service.ErrPublicationAlbumCoverChanged) ||
-		errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) ||
+	if errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged) ||
+		errors.Is(err, service.ErrAutomaticAlbumCurrentInputsChanged) ||
 		errors.Is(err, service.ErrProviderArtworkPending) {
 		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
 	}

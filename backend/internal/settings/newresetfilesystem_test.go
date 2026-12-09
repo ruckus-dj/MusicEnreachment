@@ -2,9 +2,11 @@ package settings
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func resetFilesystemTestTempDir(t *testing.T) string {
@@ -32,10 +34,21 @@ func TestResetFilesystemPrepareAndRollbackOnlyOwnedEmptyDirectories(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(manifest) != 2 || manifest[0].Path != path || manifest[0].Phase != "intent" || manifest[1].Path != path || manifest[1].Phase != "created" || manifest[1].Identity == "" {
+	if len(manifest) != 2 || manifest[0].Path != path || manifest[0].Phase != "intent" || manifest[1].Path != path || manifest[1].Phase != "created" || manifest[1].MTime == nil || manifest[1].SizeBytes == nil {
 		t.Fatalf("unexpected durable manifest: %#v", manifest)
 	}
-	if err := fs.RollbackManifest(context.Background(), manifest); err != nil {
+	encoded, err := json.Marshal(manifest[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 4 || fields["path"] == nil || fields["phase"] == nil || fields["mtime"] == nil || fields["size_bytes"] == nil {
+		t.Fatalf("unexpected journal fields: %s", encoded)
+	}
+	if err := NewResetFilesystem().RollbackManifest(context.Background(), manifest); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
@@ -115,19 +128,20 @@ func TestResetFilesystemDurableManifestSurvivesNewHelper(t *testing.T) {
 			t.Fatalf("manifest[%d] = %#v, want %#v", i, manifest[i], want[i])
 		}
 	}
-	// Creating analysis changes output's metadata on Unix (including its ctime
-	// and link count), but must not invalidate the output directory identity.
-	// A fresh helper represents process restart: rollback must rely only on the
-	// serialized OS identities, not on process-local state.
+	// A fresh helper can remove the unchanged leaf but cannot prove parent
+	// ownership after child creation changed its directory entries.
 	if err := NewResetFilesystem().RollbackManifest(context.Background(), manifest); err != nil {
 		t.Fatalf("fresh-helper rollback could not verify the output/analysis directories: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(root, "output")); !os.IsNotExist(err) {
-		t.Fatalf("recovered output root remains: %v", err)
+	if _, err := os.Lstat(created); !os.IsNotExist(err) {
+		t.Fatalf("recovered output leaf remains: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "output")); err != nil {
+		t.Fatalf("ambiguous parent was not preserved: %v", err)
 	}
 }
 
-func TestResetFilesystemDoesNotRemoveDirectoryAfterIdentityReplacement(t *testing.T) {
+func TestResetFilesystemDoesNotRemoveDirectoryAfterMetadataMismatch(t *testing.T) {
 	root := resetFilesystemTestTempDir(t)
 	path := filepath.Join(root, "output")
 	var manifest []ResetDirectoryRecord
@@ -137,10 +151,6 @@ func TestResetFilesystemDoesNotRemoveDirectoryAfterIdentityReplacement(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Rename the original aside instead of removing it so its inode stays
-	// alive. Removing and immediately recreating the directory can reuse the
-	// same inode (ABA), which would let the replacement inherit the recorded
-	// identity and mask the swap.
 	backup := filepath.Join(root, "original-output")
 	if err := os.Rename(path, backup); err != nil {
 		t.Fatal(err)
@@ -148,19 +158,12 @@ func TestResetFilesystemDoesNotRemoveDirectoryAfterIdentityReplacement(t *testin
 	if err := os.Mkdir(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	original, err := os.Lstat(backup)
-	if err != nil {
+	changed := time.Unix(1_000_000, 0)
+	if err := os.Chtimes(path, changed, changed); err != nil {
 		t.Fatal(err)
-	}
-	replacement, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.SameFile(original, replacement) {
-		t.Fatal("replacement directory reused the original inode; identity check cannot fail closed")
 	}
 	if err := NewResetFilesystem().RollbackManifest(context.Background(), manifest); err == nil {
-		t.Fatal("expected replacement identity to fail closed")
+		t.Fatal("expected replacement metadata to fail closed")
 	}
 	if info, err := os.Stat(path); err != nil || !info.IsDir() {
 		t.Fatalf("replacement directory was removed: %v", err)
@@ -195,10 +198,57 @@ func TestResetFilesystemPlansMissingAncestorChainAndRejectsOtherParents(t *testi
 	if err := filesystem.RollbackManifestForRoot(context.Background(), root, manifest); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(existing, "missing")); !os.IsNotExist(err) {
-		t.Fatalf("planned ancestor remains: %v", err)
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		t.Fatalf("unchanged leaf remains: %v", err)
 	}
-	if err := filesystem.RollbackManifestForRoot(context.Background(), root, []ResetDirectoryRecord{{Path: filepath.Join(base, "unrelated"), Phase: "created", Identity: "foreign"}}); err == nil {
+	if _, err := os.Lstat(filepath.Join(existing, "missing")); err != nil {
+		t.Fatalf("ambiguous planned ancestor was not preserved: %v", err)
+	}
+	if err := filesystem.RollbackManifestForRoot(context.Background(), root, []ResetDirectoryRecord{{Path: filepath.Join(base, "unrelated"), Phase: "created"}}); err == nil {
 		t.Fatal("manifest with an unrelated parent was accepted")
+	}
+}
+
+func TestResetFilesystemRollbackDoesNotFollowReplacedAncestor(t *testing.T) {
+	root := resetFilesystemTestTempDir(t)
+	parent := filepath.Join(root, "output")
+	path := filepath.Join(parent, "analysis")
+	filesystem := NewResetFilesystem()
+	var manifest []ResetDirectoryRecord
+	if err := filesystem.PrepareDurable(t.Context(), parent, []string{path}, func(record ResetDirectoryRecord) error {
+		manifest = append(manifest, record)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(root, "moved")
+	if err := os.Rename(parent, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, parent); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	if err := filesystem.RollbackManifestForRoot(t.Context(), parent, manifest); err == nil {
+		t.Fatal("expected a warning for the replaced output path")
+	}
+	if _, err := os.Stat(filepath.Join(moved, "analysis")); err != nil {
+		t.Fatalf("rollback followed the replaced ancestor: %v", err)
+	}
+}
+
+func TestResetFilesystemPrepareDoesNotFollowLogicalAreaSymlink(t *testing.T) {
+	root, foreign := resetFilesystemTestTempDir(t), resetFilesystemTestTempDir(t)
+	link := filepath.Join(root, "analysis")
+	if err := os.Symlink(foreign, link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	if err := NewResetFilesystem().PrepareDurable(t.Context(), root, []string{filepath.Join(link, "child")}, func(record ResetDirectoryRecord) error {
+		t.Fatalf("journaled a path through a symlink: %+v", record)
+		return nil
+	}); err == nil {
+		t.Fatal("expected preparation to refuse the symlink")
+	}
+	if _, err := os.Stat(filepath.Join(foreign, "child")); !os.IsNotExist(err) {
+		t.Fatalf("preparation followed a logical area symlink: %v", err)
 	}
 }

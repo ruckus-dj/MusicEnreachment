@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -105,7 +106,7 @@ func TestMovePreflightConfirmsExactConflictsAndRevalidatesSnapshot(t *testing.T)
 	}
 }
 
-func TestMovePreflightRejectsStaleSourceIdentity(t *testing.T) {
+func TestMovePreflightRejectsStaleSourceMTime(t *testing.T) {
 	ctx := context.Background()
 	store := newMockStore()
 	oldRoot, err := settings.NormalizePath(t.TempDir())
@@ -135,11 +136,16 @@ func TestMovePreflightRejectsStaleSourceIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(releasePath, []byte("changed"), 0o755); err != nil {
+	info, err := os.Lstat(releasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := info.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(releasePath, stale, stale); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := moveService.Start(ctx, plan, nil); err == nil {
-		t.Fatal("move started with stale source file identity")
+		t.Fatal("move started with stale source mtime")
 	}
 	if repository.operation != nil {
 		t.Fatal("stale move was enqueued")

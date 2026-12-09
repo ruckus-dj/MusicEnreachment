@@ -330,8 +330,8 @@ func validateManualAdmissionCurrentState(ctx context.Context, tx bun.Tx, groupID
 func readManualAdmissionEvaluation(ctx context.Context, tx bun.Tx, groupID uuid.UUID, fence incomingActiveGroupFence, expectedRevision *string) (IncomingMatchEvaluationHeader, error) {
 	var evaluation IncomingMatchEvaluationHeader
 	err := tx.NewRaw(`SELECT group_id,evaluation_revision,group_revision,grouping_epoch,policy_version,provider_id,
-		provider_source_id,provider_configuration_identity,provider_endpoint,provider_fences,matching_authority_mode,
-		frozen_authority_version FROM incoming_match_evaluation WHERE group_id=? FOR SHARE`, groupID).Scan(ctx, &evaluation)
+		provider_source_id,provider_configuration_identity,provider_endpoint,provider_fences,matching_authority_mode
+		FROM incoming_match_evaluation WHERE group_id=? FOR SHARE`, groupID).Scan(ctx, &evaluation)
 	if errors.Is(err, sql.ErrNoRows) && expectedRevision == nil {
 		return evaluation, nil
 	}

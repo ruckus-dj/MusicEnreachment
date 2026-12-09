@@ -44,13 +44,6 @@ func (repository *retrievalAcquisitionRepository) AdvanceMatchingAcquisitionForD
 	return true, nil
 }
 
-func (repository *retrievalAcquisitionRepository) GetMatchingAcquisitionCatalogCacheKeys(context.Context, uuid.UUID) ([]string, error) {
-	if len(repository.keys) > 0 {
-		return repository.keys, nil
-	}
-	return []string{"artist-release-browse:11111111-1111-4111-8111-111111111111:0:100"}, nil
-}
-
 func (repository *retrievalAcquisitionRepository) StartMatchingReleaseHydrationForDelivery(_ context.Context, _ persistence.RiverInserter, _ uuid.UUID, attempt int, jobID int64, claim persistence.MatchingDeliveryClaim, _ int64, phase persistence.MatchingAcquisitionPhase, children []persistence.MatchingProviderRequest) (bool, error) {
 	repository.started = &phase
 	repository.children = children

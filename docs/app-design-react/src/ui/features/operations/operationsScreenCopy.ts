@@ -13,6 +13,18 @@ export interface OperationsScreenCopy extends OperationsListCopy {
   allStatuses: string;
   failed: string;
   running: string;
+  waitingForRetry: string;
+  waitingForDependency: string;
+  unconfirmedExecution: string;
+  noConfirmedDelivery: string;
+  waitingToStart: string;
+  retryScheduledFor: (time: string) => string;
+  blocked: string;
+  superseded: string;
+  blockingPublication: string;
+  newerReconciliation: string;
+  relatedOperationId: string;
+  reviewTrackPublication: string;
   queued: string;
   allKinds: string;
   kindPublication: string;
@@ -53,7 +65,7 @@ export const operationsScreenCopy = {
     error: "Error",
     actions: "Actions",
     footnote:
-      "Queued, running, and failed operations are shown. Completed operations are hidden.",
+      "Queued, waiting, running, and failed operations are shown. Completed operations are hidden.",
     search: "Search operations",
     statusFilter: "Status",
     kindFilter: "Kind",
@@ -65,6 +77,18 @@ export const operationsScreenCopy = {
     attention: "Needs attention",
     failed: "Failed",
     running: "Running",
+    waitingForRetry: "Waiting for retry",
+    waitingForDependency: "Waiting for provider data",
+    unconfirmedExecution: "Execution unconfirmed",
+    noConfirmedDelivery: "No active delivery has been confirmed.",
+    waitingToStart: "Waiting to start",
+    retryScheduledFor: (time: string) => `Retry scheduled for ${time}`,
+    blocked: "Blocked",
+    superseded: "Superseded",
+    blockingPublication: "Blocking publication",
+    newerReconciliation: "Newer reconciliation",
+    relatedOperationId: "Operation ID",
+    reviewTrackPublication: "Open track publication",
     queued: "Queued",
     allKinds: "All kinds",
     kindPublication: "Publication",
@@ -103,7 +127,7 @@ export const operationsScreenCopy = {
     error: "Ошибка",
     actions: "Действия",
     footnote:
-      "Показаны операции в очереди, выполняемые и неудачные. Завершённые операции скрыты.",
+      "Показаны операции в очереди, ожидающие, выполняемые и неудачные. Завершённые операции скрыты.",
     search: "Поиск операций",
     statusFilter: "Статус",
     kindFilter: "Тип",
@@ -115,6 +139,18 @@ export const operationsScreenCopy = {
     attention: "Требует внимания",
     failed: "Ошибка",
     running: "Выполняется",
+    waitingForRetry: "Ожидает повтора",
+    waitingForDependency: "Ожидает данных провайдера",
+    unconfirmedExecution: "Выполнение не подтверждено",
+    noConfirmedDelivery: "Активная попытка не подтверждена.",
+    waitingToStart: "Ожидает запуска",
+    retryScheduledFor: (time: string) => `Повтор запланирован на ${time}`,
+    blocked: "Заблокирована",
+    superseded: "Заменена",
+    blockingPublication: "Блокирующая публикация",
+    newerReconciliation: "Более новая сверка",
+    relatedOperationId: "ID операции",
+    reviewTrackPublication: "Открыть публикацию трека",
     queued: "В очереди",
     allKinds: "Все типы",
     kindPublication: "Публикация",

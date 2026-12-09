@@ -13,6 +13,7 @@ import (
 
 var ErrMatchingManualInvalid = errors.New("manual matching request is invalid")
 var ErrMatchingManualConflict = errors.New("manual matching snapshot changed")
+var ErrMatchingManualSelectedEditionNotReady = persistence.ErrMatchingManualSelectedEditionNotReady
 
 type matchingManualRepository interface {
 	PreviewMatchingManual(context.Context, uuid.UUID, string, uuid.UUID, []persistence.MatchingManualAssignment) (persistence.MatchingManualPreview, error)

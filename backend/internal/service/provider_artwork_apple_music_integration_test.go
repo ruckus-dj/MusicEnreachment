@@ -113,3 +113,40 @@ func TestProviderArtworkPrefersConfirmedAppleMusicAlbum(t *testing.T) {
 		})
 	}
 }
+
+func TestProviderArtworkRequiresResolvedAppleCheckBeforeCachingAbsence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := testpostgres.OpenMigrated(t)
+	repository := persistence.NewLibraryRepository(db)
+	mbid := uuid.NewString()
+	transport := newProviderArtworkIntegrationTransport(t, mbid, `{"images":[]}`)
+	lookup := releaseURLFixture(func(context.Context, string) ([]musicbrainz.URLRelation, error) {
+		return []musicbrainz.URLRelation{{URL: "https://music.apple.com/gb/album/42"}}, nil
+	})
+	outage := errors.New("temporary Apple Music outage")
+	result := outage
+	download := appleMusicAlbumFixture(func(context.Context, string) (applemusic.Image, error) {
+		return applemusic.Image{}, result
+	})
+	provider := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil).WithAppleMusic(lookup, download)
+	if _, err := db.ExecContext(ctx, `INSERT INTO cover_art_archive_release(release_mbid,front_status,front_checked_at)
+		VALUES (?,'absent',now())`, mbid); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.EnsureFront(ctx, mbid); !errors.Is(err, outage) {
+		t.Fatalf("cached legacy negative or provider outage accepted as absence: %v", err)
+	}
+	state, err := repository.ReadCoverArtArchiveRelease(ctx, mbid)
+	if err != nil || state.FrontAbsenceVerified || state.FrontError == nil {
+		t.Fatalf("unresolved provider check was certified: %+v, %v", state, err)
+	}
+	result = applemusic.ErrArtworkNotFound
+	if err := provider.EnsureFront(ctx, mbid); err != nil {
+		t.Fatal(err)
+	}
+	state, err = repository.ReadCoverArtArchiveRelease(ctx, mbid)
+	if err != nil || state.FrontStatus != persistence.CoverArtArchiveFrontAbsent || !state.FrontAbsenceVerified || state.FrontError != nil {
+		t.Fatalf("definitive absence not saved: %+v, %v", state, err)
+	}
+}

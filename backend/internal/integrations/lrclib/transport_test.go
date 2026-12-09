@@ -163,7 +163,7 @@ func TestPublicTransportAttemptTimeoutStartsAfterAdmission(t *testing.T) {
 		var calls atomic.Int32
 		transport := newPublicTransport(transportRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 			calls.Add(1)
-			return transportResponse(request, http.StatusOK, nil, io.NopCloser(strings.NewReader("{}"))), nil
+			return transportResponse(request, http.StatusOK, nil, io.NopCloser(strings.NewReader(completeAbsentTrack))), nil
 		}), gate)
 		client, err := NewClientWithEndpoint(&http.Client{Transport: transport}, "https://lrclib.test")
 		if err != nil {

@@ -78,14 +78,24 @@ func TestLookupSendsExactFractionalDuration(t *testing.T) {
 	}
 }
 
+const (
+	completeAbsentTrack  = `{"id":42,"trackName":"Title","artistName":"Artist","albumName":"Album","duration":123,"instrumental":false,"plainLyrics":null,"syncedLyrics":null}`
+	completePlainTrack   = `{"id":42,"trackName":"Title","artistName":"Artist","albumName":"Album","duration":123,"instrumental":false,"plainLyrics":"plain text","syncedLyrics":null}`
+	completeInstrumental = `{"id":43,"trackName":"Title","artistName":"Artist","albumName":"Album","duration":123,"instrumental":true,"plainLyrics":null,"syncedLyrics":null}`
+)
+
 func TestLookupAbsenceCases(t *testing.T) {
 	for name, testCase := range map[string]struct {
-		status int
-		body   string
+		status  int
+		body    string
+		outcome LookupOutcome
+		wantErr bool
 	}{
-		"plain only":   {http.StatusOK, `{"plainLyrics":"plain text"}`},
-		"instrumental": {http.StatusOK, `{"instrumental":true,"syncedLyrics":"[00:01.00]"}`},
-		"not found":    {http.StatusNotFound, `not json`},
+		"plain only":   {http.StatusOK, completePlainTrack, LookupNoSyncedLyrics, false},
+		"sync absent":  {http.StatusOK, completeAbsentTrack, LookupNoSyncedLyrics, false},
+		"instrumental": {http.StatusOK, completeInstrumental, LookupInstrumental, false},
+		"not found":    {http.StatusNotFound, `not json`, LookupNotFound, false},
+		"unknown":      {http.StatusOK, `{}`, "", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -93,8 +103,65 @@ func TestLookupAbsenceCases(t *testing.T) {
 				_, _ = io.WriteString(w, testCase.body)
 			})
 			result, err := client.Lookup(context.Background(), Metadata{})
-			if err != nil || result.Found || result.Lyrics != "" {
+			if testCase.wantErr {
+				if err == nil || result.Outcome != "" || result.Found || result.Lyrics != "" {
+					t.Fatalf("result=%#v err=%v, want error", result, err)
+				}
+				return
+			}
+			if err != nil || result.Found || result.Lyrics != "" || result.Outcome != testCase.outcome {
 				t.Fatalf("result=%#v err=%v", result, err)
+			}
+		})
+	}
+}
+
+func TestLookupRejectsIncompleteAbsencePayload(t *testing.T) {
+	// A 200 response that lacks the identity LRCLIB guarantees for every matched
+	// record must not become a durable no-synced-lyrics answer.
+	for name, body := range map[string]string{
+		"empty object":          `{}`,
+		"null synced lyrics":    `{"syncedLyrics":null}`,
+		"id only":               `{"id":42,"syncedLyrics":null}`,
+		"plain only no track":   `{"plainLyrics":"plain text"}`,
+		"instrumental no track": `{"instrumental":true}`,
+		"missing duration":      `{"id":42,"trackName":"Title","artistName":"Artist","syncedLyrics":null}`,
+		"missing synced field":  `{"id":42,"trackName":"Title","artistName":"Artist","duration":123}`,
+		"missing artist":        `{"id":42,"trackName":"Title","duration":123,"syncedLyrics":null}`,
+		"missing title":         `{"id":42,"artistName":"Artist","duration":123,"syncedLyrics":null}`,
+		"zero id":               `{"id":0,"trackName":"Title","artistName":"Artist","duration":123,"syncedLyrics":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, body)
+			})
+			result, err := client.Lookup(context.Background(), Metadata{})
+			if err == nil || err.Error() != "invalid lrclib response" {
+				t.Fatalf("result=%#v err=%v", result, err)
+			}
+		})
+	}
+}
+
+func TestLookupPersistsCompleteAbsentTrack(t *testing.T) {
+	for name, testCase := range map[string]struct {
+		body    string
+		outcome LookupOutcome
+	}{
+		"no synced lyrics": {completeAbsentTrack, LookupNoSyncedLyrics},
+		"plain only":       {completePlainTrack, LookupNoSyncedLyrics},
+		"instrumental":     {completeInstrumental, LookupInstrumental},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, testCase.body)
+			})
+			result, err := client.Lookup(context.Background(), Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Found || result.Lyrics != "" || result.Outcome != testCase.outcome || result.Track.ID == 0 {
+				t.Fatalf("result=%#v", result)
 			}
 		})
 	}
@@ -283,9 +350,9 @@ func (b cancelOnReadBody) Close() error { return nil }
 
 func TestResponsesAreClosed(t *testing.T) {
 	closed := false
-	client, server := testClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{}`) })
+	client, server := testClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, completeAbsentTrack) })
 	server.Client().Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: closeRecorder{Reader: strings.NewReader(`{}`), closed: &closed}, Request: req}, nil
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: closeRecorder{Reader: strings.NewReader(completeAbsentTrack), closed: &closed}, Request: req}, nil
 	})
 	client.httpClient = server.Client()
 	if _, err := client.Lookup(context.Background(), Metadata{}); err != nil {

@@ -3,10 +3,11 @@
 package persistence_test
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -21,180 +22,393 @@ import (
 )
 
 func TestAutomaticFallbackProofRetirementPostgreSQL(t *testing.T) {
-	callbackExecuted := false
-	testAutomaticFallbackFiniteFlowWithPublicationCallback(t, false, false, false, false, func(f uniquePublicationApplyFixture) {
-		callbackExecuted = true
-		ctx, db, repository := f.Context, f.Database, f.Repository
-		parentID, childID := f.ParentOperationID, f.ChildOperation.ID
-		groupID := f.InputSnapshot.Authority.GroupID
-		if f.InputSnapshot.SchemaVersion != 2 || f.InputSnapshot.Authority.ParentRunID != parentID {
-			t.Fatalf("callback did not expose original schema-2 child snapshot: %+v", f.InputSnapshot)
-		}
+	t.Parallel()
+	f := seedCurrentFallbackRetirement(t)
+	ctx, db, repository := f.ctx, f.db, f.repository
+	parentID, childID, groupID := f.runID, f.child.ID, f.admission.GroupID
+	parentPast := time.Now().UTC().Add(-96 * time.Hour)
+	childPast := time.Now().UTC().Add(-48 * time.Hour)
+	if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, parentPast, parentPast, parentID).Exec(ctx); err != nil {
+		t.Fatalf("age completed parent: %v", err)
+	}
+	ageFallbackProviderDependencies(t, ctx, db, parentID, parentPast)
+	// An old parent remains held while its successful evaluation is current.
+	// Derive the lifecycle baseline once, before any cleanup, then require it
+	// to stay unchanged for as long as the run is held. The queued schema-3
+	// child does not have a receipt yet.
+	retained := readFallbackRetirementCounts(t, ctx, db, parentID, childID)
+	assertFallbackRetirementBaseline(t, retained, false)
+	if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("cleanup while current header holds the graph: %v", err)
+	}
+	assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
 
-		completeFallbackParentDelivery(t, ctx, db, parentID)
-		jobID := *f.ChildOperation.RiverJobID
-		parentPast := time.Now().UTC().Add(-96 * time.Hour)
-		childPast := time.Now().UTC().Add(-48 * time.Hour)
-		if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, parentPast, parentPast, parentID).Exec(ctx); err != nil {
-			t.Fatalf("age completed parent: %v", err)
-		}
-		// An old parent remains held while its successful evaluation is current.
-		// Derive the lifecycle baseline once, before any cleanup, then require it
-		// to stay unchanged for as long as the run is held. The apply receipt is
-		// absent until the schema-2 child actually executes.
-		retained := readFallbackRetirementCounts(t, ctx, db, parentID, childID)
-		assertFallbackRetirementBaseline(t, retained, false)
-		if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
-			t.Fatalf("cleanup while current header holds the graph: %v", err)
-		}
-		assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
+	// Both authorization and immutable receipt guards are live database guards.
+	if _, err := db.NewRaw(`DELETE FROM matching_fallback_search_receipt WHERE run_id=?`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("unauthorized proof delete error=%v, want immutable trigger rejection", err)
+	}
+	if _, err := db.NewRaw(`UPDATE matching_fallback_search_receipt SET request_id=request_id WHERE run_id=?`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("proof update error=%v, want immutable trigger rejection", err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
+		t.Fatalf("current-header authorization error=%v, want database rejection", err)
+	}
 
-		// Both authorization and immutable receipt guards are live database guards.
-		if _, err := db.NewRaw(`DELETE FROM matching_fallback_authority_seal WHERE run_id=?`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "write-once") {
-			t.Fatalf("unauthorized proof delete error=%v, want write-once trigger rejection", err)
-		}
-		if _, err := db.NewRaw(`UPDATE matching_fallback_authority_seal SET authority=authority WHERE run_id=?`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "write-once") {
-			t.Fatalf("proof update error=%v, want immutable trigger rejection", err)
-		}
-		if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
-			t.Fatalf("current-header authorization error=%v, want database rejection", err)
-		}
+	var highWaterBefore, manualRevisionBefore int64
+	if err := db.NewRaw(`SELECT high_water FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &highWaterBefore); err != nil {
+		t.Fatalf("read generation high-water: %v", err)
+	}
+	if err := db.NewRaw(`SELECT COALESCE((SELECT revision FROM incoming_group_matching_authority WHERE group_id=?),0)`, groupID).Scan(ctx, &manualRevisionBefore); err != nil {
+		t.Fatalf("read manual matching authority revision: %v", err)
+	}
+	if _, err := db.NewRaw(`DELETE FROM incoming_match_evaluation WHERE group_id=?`, groupID).Exec(ctx); err != nil {
+		t.Fatalf("remove current evaluation header: %v", err)
+	}
+	// With no current header, the current generation owner and queued child are
+	// independent holds; neither can be treated as history.
+	if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("cleanup with current generation owner: %v", err)
+	}
+	assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
+	if _, err := db.NewRaw(`UPDATE incoming_matching_generation SET current_run_id=NULL WHERE group_id=? AND current_run_id=?`, groupID, parentID).Exec(ctx); err != nil {
+		t.Fatalf("release current generation ownership: %v", err)
+	}
+	if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("cleanup with queued schema-3 child: %v", err)
+	}
+	assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
+	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
+		t.Fatalf("queued-child authorization error=%v, want database rejection", err)
+	}
 
-		var highWaterBefore, manualRevisionBefore int64
-		if err := db.NewRaw(`SELECT high_water FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &highWaterBefore); err != nil {
-			t.Fatalf("read generation high-water: %v", err)
-		}
-		if err := db.NewRaw(`SELECT COALESCE((SELECT revision FROM incoming_group_matching_authority WHERE group_id=?),0)`, groupID).Scan(ctx, &manualRevisionBefore); err != nil {
-			t.Fatalf("read manual matching authority revision: %v", err)
-		}
-		if _, err := db.NewRaw(`DELETE FROM incoming_match_evaluation WHERE group_id=?`, groupID).Exec(ctx); err != nil {
-			t.Fatalf("remove current evaluation header: %v", err)
-		}
-		// With no current header, the current generation owner and queued child are
-		// independent holds; neither can be treated as history.
-		if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
-			t.Fatalf("cleanup with current generation owner: %v", err)
-		}
-		assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
-		if _, err := db.NewRaw(`UPDATE incoming_matching_generation SET current_run_id=NULL WHERE group_id=? AND current_run_id=?`, groupID, parentID).Exec(ctx); err != nil {
-			t.Fatalf("release current generation ownership: %v", err)
-		}
-		if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
-			t.Fatalf("cleanup with queued schema-2 child: %v", err)
-		}
-		assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
-		if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
-			t.Fatalf("queued-child authorization error=%v, want database rejection", err)
-		}
+	// This is a lifecycle test; supply the settled state an earlier schema-3
+	// apply would leave, rather than recalculate an evaluation we removed.
+	settleRetirementApply(t, ctx, db, f.child, groupID, "applied", childPast)
+	var originalIntent bool
+	if err := db.NewRaw(`SELECT input_snapshot=?::jsonb FROM operation WHERE id=?`,
+		string(f.child.InputSnapshot), childID).Scan(ctx, &originalIntent); err != nil || !originalIntent {
+		t.Fatalf("settled apply did not retain its schema-3 intent: intact=%v err=%v", originalIntent, err)
+	}
+	retained = readFallbackRetirementCounts(t, ctx, db, parentID, childID)
+	assertFallbackRetirementBaseline(t, retained, true)
 
-		// Complete the actual schema-2 child through its production worker boundary,
-		// using its persisted River job identity rather than forging a terminal row.
-		if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID).Exec(ctx); err != nil {
-			t.Fatalf("claim schema-2 apply job: %v", err)
-		}
-		worker := jobs.NewMatchingApplyWorker(repository, service.NewOperations(repository))
-		job := &river.Job[persistence.MatchingApplyOperationArgs]{JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1}, Args: persistence.MatchingApplyOperationArgs{OperationID: childID}}
-		if err := worker.Work(ctx, job); err != nil {
-			t.Fatalf("run schema-2 apply worker: %v", err)
-		}
-		var childState string
-		var childSnapshot []byte
-		var applyReceipts int
-		if err := db.NewRaw(`SELECT state,input_snapshot FROM operation WHERE id=?`, childID).Scan(ctx, &childState, &childSnapshot); err != nil || childState != "succeeded" {
-			t.Fatalf("schema-2 child state=%q err=%v, want succeeded", childState, err)
-		}
-		if !bytes.Equal(childSnapshot, f.ChildOperation.InputSnapshot) {
-			t.Fatal("completed child no longer retains its original immutable snapshot")
-		}
-		if err := db.NewRaw(`SELECT count(*) FROM matching_apply_receipt WHERE apply_operation_id=?`, childID).Scan(ctx, &applyReceipts); err != nil || applyReceipts != 1 {
-			t.Fatalf("schema-2 apply receipt count=%d err=%v, want one persisted receipt", applyReceipts, err)
-		}
-		retained = readFallbackRetirementCounts(t, ctx, db, parentID, childID)
-		assertFallbackRetirementBaseline(t, retained, true)
-		if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, childPast, childPast, childID).Exec(ctx); err != nil {
-			t.Fatalf("age completed child: %v", err)
-		}
-		if _, err := db.NewRaw(`UPDATE river_job SET state='completed',finalized_at=? WHERE id=?`, childPast, jobID).Exec(ctx); err != nil {
-			t.Fatalf("age completed child job: %v", err)
-		}
-		ageFallbackProviderDependencies(t, ctx, db, parentID, childPast)
+	// A still-recent parent is never eligible, even without a current header.
+	recent := time.Now().UTC()
+	if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, recent, recent, parentID).Exec(ctx); err != nil {
+		t.Fatalf("make parent recently finished: %v", err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id,authorized_at) VALUES (?,?)`, parentID, time.Now().UTC().Add(time.Hour)).Exec(ctx); err == nil || !strings.Contains(err.Error(), "timestamp must equal transaction_timestamp()") {
+		t.Fatalf("future authorization error=%v, want transaction-time guard", err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
+		t.Fatalf("recent-parent authorization error=%v, want eligibility rejection", err)
+	}
+	if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, parentPast, parentPast, parentID).Exec(ctx); err != nil {
+		t.Fatalf("restore expired parent finish time: %v", err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,created_at,updated_at,finished_at)
+		VALUES (?, 'move_tools_root', 'succeeded', 'complete', '{}'::jsonb, 1, ?, ?, ?)`, uuid.New(), parentPast, parentPast, parentPast).Exec(ctx); err != nil {
+		t.Fatalf("create unrelated expired successful operation: %v", err)
+	}
+	// The caller's stricter 72-hour cutoff applies to every operation cleanup.
+	// A 48-hour-old child therefore holds this proof, while the unrelated
+	// 96-hour-old success is still cleaned in its own eligible path.
+	if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-72*time.Hour)); err != nil {
+		t.Fatalf("cleanup with caller cutoff stricter than child age: %v", err)
+	}
+	assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
+	assertFallbackRetirementGraph(t, ctx, db, parentID, childID, true)
+	var unrelated int
+	if err := db.NewRaw(`SELECT count(*) FROM operation WHERE kind='move_tools_root' AND finished_at=?`, parentPast).Scan(ctx, &unrelated); err != nil || unrelated != 0 {
+		t.Fatalf("unrelated expired operation count=%d err=%v, want cleanup despite held graph", unrelated, err)
+	}
 
-		// A still-recent parent is never eligible, even without a current header.
-		recent := time.Now().UTC()
-		if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, recent, recent, parentID).Exec(ctx); err != nil {
-			t.Fatalf("make parent recently finished: %v", err)
-		}
-		if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id,authorized_at) VALUES (?,?)`, parentID, time.Now().UTC().Add(time.Hour)).Exec(ctx); err == nil || !strings.Contains(err.Error(), "timestamp must equal transaction_timestamp()") {
-			t.Fatalf("future authorization error=%v, want transaction-time guard", err)
-		}
-		if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run is not eligible for proof retirement") {
-			t.Fatalf("recent-parent authorization error=%v, want eligibility rejection", err)
-		}
-		if _, err := db.NewRaw(`UPDATE operation SET finished_at=?,updated_at=? WHERE id=?`, parentPast, parentPast, parentID).Exec(ctx); err != nil {
-			t.Fatalf("restore expired parent finish time: %v", err)
-		}
-		if _, err := db.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,created_at,updated_at,finished_at)
-			VALUES (?, 'move_tools_root', 'succeeded', 'complete', '{}'::jsonb, 1, ?, ?, ?)`, uuid.New(), parentPast, parentPast, parentPast).Exec(ctx); err != nil {
-			t.Fatalf("create unrelated expired successful operation: %v", err)
-		}
-		// The caller's stricter 72-hour cutoff applies to every operation cleanup.
-		// A 48-hour-old child therefore holds this proof, while the unrelated
-		// 96-hour-old success is still cleaned in its own eligible path.
-		if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-72*time.Hour)); err != nil {
-			t.Fatalf("cleanup with caller cutoff stricter than child age: %v", err)
-		}
-		assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
-		assertFallbackRetirementGraph(t, ctx, db, parentID, childID, true)
-		var unrelated int
-		if err := db.NewRaw(`SELECT count(*) FROM operation WHERE kind='move_tools_root' AND finished_at=?`, parentPast).Scan(ctx, &unrelated); err != nil || unrelated != 0 {
-			t.Fatalf("unrelated expired operation count=%d err=%v, want cleanup despite held graph", unrelated, err)
-		}
-		if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
-			t.Fatalf("retire expired proof graph after existing cutoff: %v", err)
-		}
-		assertFallbackRetirementGraph(t, ctx, db, parentID, childID, false)
-		var highWaterAfter, manualRevisionAfter int64
-		if err := db.NewRaw(`SELECT high_water FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &highWaterAfter); err != nil || highWaterAfter != highWaterBefore {
-			t.Fatalf("retirement changed generation high-water: before=%d after=%d err=%v", highWaterBefore, highWaterAfter, err)
-		}
-		if err := db.NewRaw(`SELECT COALESCE((SELECT revision FROM incoming_group_matching_authority WHERE group_id=?),0)`, groupID).Scan(ctx, &manualRevisionAfter); err != nil || manualRevisionAfter != manualRevisionBefore {
-			t.Fatalf("retirement changed manual matching authority revision: before=%d after=%d err=%v", manualRevisionBefore, manualRevisionAfter, err)
-		}
-		var replayLinks, replayJobs int
-		if err := db.NewRaw(`SELECT count(*) FROM matching_apply_request WHERE parent_run_id=?`, parentID).Scan(ctx, &replayLinks); err != nil {
+	cutoff := time.Now().UTC().Add(-24 * time.Hour)
+	for _, owner := range []uuid.UUID{parentID, childID, f.requestID} {
+		if _, err := db.NewRaw(`UPDATE river_job SET state='available',finalized_at=NULL
+			WHERE id=(SELECT river_job_id FROM operation WHERE id=?)`, owner).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='matching_apply_v1' AND args->>'operation_id'=?`, childID.String()).Scan(ctx, &replayJobs); err != nil {
+		if err := repository.DeleteSucceededBefore(ctx, cutoff); err != nil {
+			t.Fatalf("cleanup with live River delivery for %s: %v", owner, err)
+		}
+		assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
+		if _, err := db.NewRaw(`UPDATE river_job SET state='completed',finalized_at=?
+			WHERE id=(SELECT river_job_id FROM operation WHERE id=?)`, childPast, owner).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if replayLinks != 0 || replayJobs != 1 {
-			t.Fatalf("pruning/replay altered durable child job authority: apply links=%d historical jobs=%d", replayLinks, replayJobs)
+	}
+
+	// The separate publication grant keeps the apply receipt alive after all
+	// matching owners have settled. No publication worker is needed for this
+	// foreign-key and retirement boundary.
+	albumDelivery := uuid.New()
+	if _, err := db.NewRaw(`INSERT INTO publication_automatic_album(apply_operation_id,output_epoch,release_id,scope,album_delivery)
+		SELECT ?,output_epoch,?,'[{}]'::jsonb,? FROM publication_namespace_state WHERE singleton`,
+		childID, uuid.New(), albumDelivery).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.DeleteSucceededBefore(ctx, cutoff); err != nil {
+		t.Fatalf("cleanup with active automatic album grant: %v", err)
+	}
+	assertFallbackRetirementHeld(t, ctx, db, parentID, childID, retained)
+	var grantIntact bool
+	if err := db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM publication_automatic_album album
+		JOIN matching_apply_receipt receipt ON receipt.apply_operation_id=album.receipt_operation_id
+		JOIN matching_apply_request request ON request.apply_operation_id=receipt.apply_operation_id
+		WHERE album.album_delivery=? AND album.apply_operation_id=? AND receipt.group_id=? AND receipt.outcome='applied'
+		  AND request.parent_run_id=? AND request.schema_version=?
+	)`, albumDelivery, childID, groupID, parentID, persistence.CurrentArtistApplySchemaVersion).Scan(ctx, &grantIntact); err != nil || !grantIntact {
+		t.Fatalf("cleanup changed the album grant or its apply receipt: intact=%v err=%v", grantIntact, err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO matching_run_retirement_authorization(run_id) VALUES (?)`, parentID).Exec(ctx); err == nil || !strings.Contains(err.Error(), "matching run still authorizes automatic album publication") {
+		t.Fatalf("album-owned receipt authorization error=%v, want database rejection", err)
+	}
+	if _, err := db.NewRaw(`DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?`, childID, albumDelivery).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("retire expired proof graph after existing cutoff: %v", err)
+	}
+	assertFallbackRetirementGraph(t, ctx, db, parentID, childID, false)
+	var highWaterAfter, manualRevisionAfter int64
+	if err := db.NewRaw(`SELECT high_water FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &highWaterAfter); err != nil || highWaterAfter != highWaterBefore {
+		t.Fatalf("retirement changed generation high-water: before=%d after=%d err=%v", highWaterBefore, highWaterAfter, err)
+	}
+	if err := db.NewRaw(`SELECT COALESCE((SELECT revision FROM incoming_group_matching_authority WHERE group_id=?),0)`, groupID).Scan(ctx, &manualRevisionAfter); err != nil || manualRevisionAfter != manualRevisionBefore {
+		t.Fatalf("retirement changed manual matching authority revision: before=%d after=%d err=%v", manualRevisionBefore, manualRevisionAfter, err)
+	}
+	var replayLinks, replayJobs int
+	if err := db.NewRaw(`SELECT count(*) FROM matching_apply_request WHERE parent_run_id=?`, parentID).Scan(ctx, &replayLinks); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='matching_apply_v1' AND args->>'operation_id'=?`, childID.String()).Scan(ctx, &replayJobs); err != nil {
+		t.Fatal(err)
+	}
+	if replayLinks != 0 || replayJobs != 1 {
+		t.Fatalf("pruning/replay altered durable child job authority: apply links=%d historical jobs=%d", replayLinks, replayJobs)
+	}
+	assertRetiredOperationsMissing(t, ctx, repository, parentID, childID)
+}
+
+func TestFallbackProofRetirementPreservesOutstandingScanFailurePostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := seedCurrentFallbackRetirement(t)
+	ctx, db, repository := f.ctx, f.db, f.repository
+	parent, child := f.runID, f.child.ID
+	if _, err := db.NewRaw(`DELETE FROM incoming_match_evaluation WHERE group_id=?`, f.admission.GroupID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`UPDATE incoming_matching_generation SET current_run_id=NULL WHERE group_id=? AND current_run_id=?`, f.admission.GroupID, parent).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().UTC().Add(-96 * time.Hour)
+	settleRetirementApply(t, ctx, db, f.child, f.admission.GroupID, "review_required", old)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.NewRaw(query, args...).Exec(ctx); err != nil {
+			t.Fatal(err)
 		}
-		assertRetiredOperationsMissing(t, ctx, repository, parentID, childID)
-	}, true)
-	if !callbackExecuted {
-		t.Fatal("automatic unique-publication callback did not execute")
+	}
+	exec(`UPDATE operation SET finished_at=?,updated_at=? WHERE id IN (?,?)`, old, old, parent, child)
+	ageFallbackProviderDependencies(t, ctx, db, parent, old)
+	// This failed release lookup is independent of the fallback recording proof.
+	failed, scan, matchedGroup, outstandingGroup := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,provider_source_id,provider_configuration_identity,provider_cache_key,created_at,finished_at,safe_error)
+		SELECT ?, 'provider_release_lookup','failed','failed','{}',provider_source_id,provider_configuration_identity,
+			'release-lookup:independent',?,?, 'independent failure' FROM matching_run WHERE id=?`, failed, old, old, parent)
+	exec(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key,terminal_outcome,settled_at)
+		VALUES (?,?,'release-lookup:independent','failed',?)`, parent, failed, old)
+	// Keep the successful scan recent: general succeeded-operation retention
+	// must not delete the scan itself and obscure the attribution regression.
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+		VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp())`, scan)
+	exec(`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
+		VALUES (?,1,clock_timestamp(),clock_timestamp())`, scan)
+	exec(`INSERT INTO scan_pipeline_match_request VALUES (?,1,?,2,false),(?,1,?,1,false)`, scan, matchedGroup, scan, outstandingGroup)
+	exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
+		VALUES (?,3,?,clock_timestamp())`, matchedGroup, parent)
+	inventory := persistence.NewSourceInventoryRepository(db)
+	assertStoredResult := func(scanID uuid.UUID, want bool) {
+		t.Helper()
+		var frozen bool
+		if err := db.NewRaw(`SELECT result IS NOT NULL FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=1`,
+			scanID).Scan(ctx, &frozen); err != nil || frozen != want {
+			t.Fatalf("scan %s frozen=%v err=%v; want %v", scanID, frozen, err, want)
+		}
+	}
+	assertRetired := func(want bool) {
+		t.Helper()
+		var retired bool
+		if err := db.NewRaw(`SELECT NOT EXISTS (SELECT 1 FROM matching_run WHERE id=?)`, parent).Scan(ctx, &retired); err != nil || retired != want {
+			t.Fatalf("matching run retired=%v err=%v; want %v", retired, err, want)
+		}
+	}
+	cleanup := func() {
+		t.Helper()
+		if err := repository.DeleteSucceededBefore(ctx, time.Now().UTC().Add(-24*time.Hour)); err != nil {
+			t.Fatalf("cleanup: %v", err)
+		}
+	}
+	before, err := inventory.ReadScanPipelineStatusReadOnly(ctx, scan, 1)
+	if err != nil || before.Matching.TerminalErrors != 1 || before.Matching.Pending < 1 {
+		t.Fatalf("before cleanup matching=%+v err=%v; want one failure and outstanding work", before.Matching, err)
+	}
+	cleanup()
+	after, err := inventory.ReadScanPipelineStatusReadOnly(ctx, scan, 1)
+	if err != nil || after.Matching.TerminalErrors != 1 || after.Matching.Pending < 1 || after.FinishedAt != nil {
+		t.Fatalf("after cleanup matching=%+v err=%v; want preserved failure and outstanding work", after.Matching, err)
+	}
+	assertStoredResult(scan, false)
+	assertRetired(false)
+
+	// A second scan reaches the same evidence only through a followup from
+	// an older admission; settling the direct scan alone is not enough.
+	followupScan, earlierGroup, earlierRun, otherPendingGroup := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+		VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp())`, followupScan)
+	exec(`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
+		VALUES (?,1,clock_timestamp(),clock_timestamp())`, followupScan)
+	exec(`INSERT INTO scan_pipeline_match_request VALUES (?,1,?,1,false),(?,1,?,1,false)`,
+		followupScan, earlierGroup, followupScan, otherPendingGroup)
+	exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
+		VALUES (?,1,?,clock_timestamp())`, earlierGroup, earlierRun)
+	exec(`INSERT INTO scan_pipeline_match_followup(parent_run_id,group_id,generation) VALUES (?,?,2)`,
+		earlierRun, matchedGroup)
+	exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,acknowledged_at)
+		VALUES (?,1,clock_timestamp())`, outstandingGroup)
+	cleanup()
+	assertStoredResult(followupScan, false)
+	assertRetired(false)
+
+	exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,acknowledged_at)
+		VALUES (?,1,clock_timestamp())`, otherPendingGroup)
+	// Sharing the same group does not attribute a later run after the
+	// first disposition. This unfinished scan must not hold the graph.
+	unrelatedScan := uuid.New()
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES (?,'scan_source','running','running','{}')`, unrelatedScan)
+	exec(`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at) VALUES (?,1,clock_timestamp())`, unrelatedScan)
+	exec(`INSERT INTO scan_pipeline_match_request VALUES (?,1,?,1,false)`, unrelatedScan, matchedGroup)
+	exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,acknowledged_at) VALUES (?,1,clock_timestamp())`, matchedGroup)
+	cleanup()
+	assertRetired(true)
+	assertStoredResult(unrelatedScan, false)
+	for _, scanID := range []uuid.UUID{scan, followupScan} {
+		assertStoredResult(scanID, true)
+		settled, err := inventory.ReadScanPipelineStatusReadOnly(ctx, scanID, 1)
+		if err != nil || settled.Matching.TerminalErrors != 1 || settled.Matching.Pending != 0 || settled.FinishedAt == nil {
+			t.Fatalf("after retirement scan=%s matching=%+v finished=%v err=%v; want frozen terminal failure",
+				scanID, settled.Matching, settled.FinishedAt, err)
+		}
 	}
 }
 
-// The fixture drives the production worker directly; finish its successfully
-// processed River delivery before exercising retirement eligibility.
-func completeFallbackParentDelivery(t *testing.T, ctx context.Context, db *bun.DB, runID uuid.UUID) {
+type currentFallbackRetirementFixture struct {
+	fallbackSQLRun
+	child *persistence.Operation
+}
+
+// Use real current admission, search proof, and publication. Warm canonical
+// cards keep the fixture independent of HTTP and extra provider jobs.
+func seedCurrentFallbackRetirement(t *testing.T) currentFallbackRetirementFixture {
 	t.Helper()
-	result, err := db.NewRaw(`UPDATE river_job SET state='completed',finalized_at=transaction_timestamp()
-		WHERE id=(SELECT river_job_id FROM operation WHERE id=(SELECT operation_id FROM matching_run WHERE id=?))`, runID).Exec(ctx)
-	if err != nil {
-		t.Fatalf("complete successfully processed fallback parent River job: %v", err)
+	f := seedFallbackSQLRun(t, true)
+	ctx, db, repository := f.ctx, f.db, f.repository
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.NewRaw(query, args...).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 1 {
-		t.Fatalf("complete fallback parent River job rows=%d err=%v, want one", affected, err)
+	exec(`INSERT INTO app_setting(setting_name,setting_value)
+		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+
+	releaseID, recordingID := uuid.NewString(), uuid.NewString()
+	seedCurrentFallbackEdition(t, f, releaseID, recordingID, false)
+	search, err := repository.GetOperation(ctx, f.requestID)
+	if err != nil || search == nil || search.RiverJobID == nil {
+		t.Fatalf("read first search delivery: %+v, %v", search, err)
 	}
-	result, err = db.NewRaw(`UPDATE matching_delivery SET consumed_at=transaction_timestamp() WHERE run_id=? AND consumed_at IS NULL`, runID).Exec(ctx)
-	if err != nil {
-		t.Fatalf("consume successfully processed fallback parent deliveries: %v", err)
+	epoch, claimed, err := repository.ClaimProviderOperationDelivery(ctx, search.ID, search.Attempt, *search.RiverJobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim first search: %v, %v", claimed, err)
 	}
-	if affected, err := result.RowsAffected(); err != nil || affected == 0 {
-		t.Fatalf("consume fallback parent deliveries rows=%d err=%v, want at least one", affected, err)
+	exec(`UPDATE operation SET state='running',stage='fetching_provider',started_at=now() WHERE id=?`, search.ID)
+	var payload json.RawMessage
+	switch search.Kind {
+	case "provider_release_search":
+		payload = json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"releases":[{"id":%q,"score":100}]}`, releaseID))
+	case "provider_recording_search":
+		payload = json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[{"id":%q,"score":100,"releases":[{"id":%q}]}]}`, recordingID, releaseID))
+	default:
+		t.Fatalf("unexpected first search kind %q", search.Kind)
+	}
+	fence := persistence.ProviderDeliveryFence{OperationID: search.ID, Attempt: search.Attempt, RiverJobID: *search.RiverJobID, ExecutionEpoch: epoch}
+	cache := persistence.NewProviderCacheRepository(db)
+	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: persistence.ProviderRefreshTicket{ProviderSourceID: f.sourceID, ProviderID: f.admission.Source.ProviderID,
+			CacheKey: f.cacheKey, ConfigurationIdentity: f.identity},
+		Delivery: &fence, FetchedAt: time.Now().UTC(), Payload: payload,
+	}); err != nil {
+		t.Fatalf("accept current fallback search: %v", err)
+	}
+	// Only the accepted provider fact was needed above. Seed its already
+	// delivered terminal state so cleanup can exercise its dependency hold.
+	exec(`UPDATE operation SET state='succeeded',stage='provider_response_saved',finished_at=now(),provider_delivery_claimed_at=NULL
+		WHERE id=?`, search.ID)
+	exec(`UPDATE matching_provider_dependency SET terminal_outcome='succeeded',settled_at=now()
+		WHERE parent_run_id=? AND request_id=?`, f.runID, search.ID)
+	exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, *search.RiverJobID)
+
+	client := openScanEnqueueRiver(t, db)
+	repository.SetRiverInserter(client)
+	provider := currentFallbackProviderFixture{sourceID: f.sourceID, identity: f.identity, providerID: f.admission.Source.ProviderID}
+	acquisition := service.NewMatchingAcquisitionService(repository, provider, client)
+	wakeID := currentFallbackRunningJob(t, f)
+	if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, wakeID, 1); err != nil || !handled || !changed {
+		t.Fatalf("dispatch current fallback calculation: handled=%v changed=%v err=%v", handled, changed, err)
+	}
+	scoreID := currentFallbackRunningJob(t, f)
+	worker := jobs.NewCurrentFallbackCalculationWorker(acquisition, repository, service.NewOperations(repository))
+	if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
+		JobRow: &rivertype.JobRow{ID: scoreID, Attempt: 1}, Args: persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
+	}); err != nil {
+		t.Fatalf("publish current fallback result: %v", err)
+	}
+	var childID uuid.UUID
+	if err := db.NewRaw(`SELECT request.apply_operation_id FROM matching_apply_request request
+		JOIN incoming_match_evaluation evaluation ON evaluation.group_id=request.group_id
+			AND evaluation.evaluation_revision=request.evaluation_revision AND evaluation.target_run_id=request.parent_run_id
+		WHERE request.parent_run_id=? AND request.group_id=? AND request.schema_version=?
+			AND evaluation.result_kind=? AND evaluation.current_fallback_input->>'completion'='full_edition'`,
+		f.runID, f.admission.GroupID, persistence.CurrentArtistApplySchemaVersion, persistence.MatchingFallbackCurrentResultKind).Scan(ctx, &childID); err != nil {
+		t.Fatalf("read current full-edition result and its schema-3 apply request: %v", err)
+	}
+	child, err := repository.GetOperation(ctx, childID)
+	if err != nil || child == nil || child.RiverJobID == nil || child.State != "queued" {
+		t.Fatalf("read queued schema-3 apply: %+v, %v", child, err)
+	}
+	exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id IN (?,?)`, wakeID, scoreID)
+	return currentFallbackRetirementFixture{fallbackSQLRun: f, child: child}
+}
+
+func settleRetirementApply(t *testing.T, ctx context.Context, db *bun.DB, child *persistence.Operation, groupID uuid.UUID, outcome string, finishedAt time.Time) {
+	t.Helper()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage=?,finished_at=?,updated_at=? WHERE id=?`,
+			outcome, finishedAt, finishedAt, child.ID).Exec(ctx); err != nil {
+			return err
+		}
+		if _, err := tx.NewRaw(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome,applied_at)
+			VALUES (?,?,?,?)`, child.ID, groupID, outcome, finishedAt).Exec(ctx); err != nil {
+			return err
+		}
+		_, err := tx.NewRaw(`UPDATE river_job SET state='completed',finalized_at=? WHERE id=?`, finishedAt, *child.RiverJobID).Exec(ctx)
+		return err
+	}); err != nil {
+		t.Fatalf("seed settled schema-3 apply lineage: %v", err)
 	}
 }
 
@@ -222,7 +436,7 @@ func assertFallbackRetirementGraph(t *testing.T, ctx context.Context, db interfa
 		}
 	}
 	if retained {
-		for _, name := range []string{"parent_operation", "child_operation", "run", "acquisition", "acquisition_phase", "calculation", "search_receipt", "lookup_receipt", "handoff", "fallback_seal", "request_registration", "apply_request", "apply_receipt", "provider_dependency", "target", "delivery"} {
+		for _, name := range []string{"parent_operation", "child_operation", "run", "acquisition", "acquisition_phase", "stage_fact", "search_receipt", "request_registration", "apply_request", "apply_receipt", "provider_dependency", "target", "delivery"} {
 			if counts[name] <= 0 {
 				t.Fatalf("retained retirement closure %s count=%d, want positive", name, counts[name])
 			}
@@ -245,12 +459,8 @@ func readFallbackRetirementCounts(t *testing.T, ctx context.Context, db interfac
 		{"run", `SELECT count(*) FROM matching_run WHERE id=?`, parentID},
 		{"acquisition", `SELECT count(*) FROM matching_acquisition WHERE run_id=?`, parentID},
 		{"acquisition_phase", `SELECT count(*) FROM matching_acquisition_phase WHERE run_id=?`, parentID},
-		{"acquisition_seal_legacy", `SELECT count(*) FROM matching_acquisition_seal WHERE run_id=?`, parentID},
-		{"calculation", `SELECT count(*) FROM matching_fallback_calculation_receipt WHERE run_id=?`, parentID},
+		{"stage_fact", `SELECT count(*) FROM matching_fallback_stage_fact WHERE run_id=?`, parentID},
 		{"search_receipt", `SELECT count(*) FROM matching_fallback_search_receipt WHERE run_id=?`, parentID},
-		{"lookup_receipt", `SELECT count(*) FROM matching_fallback_lookup_receipt WHERE run_id=?`, parentID},
-		{"handoff", `SELECT count(*) FROM matching_fallback_evaluation_handoff WHERE run_id=?`, parentID},
-		{"fallback_seal", `SELECT count(*) FROM matching_fallback_authority_seal WHERE run_id=?`, parentID},
 		{"request_registration", `SELECT count(*) FROM matching_fallback_request_registration WHERE run_id=?`, parentID},
 		{"apply_request", `SELECT count(*) FROM matching_apply_request WHERE parent_run_id=?`, parentID},
 		{"apply_receipt", `SELECT count(*) FROM matching_apply_receipt WHERE apply_operation_id=?`, childID},
@@ -269,11 +479,11 @@ func readFallbackRetirementCounts(t *testing.T, ctx context.Context, db interfac
 	return counts
 }
 
-func assertFallbackRetirementBaseline(t *testing.T, counts map[string]int, workerCompleted bool) {
+func assertFallbackRetirementBaseline(t *testing.T, counts map[string]int, hasApplyReceipt bool) {
 	t.Helper()
 	for _, name := range []string{
-		"acquisition", "acquisition_phase", "calculation", "search_receipt", "lookup_receipt", "handoff",
-		"fallback_seal", "request_registration", "apply_request", "provider_dependency", "target", "delivery",
+		"acquisition", "acquisition_phase", "stage_fact", "search_receipt",
+		"request_registration", "apply_request", "provider_dependency", "target", "delivery",
 	} {
 		if counts[name] <= 0 {
 			t.Fatalf("retirement baseline %s count=%d, want a positive persisted proof", name, counts[name])
@@ -283,11 +493,11 @@ func assertFallbackRetirementBaseline(t *testing.T, counts map[string]int, worke
 		t.Fatalf("retirement baseline authorization count=%d, want zero before authorized cleanup", counts["retirement_authorization"])
 	}
 	wantReceipt := 0
-	if workerCompleted {
+	if hasApplyReceipt {
 		wantReceipt = 1
 	}
 	if counts["apply_receipt"] != wantReceipt {
-		t.Fatalf("retirement baseline apply receipt count=%d workerCompleted=%v, want %d", counts["apply_receipt"], workerCompleted, wantReceipt)
+		t.Fatalf("retirement baseline apply receipt count=%d, want %d", counts["apply_receipt"], wantReceipt)
 	}
 }
 

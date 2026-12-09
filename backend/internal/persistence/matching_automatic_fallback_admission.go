@@ -42,9 +42,9 @@ type AutomaticFallbackProviderSource struct {
 	ConfigurationIdentity string
 }
 
-// AdmitAutomaticFallbackMatchingRun stores a source-bound finite plan and
-// initial child in one transaction. An empty plan creates a waiting_policy
-// parent with no provider child; later stage-engine work owns its settlement.
+// AdmitAutomaticFallbackMatchingRun stores the source-bound finite plan,
+// current dispatcher wake, and optional first search in one transaction.
+// An empty plan has no provider child and is settled by the current worker.
 func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx context.Context, client RiverInserter, admission AutomaticFallbackMatchingAdmission) (AutomaticArtistMatchingAdmissionResult, error) {
 	if client == nil || admission.Parent == nil || admission.Parent.Kind != "matching_evaluation_v1" || admission.GroupID == uuid.Nil || admission.ExpectedGroupRevision == "" || admission.EventID == uuid.Nil || admission.EventRiverJobID < 1 || admission.EventRiverAttempt < 1 || admission.EventDeliveryEpoch < 1 || admission.RequestGeneration < 0 || !matchingpolicy.Supported(admission.PolicyVersion) {
 		return AutomaticArtistMatchingAdmissionResult{}, fmt.Errorf("automatic fallback matching admission is incomplete")
@@ -243,7 +243,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			Configuration     string          `json:"provider_configuration_identity"`
 			RequestGeneration int64           `json:"request_generation,omitempty"`
 			CanonicalMode     string          `json:"canonical_mode,omitempty"`
-		}{3, targetDigest, metadataDigest, layoutTargetSHA256, planBytes, admission.PolicyVersion, admission.Source.ID, admission.Source.ProviderID, admission.Source.Endpoint, admission.Source.ConfigurationIdentity, admission.RequestGeneration, canonicalMode})
+			RuntimeRoute      string          `json:"runtime_route,omitempty"`
+		}{3, targetDigest, metadataDigest, layoutTargetSHA256, planBytes, admission.PolicyVersion, admission.Source.ID, admission.Source.ProviderID, admission.Source.Endpoint, admission.Source.ConfigurationIdentity, admission.RequestGeneration, canonicalMode, MatchingAcquisitionCurrentFallbackWait})
 		if err != nil {
 			return err
 		}
@@ -320,6 +321,9 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		if admission.Parent.RiverJobID == nil || *admission.Parent.RiverJobID < 1 {
 			return fmt.Errorf("automatic fallback matching parent delivery identity is missing")
 		}
+		if _, err := tx.NewRaw(`UPDATE matching_run SET current_river_job_id=? WHERE id=?`, *admission.Parent.RiverJobID, admission.Parent.ID).Exec(ctx); err != nil {
+			return fmt.Errorf("register initial current fallback delivery: %w", err)
+		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,?)`, admission.Parent.ID, *admission.Parent.RiverJobID, admission.Parent.Attempt).Exec(ctx); err != nil {
 			return err
 		}
@@ -354,33 +358,20 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return err
 		}
 		intentHash := sha256.Sum256(intentBytes)
-		phase := "fallback_search"
-		var phaseOutput []byte
-		if len(plan.Stages) == 0 {
-			phase = "waiting_policy"
-			phaseOutput, err = json.Marshal(struct {
-				State      string `json:"state"`
-				StageIndex *int   `json:"stage_index"`
-				Descriptor any    `json:"descriptor"`
-				Reason     string `json:"reason"`
-			}{State: phase, Reason: "fallback_plan_empty"})
-		} else {
-			stage := plan.Stages[0]
-			stageIndex := 0
-			phaseOutput, err = json.Marshal(struct {
-				State         string                         `json:"state"`
-				StageIndex    int                            `json:"stage_index"`
-				Descriptor    policy.TypedFallbackQueryStage `json:"descriptor"`
-				CanonicalMode string                         `json:"canonical_mode"`
-			}{State: phase, StageIndex: stageIndex, Descriptor: stage, CanonicalMode: canonicalMode})
+		phase := MatchingAcquisitionCurrentFallbackWait
+		selection := currentFallbackSelection{}
+		if len(plan.Stages) != 0 {
+			index := 0
+			selection.StageIndex = &index
 		}
+		phaseInput, err := json.Marshal(selection)
 		if err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase) VALUES (?,3,?::jsonb,?,?)`, admission.Parent.ID, string(intentBytes), intentHash[:], phase).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance) VALUES (?,0,?,'{}'::jsonb,?::jsonb,'[]'::jsonb)`, admission.Parent.ID, phase, string(phaseOutput)).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance) VALUES (?,0,?,?::jsonb,'{}','[]')`, admission.Parent.ID, phase, string(phaseInput)).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO incoming_matching_automatic_admission(fingerprint,original_run_id,original_operation_id) VALUES (?,?,?)`, fingerprint[:], admission.Parent.ID, admission.Parent.ID).Exec(ctx); err != nil {

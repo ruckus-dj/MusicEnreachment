@@ -27,6 +27,9 @@ type ProviderMatchingSnapshot struct {
 	AcceptedProjectionRevision string
 	ProjectionEntities         []MatchingProjectionEntity
 	CanonicalDependencies      *MatchingCanonicalDependencies `json:",omitempty"`
+	// ReleaseProjectionVersion 1 owns the release and its track layout only.
+	// Direct recording cards are read after the selected releases settle.
+	ReleaseProjectionVersion int `json:",omitempty"`
 	// ObservedProjection retains the live graph before evaluation substitutes
 	// immutable accepted releases. It is not part of a persisted snapshot.
 	ObservedProjection *ProviderMatchingSnapshot `json:"-"`
@@ -63,6 +66,10 @@ func (repository *ProviderCacheRepository) GetCanonicalMusicBrainzMatchingSnapsh
 }
 
 func readCanonicalMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, endpoint, expectedIdentity string, releaseKeys, cacheKeys []string, lockConfig bool) (ProviderMatchingSnapshot, error) {
+	return readCanonicalMatchingProjection(ctx, tx, endpoint, expectedIdentity, releaseKeys, cacheKeys, lockConfig, false)
+}
+
+func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, expectedIdentity string, releaseKeys, cacheKeys []string, lockConfig, releaseOnly bool) (ProviderMatchingSnapshot, error) {
 	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, endpoint, expectedIdentity, releaseKeys, cacheKeys, lockConfig)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -124,6 +131,9 @@ func readCanonicalMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, en
 	snapshot.ProjectionEntities = nil
 	for _, release := range snapshot.Releases {
 		snapshot.ProjectionEntities = append(snapshot.ProjectionEntities, entities[MatchingCanonicalKey{Kind: "release", MBID: release.ProviderKey}])
+		if releaseOnly {
+			continue
+		}
 		for _, track := range release.Tracks {
 			key := MatchingCanonicalKey{Kind: "recording", MBID: track.RecordingProviderKey}
 			entity, present, err := readEntity(key)
@@ -164,7 +174,17 @@ func readCanonicalMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, en
 			track.TrackTitle, track.TrackArtists, track.TrackLengthMS = "", nil, nil
 		}
 	}
-	applyCanonicalMatchingTrackProjections(snapshot.Releases, snapshot.ProjectionEntities)
+	if releaseOnly {
+		snapshot.ReleaseProjectionVersion = 1
+		for i := range snapshot.Releases {
+			for j := range snapshot.Releases[i].Tracks {
+				track := &snapshot.Releases[i].Tracks[j]
+				track.RecordingTitle, track.RecordingArtists, track.RecordingLengthMS = "", nil, nil
+			}
+		}
+	} else {
+		applyCanonicalMatchingTrackProjections(snapshot.Releases, snapshot.ProjectionEntities)
+	}
 	for _, ref := range refs {
 		deps.Entities = append(deps.Entities, ref)
 	}
@@ -898,7 +918,7 @@ type matchingTrackRow struct {
 	FetchOrder      int64     `bun:"fetch_order"`
 }
 
-func readMatchingReleases(ctx context.Context, tx bun.Tx, sourceID, providerID uuid.UUID, keys []string, releases *[]MatchingRelease) error {
+func readMatchingReleases(ctx context.Context, tx bun.IDB, sourceID, providerID uuid.UUID, keys []string, releases *[]MatchingRelease) error {
 	entities := make([]matchingEntityRow, 0, len(keys))
 	if err := tx.NewRaw(`SELECT r.id, e.provider_key, e.name, e.fields, e.field_evidence, e.raw_source, e.authority, e.fetch_order, e.complete
 		FROM provider_source_entity e

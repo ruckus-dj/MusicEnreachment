@@ -237,7 +237,7 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		river.AddWorker(workers, &PublicationAssetWorker{})
 		river.AddWorker(workers, &PublicationAutoAlbumWorker{})
 		river.AddWorker(workers, NewAutomaticAlbumPositionWorker(publicationService, fixture.setup, groups))
-		river.AddWorker(workers, NewAutomaticAlbumLyricsWorker(publicationAssets, fixture.setup))
+		river.AddWorker(workers, NewAutomaticAlbumFirstLyricsWorker(publicationAssets))
 		river.AddWorker(workers, &LibraryArtistPhotoWorker{})
 		river.AddWorker(workers, &LibraryEditionArtworkWorker{})
 	})
@@ -853,6 +853,7 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	client persistence.RiverInserter, jobID int64, album persistence.PublicationAutoAlbumRequest, artistMBID string,
 ) {
 	t.Helper()
+	verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t, ctx, fixture, client, album)
 	injected := errors.New("roll back lyrics enrollment after real River insert")
 	inserter := &abortLocalAlbumAdmission{RiverInserter: client, abort: injected}
 	publications := service.NewLibraryPublications(fixture.setup, fixture.registry, inserter,
@@ -871,6 +872,7 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 		t.Fatalf("Local album did not reach first publication admission during the outage: inserts=%d err=%v; preview=%+v err=%v",
 			inserter.inserts, err, preview, previewErr)
 	}
+	verifyCurrentLocalAlbumSelectsUnselectedSource(t, ctx, fixture, client, album, inserter.lookup)
 	if err := fixture.settings.Set(ctx, settings.MatchingPairThresholdKey, "1"); err != nil {
 		t.Fatal(err)
 	}
@@ -912,10 +914,195 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	}
 }
 
+func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, album persistence.PublicationAutoAlbumRequest) {
+	t.Helper()
+	db := fixture.database
+	pos := album.Scope[0].PositionID
+	var associationID uuid.UUID
+	var metadataID *uuid.UUID
+	var selected bool
+	var policy string
+	if err := db.NewRaw(`SELECT source.id,source.source_metadata_result_id,source.selected,source.policy_version FROM track_source source
+		JOIN release_track position ON position.track_id=source.track_id WHERE position.id=? AND source.decision_method='automatic'`, pos).
+		Scan(ctx, &associationID, &metadataID, &selected, &policy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=NULL WHERE id=?`, associationID); err != nil {
+		t.Fatal(err)
+	}
+	publications := service.NewLibraryPublications(fixture.setup, fixture.registry, client,
+		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH})
+	decisionFor := func(reason persistence.ScanPipelinePublicationManualReason) *service.AutomaticAlbumManualDecision {
+		t.Helper()
+		var decision *service.AutomaticAlbumManualDecision
+		err := publications.AdmitAutomaticAlbum(ctx, album)
+		if !errors.As(err, &decision) || decision.Failure != (persistence.ScanPipelinePublicationManualFailure{
+			Reason: reason, ReleaseID: album.ReleaseID, PositionID: pos,
+		}) {
+			t.Fatalf("first album lost exact manual decision for %s: %v", reason, err)
+		}
+		return decision
+	}
+	lyricsDecision := decisionFor(persistence.ScanPipelineAutomaticAlbumManualLyricsRequired)
+	var bare bool
+	if err := db.NewRaw(`SELECT NOT jsonb_path_exists(scope,'$[*].prerequisites')
+		AND NOT jsonb_path_exists(scope,'$[*].first_lyrics_lookup')
+		AND NOT jsonb_path_exists(scope,'$[*].first_cover_demand')
+		AND NOT EXISTS (SELECT 1 FROM river_job job WHERE job.args->>'apply_operation_id'=album.apply_operation_id::text AND job.kind IN (?, ?, ?))
+		FROM publication_automatic_album album WHERE apply_operation_id=?`,
+		(persistence.AutomaticAlbumFirstLyricsArgs{}).Kind(),
+		(persistence.AutomaticAlbumFirstCoverArgs{}).Kind(), (persistence.AutomaticAlbumPositionArgs{}).Kind(), album.ApplyOperationID).
+		Scan(ctx, &bare); err != nil || !bare {
+		t.Fatalf("blocked first album created prerequisite state or work: untouched=%t error=%v", bare, err)
+	}
+	var oldJobID int64
+	if err := db.NewRaw(`SELECT job_id FROM scan_pipeline_album WHERE apply_operation_id=?`, album.ApplyOperationID).Scan(ctx, &oldJobID); err != nil {
+		t.Fatal(err)
+	}
+	for _, malformed := range []persistence.ScanPipelinePublicationManualFailure{
+		{Reason: "made_up", ReleaseID: album.ReleaseID, PositionID: pos},
+		{Reason: lyricsDecision.Failure.Reason, ReleaseID: album.ReleaseID, PositionID: uuid.New()},
+	} {
+		forged := *lyricsDecision
+		forged.Failure = malformed
+		if settled, err := publications.SettleAutomaticAlbumManualDecision(ctx, &forged); settled || !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+			t.Fatalf("malformed decision consumed the request: settled=%t err=%v", settled, err)
+		}
+	}
+	assertManualSettlement := func(decision *service.AutomaticAlbumManualDecision) {
+		t.Helper()
+		if settled, err := publications.SettleAutomaticAlbumManualDecision(ctx, decision); err != nil || !settled {
+			t.Fatalf("unchanged blocker was not settled: %t, %v", settled, err)
+		}
+		var exact bool
+		if err := db.NewRaw(`SELECT completed_at IS NOT NULL AND NOT failed
+			AND manual_failure_reason=? AND manual_failure_release_id=? AND manual_failure_position_id=?
+			AND artwork_failure_reason IS NULL AND lyrics_failure_release_id IS NULL
+			AND NOT EXISTS (SELECT 1 FROM publication_automatic_album request WHERE request.apply_operation_id=album.apply_operation_id)
+			FROM scan_pipeline_album album WHERE apply_operation_id=?`,
+			decision.Failure.Reason, album.ReleaseID, pos, album.ApplyOperationID).Scan(ctx, &exact); err != nil || !exact {
+			t.Fatalf("manual settlement lost its kind or exact target: %t, %v", exact, err)
+		}
+		// Restore the fixture to exercise a second decision on the same live
+		// matching grant without changing the album eligibility evidence.
+		rawScope, err := json.Marshal(album.Scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO publication_automatic_album
+			(apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout) VALUES (?,?,?,?,?::jsonb,?::jsonb)`,
+			album.ApplyOperationID, album.Delivery, album.OutputEpoch, album.ReleaseID, string(rawScope), string(album.LocalLayout)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE scan_pipeline_album SET completed_at=NULL,manual_failure_reason=NULL,
+			manual_failure_release_id=NULL,manual_failure_position_id=NULL WHERE apply_operation_id=?`, album.ApplyOperationID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertReconsider := func(decision *service.AutomaticAlbumManualDecision) {
+		t.Helper()
+		if settled, err := publications.SettleAutomaticAlbumManualDecision(ctx, decision); err != nil || settled {
+			t.Fatalf("repaired or changed blocker consumed the grant: %t, %v", settled, err)
+		}
+		var wake int64
+		if err := db.NewRaw(`SELECT job.id FROM scan_pipeline_album album JOIN river_job job ON job.id=album.job_id
+			WHERE album.apply_operation_id=? AND album.completed_at IS NULL AND NOT album.failed AND album.manual_failure_reason IS NULL
+			AND job.kind=? AND job.args->>'delivery'=?`, album.ApplyOperationID, (persistence.PublicationAutoAlbumArgs{}).Kind(), album.Delivery.String()).
+			Scan(ctx, &wake); err != nil || wake == oldJobID {
+			t.Fatalf("manual decision changed without a fresh dispatcher wake: job=%d, %v", wake, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE scan_pipeline_album SET job_id=? WHERE apply_operation_id=?`, oldJobID, album.ApplyOperationID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, wake); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, publications, lyricsDecision, associationID, metadataID, selected, policy, oldJobID)
+	assertManualSettlement(lyricsDecision)
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',policy_version=NULL WHERE id=?`, metadataID, associationID); err != nil {
+		t.Fatal(err)
+	}
+	assertReconsider(lyricsDecision) // The position now requires source review, not lyrics review.
+	sourceDecision := decisionFor(persistence.ScanPipelineAutomaticAlbumManualSourceRequired)
+	assertManualSettlement(sourceDecision)
+	published := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
+		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+		VALUES (?,?,?,'published-while-reviewing.flac','{}','{}','{}','{}',1,clock_timestamp())`,
+		pos, album.OutputEpoch, published); err != nil {
+		t.Fatal(err)
+	}
+	assertReconsider(sourceDecision) // A publication committed before settlement outranks manual review.
+	var preserved uuid.UUID
+	if err := db.NewRaw(`DELETE FROM track_publication WHERE position_id=? AND epoch=? RETURNING generation`,
+		pos, album.OutputEpoch).Scan(ctx, &preserved); err != nil || preserved != published {
+		t.Fatalf("manual reconsideration altered the published generation: %s, %v", preserved, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=?,decision_method='automatic',policy_version=? WHERE id=?`, selected, policy, associationID); err != nil {
+		t.Fatal(err)
+	}
+	assertReconsider(sourceDecision)
+	assertReconsider(lyricsDecision)
+}
+
+func verifyCurrentLocalAlbumSelectsUnselectedSource(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, album persistence.PublicationAutoAlbumRequest, lookup persistence.AutomaticAlbumFirstLyricsArgs) {
+	t.Helper()
+	db := fixture.database
+	var oldScope string
+	if err := db.NewRaw(`SELECT scope::text FROM publication_automatic_album WHERE apply_operation_id=?`, album.ApplyOperationID).Scan(ctx, &oldScope); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO publication_first_lyrics_result(position_id,lookup_key,outcome)
+		VALUES (?,?,'not_found')`, lookup.PositionID, lookup.LookupKey); err != nil {
+		t.Fatal(err)
+	}
+	injected := errors.New("roll back current FIRST after selecting the source")
+	inserter := &abortLocalAlbumAdmission{RiverInserter: client, abortTrack: injected, positionID: lookup.PositionID}
+	publications := service.NewLibraryPublications(fixture.setup, fixture.registry, inserter,
+		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}).
+		WithPublicationCommands(matchingRecheckHashCommands{})
+	if err := publications.AdmitAutomaticAlbum(ctx, album); !errors.Is(err, service.ErrAutomaticAlbumPrerequisitesPending) {
+		t.Fatalf("current exact lyrics did not unblock local FIRST: %v", err)
+	}
+	args := persistence.AutomaticAlbumPositionArgs{ApplyOperationID: album.ApplyOperationID, Delivery: album.Delivery, PositionID: lookup.PositionID}
+	var execution persistence.AutomaticAlbumJobExecution
+	if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+		WHERE kind=? AND args->>'apply_operation_id'=? AND args->>'position_id'=?
+		RETURNING id,attempt,attempted_at`, args.Kind(), args.ApplyOperationID.String(), args.PositionID.String()).
+		Scan(ctx, &execution.ID, &execution.Attempt, &execution.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := publications.AdmitAutomaticAlbumPosition(ctx, args, execution); !errors.Is(err, injected) || !inserter.selectedInAdmission {
+		t.Fatalf("unselected source was not selected inside current admission: selected=%t, err=%v", inserter.selectedInAdmission, err)
+	}
+	var selectedAfterRollback bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM track_source source JOIN release_track position ON position.track_id=source.track_id
+		WHERE position.id=? AND source.selected)`, lookup.PositionID).Scan(ctx, &selectedAfterRollback); err != nil || selectedAfterRollback {
+		t.Fatalf("failed admission left a selected source: %t, %v", selectedAfterRollback, err)
+	}
+	for _, step := range []struct {
+		sql  string
+		args []any
+	}{
+		{`DELETE FROM publication_first_lyrics_result WHERE position_id=? AND lookup_key=?`, []any{lookup.PositionID, lookup.LookupKey}},
+		{`UPDATE publication_automatic_album SET scope=?::jsonb WHERE apply_operation_id=?`, []any{oldScope, album.ApplyOperationID}},
+		{`DELETE FROM river_job WHERE id=?`, []any{execution.ID}},
+	} {
+		if _, err := db.ExecContext(ctx, step.sql, step.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 type abortLocalAlbumAdmission struct {
 	persistence.RiverInserter
-	abort   error
-	inserts int
+	abort               error
+	inserts             int
+	lookup              persistence.AutomaticAlbumFirstLyricsArgs
+	abortTrack          error
+	positionID          uuid.UUID
+	selectedInAdmission bool
 }
 
 func (inserter *abortLocalAlbumAdmission) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
@@ -923,10 +1110,22 @@ func (inserter *abortLocalAlbumAdmission) InsertTx(ctx context.Context, tx *sql.
 	if err != nil {
 		return result, err
 	}
-	switch args.(type) {
-	case persistence.AutomaticAlbumLyricsArgs:
+	switch typed := args.(type) {
+	case persistence.AutomaticAlbumFirstLyricsArgs:
 		inserter.inserts++
+		inserter.lookup = typed
 		return result, inserter.abort
+	case publication.AssetsArgs, publication.TrackArgs:
+		if inserter.abortTrack != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM track_source source
+				JOIN release_track position ON position.track_id=source.track_id
+				WHERE position.id=$1 AND source.selected AND source.decision_method='automatic')`, inserter.positionID).
+				Scan(&inserter.selectedInAdmission); err != nil {
+				return nil, err
+			}
+			return result, inserter.abortTrack
+		}
+		return result, nil
 	default:
 		return result, nil
 	}

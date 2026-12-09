@@ -84,12 +84,12 @@ func (service *PublicationCoverDerivatives) Ensure(ctx context.Context, data []b
 			if !publicationCoverImageUnusable(err) {
 				return fmt.Errorf("prepare publication cover derivative: %w", err)
 			}
-			if saveErr := persistence.SavePublicationCoverDerivativeUnusable(ctx, database, original[:]); saveErr != nil {
+			if saveErr := service.repository.SavePublicationCoverDerivativeAndWake(ctx, database, original[:], nil); saveErr != nil {
 				return fmt.Errorf("prepare publication cover derivative: record unusable result: %w", saveErr)
 			}
 			return nil
 		}
-		if err := persistence.SavePublicationCoverDerivativeReady(ctx, database, original[:], png); err != nil {
+		if err := service.repository.SavePublicationCoverDerivativeAndWake(ctx, database, original[:], png); err != nil {
 			return fmt.Errorf("prepare publication cover derivative: %w", err)
 		}
 		return nil

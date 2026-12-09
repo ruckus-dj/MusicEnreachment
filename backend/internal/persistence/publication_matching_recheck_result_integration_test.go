@@ -293,28 +293,20 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	capture := func(_ context.Context, relative string, current TrackPublication, claim uuid.UUID) (*ObsoletePublicationOutputCleanupAdmission, error) {
 		captures++
 		native := filepath.Join(root, filepath.FromSlash(relative))
-		data, err := os.ReadFile(native)
-		if err != nil {
-			return nil, err
-		}
 		info, err := os.Stat(native)
 		if err != nil {
 			return nil, err
 		}
-		digest := sha256.Sum256(data)
 		var ownership PublicationCurrentOwnership
 		if err := decodeStrictJSON(current.Ownership, &ownership); err != nil {
 			return nil, err
 		}
 		if ownership.Identity.SizeBytes == nil || *ownership.Identity.SizeBytes != info.Size() ||
-			ownership.Identity.MTime == nil || *ownership.Identity.MTime != info.ModTime().UnixMicro() ||
-			hex.EncodeToString(digest[:]) != ownership.Identity.SHA256 {
+			ownership.Identity.MTime == nil || *ownership.Identity.MTime != info.ModTime().UnixMicro() {
 			return nil, errors.New("output identity changed")
 		}
-		id := PublicationDirectoryIdentity{Platform: "unix", Volume: "1", FileID: "2"}
 		return &ObsoletePublicationOutputCleanupAdmission{Epoch: current.Epoch, PositionID: current.PositionID, Generation: current.Generation,
-			RelativePath: relative, NamespaceClaimID: claim, NativePath: native, FileSize: info.Size(), ModifiedAt: info.ModTime(),
-			SHA256: digest[:], OutputRootIdentity: id, ParentIdentity: id}, nil
+			RelativePath: relative, NamespaceClaimID: claim, NativePath: native, FileSize: info.Size(), ModifiedAt: info.ModTime()}, nil
 	}
 	finalize := func() {
 		t.Helper()
@@ -358,6 +350,20 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		t.Fatalf("missing destination retired predecessor: count=%d err=%v", predecessors, err)
 	}
 	if err := os.Rename(secondTarget+".hidden", secondTarget); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(secondTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtime := info.ModTime().Add(time.Second)
+	if err := os.Chtimes(secondTarget, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.FinalizeMatchingRecheckMovedOutputSet(ctx, recheck, first.guard.Epoch, capture); !errors.Is(err, ErrMatchingRecheckMovedOutputPending) {
+		t.Fatalf("changed destination mtime: got %v, want pending", err)
+	}
+	if err := os.Chtimes(secondTarget, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
 	captures = 0

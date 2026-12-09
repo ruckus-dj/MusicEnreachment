@@ -1,0 +1,278 @@
+//go:build integration
+
+package persistence_test
+
+import (
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+)
+
+func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		withSearch bool
+		completion string
+		full       bool
+		partial    bool
+	}{
+		{name: "accepted empty stages", withSearch: true, completion: "exhausted"},
+		{name: "actual no-query plan", completion: "no_query"},
+		{name: "early full edition", withSearch: true, completion: "full_edition", full: true},
+		{name: "partial edition after exhaustion", withSearch: true, completion: "exhausted", partial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := seedFallbackSQLRun(t, tc.withSearch)
+			ctx := f.ctx
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := f.db.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`INSERT INTO app_setting(setting_name,setting_value)
+				VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+				ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+			acquisition, exists, err := f.repository.GetMatchingAcquisition(ctx, f.runID)
+			if err != nil || !exists {
+				t.Fatalf("read fixture fallback plan: %v, %v", exists, err)
+			}
+			var plan policy.TypedFallbackQueryPlan
+			if err := json.Unmarshal(acquisition.Intent.FallbackQueryPlan, &plan); err != nil {
+				t.Fatal(err)
+			}
+			var stageIndex *int
+			if count := len(plan.Stages); count > 0 {
+				stageIndex = new(count - 1)
+			}
+			if tc.full {
+				if len(plan.Stages) < 2 {
+					t.Fatal("fixture must leave another logical stage after the selected one")
+				}
+				stageIndex = new(0)
+			}
+			selected := tc.full || tc.partial
+			if selected {
+				f.repository.SetRiverInserter(openScanEnqueueRiver(t, f.db))
+			}
+			phaseInput, err := json.Marshal(map[string]any{"stage_index": stageIndex})
+			if err != nil {
+				t.Fatal(err)
+			}
+			const revision = 2
+			phase := persistence.MatchingAcquisitionCurrentFallbackCalculation
+			exec(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+				VALUES (?,?,?,?::jsonb,'{}','[]')`, f.runID, revision, phase, string(phaseInput))
+			exec(`UPDATE matching_acquisition SET current_phase=?,revision=? WHERE run_id=?`, phase, revision, f.runID)
+			jobKind := (persistence.CurrentFallbackCalculationJobArgs{}).Kind()
+			var jobID int64
+			if err := f.db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt)
+				VALUES (?,?,jsonb_build_object('operation_id',?::text),'running',1) RETURNING id`,
+				jobKind, persistence.MatchingLocalQueue, f.runID.String()).Scan(ctx, &jobID); err != nil {
+				t.Fatal(err)
+			}
+			exec(`UPDATE operation SET state='queued',river_job_id=? WHERE id=?`, jobID, f.runID)
+			exec(`UPDATE matching_run SET state='queued',current_river_job_id=? WHERE id=?`, jobID, f.runID)
+			exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) SELECT id,?,attempt FROM operation WHERE id=?`, jobID, f.runID)
+			delivery, err := f.repository.ClaimCurrentFallbackCalculationDelivery(ctx, f.runID, jobID, 1)
+			if err != nil || delivery == nil {
+				t.Fatalf("claim fallback scoring delivery: %+v, %v", delivery, err)
+			}
+			readStart := func() persistence.CurrentFallbackCalculationStart {
+				t.Helper()
+				start, err := f.repository.ReadCurrentFallbackCalculationStart(ctx, f.runID, service.RankCurrentFallbackReleases)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return start
+			}
+			if tc.withSearch {
+				_, err := f.repository.ReadCurrentFallbackCalculationStart(ctx, f.runID, service.RankCurrentFallbackReleases)
+				var missing persistence.CurrentFallbackInputMissing
+				if !errors.As(err, &missing) || !missing.Search {
+					t.Fatalf("no accepted search is not an explicit empty stage: %v", err)
+				}
+			}
+			const releaseID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+			const recordingID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+			for index, stage := range plan.Stages {
+				if tc.full && index != *stageIndex {
+					break
+				}
+				kind, _, known := policy.ProviderKindForFallbackStage(stage.Kind)
+				if !known {
+					t.Fatalf("unknown fixture stage: %+v", stage)
+				}
+				fact := persistence.MatchingFallbackStageFact{
+					Stage: stage, Result: persistence.MatchingFallbackUniverse{
+						Version: persistence.MatchingFallbackUniverseVersion, Kind: kind, Hits: []persistence.MatchingFallbackUniverseHit{}, ReleaseIDs: []string{},
+					},
+				}
+				if selected {
+					score := 100.0
+					fact.Result.ReleaseIDs = []string{releaseID}
+					hitID := recordingID
+					if kind == "provider_release_search" {
+						hitID = releaseID
+					}
+					fact.Result.Hits = []persistence.MatchingFallbackUniverseHit{
+						{ID: hitID, Score: &score, ReleaseIDs: []string{releaseID}},
+					}
+				}
+				raw, err := json.Marshal(fact)
+				if err != nil {
+					t.Fatal(err)
+				}
+				exec(`INSERT INTO matching_fallback_stage_fact(run_id,stage_index,fact) VALUES (?,?,?::jsonb)`, f.runID, index, string(raw))
+			}
+			var recordingChild, wrongStageChild uuid.UUID
+			if selected {
+				_, err := f.repository.ReadCurrentFallbackCalculationStart(ctx, f.runID, service.RankCurrentFallbackReleases)
+				var missing persistence.CurrentFallbackInputMissing
+				if !errors.As(err, &missing) || len(missing.Releases) != 1 {
+					t.Fatalf("unhydrated release is not a terminal result: %v", err)
+				}
+				seedCurrentFallbackEdition(t, f, releaseID, recordingID, tc.partial)
+				for index, child := range []*uuid.UUID{&recordingChild, &wrongStageChild} {
+					*child = uuid.New()
+					key := "recording-lookup:" + recordingID
+					exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,provider_source_id,
+						provider_configuration_identity,provider_cache_key,finished_at,safe_error)
+						VALUES (?,'provider_recording_lookup','failed','failed',
+							jsonb_build_object('mbid',?::text),?,?,?,clock_timestamp(),'lookup failed')`,
+						*child, recordingID, f.sourceID, f.identity, key)
+					exec(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key,terminal_outcome,settled_at)
+						VALUES (?,?,?,'failed',clock_timestamp())`, f.runID, *child, key)
+					exec(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+						VALUES (?,?,?,jsonb_build_object('stage_index',?::int),jsonb_build_object('stage_index',?::int,'recording_lookups',
+							jsonb_build_array(jsonb_build_object('request_id',?::uuid,'recording_id',?::text))),'[]')`,
+						f.runID, revision+1+index, persistence.MatchingAcquisitionCurrentFallbackWait,
+						(1-index)*len(plan.Stages), index*len(plan.Stages), *child, recordingID)
+				}
+			}
+			resultFor := func(start persistence.CurrentFallbackCalculationStart) persistence.CurrentFallbackCalculationResult {
+				t.Helper()
+				layout, err := service.CalculateCurrentFallbackLayout(ctx, start.CurrentFallbackCalculationInput)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := service.CurrentFallbackTerminalResult(start.CurrentFallbackCalculationInput, layout)
+				if err != nil || result.Witness.Completion != tc.completion ||
+					(result.Witness.SelectedStageIndex != nil) != selected || layout.Layout.Decision.FullEdition != tc.full {
+					t.Fatalf("terminal calculation: %+v, %v", result.Witness, err)
+				}
+				return result
+			}
+			start := readStart()
+			result := resultFor(start)
+			exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.01')
+				ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+			publish := func(start persistence.CurrentFallbackCalculationStart, result persistence.CurrentFallbackCalculationResult, change bool, want error) {
+				t.Helper()
+				got, err := f.repository.PublishCurrentFallbackCalculationForDelivery(ctx, f.runID, *delivery, start, result)
+				if got != change || !errors.Is(err, want) ||
+					errors.Is(err, persistence.ErrCurrentFallbackCalculationInputsChanged) != (want == persistence.ErrCurrentFallbackCalculationInputsChanged) {
+					t.Fatalf("publish at %d: changed=%v err=%v, want %v/%v", start.Order, got, err, change, want)
+				}
+			}
+			publish(start, result, false, persistence.ErrCurrentFallbackCalculationInputsChanged)
+			exec(`UPDATE incoming_matching_generation SET committed_current_artist_order=? WHERE group_id=?`, start.Order, start.Target.GroupID)
+			publish(start, result, false, persistence.ErrIncomingMatchConflict)
+			start = readStart()
+			result = resultFor(start)
+			exec(`UPDATE incoming_group SET revision=revision || '-refreshed' WHERE id=?`, start.Target.GroupID)
+			publish(start, result, true, nil)
+			publish(start, result, false, nil)
+			assertCurrentFallbackPublished(t, f, start, selected)
+			if selected {
+				var used, independent, truthful bool
+				if err := f.db.NewRaw(`SELECT current_calculation_recording_used,
+					NOT (SELECT current_calculation_recording_used FROM matching_provider_dependency WHERE request_id=?),
+					terminal_outcome='failed' AND settled_at IS NOT NULL
+					FROM matching_provider_dependency WHERE parent_run_id=? AND request_id=?`, wrongStageChild, f.runID,
+					recordingChild).Scan(ctx, &used, &independent, &truthful); err != nil || !used || !independent || !truthful {
+					t.Fatalf("fallback exact stage recording proof: used=%v independent=%v truthful=%v err=%v", used, independent, truthful, err)
+				}
+			}
+		})
+	}
+}
+
+func seedCurrentFallbackEdition(t *testing.T, f fallbackSQLRun, releaseID, recordingID string, partial bool) {
+	t.Helper()
+	cache := persistence.NewProviderCacheRepository(f.db)
+	save := func(key string, raw json.RawMessage, graph persistence.ProviderGraph) {
+		t.Helper()
+		ticket, err := cache.BeginRefresh(f.ctx, f.sourceID, key, f.identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ApplySuccessfulResponse(f.ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: raw, Graph: graph,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracks := `{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","position":1,"title":"Fallback Track","number":"1",
+			 "recording":{"id":"` + recordingID + `","title":"Fallback Track"}}`
+	trackCount := "1"
+	if partial {
+		tracks += `,{"id":"aaaaaaaa-bbbb-4bbb-8bbb-bbbbbbbbbbbb","position":2,"title":"Unrelated","number":"2",
+			 "recording":{"id":"` + recordingID + `","title":"Fallback Track"}}`
+		trackCount = "2"
+	}
+	release := json.RawMessage(`{"id":"` + releaseID + `","title":"Fixture Album",
+		"release-group":{"id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeef","primary-type":"Album"},
+		"artist-credit":[{"name":"Fixture Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Fixture Artist"}}],
+		"media":[{"position":1,"track-count":` + trackCount + `,"track-offset":0,"tracks":[` + tracks + `]}]}`)
+	graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: release}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	save("release-lookup:"+releaseID, release, graph)
+	recording := json.RawMessage(`{"id":"` + recordingID + `","title":"Fallback Track","artist-credit":[],"releases":[]}`)
+	graph, err = service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: recording}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	save("recording-lookup:"+recordingID, recording, graph)
+}
+
+func assertCurrentFallbackPublished(t *testing.T, f fallbackSQLRun, start persistence.CurrentFallbackCalculationStart, selected bool) {
+	t.Helper()
+	var stored struct {
+		Kind      string    `bun:"result_kind"`
+		Owner     uuid.UUID `bun:"target_run_id"`
+		Order     int64     `bun:"calc_order"`
+		Clean     bool      `bun:"clean"`
+		Applies   int       `bun:"applies"`
+		Reviews   int       `bun:"reviews"`
+		Committed int64     `bun:"committed"`
+	}
+	applies, reviews := 0, 1
+	if selected {
+		applies, reviews = 1, 0
+	}
+	if err := f.db.NewRaw(`SELECT result_kind,target_run_id,calc_order,
+		(current_artist_input IS NULL AND current_fallback_input IS NOT NULL AND fence_version=3
+		 AND target_capture IS NULL AND provider_fences IS NULL AND canonical_dependencies IS NULL) AS clean,
+		(SELECT count(*) FROM matching_apply_request request JOIN operation child ON child.id=request.apply_operation_id
+		 WHERE request.parent_run_id=evaluation.target_run_id AND request.schema_version=3
+		 AND request.evaluation_revision=evaluation.evaluation_revision AND child.input_snapshot->>'mode'=evaluation.result_kind) AS applies,
+		(SELECT count(*) FROM scan_pipeline_match_review WHERE run_id=evaluation.target_run_id) AS reviews,
+		(SELECT committed_current_artist_order FROM incoming_matching_generation WHERE group_id=evaluation.group_id) AS committed
+		FROM incoming_match_evaluation evaluation WHERE group_id=?`, start.Target.GroupID).Scan(f.ctx, &stored); err != nil ||
+		stored.Kind != persistence.MatchingFallbackCurrentResultKind || stored.Owner != f.runID || stored.Order != start.Order ||
+		stored.Committed != start.Order || !stored.Clean || stored.Applies != applies || stored.Reviews != reviews {
+		t.Fatalf("published fallback result: %+v, %v", stored, err)
+	}
+}

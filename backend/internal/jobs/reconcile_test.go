@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -129,11 +131,12 @@ func TestReconcilePublishedInstallBeforeReadyHonorsSetupActivation(t *testing.T)
 			operationID, installationID := uuid.New(), uuid.New()
 			root := t.TempDir()
 			const release = "1.6.1"
-			snapshot, err := json.Marshal(service.InstallInputSnapshot{
+			input := service.InstallInputSnapshot{
 				TargetIdentity: "fpcalc:chromaprint:" + release + ":linux:amd64", SchemaVersion: 2, ToolsRoot: root,
 				PackageKind: tools.PackageFPCalc, SourceName: "chromaprint", ReleaseIdentity: release,
 				ArtifactIdentities: []service.InstallArtifactIdentity{{Name: "fpcalc.zip"}},
-			})
+			}
+			snapshot, err := json.Marshal(input)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,40 +161,8 @@ func TestReconcilePublishedInstallBeforeReadyHonorsSetupActivation(t *testing.T)
 			if err := os.WriteFile(candidate, []byte("verified executable witness"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			digest, err := tools.SHA256File(candidate)
-			if err != nil {
-				t.Fatal(err)
-			}
 			target := filepath.Join(root, installation.RelativePath, "fpcalc")
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Link(candidate, target); err != nil {
-				t.Fatal(err)
-			}
-			journal, err := json.Marshal(struct {
-				OperationID    uuid.UUID `json:"operation_id"`
-				InstallationID uuid.UUID `json:"installation_id"`
-				Root           string    `json:"root"`
-				PackageKind    string    `json:"package_kind"`
-				Release        string    `json:"release"`
-				Confirmed      []string  `json:"confirmed"`
-				Files          []struct {
-					Name   string `json:"name"`
-					SHA256 string `json:"sha256"`
-				} `json:"files"`
-			}{
-				OperationID: operationID, InstallationID: installationID, Root: root,
-				PackageKind: string(tools.PackageFPCalc), Release: release,
-				Files: []struct {
-					Name   string `json:"name"`
-					SHA256 string `json:"sha256"`
-				}{{Name: "fpcalc", SHA256: digest}},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(staging, "publication.json"), journal, 0o600); err != nil {
+			if err := jobs.PrepareAndPublishInstallForTest(context.Background(), staging, operation, installation, input); err != nil {
 				t.Fatal(err)
 			}
 
@@ -229,6 +200,21 @@ func TestReconcilePublishedInstallBeforeReadyHonorsSetupActivation(t *testing.T)
 }
 
 func TestReconcileUnverifiedPublishedInstallRollsBackOwnershipAndRetryReusesTarget(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		replacement bool
+	}{
+		{name: "completed link still at target"},
+		{name: "foreign replacement with identical tuple", replacement: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testReconcileUnverifiedPublishedInstall(t, test.replacement)
+		})
+	}
+}
+
+func testReconcileUnverifiedPublishedInstall(t *testing.T, replacement bool) {
+	t.Helper()
 	operationID, installationID := uuid.New(), uuid.New()
 	root := t.TempDir()
 	const releaseIdentity = "1.6.1"
@@ -240,11 +226,12 @@ func TestReconcileUnverifiedPublishedInstallRollsBackOwnershipAndRetryReusesTarg
 	if err := os.WriteFile(target, operatorContents, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := json.Marshal(service.InstallInputSnapshot{
+	input := service.InstallInputSnapshot{
 		TargetIdentity: "fpcalc:chromaprint:" + releaseIdentity + ":linux:amd64", SchemaVersion: 2, ToolsRoot: root,
 		PackageKind: tools.PackageFPCalc, SourceName: "chromaprint", ReleaseIdentity: releaseIdentity,
 		ConfirmedConflicts: []string{target}, ArtifactIdentities: []service.InstallArtifactIdentity{{Name: "fpcalc.zip"}},
-	})
+	}
+	snapshot, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,53 +252,44 @@ func TestReconcileUnverifiedPublishedInstallRollsBackOwnershipAndRetryReusesTarg
 	if err := os.MkdirAll(filepath.Dir(candidate), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(candidate, []byte("published but invalid executable"), 0o755); err != nil {
+	const invalidExecutable = "published but invalid executable"
+	if err := os.WriteFile(candidate, []byte(invalidExecutable), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	digest, err := tools.SHA256File(candidate)
-	if err != nil {
+	if err := jobs.PrepareAndPublishInstallForTest(context.Background(), staging, operation, installation, input); err != nil {
 		t.Fatal(err)
 	}
-	backup := filepath.Join(staging, "backups", "fpcalc")
-	if err := os.MkdirAll(filepath.Dir(backup), 0o700); err != nil {
-		t.Fatal(err)
+	if replacement {
+		replaceToolFileForTest(t, target, 0)
 	}
-	if err := os.Rename(target, backup); err != nil {
-		t.Fatal(err)
+	operations := service.NewOperations(repository)
+	reconcile := func() error {
+		return jobs.ReconcileInterruptedOperations(context.Background(), repository, operations,
+			func(context.Context, *int64) (bool, error) { return false, nil }, workerSettings{root: root}, tools.NewLifecycle(rejectedInstallRecoveryRunner{}))
 	}
-	if err := os.Link(candidate, target); err != nil {
-		t.Fatal(err)
+	if err := reconcile(); err == nil || !strings.Contains(err.Error(), strconv.Quote(target)) || !strings.Contains(err.Error(), "move the file aside") {
+		t.Fatalf("expected actionable rollback conflict, got %v", err)
 	}
-	journal, err := json.Marshal(struct {
-		OperationID    uuid.UUID `json:"operation_id"`
-		InstallationID uuid.UUID `json:"installation_id"`
-		Root           string    `json:"root"`
-		PackageKind    string    `json:"package_kind"`
-		Release        string    `json:"release"`
-		Confirmed      []string  `json:"confirmed"`
-		Files          []struct {
-			Name   string `json:"name"`
-			SHA256 string `json:"sha256"`
-		} `json:"files"`
-	}{
-		OperationID: operationID, InstallationID: installationID, Root: root,
-		PackageKind: string(tools.PackageFPCalc), Release: releaseIdentity, Confirmed: []string{target},
-		Files: []struct {
-			Name   string `json:"name"`
-			SHA256 string `json:"sha256"`
-		}{{Name: "fpcalc", SHA256: digest}},
-	})
-	if err != nil {
-		t.Fatal(err)
+	if operation.State != "running" || installation.State != "preparing" || repository.activated {
+		t.Fatalf("blocked rollback changed operation/installation: %s/%s (activated=%t)", operation.State, installation.State, repository.activated)
 	}
-	if err := os.WriteFile(filepath.Join(staging, "publication.json"), journal, 0o600); err != nil {
-		t.Fatal(err)
+	if got, err := os.ReadFile(target); err != nil || string(got) != invalidExecutable {
+		t.Fatalf("ambiguous target was changed: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(staging, "backups", "fpcalc")); err != nil || string(got) != string(operatorContents) {
+		t.Fatalf("confirmed original backup was changed: %q, %v", got, err)
+	}
+	publication, err := jobs.LoadInstallPublicationForTest(staging, operation, installation, input, root, installation.PlatformGOOS)
+	if err != nil || publication == nil || publication.Mode != "rollback" {
+		t.Fatalf("rollback journal was not retained: %v", err)
 	}
 
-	operations := service.NewOperations(repository)
-	if err := jobs.ReconcileInterruptedOperations(context.Background(), repository, operations,
-		func(context.Context, *int64) (bool, error) { return false, nil }, workerSettings{root: root}, tools.NewLifecycle(rejectedInstallRecoveryRunner{})); err != nil {
-		t.Fatalf("reconcile unverified published installation: %v", err)
+	retained := target + ".operator-retained"
+	if err := os.Rename(target, retained); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcile(); err != nil {
+		t.Fatalf("reconcile unverified published installation after clearing conflict: %v", err)
 	}
 	if operation.State != "failed" || installation.State != "failed" || operation.SafeError == nil {
 		t.Fatalf("unverified publication result = operation %s, installation %s, error %v; want safe failure", operation.State, installation.State, operation.SafeError)
@@ -342,6 +320,9 @@ func TestReconcileUnverifiedPublishedInstallRollsBackOwnershipAndRetryReusesTarg
 	}
 	if repository.activated {
 		t.Fatal("retry changed the active installation selection")
+	}
+	if got, err := os.ReadFile(retained); err != nil || string(got) != invalidExecutable {
+		t.Fatalf("operator-retained executable changed: %q, %v", got, err)
 	}
 }
 

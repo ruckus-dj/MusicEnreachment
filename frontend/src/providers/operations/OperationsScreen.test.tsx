@@ -64,6 +64,246 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("shows a localized scheduled retry instead of active preparation in the row and details", async () => {
+  const retryAt = "2026-12-08T12:15:00Z";
+  server.use(
+    http.get("/api/operations/current", () =>
+      HttpResponse.json({
+        operations: [
+          {
+            id: "retrying-publication",
+            kind: "publish_track_v1",
+            state: "running",
+            stage: "preparing",
+            display_state: "waiting_retry",
+            bytes_completed: 0,
+            target_label: "Waiting track",
+            created_at: "2026-12-08T12:00:00Z",
+            updated_at: "2026-12-08T12:01:00Z",
+            retry_scheduled_at: retryAt,
+          },
+          {
+            id: "active-publication",
+            kind: "publish_track_v1",
+            state: "running",
+            stage: "preparing",
+            display_state: "running",
+            bytes_completed: 0,
+            target_label: "Active track",
+            created_at: "2026-12-08T12:00:00Z",
+            updated_at: "2026-12-08T12:01:00Z",
+            retry_scheduled_at: null,
+          },
+        ],
+        total: 2,
+      }),
+    ),
+  );
+  renderScreen(true);
+  const waiting = await screen.findByRole("row", { name: /Waiting track/ });
+  const active = screen.getByRole("row", { name: /Active track/ });
+  const englishSchedule = `Retry scheduled for ${new Date(retryAt).toLocaleString("en")}`;
+  expect(waiting).toHaveTextContent("Waiting for retry");
+  expect(waiting).toHaveTextContent(englishSchedule);
+  expect(waiting).not.toHaveTextContent("Preparing publication");
+  expect(active).toHaveTextContent("Running");
+  expect(active).toHaveTextContent("Preparing publication");
+  expect(active).not.toHaveTextContent("Waiting for retry");
+  fireEvent.click(within(waiting).getByRole("button", { name: "Details" }));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent(englishSchedule);
+  expect(within(dialog).queryByRole("button", { name: "Retry" })).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+  fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
+  await screen.findByText("Ожидает повтора");
+  const translated = await screen.findByRole("row", { name: /Waiting track/ });
+  expect(translated).toHaveTextContent("Ожидает повтора");
+  expect(translated).toHaveTextContent(
+    `Повтор запланирован на ${new Date(retryAt).toLocaleString("ru")}`,
+  );
+});
+
+it("renders server-projected handoffs and provider waits as non-running work", async () => {
+  window.location.hash = "#/operations?status=queued";
+  server.use(
+    http.get("/api/operations/current", ({ request }) => {
+      expect(new URL(request.url).searchParams.get("status")).toBe("queued");
+      const base = {
+        state: "running",
+        bytes_completed: 0,
+        created_at: "2026-12-08T12:00:00Z",
+        updated_at: "2026-12-08T12:01:00Z",
+      };
+      return HttpResponse.json({
+        operations: [
+          {
+            ...base,
+            id: "publication",
+            kind: "publish_track_v1",
+            stage: "preparing",
+            display_state: "queued",
+            target_label: "Track awaiting installation",
+          },
+          {
+            ...base,
+            id: "matching",
+            kind: "matching_evaluation_v1",
+            stage: "waiting_provider",
+            display_state: "waiting_dependency",
+            target_label: "Waiting group",
+          },
+        ],
+        total: 2,
+      });
+    }),
+  );
+  renderScreen();
+  const handoff = await screen.findByRole("row", { name: /Track awaiting/ });
+  expect(handoff).toHaveTextContent("Queued");
+  expect(handoff).toHaveTextContent("Waiting to start");
+  expect(handoff).not.toHaveTextContent("Preparing publication");
+  const matching = screen.getByRole("row", { name: /Waiting group/ });
+  expect(matching).toHaveTextContent("Waiting for provider data");
+  expect(handoff).not.toHaveTextContent("Running");
+  expect(matching).not.toHaveTextContent("Running");
+});
+
+it("follows River retry transitions after operation wakes without a durable operation change", async () => {
+  const stream = new EventTarget();
+  vi.stubGlobal(
+    "EventSource",
+    class {
+      addEventListener = stream.addEventListener.bind(stream);
+      removeEventListener = stream.removeEventListener.bind(stream);
+      close() {}
+    },
+  );
+  let retryScheduledAt: string | null = null;
+  server.use(
+    http.get("/api/operations/current", () =>
+      HttpResponse.json({
+        operations: [
+          {
+            id: "publication",
+            kind: "publish_track_v1",
+            state: "running",
+            stage: "preparing",
+            display_state: retryScheduledAt ? "waiting_retry" : "running",
+            bytes_completed: 0,
+            created_at: "2026-12-08T12:00:00Z",
+            updated_at: "2026-12-08T12:01:00Z",
+            retry_scheduled_at: retryScheduledAt,
+          },
+        ],
+        total: 1,
+      }),
+    ),
+  );
+  renderScreen();
+  expect(await screen.findByText("Preparing publication")).toBeInTheDocument();
+
+  retryScheduledAt = "2026-12-08T12:15:00Z";
+  act(() => stream.dispatchEvent(new Event("operation-changed")));
+  expect(await screen.findByText("Waiting for retry")).toBeInTheDocument();
+  expect(screen.queryByText("Preparing publication")).not.toBeInTheDocument();
+
+  retryScheduledAt = null;
+  act(() => stream.dispatchEvent(new Event("operation-changed")));
+  expect(await screen.findByText("Preparing publication")).toBeInTheDocument();
+  expect(screen.queryByText("Waiting for retry")).not.toBeInTheDocument();
+});
+
+it.each([
+  {
+    kind: "blocking_publication",
+    state: "running",
+    stage: "preparing",
+    retry_scheduled_at: "2026-12-08T12:15:00Z",
+    badge: "Blocked",
+    label: "Blocking publication",
+    detail: "Waiting for retry",
+  },
+  {
+    kind: "successor",
+    state: "failed",
+    stage: "failed",
+    safe_error: "Newer delivery failed.",
+    badge: "Superseded",
+    label: "Newer reconciliation",
+    detail: "Newer delivery failed.",
+  },
+])("explains a parked reconciliation through its $kind without adding a retry", async (scenario) => {
+  const { badge, label, detail, ...dependency } = scenario;
+  const operationId = "323e4567-e89b-42d3-a456-426614174000";
+  server.use(
+    http.get("/api/operations/current", () =>
+      HttpResponse.json({
+        operations: [
+          {
+            id: "parked-reconciliation",
+            kind: "publication_reconcile_v1",
+            state: "failed",
+            stage: "waiting",
+            safe_error: "publication attempt is retained",
+            bytes_completed: 0,
+            target_label: "Waiting track",
+            target_ref: {
+              kind: "position",
+              release_id: releaseId,
+              position_id: positionId,
+            },
+            created_at: "2026-12-08T12:00:00Z",
+            updated_at: "2026-12-08T12:01:00Z",
+            reconciliation_dependency: {
+              ...dependency,
+              operation_id: operationId,
+            },
+          },
+          {
+            id: "independent-failure",
+            kind: "publication_reconcile_v1",
+            state: "failed",
+            stage: "failed",
+            safe_error: "Independent failure.",
+            bytes_completed: 0,
+            target_label: "Failed track",
+            created_at: "2026-12-08T12:02:00Z",
+            updated_at: "2026-12-08T12:03:00Z",
+          },
+        ],
+        total: 2,
+      }),
+    ),
+  );
+  renderScreen();
+  const parked = await screen.findByRole("row", { name: /Waiting track/ });
+  expect(parked).toHaveTextContent(badge);
+  expect(within(parked).queryByRole("button", { name: "Retry" })).toBeNull();
+  const failed = screen.getByRole("row", { name: /Failed track/ });
+  expect(
+    within(failed).getByRole("button", { name: "Retry" }),
+  ).toBeInTheDocument();
+  fireEvent.click(within(parked).getByRole("button", { name: "Details" }));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent(label);
+  expect(dialog).toHaveTextContent(detail);
+  expect(dialog).toHaveTextContent(operationId);
+  expect(dialog).not.toHaveTextContent("publication attempt is retained");
+  if (scenario.retry_scheduled_at) {
+    expect(dialog).toHaveTextContent(
+      new Date(scenario.retry_scheduled_at).toLocaleString("en"),
+    );
+  }
+  expect(
+    within(dialog).getByRole("link", { name: "Open track publication" }),
+  ).toHaveAttribute(
+    "href",
+    `#/library/releases/${releaseId}/positions/${positionId}?tab=publication`,
+  );
+  expect(within(dialog).queryByRole("button", { name: "Retry" })).toBeNull();
+});
+
 it.each([
   "pipeline",
   "current",
@@ -214,7 +454,7 @@ it.each([
   expect(reads).toBe(expectedReads);
 });
 
-it("refreshes only the affected snapshot in batches and reconciles both on reconnect", async () => {
+it("batches operation and pipeline wakes separately, and reconciles both on reconnect", async () => {
   const streams: EventTarget[] = [];
   vi.stubGlobal(
     "EventSource",
@@ -276,7 +516,41 @@ it("refreshes only the affected snapshot in batches and reconciles both on recon
             scan_id: "running-id",
             attempt: 1,
             target: "Music folder",
-            stages: [{ name: "matching", pending: 1, errors: 0, manual: 2 }],
+            stages: [
+              { name: "matching", pending: 1, errors: 0, manual: 2 },
+              {
+                name: "publication",
+                pending: 0,
+                errors: 1,
+                manual: 2,
+                artwork_failures: [
+                  {
+                    reason: "automatic_album_cover_unavailable",
+                    release_id: "25713319-c3de-4890-927a-61a7ecf52971",
+                  },
+                ],
+                lyrics_failures: [
+                  {
+                    reason: "automatic_album_lyrics_unavailable",
+                    release_id: "b5a61a37-9cfd-4c12-9955-a4a0b69999ad",
+                  },
+                ],
+                lyrics_failures_truncated: true,
+                manual_failures: [
+                  {
+                    reason: "automatic_album_manual_source_required",
+                    release_id: "b5a61a37-9cfd-4c12-9955-a4a0b69999ad",
+                    position_id: "849b68e1-cb3f-4f20-8787-364a9e31edda",
+                  },
+                  {
+                    reason: "automatic_album_manual_lyrics_required",
+                    release_id: "b5a61a37-9cfd-4c12-9955-a4a0b69999ad",
+                    position_id: "94297c19-8754-48cc-8b5a-b28e15ed6ae7",
+                  },
+                ],
+                manual_failures_truncated: true,
+              },
+            ],
           },
         ],
       });
@@ -296,7 +570,63 @@ it("refreshes only the affected snapshot in batches and reconciles both on recon
   expect(await pipeline.findByText("Waiting for limit")).toBeInTheDocument();
   expect(pipeline.getByText("2 / 4 in use")).toBeInTheDocument();
   expect(pipeline.getByText("Music folder")).toBeInTheDocument();
-  expect(pipeline.getByText("2 manual")).toBeInTheDocument();
+  expect(pipeline.getAllByText("2 manual")).toHaveLength(2);
+  expect(
+    pipeline.getByText(
+      "Automatic publication could not prepare the album cover.",
+    ),
+  ).toBeInTheDocument();
+  expect(
+    pipeline.getByText("Update its artwork, then publish manually."),
+  ).toBeInTheDocument();
+  expect(
+    pipeline.getByRole("link", { name: "Open release 25713319…" }),
+  ).toHaveAttribute(
+    "href",
+    "#/library/releases/25713319-c3de-4890-927a-61a7ecf52971",
+  );
+  expect(
+    pipeline.getByText(
+      "Automatic publication could not load synced lyrics from LRCLIB.",
+    ),
+  ).toBeInTheDocument();
+  expect(
+    pipeline.getByText(
+      "Open the release, review the affected tracks’ lyrics, then publish manually.",
+    ),
+  ).toBeInTheDocument();
+  expect(
+    pipeline.getByRole("link", { name: "Open release b5a61a37…" }),
+  ).toHaveAttribute(
+    "href",
+    "#/library/releases/b5a61a37-9cfd-4c12-9955-a4a0b69999ad",
+  );
+  expect(
+    pipeline.getByText("Additional releases had lyrics failures."),
+  ).toBeInTheDocument();
+  expect(
+    pipeline.getByText(
+      "Choose the source and audio stream, then publish the track manually.",
+    ),
+  ).toBeInTheDocument();
+  expect(
+    pipeline.getByText("Review the track’s lyrics, then publish it manually."),
+  ).toBeInTheDocument();
+  expect(
+    pipeline.getByRole("link", { name: "Open track 849b68e1…" }),
+  ).toHaveAttribute(
+    "href",
+    "#/library/releases/b5a61a37-9cfd-4c12-9955-a4a0b69999ad/positions/849b68e1-cb3f-4f20-8787-364a9e31edda?tab=publication",
+  );
+  expect(
+    pipeline.getByRole("link", { name: "Open track 94297c19…" }),
+  ).toHaveAttribute(
+    "href",
+    "#/library/releases/b5a61a37-9cfd-4c12-9955-a4a0b69999ad/positions/94297c19-8754-48cc-8b5a-b28e15ed6ae7?tab=publication",
+  );
+  expect(
+    pipeline.getByText("Additional tracks need manual review."),
+  ).toBeInTheDocument();
   expect(pipelineReads).toBe(1);
   expect(visiblePages).toHaveLength(1);
 
@@ -638,6 +968,61 @@ it.each([
   expect(details).not.toHaveTextContent(/bytes/i);
   if (percent) expect(details).toHaveTextContent(percent);
   else expect(details).not.toHaveTextContent(/%/);
+});
+
+it("keeps an unprojected running retry unconfirmed until the authoritative refresh", async () => {
+  const refreshed = deferred();
+  let reads = 0;
+  const operation = {
+    id: "failed-id",
+    kind: "scan_source",
+    state: "failed",
+    stage: "scan_files",
+    bytes_completed: 0,
+    target_label: "Music library",
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:01:00Z",
+  };
+  server.use(
+    http.get("/api/operations/current", async () => {
+      reads += 1;
+      if (reads === 1) {
+        return HttpResponse.json({ operations: [operation], total: 1 });
+      }
+      await refreshed.promise;
+      return HttpResponse.json({
+        operations: [
+          { ...operation, state: "running", display_state: "running" },
+        ],
+        total: 1,
+      });
+    }),
+    http.post("/api/operations/failed-id/retry", () =>
+      HttpResponse.json({
+        ...operation,
+        state: "running",
+        updated_at: "2026-01-01T00:02:00Z",
+      }),
+    ),
+  );
+
+  renderScreen();
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("row", { name: /Music library/ }),
+    ).toHaveTextContent("Execution unconfirmed"),
+  );
+  expect(
+    screen.getByRole("row", { name: /Music library/ }),
+  ).not.toHaveTextContent("Running");
+
+  refreshed.resolve();
+  await waitFor(() =>
+    expect(
+      screen.getByRole("row", { name: /Music library/ }),
+    ).toHaveTextContent("Running"),
+  );
 });
 
 it("refreshes the active filter after a retry completes across navigation", async () => {

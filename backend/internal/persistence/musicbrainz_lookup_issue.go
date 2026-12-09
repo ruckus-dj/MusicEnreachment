@@ -27,19 +27,27 @@ type MusicBrainzLookupIssue struct {
 	CanRematch      bool   `bun:"can_rematch"`
 }
 
-// ReleaseMusicBrainzLookupIssueDelivery makes only the unsettled lookup
-// delivery retryable after a failed observation transaction.
+// ReleaseMusicBrainzLookupIssueDelivery makes the unsettled lookup delivery
+// retryable after a failed observation transaction.
 func (repository *ProviderCacheRepository) ReleaseMusicBrainzLookupIssueDelivery(ctx context.Context, fence ProviderDeliveryFence) error {
-	_, err := repository.db.ExecContext(ctx, `UPDATE operation
+	_, err := repository.ReleaseMusicBrainzLookupDeliveryForRetry(ctx, fence)
+	return err
+}
+
+// ReleaseMusicBrainzLookupDeliveryForRetry invalidates only the exact running
+// claim. The River job, durable attempt, and waiting dependencies are unchanged.
+func (repository *ProviderCacheRepository) ReleaseMusicBrainzLookupDeliveryForRetry(ctx context.Context, fence ProviderDeliveryFence) (bool, error) {
+	result, err := repository.db.ExecContext(ctx, `UPDATE operation
 		SET provider_delivery_claimed_at=NULL, provider_execution_epoch=provider_execution_epoch+1
 		WHERE id=? AND attempt=? AND river_job_id=? AND provider_execution_epoch=?
 		AND kind IN ('provider_artist_lookup','provider_release_lookup','provider_recording_lookup')
 		AND state='running' AND provider_delivery_claimed_at IS NOT NULL`,
 		fence.OperationID, fence.Attempt, fence.RiverJobID, fence.ExecutionEpoch)
 	if err != nil {
-		return fmt.Errorf("release unsettled MusicBrainz lookup: %w", err)
+		return false, fmt.Errorf("release unsettled MusicBrainz lookup: %w", err)
 	}
-	return nil
+	rows, err := result.RowsAffected()
+	return rows == 1, err
 }
 
 func musicBrainzDirectLookupKey(key string) (string, string, bool) {

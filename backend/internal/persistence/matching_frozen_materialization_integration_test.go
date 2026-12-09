@@ -48,7 +48,7 @@ func TestFrozenArtistCreditsKeepEditionAliasesInEitherOrder(t *testing.T) {
 					if _, err := tx.ExecContext(ctx, `INSERT INTO local_release(id,title) VALUES (?,'Edition')`, releases[index]); err != nil {
 						return err
 					}
-					return materializeFrozenArtistCredits(ctx, tx, MatchingApplySnapshotSourceV2{ID: sourceID, ProviderID: providerID},
+					return materializeProjectedMatchingCredits(ctx, tx, sourceID, providerID,
 						releases[index], "release_artist", credits, "test-policy", "test-revision")
 				})
 				if err != nil {

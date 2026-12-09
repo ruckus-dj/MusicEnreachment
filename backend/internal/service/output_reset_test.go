@@ -138,7 +138,7 @@ func TestOutputResetRunsPreparedDirectoriesThroughJournalCallback(t *testing.T) 
 	}
 	for index, path := range wantPaths {
 		intent, created := repository.manifest[index*2], repository.manifest[index*2+1]
-		if intent.Path != path || intent.Phase != "intent" || created.Path != path || created.Phase != "created" || created.Identity == "" {
+		if intent.Path != path || intent.Phase != "intent" || created.Path != path || created.Phase != "created" || created.MTime == nil || created.SizeBytes == nil {
 			t.Errorf("manifest records for %q = %#v, %#v; want durable intent and created identity", path, intent, created)
 		}
 	}

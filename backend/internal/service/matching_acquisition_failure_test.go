@@ -16,8 +16,9 @@ import (
 // fenced before any provider cache read, child preparation, or acquisition
 // advance. The failed dependency must never be read as a successful step.
 func TestMatchingAcquisitionFencesFailedProviderDependency(t *testing.T) {
+	requestID := uuid.New()
 	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{
-		Revision: 1, Phase: "admitted", FailedProviderDependency: true,
+		Revision: 1, Phase: "admitted", FailedProviderRequestID: &requestID,
 	}}
 	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{}}
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
@@ -25,6 +26,10 @@ func TestMatchingAcquisitionFencesFailedProviderDependency(t *testing.T) {
 	changed, acquired, err := acquisition.Advance(context.Background(), uuid.New(), 1, 1, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
 	if changed || !acquired || !errors.Is(err, ErrMatchingAcquisitionProviderFailed) {
 		t.Fatalf("failed dependency: changed=%t acquired=%t err=%v, want provider-failed sentinel", changed, acquired, err)
+	}
+	var failure MatchingAcquisitionDependencyFailure
+	if !errors.As(err, &failure) || failure.RequestID != requestID {
+		t.Fatalf("failed dependency: cause=%v err=%v, want request %s", failure.RequestID, err, requestID)
 	}
 	if len(repository.phases) != 0 || len(repository.children) != 0 || len(repository.parked) != 0 || len(provider.prepared) != 0 {
 		t.Fatalf("failed dependency performed provider work: phases=%d children=%d parked=%d prepared=%d, want none",
