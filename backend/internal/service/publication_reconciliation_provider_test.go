@@ -51,12 +51,13 @@ func TestPlanReconciliationProviderPathUsesLiveTokensAndPreservesDrift(t *testin
 				Current:           &persistence.LibraryPublicationCurrent{Record: persistence.TrackPublication{Generation: generation, RelativePath: tt.current}},
 				NamespaceManifest: []persistence.LibraryPublicationNamespaceNode{{Claim: claim, PositionID: &position, Generation: &generation}},
 			}
-			artist := uuid.New()
-			credits := []librarymetadata.ArtistCredit{{ArtistID: artist.String(), ArtistName: "Artist"}}
+			credits := []librarymetadata.ArtistCredit{
+				{ArtistID: uuid.NewString(), ArtistName: "One", JoinPhrase: " & "},
+				{ArtistID: uuid.NewString(), ArtistName: "Two"},
+			}
 			first := &persistence.LibraryFirstPublicationContext{
 				TemplateTokens: map[string]string{"TRACK_NAME": "Old", "ALBUM_NAME": "Old"}, NamespaceClaims: []persistence.PublicationNamespaceClaim{claim},
 				ReleasePrimaryCredits: credits, PositionPrimaryCredits: credits,
-				SelectedReleasePrimaryArtistID: &artist, SelectedPositionPrimaryArtistID: &artist,
 			}
 			delta := &persistence.PublicationMusicBrainzDelta{BeforePathTokens: map[string]string{"TRACK_NAME": "Old"}, AfterPathTokens: map[string]string{"TRACK_NAME": "New"}}
 			template := tt.template

@@ -31,7 +31,9 @@ func (*ProviderFetchWorker) Timeout(job *river.Job[service.ProviderFetchOperatio
 		// five-minute provider delivery lease.
 		return 4 * time.Minute
 	}
-	return 0
+	// Leave room for a full MusicBrainz request and for the worker to settle
+	// its own two-minute lookup retry window.
+	return 3 * time.Minute
 }
 
 func (worker *ProviderFetchWorker) Work(ctx context.Context, job *river.Job[service.ProviderFetchOperationArgs]) error {

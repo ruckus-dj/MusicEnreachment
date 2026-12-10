@@ -635,12 +635,11 @@ func TestPreviewFirstShowsCoverFactsWithoutAcquiringThem(t *testing.T) {
 	}
 }
 
-func TestPreviewFirstLazilyResolvesPrimaryArtistTokens(t *testing.T) {
+func TestPreviewFirstDoesNotRequirePrimaryArtistTokens(t *testing.T) {
 	releaseID, positionID := uuid.New(), uuid.New()
 	first, second := uuid.New(), uuid.New()
 	base := &persistence.LibraryFirstPublicationContext{
-		Library:        &persistence.LibraryPublicationContext{ReleaseID: releaseID, PositionID: positionID, ActiveEpoch: uuid.New()},
-		TemplateTokens: map[string]string{"ALBUM_ARTIST": "One & Two"},
+		Library: &persistence.LibraryPublicationContext{ReleaseID: releaseID, PositionID: positionID, ActiveEpoch: uuid.New()},
 		ReleasePrimaryCredits: []librarymetadata.ArtistCredit{
 			{ArtistID: first.String(), ArtistName: "One", CreditName: "One", JoinPhrase: " & "},
 			{ArtistID: second.String(), ArtistName: "Two", CreditName: "Two"},
@@ -663,11 +662,17 @@ func TestPreviewFirstLazilyResolvesPrimaryArtistTokens(t *testing.T) {
 	if strings.Contains(strings.Join(withoutPrimary.Blockers, " "), "primary artist selection required") {
 		t.Fatalf("unused ambiguous primary artist blocked preview: %#v", withoutPrimary.Blockers)
 	}
-	withPrimary := run("{ALBUM_PRIMARY_ARTIST}/Album")
-	if !strings.Contains(strings.Join(withPrimary.Blockers, " "), "primary artist selection required") {
-		t.Fatalf("requested ambiguous primary artist did not block path rendering: %#v", withPrimary.Blockers)
+	customTemplate := "{ALBUM_PRIMARY_ARTIST | ALBUM_ARTIST}/Album"
+	if got := run(customTemplate).PathComponents; len(got) != 2 || got[0] != "One & Two" {
+		t.Fatalf("requested ambiguous primary artist did not use template fallback: %#v", got)
 	}
+	base.SelectedReleasePrimaryArtistID = &second
+	if got := run(customTemplate).PathComponents; len(got) != 2 || got[0] != "Two" {
+		t.Fatalf("custom template did not use optional primary artist selection: %#v", got)
+	}
+	base.SelectedReleasePrimaryArtistID = nil
 	base.ReleasePrimaryCredits = base.ReleasePrimaryCredits[:1]
+	base.ReleasePrimaryCredits[0].JoinPhrase = ""
 	base.TemplateTokens = map[string]string{}
 	single := run("{ALBUM_PRIMARY_ARTIST}/{ALBUM_PRIMARY_ARTIST_ID}")
 	if len(single.PathComponents) != 2 || single.PathComponents[0] != "One" || single.PathComponents[1] != first.String() {

@@ -6,6 +6,26 @@ import (
 	"testing"
 )
 
+func TestMusicBrainzPathCreditOverlayRetainsLocalIdentity(t *testing.T) {
+	first, second := "11111111-2222-3333-4444-555555555555", "22222222-3333-4444-5555-666666666666"
+	tokens := map[string]string{
+		"ALBUM_ARTIST": "One & Two", "ALBUM_ARTIST_CREDIT_MBIDS": first + " " + second, "ALBUM_ARTIST_ID": "local-group",
+	}
+	credits := []FrozenArtistCredit{
+		{ArtistProviderKey: first, Name: "Uno", JoinPhrase: " feat. "},
+		{ArtistProviderKey: second, Name: "Dos"},
+	}
+	applyMusicBrainzPathArtistNames(tokens, "ALBUM", credits)
+	if tokens["ALBUM_ARTIST"] != "Uno feat. Dos" || tokens["ALBUM_ARTIST_ID"] != "local-group" {
+		t.Fatalf("provider changed the directory identity or failed to project full credit: %#v", tokens)
+	}
+	credits[0], credits[1] = credits[1], credits[0]
+	applyMusicBrainzPathArtistNames(tokens, "ALBUM", credits)
+	if tokens["ALBUM_ARTIST"] != "Uno feat. Dos" {
+		t.Fatalf("provider reordered the local credit identities: %#v", tokens)
+	}
+}
+
 func TestBuildMusicBrainzPublicationPathTokens(t *testing.T) {
 	const artist = "44444444-4444-4444-8444-444444444444"
 	context := publicationTagProjectionFixture()

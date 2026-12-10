@@ -85,14 +85,16 @@ func BuildMusicBrainzPublicationPathTokens(context *PublicationProviderTagContex
 		if hasProviderFieldEvidence(context.Release.FieldEvidence, "artist-credit") {
 			credits, present, usable, err := decodePublicationCredits(fields["artist-credit"])
 			if err == nil && present && usable {
-				applyMusicBrainzPrimaryArtistName(tokens, "ALBUM", credits)
+				applyMusicBrainzPathArtistNames(tokens, "ALBUM", credits)
 			}
 		} else if hasProviderFieldEvidence(context.Release.FieldEvidence, "__credits") {
 			credits := make([]FrozenArtistCredit, 0, len(context.Release.Credits))
 			for _, credit := range context.Release.Credits {
-				credits = append(credits, FrozenArtistCredit{ArtistProviderKey: credit.ArtistProviderKey, Name: credit.Name})
+				credits = append(credits, FrozenArtistCredit{
+					ArtistProviderKey: credit.ArtistProviderKey, Name: credit.Name, JoinPhrase: credit.NameJoinPhrase,
+				})
 			}
-			applyMusicBrainzPrimaryArtistName(tokens, "ALBUM", credits)
+			applyMusicBrainzPathArtistNames(tokens, "ALBUM", credits)
 		}
 	}
 	if !protected["TITLE"] || !protected["ARTIST"] {
@@ -113,22 +115,49 @@ func BuildMusicBrainzPublicationPathTokens(context *PublicationProviderTagContex
 			}
 			if !protected["ARTIST"] {
 				if position.creditsPresent && position.creditsUsable {
-					applyMusicBrainzPrimaryArtistName(tokens, "TRACK", position.credits)
+					applyMusicBrainzPathArtistNames(tokens, "TRACK", position.credits)
 				} else if !position.creditsPresent && position.direct && context.Recording != nil &&
 					hasProviderFieldEvidence(decodeEvidence(context.Recording.FieldEvidence), "artist-credit") {
 					if recording, err := decodeFrozenObject(context.Recording.Fields); err == nil {
 						credits, present, usable, err := decodePublicationCredits(recording["artist-credit"])
 						if err == nil && present && usable {
-							applyMusicBrainzPrimaryArtistName(tokens, "TRACK", credits)
+							applyMusicBrainzPathArtistNames(tokens, "TRACK", credits)
 						}
 					}
 				} else if !position.creditsPresent && position.modern && position.embeddedCreditsPresent && position.embeddedCreditsUsable {
-					applyMusicBrainzPrimaryArtistName(tokens, "TRACK", position.embeddedCredits)
+					applyMusicBrainzPathArtistNames(tokens, "TRACK", position.embeddedCredits)
 				}
 			}
 		}
 	}
 	return tokens
+}
+
+func applyMusicBrainzPathArtistNames(tokens map[string]string, scope string, credits []FrozenArtistCredit) {
+	applyMusicBrainzPrimaryArtistName(tokens, scope, credits)
+	prefix := scope + "_ARTIST"
+	// Provider reconciliation can refresh credit spelling/join text, but cannot
+	// infer or replace the local identities that own the directory.
+	mbids := strings.Fields(tokens[prefix+"_CREDIT_MBIDS"])
+	if len(mbids) == 0 || len(mbids) != len(credits) {
+		return
+	}
+	var name strings.Builder
+	for i, credit := range credits {
+		if !strings.EqualFold(credit.ArtistProviderKey, mbids[i]) {
+			return
+		}
+		creditedName := strings.TrimSpace(credit.Name)
+		if creditedName == "" {
+			creditedName = strings.TrimSpace(credit.ArtistName)
+		}
+		if creditedName == "" {
+			return
+		}
+		name.WriteString(creditedName)
+		name.WriteString(credit.JoinPhrase)
+	}
+	tokens[prefix] = name.String()
 }
 
 // Only an exact, unique MBID match can update a selected primary artist.

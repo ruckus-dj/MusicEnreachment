@@ -19,7 +19,7 @@ const (
 	OfficialWebsite = "https://musicbrainz.org"
 	// OfficialEndpoint is the public MusicBrainz JSON API base.
 	OfficialEndpoint = OfficialWebsite + "/ws/2"
-	RequestTimeout   = 10 * time.Second
+	RequestTimeout   = 60 * time.Second
 	MaxResponseSize  = 1 << 20
 )
 

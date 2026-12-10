@@ -171,12 +171,6 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumReadyPosition(ct
 	})
 }
 
-func (repository *SetupManagerRepository) BlockAutomaticAlbumPositionForPrimaryArtist(ctx context.Context, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return completeAutomaticAlbumReadyPositionTx(ctx, tx, args, execution, "primary_artist_required", nil)
-	})
-}
-
 func completeAutomaticAlbumReadyPositionTx(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, reason string, operationID *uuid.UUID) error {
 	ready, err := lockAutomaticAlbumReadyPosition(ctx, tx, args, execution)
 	if err != nil || ready == nil {

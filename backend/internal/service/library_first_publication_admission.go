@@ -8,7 +8,6 @@ import (
 	"reflect"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -216,9 +215,6 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	}
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("plan first publication: %w", err)
-	}
-	if currentAlbum && preview.primaryArtistRequired {
-		return uuid.Nil, librarymetadata.ErrPrimaryArtistRequired
 	}
 	if len(preview.Blockers) != 0 || preview.SelectedSource == nil || preview.Transform == nil {
 		return uuid.Nil, persistence.ErrPublicationAdmissionConflict

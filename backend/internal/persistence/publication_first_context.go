@@ -248,12 +248,6 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	}
 	result.SelectedReleasePrimaryArtistID = release.PrimaryArtistID
 	result.SelectedPositionPrimaryArtistID = position.PrimaryArtistID
-	if err := setPrimaryArtistTemplateTokens(result.TemplateTokens, "ALBUM", result.ReleasePrimaryCredits, release.PrimaryArtistID); err != nil {
-		return err
-	}
-	if err := setPrimaryArtistTemplateTokens(result.TemplateTokens, "TRACK", result.PositionPrimaryCredits, position.PrimaryArtistID); err != nil {
-		return err
-	}
 	result.Tags.Release.ID = firstPublicationUUID(releaseEnv, "release_mbid")
 	result.Tags.Release.GroupID = firstPublicationUUID(releaseEnv, "release_group_mbid")
 	result.Tags.Release.Compilation = firstPublicationBool(releaseEnv, "compilation")
@@ -1225,48 +1219,6 @@ func setReleaseMBIDTemplateTokens(tokens map[string]string, mbid *uuid.UUID) {
 	full := mbid.String()
 	tokens["ALBUM_MBID"] = full
 	tokens["ALBUM_MBID_PART"] = full[:8]
-}
-
-func setPrimaryArtistTemplateTokens(tokens map[string]string, prefix string, credits []librarymetadata.ArtistCredit, selected *uuid.UUID) error {
-	if len(credits) > 0 {
-		var full strings.Builder
-		for _, credit := range credits {
-			creditedName := strings.TrimSpace(credit.CreditName)
-			if creditedName == "" {
-				creditedName = credit.ArtistName
-			}
-			full.WriteString(creditedName)
-			full.WriteString(credit.JoinPhrase)
-		}
-		tokens[prefix+"_ARTIST"] = full.String()
-	}
-	if selected == nil {
-		return nil
-	}
-	for _, credit := range credits {
-		if credit.ArtistID != selected.String() {
-			continue
-		}
-		name := strings.TrimSpace(credit.CreditName)
-		if name == "" {
-			name = credit.ArtistName
-		}
-		tokens[prefix+"_PRIMARY_ARTIST"] = name
-		tokens[prefix+"_PRIMARY_ARTIST_ID"] = credit.ArtistID
-		if credit.MBID != nil {
-			mbid, err := uuid.Parse(*credit.MBID)
-			if err != nil {
-				return fmt.Errorf("parse first publication artist MBID: %w", err)
-			}
-			if mbid != uuid.Nil {
-				full := mbid.String()
-				tokens[prefix+"_PRIMARY_ARTIST_MBID"] = full
-				tokens[prefix+"_PRIMARY_ARTIST_MBID_PART"] = full[:8]
-			}
-		}
-		return nil
-	}
-	return nil
 }
 
 func firstPublicationUUID(envelope *librarymetadata.Envelope, field string) *uuid.UUID {

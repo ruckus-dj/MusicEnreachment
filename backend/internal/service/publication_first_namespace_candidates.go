@@ -104,17 +104,17 @@ func validFirstPublicationNamespaceComponent(component string) bool {
 }
 
 func firstPublicationNamespaceCandidates(snapshot *persistence.LibraryFirstPublicationContext, template string, components []string, releaseID, positionID uuid.UUID) ([]publication.NamespaceCandidate, error) {
+	return firstPublicationNamespaceCandidatesFromTokens(snapshot.PublicationPathTokens(), template, components, releaseID, positionID)
+}
+
+func firstPublicationNamespaceCandidatesFromTokens(tokens map[string]string, template string, components []string, releaseID, positionID uuid.UUID) ([]publication.NamespaceCandidate, error) {
 	var artistID uuid.UUID
 	if template == publication.DefaultTemplate {
-		token, handled := firstPublicationPrimaryArtistToken(snapshot, "ALBUM_PRIMARY_ARTIST_ID")
-		if !handled || token.Err != nil || !token.Present {
-			return nil, errors.Join(errors.New("publication namespace requires a resolved primary artist"), token.Err)
-		}
 		var err error
-		artistID, err = uuid.Parse(token.Value)
+		artistID, err = uuid.Parse(tokens["ALBUM_ARTIST_ID"])
 		if err != nil {
-			return nil, fmt.Errorf("resolve namespace primary artist identity: %w", err)
+			return nil, fmt.Errorf("resolve namespace album credit identity: %w", err)
 		}
 	}
-	return buildFirstPublicationNamespaceCandidates(template, components, artistID, releaseID, positionID, snapshot.TemplateTokens["ALBUM_TYPE"])
+	return buildFirstPublicationNamespaceCandidates(template, components, artistID, releaseID, positionID, tokens["ALBUM_TYPE"])
 }

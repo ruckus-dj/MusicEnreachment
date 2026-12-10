@@ -114,11 +114,12 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 		if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, position, &first); err != nil {
 			return nil, err
 		}
+		base := first.PublicationPathTokens()
 		capture.positions[position] = musicBrainzPublicationBefore{
-			context: provider, base: first.TemplateTokens, protected: protection.Keys,
+			context: provider, base: base, protected: protection.Keys,
 			tags:       projection.Tags,
 			extension:  strings.TrimPrefix(path.Ext(currentPath), "."),
-			pathTokens: BuildMusicBrainzPublicationPathTokens(provider, first.TemplateTokens, protection.Keys),
+			pathTokens: BuildMusicBrainzPublicationPathTokens(provider, base, protection.Keys),
 		}
 	}
 	return capture, nil

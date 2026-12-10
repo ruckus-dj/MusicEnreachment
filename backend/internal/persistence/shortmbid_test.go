@@ -34,12 +34,9 @@ func TestSetPrimaryArtistTemplateTokensUsesEightCharacterPart(t *testing.T) {
 	artistID := uuid.New()
 	mbid := uuid.MustParse("11111111-2222-3333-4444-555555555555")
 	tokens := map[string]string{}
-	err := setPrimaryArtistTemplateTokens(tokens, "ALBUM", []librarymetadata.ArtistCredit{{
+	setPublicationPathArtistTokens(tokens, "ALBUM", []librarymetadata.ArtistCredit{{
 		ArtistID: artistID.String(), ArtistName: "Artist", MBID: shortMBIDStringPointer(mbid.String()),
 	}}, &artistID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if got := tokens["ALBUM_PRIMARY_ARTIST_MBID"]; got != mbid.String() {
 		t.Fatalf("ALBUM_PRIMARY_ARTIST_MBID = %q, want full %q", got, mbid.String())
 	}
@@ -48,14 +45,14 @@ func TestSetPrimaryArtistTemplateTokensUsesEightCharacterPart(t *testing.T) {
 	}
 }
 
-func TestSetPrimaryArtistTemplateTokensRejectsInvalidMBID(t *testing.T) {
+func TestSetPublicationPathArtistTokensOmitsInvalidMBID(t *testing.T) {
 	artistID := uuid.New()
 	tokens := map[string]string{}
-	err := setPrimaryArtistTemplateTokens(tokens, "ALBUM", []librarymetadata.ArtistCredit{{
+	setPublicationPathArtistTokens(tokens, "ALBUM", []librarymetadata.ArtistCredit{{
 		ArtistID: artistID.String(), ArtistName: "Artist", MBID: shortMBIDStringPointer("not-a-uuid"),
 	}}, &artistID)
-	if err == nil {
-		t.Fatal("invalid artist MBID was accepted")
+	if tokens["ALBUM_ARTIST_MBID"] != "" || tokens["ALBUM_PRIMARY_ARTIST_MBID"] != "" || tokens["ALBUM_ARTIST_ID"] != artistID.String() {
+		t.Fatalf("invalid MBID did not fall back to local artist ID: %#v", tokens)
 	}
 }
 

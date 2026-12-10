@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
-	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -43,16 +42,6 @@ func (worker *AutomaticAlbumPositionWorker) Work(ctx context.Context, job *river
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
-	}
-	if errors.Is(err, librarymetadata.ErrPrimaryArtistRequired) {
-		if blocker, ok := worker.completer.(interface {
-			BlockAutomaticAlbumPositionForPrimaryArtist(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution) error
-		}); ok {
-			if err := blocker.BlockAutomaticAlbumPositionForPrimaryArtist(ctx, job.Args, execution); err != nil {
-				return river.JobSnooze(publicationAutoAlbumTransientSnooze)
-			}
-			return river.JobCancel(err)
-		}
 	}
 	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) || errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) {
 		return river.JobSnooze(publicationAutoAlbumTransientSnooze)

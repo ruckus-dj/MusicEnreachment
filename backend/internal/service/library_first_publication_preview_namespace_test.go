@@ -79,3 +79,62 @@ func TestFirstPublicationDefaultPathUsesUnbracketedEightCharacterMBIDParts(t *te
 		t.Fatalf("full artist MBID tag changed: %v", actual)
 	}
 }
+
+func TestFirstPublicationDefaultCreditPathDoesNotRequirePrimaryArtist(t *testing.T) {
+	first, second := uuid.New(), uuid.New()
+	releaseID, positionID := uuid.New(), uuid.New()
+	lossless := true
+	credits := []librarymetadata.ArtistCredit{
+		{ArtistID: first.String(), ArtistName: "One", CreditName: "One", JoinPhrase: " / "},
+		{ArtistID: second.String(), ArtistName: "Two", CreditName: "Two"},
+	}
+	snapshot := &persistence.LibraryFirstPublicationContext{
+		Library: &persistence.LibraryPublicationContext{ReleaseID: releaseID, PositionID: positionID, ActiveEpoch: uuid.New()},
+		TemplateTokens: map[string]string{
+			"ALBUM_NAME": "Album", "ALBUM_ID": releaseID.String(), "DISC_NUMBER": "1",
+			"TRACK_NUMBER": "1", "TRACK_NAME": "Track",
+		},
+		Tags: publication.TagProjectionInput{
+			Release:  publication.ReleaseTags{Title: "Album", Artist: credits, ArtistCreditsResolved: true, ArtistCreditTerminal: true},
+			Position: publication.PositionTags{Title: "Track", Artist: credits, ArtistCreditsResolved: true, ArtistCreditTerminal: true},
+		},
+		Sources: []persistence.FirstPublicationSource{{
+			Selection: persistence.PublicationSourceSelection{
+				RootID: uuid.New(), LocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: uuid.New(),
+			},
+			Selected: true,
+			Quality: persistence.PersistedAudioFacts{
+				StreamIndex: 0, Codec: "flac", Lossless: &lossless, Container: publication.AudioContainerFLAC, SupportedSourceContainer: true,
+			},
+		}},
+	}
+	runtime := settings.RuntimeSettings{PublicationFormat: "source", PublicationPathTemplate: publication.DefaultTemplate}
+	tools := []persistence.SourceAnalysisToolSelection{{Executable: "ffmpeg"}, {Executable: "ffprobe"}}
+	preview := func() FirstPublicationPreview {
+		t.Helper()
+		result, err := buildFirstPublicationPreviewSelected(snapshot, runtime, tools, releaseID, positionID, nil)
+		if err != nil || len(result.Blockers) != 0 || len(result.PathComponents) != 4 {
+			t.Fatalf("path = %#v, blockers = %v, error = %v", result.PathComponents, result.Blockers, err)
+		}
+		return result
+	}
+
+	collaboration := preview()
+	directory := collaboration.PathComponents[0]
+	if !strings.HasPrefix(directory, "One - Two [") || strings.Contains(directory, first.String()) || strings.Contains(directory, second.String()) {
+		t.Fatalf("collaboration directory = %q", directory)
+	}
+	if got := collaboration.DesiredTags.Tags["ALBUMARTIST"]; len(got) != 1 || got[0] != "One / Two" {
+		t.Fatalf("path sanitization altered original album artist tags: %v", got)
+	}
+	snapshot.SelectedReleasePrimaryArtistID = &first
+	if got := preview().PathComponents[0]; got != directory {
+		t.Fatalf("optional primary selection altered default directory: %q, want %q", got, directory)
+	}
+
+	snapshot.Tags.Release.Artist = nil
+	missing := preview()
+	if !strings.HasPrefix(missing.PathComponents[0], "Unknown Artist [") || len(missing.DesiredTags.Tags["ALBUMARTIST"]) != 0 {
+		t.Fatalf("missing-credit fallback failed: %v, ALBUMARTIST=%v", missing.PathComponents, missing.DesiredTags.Tags["ALBUMARTIST"])
+	}
+}

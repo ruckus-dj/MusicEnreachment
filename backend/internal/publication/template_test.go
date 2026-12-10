@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestTemplateFallbackAndQuotedPipe(t *testing.T) {
@@ -191,11 +192,33 @@ func TestTemplateUnicodeAndStableOutput(t *testing.T) {
 }
 
 func TestDefaultTemplateExact(t *testing.T) {
-	want := `{ALBUM_PRIMARY_ARTIST} [{ALBUM_PRIMARY_ARTIST_MBID_PART | ALBUM_PRIMARY_ARTIST_ID}]/{ALBUM_TYPE | "Unclassified"}/{ALBUM_YEAR | "Unknown year"} - {ALBUM_NAME} [{ALBUM_MBID_PART | ALBUM_ID}]/{DISC_NUMBER:02}-{TRACK_NUMBER:02} - {TRACK_NAME}.{EXT}`
+	want := `{ALBUM_ARTIST} [{ALBUM_ARTIST_MBID_PART | ALBUM_ARTIST_ID}]/{ALBUM_TYPE | "Unclassified"}/{ALBUM_YEAR | "Unknown year"} - {ALBUM_NAME} [{ALBUM_MBID_PART | ALBUM_ID}]/{DISC_NUMBER:02}-{TRACK_NUMBER:02} - {TRACK_NAME}.{EXT}`
 	if DefaultTemplate != want {
 		t.Fatalf("DefaultTemplate = %q, want %q", DefaultTemplate, want)
 	}
 	if _, err := ParseTemplate(DefaultTemplate); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRenderLongArtistCreditSafelyAndStably(t *testing.T) {
+	t.Parallel()
+	long := strings.Repeat("Бьорк / 宇多田 & ", 20)
+	render := func(credit string) string {
+		t.Helper()
+		components, err := RenderPathFromTokens("{ALBUM_ARTIST} [{ALBUM_ARTIST_ID}]", "", map[string]string{
+			"ALBUM_ARTIST": credit, "ALBUM_ARTIST_ID": "11111111-2222-3333-4444-555555555555",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return components[0]
+	}
+	got := render(long)
+	if len(got) > 160 || !utf8.ValidString(got) || !strings.HasPrefix(got, "Бьорк") || strings.Contains(got, "/") {
+		t.Fatalf("unsafe or unexpectedly shortened path component %q (%d bytes)", got, len(got))
+	}
+	if render(long) != got || render(long+"different tail") == got {
+		t.Fatalf("shortened path must be deterministic and distinguish different credit tails: %q", got)
 	}
 }

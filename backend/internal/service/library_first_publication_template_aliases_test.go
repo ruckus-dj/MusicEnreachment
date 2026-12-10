@@ -17,6 +17,7 @@ func TestFirstPublicationArtistIdentityTokensUseTheirOwnScope(t *testing.T) {
 		ReleasePrimaryCredits:  []librarymetadata.ArtistCredit{{ArtistID: albumArtist.String(), ArtistName: "Album Artist", MBID: &albumMBID}},
 		PositionPrimaryCredits: []librarymetadata.ArtistCredit{{ArtistID: trackArtist.String(), ArtistName: "Track Artist", MBID: &trackMBID}},
 	}
+	tokens := snapshot.PublicationPathTokens()
 	for token, want := range map[string]string{
 		"ARTIST_ID":              albumArtist.String(),
 		"ALBUM_ARTIST_ID":        albumArtist.String(),
@@ -26,9 +27,8 @@ func TestFirstPublicationArtistIdentityTokensUseTheirOwnScope(t *testing.T) {
 		"TRACK_ARTIST_MBID":      trackMBID,
 		"TRACK_ARTIST_MBID_PART": trackMBID[:8],
 	} {
-		resolved, ok := firstPublicationPrimaryArtistToken(snapshot, token)
-		if !ok || !resolved.Present || resolved.Err != nil || resolved.Value != want {
-			t.Errorf("%s = %+v, want %s", token, resolved, want)
+		if got := tokens[token]; got != want {
+			t.Errorf("%s = %q, want %q", token, got, want)
 		}
 	}
 }

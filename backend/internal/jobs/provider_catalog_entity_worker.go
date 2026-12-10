@@ -24,7 +24,7 @@ func NewProviderCatalogEntityWorker(fetch catalogEntityExecutor) *ProviderCatalo
 }
 
 func (*ProviderCatalogEntityWorker) Timeout(*river.Job[persistence.MusicBrainzCatalogEntityArgs]) time.Duration {
-	return time.Minute
+	return 2 * time.Minute
 }
 
 func (worker *ProviderCatalogEntityWorker) Work(ctx context.Context, job *river.Job[persistence.MusicBrainzCatalogEntityArgs]) error {

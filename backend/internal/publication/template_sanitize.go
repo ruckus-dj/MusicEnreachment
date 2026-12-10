@@ -5,7 +5,24 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
+
+// Shorten only path credit values; tag projection keeps the original credit.
+func shortenPublicationPathCredit(value string) string {
+	const maxBytes = 120
+	safe := sanitizePublicationComponent(value)
+	if len(safe) <= maxBytes {
+		return value
+	}
+	digest := sha256.Sum256([]byte(value))
+	suffix := fmt.Sprintf("~%x", digest[:8])
+	end := maxBytes - len(suffix)
+	for !utf8.RuneStart(safe[end]) {
+		end--
+	}
+	return strings.TrimSpace(safe[:end]) + suffix
+}
 
 func sanitizePublicationComponent(value string) string {
 	text := strings.ToValidUTF8(value, "")

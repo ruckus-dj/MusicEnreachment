@@ -52,7 +52,6 @@ type FirstPublicationPreview struct {
 	CoverPlan              *FirstPublicationCoverPlan               `json:"cover_plan,omitempty"`
 	LyricsPlan             *FirstPublicationLyricsPlan              `json:"lyrics_plan,omitempty"`
 	ConfirmationCapability *SourceRepublishConfirmationCapability   `json:"confirmation_capability,omitempty"`
-	primaryArtistRequired  bool
 }
 
 type SourceRepublishConfirmationCapability struct {
@@ -503,26 +502,23 @@ func buildFirstPublicationPreviewSelectedModeWithPolicy(contextSnapshot *persist
 	parsed, parseErr := publication.ParseTemplate(pathTemplate)
 	if parseErr != nil {
 		preview.Blockers = append(preview.Blockers, "publication path template is invalid: "+parseErr.Error())
-	} else if components, renderErr := parsed.Render(func(token string) publication.TokenValue {
-		if token == "EXT" {
-			if preview.Transform == nil {
-				return publication.TokenValue{}
-			}
-			return publication.TokenValue{Value: preview.Transform.Extension, Present: preview.Transform.Extension != ""}
-		}
-		if value, handled := firstPublicationPrimaryArtistToken(contextSnapshot, token); handled {
-			return value
-		}
-		value, exists := contextSnapshot.TemplateTokens[token]
-		return publication.TokenValue{Value: value, Present: exists}
-	}); renderErr != nil {
-		preview.primaryArtistRequired = errors.Is(renderErr, librarymetadata.ErrPrimaryArtistRequired)
-		preview.Blockers = append(preview.Blockers, "publication path cannot be safely rendered: "+renderErr.Error())
 	} else {
-		preview.PathComponents = components
-		if _, namespaceErr := firstPublicationNamespaceCandidates(contextSnapshot, pathTemplate, components, releaseID, positionID); namespaceErr != nil {
-			preview.primaryArtistRequired = errors.Is(namespaceErr, librarymetadata.ErrPrimaryArtistRequired)
-			preview.Blockers = append(preview.Blockers, "publication namespace layout is unsupported: "+namespaceErr.Error())
+		tokens := contextSnapshot.PublicationPathTokens()
+		delete(tokens, "EXT")
+		if preview.Transform != nil {
+			tokens["EXT"] = preview.Transform.Extension
+		}
+		components, renderErr := parsed.Render(func(token string) publication.TokenValue {
+			value, exists := tokens[token]
+			return publication.TokenValue{Value: value, Present: exists}
+		})
+		if renderErr != nil {
+			preview.Blockers = append(preview.Blockers, "publication path cannot be safely rendered: "+renderErr.Error())
+		} else {
+			preview.PathComponents = components
+			if _, namespaceErr := firstPublicationNamespaceCandidatesFromTokens(tokens, pathTemplate, components, releaseID, positionID); namespaceErr != nil {
+				preview.Blockers = append(preview.Blockers, "publication namespace layout is unsupported: "+namespaceErr.Error())
+			}
 		}
 	}
 	boundChoice := choice
@@ -712,72 +708,4 @@ func cloneTagValues(values []string) []string {
 		return nil
 	}
 	return append(make([]string, 0, len(values)), values...)
-}
-
-func firstPublicationPrimaryArtistToken(snapshot *persistence.LibraryFirstPublicationContext, token string) (publication.TokenValue, bool) {
-	switch token {
-	case "ARTIST_ID":
-		token = "ALBUM_PRIMARY_ARTIST_ID"
-	case "ALBUM_ARTIST_ID", "ALBUM_ARTIST_MBID", "ALBUM_ARTIST_MBID_PART":
-		token = "ALBUM_PRIMARY_ARTIST" + strings.TrimPrefix(token, "ALBUM_ARTIST")
-	case "TRACK_ARTIST_ID", "TRACK_ARTIST_MBID", "TRACK_ARTIST_MBID_PART":
-		token = "TRACK_PRIMARY_ARTIST" + strings.TrimPrefix(token, "TRACK_ARTIST")
-	}
-	prefix, suffix, ok := strings.Cut(token, "_PRIMARY_ARTIST")
-	if !ok || (prefix != "ALBUM" && prefix != "TRACK") {
-		return publication.TokenValue{}, false
-	}
-	var credits []librarymetadata.ArtistCredit
-	var selected *uuid.UUID
-	if prefix == "ALBUM" {
-		credits, selected = snapshot.ReleasePrimaryCredits, snapshot.SelectedReleasePrimaryArtistID
-	} else {
-		credits, selected = snapshot.PositionPrimaryCredits, snapshot.SelectedPositionPrimaryArtistID
-	}
-	converted := make([]librarymetadata.CreditedArtist, 0, len(credits))
-	for _, credit := range credits {
-		artistID, err := uuid.Parse(credit.ArtistID)
-		if err != nil {
-			return publication.TokenValue{Err: fmt.Errorf("invalid current artist identity: %w", err)}, true
-		}
-		artist := librarymetadata.CreditedArtist{
-			ArtistID: artistID, ArtistName: credit.ArtistName, CreditName: credit.CreditName, JoinPhrase: credit.JoinPhrase,
-		}
-		if credit.MBID != nil {
-			mbid, err := uuid.Parse(*credit.MBID)
-			if err != nil {
-				return publication.TokenValue{Err: fmt.Errorf("invalid current artist MBID: %w", err)}, true
-			}
-			if mbid != uuid.Nil {
-				artist.MBID = &mbid
-			}
-		}
-		converted = append(converted, artist)
-	}
-	resolution, err := librarymetadata.ResolvePrimaryArtist(converted, selected)
-	if err != nil {
-		return publication.TokenValue{Err: err}, true
-	}
-	if resolution.Artist == nil {
-		return publication.TokenValue{}, true
-	}
-	artist := resolution.Artist
-	switch suffix {
-	case "":
-		return publication.TokenValue{Value: artist.Name, Present: true}, true
-	case "_ID":
-		return publication.TokenValue{Value: artist.ArtistID.String(), Present: true}, true
-	case "_MBID":
-		if artist.MBID == nil {
-			return publication.TokenValue{}, true
-		}
-		return publication.TokenValue{Value: artist.MBID.String(), Present: true}, true
-	case "_MBID_PART":
-		if artist.MBID == nil {
-			return publication.TokenValue{}, true
-		}
-		return publication.TokenValue{Value: artist.MBID.String()[:8], Present: true}, true
-	default:
-		return publication.TokenValue{}, false
-	}
 }

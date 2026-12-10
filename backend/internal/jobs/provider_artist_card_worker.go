@@ -20,7 +20,7 @@ func NewProviderArtistCardWorker(fetch *service.ProviderFetchService) *ProviderA
 }
 
 func (*ProviderArtistCardWorker) Timeout(*river.Job[persistence.MusicBrainzArtistCardArgs]) time.Duration {
-	return time.Minute
+	return 2 * time.Minute
 }
 
 func (worker *ProviderArtistCardWorker) Work(ctx context.Context, job *river.Job[persistence.MusicBrainzArtistCardArgs]) error {

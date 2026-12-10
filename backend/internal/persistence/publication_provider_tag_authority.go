@@ -65,7 +65,7 @@ func validatePublicationProviderTagAuthorityTx(ctx context.Context, tx bun.Tx, r
 		if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, positionID, &first); err != nil {
 			return fmt.Errorf("validate provider-tag authority: read current path facts: %w", err)
 		}
-		tokens := BuildMusicBrainzPublicationPathTokens(snapshot, first.TemplateTokens, protection.Keys)
+		tokens := BuildMusicBrainzPublicationPathTokens(snapshot, first.PublicationPathTokens(), protection.Keys)
 		for key, expected := range refresh.AfterPathTokens {
 			if tokens[key] != expected {
 				return fmt.Errorf("validate provider-tag authority: refreshed path token is stale or protected: %w", ErrPublicationAdmissionConflict)

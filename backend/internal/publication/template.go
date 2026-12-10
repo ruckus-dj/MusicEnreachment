@@ -8,7 +8,7 @@ import (
 )
 
 // DefaultTemplate is the owner-approved A15 publication path template.
-const DefaultTemplate = `{ALBUM_PRIMARY_ARTIST} [{ALBUM_PRIMARY_ARTIST_MBID_PART | ALBUM_PRIMARY_ARTIST_ID}]/{ALBUM_TYPE | "Unclassified"}/{ALBUM_YEAR | "Unknown year"} - {ALBUM_NAME} [{ALBUM_MBID_PART | ALBUM_ID}]/{DISC_NUMBER:02}-{TRACK_NUMBER:02} - {TRACK_NAME}.{EXT}`
+const DefaultTemplate = `{ALBUM_ARTIST} [{ALBUM_ARTIST_MBID_PART | ALBUM_ARTIST_ID}]/{ALBUM_TYPE | "Unclassified"}/{ALBUM_YEAR | "Unknown year"} - {ALBUM_NAME} [{ALBUM_MBID_PART | ALBUM_ID}]/{DISC_NUMBER:02}-{TRACK_NUMBER:02} - {TRACK_NAME}.{EXT}`
 
 var (
 	ErrInvalidTemplate = errors.New("invalid publication template")
@@ -178,6 +178,9 @@ func renderChoice(part templatePart, resolve TokenResolver) (string, bool, error
 	}
 	if !resolved.Present || resolved.Value == "" {
 		return "", false, nil
+	}
+	if part.token == "ALBUM_ARTIST" || part.token == "TRACK_ARTIST" {
+		return shortenPublicationPathCredit(resolved.Value), true, nil
 	}
 	if part.width != 0 {
 		text, err := padNumber(resolved.Value, part.width)

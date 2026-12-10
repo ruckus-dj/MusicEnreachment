@@ -158,7 +158,7 @@ var (
 	defaultSelfHostedDelay               = 0.5
 	defaultSelfHostedConcurrency         = 4
 	defaultMatchingPairThreshold         = 0.70
-	defaultPublicationPathTemplate       = `{ALBUM_PRIMARY_ARTIST} [{ALBUM_PRIMARY_ARTIST_MBID_PART | ALBUM_PRIMARY_ARTIST_ID}]/{ALBUM_TYPE | "Unclassified"}/{ALBUM_YEAR | "Unknown year"} - {ALBUM_NAME} [{ALBUM_MBID_PART | ALBUM_ID}]/{DISC_NUMBER:02}-{TRACK_NUMBER:02} - {TRACK_NAME}.{EXT}`
+	defaultPublicationPathTemplate       = publication.DefaultTemplate
 	defaultPublicationRemoveSources      = false
 	defaultPublicationAutoCompleteAlbums = false
 

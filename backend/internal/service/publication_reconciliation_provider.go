@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"reflect"
 	"strings"
@@ -99,7 +100,7 @@ func (service *LibraryPublications) reconcileProviderDelta(
 			return false, persistence.ErrPublicationAdmissionConflict
 		}
 		if settings.PublicationPathTemplate == delta.PathTemplate {
-			liveTokens := persistence.BuildMusicBrainzPublicationPathTokens(provider, first.TemplateTokens, protection.Keys)
+			liveTokens := persistence.BuildMusicBrainzPublicationPathTokens(provider, first.PublicationPathTokens(), protection.Keys)
 			target, namespace, err = planReconciliationProviderPath(ctx, first, settings.OutputDirectory, settings.PublicationPathTemplate, snapshot, delta, liveTokens)
 			if err != nil {
 				return false, err
@@ -155,18 +156,21 @@ func planReconciliationProviderPath(
 	if claim == uuid.Nil || extension == "" {
 		return "", nil, persistence.ErrPublicationAdmissionConflict
 	}
+	baseTokens := first.PublicationPathTokens()
+	// Provider path facts cannot grant authority over a different local credit
+	// identity, even when the stale identity was identical on both sides of the
+	// provider refresh.
+	for _, key := range []string{"ALBUM_ARTIST_ID", "TRACK_ARTIST_ID", "ALBUM_PRIMARY_ARTIST_ID", "TRACK_PRIMARY_ARTIST_ID"} {
+		if value, captured := delta.AfterPathTokens[key]; captured && value != baseTokens[key] {
+			return current, nil, nil
+		}
+	}
 	for key, after := range delta.AfterPathTokens {
 		before, existed := delta.BeforePathTokens[key]
 		if existed && before == after {
 			continue
 		}
 		value, present := liveTokens[key]
-		if resolved, handled := firstPublicationPrimaryArtistToken(first, key); handled && value == first.TemplateTokens[key] {
-			if resolved.Err != nil {
-				return "", nil, resolved.Err
-			}
-			value, present = resolved.Value, resolved.Present
-		}
 		if value != after || !present && after != "" {
 			return current, nil, nil
 		}
@@ -177,24 +181,7 @@ func planReconciliationProviderPath(
 		}
 	}
 	candidates := func(changes map[string]string) ([]publication.NamespaceCandidate, error) {
-		tokens := make(map[string]string, len(first.TemplateTokens)+len(changes))
-		for key, value := range first.TemplateTokens {
-			tokens[key] = value
-		}
-		for _, key := range []string{
-			"ALBUM_PRIMARY_ARTIST", "ALBUM_PRIMARY_ARTIST_ID", "ALBUM_PRIMARY_ARTIST_MBID", "ALBUM_PRIMARY_ARTIST_MBID_PART",
-			"TRACK_PRIMARY_ARTIST", "TRACK_PRIMARY_ARTIST_ID", "TRACK_PRIMARY_ARTIST_MBID", "TRACK_PRIMARY_ARTIST_MBID_PART",
-		} {
-			resolved, handled := firstPublicationPrimaryArtistToken(first, key)
-			if handled && resolved.Err != nil {
-				return nil, resolved.Err
-			}
-			if handled && resolved.Present {
-				tokens[key] = resolved.Value
-			} else if handled {
-				delete(tokens, key)
-			}
-		}
+		tokens := maps.Clone(baseTokens)
 		for key, value := range changes {
 			tokens[key] = value
 		}
@@ -202,9 +189,7 @@ func planReconciliationProviderPath(
 		if err != nil {
 			return nil, err
 		}
-		copyContext := *first
-		copyContext.TemplateTokens = tokens
-		return firstPublicationNamespaceCandidates(&copyContext, template, components, snapshot.ReleaseID, snapshot.PositionID)
+		return firstPublicationNamespaceCandidatesFromTokens(tokens, template, components, snapshot.ReleaseID, snapshot.PositionID)
 	}
 	beforeCandidates, err := candidates(delta.BeforePathTokens)
 	if err != nil {
