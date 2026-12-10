@@ -49,6 +49,12 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 	applyID, edition := uuid.New(), uuid.New()
 	releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, applyID, edition.String())
 	position, consumed := uuid.New(), uuid.New()
+	track := uuid.New()
+	if _, err := db.ExecContext(ctx, `WITH saved AS (
+		INSERT INTO local_track(id,title) VALUES (?,'Exact outcome track') RETURNING id
+	) INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,?,id,0 FROM saved`, track, position, releaseID); err != nil {
+		t.Fatal(err)
+	}
 	scope := []persistence.PublicationAutoAlbumPosition{{PositionID: position}, {PositionID: consumed}}
 	encoded, err := json.Marshal(scope)
 	if err != nil {
@@ -59,7 +65,8 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 		VALUES (?,'matching_evaluation_v1','succeeded','succeeded','{}',now())`, applyID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.NewRaw(`UPDATE publication_automatic_album SET scope=jsonb_set(?::jsonb,'{1,prerequisites}','{"current_data":true,"done":true}'), local_layout=jsonb_build_object(
+	if err := db.NewRaw(`UPDATE publication_automatic_album SET scope=jsonb_set(?::jsonb,'{1,prerequisites}','{"current_data":true,"done":true}'),
+		output_epoch=(SELECT output_epoch FROM publication_namespace_state WHERE singleton), local_layout=jsonb_build_object(
 		'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
 		'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb) WHERE apply_operation_id=?
 		RETURNING output_epoch,local_layout`, string(encoded), applyID).Scan(ctx, &request.OutputEpoch, &request.LocalLayout); err != nil {
@@ -165,6 +172,11 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 		AND NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id=?)
 		FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID, applyID).Scan(ctx, &terminalPositionSettled); err != nil || !terminalPositionSettled {
 		t.Fatalf("terminal position was not settled as failed: settled=%t err=%v", terminalPositionSettled, err)
+	}
+	outcomes, err := repo.ListRecentAutomaticPublicationOutcomes(ctx)
+	if err != nil || len(outcomes) != 1 || outcomes[0].PositionID != position || outcomes[0].TrackTitle != "Exact outcome track" || outcomes[0].State != "blocked" ||
+		outcomes[0].PublicationOperationID != nil || outcomes[0].Reason != "automatic_publication_delivery_interrupted" {
+		t.Fatalf("terminal position outcome = %+v, %v", outcomes, err)
 	}
 }
 

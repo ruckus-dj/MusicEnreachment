@@ -1257,6 +1257,15 @@ func verifyAutomaticMatchedAlbumWaitsForSavedCover(
 		t.Fatalf("admit ready automatic album position: %v", err)
 	}
 	assertPublicationJobs(0, 1)
+	outcomes, err := repository.ListRecentAutomaticPublicationOutcomes(ctx)
+	if err != nil || len(outcomes) != 1 || outcomes[0].State != "admitted" ||
+		outcomes[0].PositionID != positionArgs.PositionID || outcomes[0].PublicationOperationID == nil {
+		t.Fatalf("first publication admission outcome: %+v, %v", outcomes, err)
+	}
+	var published bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM track_publication WHERE position_id=?)`, positionArgs.PositionID).Scan(ctx, &published); err != nil || published {
+		t.Fatalf("admission was reported before a file existed: track_publication=%t error=%v", published, err)
+	}
 	var coverReceipts int
 	if err := db.NewRaw(`SELECT count(*) FROM publication_attempt_cover_input
 		WHERE position_id=? AND release_id=? AND state='value' AND image_bytes=?`,

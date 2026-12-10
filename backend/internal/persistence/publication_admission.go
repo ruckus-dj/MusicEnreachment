@@ -659,7 +659,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 			ApplyOperationID: hook.automaticAlbum.ApplyOperationID,
 			Delivery:         hook.automaticAlbum.Delivery,
 			PositionID:       request.PositionID,
-		}, hook.automaticAlbumPosition.Execution, false); err != nil {
+		}, hook.automaticAlbumPosition.Execution, "", &operationID); err != nil {
 			return uuid.Nil, err
 		}
 	}

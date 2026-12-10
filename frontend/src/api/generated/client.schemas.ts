@@ -25,6 +25,28 @@ export interface ArtifactResponse {
   name: string;
 }
 
+export type AutomaticPublicationOutcomeState = typeof AutomaticPublicationOutcomeState[keyof typeof AutomaticPublicationOutcomeState];
+
+
+export const AutomaticPublicationOutcomeState = {
+  admitted: 'admitted',
+  superseded: 'superseded',
+  blocked: 'blocked',
+} as const;
+
+export interface AutomaticPublicationOutcome {
+  apply_operation_id: string;
+  position_id: string;
+  publication_operation_id?: string;
+  reason?: string;
+  recorded_at: string;
+  release_id: string;
+  release_title?: string;
+  state: AutomaticPublicationOutcomeState;
+  track_title?: string;
+  warning?: string;
+}
+
 export type BackgroundLoadSettingsQueueWorkers = {[key: string]: number};
 
 export interface BackgroundLoadSettings {
@@ -2361,6 +2383,11 @@ export interface OperationsPipelineSubprocesses {
 export interface OperationsPipelineBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
+  /**
+     * @maxItems 50
+     * @nullable
+     */
+  automatic_publication_outcomes?: AutomaticPublicationOutcome[] | null;
   /** @nullable */
   pools: OperationsPipelinePool[] | null;
   /** @nullable */

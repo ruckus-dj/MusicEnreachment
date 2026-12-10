@@ -60,3 +60,18 @@ func TestLibraryEditionArtworkWorkerSkipsDefaultsAfterFrontFailure(t *testing.T)
 		t.Fatalf("work order = %v, want front and gallery only", fixture.calls)
 	}
 }
+
+func TestLibraryEditionArtworkExplicitFrontRetryDoesNotSelectOrApply(t *testing.T) {
+	fixture := &editionDefaultWorkerFixture{}
+	worker := NewLibraryEditionArtworkWorker(fixture)
+	job := &river.Job[service.LibraryEditionArtworkArgs]{Args: service.LibraryEditionArtworkArgs{
+		ReleaseMBID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		FrontOnly:   true,
+	}}
+	if err := worker.Work(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fixture.calls, []string{"front"}) {
+		t.Fatalf("explicit front retry called %v, want only front", fixture.calls)
+	}
+}

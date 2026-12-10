@@ -32,6 +32,15 @@ func returnCurrentFirstPublicationTx(ctx context.Context, tx bun.Tx, attempt *Tr
 			return err
 		}
 	}
+	if _, err := tx.ExecContext(ctx, `WITH superseded AS (
+		UPDATE automatic_publication_outcome SET state='superseded',publication_operation_id=NULL,
+			warning='',recorded_at=clock_timestamp()
+		WHERE apply_operation_id=? AND output_epoch=? AND position_id=? AND publication_operation_id=?
+		RETURNING 1
+	) SELECT pg_notify(?, '') WHERE EXISTS (SELECT 1 FROM superseded)`, attempt.CurrentFirstScope.Album.ApplyOperationID,
+		attempt.Epoch, attempt.PositionID, attempt.OperationID, PipelineChangeChannel); err != nil {
+		return fmt.Errorf("mark returned first publication outcome: %w", err)
+	}
 	for _, query := range []string{
 		`DELETE FROM publication_execution_claim WHERE operation_id=?`,
 		`DELETE FROM publication_source_hold WHERE operation_id=?`,
@@ -76,46 +85,26 @@ func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirs
 	if err != nil && !missing {
 		return err
 	}
-	var manual *ScanPipelinePublicationManualFailure
-	{
-		var failure ScanPipelinePublicationManualFailure
-		err := tx.NewRaw(`SELECT manual_failure_reason,manual_failure_release_id,manual_failure_position_id
-			FROM scan_pipeline_album WHERE apply_operation_id=? AND manual_failure_reason IS NOT NULL FOR UPDATE`, grant.ApplyOperationID).
-			Scan(ctx, &failure.Reason, &failure.ReleaseID, &failure.PositionID)
-		switch {
-		case err == nil:
-			manual = &failure
-		case !errors.Is(err, sql.ErrNoRows):
-			return err
-		}
-	}
-	var reopenManualPosition uuid.UUID
-	if manual != nil {
-		// A terminal manual sibling is not consumed. Only reopen the exact
-		// recorded slot under its original release and scoped work grant.
-		eligible := missing && manual.valid() && manual.ReleaseID == grant.ReleaseID &&
-			len(grant.PositionWorkIDs(manual.PositionID)) != 0
-		if eligible {
-			if err := tx.NewRaw(`SELECT EXISTS (
-				SELECT 1 FROM release_track WHERE id=? AND release_id=?
-			)`, manual.PositionID, grant.ReleaseID).Scan(ctx, &eligible); err != nil {
-				return err
-			}
-		}
-		if !eligible {
-			// Cannot transfer this terminal to a provably equivalent demand.
-			// Preserve it and retain the returned attempt's own scan outcome.
-			return nil
-		}
-		reopenManualPosition = manual.PositionID
-	}
 	switch {
 	case missing:
 		row.ApplyOperationID, row.Delivery, row.OutputEpoch, row.ReleaseID = grant.ApplyOperationID, uuid.New(), grant.OutputEpoch, grant.ReleaseID
+		// A retired grant already settled its other positions. In particular,
+		// a manual sibling stays blocked rather than preempting this handback.
+		var blocked []uuid.UUID
+		if err := tx.NewRaw(`SELECT position_id FROM automatic_publication_outcome
+			WHERE apply_operation_id=? AND output_epoch=? AND release_id=? AND state='blocked'
+				AND reason NOT IN (?,?)`, row.ApplyOperationID, row.OutputEpoch, row.ReleaseID,
+			ScanPipelineAutomaticAlbumManualSourceRequired, ScanPipelineAutomaticAlbumManualLyricsRequired).Scan(ctx, &blocked); err != nil {
+			return err
+		}
+		failed := make(map[uuid.UUID]bool, len(blocked))
+		for _, position := range blocked {
+			failed[position] = true
+		}
 		for _, position := range grant.Scope {
 			slot := automaticAlbumScopePosition{PublicationAutoAlbumPosition: position}
-			if position.PositionID != scope.PositionID && position.PositionID != reopenManualPosition {
-				slot.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true}
+			if position.PositionID != scope.PositionID {
+				slot.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true, Failed: failed[position.PositionID]}
 			}
 			positions = append(positions, slot)
 		}
@@ -167,14 +156,13 @@ func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirs
 		return err
 	}
 	if live == nil && err == nil {
-		// A revoked grant must not spawn a new automatic delivery.
-		if _, err := tx.ExecContext(ctx, `WITH revoked AS (
-			DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? RETURNING apply_operation_id
-		) UPDATE scan_pipeline_album SET completed_at=COALESCE(completed_at,clock_timestamp()),failed=true
-			WHERE apply_operation_id IN (SELECT apply_operation_id FROM revoked) AND manual_failure_reason IS NULL`, row.ApplyOperationID, row.Delivery); err != nil {
-			return err
+		// A revoked grant has no successor. Retain the old attempt's scan
+		// edge, and derive the completed album summary from settled siblings.
+		failed := false
+		for _, position := range positions {
+			failed = failed || position.Prerequisites != nil && position.Prerequisites.Failed
 		}
-		return nil
+		return closeAutomaticAlbumPositionsTx(ctx, tx, &row, failed)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE scan_pipeline_album SET completed_at=NULL,failed=false,
 		artwork_failure_reason=NULL,artwork_failure_release_id=NULL,lyrics_failure_release_id=NULL,

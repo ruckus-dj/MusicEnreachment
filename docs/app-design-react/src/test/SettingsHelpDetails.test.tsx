@@ -132,13 +132,13 @@ describe.each([
     });
     const hint =
       locale === "en"
-        ? /Off by default\. First publication starts automatically only when every track position in the edition reaches the matching threshold\./
-        : /Выключено по умолчанию\. Первая публикация запускается автоматически, только если каждая позиция издания достигает порога сопоставления\./;
+        ? /Off by default\. Saving an automatic or manual match starts first publication for the matched tracks, even if the edition is incomplete\./
+        : /Выключено по умолчанию\. Сохранение автоматического или ручного сопоставления запускает первую публикацию сопоставленных треков, даже если издание неполное\./;
     expect(within(section).getByText(hint)).toBeVisible();
     expect(within(section).getByText(hint)).not.toHaveTextContent(
       locale === "en"
-        ? /does not publish previously matched albums/
-        : /не публикует уже сопоставленные альбомы/,
+        ? /does not publish previously matched tracks/
+        : /не публикует уже сопоставленные треки/,
     );
   });
 });
@@ -176,8 +176,8 @@ describe.each([
     });
     const albumHintText =
       locale === "en"
-        ? /Off by default\. First publication starts automatically only when every track position in the edition reaches the matching threshold\./
-        : /Выключено по умолчанию\. Первая публикация запускается автоматически, только если каждая позиция издания достигает порога сопоставления\./;
+        ? /Off by default\. Saving an automatic or manual match starts first publication for the matched tracks, even if the edition is incomplete\./
+        : /Выключено по умолчанию\. Сохранение автоматического или ручного сопоставления запускает первую публикацию сопоставленных треков, даже если издание неполное\./;
     const albumHint = within(albumSection).getByText(albumHintText);
     expect(albumHint.closest("label")).toBeNull();
     expect(

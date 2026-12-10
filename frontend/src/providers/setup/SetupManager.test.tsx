@@ -1396,7 +1396,7 @@ describe("SetupManager", () => {
 
     renderSetup(current);
     const checkbox = screen.getByRole("checkbox", {
-      name: "Автоматически публиковать полностью сопоставленные альбомы",
+      name: "Автоматически публиковать сопоставленные треки",
     });
     expect(checkbox).not.toBeChecked();
     fireEvent.click(checkbox);
@@ -1445,7 +1445,7 @@ describe("SetupManager", () => {
     renderSetup(current);
     expect(
       screen.getByRole("checkbox", {
-        name: "Автоматически публиковать полностью сопоставленные альбомы",
+        name: "Автоматически публиковать сопоставленные треки",
       }),
     ).toBeChecked();
     await click("Продолжить");

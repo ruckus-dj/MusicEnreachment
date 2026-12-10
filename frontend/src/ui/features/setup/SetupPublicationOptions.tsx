@@ -11,9 +11,9 @@ const copy = {
     format: "Publication format",
     source: "Source format",
     mka: "MKA remux",
-    autoCompleteAlbums: "Automatically publish complete albums",
+    autoCompleteAlbums: "Automatically publish matched tracks",
     albumCompletion:
-      "After automatic matching, only positions of a fully matched album that are not published yet are published.",
+      "Publish newly matched tracks after saving an automatic or manual match, even if the edition is incomplete.",
     removeSources: "Remove source files after successful publication",
     cleanup:
       "When disabled, source files are kept. They are removed only after successful publication, never after a failure.",
@@ -22,10 +22,9 @@ const copy = {
     format: "Формат публикации",
     source: "Исходный формат",
     mka: "Перепаковка в MKA",
-    autoCompleteAlbums:
-      "Автоматически публиковать полностью сопоставленные альбомы",
+    autoCompleteAlbums: "Автоматически публиковать сопоставленные треки",
     albumCompletion:
-      "После автосопоставления публикуются только ещё не опубликованные позиции полностью сопоставленного альбома.",
+      "Публиковать треки после сохранения автоматического или ручного сопоставления, даже если издание неполное.",
     removeSources: "Удалять исходники после успешной публикации",
     cleanup:
       "Если флажок снят, исходники останутся. Они удаляются только после успешной публикации, не при ошибке.",

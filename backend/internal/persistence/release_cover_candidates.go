@@ -34,6 +34,12 @@ type AutomaticSourceCoverDecision struct {
 	MetadataResultID   uuid.UUID `json:"metadata_result_id"`
 }
 
+// AutomaticSourceCoverProviderFallback records exhaustion, not a provider
+// answer. Version 2 also supports a witnessed empty saved-source selection.
+const AutomaticSourceCoverProviderFallback = 2
+
+const AutomaticFirstCoverProviderWarning = "Provider artwork could not be verified after retries. Using saved source artwork if available; otherwise publishing without a cover."
+
 type releaseCoverRankingFact struct {
 	ID     uuid.UUID `bun:"id"`
 	SHA256 []byte    `bun:"cover_sha256"`
@@ -53,6 +59,9 @@ func ReleaseCoverCandidateSetSHA256(candidates []ReleaseCoverCandidate) string {
 }
 
 func releaseCoverRankingFactsSHA256(facts []releaseCoverRankingFact) string {
+	if facts == nil {
+		facts = []releaseCoverRankingFact{}
+	}
 	slices.SortFunc(facts, func(left, right releaseCoverRankingFact) int {
 		return bytes.Compare(left.ID[:], right.ID[:])
 	})

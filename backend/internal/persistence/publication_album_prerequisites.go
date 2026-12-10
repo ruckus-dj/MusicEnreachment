@@ -162,12 +162,22 @@ func (repository *SetupManagerRepository) CompleteAutomaticAlbumReadyPosition(ct
 	if repository == nil || repository.db == nil || execution.ID <= 0 || execution.Attempt <= 0 {
 		return errors.New("complete automatic album position: invalid input")
 	}
+	reason := ""
+	if failed {
+		reason = "automatic_publication_admission_failed"
+	}
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return completeAutomaticAlbumReadyPositionTx(ctx, tx, args, execution, failed)
+		return completeAutomaticAlbumReadyPositionTx(ctx, tx, args, execution, reason, nil)
 	})
 }
 
-func completeAutomaticAlbumReadyPositionTx(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, failed bool) error {
+func (repository *SetupManagerRepository) BlockAutomaticAlbumPositionForPrimaryArtist(ctx context.Context, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution) error {
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return completeAutomaticAlbumReadyPositionTx(ctx, tx, args, execution, "primary_artist_required", nil)
+	})
+}
+
+func completeAutomaticAlbumReadyPositionTx(ctx context.Context, tx bun.Tx, args AutomaticAlbumPositionArgs, execution AutomaticAlbumJobExecution, reason string, operationID *uuid.UUID) error {
 	ready, err := lockAutomaticAlbumReadyPosition(ctx, tx, args, execution)
 	if err != nil || ready == nil {
 		return err
@@ -177,24 +187,51 @@ func completeAutomaticAlbumReadyPositionTx(ctx context.Context, tx bun.Tx, args 
 		return err
 	}
 	p := automaticAlbumPrerequisiteAt(scope, args.PositionID)
-	p.Done, p.Failed = true, failed
+	p.Done, p.Failed = true, reason != ""
+	state := automaticPositionSuperseded
+	if operationID != nil {
+		state = automaticPositionAdmitted
+	} else if p.Failed {
+		state = automaticPositionBlocked
+	}
+	if err := recordAutomaticPositionOutcome(ctx, tx, row, args.PositionID, state, reason, operationID); err != nil {
+		return err
+	}
 	return finishAutomaticAlbumPositionsTx(ctx, tx, row, scope)
 }
 
 func finishAutomaticAlbumPositionsTx(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition) error {
 	anyFailed := false
 	for _, position := range scope {
-		if p := position.Prerequisites; p != nil {
-			if !p.Done {
-				return saveAutomaticAlbumPrerequisites(ctx, tx, row, scope)
-			}
+		if p := position.Prerequisites; p == nil || !p.Done {
+			return saveAutomaticAlbumPrerequisites(ctx, tx, row, scope)
+		} else {
 			anyFailed = anyFailed || p.Failed
 		}
 	}
+	return closeAutomaticAlbumPositionsTx(ctx, tx, row, anyFailed)
+}
+
+func closeAutomaticAlbumPositionsTx(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, failed bool) error {
+	// Legacy scan summary fields describe the completed album only. All
+	// individual blockers are already committed in the position outcomes.
 	_, err := tx.NewRaw(`WITH request AS (
 		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=? RETURNING apply_operation_id
-	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?
-		WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, row.ApplyOperationID, row.Delivery, anyFailed).Exec(ctx)
+	), outcomes AS (
+		SELECT reason,release_id,position_id FROM automatic_publication_outcome
+		WHERE apply_operation_id IN (SELECT apply_operation_id FROM request) AND state='blocked'
+	), manual AS (
+		SELECT * FROM outcomes WHERE NOT ? AND reason IN (?,?) ORDER BY position_id LIMIT 1
+	), lyrics AS (
+		SELECT release_id FROM outcomes WHERE ? AND reason=? LIMIT 1
+	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?,
+		manual_failure_reason=(SELECT reason FROM manual),
+		manual_failure_release_id=(SELECT release_id FROM manual),
+		manual_failure_position_id=(SELECT position_id FROM manual),
+		lyrics_failure_release_id=(SELECT release_id FROM lyrics)
+		WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)`, row.ApplyOperationID, row.Delivery, failed,
+		ScanPipelineAutomaticAlbumManualSourceRequired, ScanPipelineAutomaticAlbumManualLyricsRequired,
+		failed, ScanPipelineAutomaticAlbumLyricsUnavailable, failed).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("complete automatic album positions: %w", err)
 	}

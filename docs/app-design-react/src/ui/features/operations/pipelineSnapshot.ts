@@ -76,9 +76,20 @@ export interface OperationsPipelineRun {
   stages: OperationsPipelineStage[];
 }
 
+export type AutomaticPublicationIssue = {
+  id: string;
+  releaseId: string;
+  positionId: string;
+  label?: string;
+  kind: "blocked" | "cover";
+  reason?: string;
+  retryCover?: () => Promise<boolean>;
+};
+
 export interface OperationsPipelineSnapshot {
   status: OperationsPipelineStatus;
   pools?: readonly OperationsPipelinePool[];
   subprocesses?: OperationsPipelineSubprocesses;
   runs?: readonly OperationsPipelineRun[];
+  publicationIssues?: readonly AutomaticPublicationIssue[];
 }

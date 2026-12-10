@@ -458,13 +458,18 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 				t.Fatal(err)
 			}
 			album, err := setup.ReadPublicationAutoAlbumDelivery(ctx, child.ID, albumDelivery)
-			if err != nil || album == nil || len(album.Scope) != 2 || len(album.Scope[0].WorkIDs) != 1 {
+			if err != nil || album == nil || len(album.Scope) != 2 {
 				t.Fatalf("current artist album grant: %+v, %v", album, err)
 			}
-			position := album.Scope[0]
-			if err := setup.VerifyAutomaticAlbumPrerequisites(ctx, *album, position.PositionID,
-				persistence.PublicationSourceSelection{WorkID: position.WorkIDs[0]}); err != nil {
-				t.Fatalf("validate current artist album without the captured group revision: %v", err)
+			for _, position := range album.Scope {
+				if len(position.WorkIDs) != 1 || len(position.Sources) != 1 || position.Sources[0].WorkID != position.WorkIDs[0] {
+					t.Fatalf("current artist publication position lacks its exact source: %+v", position)
+				}
+				source := position.Sources[0]
+				selection := persistence.PublicationSourceSelection{WorkID: source.WorkID, LocationID: source.LocationID, MediaVariantID: source.MediaVariantID}
+				if err := setup.VerifyAutomaticAlbumPrerequisites(ctx, *album, position.PositionID, selection); err != nil {
+					t.Fatalf("validate current artist album without the captured group revision: %v", err)
+				}
 			}
 		}
 	}

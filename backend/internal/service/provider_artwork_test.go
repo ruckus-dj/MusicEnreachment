@@ -1123,6 +1123,26 @@ func TestProviderArtworkEnsureGalleryRecordsListingFailureWithoutCompletion(t *t
 func TestProviderArtworkListImagesServesLocalCacheOnly(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("independent front is selectable before the gallery", func(t *testing.T) {
+		mbid := uuid.NewString()
+		store := newProviderArtworkStoreFixture()
+		store.eligible[mbid] = true
+		data := providerArtworkPNG(t, color.White)
+		if err := store.SaveCoverArtArchiveFront(ctx, mbid, "", data, "image/png"); err != nil {
+			t.Fatal(err)
+		}
+		service := newProviderArtwork(store, newProviderArtworkClientFixture())
+		images, err := service.ListImages(ctx, mbid)
+		if err != nil || len(images) != 1 || images[0].ID != cachedProviderFrontCandidateID || !images[0].Front {
+			t.Fatalf("cached front candidates = %+v, %v", images, err)
+		}
+		var output bytes.Buffer
+		result, err := service.DownloadImage(ctx, mbid, images[0].ID, &output)
+		if err != nil || !result.Found || !bytes.Equal(output.Bytes(), data) {
+			t.Fatalf("read cached front candidate = %+v, %v", result, err)
+		}
+	})
+
 	t.Run("cached gallery", func(t *testing.T) {
 		mbid := uuid.NewString()
 		store := newProviderArtworkStoreFixture()

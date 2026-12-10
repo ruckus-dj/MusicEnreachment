@@ -403,6 +403,82 @@ it.each([
   expect(busyRoute === "pipeline" ? currentReads : pipelineReads).toBe(2);
 });
 
+it("shows automatic publication blockers and one cover warning per release", async () => {
+  const releaseId = "1a7d9e42-3b8c-4f6a-9c1d-2e5b7f8a0c33";
+  const retryCover = vi.fn();
+  const outcome = {
+    apply_operation_id: "5f1c2b7a-9d34-4c8e-8f0a-6b2d1e3c4a55",
+    release_id: releaseId,
+    release_title: "Edition without provider artwork",
+    warning: "cover_provider_unavailable",
+    recorded_at: "2026-01-01T00:00:00Z",
+  };
+  server.use(
+    http.get("/api/operations/pipeline", () =>
+      HttpResponse.json({
+        pools: [],
+        subprocesses: { busy: 0, limit: 1 },
+        runs: [],
+        automatic_publication_outcomes: [
+          {
+            ...outcome,
+            position_id: "2f8b5d70-4c1a-49e3-8b25-6d0a7c3f8804",
+            track_title: "Interrupted track",
+            warning: undefined,
+            state: "blocked",
+            reason: "automatic_publication_delivery_interrupted",
+          },
+          {
+            ...outcome,
+            position_id: "7c2d9f80-1a4b-4e6c-bd35-9a0f8e7d6602",
+            state: "admitted",
+          },
+          {
+            ...outcome,
+            position_id: "ca39528f-9f4d-4920-9080-45403f4bbb59",
+            state: "admitted",
+          },
+          {
+            ...outcome,
+            position_id: "e34a6c19-2b7f-4d58-8a06-1c9d5e4b7703",
+            track_title: "Track needing an artist",
+            warning: undefined,
+            state: "blocked",
+            reason: "primary_artist_required",
+          },
+        ],
+      }),
+    ),
+    http.post(
+      `/api/library/releases/${releaseId}/cover/provider-front/retry`,
+      () => {
+        retryCover();
+        return new HttpResponse(null, { status: 202 });
+      },
+    ),
+  );
+  renderScreen();
+  const issues = await screen.findByRole("region", {
+    name: "Automatic publication: attention needed",
+  });
+  expect(within(issues).getByText(/Preparation was interrupted/)).toBeVisible();
+  expect(within(issues).getByText("Interrupted track")).toBeVisible();
+  expect(within(issues).getByText(/Choose the primary artist/)).toBeVisible();
+  expect(within(issues).getByText(outcome.release_title)).toBeVisible();
+  expect(
+    within(issues).getByRole("link", { name: "Review publication" }),
+  ).toHaveAttribute("href", expect.stringContaining(releaseId));
+  expect(within(issues).getAllByText(/fallback or proceed/)).toHaveLength(1);
+  expect(within(issues).queryByText(/^published$/i)).not.toBeInTheDocument();
+  fireEvent.click(
+    within(issues).getByRole("button", { name: "Retry cover download" }),
+  );
+  expect(
+    await within(issues).findByText("Cover download requested."),
+  ).toBeVisible();
+  expect(retryCover).toHaveBeenCalledOnce();
+});
+
 it("cancels a pending admission retry on unmount", async () => {
   vi.spyOn(Math, "random").mockReturnValue(0);
   let pipelineReads = 0;

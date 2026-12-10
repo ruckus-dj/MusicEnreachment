@@ -31,9 +31,29 @@ var ErrPublicationAlbumDeliveryStale = errors.New("automatic album delivery is s
 func (PublicationAutoAlbumArgs) Kind() string { return "publication_auto_album_v1" }
 
 type PublicationAutoAlbumPosition struct {
-	PositionID      uuid.UUID   `json:"position_id"`
-	ProviderTrackID uuid.UUID   `json:"provider_track_id"`
-	WorkIDs         []uuid.UUID `json:"work_ids"`
+	PositionID      uuid.UUID                       `json:"position_id"`
+	ProviderTrackID uuid.UUID                       `json:"provider_track_id"`
+	WorkIDs         []uuid.UUID                     `json:"work_ids"`
+	Sources         []PublicationAutoAlbumSource    `json:"sources,omitempty"`
+	ProviderEdition *publicationAutoProviderEdition `json:"provider_edition,omitempty"`
+}
+
+type publicationAutoProviderEdition struct {
+	ProviderID uuid.UUID `json:"provider_id"`
+	SourceID   uuid.UUID `json:"source_id"`
+	ReleaseID  uuid.UUID `json:"release_id"`
+	Threshold  string    `json:"threshold"`
+	Medium     int       `json:"medium"`
+	Position   int       `json:"position"`
+}
+
+// PublicationAutoAlbumSource is the exact association and inventory source
+// accepted for one position, not any source that later appears on its track.
+type PublicationAutoAlbumSource struct {
+	WorkID         uuid.UUID `json:"work_id"`
+	LocationID     uuid.UUID `json:"location_id"`
+	MediaVariantID uuid.UUID `json:"media_variant_id"`
+	TrackSourceID  uuid.UUID `json:"track_source_id"`
 }
 
 type PublicationAutoAlbumRequest struct {
@@ -45,16 +65,55 @@ type PublicationAutoAlbumRequest struct {
 	// LocalLayout is null for the MusicBrainz matching apply path. A non-null
 	// value binds this request to one succeeded matching_evaluation_v1
 	// local_fallback_applied operation and its exact Local source evidence.
-	LocalLayout json.RawMessage `bun:"local_layout"`
+	LocalLayout      json.RawMessage `bun:"local_layout"`
+	ConfirmationID   uuid.UUID       `bun:"confirmation_id"`
+	ConfirmationKind string          `bun:"confirmation_kind"`
 }
 
 func (request PublicationAutoAlbumRequest) PositionWorkIDs(positionID uuid.UUID) []uuid.UUID {
+	return request.position(positionID).WorkIDs
+}
+
+func (request PublicationAutoAlbumRequest) position(positionID uuid.UUID) PublicationAutoAlbumPosition {
 	for _, position := range request.Scope {
 		if position.PositionID == positionID {
-			return position.WorkIDs
+			return position
 		}
 	}
-	return nil
+	return PublicationAutoAlbumPosition{}
+}
+
+func (request PublicationAutoAlbumRequest) AllowsPositionSource(positionID uuid.UUID, source PublicationSourceSelection, associationID uuid.UUID) bool {
+	position := request.position(positionID)
+	if len(position.Sources) == 0 {
+		return slices.Contains(position.WorkIDs, source.WorkID)
+	}
+	return slices.ContainsFunc(position.Sources, func(accepted PublicationAutoAlbumSource) bool {
+		return accepted.WorkID == source.WorkID && accepted.LocationID == source.LocationID &&
+			accepted.MediaVariantID == source.MediaVariantID && accepted.TrackSourceID == associationID
+	})
+}
+
+func (request PublicationAutoAlbumRequest) PositionReceiptKind(positionID uuid.UUID) string {
+	if request.position(positionID).PositionID == uuid.Nil {
+		return ""
+	}
+	return request.ConfirmationKind
+}
+
+// PositionSourceDecisionMethod is matching provenance, independent of how
+// playback source selection is performed for first publication.
+func (request PublicationAutoAlbumRequest) PositionSourceDecisionMethod(positionID uuid.UUID) string {
+	if request.PositionReceiptKind(positionID) != "" {
+		return "manual"
+	}
+	return "automatic"
+}
+
+func (request PublicationAutoAlbumRequest) HasPositionAssociation(positionID, associationID uuid.UUID) bool {
+	return slices.ContainsFunc(request.position(positionID).Sources, func(source PublicationAutoAlbumSource) bool {
+		return source.TrackSourceID == associationID
+	})
 }
 
 func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx context.Context, tx bun.Tx, operationID, runID, groupID uuid.UUID) error {
@@ -66,16 +125,14 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 		return err
 	}
 	var evidence struct {
-		Decision     json.RawMessage `bun:"evaluation_evidence"`
-		ProviderID   uuid.UUID       `bun:"provider_id"`
-		Threshold    *string         `bun:"current_threshold"`
-		ResultKind   string          `bun:"result_kind"`
-		FullFallback bool            `bun:"full_fallback"`
-		Revision     string          `bun:"evaluation_revision"`
+		Decision   json.RawMessage `bun:"evaluation_evidence"`
+		ProviderID uuid.UUID       `bun:"provider_id"`
+		Threshold  *string         `bun:"current_threshold"`
+		ResultKind string          `bun:"result_kind"`
+		Revision   string          `bun:"evaluation_revision"`
 	}
 	err := tx.NewRaw(`SELECT evaluation.evaluation_evidence,evaluation.provider_id,
-			evaluation.evaluation_evidence->>'layout_pair_threshold' AS current_threshold,evaluation.result_kind,evaluation.evaluation_revision,
-			COALESCE(evaluation.evaluation_evidence->'fallback_full_edition'='true'::jsonb,false) AS full_fallback
+			evaluation.evaluation_evidence->>'layout_pair_threshold' AS current_threshold,evaluation.result_kind,evaluation.evaluation_revision
 		FROM incoming_match_evaluation evaluation
 		JOIN matching_apply_request request ON request.group_id=evaluation.group_id
 			AND request.parent_run_id=evaluation.target_run_id AND request.evaluation_revision=evaluation.evaluation_revision
@@ -87,9 +144,6 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	}
 	if err != nil {
 		return fmt.Errorf("read automatic album matching evidence: %w", err)
-	}
-	if evidence.ResultKind == MatchingFallbackCurrentResultKind && !evidence.FullFallback {
-		return nil
 	}
 	threshold, err := matchingLayoutTargetPairThreshold(ctx, tx)
 	if err != nil {
@@ -109,17 +163,17 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	if err != nil {
 		return err
 	}
-	if decision.Outcome != "unique" || decision.SelectedRelease == nil || decision.SplitLeftovers {
+	if decision.Outcome != "unique" || decision.SelectedRelease == nil {
 		return nil
 	}
 	var releases []MatchingRelease
 	if err := readMatchingReleases(ctx, tx, source.ID, evidence.ProviderID, []string{decision.SelectedRelease.ProviderReleaseKey}, &releases); err != nil {
 		return fmt.Errorf("read automatic album accepted edition: %w", err)
 	}
-	if len(releases) != 1 || !releases[0].Complete || len(releases[0].Tracks) == 0 || releases[0].ID != decision.SelectedRelease.ProviderReleaseID {
+	if len(releases) != 1 || releases[0].ID != decision.SelectedRelease.ProviderReleaseID {
 		return nil
 	}
-	byTrack := make(map[uuid.UUID]map[uuid.UUID]struct{})
+	byTrack := make(map[uuid.UUID][]PublicationAutoAlbumSource)
 	if err := readCurrentArtistAutoAlbumWorks(ctx, tx, groupID, evidence.ProviderID, decision, byTrack); err != nil {
 		if errors.Is(err, ErrPublicationAdmissionConflict) {
 			return nil
@@ -129,9 +183,16 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 	request := PublicationAutoAlbumRequest{ApplyOperationID: operationID}
 	for _, track := range releases[0].Tracks {
 		if len(byTrack[track.ID]) == 0 {
-			return nil
+			continue
 		}
-		position := PublicationAutoAlbumPosition{ProviderTrackID: track.ID}
+		position := PublicationAutoAlbumPosition{
+			ProviderTrackID: track.ID,
+			Sources:         byTrack[track.ID],
+			ProviderEdition: &publicationAutoProviderEdition{
+				ProviderID: source.ProviderID, SourceID: source.ID, ReleaseID: releases[0].ID, Threshold: threshold,
+				Medium: track.Medium, Position: track.Position,
+			},
+		}
 		var releaseID uuid.UUID
 		err := tx.NewRaw(`SELECT local_position.id,local_position.release_id
 			FROM provider_local_release release_binding
@@ -150,11 +211,15 @@ func (repository *SetupManagerRepository) requestAutoAlbumPublication(ctx contex
 			return nil
 		}
 		request.ReleaseID = releaseID
-		for work := range byTrack[track.ID] {
-			position.WorkIDs = append(position.WorkIDs, work)
+		for _, accepted := range position.Sources {
+			position.WorkIDs = append(position.WorkIDs, accepted.WorkID)
 		}
 		sort.Slice(position.WorkIDs, func(i, j int) bool { return position.WorkIDs[i].String() < position.WorkIDs[j].String() })
+		position.WorkIDs = slices.Compact(position.WorkIDs)
 		request.Scope = append(request.Scope, position)
+	}
+	if len(request.Scope) == 0 || len(request.Scope) != len(byTrack) {
+		return nil
 	}
 	if evidence.ResultKind == MatchingFallbackCurrentResultKind {
 		eligible, err := currentFallbackAutoAlbumEligible(ctx, tx, groupID, evidence.Revision, request)
@@ -189,17 +254,6 @@ func (repository *SetupManagerRepository) ReadPublicationAutoAlbumDelivery(ctx c
 	return readPublicationAutoAlbum(ctx, repository.db, applyID, delivery)
 }
 
-// publicationAutoAlbumRead keeps the transient grouping freshness flag separate
-// from the durable request. Every other selected column is the exact request
-// identity a caller compares against.
-type publicationAutoAlbumRead struct {
-	PublicationAutoAlbumRequest `bun:",extend"`
-	NeedsRefresh                bool `bun:"needs_refresh"`
-	ResultKind                  string
-	EvaluationRevision          string
-	GroupID                     uuid.UUID
-}
-
 func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery uuid.UUID) (*PublicationAutoAlbumRequest, error) {
 	if applyID == uuid.Nil || delivery == uuid.Nil {
 		return nil, ErrPublicationAlbumDeliveryStale
@@ -207,30 +261,32 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery
 	if local, err := readPublicationLocalAutoAlbum(ctx, db, applyID, delivery); err != nil || local != nil {
 		return local, err
 	}
-	var row publicationAutoAlbumRead
-	query := `SELECT album.apply_operation_id,album.album_delivery,album.output_epoch,album.release_id,album.scope,grouping.needs_refresh,
-		evaluation.result_kind,evaluation.evaluation_revision,evaluation.group_id
+	if manual, err := readPublicationManualAutoAlbum(ctx, db, applyID, delivery); err != nil || manual != nil {
+		return manual, err
+	}
+	var row struct {
+		PublicationAutoAlbumRequest `bun:",extend"`
+		NeedsRefresh                bool `bun:"needs_refresh"`
+	}
+	query := `SELECT album.apply_operation_id,album.album_delivery,album.output_epoch,album.release_id,album.scope,grouping.needs_refresh
 		FROM publication_automatic_album album
 		JOIN publication_namespace_state state ON state.singleton AND state.output_epoch=album.output_epoch
 		JOIN matching_apply_receipt receipt ON receipt.apply_operation_id=album.apply_operation_id AND receipt.outcome='applied'
 		JOIN matching_apply_request apply ON apply.apply_operation_id=receipt.apply_operation_id AND apply.group_id=receipt.group_id
-		JOIN matching_run_target target ON target.run_id=apply.parent_run_id AND target.group_id=receipt.group_id
-		JOIN incoming_group current_group ON current_group.id=target.group_id
+		JOIN operation op ON op.id=receipt.apply_operation_id
 		JOIN incoming_grouping_state grouping ON grouping.singleton
-		JOIN incoming_match_evaluation evaluation ON evaluation.group_id=target.group_id AND evaluation.evaluation_revision=apply.evaluation_revision
-		JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=target.group_id
-		WHERE album.apply_operation_id=? AND album.local_layout IS NULL AND COALESCE(authority.mode,'automatic')='automatic'
-		AND apply.schema_version=? AND (evaluation.result_kind=? OR (evaluation.result_kind=?
-			AND evaluation.evaluation_evidence->'fallback_full_edition'='true'::jsonb))
-		AND evaluation.target_run_id=apply.parent_run_id AND evaluation.calc_order=generation.committed_current_artist_order
+		WHERE album.apply_operation_id=? AND album.local_layout IS NULL
+		AND apply.schema_version=?
+		AND op.kind='matching_apply_v1' AND op.state='succeeded' AND op.stage='applied'
 		AND album.album_delivery=?
+		AND op.input_snapshot->>'evaluation_revision'=apply.evaluation_revision
+		AND op.input_snapshot->>'group_id'=apply.group_id::text
+		AND op.input_snapshot->>'parent_run_id'=apply.parent_run_id::text
 		AND EXISTS (SELECT 1 FROM app_setting WHERE setting_name='publication_auto_complete_albums' AND setting_value='true')`
 	if _, locking := db.(bun.Tx); locking {
-		query += ` FOR SHARE OF album, current_group, grouping, generation, evaluation`
+		query += ` FOR SHARE OF album, grouping, apply, receipt, op`
 	}
-	err := db.NewRaw(query, applyID, CurrentArtistApplySchemaVersion, MatchingArtistCurrentResultKind, MatchingFallbackCurrentResultKind,
-		delivery).Scan(ctx, &row)
+	err := db.NewRaw(query, applyID, CurrentArtistApplySchemaVersion, delivery).Scan(ctx, &row)
 	if errors.Is(err, sql.ErrNoRows) {
 		var stale bool
 		if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM publication_automatic_album
@@ -246,16 +302,8 @@ func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery
 	if err != nil {
 		return nil, err
 	}
-	if row.ResultKind == MatchingFallbackCurrentResultKind {
-		eligible, err := currentFallbackAutoAlbumEligible(ctx, db, row.GroupID, row.EvaluationRevision, row.PublicationAutoAlbumRequest)
-		if err != nil || !eligible {
-			return nil, err
-		}
-	}
-	// A dirty grouping projection is a temporary prerequisite: every durable
-	// fence above still matched, so the worker must refresh and revalidate
-	// rather than complete the request. A request that fails any other fence
-	// above is no longer eligible and remains nil.
+	// Regrouping can legitimately replace the evaluation of a split group. An
+	// accepted apply receipt, not its replaceable review row, owns this request.
 	if row.NeedsRefresh {
 		return nil, ErrMatchingTargetNeedsRefresh
 	}
@@ -280,20 +328,19 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 	if expected.LocalLayout != nil {
 		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected)
 	}
-	var capturedThreshold *string
-	if err := tx.NewRaw(`SELECT evaluation.evaluation_evidence->>'layout_pair_threshold'
-		FROM matching_apply_request apply
-		JOIN incoming_match_evaluation evaluation ON evaluation.group_id=apply.group_id
-			AND evaluation.target_run_id=apply.parent_run_id AND evaluation.evaluation_revision=apply.evaluation_revision
-		WHERE apply.apply_operation_id=? AND apply.schema_version=?`,
-		expected.ApplyOperationID, CurrentArtistApplySchemaVersion).Scan(ctx, &capturedThreshold); err != nil {
-		return err
+	position := expected.position(admission.PositionID)
+	if expected.ConfirmationID != uuid.Nil {
+		if err := validatePublicationManualEdition(ctx, tx, expected.ReleaseID, position); err != nil {
+			return err
+		}
+		return validatePublicationAutoAlbumSource(ctx, tx, admission, expected, position)
 	}
 	threshold, err := matchingLayoutTargetPairThreshold(ctx, tx)
 	if err != nil {
 		return err
 	}
-	if capturedThreshold == nil || *capturedThreshold != threshold {
+	edition := position.ProviderEdition
+	if edition == nil || edition.Threshold != threshold {
 		return ErrPublicationAdmissionConflict
 	}
 	// The first-publication guards already hold configuration and provider
@@ -305,18 +352,11 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 	if !ok {
 		return ErrPublicationAdmissionConflict
 	}
-	var accepted struct {
-		ReleaseID       uuid.UUID `bun:"release_id"`
-		CatalogComplete bool      `bun:"complete"`
-		Tracks          int       `bun:"tracks"`
-		BoundTracks     int       `bun:"bound_tracks"`
+	if edition.SourceID != source.ID || edition.ProviderID != source.ProviderID {
+		return ErrPublicationAdmissionConflict
 	}
-	keys := make([]uuid.UUID, 0, len(expected.Scope))
-	for _, pos := range expected.Scope {
-		keys = append(keys, pos.ProviderTrackID)
-	}
-	err = tx.NewRaw(`SELECT release.id AS release_id, entity.complete,
-			count(edge.track_id) AS tracks, count(edge.track_id) FILTER (WHERE edge.track_id IN (?)) AS bound_tracks
+	var bound bool
+	err = tx.NewRaw(`SELECT EXISTS(SELECT 1
 		FROM provider_local_release binding
 		JOIN provider_release release ON release.id=binding.provider_release_id AND release.provider_id=binding.provider_id
 		JOIN provider_source_entity entity ON entity.provider_id=release.provider_id AND entity.provider_source_id=?
@@ -327,16 +367,47 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 			AND edge.provider_id=entity.provider_id AND edge.release_id=release.id AND edge.present
 			AND edge.authority=(entity.field_evidence->'__tracks'->>'authority')::integer
 			AND edge.fetch_order=(entity.field_evidence->'__tracks'->>'fetch_order')::bigint
-		WHERE binding.local_release_id=?
-		GROUP BY release.id,entity.complete`, bun.List(keys), source.ID, expected.ReleaseID).Scan(ctx, &accepted)
+		JOIN provider_local_track track_binding ON track_binding.provider_id=edge.provider_id
+			AND track_binding.provider_track_id=edge.track_id
+		JOIN release_track position ON position.release_id=binding.local_release_id
+			AND position.track_id=track_binding.local_track_id AND position.medium=edge.medium AND position.position=edge.position
+		WHERE binding.local_release_id=? AND position.id=? AND edge.track_id=?
+		AND release.id=? AND position.medium=? AND position.position=?)`, source.ID, expected.ReleaseID, admission.PositionID,
+		position.ProviderTrackID, edition.ReleaseID, edition.Medium, edition.Position).Scan(ctx, &bound)
+	if err != nil {
+		return fmt.Errorf("revalidate automatic publication edition position: %w", err)
+	}
+	if !bound {
+		return ErrPublicationAdmissionConflict
+	}
+	return validatePublicationAutoAlbumSource(ctx, tx, admission, expected, position)
+}
+
+func validatePublicationAutoAlbumSource(ctx context.Context, tx bun.Tx, admission PublicationAdmission, expected *PublicationAutoAlbumRequest, position PublicationAutoAlbumPosition) error {
+	if len(position.Sources) == 0 {
+		return ErrPublicationAdmissionConflict
+	}
+	method := expected.PositionSourceDecisionMethod(position.PositionID)
+	var associationID uuid.UUID
+	err := tx.NewRaw(`SELECT link.id FROM release_track placement
+		JOIN track_source link ON link.track_id=placement.track_id AND link.media_variant_id=?
+		JOIN source_work_variant_identity identity ON identity.media_variant_id=link.media_variant_id AND identity.work_id=?
+		JOIN source_analysis_work work ON work.id=identity.work_id AND work.current_location_id=? AND work.invalidated_at IS NULL
+		WHERE placement.id=? AND placement.release_id=? AND link.compatible AND link.decision_method=?`,
+		admission.Source.MediaVariantID, admission.Source.WorkID, admission.Source.LocationID,
+		admission.PositionID, admission.ExpectedReleaseID, method).Scan(ctx, &associationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrPublicationAdmissionConflict
 	}
 	if err != nil {
-		return fmt.Errorf("revalidate complete automatic album edition: %w", err)
+		return fmt.Errorf("revalidate accepted publication source: %w", err)
 	}
-	if !accepted.CatalogComplete || accepted.Tracks != len(keys) || accepted.BoundTracks != accepted.Tracks {
+	if !expected.AllowsPositionSource(admission.PositionID, *admission.Source, associationID) {
 		return ErrPublicationAdmissionConflict
+	}
+	if expected.ConfirmationID != uuid.Nil {
+		return readMatchingReceiptPublicationSource(ctx, tx, expected.ReleaseID, admission.PositionID, admission.Source.MediaVariantID,
+			MatchingReceiptPublicationSource{Kind: expected.ConfirmationKind, RequestID: expected.ConfirmationID, TrackSourceID: associationID})
 	}
 	return nil
 }

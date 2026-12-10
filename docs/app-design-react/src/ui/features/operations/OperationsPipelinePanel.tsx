@@ -4,6 +4,7 @@ import {
   libraryPositionHref,
   libraryReleaseHref,
 } from "../library/libraryDetailRoute";
+import { AutomaticPublicationIssues } from "./AutomaticPublicationIssues";
 import {
   isOperationsPipelinePool,
   operationsPipelineCopy,
@@ -475,6 +476,12 @@ export function OperationsPipelinePanel({
             </section>
           </div>
         </div>
+      )}
+      {pipeline.status === "ready" && (
+        <AutomaticPublicationIssues
+          locale={locale}
+          issues={pipeline.publicationIssues ?? []}
+        />
       )}
     </section>
   );

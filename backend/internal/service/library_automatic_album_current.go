@@ -39,7 +39,8 @@ func currentAutomaticAlbumSourceChoice(snapshot *persistence.LibraryFirstPublica
 		return FirstPublicationSourceChoice{}, persistence.ErrPublicationAdmissionConflict
 	}
 	if slices.ContainsFunc(snapshot.SourceAssociations, func(association persistence.PublicationSourceAssociation) bool {
-		return association.Selected && association.DecisionMethod == "manual"
+		return association.Selected && association.DecisionMethod == "manual" &&
+			(album.PositionReceiptKind(positionID) == "" || !album.HasPositionAssociation(positionID, association.ID))
 	}) {
 		return FirstPublicationSourceChoice{}, fmt.Errorf("%w: a manual source is selected", ErrAutomaticAlbumCurrentManualSourceRequired)
 	}
@@ -50,7 +51,7 @@ func currentAutomaticAlbumSourceChoice(snapshot *persistence.LibraryFirstPublica
 	case "ambiguous_quality":
 		return FirstPublicationSourceChoice{}, fmt.Errorf("%w: source quality is ambiguous", ErrAutomaticAlbumCurrentManualSourceRequired)
 	}
-	if err != nil || !isCurrentAutomaticAlbumSource(snapshot, firstPublicationSourceForChoice(snapshot, choice)) {
+	if err != nil {
 		// Treat any work without a positive unusability witness as unresolved.
 		// A stale, absent, or re-running probe cannot settle the grant.
 		if !slices.ContainsFunc(workIDs, func(id uuid.UUID) bool {
@@ -74,7 +75,9 @@ func currentAutomaticAlbumLyrics(
 	snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource, enabled bool,
 ) (persistence.PublicationPreparedLyrics, *lrclib.Metadata, bool, error) {
 	empty := persistence.PublicationPreparedLyrics{Source: "none"}
-	if !isCurrentAutomaticAlbumSource(snapshot, selected) {
+	if selected == nil || !slices.ContainsFunc(snapshot.SourceAssociations, func(association persistence.PublicationSourceAssociation) bool {
+		return association.ID == selected.AssociationID && association.Compatible
+	}) {
 		return empty, nil, false, ErrAutomaticAlbumCurrentSourcePending
 	}
 	field := initialLyricsAuthorityInput(snapshot).Desired
@@ -117,13 +120,6 @@ func currentAutomaticAlbumLyrics(
 		return empty, nil, false, fmt.Errorf("%w: invalid saved synced lyrics", ErrAutomaticAlbumCurrentManualLyricsRequired)
 	}
 	return prepared, nil, true, nil
-}
-
-func isCurrentAutomaticAlbumSource(snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource) bool {
-	return selected != nil &&
-		slices.ContainsFunc(snapshot.SourceAssociations, func(association persistence.PublicationSourceAssociation) bool {
-			return association.ID == selected.AssociationID && association.Compatible && association.DecisionMethod == "automatic"
-		})
 }
 
 func sameCurrentAutomaticAlbumCover(left, right persistence.PublicationAttemptCoverInput) bool {

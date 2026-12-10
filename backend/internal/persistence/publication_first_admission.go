@@ -350,13 +350,16 @@ func (repository *SetupManagerRepository) prepareFirstPublicationAdmission(ctx c
 		if hook.sourceSelection == nil || request.Source == nil {
 			return nil, ErrPublicationAdmissionConflict
 		}
+		grant := hook.automaticAlbum
+		method := grant.PositionSourceDecisionMethod(request.PositionID)
 		eligible, selected := false, false
 		for _, association := range snapshot.Context.SourceAssociations {
-			if association.Selected && (association.DecisionMethod == "manual" || association.ID != hook.sourceSelection.AssociationID) {
+			if association.Selected && (association.DecisionMethod != method || association.ID != hook.sourceSelection.AssociationID) {
 				return nil, ErrAutomaticAlbumCurrentSourceChanged
 			}
 			if association.ID == hook.sourceSelection.AssociationID && association.MediaVariantID == request.Source.MediaVariantID {
-				eligible = association.Compatible && association.DecisionMethod == "automatic"
+				eligible = association.Compatible && association.DecisionMethod == method &&
+					grant.AllowsPositionSource(request.PositionID, *request.Source, association.ID)
 				selected = association.Selected
 			}
 		}

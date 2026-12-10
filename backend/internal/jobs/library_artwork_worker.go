@@ -111,6 +111,11 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if !ok || releaseMBID != job.Args.ReleaseMBID {
 		return river.JobCancel(errors.New("library edition artwork release MBID is invalid"))
 	}
+	if job.Args.FrontOnly {
+		frontCtx, cancel := context.WithTimeout(ctx, libraryEditionArtworkFrontTimeout)
+		defer cancel()
+		return worker.artwork.EnsureFront(frontCtx, releaseMBID)
+	}
 	frontErr := worker.prepareFront(ctx, releaseMBID)
 	if ctx.Err() != nil {
 		return ctx.Err()

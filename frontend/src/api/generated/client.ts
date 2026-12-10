@@ -6655,6 +6655,106 @@ export function useGetLibraryReleaseCoverImage<TData = Awaited<ReturnType<typeof
 
 
 
+export type retryLibraryReleaseProviderFrontResponse202 = {
+  data: void
+  status: 202
+}
+
+export type retryLibraryReleaseProviderFrontResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 202>
+}
+
+export type retryLibraryReleaseProviderFrontResponseSuccess = (retryLibraryReleaseProviderFrontResponse202) & {
+  headers: Headers;
+};
+export type retryLibraryReleaseProviderFrontResponseError = (retryLibraryReleaseProviderFrontResponseDefault) & {
+  headers: Headers;
+};
+
+export type retryLibraryReleaseProviderFrontResponse = (retryLibraryReleaseProviderFrontResponseSuccess | retryLibraryReleaseProviderFrontResponseError)
+
+export const getRetryLibraryReleaseProviderFrontUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/cover/provider-front/retry`
+}
+
+/**
+ * @summary Retry downloading the exact provider front without changing publication
+ */
+export const retryLibraryReleaseProviderFront = async (releaseId: string, options?: RequestInit): Promise<retryLibraryReleaseProviderFrontResponse> => {
+
+  const res = await fetch(getRetryLibraryReleaseProviderFrontUrl(releaseId),
+  {
+    ...options,
+    method: 'POST'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: retryLibraryReleaseProviderFrontResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as retryLibraryReleaseProviderFrontResponse
+}
+
+
+
+
+
+export const getRetryLibraryReleaseProviderFrontMutationKey = () => ['retryLibraryReleaseProviderFront'] as const;
+
+export const getRetryLibraryReleaseProviderFrontMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryLibraryReleaseProviderFront>>, TError,RetryLibraryReleaseProviderFrontMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof retryLibraryReleaseProviderFront>>, TError,RetryLibraryReleaseProviderFrontMutationVariables, TContext> => {
+
+const mutationKey = getRetryLibraryReleaseProviderFrontMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof retryLibraryReleaseProviderFront>>, RetryLibraryReleaseProviderFrontMutationVariables> = (props) => {
+          const {releaseId} = props ?? {};
+
+          return  retryLibraryReleaseProviderFront(releaseId,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RetryLibraryReleaseProviderFrontMutationResult = NonNullable<Awaited<ReturnType<typeof retryLibraryReleaseProviderFront>>>
+
+    export type RetryLibraryReleaseProviderFrontMutationError = ErrorModel
+    export type RetryLibraryReleaseProviderFrontMutationVariables = {releaseId: string}
+
+    /**
+ * @summary Retry downloading the exact provider front without changing publication
+ */
+export const useRetryLibraryReleaseProviderFront = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryLibraryReleaseProviderFront>>, TError,RetryLibraryReleaseProviderFrontMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof retryLibraryReleaseProviderFront>>,
+        TError,
+        RetryLibraryReleaseProviderFrontMutationVariables,
+        TContext
+      > => {
+      return useMutation(getRetryLibraryReleaseProviderFrontMutationOptions(options), queryClient);
+    }
+
 export type retryLibraryReleaseCoverResponse202 = {
   data: ReleaseCoverBatch
   status: 202

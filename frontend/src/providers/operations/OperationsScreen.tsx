@@ -8,6 +8,7 @@ import {
   listCurrentOperations,
   type listCurrentOperationsResponse,
   previewMatchingRecheckAbandonment,
+  retryLibraryReleaseProviderFront,
   retryOperation,
   useGetOperationsPipeline,
   useListCurrentOperations,
@@ -15,6 +16,7 @@ import {
 import type {
   ListCurrentOperationsParams,
   OperationResponse,
+  OperationsPipelineBody,
   OperationTargetRef,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
@@ -41,6 +43,7 @@ import type {
   OperationsRowAction,
   OperationsScreenRow,
 } from "../../ui/features/operations/operationsScreenModel";
+import type { AutomaticPublicationIssue } from "../../ui/features/operations/pipelineSnapshot";
 import {
   sourceDetailHref,
   sourceLocationHref,
@@ -50,6 +53,41 @@ import { toolInstallIdentity } from "./operationPresentation";
 import { useOperationsLiveRefresh } from "./operationsLiveRefresh";
 
 const operationsListQueryKey = getListCurrentOperationsQueryKey();
+
+function automaticPublicationIssues(
+  outcomes: OperationsPipelineBody["automatic_publication_outcomes"],
+): AutomaticPublicationIssue[] {
+  const issues = new Map<string, AutomaticPublicationIssue>();
+  for (const outcome of outcomes ?? []) {
+    const releaseId = outcome.release_id;
+    const positionId = outcome.position_id;
+    if (outcome.state === "blocked" && !issues.has(positionId)) {
+      issues.set(positionId, {
+        id: positionId,
+        releaseId,
+        positionId,
+        label: outcome.track_title || positionId.slice(0, 8),
+        kind: "blocked",
+        reason: outcome.reason,
+      });
+    }
+    const coverKey = `cover:${releaseId}`;
+    if (outcome.warning && !issues.has(coverKey)) {
+      issues.set(coverKey, {
+        id: coverKey,
+        releaseId,
+        positionId,
+        label: outcome.release_title || releaseId.slice(0, 8),
+        kind: "cover",
+        retryCover: async () => {
+          const response = await retryLibraryReleaseProviderFront(releaseId);
+          return response.status === 202;
+        },
+      });
+    }
+  }
+  return [...issues.values()];
+}
 
 const DISMISSIBLE_TOOL_KINDS = new Set(["install", "move_tools_root"]);
 const GENERIC_RETRY_KINDS = new Set([
@@ -412,6 +450,9 @@ export function useOperationsModel({
           })),
         })),
         subprocesses: pipelineData.subprocesses,
+        publicationIssues: automaticPublicationIssues(
+          pipelineData.automatic_publication_outcomes,
+        ),
         runs: (pipelineData.runs ?? []).map((run) => ({
           scanId: run.scan_id,
           attempt: run.attempt,

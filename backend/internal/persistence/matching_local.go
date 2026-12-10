@@ -201,7 +201,10 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 		if _, err := tx.NewRaw(`INSERT INTO local_matching_receipt(request_id,group_id,intent_hash,preview_digest,response) VALUES (?,?,?, ?,?::jsonb)`, requestID, groupID, intentHash, previewDigest, string(encoded)).Exec(ctx); err != nil {
 			return fmt.Errorf("confirm local matching: write receipt: %w", err)
 		}
-		return nil
+		return repository.requestManualAutoAlbumPublication(ctx, tx, publicationManualConfirmation{
+			Kind: MatchingReceiptKindLocal, RequestID: requestID, ReleaseID: localReleaseID,
+			ProviderID: localProviderID, ProviderReleaseID: result.ProviderReleaseID, Epoch: outputEpoch, Sources: result.ConfirmedSources,
+		})
 	})
 	if errors.Is(err, ErrIncomingMatchConflict) {
 		return result, ErrMatchingLocalConflict

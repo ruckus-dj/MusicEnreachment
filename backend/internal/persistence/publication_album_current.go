@@ -56,6 +56,12 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 		for i := range scope {
 			position := scope[i].PositionID
 			if !selected[position] {
+				if !scope[i].consumedCurrent() {
+					scope[i].Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true}
+					if err := recordAutomaticPositionOutcome(ctx, tx, row, position, automaticPositionSuperseded, "", nil); err != nil {
+						return err
+					}
+				}
 				continue
 			}
 			delete(selected, position)
@@ -152,28 +158,36 @@ func automaticAlbumCurrentCover(ctx context.Context, db bun.IDB, snapshot *Libra
 	default:
 		return false, nil
 	}
+	var needsFallbackProof bool
 	if snapshot.ArtworkEditionMBID != uuid.Nil {
 		front, err := readAutomaticFirstCoverFront(ctx, db, snapshot.ArtworkEditionMBID)
 		if err != nil {
 			return false, fmt.Errorf("read current automatic album front: %w", err)
 		}
-		if input.State == "value" && front.Status == CoverArtArchiveFrontPresent {
-			return len(front.Digest) != 0 && bytes.Equal(front.Digest, input.SHA256), nil
+		if front.Status == CoverArtArchiveFrontPresent && input.State == "value" && len(front.Digest) != 0 && bytes.Equal(front.Digest, input.SHA256) {
+			return true, nil
 		}
-		if !automaticFirstFrontDefinitivelyAbsent(front) {
-			return false, nil
-		}
+		// Downloading a front later does not change a committed fallback
+		// selection. Applying that image is a separate release-cover action.
+		needsFallbackProof = !automaticFirstFrontDefinitivelyAbsent(front)
 	}
-	if input.State == "value" {
+	if input.State == "value" || needsFallbackProof {
 		decision, err := readAutomaticFirstSourceCoverDecision(ctx, db, input.ReleaseID)
-		if err != nil || decision == nil || decision.EditionMBID != snapshot.ArtworkEditionMBID || decision.SelectedGeneration != *input.Generation {
+		if err != nil || decision == nil || decision.EditionMBID != snapshot.ArtworkEditionMBID ||
+			needsFallbackProof && decision.Version != AutomaticSourceCoverProviderFallback {
 			return false, err
 		}
 		facts, err := readReleaseCoverRankingFacts(ctx, db, input.ReleaseID)
 		if err != nil {
 			return false, err
 		}
-		return automaticFirstSourceCoverMatches(*decision, facts, input.SHA256, input.MIME), nil
+		if input.State == "value" {
+			return decision.SelectedGeneration == *input.Generation && automaticFirstSourceCoverMatches(*decision, facts, input.SHA256, input.MIME), nil
+		}
+		if decision.SelectedGeneration != uuid.Nil || decision.CandidateSetSHA256 != releaseCoverRankingFactsSHA256(facts) {
+			return false, nil
+		}
+		return true, nil
 	}
 	candidate, err := automaticAlbumHasSavedSourceCover(ctx, db, input.ReleaseID)
 	return !candidate, err

@@ -7,6 +7,7 @@ import (
 
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 const automaticFirstCoverSettlementTimeout = 10 * time.Second
@@ -37,14 +38,18 @@ func NewAutomaticAlbumFirstCoverWorker(preparer automaticFirstCoverPreparer, fin
 }
 
 func (*AutomaticAlbumFirstCoverWorker) Timeout(*river.Job[persistence.AutomaticAlbumFirstCoverArgs]) time.Duration {
-	return libraryEditionArtworkFrontTimeout + automaticFirstCoverSettlementTimeout
+	return libraryEditionArtworkFrontTimeout + 2*automaticFirstCoverSettlementTimeout
+}
+
+func (*AutomaticAlbumFirstCoverWorker) NextRetry(job *river.Job[persistence.AutomaticAlbumFirstCoverArgs]) time.Time {
+	return publicationAutoAlbumRetryAt(job.Attempt)
 }
 
 func (worker *AutomaticAlbumFirstCoverWorker) Work(ctx context.Context, job *river.Job[persistence.AutomaticAlbumFirstCoverArgs]) error {
 	front, cancel := context.WithTimeout(ctx, libraryEditionArtworkFrontTimeout)
 	err := worker.preparer.PrepareAutomaticAlbumFirstCover(front, job.Args)
 	cancel()
-	if errors.Is(ctx.Err(), context.Canceled) {
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) {
@@ -55,8 +60,21 @@ func (worker *AutomaticAlbumFirstCoverWorker) Work(ctx context.Context, job *riv
 		}
 		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
 	}
+	finalAttempt := job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts
+	if finalAttempt && errors.Is(err, service.ErrAutomaticFirstCoverProviderUnresolved) {
+		if fallback, ok := worker.preparer.(interface {
+			FallbackAutomaticAlbumFirstCover(context.Context, persistence.AutomaticAlbumFirstCoverArgs) error
+		}); ok {
+			fallbackCtx, stop := context.WithTimeout(ctx, automaticFirstCoverSettlementTimeout)
+			err = fallback.FallbackAutomaticAlbumFirstCover(fallbackCtx, job.Args)
+			stop()
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	permanent := errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverUnavailable)
-	exhausted := err != nil && (permanent || job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts)
+	exhausted := err != nil && (permanent || finalAttempt)
 	if err != nil && !exhausted {
 		return err
 	}

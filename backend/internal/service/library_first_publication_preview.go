@@ -52,6 +52,7 @@ type FirstPublicationPreview struct {
 	CoverPlan              *FirstPublicationCoverPlan               `json:"cover_plan,omitempty"`
 	LyricsPlan             *FirstPublicationLyricsPlan              `json:"lyrics_plan,omitempty"`
 	ConfirmationCapability *SourceRepublishConfirmationCapability   `json:"confirmation_capability,omitempty"`
+	primaryArtistRequired  bool
 }
 
 type SourceRepublishConfirmationCapability struct {
@@ -515,10 +516,12 @@ func buildFirstPublicationPreviewSelectedModeWithPolicy(contextSnapshot *persist
 		value, exists := contextSnapshot.TemplateTokens[token]
 		return publication.TokenValue{Value: value, Present: exists}
 	}); renderErr != nil {
+		preview.primaryArtistRequired = errors.Is(renderErr, librarymetadata.ErrPrimaryArtistRequired)
 		preview.Blockers = append(preview.Blockers, "publication path cannot be safely rendered: "+renderErr.Error())
 	} else {
 		preview.PathComponents = components
 		if _, namespaceErr := firstPublicationNamespaceCandidates(contextSnapshot, pathTemplate, components, releaseID, positionID); namespaceErr != nil {
+			preview.primaryArtistRequired = errors.Is(namespaceErr, librarymetadata.ErrPrimaryArtistRequired)
 			preview.Blockers = append(preview.Blockers, "publication namespace layout is unsupported: "+namespaceErr.Error())
 		}
 	}

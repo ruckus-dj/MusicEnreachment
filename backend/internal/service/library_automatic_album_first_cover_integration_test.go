@@ -18,11 +18,12 @@ import (
 
 func TestAutomaticFirstCoverRanksLateSavedSourcesPostgreSQL(t *testing.T) {
 	t.Parallel()
-	t.Run("definitive linked front absence", func(t *testing.T) { testAutomaticFirstCoverRanksLateSavedSources(t, true) })
-	t.Run("unlinked local edition", func(t *testing.T) { testAutomaticFirstCoverRanksLateSavedSources(t, false) })
+	t.Run("definitive linked front absence", func(t *testing.T) { testAutomaticFirstCoverRanksLateSavedSources(t, true, false) })
+	t.Run("unlinked local edition", func(t *testing.T) { testAutomaticFirstCoverRanksLateSavedSources(t, false, false) })
+	t.Run("unresolved linked provider front", func(t *testing.T) { testAutomaticFirstCoverRanksLateSavedSources(t, true, true) })
 }
 
-func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, linked bool) {
+func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, linked, fallback bool) {
 	t.Helper()
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
@@ -37,7 +38,11 @@ func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, linked bool) {
 	if _, err := db.ExecContext(ctx, `UPDATE local_track SET metadata='{"artist_credit_origin":{"version":1,"kind":"provider_position"}}' WHERE id=?`, track); err != nil {
 		t.Fatal(err)
 	}
-	if linked {
+	if fallback {
+		if err := repository.RecordCoverArtArchiveFrontError(ctx, edition.String(), "temporary failure"); err != nil {
+			t.Fatal(err)
+		}
+	} else if linked {
 		if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, edition.String()); err != nil {
 			t.Fatal(err)
 		}
@@ -57,7 +62,26 @@ func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, linked bool) {
 			t.Fatalf("current cover ready = %t, %v; want %t", ready, err, want)
 		}
 	}
-	expectReady(true)
+	expectReady(!fallback)
+	derivatives := NewPublicationCoverDerivatives(repository)
+	derivatives.render = func(_ context.Context, data []byte, _ int) ([]byte, error) { return data, nil }
+	artwork := NewProviderArtwork(repository, nil, nil).WithPublicationCoverDerivatives(derivatives)
+	acquireCover := artwork.AcquireAutomaticFirstCover
+	if fallback {
+		acquireCover = artwork.AcquireAutomaticFirstFallbackCover
+		if err := acquireCover(ctx, release, edition); err != nil {
+			t.Fatal(err)
+		}
+		expectReady(true)
+		cover, err := repository.ReadReleaseCover(ctx, release)
+		if err != nil || cover.SelectedGeneration != nil || cover.Warning == nil || *cover.Warning != persistence.AutomaticFirstCoverProviderWarning {
+			t.Fatalf("coverless fallback missing durable warning: %+v %v", cover, err)
+		}
+		front, err := repository.ReadCoverArtArchiveRelease(ctx, edition.String())
+		if err != nil || front.FrontStatus != persistence.CoverArtArchiveUnchecked || front.FrontAbsenceVerified || front.FrontError == nil {
+			t.Fatalf("fallback changed provider evidence: %+v %v", front, err)
+		}
+	}
 
 	save := func(id uuid.UUID, width, height int) []byte {
 		t.Helper()
@@ -88,12 +112,9 @@ func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, linked bool) {
 	save(uuid.MustParse("00000000-0000-0000-0000-000000000003"), 8, 4)
 	expectReady(false)
 
-	derivatives := NewPublicationCoverDerivatives(repository)
-	derivatives.render = func(_ context.Context, data []byte, _ int) ([]byte, error) { return data, nil }
-	artwork := NewProviderArtwork(repository, nil, nil).WithPublicationCoverDerivatives(derivatives)
 	acquire := func(want []byte) {
 		t.Helper()
-		if err := artwork.AcquireAutomaticFirstCover(ctx, release, edition); err != nil {
+		if err := acquireCover(ctx, release, edition); err != nil {
 			t.Fatal(err)
 		}
 		expectReady(true)
@@ -103,6 +124,24 @@ func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, linked bool) {
 		}
 	}
 	acquire(want)
+	if fallback {
+		cover, err := repository.ReadReleaseCover(ctx, release)
+		if err != nil || cover.Warning == nil || *cover.Warning != persistence.AutomaticFirstCoverProviderWarning {
+			t.Fatalf("saved cover fallback missing durable warning: %+v %v", cover, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE release_publication_cover SET mode='manual' WHERE release_id=?`, release); err != nil {
+			t.Fatal(err)
+		}
+		if err := acquireCover(ctx, release, edition); err != nil {
+			t.Fatal(err)
+		}
+		manual, err := repository.ReadReleaseCover(ctx, release)
+		if err != nil || manual.Mode != "manual" || !bytes.Equal(manual.SelectedBytes, want) ||
+			manual.SelectedGeneration == nil || *manual.SelectedGeneration != *cover.SelectedGeneration {
+			t.Fatalf("fallback replaced a manual image: %+v %v", manual, err)
+		}
+		return
+	}
 	if !linked {
 		if _, err := db.ExecContext(ctx, `INSERT INTO provider_local_release(provider_id,provider_release_id,local_release_id,method)
 			SELECT provider_id,id,?,'manual' FROM provider_release`, release); err != nil {

@@ -5532,9 +5532,11 @@ CREATE TABLE public.publication_automatic_album (
     release_id uuid NOT NULL,
     scope jsonb NOT NULL,
     local_layout jsonb,
+    manual_receipt_request_id uuid,
+    local_receipt_request_id uuid,
     receipt_operation_id uuid GENERATED ALWAYS AS (
 CASE
-    WHEN (local_layout IS NULL) THEN apply_operation_id
+    WHEN (local_layout IS NULL AND manual_receipt_request_id IS NULL AND local_receipt_request_id IS NULL) THEN apply_operation_id
     ELSE NULL::uuid
 END) STORED,
     local_operation_id uuid GENERATED ALWAYS AS (
@@ -5543,6 +5545,9 @@ CASE
     ELSE NULL::uuid
 END) STORED,
     album_delivery uuid NOT NULL,
+    CONSTRAINT publication_automatic_album_confirmation_check CHECK (
+        num_nonnulls(local_layout, manual_receipt_request_id, local_receipt_request_id) <= 1
+    ),
     CONSTRAINT publication_automatic_album_local_layout_check CHECK (((local_layout IS NULL) OR (((jsonb_typeof(local_layout) = 'object'::text) AND (jsonb_typeof((local_layout -> 'layout_target'::text)) = 'object'::text) AND ((local_layout -> 'layout_target'::text) ?& ARRAY['schema_version'::text, 'target'::text, 'captures'::text, 'grouping_revision'::text, 'pair_threshold'::text, 'policy_version'::text]) AND (jsonb_typeof((local_layout -> 'catalog_digest'::text)) = 'string'::text) AND ((local_layout ->> 'catalog_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND
 CASE
     WHEN (jsonb_typeof((local_layout -> 'sources'::text)) = 'array'::text) THEN ((jsonb_array_length((local_layout -> 'sources'::text)) > 0) AND (NOT jsonb_path_exists(local_layout, '$."sources"[*]?(@.type() != "object")'::jsonpath)))
@@ -10557,6 +10562,12 @@ ALTER TABLE ONLY public.publication_automatic_album
 
 ALTER TABLE ONLY public.publication_automatic_album
     ADD CONSTRAINT publication_automatic_album_receipt_operation_id_fkey FOREIGN KEY (receipt_operation_id) REFERENCES public.matching_apply_receipt(apply_operation_id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.publication_automatic_album
+    ADD CONSTRAINT publication_automatic_album_manual_receipt_request_id_fkey FOREIGN KEY (manual_receipt_request_id) REFERENCES public.manual_matching_receipt(request_id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.publication_automatic_album
+    ADD CONSTRAINT publication_automatic_album_local_receipt_request_id_fkey FOREIGN KEY (local_receipt_request_id) REFERENCES public.local_matching_receipt(request_id) ON DELETE RESTRICT;
 
 
 --

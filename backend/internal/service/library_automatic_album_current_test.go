@@ -40,6 +40,39 @@ func TestCurrentAutomaticAlbumUnusableSourcesRequireAllScopedWork(t *testing.T) 
 	}
 }
 
+func TestCurrentAutomaticPublicationUsesOnlyExactManualConfirmationSource(t *testing.T) {
+	base, _, _, position, _ := automaticAdmissionFixture(t)
+	snapshot := base.snapshot
+	confirmed := snapshot.Sources[1]
+	snapshot.SourceAssociations[0].Selected = false
+	snapshot.Sources[0].Selected = false
+	request := &persistence.PublicationAutoAlbumRequest{
+		ConfirmationID: uuid.New(), ConfirmationKind: persistence.MatchingReceiptKindManual,
+		Scope: []persistence.PublicationAutoAlbumPosition{{
+			PositionID: position,
+			WorkIDs:    []uuid.UUID{confirmed.Selection.WorkID},
+			Sources: []persistence.PublicationAutoAlbumSource{{
+				WorkID: confirmed.Selection.WorkID, LocationID: confirmed.Selection.LocationID,
+				MediaVariantID: confirmed.Selection.MediaVariantID, TrackSourceID: confirmed.AssociationID,
+			}},
+		}},
+	}
+	choice, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioFormatMKA, request, position)
+	if err != nil || choice.MediaVariantID != confirmed.Selection.MediaVariantID {
+		t.Fatalf("choose exact confirmed source, not a higher-quality unrelated source: %+v, %v", choice, err)
+	}
+	snapshot.SourceAssociations[0].Selected = true
+	snapshot.SourceAssociations[1].Selected = false
+	if _, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioFormatMKA, request, position); !errors.Is(err, ErrAutomaticAlbumCurrentManualSourceRequired) {
+		t.Fatalf("existing unrelated manual selection was not protected: %v", err)
+	}
+	snapshot.SourceAssociations[0].Selected = false
+	snapshot.Sources[1].Selection.LocationID = uuid.New()
+	if _, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioFormatMKA, request, position); !errors.Is(err, ErrAutomaticAlbumCurrentSourcePending) {
+		t.Fatalf("replaced source location was not rejected: %v", err)
+	}
+}
+
 type currentAlbumFixture struct {
 	*automaticAdmissionServiceRepository
 	request         persistence.PublicationAutoAlbumRequest

@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -60,9 +61,10 @@ type OperationsPipelineOutput struct {
 }
 
 type OperationsPipelineBody struct {
-	Pools        []OperationsPipelinePool       `json:"pools"`
-	Subprocesses OperationsPipelineSubprocesses `json:"subprocesses"`
-	Runs         []OperationsPipelineRun        `json:"runs"`
+	Pools                        []OperationsPipelinePool                  `json:"pools"`
+	Subprocesses                 OperationsPipelineSubprocesses            `json:"subprocesses"`
+	Runs                         []OperationsPipelineRun                   `json:"runs"`
+	AutomaticPublicationOutcomes []persistence.AutomaticPublicationOutcome `json:"automatic_publication_outcomes,omitempty" maxItems:"50"`
 }
 
 type OperationsPipelinePool struct {
@@ -341,7 +343,7 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 				Subprocesses: OperationsPipelineSubprocesses{
 					Busy: snapshot.Subprocesses.Busy, Limit: snapshot.Subprocesses.Limit,
 				},
-				Runs: runs,
+				Runs: runs, AutomaticPublicationOutcomes: snapshot.AutomaticPublicationOutcomes,
 			},
 		}, nil
 	})

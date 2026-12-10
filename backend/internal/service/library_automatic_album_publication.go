@@ -50,13 +50,14 @@ func firstPublicationAutomaticChoiceWithReason(snapshot *persistence.LibraryFirs
 	filtered := *snapshot
 	filtered.Sources = make([]persistence.FirstPublicationSource, 0, len(snapshot.Sources))
 	for _, source := range snapshot.Sources {
-		if !slices.Contains(allowed, source.Input.WorkID) {
+		if !album.AllowsPositionSource(positionID, source.Selection, source.AssociationID) {
 			continue
 		}
 		association := slices.IndexFunc(snapshot.SourceAssociations, func(candidate persistence.PublicationSourceAssociation) bool {
 			return candidate.ID == source.AssociationID
 		})
-		if association < 0 || snapshot.SourceAssociations[association].DecisionMethod != "automatic" {
+		if association < 0 || !snapshot.SourceAssociations[association].Compatible ||
+			snapshot.SourceAssociations[association].DecisionMethod != album.PositionSourceDecisionMethod(positionID) {
 			continue
 		}
 		// Unattended admission must not replace an already-selected source.
@@ -99,7 +100,7 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 		}
 		snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, request.ReleaseID, position.PositionID)
 		if errors.Is(err, persistence.ErrPublicationPositionNotFound) {
-			return nil
+			continue
 		}
 		if err != nil {
 			return err

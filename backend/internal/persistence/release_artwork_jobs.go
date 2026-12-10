@@ -17,6 +17,7 @@ const LibraryReleaseCoversQueue = "library-release-covers"
 // release and publication identities are deliberately not part of the job key.
 type LibraryEditionArtworkArgs struct {
 	ReleaseMBID string `json:"release_mbid"`
+	FrontOnly   bool   `json:"front_only,omitempty"` // Cache provider evidence without selecting or applying it.
 }
 
 func (LibraryEditionArtworkArgs) Kind() string { return "library_edition_artwork_v1" }

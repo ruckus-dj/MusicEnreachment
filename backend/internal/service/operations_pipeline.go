@@ -103,9 +103,10 @@ type PipelineRun struct {
 
 // OperationsPipelineSnapshot is the read-only Operations dashboard payload.
 type OperationsPipelineSnapshot struct {
-	Pools        []PipelinePool
-	Subprocesses PipelineSubprocesses
-	Runs         []PipelineRun
+	Pools                        []PipelinePool
+	Subprocesses                 PipelineSubprocesses
+	Runs                         []PipelineRun
+	AutomaticPublicationOutcomes []persistence.AutomaticPublicationOutcome
 }
 
 type pipelineRunKey struct {
@@ -224,8 +225,18 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 			Stages:     pipelineRunStages(status, currentByRun[pipelineRunKey{scanID: ref.ScanID, attempt: ref.Attempt}]),
 		})
 	}
+	var outcomes []persistence.AutomaticPublicationOutcome
+	if reader, ok := pipeline.queues.(interface {
+		ListRecentAutomaticPublicationOutcomes(context.Context) ([]persistence.AutomaticPublicationOutcome, error)
+	}); ok {
+		outcomes, err = reader.ListRecentAutomaticPublicationOutcomes(ctx)
+		if err != nil {
+			return OperationsPipelineSnapshot{}, err
+		}
+	}
 	return OperationsPipelineSnapshot{
 		Pools: pools, Subprocesses: PipelineSubprocesses{Busy: busy, Limit: limit}, Runs: runs,
+		AutomaticPublicationOutcomes: outcomes,
 	}, nil
 }
 

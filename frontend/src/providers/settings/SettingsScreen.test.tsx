@@ -1560,15 +1560,16 @@ describe("SettingsScreen", () => {
       await screen.findByText("Настройка удаления исходников сохранена."),
     ).toBeInTheDocument();
     fireEvent.click(
-      screen.getByLabelText("Автоматически публиковать полные альбомы"),
+      screen.getByLabelText("Автоматически публиковать сопоставленные треки"),
     );
     await waitFor(() => expect(runtimeWrites).toHaveBeenCalledTimes(4));
     expect(
       await screen.findByText("Настройка автопубликации сохранена."),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText(/каждая позиция издания достигает порога/),
-    ).toHaveAttribute("id", "album-completion-help");
+    expect(screen.getByText(/даже если издание неполное/)).toHaveAttribute(
+      "id",
+      "album-completion-help",
+    );
     await selectSettingsTab("Провайдеры");
     fireEvent.click(screen.getByLabelText("LRCLIB включён"));
     await waitFor(() => expect(lrclibWrites).toHaveBeenCalledTimes(1));

@@ -247,7 +247,10 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 		if _, err := tx.NewRaw(`INSERT INTO manual_matching_receipt(request_id,group_id,local_release_id,intent_hash,preview_digest,response) VALUES (?,?,?,?,?,?::jsonb)`, requestID, groupID, result.LocalReleaseID, intentHash, previewDigest, string(encoded)).Exec(ctx); err != nil {
 			return fmt.Errorf("confirm manual matching: write receipt: %w", err)
 		}
-		return nil
+		return repository.requestManualAutoAlbumPublication(ctx, tx, publicationManualConfirmation{
+			Kind: MatchingReceiptKindManual, RequestID: requestID, ReleaseID: result.LocalReleaseID,
+			ProviderID: providerID, ProviderReleaseID: providerReleaseID, Epoch: outputEpoch, Sources: result.ConfirmedSources,
+		})
 	})
 	return result, err
 }

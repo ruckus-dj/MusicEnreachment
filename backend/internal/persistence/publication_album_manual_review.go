@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"reflect"
 
 	"github.com/google/uuid"
@@ -129,18 +128,21 @@ func (repository *SetupManagerRepository) SettleAutomaticAlbumManualReview(ctx c
 		if reason != failure.Reason {
 			return wake()
 		}
-		if _, err := tx.NewRaw(`WITH demand AS (
-			DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?
-			RETURNING apply_operation_id,release_id
-		), settled AS (
-			UPDATE scan_pipeline_album album SET completed_at=clock_timestamp(),failed=false,
-				manual_failure_reason=?,manual_failure_release_id=demand.release_id,manual_failure_position_id=?
-			FROM demand WHERE album.apply_operation_id=demand.apply_operation_id AND album.completed_at IS NULL
-			RETURNING 1
-		)
-		SELECT pg_notify(?, '') WHERE EXISTS (SELECT 1 FROM settled)`,
-			row.ApplyOperationID, row.Delivery, reason, positionID, PipelineChangeChannel).Exec(ctx); err != nil {
-			return fmt.Errorf("settle automatic album manual review: %w", err)
+		if err := recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, string(reason), nil); err != nil {
+			return err
+		}
+		target.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true}
+		for _, position := range scope {
+			if !position.consumedCurrent() {
+				if err := saveAutomaticAlbumPrerequisites(ctx, tx, row, scope); err != nil {
+					return err
+				}
+				settled = true
+				return wake()
+			}
+		}
+		if err := finishAutomaticAlbumPositionsTx(ctx, tx, row, scope); err != nil {
+			return err
 		}
 		settled = true
 		return nil

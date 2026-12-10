@@ -64,20 +64,25 @@ func TestPlanFirstPublicationNamespaceDoesNotCreateTargets(t *testing.T) {
 func TestPlanFirstPublicationNamespaceAddsStableSuffixForFilesystemCollision(t *testing.T) {
 	root := prepareFirstPublicationRoot(t)
 	positionID := uuid.MustParse("12345678-1234-4234-8234-123456789abc")
-	if err := os.WriteFile(filepath.Join(root, "Track.ogg"), []byte("unmanaged"), 0o600); err != nil {
+	const existing = "Track - Live.ogg"
+	if err := os.WriteFile(filepath.Join(root, existing), []byte("unmanaged"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	candidates := []publication.NamespaceCandidate{{RelativePath: "Track.ogg", NodeKind: "file", PositionID: positionID}}
+	components, err := publication.RenderPathFromTokens("{TRACK_NAME}.{EXT}", "ogg", map[string]string{"TRACK_NAME": "Track:Live"})
+	if err != nil || len(components) != 1 || components[0] != existing {
+		t.Fatalf("expected a sanitized name colliding with %q, got %v, %v", existing, components, err)
+	}
+	candidates := []publication.NamespaceCandidate{{RelativePath: components[0], NodeKind: "file", PositionID: positionID}}
 	for i := 0; i < 2; i++ {
 		nodes, err := planFirstPublicationNamespace(context.Background(), root, positionID, candidates, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(nodes) != 1 || nodes[0].RelativePath != "Track [12345678].ogg" {
+		if len(nodes) != 1 || nodes[0].RelativePath != "Track - Live [12345678].ogg" {
 			t.Fatalf("planned node = %#v", nodes)
 		}
 	}
-	contents, err := os.ReadFile(filepath.Join(root, "Track.ogg"))
+	contents, err := os.ReadFile(filepath.Join(root, existing))
 	if err != nil || string(contents) != "unmanaged" {
 		t.Fatalf("unmanaged collision changed: contents %q, err %v", contents, err)
 	}

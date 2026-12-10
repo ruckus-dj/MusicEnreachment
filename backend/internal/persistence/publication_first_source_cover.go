@@ -39,8 +39,11 @@ func readAutomaticFirstSourceCoverDecision(ctx context.Context, db bun.IDB, rele
 		return nil, nil
 	}
 	decision := wire.AutomaticSourceCoverDecision
-	if wire.EditionMBID == nil || decision.Version != 1 || decision.SelectedGeneration == uuid.Nil ||
-		decision.MetadataResultID == uuid.Nil || !validSHA256(decision.CandidateSetSHA256) {
+	if wire.EditionMBID == nil || !validSHA256(decision.CandidateSetSHA256) ||
+		decision.Version != 1 && decision.Version != AutomaticSourceCoverProviderFallback ||
+		decision.Version == 1 && decision.MetadataResultID == uuid.Nil ||
+		decision.Version == AutomaticSourceCoverProviderFallback && *wire.EditionMBID == uuid.Nil ||
+		(decision.MetadataResultID == uuid.Nil) != (decision.SelectedGeneration == uuid.Nil) {
 		return nil, nil
 	}
 	decision.EditionMBID = *wire.EditionMBID
@@ -62,11 +65,13 @@ func automaticFirstSourceCoverMatches(decision AutomaticSourceCoverDecision, fac
 
 // SelectAutomaticFirstSourceCover commits the producer's ranked saved source
 // decision only if its exact candidate scope and edition binding still hold.
-// Linked editions additionally require definitive front absence. An empty
-// decision clears only a witnessed automatic fallback with no current cover.
+// Linked editions require definitive front absence or an explicit exhausted
+// provider fallback. An empty decision clears only a witnessed automatic image.
 func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context.Context, releaseID, editionID uuid.UUID, revision int64, decision AutomaticSourceCoverDecision, data []byte, mime string) error {
 	empty := decision.MetadataResultID == uuid.Nil
-	if decision.EditionMBID != editionID || decision.Version != 1 {
+	fallback := decision.Version == AutomaticSourceCoverProviderFallback
+	if decision.EditionMBID != editionID || !validSHA256(decision.CandidateSetSHA256) ||
+		!fallback && decision.Version != 1 || fallback && editionID == uuid.Nil {
 		return errors.New("automatic first source cover identity is incomplete")
 	}
 	if !empty {
@@ -108,7 +113,8 @@ func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context
 				if err != nil {
 					return err
 				}
-				if !automaticFirstFrontDefinitivelyAbsent(front) {
+				if fallback && (front.Status == CoverArtArchiveFrontPresent || automaticFirstFrontDefinitivelyAbsent(front)) ||
+					!fallback && !automaticFirstFrontDefinitivelyAbsent(front) {
 					return ErrPublicationAlbumArtworkChanged
 				}
 			}
@@ -117,24 +123,56 @@ func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context
 				return err
 			}
 			ownsSelection := cover.SelectedGeneration != nil && previous != nil && previous.SelectedGeneration == *cover.SelectedGeneration
+			var warning *string
+			if fallback {
+				text := AutomaticFirstCoverProviderWarning
+				warning = &text
+			}
 			if empty {
-				if cover.SelectedGeneration == nil {
+				if cover.SelectedGeneration == nil && !fallback {
 					return nil
 				}
-				if !ownsSelection {
+				if cover.SelectedGeneration != nil && !ownsSelection {
 					return ErrReleaseCoverConflict
 				}
-				blocked, err := automaticAlbumHasSavedSourceCover(ctx, tx, releaseID)
-				if err != nil {
+				if !fallback {
+					blocked, err := automaticAlbumHasSavedSourceCover(ctx, tx, releaseID)
+					if err != nil {
+						return err
+					}
+					if blocked {
+						return ErrPublicationAlbumArtworkChanged
+					}
+				}
+				var raw *string
+				if fallback {
+					facts, err := readReleaseCoverRankingFacts(ctx, tx, releaseID)
+					if err != nil {
+						return err
+					}
+					if decision.CandidateSetSHA256 != releaseCoverRankingFactsSHA256(facts) {
+						return ErrPublicationAlbumArtworkChanged
+					}
+					decision.SelectedGeneration = uuid.Nil
+					if previous != nil && *previous == decision {
+						return nil
+					}
+					encoded, err := json.Marshal(decision)
+					if err != nil {
+						return fmt.Errorf("encode automatic first coverless fallback: %w", err)
+					}
+					text := string(encoded)
+					raw = &text
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=NULL,
+					selected_bytes=NULL,selected_mime=NULL,selected_sha256=NULL,selected_size=NULL,automatic_source_cover=?::jsonb,
+					warning=?,updated_at=now() WHERE release_id=?`, raw, warning, releaseID); err != nil {
 					return err
 				}
-				if blocked {
-					return ErrPublicationAlbumArtworkChanged
+				if cover.SelectedGeneration == nil {
+					return writer.wakeAutomaticFirstCoverDemandTx(ctx, tx, automaticFirstCoverDemandKey{releaseID: releaseID})
 				}
-				_, err = tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=NULL,
-					selected_bytes=NULL,selected_mime=NULL,selected_sha256=NULL,selected_size=NULL,automatic_source_cover=NULL,
-					warning=NULL,updated_at=now() WHERE release_id=?`, releaseID)
-				return err
+				return nil
 			}
 			facts, err := readReleaseCoverRankingFacts(ctx, tx, releaseID)
 			if err != nil {
@@ -174,8 +212,8 @@ func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE release_publication_cover SET revision=revision+1,selected_generation=?,
 				selected_bytes=?,selected_mime=?,selected_sha256=?,selected_size=?,automatic_source_cover=?::jsonb,
-				warning=NULL,updated_at=now() WHERE release_id=?`,
-				decision.SelectedGeneration, data, mime, digest[:], len(data), string(raw), releaseID); err != nil {
+				warning=?,updated_at=now() WHERE release_id=?`,
+				decision.SelectedGeneration, data, mime, digest[:], len(data), string(raw), warning, releaseID); err != nil {
 				return err
 			}
 			if sameImage {

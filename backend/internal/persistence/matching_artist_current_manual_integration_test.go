@@ -17,10 +17,16 @@ import (
 
 func TestManualCurrentArtistPreviewConfirmsOnlyCurrentChoicesPostgreSQL(t *testing.T) {
 	t.Parallel()
+	t.Run("with publishable source", func(t *testing.T) { testManualCurrentArtistConfirmation(t, false) })
+	t.Run("without usable source work", func(t *testing.T) { testManualCurrentArtistConfirmation(t, true) })
+}
+
+func testManualCurrentArtistConfirmation(t *testing.T, detachSource bool) {
+	t.Helper()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	fixture := newIncomingMatchFixture(t, ctx, db)
-	repository := persistence.NewIncomingMatchCandidateRepository(db)
+	repository := persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(openScanEnqueueRiver(t, db))
 	setup := persistence.NewSetupManagerRepository(db)
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -102,6 +108,8 @@ func TestManualCurrentArtistPreviewConfirmsOnlyCurrentChoicesPostgreSQL(t *testi
 	assignment.Medium, assignment.Position = position.Medium, position.Position
 
 	request := uuid.New()
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_auto_complete_albums','true')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
 	confirm := func(digest string) (persistence.MatchingManualPreview, error) {
 		return repository.ConfirmMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, []persistence.MatchingManualAssignment{assignment}, digest, request)
 	}
@@ -120,6 +128,19 @@ func TestManualCurrentArtistPreviewConfirmsOnlyCurrentChoicesPostgreSQL(t *testi
 	// nor makes the confirmation depend on a particular wire response.
 	exec(`UPDATE provider_source_entity SET field_evidence=jsonb_set(field_evidence,'{title,fetch_order}','3')
 		WHERE provider_source_id=? AND entity_kind='recording' AND provider_key=?`, fixture.source, recording)
+	if detachSource {
+		// Invalidate the work after the exact association has been confirmed
+		// but before deriving the automatic first-publication scope.
+		exec(`CREATE FUNCTION test_detach_confirmed_work() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				UPDATE source_analysis_work work SET current_location_id=NULL, invalidated_at=now()
+				FROM source_work_variant_identity identity, jsonb_array_elements(NEW.response->'confirmed_sources') source
+				WHERE identity.work_id=work.id AND identity.media_variant_id=(source->>'media_variant_id')::uuid;
+				RETURN NEW;
+			END $$`)
+		exec(`CREATE TRIGGER test_detach_confirmed_work AFTER INSERT ON manual_matching_receipt
+			FOR EACH ROW EXECUTE FUNCTION test_detach_confirmed_work()`)
+	}
 	result, err := confirm(after.PreviewDigest)
 	if err != nil || len(result.ConfirmedSources) != 1 || result.ConfirmedSources[0].FileMemberID != fixture.memberA {
 		t.Fatalf("confirm explicit current choice: %+v %v", result, err)
@@ -135,5 +156,20 @@ func TestManualCurrentArtistPreviewConfirmsOnlyCurrentChoicesPostgreSQL(t *testi
 	replayed, err := confirm(after.PreviewDigest)
 	if err != nil || !reflect.DeepEqual(result, replayed) {
 		t.Fatalf("confirmation replay after member became inactive: %+v %v", replayed, err)
+	}
+	if !detachSource {
+		verifyManualAutoPublicationGrant(t, db, request, result.LocalReleaseID, result.ConfirmedSources[0], persistence.MatchingReceiptKindManual)
+		return
+	}
+	outcomes, err := setup.ListRecentAutomaticPublicationOutcomes(ctx)
+	if err != nil || len(outcomes) != 1 || outcomes[0].State != "blocked" ||
+		outcomes[0].Reason != string(persistence.ScanPipelineAutomaticAlbumManualSourceRequired) ||
+		outcomes[0].PositionID != result.ConfirmedSources[0].PositionID || outcomes[0].PublicationOperationID != nil {
+		t.Fatalf("missing source work did not record exactly one blocked outcome after replay: %+v, %v", outcomes, err)
+	}
+	var grants int
+	if err := db.NewRaw(`SELECT count(*) FROM publication_automatic_album WHERE manual_receipt_request_id=?`,
+		request).Scan(ctx, &grants); err != nil || grants != 0 {
+		t.Fatalf("missing work queued a publication grant: %d, %v", grants, err)
 	}
 }

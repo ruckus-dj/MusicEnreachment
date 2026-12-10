@@ -530,7 +530,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		t.Fatalf("created local provider release/track = %+v", created)
 	}
 
-	matching := service.NewMatchingLocalService(persistence.NewIncomingMatchCandidateRepository(db))
+	matching := service.NewMatchingLocalService(persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(openScanEnqueueRiver(t, db)))
 	intent := service.MatchingLocalIntent{
 		ProviderReleaseID: created.ID, ExpectedGroupRevision: fixture.group.Revision,
 		ExpectedAuthorityRevision: 0,
@@ -544,6 +544,13 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		t.Fatalf("preview lost provider track coordinates or overrides: %+v", preview.Tracks)
 	}
 	requestID := uuid.New()
+	if mapped {
+		if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value)
+			VALUES ('publication_auto_complete_albums','true')
+			ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	confirmed, err := matching.Confirm(ctx, fixture.group.ID, intent, preview.PreviewDigest, requestID)
 	if err != nil {
 		t.Fatalf("confirm local provider matching: %v", err)
@@ -552,8 +559,8 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		t.Fatalf("confirmation did not return materialized local release: %+v", confirmed)
 	}
 
-	// Local confirmation of an unpublished position neither authorizes first
-	// publication nor creates reconciliation work for an existing output.
+	// Local confirmation does not create an attempt before publication
+	// preparation and never creates reconciliation for an unpublished position.
 	var positionID, outputEpoch uuid.UUID
 	if err := db.NewRaw(`SELECT id FROM release_track WHERE release_id=? ORDER BY position LIMIT 1`, *confirmed.LocalReleaseID).Scan(ctx, &positionID); err != nil {
 		t.Fatalf("read confirmed local release position: %v", err)
@@ -709,6 +716,16 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	}
 	if !slices.Equal(confirmed.ConfirmedSources, replayed.ConfirmedSources) {
 		t.Fatalf("receipt replay changed confirmed sources: %+v/%+v", confirmed.ConfirmedSources, replayed.ConfirmedSources)
+	}
+	if mapped {
+		verifyManualAutoPublicationGrant(t, db, requestID, *confirmed.LocalReleaseID,
+			persistence.MatchingConfirmedSource(confirmedSource), persistence.MatchingReceiptKindLocal)
+	} else {
+		var grants int
+		if err := db.NewRaw(`SELECT count(*) FROM publication_automatic_album WHERE local_receipt_request_id=?`,
+			requestID).Scan(ctx, &grants); err != nil || grants != 0 {
+			t.Fatalf("disabled automatic first publication made a grant: %d, %v", grants, err)
+		}
 	}
 
 	// The Local catalog can reorder a track independently of an already bound

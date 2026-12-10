@@ -13,7 +13,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingMatchFixture, runID uuid.UUID, revision string, secondTrack uuid.UUID) {
+func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingMatchFixture, runID uuid.UUID, revision string, secondTrack uuid.UUID, split bool) {
 	t.Helper()
 	ctx := t.Context()
 	repository := persistence.NewSetupManagerRepository(db)
@@ -29,6 +29,16 @@ func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingM
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
 	exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=jsonb_set(evaluation_evidence,'{layout_pair_threshold}','"0.8"')
 		WHERE group_id=?`, fixture.group.ID)
+	wantPositions := 2
+	if !split {
+		wantPositions = 1
+		// Record a position-only decision against the same edition. A live
+		// attachment on its other track must not broaden the accepted scope.
+		exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=
+			jsonb_set(jsonb_set(evaluation_evidence,'{fallback_full_edition}','false'),
+				'{evaluation_decision,assignments}',jsonb_build_array(evaluation_evidence #> '{evaluation_decision,assignments,0}'))
+			WHERE group_id=?`, fixture.group.ID)
+	}
 	exec(`INSERT INTO incoming_matching_generation(group_id,high_water,current_run_id,committed_current_artist_order)
 		SELECT group_id,1,?,calc_order FROM incoming_match_evaluation WHERE group_id=?
 		ON CONFLICT (group_id) DO UPDATE SET high_water=1,current_run_id=EXCLUDED.current_run_id,
@@ -73,22 +83,25 @@ func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingM
 	}
 	requireNoGrant() // The receipt belongs to the wrong apply intent mode.
 	exec(`UPDATE operation SET input_snapshot=?::jsonb WHERE id=?`, string(makeSnapshot(persistence.MatchingFallbackCurrentResultKind)), applyID)
-	exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=jsonb_set(evaluation_evidence,'{fallback_full_edition}','false')
-		WHERE group_id=?`, fixture.group.ID)
-	requireNoGrant()
-	exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=jsonb_set(evaluation_evidence,'{fallback_full_edition}','true')
-		WHERE group_id=?`, fixture.group.ID)
 	exec(`UPDATE matching_apply_request SET evaluation_revision=? WHERE apply_operation_id=?`, revision+"-other", applyID)
 	requireNoGrant() // The exact apply must target the current result revision.
 	exec(`UPDATE matching_apply_request SET evaluation_revision=? WHERE apply_operation_id=?`, revision, applyID)
 	request()
 	var delivery uuid.UUID
 	if err := db.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &delivery); err != nil {
-		t.Fatalf("full current coverage did not create an album grant: %v", err)
+		t.Fatalf("accepted positions did not create an album grant: %v", err)
+	}
+	if split {
+		if _, err := repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery); !errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) {
+			t.Fatalf("split must defer while grouping is stale: %v", err)
+		}
+		// Rebuilding the incoming group can replace its current result.
+		exec(`UPDATE incoming_match_evaluation SET evaluation_revision='post-split-recalculation' WHERE group_id=?`, fixture.group.ID)
+		exec(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton`)
 	}
 	album, err := repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery)
-	if err != nil || album == nil || len(album.Scope) != 2 {
-		t.Fatalf("current complete album: %+v err=%v", album, err)
+	if err != nil || album == nil || len(album.Scope) != wantPositions {
+		t.Fatalf("expected %d positions in current grant: %+v err=%v", wantPositions, album, err)
 	}
 	if err := persistence.ValidateCurrentFallbackAutoAlbumForTest(ctx, repository, album); err != nil {
 		t.Fatalf("admit current complete album: %v", err)
@@ -101,25 +114,23 @@ func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingM
 		t.Fatalf("admission retained a grant for another result revision: %v", err)
 	}
 	exec(`UPDATE matching_apply_request SET evaluation_revision=? WHERE apply_operation_id=?`, revision, applyID)
-	// A replacement layout can preserve all provider track identities while
-	// moving a position. Both planner reads and admission must revoke it.
+	// A change to another position must not revoke the accepted first position.
 	exec(`UPDATE provider_source_release_track SET position=2 WHERE provider_source_id=? AND track_id=?`, fixture.source, secondTrack)
 	exec(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{normalized_tracks,1,position}','2')
 		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, fixture.releaseKeys[0])
-	if stale, err := repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery); err != nil || stale != nil {
-		t.Fatalf("planner read retained edition with moved coordinates: %+v err=%v", stale, err)
+	if err := persistence.ValidateCurrentFallbackAutoAlbumForTest(ctx, repository, album); err != nil {
+		t.Fatalf("unrelated layout change revoked the first position: %v", err)
 	}
-	if err := persistence.ValidateCurrentFallbackAutoAlbumForTest(ctx, repository, album); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-		t.Fatalf("admission retained edition with moved coordinates: %v", err)
+	if split {
+		if err := persistence.ValidateCurrentFallbackAutoAlbumPositionForTest(ctx, repository, album, album.Scope[1]); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+			t.Fatalf("admission allowed moved position: %v", err)
+		}
 	}
 	exec(`UPDATE provider_source_release_track SET position=1 WHERE provider_source_id=? AND track_id=?`, fixture.source, secondTrack)
 	exec(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{normalized_tracks,1,position}','1')
 		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, fixture.releaseKeys[0])
-	exec(`DELETE FROM track_source WHERE media_variant_id IN (SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?)`, fixture.workB)
-	if stale, err := repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery); err != nil || stale != nil {
-		t.Fatalf("planner read retained edition without current source coverage: %+v err=%v", stale, err)
-	}
+	exec(`DELETE FROM track_source WHERE id=?`, album.Scope[0].Sources[0].TrackSourceID)
 	if err := persistence.ValidateCurrentFallbackAutoAlbumForTest(ctx, repository, album); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-		t.Fatalf("admission retained edition without current source coverage: %v", err)
+		t.Fatalf("admission allowed a removed association: %v", err)
 	}
 }

@@ -53,11 +53,11 @@ const english = {
     "Active consumers and retained holds also block removal. Filesystem permission is required; working copies and manual safeguards are unchanged. Changing this setting does not delete existing files or start processing.",
   unsavedSourceDeletion: "The source deletion setting has unsaved changes.",
   albumCompletionTitle: "Automatic publication",
-  autoCompleteAlbums: "Automatically publish complete albums",
+  autoCompleteAlbums: "Automatically publish matched tracks",
   albumCompletionHint:
-    "Off by default. First publication starts automatically only when every track position in the edition reaches the matching threshold.",
+    "Off by default. Saving an automatic or manual match starts first publication for the matched tracks, even if the edition is incomplete.",
   albumCompletionDetails:
-    "Changing this setting does not publish previously matched albums.",
+    "Changing this setting does not publish previously matched tracks.",
   unsavedAlbumCompletion:
     "The automatic publication setting has unsaved changes.",
   unsavedChanges: "There are unsaved changes.",
@@ -110,10 +110,10 @@ const russian: SettingsGeneralCopy = {
     "Активные потребители и сохранённые блокировки также запрещают удаление. Требуется разрешение файловой системы; рабочие копии и ручная защита не затрагиваются. Изменение настройки не удаляет существующие файлы и не запускает обработку.",
   unsavedSourceDeletion: "Есть несохранённая настройка удаления исходников.",
   albumCompletionTitle: "Автопубликация",
-  autoCompleteAlbums: "Автоматически публиковать полные альбомы",
+  autoCompleteAlbums: "Автоматически публиковать сопоставленные треки",
   albumCompletionHint:
-    "Выключено по умолчанию. Первая публикация запускается автоматически, только если каждая позиция издания достигает порога сопоставления.",
-  albumCompletionDetails: "Включение не публикует уже сопоставленные альбомы.",
+    "Выключено по умолчанию. Сохранение автоматического или ручного сопоставления запускает первую публикацию сопоставленных треков, даже если издание неполное.",
+  albumCompletionDetails: "Включение не публикует уже сопоставленные треки.",
   unsavedAlbumCompletion: "Есть несохранённая настройка автопубликации.",
   unsavedChanges: "Есть несохранённые изменения.",
   publicationFormatLabel: "формат публикации",

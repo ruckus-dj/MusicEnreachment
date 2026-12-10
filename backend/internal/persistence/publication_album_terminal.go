@@ -110,7 +110,7 @@ func (repository *SetupManagerRepository) recoverAutomaticAlbumPlanner(ctx conte
 		if !exact {
 			return nil
 		}
-		return completePublicationAutoAlbumDelivery(ctx, tx, args.ApplyOperationID, args.Delivery, true)
+		return settleAutomaticAlbumPlannerTx(ctx, tx, args.ApplyOperationID, args.Delivery, true)
 	})
 }
 
@@ -166,6 +166,7 @@ func recoverAutomaticAlbumTerminalPosition(ctx context.Context, tx bun.Tx, row *
 	if errors.Is(err, sql.ErrNoRows) {
 		if allowMissing {
 			p.Done, p.Failed = true, true
+			return recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, "automatic_publication_delivery_interrupted", nil)
 		}
 		return nil
 	}
@@ -179,7 +180,7 @@ func recoverAutomaticAlbumTerminalPosition(ctx context.Context, tx bun.Tx, row *
 		return nil
 	}
 	p.Done, p.Failed = true, true
-	return nil
+	return recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, "automatic_publication_delivery_interrupted", nil)
 }
 
 // RecoverTerminalAutomaticAlbumChildren closes the LISTEN reconnect gap once.

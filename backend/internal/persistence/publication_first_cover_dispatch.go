@@ -102,6 +102,9 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 			return ErrPublicationAlbumArtworkChanged
 		}
 		if demand != nil && demand.Exhausted && demand.EditionID == editionID {
+			if err := recordUnconsumedAutomaticPositionOutcomes(ctx, tx, row, scope, automaticPositionBlocked, string(ScanPipelineAutomaticAlbumCoverUnavailable)); err != nil {
+				return err
+			}
 			if err := settleCurrentFirstCoverFailure(ctx, tx, row); err != nil {
 				return err
 			}

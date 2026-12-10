@@ -124,7 +124,10 @@ func TestRenderReconciliationPath(t *testing.T) {
 			want:   []string{"Album", "02 - Song.flac"}},
 		{name: "fallback", template: `{ALBUM_YEAR | "Unknown"}/{TRACK_NAME}.{EXT}`,
 			tokens: map[string]string{"TRACK_NAME": "Song"}, want: []string{"Unknown", "Song.flac"}},
-		{name: "unsafe value", template: `{TRACK_NAME}.{EXT}`, tokens: map[string]string{"TRACK_NAME": "../bad"}, wantError: true},
+		{name: "unsafe value stays in one component", template: `{TRACK_NAME}.{EXT}`,
+			tokens: map[string]string{"TRACK_NAME": "../bad"}, want: []string{".. - bad.flac"}},
+		{name: "invalid number", template: `{TRACK_NUMBER:02}.{EXT}`,
+			tokens: map[string]string{"TRACK_NUMBER": "bad"}, wantError: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

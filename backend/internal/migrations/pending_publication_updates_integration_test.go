@@ -26,7 +26,7 @@ func TestPendingPublicationUpdatesUpgradePreservesWork(t *testing.T) {
 	}
 	// A template starts with both migrations in one group. Put the upgrade in
 	// a separate group to model a previously deployed baseline.
-	exec(`UPDATE bun_migrations SET group_id=2 WHERE name=?`, currentMigrationNames[1])
+	exec(`UPDATE bun_migrations SET group_id=2 WHERE name IN (?,?)`, currentMigrationNames[1], currentMigrationNames[2])
 	group, err := migrations.RollbackLastGroup(ctx, db)
 	if err != nil {
 		t.Fatal(err)

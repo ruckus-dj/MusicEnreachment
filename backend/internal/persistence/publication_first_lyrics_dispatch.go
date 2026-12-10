@@ -122,17 +122,31 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 				return err
 			}
 		case !pending && exhausted:
+			var blocked []uuid.UUID
 			if currentKey != nil {
-				confirmed, err := confirmExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, currentKey)
+				var err error
+				blocked, err = confirmExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, currentKey)
 				if err != nil {
 					return err
 				}
-				if !confirmed {
-					return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
+			} else {
+				for _, lookup := range lookups {
+					position := automaticAlbumLyricsDemandAt(scope, lookup.PositionID)
+					if position != nil && position.FirstLyricsLookup != nil && position.FirstLyricsLookup.Key == lookup.LookupKey && position.FirstLyricsLookup.Exhausted {
+						blocked = append(blocked, lookup.PositionID)
+					}
 				}
 			}
-			if err := settleExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row); err != nil {
+			if len(blocked) == 0 {
+				return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
+			}
+			if err := settleExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, blocked); err != nil {
 				return err
+			}
+			for _, position := range scope {
+				if !position.consumedCurrent() {
+					return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
+				}
 			}
 			settled = true
 		case !pending:
@@ -150,16 +164,16 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 	return requested, err
 }
 
-func confirmExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition, currentKey CurrentFirstLyricsLookupKey) (bool, error) {
+func confirmExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition, currentKey CurrentFirstLyricsLookupKey) ([]uuid.UUID, error) {
 	var settings []AppSetting
 	if err := tx.NewSelect().Model(&settings).Scan(ctx); err != nil {
-		return false, fmt.Errorf("confirm exhausted first lyrics settings: %w", err)
+		return nil, fmt.Errorf("confirm exhausted first lyrics settings: %w", err)
 	}
 	values := make(map[string]string, len(settings))
 	for _, setting := range settings {
 		values[setting.Name] = setting.Value
 	}
-	exhausted := false
+	var exhausted []uuid.UUID
 	for _, position := range scope {
 		if position.consumedCurrent() {
 			continue
@@ -167,37 +181,37 @@ func confirmExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, r
 		var id uuid.UUID
 		err := tx.NewRaw(`SELECT id FROM release_track WHERE id=? AND release_id=? FOR UPDATE`, position.PositionID, row.ReleaseID).Scan(ctx, &id)
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
+			continue
 		}
 		if err != nil {
-			return false, fmt.Errorf("confirm exhausted first lyrics position: %w", err)
+			return nil, fmt.Errorf("confirm exhausted first lyrics position: %w", err)
 		}
 		var snapshot *LibraryFirstPublicationContext
 		if err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, position.PositionID, &snapshot); err != nil {
-			return false, err
+			return nil, err
 		}
-		if snapshot.Library.ActiveEpoch != row.OutputEpoch {
-			return false, nil
+		if snapshot.Library.ActiveEpoch != row.OutputEpoch || snapshot.Library.Current != nil || snapshot.Library.ActiveAttempt != nil {
+			continue
 		}
 		key, err := currentKey(ctx, snapshot, values)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if key == "" {
 			continue
 		}
 		result, err := readPublicationFirstLyricsResult(ctx, tx, position.PositionID, key)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if result != nil {
 			continue
 		}
 		lookup := position.FirstLyricsLookup
 		if lookup == nil || lookup.Key != key || !lookup.Exhausted {
-			return false, nil
+			continue
 		}
-		exhausted = true
+		exhausted = append(exhausted, position.PositionID)
 	}
 	return exhausted, nil
 }
@@ -211,16 +225,15 @@ func automaticAlbumLyricsDemandAt(scope []automaticAlbumScopePosition, positionI
 	return nil
 }
 
-func settleExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow) error {
-	_, err := tx.NewRaw(`WITH demand AS (
-		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND album_delivery=?
-		RETURNING apply_operation_id,release_id
-	) UPDATE scan_pipeline_album album SET completed_at=clock_timestamp(),failed=true,lyrics_failure_release_id=demand.release_id
-		FROM demand WHERE album.apply_operation_id=demand.apply_operation_id`, row.ApplyOperationID, row.Delivery).Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("settle exhausted automatic first lyrics: %w", err)
+func settleExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition, blocked []uuid.UUID) error {
+	for _, positionID := range blocked {
+		position := automaticAlbumLyricsDemandAt(scope, positionID)
+		position.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true, Failed: true}
+		if err := recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, string(ScanPipelineAutomaticAlbumLyricsUnavailable), nil); err != nil {
+			return err
+		}
 	}
-	return nil
+	return finishAutomaticAlbumPositionsTx(ctx, tx, row, scope)
 }
 
 // ExhaustAutomaticAlbumFirstLyrics records a terminal delivery, not a lyrics

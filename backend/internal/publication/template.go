@@ -125,7 +125,8 @@ func expressionEnd(source string, start int) (int, error) {
 	return 0, fmt.Errorf("%w: unclosed expression", ErrInvalidTemplate)
 }
 
-// Render resolves the template into path components, never a filesystem path.
+// Render resolves the template into safe path components. Only the parsed
+// template controls directory boundaries, never the substituted values.
 func (t Template) Render(resolve TokenResolver) ([]string, error) {
 	if len(t.components) == 0 {
 		return nil, fmt.Errorf("%w: template is not parsed", ErrInvalidTemplate)
@@ -159,11 +160,7 @@ func (t Template) Render(resolve TokenResolver) ([]string, error) {
 				value.WriteString(text)
 			}
 		}
-		text := value.String()
-		if text == "" || text == "." || text == ".." || strings.ContainsAny(text, "/\\\x00") {
-			return nil, fmt.Errorf("%w: rendered path component is empty or unsafe", ErrInvalidValue)
-		}
-		result = append(result, text)
+		result = append(result, sanitizePublicationComponent(value.String()))
 	}
 	return result, nil
 }

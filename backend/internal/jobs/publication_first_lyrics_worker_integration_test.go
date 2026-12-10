@@ -5,7 +5,6 @@ package jobs
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"testing"
 	"time"
 
@@ -71,9 +70,11 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 			{PositionID: publishedID, WorkIDs: []uuid.UUID{workID}},
 		},
 	}
-	if err := db.NewRaw(`UPDATE publication_automatic_album SET output_epoch=(
+	if err := db.NewRaw(`UPDATE publication_automatic_album SET local_layout=jsonb_build_object(
+		'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
+		'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb), output_epoch=(
 		SELECT output_epoch FROM publication_namespace_state WHERE singleton
-	) WHERE apply_operation_id=? RETURNING output_epoch`, applyID).Scan(ctx, &request.OutputEpoch); err != nil {
+	) WHERE apply_operation_id=? RETURNING output_epoch,local_layout`, applyID).Scan(ctx, &request.OutputEpoch, &request.LocalLayout); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
@@ -292,8 +293,21 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		Scan(ctx, &stillPending); err != nil || !stillPending {
 		t.Fatalf("terminal settlement failed to reprove the exact key: pending=%v, err=%v", stillPending, err)
 	}
-	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{sibling}, lockedKey(sibling.LookupKey), client); !errors.Is(err, persistence.ErrAutomaticAlbumFirstLyricsUnavailable) || !enqueued {
+	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{sibling}, lockedKey(sibling.LookupKey), client); err != nil || !enqueued {
 		t.Fatalf("final lookup settlement: %t, %v", enqueued, err)
+	}
+	outcomes, err := repository.ListRecentAutomaticPublicationOutcomes(ctx)
+	if err != nil || len(outcomes) != 1 || outcomes[0].PositionID != siblingID || outcomes[0].Reason != string(persistence.ScanPipelineAutomaticAlbumLyricsUnavailable) {
+		t.Fatalf("only the exact exhausted sibling should block: %+v, %v", outcomes, err)
+	}
+	if err := db.NewRaw(`SELECT completed_at IS NULL FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).
+		Scan(ctx, &stillPending); err != nil || !stillPending {
+		t.Fatalf("lyrics exhaustion settled unrelated ready positions: pending=%v, err=%v", stillPending, err)
+	}
+	// This fixture has no position admission worker. Close the other positions
+	// as superseded and verify that the completed scan keeps the lyric error.
+	if err := repository.SettleAutomaticAlbumPlanner(ctx, applyID, delivery, false); err != nil {
+		t.Fatal(err)
 	}
 	var terminal bool
 	if err := db.NewRaw(`SELECT completed_at IS NOT NULL AND failed FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).

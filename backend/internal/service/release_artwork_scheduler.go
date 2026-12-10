@@ -31,16 +31,20 @@ func NewReleaseArtworkScheduler(repository releaseArtworkJobRepository, client p
 
 // EnqueueEdition admits work discovered by the library sweep.
 func (scheduler *ReleaseArtworkScheduler) EnqueueEdition(ctx context.Context, releaseMBID string) error {
-	return scheduler.enqueue(ctx, releaseMBID, 4)
+	return scheduler.enqueue(ctx, releaseMBID, 4, false)
 }
 
 // RequestEdition shares the same job with the sweep but moves it ahead of the
 // low-priority backlog when an active workflow needs the result.
 func (scheduler *ReleaseArtworkScheduler) RequestEdition(ctx context.Context, releaseMBID string) error {
-	return scheduler.enqueue(ctx, releaseMBID, 1)
+	return scheduler.enqueue(ctx, releaseMBID, 1, false)
 }
 
-func (scheduler *ReleaseArtworkScheduler) enqueue(ctx context.Context, releaseMBID string, priority int) error {
+func (scheduler *ReleaseArtworkScheduler) RequestEditionFront(ctx context.Context, releaseMBID string) error {
+	return scheduler.enqueue(ctx, releaseMBID, 1, true)
+}
+
+func (scheduler *ReleaseArtworkScheduler) enqueue(ctx context.Context, releaseMBID string, priority int, frontOnly bool) error {
 	if scheduler == nil || scheduler.repository == nil || scheduler.river == nil {
 		return errors.New("release artwork scheduler is unavailable")
 	}
@@ -48,5 +52,5 @@ func (scheduler *ReleaseArtworkScheduler) enqueue(ctx context.Context, releaseMB
 	if !ok {
 		return errors.New("library artwork release MBID is invalid")
 	}
-	return scheduler.repository.EnqueueReleaseArtwork(ctx, scheduler.river, LibraryEditionArtworkArgs{ReleaseMBID: mbid}, persistence.ReleaseArtworkInsertOpts(priority))
+	return scheduler.repository.EnqueueReleaseArtwork(ctx, scheduler.river, LibraryEditionArtworkArgs{ReleaseMBID: mbid, FrontOnly: frontOnly}, persistence.ReleaseArtworkInsertOpts(priority))
 }

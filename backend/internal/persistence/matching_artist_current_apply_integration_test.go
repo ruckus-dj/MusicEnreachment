@@ -342,7 +342,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			t.Fatalf("leftover was not forked with a current location and manual authority: %+v err=%v", forkedMember, err)
 		}
 	}
-	if fallback && !split {
-		verifyCurrentFallbackAutoAlbum(t, db, fixture, runID, header.EvaluationRevision, secondTrack)
+	if fallback {
+		verifyCurrentFallbackAutoAlbum(t, db, fixture, runID, header.EvaluationRevision, secondTrack, split)
 	}
 }

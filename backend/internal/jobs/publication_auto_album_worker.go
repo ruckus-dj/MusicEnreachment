@@ -61,11 +61,14 @@ func (*PublicationAutoAlbumWorker) Timeout(*river.Job[persistence.PublicationAut
 // interval so retries become available immediately instead of waiting for a
 // scheduler tick.
 func (*PublicationAutoAlbumWorker) NextRetry(job *river.Job[persistence.PublicationAutoAlbumArgs]) time.Time {
-	attempt := 1
-	if job != nil && job.Attempt > 1 {
-		attempt = job.Attempt
+	if job == nil {
+		return publicationAutoAlbumRetryAt(1)
 	}
-	delay := time.Duration(attempt) * publicationAutoAlbumRetryBase
+	return publicationAutoAlbumRetryAt(job.Attempt)
+}
+
+func publicationAutoAlbumRetryAt(attempt int) time.Time {
+	delay := time.Duration(max(1, attempt)) * publicationAutoAlbumRetryBase
 	if delay > publicationAutoAlbumRetryMax {
 		delay = publicationAutoAlbumRetryMax
 	}
@@ -197,6 +200,11 @@ func (worker *PublicationAutoAlbumWorker) refreshGroups(ctx context.Context) err
 func (worker *PublicationAutoAlbumWorker) settle(ctx context.Context, id, delivery uuid.UUID, failed bool) error {
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	if settler, ok := worker.repository.(interface {
+		SettleAutomaticAlbumPlanner(context.Context, uuid.UUID, uuid.UUID, bool) error
+	}); ok {
+		return settler.SettleAutomaticAlbumPlanner(settleCtx, id, delivery, failed)
+	}
 	return worker.repository.CompletePublicationAutoAlbumDelivery(settleCtx, id, delivery, failed)
 }
 

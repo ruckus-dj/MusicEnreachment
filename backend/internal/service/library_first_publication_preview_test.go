@@ -308,10 +308,10 @@ func TestPreviewFirstPlansExactSourceAndRussianPath(t *testing.T) {
 	lossless, channels, bitDepth := true, 2, 16
 	snapshot := &persistence.LibraryFirstPublicationContext{
 		Library:        &persistence.LibraryPublicationContext{ReleaseID: releaseID, PositionID: positionID, ActiveEpoch: epoch},
-		TemplateTokens: map[string]string{"ALBUM_PRIMARY_ARTIST": "Звери", "TRACK_NUMBER": "01", "TRACK_NAME": "Районы-кварталы"},
+		TemplateTokens: map[string]string{"ALBUM_PRIMARY_ARTIST": "Звери", "TRACK_NUMBER": "01", "TRACK_NAME": "Районы/кварталы: концерт"},
 		Tags: publication.TagProjectionInput{
 			Release:  publication.ReleaseTags{Title: "Дальше", Artist: []librarymetadata.ArtistCredit{{ArtistID: artistID.String(), ArtistName: "Звери"}}},
-			Position: publication.PositionTags{Title: "Районы-кварталы", Artist: []librarymetadata.ArtistCredit{{ArtistID: uuid.NewString(), ArtistName: "Звери"}}},
+			Position: publication.PositionTags{Title: "Районы/кварталы: концерт", Artist: []librarymetadata.ArtistCredit{{ArtistID: uuid.NewString(), ArtistName: "Звери"}}},
 		},
 		ReleasePrimaryCredits: []librarymetadata.ArtistCredit{{ArtistID: artistID.String(), ArtistName: "Звери"}},
 		Sources: []persistence.FirstPublicationSource{{
@@ -336,6 +336,7 @@ func TestPreviewFirstPlansExactSourceAndRussianPath(t *testing.T) {
 		t.Fatalf("transform = %#v", preview.Transform)
 	}
 	for key, want := range map[string]string{
+		"TITLE":           "Районы/кварталы: концерт",
 		"ENCODEDBY":       "source encoder",
 		"ENCODING":        "source encoder version",
 		"ENCODERSETTINGS": "source parameters",
@@ -360,7 +361,7 @@ func TestPreviewFirstPlansExactSourceAndRussianPath(t *testing.T) {
 			t.Fatalf("transcoded preview retained source description %s: %#v", key, transcoded.DesiredTags.Tags)
 		}
 	}
-	want := []string{"Звери - 01 - Районы-кварталы.mka"}
+	want := []string{"Звери - 01 - Районы - кварталы - концерт.mka"}
 	if len(preview.PathComponents) != len(want) || preview.PathComponents[0] != want[0] {
 		t.Fatalf("path components = %#v", preview.PathComponents)
 	}

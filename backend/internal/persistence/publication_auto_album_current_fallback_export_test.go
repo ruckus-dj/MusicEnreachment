@@ -22,10 +22,15 @@ func RequestCurrentFallbackAutoAlbumForTest(ctx context.Context, repository *Set
 }
 
 func ValidateCurrentFallbackAutoAlbumForTest(ctx context.Context, repository *SetupManagerRepository, request *PublicationAutoAlbumRequest) error {
+	return ValidateCurrentFallbackAutoAlbumPositionForTest(ctx, repository, request, request.Scope[0])
+}
+
+func ValidateCurrentFallbackAutoAlbumPositionForTest(ctx context.Context, repository *SetupManagerRepository, request *PublicationAutoAlbumRequest, position PublicationAutoAlbumPosition) error {
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		source := position.Sources[0]
 		return validatePublicationAutoAlbum(ctx, tx, PublicationAdmission{
-			PositionID: request.Scope[0].PositionID, ExpectedReleaseID: request.ReleaseID, ExpectedEpoch: request.OutputEpoch,
-			Source: &PublicationSourceSelection{WorkID: request.Scope[0].WorkIDs[0]},
+			PositionID: position.PositionID, ExpectedReleaseID: request.ReleaseID, ExpectedEpoch: request.OutputEpoch,
+			Source: &PublicationSourceSelection{WorkID: source.WorkID, MediaVariantID: source.MediaVariantID, LocationID: source.LocationID},
 		}, request)
 	})
 }

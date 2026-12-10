@@ -6,14 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
-// currentFallbackAutoAlbumEligible checks the same fallback grant at enqueue,
-// delivery recovery/read, and final publication admission. An applied receipt
-// is necessary, but it does not freeze the selected edition's current layout.
+// currentFallbackAutoAlbumEligible proves that the scope captured at enqueue
+// is the applied fallback intent, not another ranked or review-only result.
 func currentFallbackAutoAlbumEligible(ctx context.Context, db bun.IDB, groupID uuid.UUID, revision string, request PublicationAutoAlbumRequest) (bool, error) {
 	header, err := readIncomingMatchEvaluationHeader(ctx, db, groupID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -25,17 +25,13 @@ func currentFallbackAutoAlbumEligible(ctx context.Context, db bun.IDB, groupID u
 	if header.ResultKind != MatchingFallbackCurrentResultKind || header.EvaluationRevision != revision || header.CalcOrder == nil {
 		return false, nil
 	}
-	decision, full, err := currentAutomaticApplyDecision(header)
+	decision, _, err := currentAutomaticApplyDecision(header)
 	if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if !full || decision.SplitLeftovers {
-		return false, nil
-	}
-
 	var operationSnapshot []byte
 	err = db.NewRaw(`SELECT operation.input_snapshot FROM matching_apply_request apply
 		JOIN operation ON operation.id=apply.apply_operation_id
@@ -77,31 +73,30 @@ func currentFallbackAutoAlbumEligible(ctx context.Context, db bun.IDB, groupID u
 	if err := readMatchingReleases(ctx, db, source.ID, source.ProviderID, []string{decision.SelectedRelease.ProviderReleaseKey}, &releases); err != nil {
 		return false, fmt.Errorf("read current fallback automatic album edition: %w", err)
 	}
-	if len(releases) != 1 || !canonicalMatchingReleaseComplete(releases[0]) ||
-		!fallbackDecisionFitsCurrentRelease(decision, true, releases[0]) || len(releases[0].Tracks) != len(request.Scope) {
+	if len(releases) != 1 || releases[0].ID != decision.SelectedRelease.ProviderReleaseID || len(request.Scope) == 0 {
 		return false, nil
 	}
-	liveWorks := make(map[uuid.UUID]map[uuid.UUID]struct{}, len(request.Scope))
+	assignedCoordinates := make(map[uuid.UUID][2]int, len(decision.Assignments))
+	for _, assignment := range decision.Assignments {
+		assignedCoordinates[assignment.ProviderTrackID] = [2]int{assignment.Medium - 1, assignment.Position - 1}
+	}
+	liveWorks := make(map[uuid.UUID][]PublicationAutoAlbumSource, len(request.Scope))
 	if err := readCurrentArtistAutoAlbumWorks(ctx, db, groupID, source.ProviderID, decision, liveWorks); err != nil {
 		if errors.Is(err, ErrPublicationAdmissionConflict) {
 			return false, nil
 		}
 		return false, err
 	}
+	if len(liveWorks) != len(request.Scope) {
+		return false, nil
+	}
 	positionIDs := make(map[uuid.UUID]uuid.UUID, len(request.Scope))
 	for _, scope := range request.Scope {
 		if scope.ProviderTrackID == uuid.Nil || scope.PositionID == uuid.Nil || positionIDs[scope.ProviderTrackID] != uuid.Nil {
 			return false, nil
 		}
-		works := liveWorks[scope.ProviderTrackID]
-		if len(works) == 0 || len(works) != len(scope.WorkIDs) {
+		if !slices.Equal(liveWorks[scope.ProviderTrackID], scope.Sources) || len(scope.Sources) == 0 {
 			return false, nil
-		}
-		for _, workID := range scope.WorkIDs {
-			if _, exists := works[workID]; !exists {
-				return false, nil
-			}
-			delete(works, workID)
 		}
 		positionIDs[scope.ProviderTrackID] = scope.PositionID
 	}
@@ -127,7 +122,11 @@ func currentFallbackAutoAlbumEligible(ctx context.Context, db bun.IDB, groupID u
 		}
 	}
 	for _, track := range releases[0].Tracks {
-		if coordinate, ok := coordinates[track.ID]; !ok || coordinate != [2]int{track.Medium, track.Position} {
+		if _, assigned := positionIDs[track.ID]; !assigned {
+			continue
+		}
+		coordinate, ok := coordinates[track.ID]
+		if !ok || coordinate != [2]int{track.Medium, track.Position} || coordinate != assignedCoordinates[track.ID] {
 			return false, nil
 		}
 	}

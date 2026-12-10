@@ -166,20 +166,22 @@ func (repository *SetupManagerRepository) materializeCurrentArtistOperationTx(ct
 // An album grant follows the works that were actually linked by the live
 // apply, not the representative work saved for display during calculation.
 func readCurrentArtistAutoAlbumWorks(ctx context.Context, tx bun.IDB, groupID, providerID uuid.UUID,
-	decision persistedMatchingDecision, byTrack map[uuid.UUID]map[uuid.UUID]struct{},
+	decision persistedMatchingDecision, byTrack map[uuid.UUID][]PublicationAutoAlbumSource,
 ) error {
 	var rows []struct {
-		MemberID uuid.UUID `bun:"variant_id"`
-		TrackID  uuid.UUID `bun:"provider_track_id"`
-		WorkID   uuid.UUID `bun:"work_id"`
+		MemberID                   uuid.UUID `bun:"variant_id"`
+		TrackID                    uuid.UUID `bun:"provider_track_id"`
+		PublicationAutoAlbumSource `bun:",extend"`
 	}
-	if err := tx.NewRaw(`SELECT DISTINCT location.variant_id,binding.provider_track_id,location.work_id
+	if err := tx.NewRaw(`SELECT DISTINCT location.variant_id,binding.provider_track_id,location.work_id,
+			location.location_id,identity.media_variant_id,source.id AS track_source_id
 		FROM incoming_group_member_location location
 		JOIN source_analysis_work work ON work.id=location.work_id AND work.current_location_id=location.location_id
 		JOIN source_work_variant_identity identity ON identity.work_id=work.id
 		JOIN track_source source ON source.media_variant_id=identity.media_variant_id AND source.decision_method='automatic'
 		JOIN provider_local_track binding ON binding.local_track_id=source.track_id AND binding.provider_id=?
-		WHERE location.group_id=?`, providerID, groupID).Scan(ctx, &rows); err != nil {
+		WHERE location.group_id=? ORDER BY location.work_id,location.location_id,identity.media_variant_id,source.id`,
+		providerID, groupID).Scan(ctx, &rows); err != nil {
 		return fmt.Errorf("read current artist automatic album linked works: %w", err)
 	}
 	memberTrack := make(map[uuid.UUID]uuid.UUID, len(decision.Assignments))
@@ -191,10 +193,7 @@ func readCurrentArtistAutoAlbumWorks(ctx context.Context, tx bun.IDB, groupID, p
 		if memberTrack[row.MemberID] != row.TrackID {
 			continue
 		}
-		if byTrack[row.TrackID] == nil {
-			byTrack[row.TrackID] = make(map[uuid.UUID]struct{})
-		}
-		byTrack[row.TrackID][row.WorkID] = struct{}{}
+		byTrack[row.TrackID] = append(byTrack[row.TrackID], row.PublicationAutoAlbumSource)
 		matched[row.MemberID] = true
 	}
 	if len(matched) != len(memberTrack) {

@@ -8,6 +8,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 type firstCoverWorkerFixture struct {
@@ -54,5 +55,49 @@ func TestAutomaticFirstCoverWorkerHasFiniteFailure(t *testing.T) {
 				t.Fatalf("worker finish events = %v", fixture.finished)
 			}
 		})
+	}
+}
+
+type firstCoverAttemptFixture struct {
+	err         error
+	fallbacks   int
+	settlements int
+	exhausted   bool
+}
+
+func (fixture *firstCoverAttemptFixture) PrepareAutomaticAlbumFirstCover(context.Context, persistence.AutomaticAlbumFirstCoverArgs) error {
+	return fixture.err
+}
+
+func (fixture *firstCoverAttemptFixture) FallbackAutomaticAlbumFirstCover(ctx context.Context, _ persistence.AutomaticAlbumFirstCoverArgs) error {
+	fixture.fallbacks++
+	return ctx.Err()
+}
+
+func (fixture *firstCoverAttemptFixture) FinishAutomaticAlbumFirstCover(_ context.Context, _ persistence.AutomaticAlbumFirstCoverArgs, _ persistence.AutomaticAlbumJobExecution, exhausted bool, _ persistence.RiverInserter) error {
+	fixture.settlements++
+	fixture.exhausted = exhausted
+	return nil
+}
+
+func TestAutomaticFirstCoverFallbackRequiresFinalProviderFailure(t *testing.T) {
+	fixture := &firstCoverAttemptFixture{err: errors.Join(service.ErrAutomaticFirstCoverProviderUnresolved, context.DeadlineExceeded)}
+	worker := NewAutomaticAlbumFirstCoverWorker(fixture, fixture, nil)
+	job := &river.Job[persistence.AutomaticAlbumFirstCoverArgs]{JobRow: &rivertype.JobRow{Attempt: 1, MaxAttempts: 2}}
+	if err := worker.Work(t.Context(), job); !errors.Is(err, context.DeadlineExceeded) || fixture.fallbacks != 0 || fixture.settlements != 0 {
+		t.Fatalf("provider timeout spent fallback before final attempt: %+v, %v", fixture, err)
+	}
+	job.Attempt++
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := worker.Work(ctx, job); !errors.Is(err, context.Canceled) || fixture.fallbacks != 0 || fixture.settlements != 0 {
+		t.Fatalf("canceled delivery spent fallback: %+v, %v", fixture, err)
+	}
+	if err := worker.Work(t.Context(), job); err != nil || fixture.fallbacks != 1 || fixture.settlements != 1 || fixture.exhausted {
+		t.Fatalf("final provider timeout did not resolve with fresh fallback context: %+v, %v", fixture, err)
+	}
+	fixture.err = persistence.ErrAutomaticAlbumFirstCoverUnavailable
+	if err := worker.Work(t.Context(), job); err == nil || fixture.fallbacks != 1 || fixture.settlements != 2 || !fixture.exhausted {
+		t.Fatalf("manual or saved image failure was treated as provider timeout: %+v, %v", fixture, err)
 	}
 }

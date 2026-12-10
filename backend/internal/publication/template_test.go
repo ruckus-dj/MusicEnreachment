@@ -3,6 +3,7 @@ package publication
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -17,7 +18,7 @@ func TestTemplateFallbackAndQuotedPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"Type | edition"}; !reflect.DeepEqual(got, want) {
+	if want := []string{"Type - edition"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Render() = %#v, want %#v", got, want)
 	}
 }
@@ -49,14 +50,14 @@ func TestTemplateQuotedLiteralMayContainClosers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{`Deluxe "Edition" } | x`}; !reflect.DeepEqual(got, want) {
+	if want := []string{`Deluxe - Edition - } - x`}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("Render() = %#v, want %#v", got, want)
 	}
 }
 
 func TestTemplateQuotedLiteralEscapedBackslashes(t *testing.T) {
 	// An escaped backslash must not escape the closing quote or the closing
-	// brace. The literal is inspected directly because Render rejects backslashes.
+	// brace. Inspect the literal before rendering normalizes it.
 	template, err := ParseTemplate(`{ALBUM_TYPE | "Edition } \\"}`)
 	if err != nil {
 		t.Fatal(err)
@@ -123,20 +124,47 @@ func TestTemplateNumericFormattingAndValidation(t *testing.T) {
 	}
 }
 
-func TestTemplateRejectsMalformedAndUnsafePaths(t *testing.T) {
+func TestTemplateRejectsMalformedPaths(t *testing.T) {
 	for _, source := range []string{"", "/absolute", `a\\b`, "a/", "//x", "{TRACK_NAME", "TRACK_NAME}", `{"unterminated}`, "{TRACK_NAME | }"} {
 		if _, err := ParseTemplate(source); !errors.Is(err, ErrInvalidTemplate) {
 			t.Errorf("ParseTemplate(%q) error = %v", source, err)
 		}
 	}
-	for _, value := range []string{"../escape", "a/b", `a\\b`, "\x00", ".", ".."} {
-		template, err := ParseTemplate(`{TRACK_NAME}`)
-		if err != nil {
-			t.Fatal(err)
+}
+
+func TestTemplateSanitizesWithoutCreatingDirectories(t *testing.T) {
+	template, err := ParseTemplate(`Artist/{ALBUM_NAME}/{TRACK_NAME}.{EXT}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := template.Render(func(token string) TokenValue {
+		values := map[string]string{
+			"ALBUM_NAME": "Хипхопера: Орфей & Эвридика",
+			"TRACK_NAME": "Чёрное/белое",
+			"EXT":        "m4a",
 		}
-		_, err = template.Render(func(string) TokenValue { return TokenValue{Value: value, Present: true} })
-		if !errors.Is(err, ErrInvalidValue) {
-			t.Errorf("Render(%q) error = %v", value, err)
+		return TokenValue{Value: values[token], Present: true}
+	})
+	want := []string{"Artist", "Хипхопера - Орфей & Эвридика", "Чёрное - белое.m4a"}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Render() = %#v, %v; want %#v", got, err, want)
+	}
+	for _, tt := range []struct{ input, want string }{
+		{`../escape`, ".. - escape"},
+		{`a\\b`, "a - b"},
+		{"A\x00B", "A - B"},
+		{"LPT².m4a", "_LPT².m4a"},
+		{"con .m4a", "_con .m4a"},
+		{"Normal. ", "Normal"},
+	} {
+		if got := sanitizePublicationComponent(tt.input); got != tt.want {
+			t.Errorf("sanitizePublicationComponent(%q) = %q; want %q", tt.input, got, tt.want)
+		}
+	}
+	for _, input := range []string{"", ".", "..", "\x00", `<>:/\?*`} {
+		got := sanitizePublicationComponent(input)
+		if !strings.HasPrefix(got, "Untitled-") || got != sanitizePublicationComponent(input) {
+			t.Errorf("unsafe-only component %q produced %q", input, got)
 		}
 	}
 }

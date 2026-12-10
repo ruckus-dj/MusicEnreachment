@@ -114,10 +114,6 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 		}
 		tracks[track.ID] = track
 	}
-	if !release.Complete || len(tracks) == 0 {
-		return nil
-	}
-
 	byTrack := make(map[uuid.UUID][]publicationAutoAlbumLocalSource, len(tracks))
 	for _, source := range incumbent.Sources {
 		track, ok := tracks[source.ProviderTrackID]
@@ -144,17 +140,21 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 	for _, track := range release.Tracks {
 		candidates := byTrack[track.ID]
 		if len(candidates) == 0 {
-			// The frozen Local layout did not prove a complete album.
-			return nil
+			continue
 		}
 		positionID := candidates[0].ReleaseTrackID
 		works := make([]uuid.UUID, 0, len(candidates))
+		accepted := make([]PublicationAutoAlbumSource, 0, len(candidates))
 		seenWorks := make(map[uuid.UUID]bool, len(candidates))
 		for _, candidate := range candidates {
 			if candidate.ReleaseTrackID != positionID {
 				return fmt.Errorf("automatic Local album position is ambiguous: %w", ErrIncomingMatchConflict)
 			}
 			sources = append(sources, candidate)
+			accepted = append(accepted, PublicationAutoAlbumSource{
+				WorkID: candidate.WorkID, LocationID: candidate.SourceLocationID,
+				MediaVariantID: candidate.MediaVariantID, TrackSourceID: candidate.TrackSourceID,
+			})
 			if !seenWorks[candidate.WorkID] {
 				seenWorks[candidate.WorkID] = true
 				works = append(works, candidate.WorkID)
@@ -162,11 +162,11 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 		}
 		sort.Slice(works, func(i, j int) bool { return works[i].String() < works[j].String() })
 		scope = append(scope, PublicationAutoAlbumPosition{
-			PositionID: positionID, ProviderTrackID: track.ID, WorkIDs: works,
+			PositionID: positionID, ProviderTrackID: track.ID, WorkIDs: works, Sources: accepted,
 		})
 	}
-	if len(scope) != len(release.Tracks) || len(sources) == 0 {
-		return fmt.Errorf("automatic Local album scope is incomplete: %w", ErrIncomingMatchConflict)
+	if len(scope) == 0 {
+		return nil
 	}
 	sort.Slice(sources, func(i, j int) bool {
 		if sources[i].ReleaseTrackID != sources[j].ReleaseTrackID {
@@ -520,7 +520,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 		return fmt.Errorf("recheck automatic Local album catalog: %w", err)
 	}
 	if len(selected.Releases) != 1 || selected.Releases[0].ID != layout.ProviderReleaseID ||
-		selected.Digest != layout.CatalogDigest || !selected.Releases[0].Complete {
+		selected.Digest != layout.CatalogDigest {
 		return ErrPublicationAdmissionConflict
 	}
 	tracks := make(map[uuid.UUID]bool, len(selected.Releases[0].Tracks))
@@ -529,9 +529,6 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 			return ErrPublicationAdmissionConflict
 		}
 		tracks[track.ID] = true
-	}
-	if len(scope) != len(tracks) {
-		return ErrPublicationAdmissionConflict
 	}
 	for _, position := range scope {
 		if !tracks[position.ProviderTrackID] {

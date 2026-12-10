@@ -22,6 +22,27 @@ import (
 // usable answer yet. A definitive empty listing or missing front is not pending.
 var ErrProviderArtworkPending = errors.New("provider artwork has not finished downloading")
 
+var ErrProviderArtworkNoEdition = errors.New("release has no linked provider edition")
+
+// RetryReleaseFront requests only the exact provider download. It never
+// selects a cover or submits publication/republication work.
+func (service *ProviderArtwork) RetryReleaseFront(ctx context.Context, releaseID uuid.UUID) error {
+	scheduler, ok := service.editions.(interface {
+		RequestEditionFront(context.Context, string) error
+	})
+	if !ok {
+		return errors.New("provider front artwork scheduler is unavailable")
+	}
+	mbid, linked, err := service.store.ReadReleaseMusicBrainzReleaseID(ctx, releaseID)
+	if err != nil {
+		return err
+	}
+	if !linked {
+		return ErrProviderArtworkNoEdition
+	}
+	return scheduler.RequestEditionFront(ctx, mbid)
+}
+
 // errProviderArtworkInvalidOriginal marks a deterministic encoding failure of a
 // fully assembled original. Unlike a cancelled decode, it makes any older
 // resumable prefix untrustworthy.
@@ -81,6 +102,8 @@ const (
 type releaseArtworkRequester interface {
 	RequestEdition(context.Context, string) error
 }
+
+const cachedProviderFrontCandidateID = "provider-front"
 
 type providerArtworkFlight struct {
 	done chan struct{}
@@ -416,6 +439,16 @@ func (service *ProviderArtwork) SelectEditionDefaults(ctx context.Context, relea
 		if !linked || current != mbid {
 			continue
 		}
+		cover, err := service.store.ReadReleaseCover(ctx, releaseID)
+		if err != nil {
+			problems = append(problems, fmt.Errorf("read release %s default cover: %w", releaseID, err))
+			continue
+		}
+		if cover.Warning != nil && *cover.Warning == persistence.AutomaticFirstCoverProviderWarning {
+			// A later background download belongs in the gallery, not in the
+			// release's already chosen fallback without an explicit apply.
+			continue
+		}
 		if err := service.acquisition.ensureForEdition(ctx, releaseID, mbid); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -454,13 +487,23 @@ func (service *ProviderArtwork) ListImages(ctx context.Context, mbid string) ([]
 		return nil, err
 	}
 	result := make([]coverart.Image, 0, len(state.Images))
+	frontListed := false
 	for _, entry := range state.Images {
 		if entry.Cached {
+			frontListed = frontListed || state.FrontImageID != nil && entry.ID == *state.FrontImageID
 			result = append(result, coverart.Image{
 				ID: entry.ID, Front: entry.Front, Back: entry.Back, Types: entry.Types, Comment: entry.Comment,
 				ThumbnailURL: "/api/library/provider-artwork/releases/" + state.ReleaseMBID + "/images/" + entry.ID,
 			})
 		}
+	}
+	if state.FrontStatus == persistence.CoverArtArchiveFrontPresent && !frontListed {
+		// The exact front can be cached independently of a gallery listing,
+		// including a standalone Apple Music original.
+		result = append([]coverart.Image{{
+			ID: cachedProviderFrontCandidateID, Front: true, Types: []string{"Front"},
+			ThumbnailURL: "/api/library/provider-artwork/releases/" + state.ReleaseMBID + "/front",
+		}}, result...)
 	}
 	if len(result) == 0 && state.GalleryStatus != persistence.CoverArtArchiveGalleryComplete {
 		eligible, err := service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
@@ -486,6 +529,9 @@ func (service *ProviderArtwork) DownloadFront(ctx context.Context, mbid string, 
 }
 
 func (service *ProviderArtwork) DownloadImage(ctx context.Context, mbid, id string, destination io.Writer) (coverart.Result, error) {
+	if id == cachedProviderFrontCandidateID {
+		return service.DownloadFront(ctx, mbid, destination)
+	}
 	image, err := service.store.ReadCoverArtArchiveImage(ctx, mbid, id)
 	if err != nil {
 		if errors.Is(err, persistence.ErrCoverArtArchiveImageNotFound) {

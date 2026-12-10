@@ -256,7 +256,9 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 			}{
 				{`SET LOCAL session_replication_role=replica`, nil},
 				{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
-					VALUES (?,'matching_apply_v1','succeeded','applied','{}',now())`, []any{scope.Album.ApplyOperationID}},
+					VALUES (?,'matching_apply_v1','succeeded','applied',jsonb_build_object(
+						'evaluation_revision','fixture','group_id',?::text,'parent_run_id',?::text),now())`,
+					[]any{scope.Album.ApplyOperationID, groupID, runID}},
 				{`INSERT INTO incoming_group(id,revision) VALUES (?,'fixture')`, []any{groupID}},
 				{`INSERT INTO incoming_matching_generation(group_id,high_water,current_run_id,committed_current_artist_order)
 					VALUES (?,1,?,1)`, []any{groupID, runID}},
@@ -276,6 +278,9 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 					[]any{scope.Album.ApplyOperationID, fixture.riverJobID}},
 				{`INSERT INTO scan_pipeline_publication(parent_operation_id,operation_id) VALUES (?,?)`,
 					[]any{scope.Album.ApplyOperationID, fixture.operationID}},
+				{`INSERT INTO automatic_publication_outcome(apply_operation_id,output_epoch,release_id,position_id,state,publication_operation_id)
+					VALUES (?,?,?,?,'admitted',?)`, []any{scope.Album.ApplyOperationID, scope.Album.OutputEpoch,
+					scope.Album.ReleaseID, fixture.positionID, fixture.operationID}},
 				{`UPDATE incoming_grouping_state SET needs_refresh=false`, nil},
 				{`UPDATE track_publication_attempt SET current_first_scope=?::jsonb WHERE operation_id=?`, []any{string(encoded), fixture.operationID}},
 			}
@@ -346,13 +351,30 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 				t.Fatalf("exact manual terminal was not preserved: %t, %v", exact, err)
 			}
 		}
+		assertManualOutcome := func() {
+			t.Helper()
+			var blocked bool
+			if err := fixture.db.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM automatic_publication_outcome WHERE apply_operation_id=? AND output_epoch=? AND release_id=?
+					AND position_id=? AND state='blocked' AND reason=? AND publication_operation_id IS NULL
+			)`, scope.Album.ApplyOperationID, scope.Album.OutputEpoch, fixture.releaseID, manualID,
+				persistence.ScanPipelineAutomaticAlbumManualSourceRequired).Scan(fixture.ctx, &blocked); err != nil || !blocked {
+				t.Fatalf("manual sibling outcome was not preserved: %t, %v", blocked, err)
+			}
+		}
 		if manual {
 			settleManual(scope.Album.Delivery)
 			assertManualTerminal()
-		}
-		if revoked {
+			assertManualOutcome()
+			// A group mode change does not revoke sources already accepted in
+			// the receipt. Handback must still revalidate those exact sources.
 			if _, err := fixture.db.ExecContext(fixture.ctx, `INSERT INTO incoming_group_matching_authority(group_id,mode,revision)
 				VALUES (?,'manual',1)`, groupID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if revoked {
+			if err := persistence.NewSettingsRepository(fixture.db).Set(fixture.ctx, settings.PublicationAutoCompleteAlbumsKey, "false"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -403,6 +425,15 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 		if err != nil || old.State != "failed" || old.Stage != persistence.CurrentFirstPublicationReturnedStage {
 			t.Fatalf("returned publication reported wrong outcome: %+v, %v", old, err)
 		}
+		var superseded bool
+		if err := fixture.db.NewRaw(`SELECT state='superseded' AND publication_operation_id IS NULL
+			FROM automatic_publication_outcome WHERE apply_operation_id=? AND position_id=?`,
+			scope.Album.ApplyOperationID, fixture.positionID).Scan(fixture.ctx, &superseded); err != nil || !superseded {
+			t.Fatalf("returned position did not supersede its old admission: %t, %v", superseded, err)
+		}
+		if manual {
+			assertManualOutcome()
+		}
 		var jobs int
 		if err := fixture.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'apply_operation_id'=?`,
 			(persistence.PublicationAutoAlbumArgs{}).Kind(), scope.Album.ApplyOperationID.String()).Scan(fixture.ctx, &jobs); err != nil {
@@ -422,17 +453,25 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 		}
 		var delivery uuid.UUID
 		if err := fixture.db.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?
-			AND NOT jsonb_exists(scope->0,'prerequisites')
-			AND (NOT ? OR NOT jsonb_exists(scope->1,'prerequisites'))
-			AND scope->?->'prerequisites' @> '{"current_data":true,"done":true}'`,
-			scope.Album.ApplyOperationID, manual, len(scope.Album.Scope)-1).Scan(fixture.ctx, &delivery); err != nil || delivery == scope.Album.Delivery {
+			AND EXISTS (
+				SELECT 1 FROM jsonb_array_elements(scope) slot
+				WHERE slot->>'position_id'=? AND NOT jsonb_exists(slot,'prerequisites')
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM jsonb_array_elements(scope) slot
+				WHERE slot->>'position_id'<>? AND NOT (slot @> '{"prerequisites":{"current_data":true,"done":true}}')
+			)`,
+			scope.Album.ApplyOperationID, fixture.positionID.String(), fixture.positionID.String()).Scan(fixture.ctx, &delivery); err != nil || delivery == scope.Album.Delivery {
 			t.Fatalf("returned scoped demand = %s, %v", delivery, err)
 		}
 		if manual {
-			// The still-manual sibling is eligible for the normal guarded
-			// terminal classification again on the reconstructed delivery.
-			settleManual(delivery)
+			// The test uses synthetic accepted sources, so finish the
+			// returned slot as superseded and check the rebuilt scan summary.
+			if err := fixture.manager.SettleAutomaticAlbumPlanner(fixture.ctx, scope.Album.ApplyOperationID, delivery, false); err != nil {
+				t.Fatal(err)
+			}
 			assertManualTerminal()
+			assertManualOutcome()
 		}
 	})
 }
