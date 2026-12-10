@@ -28,9 +28,9 @@ import (
 // restart, and transfer only the missing original on resume.
 func TestProviderArtworkGalleryResumesVerifiedOriginalWithPostgreSQL(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	db := testpostgres.OpenMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	repository := persistence.NewLibraryRepository(db)
 	mbid := uuid.NewString()
 	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
@@ -149,9 +149,9 @@ func TestProviderArtworkGalleryResumesVerifiedOriginalWithPostgreSQL(t *testing.
 // from the canonical redirect without fetching archive.org again.
 func TestProviderArtworkRestoredFrontReusesGalleryOriginalWithPostgreSQL(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	db := testpostgres.OpenMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	repository := persistence.NewLibraryRepository(db)
 	mbid := uuid.NewString()
 	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)

@@ -214,8 +214,9 @@ jobs:
           CC: gcc
           CXX: g++
           EP_SUPERVISOR: ${{ steps.windows-postgres-diagnostics.outputs.supervisor }}
-        # Windows needs more time to clone the same PostgreSQL fixtures.
-        run: go test -tags=integration -count=1 -p 8 -parallel 8 -timeout=${{ runner.os == 'Windows' && '20m' || '10m' }} ./...
+        # Windows uses ordinary COPY for PostgreSQL fixture clones. The
+        # persistence package can take over 20 minutes on a slow runner.
+        run: go test -tags=integration -count=1 -p 8 -parallel 8 -timeout=${{ runner.os == 'Windows' && '30m' || '10m' }} ./...
       - name: Upload Windows PostgreSQL diagnostics
         if: always() && runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_postgres_diagnostics
         uses: actions/upload-artifact@v7

@@ -25,9 +25,9 @@ import (
 // verified prefix, and a restarted service must continue the exact original.
 func TestProviderArtworkResumesInterruptedFrontWithPostgreSQL(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	db := testpostgres.OpenMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	repository := persistence.NewLibraryRepository(db)
 	mbid := uuid.NewString()
 	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
@@ -70,9 +70,9 @@ func TestProviderArtworkResumesInterruptedFrontWithPostgreSQL(t *testing.T) {
 
 func TestProviderArtworkResumesInterruptedGalleryWithPostgreSQL(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	db := testpostgres.OpenMigrated(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	repository := persistence.NewLibraryRepository(db)
 	mbid := uuid.NewString()
 	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
@@ -114,9 +114,9 @@ func TestProviderArtworkResumesInterruptedGalleryWithPostgreSQL(t *testing.T) {
 
 func TestProviderArtworkGalleryResumesInterruptedFrontAndNextFrontReusesIt(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	db := testpostgres.OpenMigrated(t)
 	repository := persistence.NewLibraryRepository(db)
 	mbid := uuid.NewString()
 	seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)
