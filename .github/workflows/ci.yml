@@ -189,7 +189,7 @@ jobs:
           echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
       - name: Install macOS Intel libvips
         if: runner.os == 'macOS' && runner.arch == 'X64'
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: |
           # MacPorts publishes Intel Sequoia archives; newer Homebrew images
           # fall back to building the libvips dependency chain from source.
@@ -198,7 +198,9 @@ jobs:
             https://distfiles.macports.org/MacPorts/MacPorts-2.12.7-15-Sequoia.pkg
           printf '%s  %s\n' 87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63 "$pkg" | shasum -a 256 -c -
           sudo installer -pkg "$pkg" -target /
-          sudo /opt/local/bin/port -N -b install vips pkgconfig
+          # Prefer archives but allow building an individual port if its
+          # archive has not reached the mirrors yet.
+          sudo /opt/local/bin/port -N install vips pkgconfig
           export PKG_CONFIG_PATH=
           export PKG_CONFIG_LIBDIR=/opt/local/lib/pkgconfig:/opt/local/share/pkgconfig
           /opt/local/bin/pkg-config --modversion vips
