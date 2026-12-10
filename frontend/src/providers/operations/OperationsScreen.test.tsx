@@ -400,7 +400,7 @@ it.each([
     { timeout: 3500 },
   );
   expect(busyRoute === "pipeline" ? pipelineReads : currentReads).toBe(3);
-  expect(busyRoute === "pipeline" ? currentReads : pipelineReads).toBe(1);
+  expect(busyRoute === "pipeline" ? currentReads : pipelineReads).toBe(2);
 });
 
 it("cancels a pending admission retry on unmount", async () => {
@@ -454,7 +454,7 @@ it.each([
   expect(reads).toBe(expectedReads);
 });
 
-it("batches operation and pipeline wakes separately, and reconciles both on reconnect", async () => {
+it("batches bursts into a refresh of both views, and reconciles both on reconnect", async () => {
   const streams: EventTarget[] = [];
   vi.stubGlobal(
     "EventSource",
@@ -470,6 +470,7 @@ it("batches operation and pipeline wakes separately, and reconciles both on reco
   const visiblePages: URL[] = [];
   let pipelineReads = 0;
   let pipelineUnavailable = false;
+  let coverRecovered = false;
   let providerState = "waiting_limit";
   let target = "Initial source";
   server.use(
@@ -522,6 +523,7 @@ it("batches operation and pipeline wakes separately, and reconciles both on reco
                 name: "publication",
                 pending: 0,
                 errors: 1,
+                ...(coverRecovered ? { current_errors: 0 } : {}),
                 manual: 2,
                 artwork_failures: [
                   {
@@ -646,11 +648,11 @@ it("batches operation and pipeline wakes separately, and reconciles both on reco
   });
   expect(await pipeline.findByText("Waiting for response")).toBeInTheDocument();
   expect(pipelineReads).toBe(3);
-  expect(visiblePages).toHaveLength(2);
+  await waitFor(() => expect(visiblePages).toHaveLength(3));
 
   const query = screen.getByRole("searchbox", { name: "Search operations" });
   fireEvent.change(query, { target: { value: "source" } });
-  await waitFor(() => expect(visiblePages).toHaveLength(3));
+  await waitFor(() => expect(visiblePages).toHaveLength(4));
   target = "Changed source";
   act(() => {
     for (let i = 0; i < 10; i += 1) {
@@ -658,8 +660,8 @@ it("batches operation and pipeline wakes separately, and reconciles both on reco
     }
   });
   expect(await screen.findByText("Changed source")).toBeInTheDocument();
-  expect(visiblePages).toHaveLength(4);
-  expect(pipelineReads).toBe(3);
+  expect(visiblePages).toHaveLength(5);
+  await waitFor(() => expect(pipelineReads).toBe(4));
 
   pipelineUnavailable = true;
   act(() => stream.dispatchEvent(new Event("pipeline-changed")));
@@ -667,8 +669,8 @@ it("batches operation and pipeline wakes separately, and reconciles both on reco
     await pipeline.findByText("Could not load pipeline state."),
   ).toBeInTheDocument();
   expect(pipeline.queryByText("Waiting for response")).not.toBeInTheDocument();
-  expect(pipelineReads).toBe(4);
-  expect(visiblePages).toHaveLength(4);
+  expect(pipelineReads).toBe(5);
+  await waitFor(() => expect(visiblePages).toHaveLength(6));
 
   act(() => stream.dispatchEvent(new Event("error")));
   target = "Reconnected source";
@@ -676,14 +678,28 @@ it("batches operation and pipeline wakes separately, and reconciles both on reco
   act(() => stream.dispatchEvent(new Event("open")));
   expect(await screen.findByText("Reconnected source")).toBeInTheDocument();
   expect(await pipeline.findByText("Waiting for response")).toBeInTheDocument();
-  expect(pipelineReads).toBe(5);
-  expect(visiblePages).toHaveLength(5);
+  expect(pipelineReads).toBe(6);
+  expect(visiblePages).toHaveLength(7);
   expect(
-    visiblePages.slice(2).map((page) => page.searchParams.get("q")),
-  ).toEqual(["source", "source", "source"]);
+    visiblePages.slice(3).map((page) => page.searchParams.get("q")),
+  ).toEqual(["source", "source", "source", "source"]);
   expect(query).toHaveValue("source");
   expect(client.getQueryData(historicalPage)).toBe(cachedPage);
   expect(streams).toHaveLength(1);
+  coverRecovered = true;
+  act(() =>
+    stream.dispatchEvent(
+      new MessageEvent("data-changed", {
+        data: JSON.stringify({ scope: "library-release" }),
+      }),
+    ),
+  );
+  await waitFor(() => {
+    expect(
+      pipeline.queryByRole("link", { name: "Open release 25713319…" }),
+    ).not.toBeInTheDocument();
+    expect(visiblePages).toHaveLength(8);
+  });
   view.unmount();
 });
 
@@ -732,6 +748,7 @@ it("shows loading then current operations with target links, diagnostics and fai
           },
         ],
         total: 2,
+        issue_count: 2,
       });
     }),
     http.post("/api/operations/failed-id/retry", () => {
@@ -758,6 +775,7 @@ it("shows loading then current operations with target links, diagnostics and fai
   renderScreen();
   expect(screen.getByRole("status")).toHaveTextContent("Loading");
   const target = await screen.findByRole("link", { name: "Music library" });
+  expect(screen.getByText(/Unresolved issues: 2/)).toBeInTheDocument();
   const row = screen.getByRole("row", { name: /Music library/ });
   expect(target).toHaveAttribute("href", "#/sources/root-1");
   expect(within(row).getByText("Source scan")).toBeInTheDocument();
@@ -774,6 +792,7 @@ it("shows loading then current operations with target links, diagnostics and fai
   expect(await within(dialog).findByRole("alert")).toHaveTextContent(
     "The operation changed; retry again.",
   );
+  expect(screen.getByText(/Unresolved issues: 2/)).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
   fireEvent.click(within(row).getByRole("button", { name: "Retry" }));
@@ -784,6 +803,8 @@ it("shows loading then current operations with target links, diagnostics and fai
     screen.queryByRole("link", { name: "Music library" }),
   ).not.toBeInTheDocument();
   expect(screen.getByText("Archive")).toBeInTheDocument();
+  expect(screen.getByText(/Unresolved issues: 1/)).toBeInTheDocument();
+  expect(screen.getByText(/Retry accepted/)).toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Retry" }),
   ).not.toBeInTheDocument();

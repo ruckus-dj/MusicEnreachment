@@ -49,6 +49,7 @@ type CurrentOperationsOutput struct {
 type CurrentOperationsBody struct {
 	Operations []OperationResponse `json:"operations"`
 	Total      int                 `json:"total"`
+	IssueCount int                 `json:"issue_count" doc:"Total unresolved issues across all pages, independent of filters."`
 }
 
 type OperationsPipelineInput struct{}
@@ -84,16 +85,19 @@ type OperationsPipelineSubprocesses struct {
 }
 
 type OperationsPipelineStage struct {
-	Name                     string                             `json:"name"`
-	Pending                  int                                `json:"pending"`
-	Errors                   int                                `json:"errors"`
-	Manual                   int                                `json:"manual"`
-	ArtworkFailures          []OperationsPipelineArtworkFailure `json:"artwork_failures,omitempty" maxItems:"10"`
-	ArtworkFailuresTruncated bool                               `json:"artwork_failures_truncated,omitempty"`
-	LyricsFailures           []OperationsPipelineLyricsFailure  `json:"lyrics_failures,omitempty" maxItems:"10"`
-	LyricsFailuresTruncated  bool                               `json:"lyrics_failures_truncated,omitempty"`
-	ManualFailures           []OperationsPipelineManualFailure  `json:"manual_failures,omitempty" maxItems:"10"`
-	ManualFailuresTruncated  bool                               `json:"manual_failures_truncated,omitempty"`
+	Name                            string                             `json:"name"`
+	Pending                         int                                `json:"pending"`
+	Errors                          int                                `json:"errors"`
+	CurrentErrors                   *int                               `json:"current_errors,omitempty" doc:"Current unresolved errors attributed to this stage. Omitted where only historical counts are available."`
+	Manual                          int                                `json:"manual"`
+	ArtworkFailures                 []OperationsPipelineArtworkFailure `json:"artwork_failures,omitempty" maxItems:"10"`
+	ArtworkFailuresTruncated        bool                               `json:"artwork_failures_truncated,omitempty"`
+	CurrentArtworkFailures          []OperationsPipelineArtworkFailure `json:"current_artwork_failures,omitempty" maxItems:"10"`
+	CurrentArtworkFailuresTruncated bool                               `json:"current_artwork_failures_truncated,omitempty"`
+	LyricsFailures                  []OperationsPipelineLyricsFailure  `json:"lyrics_failures,omitempty" maxItems:"10"`
+	LyricsFailuresTruncated         bool                               `json:"lyrics_failures_truncated,omitempty"`
+	ManualFailures                  []OperationsPipelineManualFailure  `json:"manual_failures,omitempty" maxItems:"10"`
+	ManualFailuresTruncated         bool                               `json:"manual_failures_truncated,omitempty"`
 }
 
 type OperationsPipelineArtworkFailure struct {
@@ -145,6 +149,7 @@ type OperationResponse struct {
 	BytesCompleted         int64                                             `json:"bytes_completed"`
 	BytesTotal             *int64                                            `json:"bytes_total,omitempty"`
 	SafeError              *string                                           `json:"safe_error,omitempty"`
+	ProviderFailure        *string                                           `json:"provider_failure,omitempty" doc:"Safe reason of an attributed provider failure, shown under the matching issue rather than as another issue."`
 	CreatedAt              time.Time                                         `json:"created_at"`
 	StartedAt              *time.Time                                        `json:"started_at,omitempty"`
 	FinishedAt             *time.Time                                        `json:"finished_at,omitempty"`
@@ -246,7 +251,7 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 		if operations == nil {
 			return nil, huma.Error503ServiceUnavailable("operation service is unavailable")
 		}
-		snapshots, total, err := operations.ListCurrentSnapshots(ctx, service.CurrentOperationsQuery{
+		snapshots, total, issueCount, err := operations.ListCurrentSnapshots(ctx, service.CurrentOperationsQuery{
 			Status: input.Status, Kind: input.Kind, Query: input.Query,
 			Sort: input.Sort, Direction: input.Direction, Locale: input.Locale,
 			Offset: input.Offset,
@@ -260,7 +265,7 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 		}
 		return &CurrentOperationsOutput{
 			CacheControl: "no-store",
-			Body:         CurrentOperationsBody{Operations: result, Total: total},
+			Body:         CurrentOperationsBody{Operations: result, Total: total, IssueCount: issueCount},
 		}, nil
 	})
 
@@ -298,6 +303,12 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 						Reason: string(failure.Reason), ReleaseID: failure.ReleaseID,
 					})
 				}
+				currentFailures := make([]OperationsPipelineArtworkFailure, 0, len(stage.CurrentArtworkFailures))
+				for _, failure := range stage.CurrentArtworkFailures {
+					currentFailures = append(currentFailures, OperationsPipelineArtworkFailure{
+						Reason: string(failure.Reason), ReleaseID: failure.ReleaseID,
+					})
+				}
 				lyricsFailures := make([]OperationsPipelineLyricsFailure, 0, len(stage.LyricsFailures))
 				for _, failure := range stage.LyricsFailures {
 					lyricsFailures = append(lyricsFailures, OperationsPipelineLyricsFailure{
@@ -311,8 +322,9 @@ func registerOperations(api huma.API, operations *service.Operations, pipeline *
 					})
 				}
 				stages = append(stages, OperationsPipelineStage{
-					Name: stage.Name, Pending: stage.Pending, Errors: stage.Errors, Manual: stage.Manual,
+					Name: stage.Name, Pending: stage.Pending, Errors: stage.Errors, CurrentErrors: stage.CurrentErrors, Manual: stage.Manual,
 					ArtworkFailures: failures, ArtworkFailuresTruncated: stage.ArtworkFailuresTruncated,
+					CurrentArtworkFailures: currentFailures, CurrentArtworkFailuresTruncated: stage.CurrentArtworkFailuresTruncated,
 					LyricsFailures: lyricsFailures, LyricsFailuresTruncated: stage.LyricsFailuresTruncated,
 					ManualFailures: manualFailures, ManualFailuresTruncated: stage.ManualFailuresTruncated,
 				})
@@ -428,6 +440,7 @@ func operationResponse(snapshot service.OperationSnapshot) OperationResponse {
 		StartedAt: snapshot.StartedAt, FinishedAt: snapshot.FinishedAt, UpdatedAt: snapshot.UpdatedAt,
 
 		ReconciliationDependency: snapshot.ReconciliationDependency,
+		ProviderFailure:          snapshot.ProviderFailure,
 	}
 }
 

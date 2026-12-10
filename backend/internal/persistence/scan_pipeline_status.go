@@ -158,32 +158,15 @@ const scanPipelineRequestAckJoin = `LEFT JOIN LATERAL (
 	ORDER BY a.generation LIMIT 1
 ) ack ON true`
 
-func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID, attempt int) (scanPipelineSuccessorStatus, error) {
-	// JIT compilation dominates this query's execution time for ordinary scans.
-	// Keep the setting local to this transaction so pooled connections retain their defaults.
-	if _, err := tx.NewRaw("SET LOCAL jit = off").Exec(ctx); err != nil {
-		return scanPipelineSuccessorStatus{}, fmt.Errorf("disable jit for scan pipeline successors: %w", err)
-	}
-	// Use the first disposition that covers the generation, not the current
-	// requested generation: future requests must not become descendants of an
-	// already observed/settled request. Followups are explicitly recorded by
-	// failure/stale-result handlers in their own transactions.
-	// Each failed matching operation counts once, except a provider failure
-	// covered by the parent's terminal failure or by durable proof that the
-	// parent used the exact required recording despite the failed request.
-	// Current artist commits stamp the exact dependency. For retained legacy
-	// results, artist handoff repair phases copy the manifest, so the phase
-	// immediately before sealing is authoritative; fallback receipts bind
-	// the wait revision itself.
-	const query = `WITH RECURSIVE
-		scan AS (
-			SELECT * FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=?
-		),
-		requests(group_id,generation) AS (
-			SELECT link.group_id,link.generation FROM scan
+// Use the first disposition covering a request's generation. New requests are
+// not descendants unless an explicit followup links them. The end markers bound
+// lineage only; callers decide separately how to read the operations' state.
+const scanPipelineSuccessorLineageSQL = `
+		requests(scan_operation_id,scan_attempt,group_id,generation) AS (
+			SELECT link.scan_operation_id,link.scan_attempt,link.group_id,link.generation FROM scan
 			JOIN scan_pipeline_match_request link USING(scan_operation_id,scan_attempt) WHERE NOT link.manual
 		UNION
-		SELECT followup.group_id,followup.generation FROM requests request
+		SELECT request.scan_operation_id,request.scan_attempt,followup.group_id,followup.generation FROM requests request
 		` + scanPipelineRequestAckJoin + `
 			JOIN scan_pipeline_match_admission a ON a.group_id=request.group_id
 				AND a.generation>=request.generation AND (ack.generation IS NULL OR a.generation<=ack.generation)
@@ -195,7 +178,7 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 		` + scanPipelineRequestAckJoin + `
 		),
 		matching_runs AS (
-			SELECT DISTINCT a.run_id FROM dispositions d JOIN scan_pipeline_match_admission a
+			SELECT DISTINCT d.scan_operation_id,d.scan_attempt,a.run_id FROM dispositions d JOIN scan_pipeline_match_admission a
 			ON a.group_id=d.group_id AND a.generation>=d.generation
 			AND (d.acknowledged_generation IS NULL OR a.generation<=d.acknowledged_generation)
 			WHERE a.run_id IS NOT NULL
@@ -214,11 +197,24 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			LEFT JOIN scan_pipeline_operation_end ending ON ending.operation_id=dependency.parent_run_id
 			WHERE ending.operation_id IS NULL OR child.created_at<=ending.settled_at
 		),
-		work(id) AS (
-			SELECT run_id FROM matching_runs
+		work(scan_operation_id,scan_attempt,id) AS (
+			SELECT scan_operation_id,scan_attempt,run_id FROM matching_runs
 			UNION
-			SELECT edge.child FROM work JOIN edges edge ON edge.parent=work.id
-		),
+			SELECT work.scan_operation_id,work.scan_attempt,edge.child FROM work JOIN edges edge ON edge.parent=work.id
+		)`
+
+func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID, attempt int) (scanPipelineSuccessorStatus, error) {
+	// JIT compilation dominates this query's execution time for ordinary scans.
+	// Keep the setting local to this transaction so pooled connections retain their defaults.
+	if _, err := tx.NewRaw("SET LOCAL jit = off").Exec(ctx); err != nil {
+		return scanPipelineSuccessorStatus{}, fmt.Errorf("disable jit for scan pipeline successors: %w", err)
+	}
+	// Count a failed matching operation once, except for provider failures
+	// accounted for by a parent failure or an exact recording-use receipt.
+	const query = `WITH RECURSIVE
+		scan AS (
+			SELECT * FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=?
+		),` + scanPipelineSuccessorLineageSQL + `,
 		ops AS (
 			SELECT op.id,op.kind,COALESCE(ending.stage,op.stage) AS stage,
 				CASE WHEN ending.operation_id IS NULL THEN op.state ELSE 'failed' END AS state,

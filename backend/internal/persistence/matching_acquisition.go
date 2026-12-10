@@ -450,6 +450,7 @@ func (repository *SetupManagerRepository) GetMatchingAcquisition(ctx context.Con
 		(SELECT dependency.request_id FROM matching_provider_dependency dependency
 			WHERE dependency.parent_run_id=acquisition.run_id AND dependency.terminal_outcome='failed'
 				AND `+matchingNonRecordingWaveDependency+`
+				AND `+matchingUnreplacedProviderDependency+`
 			ORDER BY dependency.settled_at,dependency.request_id LIMIT 1),
 		acquisition.intent_digest, run.plan_digest, run.immutable_plan, acquisition.intent_version
 		FROM matching_acquisition acquisition

@@ -26,6 +26,10 @@ const stageLabels: Record<string, LocalizedText> = {
   ...sourceCleanupOperationCopy.stages,
   ...sourceScanOperationStages,
   failed: { en: "Failed", ru: "Ошибка" },
+  automatic_album_cover_unavailable: {
+    en: "Cover preparation failed",
+    ru: "Не удалось подготовить обложку",
+  },
   succeeded: { en: "Completed", ru: "Завершена" },
   resolve: { en: "Preparing download", ru: "Подготовка загрузки" },
   download: { en: "Downloading files", ru: "Загрузка файлов" },
@@ -350,6 +354,12 @@ export function presentOperationRow(
     : operationDisplayLabel(displayState, locale);
   const stage = operationDisplayDetail(row, displayState, locale);
   const failed = row.state === "failed";
+  const failureText =
+    row.kind === "prepare_publication_cover"
+      ? locale === "ru"
+        ? "Откройте релиз и проверьте обложку. При необходимости обновите её и запустите публикацию вручную."
+        : "Open the release and check its cover. If needed, update it and publish manually."
+      : [row.safeError, row.providerFailure].filter(Boolean).join(" ");
   return {
     id: row.id,
     target: operationTargetLabel(row, locale),
@@ -391,7 +401,7 @@ export function presentOperationRow(
         ? measuredProgressLabel(row, locale)
         : undefined,
     created: formatOperationTimestamp(row.createdAt, locale),
-    error: failed && !dependency ? row.safeError : undefined,
+    error: failed && !dependency ? failureText || undefined : undefined,
     actions: failed
       ? row.actions?.map((action) => {
           if (action.kind === "reviewRemoval") {

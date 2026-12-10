@@ -13,23 +13,31 @@ import (
 )
 
 func matchingCanonicalArtistCatalogManifest(ctx context.Context, tx bun.Tx, runID uuid.UUID) ([32]byte, map[string]struct{}, error) {
-	var phases []MatchingAcquisitionPhase
-	if err := tx.NewRaw(`SELECT revision, phase, input, output, response_provenance FROM matching_acquisition_phase WHERE run_id=? AND revision BETWEEN 1 AND 4 ORDER BY revision`, runID).Scan(ctx, &phases); err != nil {
+	var ledger []MatchingAcquisitionPhase
+	if err := tx.NewRaw(`SELECT revision, phase, input, output, response_provenance
+		FROM matching_acquisition_phase WHERE run_id=? AND revision BETWEEN 1 AND (
+			SELECT min(revision) FROM matching_acquisition_phase WHERE run_id=? AND phase=?
+		) ORDER BY revision`, runID, runID, MatchingAcquisitionReleaseHydration).Scan(ctx, &ledger); err != nil {
 		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: read canonical catalog: %w", err)
 	}
-	if len(phases) != 4 || phases[0].Phase != "artist_card_lookup" || phases[1].Phase != "artist_catalog_page" ||
-		phases[2].Phase != "artist_release_headers" || phases[3].Phase != MatchingAcquisitionReleaseHydration {
+	if len(ledger) < 4 || ledger[0].Phase != "artist_card_lookup" || ledger[1].Phase != "artist_catalog_page" ||
+		ledger[len(ledger)-1].Phase != MatchingAcquisitionReleaseHydration {
 		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog sequence is invalid")
 	}
-	receipts := make([]*MatchingArtistResponse, 3)
-	provenances := make([]matchingAcquisitionResponseProvenance, 3)
-	for i := range phases {
-		if phases[i].Revision != int64(i+1) {
+	for i, entry := range ledger {
+		if entry.Revision != int64(i+1) {
 			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog revision is invalid")
 		}
-		if i == 3 {
-			break
+		if i >= 2 && i < len(ledger)-1 && entry.Phase != "artist_release_headers" {
+			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical header sequence is invalid")
 		}
+	}
+	// Explicit retry appends header revisions. The last header wave supplies
+	// the active proof, while the digest continues to bind the full ledger.
+	phases := []MatchingAcquisitionPhase{ledger[0], ledger[1], ledger[len(ledger)-2], ledger[len(ledger)-1]}
+	receipts := make([]*MatchingArtistResponse, 3)
+	provenances := make([]matchingAcquisitionResponseProvenance, 3)
+	for i := range receipts {
 		var provenance []matchingAcquisitionResponseProvenance
 		if json.Unmarshal(phases[i].ResponseProvenance, &provenance) != nil || len(provenance) != 1 {
 			return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical catalog provenance is invalid")
@@ -119,7 +127,7 @@ func matchingCanonicalArtistCatalogManifest(ctx context.Context, tx bun.Tx, runI
 	if !foundArtist {
 		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: canonical artist dependency is missing")
 	}
-	encoded, err := json.Marshal(phases)
+	encoded, err := json.Marshal(ledger)
 	if err != nil {
 		return [32]byte{}, nil, fmt.Errorf("seal matching acquisition: encode canonical catalog: %w", err)
 	}

@@ -80,6 +80,67 @@ func TestOperationsPipelineReusesOnlyCompletedRunStatus(t *testing.T) {
 	}
 }
 
+type livePipelineRunFixture struct {
+	*pipelineRunFixture
+	current []persistence.ScanPipelineCurrentErrors
+	reads   int
+}
+
+func (fixture *livePipelineRunFixture) ReadScanPipelineCurrentErrors(
+	_ context.Context,
+	_ []persistence.PipelineScanRunRef,
+) ([]persistence.ScanPipelineCurrentErrors, error) {
+	fixture.reads++
+	return fixture.current, nil
+}
+
+func TestOperationsPipelineRefreshesCurrentErrorsWithoutRewritingHistory(t *testing.T) {
+	scanID, release := uuid.New(), uuid.New()
+	finished := time.Now()
+	detail := persistence.ScanPipelineArtworkFailure{
+		Reason: persistence.ScanPipelineAutomaticAlbumCoverUnavailable, ReleaseID: release,
+	}
+	one, zero := 1, 0
+	runs := &livePipelineRunFixture{
+		pipelineRunFixture: &pipelineRunFixture{
+			refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}, {ScanID: scanID, Attempt: 2}},
+			statuses: map[uuid.UUID]persistence.ScanPipelineStatus{
+				scanID: {
+					FinishedAt: &finished, Publication: persistence.ScanPipelineStageStatus{TerminalErrors: 1},
+					ArtworkFailures: []persistence.ScanPipelineArtworkFailure{detail},
+				},
+			},
+			readCount: make(map[uuid.UUID]int),
+		},
+		current: []persistence.ScanPipelineCurrentErrors{
+			{ScanID: scanID, Attempt: 2, Publication: &one, ArtworkFailures: []persistence.ScanPipelineArtworkFailure{detail}},
+		},
+	}
+	pipeline := NewOperationsPipeline(&pipelineQueueFixture{}, runs, pipelineLimitFixture{}, nil)
+	before, err := pipeline.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	archived := before.Runs[0].Stages[4]
+	active := before.Runs[1].Stages[4]
+	if archived.CurrentErrors != nil || active.CurrentErrors == nil || *active.CurrentErrors != 1 ||
+		!reflect.DeepEqual(active.CurrentArtworkFailures, []persistence.ScanPipelineArtworkFailure{detail}) {
+		t.Fatalf("live errors were not keyed by attempt: archived=%+v active=%+v", archived, active)
+	}
+	runs.current = []persistence.ScanPipelineCurrentErrors{{ScanID: scanID, Attempt: 2, Publication: &zero}}
+	after, err := pipeline.Read(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	active = after.Runs[1].Stages[4]
+	if runs.reads != 2 || runs.readCount[scanID] != 2 || active.CurrentErrors == nil || *active.CurrentErrors != 0 ||
+		len(active.CurrentArtworkFailures) != 0 || active.Errors != 1 ||
+		!reflect.DeepEqual(active.ArtworkFailures, []persistence.ScanPipelineArtworkFailure{detail}) ||
+		!after.Runs[1].FinishedAt.Equal(finished) {
+		t.Fatalf("retry did not refresh only the overlay: live reads=%d historical reads=%v stage=%+v", runs.reads, runs.readCount, active)
+	}
+}
+
 type pipelineLimitFixture struct {
 	limits []PipelineQueueLimit
 }

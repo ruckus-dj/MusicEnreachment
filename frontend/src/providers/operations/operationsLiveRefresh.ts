@@ -63,13 +63,17 @@ export function useOperationsLiveRefresh(
   useEffect(() => {
     const operations = batchRefresh(() => refreshOperations());
     const pipeline = batchRefresh(() => refreshPipeline());
+    // Both views depend on live operation delivery and publication evidence.
+    // A cover or dependency can recover without changing the original row.
+    function wake() {
+      operations.wake();
+      pipeline.wake();
+    }
     const unsubscribe = subscribeToOperationsDashboard({
-      connected() {
-        operations.wake();
-        pipeline.wake();
-      },
-      operationsChanged: operations.wake,
-      pipelineChanged: pipeline.wake,
+      connected: wake,
+      operationsChanged: wake,
+      pipelineChanged: wake,
+      releaseChanged: wake,
     });
     return () => {
       unsubscribe();

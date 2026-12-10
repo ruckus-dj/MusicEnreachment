@@ -32,11 +32,13 @@ export interface OperationsScreenCopy extends OperationsListCopy {
   kindRemoval: string;
   kindMatching: string;
   paginationRange: string;
+  issueCount: string;
   retry: string;
   retrying: string;
   dismiss: string;
   dismissing: string;
   dismissed: string;
+  retried: string;
   abandon: string;
   abandoning: string;
   abandoned: string;
@@ -96,11 +98,13 @@ export const operationsScreenCopy = {
     kindRemoval: "Removal",
     kindMatching: "Matching",
     paginationRange: "{from}–{to} of {total}",
+    issueCount: "Unresolved issues: {count}.",
     retry: "Retry",
     retrying: "Retrying…",
     dismiss: "Dismiss",
     dismissing: "Dismissing…",
     dismissed: "Operation dismissed.",
+    retried: "Retry accepted. Check the queue for its status.",
     abandon: "Abandon…",
     abandoning: "Loading…",
     abandoned: "Unfinished republications abandoned.",
@@ -158,11 +162,13 @@ export const operationsScreenCopy = {
     kindRemoval: "Удаление",
     kindMatching: "Сопоставление",
     paginationRange: "{from}–{to} из {total}",
+    issueCount: "Нерешённых ошибок: {count}.",
     retry: "Повторить",
     retrying: "Повтор…",
     dismiss: "Скрыть",
     dismissing: "Скрытие…",
     dismissed: "Операция скрыта.",
+    retried: "Повтор принят. Его статус можно посмотреть в очереди.",
     abandon: "Прервать…",
     abandoning: "Загрузка…",
     abandoned: "Незавершённые перепубликации прерваны.",

@@ -224,6 +224,8 @@ export interface OperationResponse {
   id: string;
   kind: string;
   matching_recheck_member?: boolean;
+  /** Safe reason of an attributed provider failure, shown under the matching issue rather than as another issue. */
+  provider_failure?: string;
   /** Related work for a publication reconciliation parked behind a retained attempt. Only populated by the current list; not a retry authorization. */
   reconciliation_dependency?: PublicationReconciliationDependency;
   /**
@@ -247,6 +249,8 @@ export interface OperationResponse {
 export interface CurrentOperationsBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
+  /** Total unresolved issues across all pages, independent of filters. */
+  issue_count: number;
   /** @nullable */
   operations: OperationResponse[] | null;
   total: number;
@@ -2314,6 +2318,14 @@ export interface OperationsPipelineStage {
      */
   artwork_failures?: OperationsPipelineArtworkFailure[] | null;
   artwork_failures_truncated?: boolean;
+  /**
+     * @maxItems 10
+     * @nullable
+     */
+  current_artwork_failures?: OperationsPipelineArtworkFailure[] | null;
+  current_artwork_failures_truncated?: boolean;
+  /** Current unresolved errors attributed to this stage. Omitted where only historical counts are available. */
+  current_errors?: number;
   errors: number;
   /**
      * @maxItems 10

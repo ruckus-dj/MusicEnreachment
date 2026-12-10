@@ -32,6 +32,7 @@ import (
 
 type currentArtistAcquisitionScenario struct {
 	wireOnly, notFit, emptyCatalog, independentAnalysis, recoveredRecording, supersededApply bool
+	headerRetry                                                                              string
 }
 
 func TestMatchingCanonicalArtistAcquisitionDispatchesCurrentCalculationPostgreSQL(t *testing.T) {
@@ -40,6 +41,14 @@ func TestMatchingCanonicalArtistAcquisitionDispatchesCurrentCalculationPostgreSQ
 
 func TestMatchingCurrentArtistIgnoresHistoricalRecordingWaveFailurePostgreSQL(t *testing.T) {
 	runCurrentArtistAcquisition(t, currentArtistAcquisitionScenario{recoveredRecording: true})
+}
+
+func TestMatchingReleaseHeaderExplicitRetryPostgreSQL(t *testing.T) {
+	for _, outcome := range []string{"cached", "retried_child", "fetched", "exhausted"} {
+		t.Run(outcome, func(t *testing.T) {
+			runCurrentArtistAcquisition(t, currentArtistAcquisitionScenario{headerRetry: outcome})
+		})
+	}
 }
 
 func TestMatchingCanonicalArtistCardNotFitReviewPostgreSQL(t *testing.T) {
@@ -628,13 +637,125 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	if err := json.Unmarshal(acquisitionSnapshot.Output, &wave); err != nil || len(wave.Lookups) != 11 {
 		t.Fatalf("header wave=%s err=%v; want 11 missing headers", acquisitionSnapshot.Output, err)
 	}
-	for _, lookup := range wave.Lookups {
+	for index, lookup := range wave.Lookups {
+		if options.headerRetry != "" && index == len(wave.Lookups)-1 {
+			continue
+		}
 		runProviderDelivery(lookup.RequestID)
 		receipt, err := repository.GetMatchingArtistResponse(ctx, parentID, lookup.RequestID)
 		if err != nil || receipt == nil || receipt.Role != "canonical_header" || len(receipt.Payload) != 0 || receipt.Projection != nil || receipt.Canonical == nil || len(receipt.Canonical.Entities) != 1 || receipt.Canonical.Entities[0].MBID != lookup.ReleaseID {
 			t.Fatalf("header receipt for %s=%+v err=%v; want compact canonical receipt", lookup.ReleaseID, receipt, err)
 		}
 		runMatchingDelivery(nextWake())
+	}
+	if options.headerRetry != "" {
+		last := wave.Lookups[len(wave.Lookups)-1]
+		failHeader := func(id uuid.UUID) {
+			t.Helper()
+			op, err := repository.GetOperation(ctx, id)
+			if err != nil || op.RiverJobID == nil {
+				t.Fatalf("read header operation %s: %v", id, err)
+			}
+			epoch, claimed, err := repository.ClaimProviderOperationDelivery(ctx, id, op.Attempt, *op.RiverJobID)
+			if err != nil || !claimed {
+				t.Fatalf("claim header operation %s: claimed=%t err=%v", id, claimed, err)
+			}
+			if err := operations.FailForProviderDelivery(ctx, op, epoch, persistence.MusicBrainzUnavailableStage, "Provider is unavailable."); err != nil {
+				t.Fatal(err)
+			}
+		}
+		failHeader(last.RequestID)
+		failedJobID := nextWake()
+		runMatchingDelivery(failedJobID)
+		failed, err := repository.GetOperation(ctx, parentID)
+		if err != nil || failed.State != "failed" || failed.SafeError == nil {
+			t.Fatalf("original parent did not fail: %+v, %v", failed, err)
+		}
+		if _, err := database.NewRaw(`UPDATE river_job SET state='completed', finalized_at=now() WHERE id=?`, failedJobID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if options.headerRetry == "cached" {
+			independent, err := fetch.StartProviderOperation(ctx, "release_lookup", last.ReleaseID, 0, 0, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runProviderDelivery(independent.ID)
+		}
+		if options.headerRetry == "retried_child" {
+			// A user may retry the original provider operation independently.
+			// Its success refills the cache but cannot alter the failed dependency.
+			child, err := operations.Retry(ctx, last.RequestID)
+			if err != nil || child.ID != last.RequestID || child.State != "queued" {
+				t.Fatalf("provider retry was not accepted: %+v, %v", child, err)
+			}
+			runProviderDelivery(child.ID)
+			sticky, _, err := repository.GetMatchingAcquisition(ctx, parentID)
+			if err != nil || sticky.FailedProviderRequestID == nil || *sticky.FailedProviderRequestID != last.RequestID {
+				t.Fatalf("independent retry did not retain the old dependency as failed: %+v, %v", sticky, err)
+			}
+		}
+		retried, err := operations.Retry(ctx, parentID)
+		if err != nil || retried.ID != parentID || retried.State != "queued" || retried.Attempt != failed.Attempt+1 || retried.SafeError != nil {
+			t.Fatalf("matching retry was not accepted: %+v, %v", retried, err)
+		}
+		retryWave, exists, err := repository.GetMatchingAcquisition(ctx, parentID)
+		if err != nil || !exists || retryWave.FailedProviderRequestID != nil || retryWave.Revision != acquisitionSnapshot.Revision+1 {
+			t.Fatalf("retry wave retains an active failure: %+v, %v", retryWave, err)
+		}
+		replacement := wave
+		replacement.Lookups = nil
+		if err := json.Unmarshal(retryWave.Output, &replacement); err != nil || len(replacement.Lookups) != len(wave.Lookups) {
+			t.Fatalf("invalid retry wave: %s (%v)", retryWave.Output, err)
+		}
+		for i, prior := range wave.Lookups[:len(wave.Lookups)-1] {
+			if replacement.Lookups[i] != prior {
+				t.Fatalf("retry changed successful lookup: prior=%+v replacement=%+v", prior, replacement.Lookups[i])
+			}
+		}
+		retryLookup := replacement.Lookups[len(replacement.Lookups)-1]
+		if retryLookup.ReleaseID != last.ReleaseID || retryLookup.RequestID == last.RequestID || retryLookup.RequestID == uuid.Nil {
+			t.Fatalf("retry did not replace just the failed exact lookup: prior=%+v replacement=%+v", last, retryLookup)
+		}
+		runMatchingDelivery(*retried.RiverJobID)
+		assertParentWaiting("waiting_provider")
+		startRequests := providerRequests.Load()
+		switch options.headerRetry {
+		case "exhausted":
+			failHeader(retryLookup.RequestID)
+		case "cached", "retried_child":
+			runProviderDelivery(retryLookup.RequestID, "provider_cache_reused")
+			if got := providerRequests.Load() - startRequests; got != 0 {
+				t.Fatalf("cached retry issued %d HTTP requests", got)
+			}
+		case "fetched":
+			runProviderDelivery(retryLookup.RequestID)
+			if got := providerRequests.Load() - startRequests; got != 1 {
+				t.Fatalf("uncached retry issued %d HTTP requests; want exactly one", got)
+			}
+		}
+		runMatchingDelivery(nextWake())
+		var oldFailure bool
+		if err := database.NewRaw(`SELECT terminal_outcome='failed' AND parent_failure_at=? FROM matching_provider_dependency
+			WHERE parent_run_id=? AND request_id=?`, failed.FinishedAt, parentID, last.RequestID).Scan(ctx, &oldFailure); err != nil || !oldFailure {
+			t.Fatalf("original failure evidence changed: preserved=%t err=%v", oldFailure, err)
+		}
+		if options.headerRetry == "exhausted" {
+			latest, _, err := repository.GetMatchingAcquisition(ctx, parentID)
+			if err != nil || latest.FailedProviderRequestID == nil || *latest.FailedProviderRequestID != retryLookup.RequestID {
+				t.Fatalf("exhausted retry did not select the replacement failure: %+v, %v", latest, err)
+			}
+			var active int
+			if err := database.NewRaw(`SELECT count(*) FROM matching_provider_dependency dep JOIN operation op ON op.id=dep.parent_run_id
+				WHERE op.id=? AND op.state='failed' AND dep.parent_failure_at=op.finished_at
+				AND dep.terminal_outcome='failed'`, parentID).Scan(ctx, &active); err != nil || active != 1 {
+				t.Fatalf("exhausted retry did not retain one active attributed failure: count=%d err=%v", active, err)
+			}
+			return
+		}
+		phases, err := repository.GetMatchingAcquisitionCatalogPhases(ctx, parentID)
+		if err != nil || len(phases) != 3 || phases[2].Revision != retryWave.Revision {
+			t.Fatalf("catalog proof does not use repaired header wave: %+v, %v", phases, err)
+		}
 	}
 	var browseChildren int
 	if err := database.NewRaw(`SELECT count(*) FROM operation WHERE kind='provider_artist_release_browse' AND id IN (SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=?)`, parentID).Scan(ctx, &browseChildren); err != nil || browseChildren != 1 {

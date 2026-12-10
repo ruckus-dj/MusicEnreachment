@@ -10,6 +10,7 @@ type DashboardSubscriber = {
   connected: () => void;
   operationsChanged: () => void;
   pipelineChanged: () => void;
+  releaseChanged?: () => void;
 };
 
 /**
@@ -105,6 +106,10 @@ function dataChanged(event: Event) {
   const change: DataChange =
     parsed.id === "" ? { scope: parsed.scope } : parsed;
   for (const subscriber of dataChangeSubscribers) subscriber.changed(change);
+  if (change.scope === "library-release" || change.scope === "all") {
+    for (const subscriber of dashboardSubscribers)
+      subscriber.releaseChanged?.();
+  }
 }
 
 function startEvents() {

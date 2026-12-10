@@ -88,18 +88,18 @@ func (repository *SetupManagerRepository) GetMatchingAcquisitionCatalogPhases(ct
 	if latest.Revision != currentRevision || latest.Phase != currentPhase {
 		return nil, fmt.Errorf("read matching acquisition catalog phases: current phase differs from phase ledger")
 	}
-	canonical := false
+	var latestHeaders *MatchingAcquisitionPhase
 	for _, phase := range all {
 		if phase.Phase == "artist_release_headers" {
 			var marker struct {
 				Mode string `json:"canonical_mode"`
 			}
 			if json.Unmarshal(phase.Output, &marker) == nil && marker.Mode == "canonical_artist_v1" {
-				canonical = true
+				latestHeaders = &phase
 			}
 		}
 	}
-	if !canonical {
+	if latestHeaders == nil {
 		return nil, fmt.Errorf("read matching acquisition catalog phases: unsupported noncanonical catalog")
 	}
 	if currentPhase != MatchingAcquisitionReleaseHydration && currentPhase != MatchingAcquisitionArtistRecordingHydration && currentPhase != "evaluation_sealed" {
@@ -108,7 +108,7 @@ func (repository *SetupManagerRepository) GetMatchingAcquisitionCatalogPhases(ct
 	if _, _, err := matchingCanonicalArtistCatalogManifest(ctx, tx, runID); err != nil {
 		return nil, fmt.Errorf("read matching acquisition catalog phases: %w", err)
 	}
-	phases := append([]MatchingAcquisitionPhase(nil), all[1:4]...)
+	phases := []MatchingAcquisitionPhase{all[1], all[2], *latestHeaders}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("read matching acquisition catalog phases: commit snapshot: %w", err)
 	}

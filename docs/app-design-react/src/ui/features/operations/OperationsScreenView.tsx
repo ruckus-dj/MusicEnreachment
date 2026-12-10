@@ -75,6 +75,7 @@ interface OperationsReadPage {
 
 export interface OperationsScreenModel {
   locale: Locale;
+  issueCount?: number;
   rows: OperationsScreenRow[];
   read?: OperationsReadStatus;
   /** Feedback for the latest completed action. */
@@ -135,6 +136,7 @@ export function OperationsScreenView({
   }, [hash, search]);
   const {
     locale,
+    issueCount,
     rows,
     read,
     notice,
@@ -249,7 +251,14 @@ export function OperationsScreenView({
   return (
     <>
       <OperationsList
-        copy={copy}
+        copy={
+          issueCount === undefined
+            ? copy
+            : {
+                ...copy,
+                description: `${copy.description} ${copy.issueCount.replace("{count}", new Intl.NumberFormat(locale).format(issueCount))}`,
+              }
+        }
         locale={locale}
         rows={listRows}
         rowActionsPageKey={JSON.stringify([hash, search])}

@@ -68,6 +68,7 @@ type OperationSnapshot struct {
 	MatchingRecheckMember bool
 	RetryScheduledAt      *time.Time
 	DisplayState          string
+	ProviderFailure       *string
 	BytesCompleted        int64
 	BytesTotal            *int64
 	SafeError             *string
@@ -105,7 +106,7 @@ type OperationTargetRef struct {
 // currentOperationsRepository is the narrow read slice used by the
 // current-operations listing. It is asserted so other repositories stay valid.
 type currentOperationsRepository interface {
-	ListCurrentOperations(context.Context, persistence.CurrentOperationsFilter) ([]persistence.CurrentOperationRow, int, error)
+	ListCurrentOperationsWithIssueCount(context.Context, persistence.CurrentOperationsFilter) ([]persistence.CurrentOperationRow, int, int, error)
 }
 
 // toolDiscoveryRepository is the narrow read slice used by managed-tool
@@ -334,18 +335,18 @@ type CurrentOperationsQuery struct {
 // ListCurrentSnapshots lists operations filtered by attention state, kind, and
 // free-text query. The repository that owns the operation read model implements
 // the current-operations listing; a repository without it is unavailable.
-func (s *Operations) ListCurrentSnapshots(ctx context.Context, query CurrentOperationsQuery) ([]OperationSnapshot, int, error) {
+func (s *Operations) ListCurrentSnapshots(ctx context.Context, query CurrentOperationsQuery) ([]OperationSnapshot, int, int, error) {
 	repository, ok := s.repository.(currentOperationsRepository)
 	if !ok {
-		return nil, 0, fmt.Errorf("current operations repository is unavailable")
+		return nil, 0, 0, fmt.Errorf("current operations repository is unavailable")
 	}
-	rows, total, err := repository.ListCurrentOperations(ctx, persistence.CurrentOperationsFilter{
+	rows, total, issueCount, err := repository.ListCurrentOperationsWithIssueCount(ctx, persistence.CurrentOperationsFilter{
 		Status: query.Status, Kind: query.Kind, Query: query.Query,
 		Sort: query.Sort, Direction: query.Direction, Locale: query.Locale,
 		Offset: query.Offset,
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	snapshots := make([]OperationSnapshot, 0, len(rows))
 	for index := range rows {
@@ -355,6 +356,7 @@ func (s *Operations) ListCurrentSnapshots(ctx context.Context, query CurrentOper
 		snapshot.MatchingRecheckMember = rows[index].MatchingRecheckMember
 		snapshot.RetryScheduledAt = rows[index].RetryScheduledAt
 		snapshot.DisplayState = rows[index].DisplayState
+		snapshot.ProviderFailure = rows[index].ProviderFailure
 		if dependency := rows[index].ReconciliationDependency; dependency != nil {
 			snapshot.ReconciliationDependency = &PublicationReconciliationDependency{
 				Kind: dependency.Kind, OperationID: dependency.OperationID, State: dependency.State, DisplayState: dependency.DisplayState,
@@ -363,7 +365,7 @@ func (s *Operations) ListCurrentSnapshots(ctx context.Context, query CurrentOper
 		}
 		snapshots = append(snapshots, snapshot)
 	}
-	return snapshots, total, nil
+	return snapshots, total, issueCount, nil
 }
 
 func operationTargetRef(ref *persistence.OperationTargetRef) *OperationTargetRef {

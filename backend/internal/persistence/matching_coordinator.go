@@ -162,9 +162,9 @@ func targetGroupIDs(targets []MatchingTarget) []uuid.UUID {
 	return ids
 }
 
-// RetryMatchingEvaluationOperationAndEnqueue advances only the run's delivery
-// epoch. It deliberately preserves captured target generations: a retry of a
-// superseded run is rejected instead of making it current again.
+// RetryMatchingEvaluationOperationAndEnqueue preserves captured target
+// generations: a retry of a superseded run is rejected instead of making it
+// current again. Failed release headers get new request-owned receipts.
 func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnqueue(
 	ctx context.Context,
 	id uuid.UUID,
@@ -301,6 +301,9 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 			return fmt.Errorf("retry matching evaluation: original delivery registration is missing or changed")
 		}
 		if err := preserveScanPipelineOperationEnd(ctx, tx, locked); err != nil {
+			return err
+		}
+		if err := repository.retryMatchingArtistHeaders(ctx, tx, client, id); err != nil {
 			return err
 		}
 		job, err := retrier.JobRetryTx(ctx, tx.Tx, jobID)

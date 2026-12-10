@@ -47,6 +47,7 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 				JOIN operation child ON child.id=dependency.request_id
 				WHERE dependency.parent_run_id=run.id
 					AND dependency.terminal_outcome='failed'
+					AND `+matchingUnreplacedProviderDependency+`
 					AND child.state='failed' AND child.stage=?
 					AND child.provider_source_id=run.provider_source_id
 					AND child.provider_configuration_identity=run.provider_configuration_identity
@@ -58,6 +59,7 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 				JOIN operation child ON child.id=dependency.request_id
 				WHERE dependency.parent_run_id=run.id
 					AND dependency.terminal_outcome='failed'
+					AND `+matchingUnreplacedProviderDependency+`
 					AND (child.stage IS DISTINCT FROM ? OR child.state IS DISTINCT FROM 'failed')
 			)`, groupID, MatchingAcquisitionArtistRecordingHydration,
 		MusicBrainzUnavailableStage, MusicBrainzUnavailableStage).Scan(ctx, &runID)

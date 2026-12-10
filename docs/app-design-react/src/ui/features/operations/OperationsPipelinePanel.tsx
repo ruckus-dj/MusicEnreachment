@@ -217,12 +217,15 @@ function StageRow({
       </span>
       <span
         className={
-          errors > 0
+          errors > 0 && !stage.historicalErrors
             ? "[font-variant-numeric:tabular-nums] text-[var(--error)]"
             : "[font-variant-numeric:tabular-nums] text-[var(--muted)]"
         }
       >
         {copy.stageErrors(errors)}
+        {errors > 0 &&
+          stage.historicalErrors &&
+          (locale === "ru" ? " при завершении" : " at completion")}
       </span>
       <span aria-hidden="true" className="text-[var(--muted)]">
         ·

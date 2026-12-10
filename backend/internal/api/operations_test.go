@@ -120,8 +120,14 @@ type currentOperationsAPIRepository struct {
 	rows []persistence.CurrentOperationRow
 }
 
-func (repository *currentOperationsAPIRepository) ListCurrentOperations(context.Context, persistence.CurrentOperationsFilter) ([]persistence.CurrentOperationRow, int, error) {
-	return repository.rows, len(repository.rows), nil
+func (repository *currentOperationsAPIRepository) ListCurrentOperationsWithIssueCount(context.Context, persistence.CurrentOperationsFilter) ([]persistence.CurrentOperationRow, int, int, error) {
+	var failed int
+	for _, row := range repository.rows {
+		if row.DisplayState == "failed" {
+			failed++
+		}
+	}
+	return repository.rows, len(repository.rows), failed, nil
 }
 
 func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testing.T) {

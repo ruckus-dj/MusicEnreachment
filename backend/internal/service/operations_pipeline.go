@@ -46,6 +46,12 @@ type PipelineRunRepository interface {
 	ReadScanPipelineStatusReadOnly(context.Context, uuid.UUID, int) (persistence.ScanPipelineStatus, error)
 }
 
+// PipelineCurrentErrorsRepository overlays live errors without using the
+// completed run cache. A historical-only reader need not implement it.
+type PipelineCurrentErrorsRepository interface {
+	ReadScanPipelineCurrentErrors(context.Context, []persistence.PipelineScanRunRef) ([]persistence.ScanPipelineCurrentErrors, error)
+}
+
 // PipelineRunning is one job holding a pool slot.
 type PipelineRunning struct {
 	Kind          string
@@ -70,16 +76,19 @@ type PipelineSubprocesses struct {
 
 // PipelineStage reports one automatic stage of a scan attempt.
 type PipelineStage struct {
-	Name                     string
-	Pending                  int
-	Errors                   int
-	Manual                   int
-	ArtworkFailures          []persistence.ScanPipelineArtworkFailure
-	ArtworkFailuresTruncated bool
-	LyricsFailures           []persistence.ScanPipelineLyricsFailure
-	LyricsFailuresTruncated  bool
-	ManualFailures           []persistence.ScanPipelinePublicationManualFailure
-	ManualFailuresTruncated  bool
+	Name                            string
+	Pending                         int
+	Errors                          int
+	CurrentErrors                   *int
+	Manual                          int
+	ArtworkFailures                 []persistence.ScanPipelineArtworkFailure
+	ArtworkFailuresTruncated        bool
+	CurrentArtworkFailures          []persistence.ScanPipelineArtworkFailure
+	CurrentArtworkFailuresTruncated bool
+	LyricsFailures                  []persistence.ScanPipelineLyricsFailure
+	LyricsFailuresTruncated         bool
+	ManualFailures                  []persistence.ScanPipelinePublicationManualFailure
+	ManualFailuresTruncated         bool
 }
 
 // PipelineRun is one recent scan attempt. FinishedAt is set only after the
@@ -188,6 +197,16 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 	if err != nil {
 		return OperationsPipelineSnapshot{}, err
 	}
+	currentByRun := make(map[pipelineRunKey]persistence.ScanPipelineCurrentErrors, len(refs))
+	if currentReader, ok := pipeline.runs.(PipelineCurrentErrorsRepository); ok && len(refs) != 0 {
+		current, err := currentReader.ReadScanPipelineCurrentErrors(ctx, refs)
+		if err != nil {
+			return OperationsPipelineSnapshot{}, err
+		}
+		for _, row := range current {
+			currentByRun[pipelineRunKey{scanID: row.ScanID, attempt: row.Attempt}] = row
+		}
+	}
 	runs := make([]PipelineRun, 0, len(refs))
 	for _, ref := range refs {
 		status, err := pipeline.readRunStatus(ctx, ref.ScanID, ref.Attempt)
@@ -201,7 +220,8 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 		}
 		runs = append(runs, PipelineRun{
 			ScanID: ref.ScanID, Attempt: ref.Attempt, Target: ref.Target,
-			FinishedAt: status.FinishedAt, Stages: pipelineRunStages(status),
+			FinishedAt: status.FinishedAt,
+			Stages:     pipelineRunStages(status, currentByRun[pipelineRunKey{scanID: ref.ScanID, attempt: ref.Attempt}]),
 		})
 	}
 	return OperationsPipelineSnapshot{
@@ -239,7 +259,7 @@ func (pipeline *OperationsPipeline) readRunStatus(ctx context.Context, scanID uu
 	return status, nil
 }
 
-func pipelineRunStages(status persistence.ScanPipelineStatus) []PipelineStage {
+func pipelineRunStages(status persistence.ScanPipelineStatus, current persistence.ScanPipelineCurrentErrors) []PipelineStage {
 	scanPending, scanErrors := 0, 0
 	if status.ScanFinishedAt == nil {
 		scanPending = 1
@@ -252,15 +272,19 @@ func pipelineRunStages(status persistence.ScanPipelineStatus) []PipelineStage {
 		groupingPending = 1
 	}
 	return []PipelineStage{
-		{Name: "scan", Pending: scanPending, Errors: scanErrors},
-		{Name: "analysis", Pending: status.Pending, Errors: status.Failed},
-		{Name: "grouping", Pending: groupingPending},
-		{Name: "matching", Pending: status.Matching.Pending, Errors: status.Matching.TerminalErrors, Manual: status.Matching.ManualRequired},
+		{Name: "scan", Pending: scanPending, Errors: scanErrors, CurrentErrors: current.Scan},
+		{Name: "analysis", Pending: status.Pending, Errors: status.Failed, CurrentErrors: current.Analysis},
+		{Name: "grouping", Pending: groupingPending, CurrentErrors: current.Grouping},
+		{
+			Name: "matching", Pending: status.Matching.Pending, Errors: status.Matching.TerminalErrors,
+			CurrentErrors: current.Matching, Manual: status.Matching.ManualRequired,
+		},
 		{
 			Name: "publication", Pending: status.Publication.Pending, Errors: status.Publication.TerminalErrors,
-			Manual: status.Publication.ManualRequired, ArtworkFailures: status.ArtworkFailures,
-			ArtworkFailuresTruncated: status.ArtworkFailuresTruncated,
-			LyricsFailures:           status.LyricsFailures, LyricsFailuresTruncated: status.LyricsFailuresTruncated,
+			CurrentErrors: current.Publication, Manual: status.Publication.ManualRequired,
+			ArtworkFailures: status.ArtworkFailures, ArtworkFailuresTruncated: status.ArtworkFailuresTruncated,
+			CurrentArtworkFailures: current.ArtworkFailures, CurrentArtworkFailuresTruncated: current.ArtworkFailuresTruncated,
+			LyricsFailures: status.LyricsFailures, LyricsFailuresTruncated: status.LyricsFailuresTruncated,
 			ManualFailures: status.ManualFailures, ManualFailuresTruncated: status.ManualFailuresTruncated,
 		},
 	}

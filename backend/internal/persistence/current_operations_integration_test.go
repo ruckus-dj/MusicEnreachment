@@ -64,23 +64,29 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 		return wantOrder[left].String() > wantOrder[right].String()
 	})
 
-	firstPage, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{})
+	firstPage, total, issueCount, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{})
 	if err != nil {
 		t.Fatalf("list default attention page: %v", err)
 	}
 	if total != seededOperations || len(firstPage) != currentOperationsPageSize {
 		t.Fatalf("default attention total/page = %d/%d; want %d/%d", total, len(firstPage), seededOperations, currentOperationsPageSize)
 	}
+	if issueCount != (seededOperations+1)/2 {
+		t.Fatalf("issue count = %d; want all failed operations, not just failures on the page", issueCount)
+	}
 	if got := operationRowIDs(firstPage); !reflect.DeepEqual(got, wantOrder[:currentOperationsPageSize]) {
 		t.Fatalf("first page order = %v; want %v", got, wantOrder[:currentOperationsPageSize])
 	}
 
-	secondPage, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{Offset: currentOperationsPageSize})
+	secondPage, total, secondIssueCount, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{Offset: currentOperationsPageSize})
 	if err != nil {
 		t.Fatalf("list second attention page: %v", err)
 	}
 	if total != seededOperations || len(secondPage) != seededOperations-currentOperationsPageSize {
 		t.Fatalf("second page total/page = %d/%d; want %d/%d", total, len(secondPage), seededOperations, seededOperations-currentOperationsPageSize)
+	}
+	if secondIssueCount != issueCount {
+		t.Fatalf("second page issue count = %d, want %d", secondIssueCount, issueCount)
 	}
 	if got := operationRowIDs(secondPage); !reflect.DeepEqual(got, wantOrder[currentOperationsPageSize:]) {
 		t.Fatalf("second page order = %v; want %v", got, wantOrder[currentOperationsPageSize:])
@@ -137,12 +143,19 @@ func TestListCurrentOperationsStablePagesSortingAndTargetSearchPostgreSQL(t *tes
 		t.Fatalf("insert searchable scan operation: %v", err)
 	}
 
-	found, foundTotal, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{Query: "needle source root"})
+	found, foundTotal, searchIssueCount, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{Query: "needle source root"})
 	if err != nil {
 		t.Fatalf("search current operations: %v", err)
 	}
 	if foundTotal != 1 || len(found) != 1 || found[0].ID != searchID {
 		t.Fatalf("search result = %d/%v; want 1/%s", foundTotal, operationRowIDs(found), searchID)
+	}
+	if searchIssueCount != issueCount+1 {
+		t.Fatalf("filtered issue count = %d, want unfiltered count %d", searchIssueCount, issueCount+1)
+	}
+	failed, failedTotal, failedIssueCount, err := repository.ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{Status: "failed"})
+	if err != nil || len(failed) != failedTotal || failedTotal != searchIssueCount || failedIssueCount != failedTotal {
+		t.Fatalf("failed rows = %d, total = %d, issue count = %d, err = %v; want %d issues", len(failed), failedTotal, failedIssueCount, err, searchIssueCount)
 	}
 	if found[0].TargetLabel != "Needle Source Root" {
 		t.Fatalf("search target label = %q; want %q", found[0].TargetLabel, "Needle Source Root")

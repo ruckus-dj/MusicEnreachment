@@ -114,6 +114,12 @@ function reconcilePage(
   const previous = operations.find((operation) => operation.id === id);
   if (!previous) return current;
   const nextDisplayState = next ? retryDisplayState(next) : undefined;
+  const issueCount =
+    typeof current.data.issue_count === "number" &&
+    (previous.display_state ?? previous.state) === "failed" &&
+    nextDisplayState !== "failed"
+      ? Math.max(0, current.data.issue_count - 1)
+      : current.data.issue_count;
   const staysInResult =
     next?.id === id &&
     nextDisplayState !== undefined &&
@@ -127,6 +133,7 @@ function reconcilePage(
       ...current,
       data: {
         ...current.data,
+        issue_count: issueCount,
         operations: operations.map((operation) =>
           operation.id === id
             ? {
@@ -146,6 +153,7 @@ function reconcilePage(
     ...current,
     data: {
       ...current.data,
+      issue_count: issueCount,
       operations: operations.filter((operation) => operation.id !== id),
       // The row may still count, but only the server can place it on a page.
       total: staysInResult
@@ -312,6 +320,7 @@ function operationRow(
     },
     createdAt: operation.created_at,
     safeError: operation.safe_error || undefined,
+    providerFailure: operation.provider_failure || undefined,
     actions: actions.length > 0 ? actions : undefined,
   };
 }
@@ -329,6 +338,7 @@ export function useOperationsModel({
         key: string;
         operations: OperationResponse[];
         total: number;
+        issue_count?: number;
       }
     | undefined
   >(undefined);
@@ -410,16 +420,25 @@ export function useOperationsModel({
           stages: (run.stages ?? []).map((stage) => ({
             name: stage.name,
             pending: stage.pending,
-            errors: stage.errors,
+            errors: stage.current_errors ?? stage.errors,
+            historicalErrors:
+              stage.current_errors == null && Boolean(run.finished_at),
             manual: stage.manual,
-            artworkFailures: stage.artwork_failures?.map((failure) => ({
+            artworkFailures: (stage.current_errors == null
+              ? stage.artwork_failures
+              : stage.current_artwork_failures
+            )?.map((failure) => ({
               reason: failure.reason,
               releaseId: failure.release_id,
             })),
-            artworkFailuresTruncated: stage.artwork_failures_truncated,
-            lyricsFailureReleaseIds: stage.lyrics_failures?.map(
-              (failure) => failure.release_id,
-            ),
+            artworkFailuresTruncated:
+              stage.current_errors == null
+                ? stage.artwork_failures_truncated
+                : stage.current_artwork_failures_truncated,
+            lyricsFailureReleaseIds:
+              stage.current_errors == null
+                ? stage.lyrics_failures?.map((failure) => failure.release_id)
+                : undefined,
             lyricsFailuresTruncated: stage.lyrics_failures_truncated,
             manualFailures: stage.manual_failures?.map((failure) => ({
               reason: failure.reason,
@@ -443,6 +462,7 @@ export function useOperationsModel({
       key: paramsKey,
       operations: currentData.operations ?? [],
       total: currentData.total,
+      issue_count: currentData.issue_count,
     };
   }, [currentData, paramsKey]);
 
@@ -486,6 +506,7 @@ export function useOperationsModel({
           key: pageKey,
           operations: updated.data.operations ?? [],
           total: updated.data.total,
+          issue_count: updated.data.issue_count,
         };
       }
     }
@@ -509,6 +530,7 @@ export function useOperationsModel({
           return;
         }
         await reconcileCachedPages(id, response.data);
+        if (response.data.state !== "failed") setNotice({ kind: "retried" });
       } else {
         const response = await dismissOperation(id);
         if (response.status !== 204) {
@@ -519,7 +541,10 @@ export function useOperationsModel({
         setNotice({ kind: "dismissed" });
         removed?.();
       }
-      await queryClient.invalidateQueries({ queryKey: operationsListQueryKey });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: operationsListQueryKey }),
+        queryClient.invalidateQueries({ queryKey: pipelineQuery.queryKey }),
+      ]);
     } catch {
       setActionError({ rowId: id, action });
     } finally {
@@ -631,6 +656,7 @@ export function useOperationsModel({
 
   return {
     locale,
+    issueCount: body?.issue_count,
     pipeline,
     rows,
     read,

@@ -70,6 +70,7 @@ export interface OperationsScreenRow {
   progress?: { completed: number; total?: number | null };
   /** Safe, user-facing detail from the host, never raw diagnostics. */
   safeError?: string;
+  providerFailure?: string;
   actions?: OperationsRowAction[];
 }
 
@@ -87,7 +88,7 @@ export type OperationsActionFailure = OperationsPendingAction &
   OperationsFailure;
 
 export type OperationsNotice =
-  | { kind: "dismissed" | "abandoned" }
+  | { kind: "dismissed" | "abandoned" | "retried" }
   | { kind: "detail"; text: string };
 
 import type { MatchingRecheckAbandonPosition } from "./MatchingRecheckAbandonDialog";

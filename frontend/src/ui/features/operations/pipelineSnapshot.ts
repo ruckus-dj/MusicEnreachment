@@ -43,6 +43,7 @@ export interface OperationsPipelineStage {
   name: string;
   pending: number;
   errors: number;
+  historicalErrors?: boolean;
   manual: number;
   artworkFailures?: readonly OperationsPipelineArtworkFailure[];
   artworkFailuresTruncated?: boolean;

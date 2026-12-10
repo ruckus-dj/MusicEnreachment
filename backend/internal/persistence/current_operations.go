@@ -12,6 +12,7 @@ import (
 )
 
 const currentOperationsPageSize = 50
+const currentArtworkIssueKind = "prepare_publication_cover"
 
 type CurrentOperationsFilter struct {
 	Status    string
@@ -50,6 +51,7 @@ type CurrentOperationRow struct {
 	MatchingRecheckMember bool                `bun:"matching_recheck_member"`
 	RetryScheduledAt      *time.Time          `bun:"retry_scheduled_at"`
 	DisplayState          string              `bun:"display_state"`
+	ProviderFailure       *string             `bun:"provider_failure"`
 
 	ReconciliationDependency *PublicationReconciliationDependency `bun:"-"`
 }
@@ -71,13 +73,26 @@ type currentOperationTargetRow struct {
 func (repo *SetupManagerRepository) ListCurrentOperations(
 	ctx context.Context, filter CurrentOperationsFilter,
 ) ([]CurrentOperationRow, int, error) {
+	rows, total, _, err := repo.listCurrentOperations(ctx, filter, false)
+	return rows, total, err
+}
+
+func (repo *SetupManagerRepository) ListCurrentOperationsWithIssueCount(
+	ctx context.Context, filter CurrentOperationsFilter,
+) ([]CurrentOperationRow, int, int, error) {
+	return repo.listCurrentOperations(ctx, filter, true)
+}
+
+func (repo *SetupManagerRepository) listCurrentOperations(
+	ctx context.Context, filter CurrentOperationsFilter, countIssues bool,
+) ([]CurrentOperationRow, int, int, error) {
 	displayStates, kinds, err := currentOperationsScope(filter)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	order, err := currentOperationsOrderFor(filter)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, 0, err
 	}
 	query := strings.TrimSpace(filter.Query)
 	needsTargets := query != "" || order.field == "target"
@@ -85,34 +100,28 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 	projectBeforePage := filterByExecution || order.field == "state"
 	offset := int64(filter.Offset)
 	rows := make([]currentOperationTargetRow, 0, currentOperationsPageSize)
-	var total int64
+	var total, issueCount int64
 	err = repo.db.RunInTx(ctx, &sql.TxOptions{
 		Isolation: sql.LevelRepeatableRead,
 		ReadOnly:  true,
 	}, func(ctx context.Context, tx bun.Tx) error {
-		filtered := func(withTargets, withExecution bool) *bun.SelectQuery {
+		current := func(includeArtwork bool) *bun.SelectQuery {
 			// A retry can use a new operation ID. Keep the old failure in
 			// history, but do not list it as current once newer work owns
 			// the steps and no retryable failure still belongs to the old ID.
-			base := tx.NewSelect().TableExpr("operation AS op").
+			base := tx.NewSelect()
+			if includeArtwork {
+				base.TableExpr(currentOperationsWithArtwork)
+			} else {
+				base.TableExpr("operation AS op")
+			}
+			return base.
 				Where(`NOT EXISTS (SELECT 1 FROM matching_run retired
 					WHERE retired.operation_id=op.id AND retired.quiesced_at IS NOT NULL)`).
-				// Fenced v2 single-target runs can be superseded by a newer
-				// successful generation with a different operation ID.
-				Where(`NOT (op.kind='matching_evaluation_v1' AND op.state='failed' AND EXISTS (
-					SELECT 1 FROM matching_run_target old_target
-					JOIN matching_run old_run ON old_run.id=old_target.run_id
-					JOIN incoming_matching_generation generation ON generation.group_id=old_target.group_id
-					JOIN matching_run_target new_target ON new_target.run_id=generation.current_run_id
-						AND new_target.group_id=old_target.group_id
-					JOIN matching_run new_run ON new_run.id=new_target.run_id
-					JOIN operation new_op ON new_op.id=new_run.operation_id
-					WHERE old_run.operation_id=op.id
-						AND old_run.fence_version=2
-						AND new_run.state IN ('succeeded','waiting_policy')
-						AND new_op.state='succeeded' AND new_op.stage<>'stale'
-						AND new_target.target_generation>old_target.target_generation
-				))`).
+				// A fenced generation that now owns the exact target replaces
+				// the old issue, including while its delivery waits or runs.
+				Where(`NOT (op.kind='matching_evaluation_v1' AND op.state='failed' AND `+
+					currentMatchingFailureSuperseded+`)`, bun.Ident("op.id")).
 				Where(`NOT (op.kind='publication_reconcile_v1' AND op.state='failed' AND op.stage='waiting'
 					AND op.safe_error=? AND EXISTS (
 					SELECT 1 FROM publication_reconciliation_event event
@@ -132,7 +141,13 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 							ON step.work_id=CASE WHEN pg_input_is_valid(original_work.id, 'uuid')
 								THEN original_work.id::uuid END
 					), false)
-				)`)
+				)`).
+				Where(currentMusicBrainzFailureVisible, bun.Ident("parent.id"))
+		}
+		includeArtwork := (filter.Status != "running" && filter.Status != "queued") &&
+			(filter.Kind == "" || filter.Kind == "publication")
+		filtered := func(withTargets, withExecution bool) *bun.SelectQuery {
+			base := current(includeArtwork)
 			if len(kinds) != 0 {
 				base.Where("op.kind IN (?)", bun.List(kinds))
 			}
@@ -163,6 +178,16 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 		if countErr != nil {
 			return fmt.Errorf("count current operations: %w", countErr)
 		}
+		if countIssues {
+			if filter.Status == "failed" && len(kinds) == 0 && query == "" {
+				issueCount = total
+			} else {
+				issueCount, countErr = current(true).Where("op.state='failed'").Count(ctx)
+				if countErr != nil {
+					return fmt.Errorf("count current issues: %w", countErr)
+				}
+			}
+		}
 		if offset >= total {
 			return nil
 		}
@@ -181,6 +206,15 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 				Limit(currentOperationsPageSize).Offset(offset)
 		}
 		selectPage := tx.NewSelect().TableExpr("(?) AS op", page).ColumnExpr("op.*").
+			ColumnExpr(`CASE WHEN op.kind='matching_evaluation_v1' AND op.state='failed' THEN (
+				SELECT COALESCE(CASE WHEN child.state='failed' AND child.finished_at<=op.finished_at
+					THEN child.safe_error END, 'A required MusicBrainz request failed.')
+				FROM matching_provider_dependency dependency
+				JOIN operation child ON child.id=dependency.request_id
+				WHERE dependency.parent_run_id=op.id AND dependency.terminal_outcome='failed'
+					AND dependency.parent_failure_at=op.finished_at
+				ORDER BY dependency.settled_at, dependency.request_id LIMIT 1
+			) END AS provider_failure`).
 			ColumnExpr(`op.state='failed' AND EXISTS (SELECT 1 FROM matching_local_recheck_publication m
 				WHERE m.operation_id=op.id AND m.committed_at IS NULL AND EXISTS (
 					SELECT 1 FROM matching_local_recheck_publication done
@@ -203,7 +237,7 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 		return loadCurrentOperationReconciliationDependencies(ctx, tx, rows)
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("list current operations: %w", err)
+		return nil, 0, 0, fmt.Errorf("list current operations: %w", err)
 	}
 	result := make([]CurrentOperationRow, 0, len(rows))
 	for _, row := range rows {
@@ -211,8 +245,30 @@ func (repo *SetupManagerRepository) ListCurrentOperations(
 		projected.TargetRef = row.targetRef()
 		result = append(result, projected)
 	}
-	return result, int(total), nil
+	return result, int(total), int(issueCount), nil
 }
+
+// Artwork blockers have no operation record to retry or dismiss. Project their
+// read-only rows alongside operations so both are filtered, counted and paged
+// in the same snapshot. The kind is never written to the operation table.
+const currentOperationsWithArtwork = `(
+	SELECT * FROM operation
+	UNION ALL
+	SELECT projected.*
+	FROM (` + currentArtworkIssuesSQL + `) AS issue
+	CROSS JOIN LATERAL jsonb_populate_record(NULL::operation, jsonb_build_object(
+		'id', issue.issue_id,
+		'kind', '` + currentArtworkIssueKind + `',
+		'state', 'failed',
+		'stage', issue.reason,
+		'input_snapshot', jsonb_build_object('scope', jsonb_build_object('release_id', issue.release_id)),
+		'bytes_completed', 0,
+		'attempt', 1,
+		'created_at', issue.failed_at,
+		'updated_at', issue.failed_at,
+		'finished_at', issue.failed_at
+	)) AS projected
+) AS op`
 
 func currentOperationsOrderFor(filter CurrentOperationsFilter) (currentOperationsOrder, error) {
 	order := currentOperationsOrder{field: "created", direction: "DESC", locale: "en"}
@@ -282,7 +338,7 @@ func currentOperationsScope(filter CurrentOperationsFilter) ([]string, []string,
 	switch filter.Kind {
 	case "":
 	case "publication":
-		kinds = []string{"publish_track_v1", "publication_reconcile_v1", "prepare_publication_lyrics_v1"}
+		kinds = []string{"publish_track_v1", "publication_reconcile_v1", "prepare_publication_lyrics_v1", currentArtworkIssueKind}
 	case "analysis":
 		kinds = []string{"scan_source", "analyze_source"}
 	case "removal":
@@ -340,7 +396,8 @@ const currentOperationTargets = `
 			AND keys.removal_position_key ~ ` + currentOperationIDPattern + ` THEN keys.removal_position_key::uuid END
 	LEFT JOIN local_track AS track ON track.id=pos.track_id
 	LEFT JOIN local_release AS release ON release.id=COALESCE(pos.release_id,
-		CASE WHEN op.kind='delete_library_v1' AND op.input_snapshot->'scope'->>'kind'='release'
+		CASE WHEN (op.kind='` + currentArtworkIssueKind + `' OR
+			(op.kind='delete_library_v1' AND op.input_snapshot->'scope'->>'kind'='release'))
 			AND keys.release_key ~ ` + currentOperationIDPattern + ` THEN keys.release_key::uuid END)
 	LEFT JOIN local_artist AS artist ON artist.catalog_visible AND artist.id=CASE WHEN op.kind='delete_library_v1'
 		AND op.input_snapshot->'scope'->>'kind'='artist'
