@@ -27,8 +27,9 @@ func (PublicationReconciliationJobArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: publication.Queue}
 }
 
-// This fence authorizes reconciliation database decisions, never filesystem
-// exposure or takeover of an existing publication execution claim.
+// PublicationReconciliationDeliveryGuard fences reconciliation database decisions,
+// never filesystem exposure or takeover of a publication execution claim.
+// New pending updates have only epoch, position, and observed generation set.
 type PublicationReconciliationDeliveryGuard struct {
 	OperationID        uuid.UUID
 	ApplicationAttempt int
@@ -68,6 +69,11 @@ type publicationReconciliationEvent struct {
 	CompletedAt        *time.Time `bun:"completed_at"`
 }
 
+type lockedPublicationReconciliation struct {
+	legacyEventID      uuid.UUID
+	observedGeneration int64
+}
+
 type publicationReconciliationJob struct {
 	State   string          `bun:"state"`
 	Attempt int             `bun:"attempt"`
@@ -90,10 +96,7 @@ func (repository *SetupManagerRepository) DispatchPendingPublicationReconciliati
 		if err := repository.db.NewRaw(`SELECT r.output_epoch,r.position_id
 		FROM publication_reconciliation_request r
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=r.output_epoch
-		WHERE r.position_id > ? AND ((r.parked_reason=? AND r.evaluated_generation>=r.requested_generation
-        AND EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id)
-        AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)) OR
-        (EXISTS (SELECT 1 FROM publication_reconciliation_event e
+		WHERE r.position_id > ? AND EXISTS (SELECT 1 FROM publication_reconciliation_event e
 			LEFT JOIN river_job j ON j.id=e.registered_job_id
 			WHERE e.output_epoch=r.output_epoch AND e.position_id=r.position_id
 			AND (e.state='pending' OR (e.state='dispatched' AND (j.id IS NULL OR j.state IN ('cancelled','discarded','completed')))))
@@ -101,8 +104,8 @@ func (repository *SetupManagerRepository) DispatchPendingPublicationReconciliati
 			JOIN river_job active_job ON active_job.id=active.registered_job_id
 			WHERE active.output_epoch=r.output_epoch AND active.position_id=r.position_id
 			AND active.state='dispatched' AND active_job.state NOT IN ('cancelled','discarded','completed'))
-		AND NOT (r.parked_reason IS NOT NULL AND r.evaluated_generation >= r.requested_generation)))
-		ORDER BY r.position_id LIMIT 64`, cursor, PublicationReconciliationBusyAttemptReason).Scan(ctx, &candidates); err != nil {
+		AND NOT (r.parked_reason IS NOT NULL AND r.evaluated_generation >= r.requested_generation)
+		ORDER BY r.position_id LIMIT 64`, cursor).Scan(ctx, &candidates); err != nil {
 			return dispatched, fmt.Errorf("select publication reconciliation dispatch batch: %w", err)
 		}
 		for _, candidate := range candidates {
@@ -155,11 +158,6 @@ func (repository *SetupManagerRepository) dispatchPublicationReconciliationPosit
 		current, err := lockPublicationReconciliationRequest(ctx, tx, epoch, position)
 		if err != nil || !current {
 			return err
-		}
-		if expectedJobID == 0 {
-			if err := repository.wakeSettledPublicationReconciliationWith(ctx, tx, epoch, position); err != nil {
-				return err
-			}
 		}
 		var parked bool
 		if err := tx.NewRaw(`SELECT parked_reason IS NOT NULL AND evaluated_generation>=requested_generation FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`, epoch, position).Scan(ctx, &parked); err != nil {
@@ -251,32 +249,6 @@ func (repository *SetupManagerRepository) dispatchPublicationReconciliationPosit
 	return changed && err == nil, err
 }
 
-// wakeSettledPublicationReconciliationWith requires the request lock.
-func (repository *SetupManagerRepository) wakeSettledPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID) error {
-	var eligible bool
-	if err := tx.NewRaw(`SELECT COALESCE(r.parked_reason=?, false) AND r.evaluated_generation>=r.requested_generation
-   AND EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id)
-   AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=r.position_id)
-   FROM publication_reconciliation_request r WHERE r.output_epoch=? AND r.position_id=?`,
-		PublicationReconciliationBusyAttemptReason, epoch, position).Scan(ctx, &eligible); err != nil {
-		return fmt.Errorf("recheck settled busy publication reconciliation: %w", err)
-	}
-	if !eligible {
-		return nil
-	}
-	var scopes []string
-	if err := tx.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? ORDER BY scope`, epoch, position).Scan(ctx, &scopes); err != nil {
-		return fmt.Errorf("read settled busy reconciliation scopes: %w", err)
-	}
-	if len(scopes) == 0 {
-		return nil
-	}
-	if err := repository.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, scopes); err != nil {
-		return fmt.Errorf("wake settled busy publication reconciliation: %w", err)
-	}
-	return nil
-}
-
 func (repository *SetupManagerRepository) ClaimPublicationReconciliationDelivery(ctx context.Context, operationID uuid.UUID, jobID int64, riverAttempt int) (PublicationReconciliationDeliveryGuard, PublicationReconciliationClaimResult, error) {
 	var guard PublicationReconciliationDeliveryGuard
 	result := PublicationReconciliationNotClaimed
@@ -362,13 +334,13 @@ func (repository *SetupManagerRepository) ReleasePublicationReconciliationDelive
 	var released bool
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		event, err := repository.lockPublicationReconciliationDelivery(ctx, tx, guard)
-		if err != nil || event == nil {
+		if err != nil || event == nil || event.legacyEventID == uuid.Nil {
 			return err
 		}
 		if err := rejectPublicationReconciliationToolHold(ctx, tx, guard.OperationID); err != nil {
 			return err
 		}
-		if _, err = tx.NewRaw(`UPDATE publication_reconciliation_event SET delivery_claimed=false,claim_token=NULL WHERE id=?`, event.ID).Exec(ctx); err == nil {
+		if _, err = tx.NewRaw(`UPDATE publication_reconciliation_event SET delivery_claimed=false,claim_token=NULL WHERE id=?`, event.legacyEventID).Exec(ctx); err == nil {
 			_, err = tx.NewRaw(`UPDATE operation SET state='queued',stage='waiting',safe_error=NULL,started_at=NULL,finished_at=NULL,updated_at=now() WHERE id=?`, guard.OperationID).Exec(ctx)
 		}
 		released = err == nil
@@ -410,7 +382,7 @@ func (repository *SetupManagerRepository) ParkPublicationReconciliationBusyAttem
 
 func (repository *SetupManagerRepository) parkPublicationReconciliationDeliveryWith(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard, evaluatedGeneration int64, reason string, requireBusyAttempt bool) (bool, error) {
 	event, err := repository.lockPublicationReconciliationDelivery(ctx, tx, guard)
-	if err != nil || event == nil {
+	if err != nil || event == nil || event.legacyEventID == uuid.Nil {
 		return false, err
 	}
 	if err := rejectPublicationReconciliationToolHold(ctx, tx, guard.OperationID); err != nil {
@@ -420,7 +392,7 @@ func (repository *SetupManagerRepository) parkPublicationReconciliationDeliveryW
 	if err := tx.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`, guard.OutputEpoch, guard.PositionID).Scan(ctx, &requested); err != nil {
 		return false, err
 	}
-	if evaluatedGeneration != requested || evaluatedGeneration < event.ObservedGeneration {
+	if evaluatedGeneration != requested || evaluatedGeneration < event.observedGeneration {
 		return false, nil
 	}
 	if requireBusyAttempt {
@@ -435,7 +407,7 @@ func (repository *SetupManagerRepository) parkPublicationReconciliationDeliveryW
 	if _, err := tx.NewRaw(`UPDATE publication_reconciliation_request SET evaluated_generation=?,parked_reason=?,retry_not_before=NULL WHERE output_epoch=? AND position_id=?`, evaluatedGeneration, reason, guard.OutputEpoch, guard.PositionID).Exec(ctx); err != nil {
 		return false, err
 	}
-	if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event SET state='completed',completed_at=now(),delivery_claimed=false,claim_token=NULL WHERE id=?`, event.ID).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event SET state='completed',completed_at=now(),delivery_claimed=false,claim_token=NULL WHERE id=?`, event.legacyEventID).Exec(ctx); err != nil {
 		return false, err
 	}
 	if _, err := tx.NewRaw(`UPDATE operation SET state='failed',stage='waiting',safe_error=?,finished_at=now(),updated_at=now() WHERE id=?`, reason, guard.OperationID).Exec(ctx); err != nil {
@@ -507,25 +479,39 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationDe
 	if err != nil || event == nil {
 		return false, err
 	}
-	if err := rejectPublicationReconciliationToolHold(ctx, tx, guard.OperationID); err != nil {
+	if event.legacyEventID != uuid.Nil {
+		if err := rejectPublicationReconciliationToolHold(ctx, tx, guard.OperationID); err != nil {
+			return false, err
+		}
+	}
+	if _, err := tx.NewRaw(`DELETE FROM publication_reconciliation_dirty_scope
+		WHERE output_epoch=? AND position_id=? AND generation<=?`,
+		guard.OutputEpoch, guard.PositionID, event.observedGeneration).Exec(ctx); err != nil {
 		return false, err
 	}
-	if _, err := tx.NewRaw(`DELETE FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND generation<=?`, guard.OutputEpoch, guard.PositionID, event.ObservedGeneration).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`UPDATE publication_reconciliation_request
+		SET reconciled_generation=GREATEST(reconciled_generation,?)
+		WHERE output_epoch=? AND position_id=?`,
+		event.observedGeneration, guard.OutputEpoch, guard.PositionID).Exec(ctx); err != nil {
 		return false, err
 	}
-	if _, err := tx.NewRaw(`UPDATE publication_reconciliation_request SET reconciled_generation=GREATEST(reconciled_generation,?) WHERE output_epoch=? AND position_id=?`, event.ObservedGeneration, guard.OutputEpoch, guard.PositionID).Exec(ctx); err != nil {
-		return false, err
+	if event.legacyEventID == uuid.Nil {
+		err = settleScanPipelinePublicationReconciliation(ctx, tx, guard.OutputEpoch, guard.PositionID, event.observedGeneration)
+		return err == nil, err
 	}
-	if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event SET state='completed',completed_at=now(),delivery_claimed=false,claim_token=NULL WHERE id=?`, event.ID).Exec(ctx); err != nil {
-		return false, err
+	err = completeLegacyPublicationReconciliationWith(ctx, tx, guard, event.legacyEventID)
+	return err == nil, err
+}
+
+func completeLegacyPublicationReconciliationWith(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard, eventID uuid.UUID) error {
+	if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event
+		SET state='completed',completed_at=now(),delivery_claimed=false,claim_token=NULL WHERE id=?`, eventID).Exec(ctx); err != nil {
+		return err
 	}
 	if _, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage='completed',safe_error=NULL,finished_at=now(),updated_at=now() WHERE id=?`, guard.OperationID).Exec(ctx); err != nil {
-		return false, err
+		return err
 	}
-	if err := NotifyPublicationReconciliationPosition(ctx, tx, guard.OutputEpoch, guard.PositionID); err != nil {
-		return false, err
-	}
-	return true, nil
+	return NotifyPublicationReconciliationPosition(ctx, tx, guard.OutputEpoch, guard.PositionID)
 }
 
 // AcknowledgePublicationReconciliationUnpublished records that no publication
@@ -629,7 +615,14 @@ func rejectPublicationReconciliationToolHold(ctx context.Context, tx bun.Tx, ope
 	return nil
 }
 
-func (repository *SetupManagerRepository) lockPublicationReconciliationDelivery(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard) (*publicationReconciliationEvent, error) {
+func (repository *SetupManagerRepository) lockPublicationReconciliationDelivery(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard) (*lockedPublicationReconciliation, error) {
+	if guard.pendingUpdate() {
+		current, err := lockPendingPublicationUpdate(ctx, tx, guard)
+		if err != nil || !current {
+			return nil, err
+		}
+		return &lockedPublicationReconciliation{observedGeneration: guard.ObservedGeneration}, nil
+	}
 	if guard.OperationID == uuid.Nil || guard.ClaimToken == uuid.Nil || guard.OutputEpoch == uuid.Nil || guard.PositionID == uuid.Nil || guard.ApplicationAttempt <= 0 || guard.RiverJobID <= 0 || guard.RiverAttempt <= 0 || guard.DeliveryEpoch <= 0 || guard.ObservedGeneration <= 0 {
 		return nil, fmt.Errorf("publication reconciliation requires a valid delivery fence")
 	}
@@ -659,7 +652,9 @@ func (repository *SetupManagerRepository) lockPublicationReconciliationDelivery(
 	if op.Kind != PublicationReconciliationOperationKind || op.State != "running" || op.Attempt != guard.ApplicationAttempt || op.RiverJobID == nil || *op.RiverJobID != guard.RiverJobID {
 		return nil, nil
 	}
-	return &event, nil
+	return &lockedPublicationReconciliation{
+		legacyEventID: event.ID, observedGeneration: event.ObservedGeneration,
+	}, nil
 }
 
 // lockPublicationReconciliationToolHoldOwner verifies the original application's

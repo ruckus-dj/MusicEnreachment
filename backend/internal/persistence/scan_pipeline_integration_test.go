@@ -418,7 +418,8 @@ func TestScanPipelineWaitsForMatchingFollowupAndScheduledPublication(t *testing.
 	}
 
 	release, track, position, artist := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	var publication uuid.UUID
+	var epoch uuid.UUID
+	manager := persistence.NewSetupManagerRepository(db)
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		for _, row := range []struct {
 			query string
@@ -434,53 +435,49 @@ func TestScanPipelineWaitsForMatchingFollowupAndScheduledPublication(t *testing.
 				return err
 			}
 		}
-		var epoch uuid.UUID
 		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton`).Scan(ctx, &epoch); err != nil {
 			return err
 		}
-		manager := persistence.NewSetupManagerRepository(db)
+		if _, err := tx.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,
+			ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+			VALUES (?,?,?,'published.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New()).Exec(ctx); err != nil {
+			return err
+		}
 		if err := manager.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"automatic_matching"}); err != nil {
 			return err
 		}
-		return tx.NewRaw(`SELECT operation_id FROM publication_reconciliation_event WHERE position_id=?`, position).Scan(ctx, &publication)
+		_, err := tx.NewRaw(`INSERT INTO scan_pipeline_publication_request(parent_operation_id,output_epoch,position_id,generation)
+			SELECT ?,output_epoch,position_id,requested_generation FROM publication_reconciliation_request WHERE position_id=?`,
+			fallback, position).Exec(ctx)
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO scan_pipeline_publication VALUES(?,?)`, fallback, publication)
 	exec(`UPDATE scan_pipeline_album SET completed_at=clock_timestamp() WHERE apply_operation_id=?`, fallback)
 	if got := status(); got.FinishedAt != nil || got.Publication.Pending != 1 {
 		t.Fatalf("consumed album request must not hide its actual publication: %+v", got)
 	}
-	exec(`WITH done AS (
-		UPDATE publication_reconciliation_event SET state='completed',completed_at=clock_timestamp()
-		WHERE operation_id=? RETURNING operation_id
-	) UPDATE operation SET state='failed',stage='waiting',safe_error=?,finished_at=clock_timestamp()
-	WHERE id IN (SELECT operation_id FROM done)`, publication, persistence.PublicationReconciliationBusyAttemptReason)
-	if got := status(); got.FinishedAt != nil || got.Publication.Pending != 1 {
-		t.Fatalf("parked publication must wait for its automatic wake: %+v", got)
-	}
-	var successor uuid.UUID
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton`).Scan(ctx, &epoch); err != nil {
-			return err
-		}
-		manager := persistence.NewSetupManagerRepository(db)
-		if err := manager.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"source_selection"}); err != nil {
-			return err
-		}
-		return tx.NewRaw(`SELECT operation_id FROM publication_reconciliation_event WHERE position_id=? AND state='pending'`, position).Scan(ctx, &successor)
+		return manager.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"source_selection"})
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if got := status(); got.FinishedAt != nil || got.Publication.Pending != 1 {
-		t.Fatalf("resuming reconciliation must replace the parked obligation: %+v", got)
+		t.Fatalf("coalescing the generation must not finish the scan: %+v", got)
 	}
-	exec(`WITH done AS (
-		UPDATE publication_reconciliation_event SET state='completed',completed_at=clock_timestamp()
-		WHERE operation_id=? RETURNING operation_id
-	) UPDATE operation SET state='succeeded',stage='finished',finished_at=clock_timestamp()
-	WHERE id IN (SELECT operation_id FROM done)`, successor)
+	guard, err := manager.ReadPendingPublicationUpdate(ctx, epoch, position)
+	if err != nil || guard == nil || guard.ObservedGeneration != 2 {
+		t.Fatalf("read newer pending generation = %+v, %v", guard, err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		acknowledged, err := manager.AcknowledgePublicationReconciliationDeliveryWith(ctx, tx, *guard)
+		if err == nil && !acknowledged {
+			t.Error("newer generation did not acknowledge the scan's pending request")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	finished := status()
 	if finished.FinishedAt == nil || finished.Matching.ManualRequired != 1 || finished.Matching.TerminalErrors != 1 || finished.Publication.Pending != 0 {
 		t.Fatalf("manual review and terminal errors are not outstanding automatic work: %+v", finished)

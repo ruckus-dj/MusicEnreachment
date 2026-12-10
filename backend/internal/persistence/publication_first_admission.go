@@ -186,9 +186,17 @@ func (repository *SetupManagerRepository) applyFirstPublicationSourceSelection(c
 	if err != nil || !changed {
 		return err
 	}
+	// First publication is handled by explicit admission, not reconciliation.
+	// Still notify published positions that borrow the selected track.
 	var positions []uuid.UUID
-	if err := tx.NewRaw(`SELECT id FROM release_track WHERE track_id=? ORDER BY id`, trackID).Scan(ctx, &positions); err != nil {
-		return fmt.Errorf("admit first publication: list source-borrowing positions: %w", err)
+	if err := tx.NewRaw(`SELECT current.position_id FROM track_publication current
+		JOIN release_track position ON position.id=current.position_id
+		WHERE position.track_id=? AND current.epoch=? ORDER BY current.position_id`, trackID, epoch).
+		Scan(ctx, &positions); err != nil {
+		return fmt.Errorf("admit first publication: list published source-borrowing positions: %w", err)
+	}
+	if len(positions) == 0 {
+		return nil
 	}
 	if err := repository.RequestPublicationReconciliationWith(ctx, tx, epoch, positions, []string{"source_selection"}); err != nil {
 		return fmt.Errorf("admit first publication: request source-selection reconciliation: %w", err)

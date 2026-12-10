@@ -152,10 +152,6 @@ type publicationRetryEnqueuer interface {
 	RetryPublicationOperationAndEnqueue(context.Context, uuid.UUID, persistence.RiverInserter) (*persistence.Operation, error)
 }
 
-type publicationReconciliationRetryer interface {
-	RetryPublicationReconciliationOperation(context.Context, uuid.UUID, persistence.RiverInserter) (*persistence.Operation, error)
-}
-
 // sourceAnalysisRetryer recreates a normalized single-step retry through the
 // source-analysis service, which owns current-work validation and atomic admission.
 type sourceAnalysisRetryer interface {
@@ -635,7 +631,7 @@ func (s *Operations) Retry(ctx context.Context, id uuid.UUID) (*persistence.Oper
 		return nil, fmt.Errorf("retry operation: publication retry requires a River client")
 	}
 	if existing.Kind == persistence.PublicationReconciliationOperationKind {
-		return nil, fmt.Errorf("retry operation: publication reconciliation retry requires a River client")
+		return nil, fmt.Errorf("retry operation: publication reconciliation has been retired")
 	}
 	if existing.State != "failed" {
 		return nil, fmt.Errorf("only failed operations can be retried")
@@ -707,11 +703,7 @@ func (s *Operations) enqueueRetry(ctx context.Context, existing *persistence.Ope
 	}
 	switch existing.Kind {
 	case persistence.PublicationReconciliationOperationKind:
-		reconciliation, ok := s.enqueuer.(publicationReconciliationRetryer)
-		if !ok || s.river == nil {
-			return nil, fmt.Errorf("retry operation: publication reconciliation retry repository is unavailable")
-		}
-		return reconciliation.RetryPublicationReconciliationOperation(ctx, existing.ID, s.river)
+		return nil, fmt.Errorf("retry operation: publication reconciliation has been retired")
 	case "matching_evaluation_v1":
 		matching, ok := s.enqueuer.(matchingRetryEnqueuer)
 		if !ok || s.river == nil {

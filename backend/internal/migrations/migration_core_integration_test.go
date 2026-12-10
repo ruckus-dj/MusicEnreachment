@@ -18,7 +18,7 @@ import (
 
 const initialSchemaMigration = "20261206000500"
 
-var currentMigrationNames = []string{initialSchemaMigration}
+var currentMigrationNames = []string{initialSchemaMigration, "20261210000500"}
 
 func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
 	t.Parallel()
@@ -53,7 +53,7 @@ func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
 		t.Fatalf("rollback clean baseline migration group: %v", err)
 	}
 	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
-	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis"} {
+	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request"} {
 		if relationName(t, db, table) != nil {
 			t.Errorf("scan attribution table %s remains after rollback", table)
 		}

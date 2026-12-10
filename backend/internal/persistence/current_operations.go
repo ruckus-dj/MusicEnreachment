@@ -116,19 +116,13 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 				base.TableExpr("operation AS op")
 			}
 			return base.
+				Where(`op.kind<>?`, PublicationReconciliationOperationKind).
 				Where(`NOT EXISTS (SELECT 1 FROM matching_run retired
 					WHERE retired.operation_id=op.id AND retired.quiesced_at IS NOT NULL)`).
 				// A fenced generation that now owns the exact target replaces
 				// the old issue, including while its delivery waits or runs.
 				Where(`NOT (op.kind='matching_evaluation_v1' AND op.state='failed' AND `+
 					currentMatchingFailureSuperseded+`)`, bun.Ident("op.id")).
-				Where(`NOT (op.kind='publication_reconcile_v1' AND op.state='failed' AND op.stage='waiting'
-					AND op.safe_error=? AND EXISTS (
-					SELECT 1 FROM publication_reconciliation_event event
-					JOIN publication_reconciliation_request request
-						ON request.output_epoch=event.output_epoch AND request.position_id=event.position_id
-					WHERE event.operation_id=op.id AND request.reconciled_generation>=event.observed_generation
-				))`, PublicationReconciliationBusyAttemptReason).
 				Where(`NOT (
 					op.kind='analyze_source' AND op.state='failed' AND COALESCE((
 						SELECT bool_or(step.last_operation_id<>op.id)

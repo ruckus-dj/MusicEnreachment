@@ -695,13 +695,24 @@ func requestMatchingApplyPublicationReconciliation(ctx context.Context, database
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &outputEpoch); err != nil {
 		return fmt.Errorf("apply matching evaluation: read output epoch: %w", err)
 	}
-	if err := NewSetupManagerRepository(database).RequestPublicationReconciliationWith(ctx, tx, outputEpoch, positions, []string{"automatic_matching"}); err != nil {
+	// Matching can create positions, but only CURRENT publications in this epoch
+	// need generic reconciliation. Attribute only those requests to the scan.
+	var published []uuid.UUID
+	if err := tx.NewRaw(`SELECT position_id FROM track_publication
+		WHERE epoch=? AND position_id IN (?) ORDER BY position_id`, outputEpoch, bun.List(positions)).
+		Scan(ctx, &published); err != nil {
+		return fmt.Errorf("apply matching evaluation: list published positions: %w", err)
+	}
+	if len(published) == 0 {
+		return nil
+	}
+	if err := NewSetupManagerRepository(database).RequestPublicationReconciliationWith(ctx, tx, outputEpoch, published, []string{"automatic_matching"}); err != nil {
 		return fmt.Errorf("apply matching evaluation: request publication reconciliation: %w", err)
 	}
 	if parentRunID == uuid.Nil {
 		return nil
 	}
-	return recordScanPipelinePublicationEvents(ctx, tx, parentRunID, outputEpoch, positions)
+	return recordScanPipelinePublicationEvents(ctx, tx, parentRunID, outputEpoch, published)
 }
 
 func ensureAutomaticLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerReleaseID uuid.UUID, title, policy string) (uuid.UUID, bool, error) {

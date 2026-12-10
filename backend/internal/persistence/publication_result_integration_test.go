@@ -106,11 +106,7 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 
 func startPublicationReconciliationForResult(t *testing.T, ctx context.Context, repository *SetupManagerRepository, epoch, position uuid.UUID) (PublicationReconciliationDeliveryGuard, *reconciliationDeliveryInserter) {
 	t.Helper()
-	if err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return repository.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"publication_result_test"})
-	}); err != nil {
-		t.Fatal(err)
-	}
+	reconciliationDeliveryRequest(t, repository, ctx, epoch, position, []string{"publication_result_test"})
 	inserter := new(reconciliationDeliveryInserter)
 	if dispatched, err := repository.DispatchPendingPublicationReconciliations(ctx, inserter); err != nil || dispatched != 1 {
 		t.Fatalf("dispatch initial reconciliation=%d err=%v", dispatched, err)

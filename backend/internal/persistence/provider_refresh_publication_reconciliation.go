@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path"
 	"reflect"
 	"slices"
@@ -20,14 +21,10 @@ import (
 
 const providerRefreshReconciliationScope = "provider_refresh"
 
-// requestProviderRefreshPublicationReconciliation projects only this accepted
-// source graph through existing MusicBrainz/local bindings to current outputs.
-func requestProviderRefreshPublicationReconciliation(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, accepted acceptedProviderSourceChanges) error {
-	epoch, positions, err := providerRefreshCurrentPositions(ctx, tx, ticket, accepted)
-	if err != nil || len(positions) == 0 {
-		return err
-	}
-	return requestPublicationReconciliationWith(ctx, tx, epoch, positions, []string{providerRefreshReconciliationScope})
+// A generic graph refresh grants no audio authority. Only the exact, accepted
+// MusicBrainz projection diff below can dirty a CURRENT publication.
+func requestProviderRefreshPublicationReconciliation(context.Context, bun.Tx, ProviderRefreshTicket, acceptedProviderSourceChanges) error {
+	return nil
 }
 
 type musicBrainzPublicationBefore struct {
@@ -36,8 +33,6 @@ type musicBrainzPublicationBefore struct {
 	protected  []string
 	tags       map[string][]string
 	pathTokens map[string]string
-	observed   map[string][]string
-	unsettled  bool
 	extension  string
 }
 
@@ -79,13 +74,11 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 	}
 	for _, position := range positions {
 		var releaseID uuid.UUID
-		var audioRaw, metadataRaw []byte
-		var unsettled bool
+		var audioRaw []byte
 		var currentPath string
-		err := tx.NewRaw(`SELECT position.release_id,publication.actual_audio,publication.actual_metadata,publication.relative_path,
-			EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=position.id)
+		err := tx.NewRaw(`SELECT position.release_id,publication.actual_audio,publication.relative_path
 			FROM release_track position JOIN track_publication publication ON publication.position_id=position.id
-			WHERE position.id=? AND publication.epoch=?`, position, epoch).Scan(ctx, &releaseID, &audioRaw, &metadataRaw, &currentPath, &unsettled)
+			WHERE position.id=? AND publication.epoch=?`, position, epoch).Scan(ctx, &releaseID, &audioRaw, &currentPath)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -93,8 +86,7 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 			return nil, err
 		}
 		var audio PublicationCurrentAudio
-		var observed PublicationCommitMetadata
-		if decodeStrictJSON(audioRaw, &audio) != nil || strictMetadata(metadataRaw, &observed) != nil {
+		if decodeStrictJSON(audioRaw, &audio) != nil {
 			continue
 		}
 		var provider *PublicationProviderTagContext
@@ -124,7 +116,7 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 		}
 		capture.positions[position] = musicBrainzPublicationBefore{
 			context: provider, base: first.TemplateTokens, protected: protection.Keys,
-			tags: projection.Tags, observed: observed.Tags, unsettled: unsettled,
+			tags:       projection.Tags,
 			extension:  strings.TrimPrefix(path.Ext(currentPath), "."),
 			pathTokens: BuildMusicBrainzPublicationPathTokens(provider, first.TemplateTokens, protection.Keys),
 		}
@@ -233,7 +225,7 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		if len(delta.AfterTags)+len(delta.AfterPathTokens) == 0 {
 			continue
 		}
-		if err := writeMusicBrainzPublicationDelta(ctx, tx, capture.epoch, position, delta, before.observed, before.unsettled); err != nil {
+		if err := writeMusicBrainzPublicationDelta(ctx, tx, capture.epoch, position, delta); err != nil {
 			return err
 		}
 	}
@@ -244,16 +236,31 @@ func publicationDeltaTagsEqual(left, right []string) bool {
 	return len(left) == 0 && len(right) == 0 || reflect.DeepEqual(left, right)
 }
 
-func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID, delta PublicationMusicBrainzDelta, observed map[string][]string, unsettled bool) error {
+func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID, delta PublicationMusicBrainzDelta) error {
 	// Lock an existing request before its dirty scopes, matching admission and
 	// acknowledgement. Don't create a request merely to compare a candidate.
-	var generation int64
-	if err := tx.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request
-		WHERE output_epoch=? AND position_id=? FOR UPDATE`, epoch, position).Scan(ctx, &generation); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if _, err := lockPublicationReconciliationRequest(ctx, tx, epoch, position); err != nil {
 		return err
 	}
+	// A refresh can be admitted or settle after the initial provider projection
+	// was captured. Only observations after locking its request can prune work.
+	var metadataRaw []byte
+	var unsettled bool
+	err := tx.NewRaw(`SELECT p.actual_metadata, EXISTS (
+		SELECT 1 FROM track_publication_attempt a WHERE a.position_id=p.position_id AND a.epoch=p.epoch)
+		FROM track_publication p WHERE p.epoch=? AND p.position_id=?`, epoch, position).Scan(ctx, &metadataRaw, &unsettled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read CURRENT for MusicBrainz reconciliation: %w", err)
+	}
+	var observed PublicationCommitMetadata
+	if strictMetadata(metadataRaw, &observed) != nil {
+		return nil
+	}
 	var oldRaw []byte
-	err := tx.NewRaw(`SELECT provider_delta FROM publication_reconciliation_dirty_scope
+	err = tx.NewRaw(`SELECT provider_delta FROM publication_reconciliation_dirty_scope
 		WHERE output_epoch=? AND position_id=? AND scope=? FOR UPDATE`, epoch, position, musicbrainzMetadataReconciliationScope).Scan(ctx, &oldRaw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -263,8 +270,7 @@ func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, pos
 		if err := json.Unmarshal(oldRaw, &old); err != nil {
 			return err
 		}
-		if old.ProviderSourceID == delta.ProviderSourceID && old.Endpoint == delta.Endpoint &&
-			old.ConfigurationIdentity == delta.ConfigurationIdentity && old.ReleaseKey == delta.ReleaseKey && old.TrackKey == delta.TrackKey {
+		if sameMusicBrainzDeltaAuthority(old, delta.ProviderSourceID, delta.Endpoint, delta.ConfigurationIdentity, delta.ReleaseKey, delta.TrackKey) {
 			if old.BeforeTags == nil {
 				old.BeforeTags = map[string][]string{}
 			}
@@ -283,9 +289,14 @@ func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, pos
 				old.PathTemplate = delta.PathTemplate
 			}
 			for key, after := range delta.AfterTags {
-				if _, exists := old.AfterTags[key]; !exists {
+				// For a revert back to the original value, retain the immediate
+				// accepted transition. CURRENT may still be changed by an
+				// admitted attempt, and the planner ignores equal tag pairs.
+				if _, exists := old.AfterTags[key]; !exists || reflect.DeepEqual(old.BeforeTags[key], after) {
 					if before, ok := delta.BeforeTags[key]; ok {
 						old.BeforeTags[key] = before
+					} else {
+						delete(old.BeforeTags, key)
 					}
 				}
 				old.AfterTags[key] = after
@@ -301,16 +312,16 @@ func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, pos
 	}
 	if !unsettled {
 		for key, after := range delta.AfterTags {
-			if publicationDeltaTagsEqual(observed[key], after) {
+			if publicationDeltaTagsEqual(observed.Tags[key], after) {
 				delete(delta.BeforeTags, key)
 				delete(delta.AfterTags, key)
 			}
 		}
-	}
-	for key, after := range delta.AfterPathTokens {
-		if delta.BeforePathTokens[key] == after {
-			delete(delta.BeforePathTokens, key)
-			delete(delta.AfterPathTokens, key)
+		// During an attempt even A→A can be a pending path revert. Settlement
+		// compares the installed path against the newer desired path.
+		if maps.Equal(delta.BeforePathTokens, delta.AfterPathTokens) {
+			clear(delta.BeforePathTokens)
+			clear(delta.AfterPathTokens)
 		}
 	}
 	if len(delta.AfterTags)+len(delta.AfterPathTokens) == 0 {
@@ -331,6 +342,11 @@ func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, pos
 	_, err = tx.NewRaw(`UPDATE publication_reconciliation_dirty_scope SET provider_delta=?::jsonb
 		WHERE output_epoch=? AND position_id=? AND scope=?`, string(data), epoch, position, musicbrainzMetadataReconciliationScope).Exec(ctx)
 	return err
+}
+
+func sameMusicBrainzDeltaAuthority(delta PublicationMusicBrainzDelta, source uuid.UUID, endpoint, configuration, release, track string) bool {
+	return delta.ProviderSourceID == source && delta.Endpoint == endpoint &&
+		delta.ConfigurationIdentity == configuration && delta.ReleaseKey == release && delta.TrackKey == track
 }
 
 func providerRefreshCurrentPositions(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, accepted acceptedProviderSourceChanges) (uuid.UUID, []uuid.UUID, error) {

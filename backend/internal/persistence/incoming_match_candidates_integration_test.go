@@ -4,23 +4,17 @@ package persistence_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"runtime"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -103,29 +97,6 @@ type incomingMatchFixture struct {
 	lookupRevisions       map[string]*string
 	releaseKeys           []string
 	graph                 persistence.ProviderGraph
-}
-
-type localMatchingPublicationReconcileInserter struct {
-	args []persistence.PublicationReconciliationJobArgs
-	ids  []int64
-}
-
-func (inserter *localMatchingPublicationReconcileInserter) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, _ *river.InsertOpts) (*rivertype.JobInsertResult, error) {
-	jobArgs, ok := args.(persistence.PublicationReconciliationJobArgs)
-	if !ok {
-		return nil, errors.New("unexpected publication reconciliation job arguments")
-	}
-	encoded, err := json.Marshal(args)
-	if err != nil {
-		return nil, err
-	}
-	var jobID int64
-	if err := tx.QueryRowContext(ctx, `INSERT INTO river_job(kind,args,state,attempt) VALUES ($1,$2::jsonb,'available',0) RETURNING id`, args.Kind(), encoded).Scan(&jobID); err != nil {
-		return nil, err
-	}
-	inserter.args = append(inserter.args, jobArgs)
-	inserter.ids = append(inserter.ids, jobID)
-	return &rivertype.JobInsertResult{Job: &rivertype.JobRow{ID: jobID}}, nil
 }
 
 func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, configureRelease ...func(json.RawMessage) json.RawMessage) *incomingMatchFixture {
@@ -581,9 +552,8 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		t.Fatalf("confirmation did not return materialized local release: %+v", confirmed)
 	}
 
-	// Consume the reconciliation created by the real local-confirmation writer.
-	// An unpublished matched release is not authorization to publish its first
-	// audio; reconciliation must acknowledge it without creating an attempt.
+	// Local confirmation of an unpublished position neither authorizes first
+	// publication nor creates reconciliation work for an existing output.
 	var positionID, outputEpoch uuid.UUID
 	if err := db.NewRaw(`SELECT id FROM release_track WHERE release_id=? ORDER BY position LIMIT 1`, *confirmed.LocalReleaseID).Scan(ctx, &positionID); err != nil {
 		t.Fatalf("read confirmed local release position: %v", err)
@@ -592,48 +562,19 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		t.Fatal(err)
 	}
 	repository := persistence.NewSetupManagerRepository(db)
-	inserter := new(localMatchingPublicationReconcileInserter)
-	if dispatched, err := repository.DispatchPendingPublicationReconciliations(ctx, inserter); err != nil || dispatched != 1 {
-		t.Fatalf("dispatch local-confirmation reconciliation=%d err=%v", dispatched, err)
+	pending, err := repository.ReadPendingPublicationUpdate(ctx, outputEpoch, positionID)
+	if err != nil || pending != nil {
+		t.Fatalf("unpublished local confirmation queued pending reconciliation: %+v, %v", pending, err)
 	}
-	operationID, jobID := inserter.args[0].OperationID, inserter.ids[0]
-	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, jobID); err != nil {
-		t.Fatal(err)
-	}
-	guard, claim, err := repository.ClaimPublicationReconciliationDelivery(ctx, operationID, jobID, 1)
-	if err != nil || claim != persistence.PublicationReconciliationClaimed {
-		t.Fatalf("claim local-confirmation reconciliation=%s err=%v", claim, err)
-	}
-	reconciler := service.NewLibraryPublications(repository, settings.New(persistence.NewSettingsRepository(db), nil), inserter, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}).
-		WithPublicationCoordinator(publication.NewCoordinator())
-	if err := reconciler.ReconcilePublication(ctx, guard); err != nil {
-		t.Fatalf("consume local-confirmation reconciliation: %v", err)
-	}
-	var current, attempts, dirty int
-	var eventState, operationState string
 	for _, query := range []string{
 		`SELECT count(*) FROM track_publication WHERE position_id=?`,
 		`SELECT count(*) FROM track_publication_attempt WHERE position_id=?`,
+		`SELECT count(*) FROM publication_reconciliation_event WHERE position_id=?`,
 	} {
-		target := &current
-		if query == `SELECT count(*) FROM track_publication_attempt WHERE position_id=?` {
-			target = &attempts
+		var count int
+		if err := db.NewRaw(query, positionID).Scan(ctx, &count); err != nil || count != 0 {
+			t.Fatalf("unpublished local confirmation created publication authority (%q): %d, %v", query, count, err)
 		}
-		if err := db.NewRaw(query, positionID).Scan(ctx, target); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := db.NewRaw(`SELECT count(*) FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND generation<=?`, outputEpoch, positionID, guard.ObservedGeneration).Scan(ctx, &dirty); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.NewRaw(`SELECT state FROM publication_reconciliation_event WHERE operation_id=?`, operationID).Scan(ctx, &eventState); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.NewRaw(`SELECT state FROM operation WHERE id=?`, operationID).Scan(ctx, &operationState); err != nil {
-		t.Fatal(err)
-	}
-	if current != 0 || attempts != 0 || dirty != 0 || eventState != "completed" || operationState != "succeeded" {
-		t.Fatalf("local-confirmation reconciliation created publication authority: current=%d attempts=%d observed dirty=%d event=%s operation=%s", current, attempts, dirty, eventState, operationState)
 	}
 
 	var releaseLinks, recordingLinks, trackLinks, artistLinks int

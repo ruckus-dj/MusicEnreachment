@@ -1,10 +1,10 @@
 package service
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -15,18 +15,36 @@ import (
 
 func TestPlanReconciliationProviderPathUsesLiveTokensAndPreservesDrift(t *testing.T) {
 	for _, tt := range []struct {
-		name, current, live, want string
+		name, current, live, want, template string
+		needsOutput                         bool
+		beforeCollision                     bool
 	}{
-		{"canonical title move", "Old.flac", "New", "New.flac"},
-		{"stale provider delivery", "Old.flac", "Newer", "Old.flac"},
-		{"unrelated path drift", "Different.flac", "New", "Different.flac"},
+		{name: "canonical title move", current: "Old.flac", live: "New", want: "New.flac", needsOutput: true},
+		{name: "stale provider delivery", current: "Old.flac", live: "Newer", want: "Old.flac"},
+		{name: "unrelated path drift", current: "Different.flac", live: "New", want: "Different.flac", needsOutput: true},
+		{
+			name: "changed token unused by path template", current: "Old [deadbeef].flac", live: "New",
+			want: "Old [deadbeef].flac", template: "{ALBUM_NAME}.{EXT}",
+		},
+		{
+			name: "different candidates check collisions against suffixed current", current: "Old [deadbeef].flac",
+			live: "New", needsOutput: true, beforeCollision: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			root := prepareFirstPublicationRoot(t)
-			position, generation := uuid.New(), uuid.New()
+			root := filepath.Join(t.TempDir(), "no output root")
+			position, generation := uuid.MustParse("deadbeef-0000-4000-8000-000000000000"), uuid.New()
 			claim := persistence.PublicationNamespaceClaim{ID: uuid.New(), CanonicalKey: "current", RelativePath: tt.current, NodeKind: "file", OwnerPositionID: &position}
-			if err := os.WriteFile(filepath.Join(root, tt.current), []byte("current"), 0o600); err != nil {
-				t.Fatal(err)
+			if tt.needsOutput {
+				root = prepareFirstPublicationRoot(t)
+				if err := os.WriteFile(filepath.Join(root, tt.current), []byte("current"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.beforeCollision {
+				if err := os.WriteFile(filepath.Join(root, "Old.flac"), []byte("occupied"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			snapshot := &persistence.LibraryPublicationContext{
 				ReleaseID: uuid.New(), PositionID: position,
@@ -36,12 +54,24 @@ func TestPlanReconciliationProviderPathUsesLiveTokensAndPreservesDrift(t *testin
 			artist := uuid.New()
 			credits := []librarymetadata.ArtistCredit{{ArtistID: artist.String(), ArtistName: "Artist"}}
 			first := &persistence.LibraryFirstPublicationContext{
-				TemplateTokens: map[string]string{"TRACK_NAME": "Old"}, NamespaceClaims: []persistence.PublicationNamespaceClaim{claim},
+				TemplateTokens: map[string]string{"TRACK_NAME": "Old", "ALBUM_NAME": "Old"}, NamespaceClaims: []persistence.PublicationNamespaceClaim{claim},
 				ReleasePrimaryCredits: credits, PositionPrimaryCredits: credits,
 				SelectedReleasePrimaryArtistID: &artist, SelectedPositionPrimaryArtistID: &artist,
 			}
 			delta := &persistence.PublicationMusicBrainzDelta{BeforePathTokens: map[string]string{"TRACK_NAME": "Old"}, AfterPathTokens: map[string]string{"TRACK_NAME": "New"}}
-			got, _, err := planReconciliationProviderPath(context.Background(), first, root, "{TRACK_NAME}.{EXT}", snapshot, delta, map[string]string{"TRACK_NAME": tt.live})
+			template := tt.template
+			if template == "" {
+				template = "{TRACK_NAME}.{EXT}"
+			}
+			got, _, err := planReconciliationProviderPath(
+				t.Context(), first, root, template, snapshot, delta, map[string]string{"TRACK_NAME": tt.live},
+			)
+			if tt.beforeCollision {
+				if err == nil || !strings.Contains(err.Error(), `requested target "Old.flac" is occupied`) {
+					t.Fatalf("path = %q, error = %v; want predecessor collision", got, err)
+				}
+				return
+			}
 			if err != nil || got != tt.want {
 				t.Fatalf("path = %q, error = %v; want %q", got, err, tt.want)
 			}

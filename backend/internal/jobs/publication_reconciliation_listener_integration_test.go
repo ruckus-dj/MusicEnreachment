@@ -12,8 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -25,10 +23,6 @@ func TestPublicationReconciliationListenerCommittedRequestPostgreSQL(t *testing.
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	repo := persistence.NewSetupManagerRepository(db)
-	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
 	config, err := pgx.ParseConfig(testpostgres.URL(t, db))
 	if err != nil {
 		t.Fatal(err)
@@ -63,29 +57,42 @@ func TestPublicationReconciliationListenerCommittedRequestPostgreSQL(t *testing.
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+		VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
 
 	type result struct {
 		epoch, position uuid.UUID
-		changed         bool
+		guard           *persistence.PublicationReconciliationDeliveryGuard
 		err             error
 	}
 	dispatched := make(chan result, 4)
-	caught := make(chan struct{}, 1)
+	type catchup struct {
+		guards []persistence.PublicationReconciliationDeliveryGuard
+		err    error
+	}
+	caught := make(chan catchup, 4)
 	done := make(chan struct{})
+	listenerCtx, stopListener := context.WithCancel(ctx)
 	go func() {
 		defer close(done)
-		RunPublicationReconciliationListener(ctx, config, func(ctx context.Context, epoch, position uuid.UUID) error {
-			changed, err := repo.DispatchPublicationReconciliationPosition(ctx, epoch, position, client)
-			dispatched <- result{epoch, position, changed, err}
+		RunPublicationReconciliationListener(listenerCtx, config, func(ctx context.Context, epoch, position uuid.UUID) error {
+			guard, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position)
+			dispatched <- result{epoch, position, guard, err}
 			return err
-		}, func(context.Context) error {
-			caught <- struct{}{}
-			return nil // No timer or catch-up dispatch can mask a lost wake.
+		}, func(ctx context.Context) error {
+			guards, err := repo.ListPendingPublicationUpdates(ctx)
+			caught <- catchup{guards, err}
+			return err
 		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}()
-	defer func() { cancel(); <-done }()
+	defer func() { stopListener(); <-done }()
 	select {
-	case <-caught:
+	case got := <-caught:
+		if got.err != nil || len(got.guards) != 0 {
+			t.Fatalf("initial catch-up = %+v, want no pending changes", got)
+		}
 	case <-ctx.Done():
 		t.Fatal("listener did not subscribe")
 	}
@@ -100,6 +107,9 @@ func TestPublicationReconciliationListenerCommittedRequestPostgreSQL(t *testing.
 	if !errors.Is(err, rollback) {
 		t.Fatalf("rollback: %v", err)
 	}
+	if guard, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position); err != nil || guard != nil {
+		t.Fatalf("rolled-back pending update = %+v, %v", guard, err)
+	}
 	select {
 	case got := <-dispatched:
 		t.Fatalf("rolled-back request dispatched: %+v", got)
@@ -113,14 +123,48 @@ func TestPublicationReconciliationListenerCommittedRequestPostgreSQL(t *testing.
 	}
 	select {
 	case got := <-dispatched:
-		if got.epoch != epoch || got.position != position || !got.changed || got.err != nil {
-			t.Fatalf("dispatch = %+v, want exact committed identity and a job", got)
+		if got.epoch != epoch || got.position != position || got.guard == nil || got.err != nil {
+			t.Fatalf("notification = %+v, want exact committed pending update", got)
+		}
+		guard := got.guard
+		if guard.OutputEpoch != epoch || guard.PositionID != position || guard.ObservedGeneration <= 0 ||
+			guard.OperationID != uuid.Nil || guard.RiverJobID != 0 || guard.ClaimToken != uuid.Nil ||
+			guard.ApplicationAttempt != 0 || guard.RiverAttempt != 0 || guard.DeliveryEpoch != 0 {
+			t.Fatalf("unexpected direct pending guard: %+v", guard)
 		}
 	case <-ctx.Done():
 		t.Fatal("committed request did not dispatch")
 	}
-	var count int
-	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, persistence.PublicationReconciliationOperationKind).Scan(ctx, &count); err != nil || count != 1 {
-		t.Fatalf("reconciliation jobs=%d err=%v", count, err)
+	var operations, jobs int
+	if err := db.NewRaw(`SELECT (SELECT count(*) FROM operation WHERE kind='publication_reconcile_v1'),
+		(SELECT count(*) FROM river_job WHERE kind='publication_reconcile_v1')`).Scan(ctx, &operations, &jobs); err != nil || operations != 0 || jobs != 0 {
+		t.Fatalf("generic reconciliation operations=%d jobs=%d err=%v", operations, jobs, err)
+	}
+
+	// Reconnect catch-up must rediscover durable pending work even without a new
+	// notification. The notification callback deliberately did not consume it.
+	stopListener()
+	<-done
+	reconnected := make(chan catchup, 1)
+	reconnectCtx, stopReconnect := context.WithCancel(ctx)
+	reconnectDone := make(chan struct{})
+	go func() {
+		defer close(reconnectDone)
+		RunPublicationReconciliationListener(reconnectCtx, config, func(context.Context, uuid.UUID, uuid.UUID) error {
+			return nil
+		}, func(ctx context.Context) error {
+			guards, err := repo.ListPendingPublicationUpdates(ctx)
+			reconnected <- catchup{guards, err}
+			return err
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	defer func() { stopReconnect(); <-reconnectDone }()
+	select {
+	case got := <-reconnected:
+		if got.err != nil || len(got.guards) != 1 || got.guards[0].OutputEpoch != epoch || got.guards[0].PositionID != position || got.guards[0].ObservedGeneration <= 0 {
+			t.Fatalf("reconnect catch-up = %+v, want committed pending update", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("listener did not reconnect and catch up")
 	}
 }

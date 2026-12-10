@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -20,15 +21,67 @@ type publicationReconciliationBusyParker interface {
 	ParkPublicationReconciliationBusyAttempt(context.Context, persistence.PublicationReconciliationDeliveryGuard, int64, string) (bool, error)
 }
 
-// ReconcilePublication consumes one already-requested publication reconciliation.
-// The worker owns claim release on every error; nil means this delivery was
-// admitted as an audio upgrade or explicitly acknowledged as a no-op. Without
-// CURRENT, it is acknowledged only after persistence proves publication absent.
-//
-// A retained attempt is parked only after persistence atomically revalidates
-// both the delivery and the busy condition. For CURRENT publications, nil means
-// the delivery was admitted, safely parked, or explicitly acknowledged as a
-// proven no-op; without CURRENT, persistence proves absence before acknowledging.
+type pendingPublicationUpdatesRepository interface {
+	ReadPendingPublicationUpdate(context.Context, uuid.UUID, uuid.UUID) (*persistence.PublicationReconciliationDeliveryGuard, error)
+	ListPendingPublicationUpdates(context.Context) ([]persistence.PublicationReconciliationDeliveryGuard, error)
+}
+
+// ApplyPendingPublicationChanges plans one position's pending work without
+// creating a reconciliation delivery. Only a concrete publication admission
+// creates an operation and job.
+func (service *LibraryPublications) ApplyPendingPublicationChanges(ctx context.Context, epoch, positionID uuid.UUID) error {
+	repository, err := service.pendingPublicationUpdates()
+	if err != nil {
+		return err
+	}
+	guard, err := repository.ReadPendingPublicationUpdate(ctx, epoch, positionID)
+	if err != nil {
+		return fmt.Errorf("read pending publication update: %w", err)
+	}
+	if guard == nil {
+		return nil
+	}
+	return service.ReconcilePublication(ctx, *guard)
+}
+
+// DrainPendingPublicationChanges visits each pending position once, leaving
+// failed decisions durable and returning their errors after processing the batch.
+func (service *LibraryPublications) DrainPendingPublicationChanges(ctx context.Context) error {
+	repository, err := service.pendingPublicationUpdates()
+	if err != nil {
+		return err
+	}
+	pending, err := repository.ListPendingPublicationUpdates(ctx)
+	if err != nil {
+		return fmt.Errorf("list pending publication updates: %w", err)
+	}
+	var failures []error
+	for _, update := range pending {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, err)
+			break
+		}
+		// Re-read so a completed request or newly retained attempt can be skipped.
+		if err := service.ApplyPendingPublicationChanges(ctx, update.OutputEpoch, update.PositionID); err != nil {
+			failures = append(failures, fmt.Errorf("apply pending publication update for %s: %w", update.PositionID, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (service *LibraryPublications) pendingPublicationUpdates() (pendingPublicationUpdatesRepository, error) {
+	if service == nil || service.repository == nil {
+		return nil, errors.New("plan pending publication updates: service is unavailable")
+	}
+	repository, ok := service.repository.(pendingPublicationUpdatesRepository)
+	if !ok {
+		return nil, errors.New("plan pending publication updates: repository is unavailable")
+	}
+	return repository, nil
+}
+
+// ReconcilePublication plans an existing delivery or a pending generation.
+// The legacy worker owns claim release on errors for its claimed deliveries.
 func (service *LibraryPublications) ReconcilePublication(ctx context.Context, guard persistence.PublicationReconciliationDeliveryGuard) error {
 	if service == nil || service.repository == nil {
 		return fmt.Errorf("reconcile publication: service is unavailable")
@@ -45,6 +98,11 @@ func (service *LibraryPublications) ReconcilePublication(ctx context.Context, gu
 		return fmt.Errorf("reconcile publication: reconciliation context is incomplete")
 	}
 	if facts.HasActiveAttempt {
+		if guard.OperationID == uuid.Nil && guard.RiverJobID == 0 {
+			// A publication attempt started after this pending guard was read.
+			// Keep the request intact for the attempt's completion notification.
+			return nil
+		}
 		parked, err := parkBusyReconciliation(ctx, service.repository, guard, facts.RequestedGeneration)
 		if err != nil {
 			return fmt.Errorf("park reconciliation with retained publication attempt: %w", err)

@@ -672,26 +672,14 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				return err
 			}
 		}
-		requestExists, err := lockPublicationReconciliationRequest(ctx, tx, attempt.Epoch, attempt.PositionID)
-		if err != nil {
-			return fmt.Errorf("commit publication result: lock reconciliation request: %w", err)
-		}
-		if requestExists {
-			if providerRefresh {
-				if err := settleMusicBrainzPublicationDeltaTx(ctx, tx, attempt.Epoch, attempt.PositionID, input.ProviderTags.Refresh.DeltaDigest); err != nil {
+		if providerRefresh {
+			requestExists, err := lockPublicationReconciliationRequest(ctx, tx, attempt.Epoch, attempt.PositionID)
+			if err != nil {
+				return fmt.Errorf("commit publication result: lock reconciliation request: %w", err)
+			}
+			if requestExists {
+				if err := settleMusicBrainzPublicationDeltaTx(ctx, tx, attempt.Epoch, attempt.PositionID, input.ProviderTags); err != nil {
 					return fmt.Errorf("commit publication result: settle provider reconciliation: %w", err)
-				}
-			}
-			var scopes []string
-			if err := tx.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? ORDER BY scope`, attempt.Epoch, attempt.PositionID).Scan(ctx, &scopes); err != nil {
-				return fmt.Errorf("commit publication result: read dirty reconciliation scopes: %w", err)
-			}
-			// A refresh already has a successor from admission. Its existing
-			// notification wakes a parked successor after the attempt is removed;
-			// do not restamp newer or independent work on its behalf.
-			if len(scopes) != 0 && !providerRefresh {
-				if err := repository.RequestPublicationReconciliationWith(ctx, tx, attempt.Epoch, []uuid.UUID{attempt.PositionID}, scopes); err != nil {
-					return fmt.Errorf("commit publication result: wake reconciliation after settlement: %w", err)
 				}
 			}
 		}

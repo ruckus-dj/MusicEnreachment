@@ -118,6 +118,7 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 	publication_errors AS (
 		SELECT op.scan_operation_id,op.scan_attempt,op.id FROM ops op
 		WHERE op.publication AND op.state='failed'
+			AND ` + currentPublicationReconciliationVisible + `
 			-- A newer attempt must own the same position, epoch and intent.
 			AND NOT (op.kind='publish_track_v1' AND EXISTS (
 				SELECT 1 FROM track_publication_attempt attempt JOIN operation newer ON newer.id=attempt.operation_id

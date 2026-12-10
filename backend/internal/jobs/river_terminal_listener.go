@@ -33,7 +33,7 @@ func InstallRiverTerminalTrigger(ctx context.Context, database *sql.DB) error {
 				SELECT n.id FROM new_jobs n JOIN old_jobs o USING (id)
 				WHERE (n.kind IN ('scan_source_v1', 'analyze_source_v1', 'publication_auto_album_v1',
 					'automatic_album_first_lyrics_v1', 'automatic_album_first_cover_v1', 'automatic_album_position_v1',
-					'publish_track_v1', 'prepare_publication_assets_v1', 'library_edition_artwork_v1', 'publication_reconcile_v1', 'publication_source_cleanup_request_v1',
+					'publish_track_v1', 'prepare_publication_assets_v1', 'library_edition_artwork_v1', 'publication_source_cleanup_request_v1',
 					'incoming_matching_reconcile_v1', 'matching_evaluation_v1', 'matching_artist_calculation_v1', 'matching_fallback_calculation_v1', 'matching_apply_v1',
 					'matching_local_recheck_due_v1', 'matching_local_recheck_fetch_v1', 'matching_local_recheck_settlement_v1',
 						'musicbrainz_catalog_entity_v1', 'musicbrainz_ttl_fetch_v1', 'provider_fetch_v1', 'operation_v1')

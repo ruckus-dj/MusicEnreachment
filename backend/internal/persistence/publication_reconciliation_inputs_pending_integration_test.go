@@ -122,12 +122,20 @@ func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 	if _, err := f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=field_evidence-'__tracks' WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, pendingGraphTestReleaseKey).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	guard, _ := startPublicationReconciliationForResult(t, ctx, repo, f.guard.Epoch, position)
-	decision, err := repo.EvaluatePublicationReconciliationCurrent(ctx, release, guard, source.Endpoint, pendingGraphTestIdentity)
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return repo.RequestPublicationReconciliationWith(ctx, tx, f.guard.Epoch, []uuid.UUID{position}, []string{"publication_result_test"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := repo.ReadPendingPublicationUpdate(ctx, f.guard.Epoch, position)
+	if err != nil || guard == nil {
+		t.Fatalf("read initial pending publication update = %+v, %v", guard, err)
+	}
+	decision, err := repo.EvaluatePublicationReconciliationCurrent(ctx, release, *guard, source.Endpoint, pendingGraphTestIdentity)
 	if err != nil || decision.Action != AllNoop || decision.Noop == nil {
 		t.Fatalf("metadata-only missing-evidence baseline = %+v, %v", decision, err)
 	}
-	return pendingGraphFixture{f: f, repo: repo, cache: cache, source: source, release: release, position: position, guard: guard, witness: decision.Noop, releaseKey: pendingGraphTestReleaseKey}
+	return pendingGraphFixture{f: f, repo: repo, cache: cache, source: source, release: release, position: position, guard: *guard, witness: decision.Noop, releaseKey: pendingGraphTestReleaseKey}
 }
 
 func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, fixture pendingGraphFixture) {
@@ -171,14 +179,22 @@ func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, f
 		t.Fatal(err)
 	}
 	var requested int64
-	var pending int
 	if err := fixture.f.db.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`, fixture.guard.OutputEpoch, fixture.position).Scan(ctx, &requested); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.f.db.NewRaw(`SELECT count(*) FROM publication_reconciliation_event WHERE output_epoch=? AND position_id=? AND state='pending'`, fixture.guard.OutputEpoch, fixture.position).Scan(ctx, &pending); err != nil {
-		t.Fatal(err)
+	pending, err := fixture.repo.ReadPendingPublicationUpdate(ctx, fixture.guard.OutputEpoch, fixture.position)
+	if err != nil || pending == nil || pending.ObservedGeneration != requested {
+		t.Fatalf("accepted refresh pending update = %+v, %v; requested=%d", pending, err, requested)
 	}
-	if requested <= fixture.guard.ObservedGeneration || pending == 0 {
-		t.Fatalf("accepted refresh did not preserve a successor: requested=%d observed=%d pending=%d", requested, fixture.guard.ObservedGeneration, pending)
+	// Missing provider evidence cannot produce an exact metadata delta. The
+	// generic graph refresh must not invent a successor, but the already-pending
+	// change remains available for direct planning.
+	if requested != fixture.guard.ObservedGeneration {
+		t.Fatalf("generic graph refresh changed pending generation: requested=%d observed=%d", requested, fixture.guard.ObservedGeneration)
+	}
+	var genericOperations, genericJobs int
+	if err := fixture.f.db.NewRaw(`SELECT (SELECT count(*) FROM operation WHERE kind='publication_reconcile_v1'),
+		(SELECT count(*) FROM river_job WHERE kind='publication_reconcile_v1')`).Scan(ctx, &genericOperations, &genericJobs); err != nil || genericOperations != 0 || genericJobs != 0 {
+		t.Fatalf("generic reconciliation operations=%d jobs=%d err=%v", genericOperations, genericJobs, err)
 	}
 }

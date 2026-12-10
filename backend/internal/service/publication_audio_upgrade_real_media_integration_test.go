@@ -479,8 +479,8 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				t.Fatalf("associate higher-quality source: %v", err)
 			}
 
-			// Produce a genuine reconciliation request/job, claim its current River
-			// delivery, and let LibraryPublications build/freeze its own input witness.
+			// Request a direct pending update and let LibraryPublications build and
+			// freeze its own input witness without a generic reconciliation job.
 			var epoch uuid.UUID
 			if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 				t.Fatal(err)
@@ -496,29 +496,15 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 				t.Fatalf("create River inserter: %v", err)
 			}
 			repository.SetRiverInserter(inserter)
-			dispatched, err := repository.DispatchPendingPublicationReconciliations(ctx, inserter)
-			if err != nil || dispatched != 1 {
-				t.Fatalf("dispatch real reconciliation job = %d, %v", dispatched, err)
-			}
-			var reconciliationOperation uuid.UUID
-			var reconciliationJob int64
-			if err := db.NewRaw(`SELECT operation_id,registered_job_id FROM publication_reconciliation_event WHERE output_epoch=? AND position_id=? AND state='dispatched'`, epoch, positionID).Scan(ctx, &reconciliationOperation, &reconciliationJob); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, reconciliationJob); err != nil {
-				t.Fatal(err)
-			}
-			reconciliationGuard, result, err := repository.ClaimPublicationReconciliationDelivery(ctx, reconciliationOperation, reconciliationJob, 1)
-			if err != nil || result != persistence.PublicationReconciliationClaimed {
-				t.Fatalf("claim real reconciliation delivery = %s, %v", result, err)
-			}
 			reconciliationService := NewLibraryPublications(repository, registry, inserter, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}).
 				WithPublicationCoordinator(publication.NewCoordinator()).WithPublicationCommands(commands)
-			if err := reconciliationService.ReconcilePublication(ctx, reconciliationGuard); err != nil {
-				t.Fatalf("run real publication reconciliation: %v", err)
+			if err := reconciliationService.ApplyPendingPublicationChanges(ctx, epoch, positionID); err != nil {
+				t.Fatalf("apply real pending publication changes: %v", err)
 			}
-			if _, err := repository.ReleasePublicationReconciliationDelivery(ctx, reconciliationGuard); err != nil {
-				t.Fatalf("release admitted reconciliation delivery: %v", err)
+			var genericOperations, genericJobs int
+			if err := db.NewRaw(`SELECT (SELECT count(*) FROM operation WHERE kind='publication_reconcile_v1'),
+				(SELECT count(*) FROM river_job WHERE kind='publication_reconcile_v1')`).Scan(ctx, &genericOperations, &genericJobs); err != nil || genericOperations != 0 || genericJobs != 0 {
+				t.Fatalf("generic reconciliation operations=%d jobs=%d err=%v", genericOperations, genericJobs, err)
 			}
 			var upgradeAttempt persistence.TrackPublicationAttempt
 			if err := db.NewSelect().Model(&upgradeAttempt).Where("position_id=?", positionID).Scan(ctx); err != nil {

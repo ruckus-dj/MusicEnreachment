@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -28,8 +27,8 @@ func NotifyPublicationReconciliationPosition(ctx context.Context, tx bun.Tx, epo
 	return nil
 }
 
-// PublicationReconciliationSnapshot is source-free intent; settings are read by
-// the eventual operation consumer when it starts, not captured by producers.
+// PublicationReconciliationSnapshot is the source-free intent stored by legacy
+// reconciliation operations. New requests do not create operations.
 type PublicationReconciliationSnapshot struct {
 	Version     int       `json:"version"`
 	OutputEpoch uuid.UUID `json:"output_epoch"`
@@ -37,8 +36,9 @@ type PublicationReconciliationSnapshot struct {
 }
 
 // RequestPublicationReconciliationWith records explicit event-driven
-// obligations. Producers acquire the output-admission gate before domain locks
-// and mutations; replayed receipts must not call this helper.
+// obligations for existing CURRENT publications. Producers acquire the
+// output-admission gate before domain locks and mutations; replayed receipts
+// must not call this helper.
 func (repository *SetupManagerRepository) RequestPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch uuid.UUID, positions []uuid.UUID, scopes []string) error {
 	return requestPublicationReconciliationWith(ctx, tx, epoch, positions, scopes)
 }
@@ -84,9 +84,12 @@ func requestPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch 
 	for _, position := range positions {
 		var generation int64
 		if err := tx.NewRaw(`INSERT INTO publication_reconciliation_request(output_epoch,position_id,requested_generation)
-			VALUES (?, ?, 1) ON CONFLICT (output_epoch,position_id) DO UPDATE
+			SELECT ?::uuid, ?::uuid, 1 WHERE EXISTS (SELECT 1 FROM track_publication WHERE epoch=? AND position_id=?)
+			ON CONFLICT (output_epoch,position_id) DO UPDATE
 			SET requested_generation=publication_reconciliation_request.requested_generation+1
-			RETURNING requested_generation`, epoch, position).Scan(ctx, &generation); err != nil {
+			RETURNING requested_generation`, epoch, position, epoch, position).Scan(ctx, &generation); err == sql.ErrNoRows {
+			continue
+		} else if err != nil {
 			return fmt.Errorf("request publication reconciliation generation: %w", err)
 		}
 		for _, scope := range scopes {
@@ -94,37 +97,6 @@ func requestPublicationReconciliationWith(ctx context.Context, tx bun.Tx, epoch 
 				VALUES (?,?,?,?) ON CONFLICT (output_epoch,position_id,scope) DO UPDATE SET generation=EXCLUDED.generation`, epoch, position, scope, generation).Exec(ctx); err != nil {
 				return fmt.Errorf("mark publication reconciliation scope dirty: %w", err)
 			}
-		}
-		snapshot, err := json.Marshal(PublicationReconciliationSnapshot{Version: 1, OutputEpoch: epoch, PositionID: position})
-		if err != nil {
-			return err
-		}
-		var pendingOperation uuid.UUID
-		lookupErr := tx.NewRaw(`SELECT operation_id FROM publication_reconciliation_event WHERE output_epoch=? AND position_id=? AND state='pending' FOR UPDATE`, epoch, position).Scan(ctx, &pendingOperation)
-		if lookupErr == nil {
-			if _, err := tx.NewRaw(`UPDATE publication_reconciliation_event SET observed_generation=? WHERE operation_id=? AND state='pending'`, generation, pendingOperation).Exec(ctx); err != nil {
-				return fmt.Errorf("coalesce publication reconciliation event: %w", err)
-			}
-			if err := recordScanPipelineParkedPublicationSuccessor(ctx, tx, epoch, position, pendingOperation); err != nil {
-				return err
-			}
-			if err := NotifyPublicationReconciliationPosition(ctx, tx, epoch, position); err != nil {
-				return err
-			}
-			continue
-		}
-		if lookupErr != sql.ErrNoRows {
-			return fmt.Errorf("find pending publication reconciliation event: %w", lookupErr)
-		}
-		operationID, eventID := uuid.New(), uuid.New()
-		if _, err := tx.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES (?,?,'queued','queued',?::jsonb)`, operationID, PublicationReconciliationOperationKind, string(snapshot)).Exec(ctx); err != nil {
-			return fmt.Errorf("create publication reconciliation operation: %w", err)
-		}
-		if _, err := tx.NewRaw(`INSERT INTO publication_reconciliation_event(id,output_epoch,position_id,operation_id,observed_generation) VALUES (?,?,?,?,?)`, eventID, epoch, position, operationID, generation).Exec(ctx); err != nil {
-			return fmt.Errorf("record publication reconciliation event: %w", err)
-		}
-		if err := recordScanPipelineParkedPublicationSuccessor(ctx, tx, epoch, position, operationID); err != nil {
-			return err
 		}
 		if err := NotifyPublicationReconciliationPosition(ctx, tx, epoch, position); err != nil {
 			return err

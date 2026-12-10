@@ -83,11 +83,7 @@ func TestRecoverTerminalPublicationReconciliationJobPostgreSQL(t *testing.T) {
 func TestPublicationReconciliationDeliveryAttemptAndRepairFencesPostgreSQL(t *testing.T) {
 	t.Parallel()
 	repo, ctx, epoch, position := reconciliationDeliveryFixture(t)
-	if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"scope"})
-	}); err != nil {
-		t.Fatal(err)
-	}
+	reconciliationDeliveryRequest(t, repo, ctx, epoch, position, []string{"scope"})
 	failed := &reconciliationDeliveryInserter{fail: true}
 	if _, err := repo.DispatchPendingPublicationReconciliations(ctx, failed); err == nil {
 		t.Fatal("enqueue failure accepted")
@@ -156,11 +152,7 @@ func TestPublicationReconciliationDeliveryAttemptAndRepairFencesPostgreSQL(t *te
 	if _, err := repo.db.ExecContext(ctx, `UPDATE operation SET state='failed',stage='failed',safe_error='fixture',finished_at=now() WHERE id=?`, opID); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"repair"})
-	}); err != nil {
-		t.Fatal(err)
-	}
+	reconciliationDeliveryRequest(t, repo, ctx, epoch, position, []string{"repair"})
 	newOp, newJob := dispatch()
 	var eventEpoch int64
 	if err := repo.db.NewRaw(`SELECT delivery_epoch FROM publication_reconciliation_event WHERE operation_id=?`, newOp).Scan(ctx, &eventEpoch); err != nil || eventEpoch != 1 {
@@ -199,11 +191,7 @@ func TestUnpublishedPublicationReconciliationAcknowledgesObservedGenerationPostg
 	if err != nil || result != PublicationReconciliationClaimed {
 		t.Fatalf("claim unpublished reconciliation=%s err=%v", result, err)
 	}
-	if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"provider_refresh"})
-	}); err != nil {
-		t.Fatal(err)
-	}
+	reconciliationDeliveryRequest(t, repo, ctx, epoch, position, []string{"provider_refresh"})
 	var release uuid.UUID
 	if err := repo.db.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, position).Scan(ctx, &release); err != nil {
 		t.Fatal(err)
@@ -293,8 +281,46 @@ func reconciliationDeliveryFixture(t *testing.T) (*SetupManagerRepository, conte
 
 func reconciliationDeliveryRequest(t *testing.T, repo *SetupManagerRepository, ctx context.Context, epoch, position uuid.UUID, scopes []string) {
 	t.Helper()
+	// Legacy compatibility tests seed historical rows explicitly. The
+	// production request entry point must never create them.
 	err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, scopes)
+		var generation int64
+		if err := tx.NewRaw(`INSERT INTO publication_reconciliation_request(output_epoch,position_id,requested_generation)
+			VALUES (?,?,1) ON CONFLICT(output_epoch,position_id) DO UPDATE
+			SET requested_generation=publication_reconciliation_request.requested_generation+1
+			RETURNING requested_generation`, epoch, position).Scan(ctx, &generation); err != nil {
+			return err
+		}
+		for _, scope := range scopes {
+			if _, err := tx.NewRaw(`INSERT INTO publication_reconciliation_dirty_scope(output_epoch,position_id,scope,generation)
+				VALUES (?,?,?,?) ON CONFLICT(output_epoch,position_id,scope)
+				DO UPDATE SET generation=EXCLUDED.generation`, epoch, position, scope, generation).Exec(ctx); err != nil {
+				return err
+			}
+		}
+		var operationID uuid.UUID
+		err := tx.NewRaw(`SELECT operation_id FROM publication_reconciliation_event
+			WHERE output_epoch=? AND position_id=? AND state='pending'`, epoch, position).Scan(ctx, &operationID)
+		if err == nil {
+			_, err = tx.NewRaw(`UPDATE publication_reconciliation_event SET observed_generation=?
+				WHERE operation_id=?`, generation, operationID).Exec(ctx)
+			return err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		snapshot, err := json.Marshal(PublicationReconciliationSnapshot{Version: 1, OutputEpoch: epoch, PositionID: position})
+		if err != nil {
+			return err
+		}
+		operationID = uuid.New()
+		if _, err := tx.NewRaw(`INSERT INTO operation(id,kind,state,stage,input_snapshot)
+			VALUES (?,?,'queued','queued',?::jsonb)`, operationID, PublicationReconciliationOperationKind, string(snapshot)).Exec(ctx); err != nil {
+			return err
+		}
+		_, err = tx.NewRaw(`INSERT INTO publication_reconciliation_event(id,output_epoch,position_id,operation_id,observed_generation)
+			VALUES (?,?,?,?,?)`, uuid.New(), epoch, position, operationID, generation).Exec(ctx)
+		return err
 	})
 	if err != nil {
 		t.Fatal(err)

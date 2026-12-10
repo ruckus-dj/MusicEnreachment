@@ -56,6 +56,116 @@ func (repository *publicationReconciliationServiceRepository) ParkPublicationRec
 	return repository.parkResult, nil
 }
 
+type pendingPublicationUpdatesTestRepository struct {
+	publicationReconciliationServiceRepository
+	pending  []persistence.PublicationReconciliationDeliveryGuard
+	failedID uuid.UUID
+	readErr  error
+	resolved []persistence.PublicationReconciliationDeliveryGuard
+}
+
+func (repository *pendingPublicationUpdatesTestRepository) ReadPendingPublicationUpdate(
+	_ context.Context, epoch, positionID uuid.UUID,
+) (*persistence.PublicationReconciliationDeliveryGuard, error) {
+	if positionID == repository.failedID {
+		return nil, repository.readErr
+	}
+	for _, update := range repository.pending {
+		if update.OutputEpoch == epoch && update.PositionID == positionID {
+			return &update, nil
+		}
+	}
+	return nil, nil
+}
+
+func (repository *pendingPublicationUpdatesTestRepository) ListPendingPublicationUpdates(
+	context.Context,
+) ([]persistence.PublicationReconciliationDeliveryGuard, error) {
+	return repository.pending, nil
+}
+
+func (repository *pendingPublicationUpdatesTestRepository) ResolvePublicationReconciliationContext(
+	_ context.Context, guard persistence.PublicationReconciliationDeliveryGuard,
+) (*persistence.PublicationReconciliationContext, error) {
+	repository.resolved = append(repository.resolved, guard)
+	return repository.facts, nil
+}
+
+func TestApplyPendingPublicationChanges(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		pending bool
+		active  bool
+		wantAck int
+	}{
+		{name: "no pending work"},
+		{name: "newly retained attempt", pending: true, active: true},
+		{name: "no-op without a producer or output directory", pending: true, wantAck: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			guard := persistence.PublicationReconciliationDeliveryGuard{
+				OutputEpoch: uuid.New(), PositionID: uuid.New(), ObservedGeneration: 3,
+			}
+			repository := &pendingPublicationUpdatesTestRepository{
+				publicationReconciliationServiceRepository: publicationReconciliationServiceRepository{
+					facts: &persistence.PublicationReconciliationContext{
+						ReleaseID: uuid.New(), RequestedGeneration: 3,
+						HasCurrentPublication: true, HasActiveAttempt: tt.active,
+					},
+					decision: persistence.PublicationReconciliationDecision{
+						Action: persistence.AllNoop, Noop: &persistence.PublicationReconciliationNoop{},
+					},
+					ackResult: true, parkResult: true,
+				},
+			}
+			if tt.pending {
+				repository.pending = []persistence.PublicationReconciliationDeliveryGuard{guard}
+			}
+			service := newLibraryPublications(repository, nil, nil, tools.Platform{}).
+				WithPublicationCoordinator(publication.NewCoordinator())
+			if err := service.ApplyPendingPublicationChanges(t.Context(), guard.OutputEpoch, guard.PositionID); err != nil {
+				t.Fatal(err)
+			}
+			if repository.parked || repository.ackCalls != tt.wantAck || repository.evaluateCalls != tt.wantAck {
+				t.Fatalf("parked=%t, acknowledged=%d, evaluated=%d", repository.parked, repository.ackCalls, repository.evaluateCalls)
+			}
+			if tt.pending && (len(repository.resolved) != 1 || repository.resolved[0] != guard) {
+				t.Fatalf("resolved guards = %+v, want [%+v]", repository.resolved, guard)
+			}
+			if !tt.pending && len(repository.resolved) != 0 {
+				t.Fatalf("resolved guards = %+v with no pending work", repository.resolved)
+			}
+		})
+	}
+}
+
+func TestDrainPendingPublicationChangesContinuesAfterAnError(t *testing.T) {
+	epoch, broken, ready := uuid.New(), uuid.New(), uuid.New()
+	readErr := errors.New("pending update failed")
+	repository := &pendingPublicationUpdatesTestRepository{
+		publicationReconciliationServiceRepository: publicationReconciliationServiceRepository{
+			facts: &persistence.PublicationReconciliationContext{
+				ReleaseID: uuid.New(), RequestedGeneration: 1,
+			},
+			unpublishedAck: true,
+		},
+		pending: []persistence.PublicationReconciliationDeliveryGuard{
+			{OutputEpoch: epoch, PositionID: broken, ObservedGeneration: 1},
+			{OutputEpoch: epoch, PositionID: ready, ObservedGeneration: 1},
+		},
+		failedID: broken,
+		readErr:  readErr,
+	}
+	service := newLibraryPublications(repository, nil, nil, tools.Platform{}).
+		WithPublicationCoordinator(publication.NewCoordinator())
+	if err := service.DrainPendingPublicationChanges(t.Context()); !errors.Is(err, readErr) {
+		t.Fatalf("DrainPendingPublicationChanges() = %v, want %v", err, readErr)
+	}
+	if repository.unpublishedCalls != 1 || len(repository.resolved) != 1 || repository.resolved[0].PositionID != ready {
+		t.Fatalf("acknowledged=%d, resolved=%+v", repository.unpublishedCalls, repository.resolved)
+	}
+}
+
 func TestReconcilePublicationDefersExistingPublicationWithoutReplacingIt(t *testing.T) {
 	base, runtime, _, _, guard := automaticAdmissionFixture(t)
 	repository := &publicationReconciliationServiceRepository{

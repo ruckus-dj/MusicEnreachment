@@ -233,7 +233,19 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 				LEFT JOIN operation retained ON retained.id=attempt.operation_id AND retained.state='failed'
 				WHERE event.operation_id=op.id AND op.stage='waiting' AND op.state='failed' AND op.safe_error=?
 				  AND NOT EXISTS (SELECT 1 FROM scan_pipeline_publication successor WHERE successor.parent_operation_id=op.id)
+				  AND NOT EXISTS (SELECT 1 FROM scan_pipeline_publication_request request WHERE request.parent_operation_id=op.id)
 			) parked ON true
+		),
+		publication_requests AS (
+			SELECT request.position_id,request.output_epoch,
+				GREATEST(request.settled_at,retained.finished_at) AS settled_at,
+				(request.settled_at IS NULL AND retained.id IS NULL AND ns.singleton IS TRUE) AS pending,
+				(request.manual OR retained.id IS NOT NULL) AS manual
+			FROM work JOIN scan_pipeline_publication_request request ON request.parent_operation_id=work.id
+			LEFT JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=request.output_epoch
+			LEFT JOIN track_publication_attempt attempt ON request.settled_at IS NULL AND ns.singleton
+				AND attempt.position_id=request.position_id AND attempt.epoch=request.output_epoch
+			LEFT JOIN operation retained ON retained.id=attempt.operation_id AND retained.state='failed'
 		),
 		rechecks AS (
 			SELECT recheck.id,EXISTS (
@@ -269,6 +281,8 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			WHERE kind IN ('publication_reconcile_v1','publish_track_v1') AND (pending OR publication_retry_pending)
 		),
 		pending_publication_positions(position_id,output_epoch) AS (
+			SELECT position_id,output_epoch FROM publication_requests WHERE pending
+			UNION ALL
 			SELECT event.position_id,event.output_epoch FROM pending_publication_ops op
 			JOIN publication_reconciliation_event event ON event.operation_id=op.id
 			WHERE op.kind='publication_reconcile_v1'
@@ -332,11 +346,13 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			(SELECT count(DISTINCT local_position.id) FROM pending_publication_positions pending
 			 JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=pending.output_epoch
 			 JOIN release_track local_position ON local_position.id=pending.position_id) AS publication_pending,
-			(EXISTS (SELECT 1 FROM pending_publication_ops) OR EXISTS (SELECT 1 FROM albums WHERE pending))
+			(EXISTS (SELECT 1 FROM publication_requests WHERE pending) OR
+			 EXISTS (SELECT 1 FROM pending_publication_ops) OR EXISTS (SELECT 1 FROM albums WHERE pending))
 				AS publication_work_pending,
-			(SELECT count(*) FROM ops WHERE kind IN ('publication_reconcile_v1','publish_track_v1') AND state='failed' AND stage<>'waiting') +
+			(SELECT count(*) FROM ops WHERE kind IN ('publication_reconcile_v1','publish_track_v1') AND state='failed' AND stage NOT IN ('waiting','retired')) +
 			(SELECT count(*) FROM albums WHERE failed) AS publication_failed,
 			(SELECT count(*) FROM ops WHERE publication_manual) +
+				(SELECT count(DISTINCT position_id) FROM publication_requests WHERE manual) +
 				(SELECT count(*) FROM rechecks WHERE manual) +
 				(SELECT count(DISTINCT manual_failure_position_id) FROM albums WHERE manual_failure_reason IS NOT NULL) AS publication_manual,
 			(SELECT jsonb_agg(to_jsonb(failure) ORDER BY release_id,reason) FROM artwork_failures failure) AS artwork_failures,
@@ -348,6 +364,7 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 				 WHERE link.scan_operation_id=scan.scan_operation_id AND link.scan_attempt=scan.scan_attempt),
 				(SELECT max(acknowledged_at) FROM dispositions),
 				(SELECT max(settled_at) FROM ops),
+				(SELECT max(settled_at) FROM publication_requests),
 				(SELECT max(settled_at) FROM matching_runs JOIN scan_pipeline_recheck_completion ON parent_run_id=matching_runs.run_id),
 				(SELECT max(settled_at) FROM albums)) AS last_settlement
 		FROM scan`

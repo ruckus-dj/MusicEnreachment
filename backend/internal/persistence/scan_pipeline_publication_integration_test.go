@@ -4,30 +4,128 @@ package persistence
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
-func TestScanPipelineAttributesEverySourceSelectionReconciliation(t *testing.T) {
+func TestPendingPublicationWakeAfterAttemptDeletion(t *testing.T) {
+	t.Parallel()
+	for _, pending := range []bool{false, true} {
+		name := "without dirty work"
+		if pending {
+			name = "with dirty work"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			fixture := newPublicationExecutionFixture(t)
+			db, guard := fixture.db, fixture.guard
+			if pending {
+				repository := NewSetupManagerRepository(db)
+				if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+					if _, err := tx.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,
+						ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+						VALUES (?,?,?,'published.flac','{}','{}','{}','{}',1,now())`,
+						guard.ExpectedPositionID, guard.Epoch, uuid.New()).Exec(ctx); err != nil {
+						return err
+					}
+					return repository.RequestPublicationReconciliationWith(ctx, tx, guard.Epoch,
+						[]uuid.UUID{guard.ExpectedPositionID}, []string{"automatic_matching"})
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			listener, err := pgx.Connect(ctx, testpostgres.URL(t, db))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close(ctx)
+			if _, err := listener.Exec(ctx, `LISTEN publication_reconciliation_wake`); err != nil {
+				t.Fatal(err)
+			}
+			deleteAttempt := func(ctx context.Context, tx bun.Tx) error {
+				if _, err := tx.NewRaw(`DELETE FROM track_publication_attempt WHERE operation_id=?`, guard.OperationID).Exec(ctx); err != nil {
+					return err
+				}
+				_, err := tx.NewRaw(`UPDATE operation SET state='succeeded',stage='finished',finished_at=now()
+					WHERE id=?`, guard.OperationID).Exec(ctx)
+				return err
+			}
+			assertQuiet := func() {
+				t.Helper()
+				quietCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+				defer cancel()
+				if notification, err := listener.WaitForNotification(quietCtx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("unexpected wake: %+v, %v", notification, err)
+				}
+			}
+			if pending {
+				rollback := errors.New("roll back attempt deletion")
+				err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+					if err := deleteAttempt(ctx, tx); err != nil {
+						return err
+					}
+					return rollback
+				})
+				if !errors.Is(err, rollback) {
+					t.Fatal(err)
+				}
+				assertQuiet()
+			}
+			if err := db.RunInTx(ctx, nil, deleteAttempt); err != nil {
+				t.Fatal(err)
+			}
+			if !pending {
+				assertQuiet()
+				return
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			wake, err := listener.WaitForNotification(waitCtx)
+			if err != nil || wake.Payload != guard.Epoch.String()+":"+guard.ExpectedPositionID.String() {
+				t.Fatalf("attempt deletion wake = %+v, %v", wake, err)
+			}
+		})
+	}
+}
+
+func TestScanPipelineAttributesReconciliationOnlyForCurrentPublications(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	fixture := newPublicationExecutionFixture(t)
 	repository := NewSetupManagerRepository(fixture.db)
-	secondPosition, variant, association, parent := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	unpublished := fixture.guard.ExpectedPositionID
+	epoch := fixture.guard.Epoch
+	published, stale := uuid.New(), uuid.New()
+	variant, association := uuid.New(), uuid.New()
+	sourceParent, matchingParent := uuid.New(), uuid.New()
 	if err := fixture.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
 		for _, stmt := range []struct {
 			query string
 			args  []any
 		}{
 			{`INSERT INTO release_track(id,release_id,track_id,medium,position)
-				SELECT ?,release_id,track_id,medium,position+1 FROM release_track WHERE id=?`, []any{secondPosition, fixture.guard.ExpectedPositionID}},
+				SELECT ?::uuid,release_id,track_id,medium,position+1 FROM release_track WHERE id=?
+				UNION ALL
+				SELECT ?::uuid,release_id,track_id,medium,position+2 FROM release_track WHERE id=?`,
+				[]any{published, unpublished, stale, unpublished}},
+			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,
+				actual_metadata,actual_assets,quality_policy_version,validated_at)
+				VALUES (?,?,?,'published.flac','{}','{}','{}','{}',1,now()),
+				(?,?,?,'stale.flac','{}','{}','{}','{}',1,now())`,
+				[]any{published, epoch, uuid.New(), stale, uuid.New(), uuid.New()}},
 			{`INSERT INTO media_variant(id,size_bytes) VALUES(?,10)`, []any{variant}},
 			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
 				SELECT ?,track_id,?,false,true,'manual','{}' FROM release_track WHERE id=?`,
-				[]any{association, variant, fixture.guard.ExpectedPositionID}},
+				[]any{association, variant, unpublished}},
 		} {
 			if _, err := tx.NewRaw(stmt.query, stmt.args...).Exec(ctx); err != nil {
 				return err
@@ -38,24 +136,50 @@ func TestScanPipelineAttributesEverySourceSelectionReconciliation(t *testing.T) 
 			FROM track_source WHERE id=?`, association).Scan(ctx, &sources); err != nil {
 			return err
 		}
-		return repository.applyFirstPublicationSourceSelection(ctx, tx, fixture.guard.ExpectedPositionID, fixture.guard.Epoch, parent,
+		if err := repository.applyFirstPublicationSourceSelection(ctx, tx, unpublished, epoch, sourceParent,
 			PublicationSourceSelection{MediaVariantID: variant}, PublicationAudioInput{MediaVariantID: variant},
-			FirstPublicationSourceSelection{AssociationID: association, Associations: sources})
+			FirstPublicationSourceSelection{AssociationID: association, Associations: sources}); err != nil {
+			return err
+		}
+		return requestMatchingApplyPublicationReconciliation(ctx, fixture.db, tx, matchingParent,
+			[]uuid.UUID{unpublished, published, stale})
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var positions []uuid.UUID
-	if err := fixture.db.NewRaw(`SELECT event.position_id FROM scan_pipeline_publication edge
-		JOIN publication_reconciliation_event event ON event.operation_id=edge.operation_id
-		WHERE edge.parent_operation_id=? AND event.state='pending'`, parent).Scan(ctx, &positions); err != nil {
+	if err := fixture.db.NewRaw(`SELECT position_id FROM publication_reconciliation_request`).Scan(ctx, &positions); err != nil {
 		t.Fatal(err)
 	}
-	seen := make(map[uuid.UUID]bool, len(positions))
-	for _, position := range positions {
-		seen[position] = true
+	if len(positions) != 1 || positions[0] != published {
+		t.Fatalf("reconciliation requested for %v, want only current position %s", positions, published)
 	}
-	if len(positions) != 2 || !seen[fixture.guard.ExpectedPositionID] || !seen[secondPosition] {
-		t.Fatalf("source selection must attribute reconciliation for both borrowing positions: %v", positions)
+	for _, parent := range []uuid.UUID{sourceParent, matchingParent} {
+		var attributed []uuid.UUID
+		if err := fixture.db.NewRaw(`SELECT position_id FROM scan_pipeline_publication_request
+			WHERE parent_operation_id=? AND settled_at IS NULL`, parent).Scan(ctx, &attributed); err != nil {
+			t.Fatal(err)
+		}
+		if len(attributed) != 1 || attributed[0] != published {
+			t.Fatalf("scan parent %s attributed to %v, want only current position %s", parent, attributed, published)
+		}
+	}
+	var legacyOperations int
+	if err := fixture.db.NewRaw(`SELECT count(*) FROM operation WHERE kind='publication_reconcile_v1'`).
+		Scan(ctx, &legacyOperations); err != nil || legacyOperations != 0 {
+		t.Fatalf("new requests wrote %d legacy operations, err=%v", legacyOperations, err)
+	}
+	if err := fixture.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return settleScanPipelinePublicationReconciliation(ctx, tx, epoch, published, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var pendingParents []uuid.UUID
+	if err := fixture.db.NewRaw(`SELECT parent_operation_id FROM scan_pipeline_publication_request
+		WHERE settled_at IS NULL`).Scan(ctx, &pendingParents); err != nil {
+		t.Fatal(err)
+	}
+	if len(pendingParents) != 1 || pendingParents[0] != matchingParent {
+		t.Fatalf("settling generation 1 left pending parents %v, want only %s", pendingParents, matchingParent)
 	}
 }
 
@@ -64,7 +188,6 @@ func TestScanPipelineCountsDistinctPendingPublicationPositions(t *testing.T) {
 	ctx := t.Context()
 	fixture := newPublicationExecutionFixture(t)
 	db, guard := fixture.db, fixture.guard
-	repository := NewSetupManagerRepository(db)
 	inventory := NewSourceInventoryRepository(db)
 	scan, group, matching, second := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -82,19 +205,21 @@ func TestScanPipelineCountsDistinctPendingPublicationPositions(t *testing.T) {
 				VALUES(?,1,?,clock_timestamp())`, []any{group, matching}},
 			{`INSERT INTO release_track(id,release_id,track_id,medium,position)
 				SELECT ?,release_id,track_id,medium,position+1 FROM release_track WHERE id=?`, []any{second, guard.ExpectedPositionID}},
-			{`INSERT INTO scan_pipeline_publication VALUES(?,?)`, []any{matching, guard.OperationID}},
+			// A migrated request can predate first publication. New writers
+			// only request reconciliation for current publications.
+			{`WITH requested AS (
+				INSERT INTO publication_reconciliation_request(output_epoch,position_id,requested_generation)
+				VALUES (?,?,1),(?,?,1) RETURNING output_epoch,position_id
+			) INSERT INTO publication_reconciliation_dirty_scope(output_epoch,position_id,scope,generation)
+				SELECT output_epoch,position_id,'automatic_matching',1 FROM requested`,
+				[]any{guard.Epoch, guard.ExpectedPositionID, guard.Epoch, second}},
 		} {
 			if _, err := tx.NewRaw(stmt.query, stmt.args...).Exec(ctx); err != nil {
 				return err
 			}
 		}
-		if err := repository.RequestPublicationReconciliationWith(ctx, tx, guard.Epoch,
-			[]uuid.UUID{guard.ExpectedPositionID, second}, []string{"automatic_matching"}); err != nil {
-			return err
-		}
-		if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_publication
-			SELECT ?,operation_id FROM publication_reconciliation_event WHERE position_id IN (?,?)`,
-			matching, guard.ExpectedPositionID, second).Exec(ctx); err != nil {
+		if err := recordScanPipelinePublicationEvents(ctx, tx, matching, guard.Epoch,
+			[]uuid.UUID{guard.ExpectedPositionID, second}); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`WITH planner AS (
@@ -129,13 +254,20 @@ func TestScanPipelineCountsDistinctPendingPublicationPositions(t *testing.T) {
 			t.Fatalf("%s: pending=%d, finished=%v; status=%+v, err=%v", phase, pending, finished, status, err)
 		}
 	}
-	assertPending("overlapping reconcile, track and album work", 2, false)
+	assertPending("overlapping reconciliation requests and album work", 2, false)
 
-	exec(`WITH done AS (
-		UPDATE publication_reconciliation_event SET state='completed',completed_at=clock_timestamp()
-		WHERE position_id IN (?,?) RETURNING operation_id
-	) UPDATE operation SET state='succeeded',stage='finished',finished_at=clock_timestamp()
-	WHERE id IN (SELECT operation_id FROM done)`, guard.ExpectedPositionID, second)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := linkScanPipelinePublicationReconciliation(ctx, tx, guard.Epoch, guard.ExpectedPositionID,
+			1, guard.OperationID); err != nil {
+			return err
+		}
+		if err := settleScanPipelinePublicationReconciliation(ctx, tx, guard.Epoch, guard.ExpectedPositionID, 1); err != nil {
+			return err
+		}
+		return settleScanPipelinePublicationReconciliation(ctx, tx, guard.Epoch, second, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	assertPending("uninitialized album counts only live positions", 2, false)
 
 	obsoleteEpoch := uuid.New()
@@ -230,7 +362,7 @@ func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 		name    string
 		discard bool
 	}{
-		{name: "successful result wakes a successor"},
+		{name: "successful result unblocks the pending update"},
 		{name: "retained terminal attempt needs manual retry", discard: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -239,11 +371,6 @@ func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 			fixture := preparePublicationResultFixture(t)
 			repository := NewSetupManagerRepository(fixture.db)
 			inventory := NewSourceInventoryRepository(fixture.db)
-			guard, _ := startPublicationReconciliationForResult(t, ctx, repository, fixture.guard.Epoch, fixture.guard.ExpectedPositionID)
-			parked, err := repository.ParkPublicationReconciliationBusyAttempt(ctx, guard, guard.ObservedGeneration, PublicationReconciliationBusyAttemptReason)
-			if err != nil || !parked {
-				t.Fatalf("park reconciliation: %t, %v", parked, err)
-			}
 			scan, group, matching := uuid.New(), uuid.New(), uuid.New()
 			exec := func(query string, args ...any) {
 				t.Helper()
@@ -259,7 +386,23 @@ func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 			exec(`INSERT INTO scan_pipeline_match_request VALUES(?,1,?,1,false)`, scan, group)
 			exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
 				VALUES(?,1,?,clock_timestamp())`, group, matching)
-			exec(`INSERT INTO scan_pipeline_publication VALUES(?,?)`, matching, guard.OperationID)
+			if err := fixture.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				if _, err := tx.NewRaw(`WITH requested AS (
+					INSERT INTO publication_reconciliation_request(output_epoch,position_id,requested_generation)
+					VALUES (?,?,1) RETURNING output_epoch,position_id
+				) INSERT INTO publication_reconciliation_dirty_scope(output_epoch,position_id,scope,generation)
+					SELECT output_epoch,position_id,'automatic_matching',1 FROM requested`,
+					fixture.guard.Epoch, fixture.guard.ExpectedPositionID).Exec(ctx); err != nil {
+					return err
+				}
+				return recordScanPipelinePublicationEvents(ctx, tx, matching, fixture.guard.Epoch, []uuid.UUID{fixture.guard.ExpectedPositionID})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			blocked, err := repository.ReadPendingPublicationUpdate(ctx, fixture.guard.Epoch, fixture.guard.ExpectedPositionID)
+			if err != nil || blocked != nil {
+				t.Fatalf("a retained attempt must block the update: %+v, %v", blocked, err)
+			}
 
 			if tc.discard {
 				exec(`UPDATE river_job SET state='discarded',finalized_at=clock_timestamp() WHERE id=?`, fixture.guard.RiverJobID)
@@ -276,20 +419,36 @@ func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 				}
 				return
 			}
+			if err := fixture.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				return linkScanPipelinePublicationReconciliation(ctx, tx, fixture.guard.Epoch, fixture.guard.ExpectedPositionID,
+					1, fixture.guard.OperationID)
+			}); err != nil {
+				t.Fatal(err)
+			}
 			committed, err := repository.CommitPublicationResult(ctx, fixture.guard, publicationResultForFixture(fixture))
 			if err != nil || !committed {
 				t.Fatalf("commit publication: %t, %v", committed, err)
 			}
-			var successor uuid.UUID
-			err = fixture.db.NewRaw(`SELECT edge.operation_id FROM scan_pipeline_publication edge
-				JOIN publication_reconciliation_event event ON event.operation_id=edge.operation_id
-				WHERE edge.parent_operation_id=? AND event.state='pending'`, guard.OperationID).Scan(ctx, &successor)
-			if err != nil || successor == uuid.Nil || successor == guard.OperationID {
-				t.Fatalf("publication result did not attach its reconciliation wake: %s, %v", successor, err)
+			pending, err := repository.ReadPendingPublicationUpdate(ctx, fixture.guard.Epoch, fixture.guard.ExpectedPositionID)
+			if err != nil || pending == nil || pending.ObservedGeneration != 1 {
+				t.Fatalf("publication result did not unblock its pending generation: %+v, %v", pending, err)
 			}
 			status, err := inventory.ReadScanPipelineStatus(ctx, scan, 1)
 			if err != nil || status.FinishedAt != nil || status.Publication.Pending != 1 || status.Publication.ManualRequired != 0 {
-				t.Fatalf("successor must replace parked reconciliation: %+v, %v", status, err)
+				t.Fatalf("scan must remain open until the pending generation is settled: %+v, %v", status, err)
+			}
+			if err := fixture.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				acknowledged, err := repository.AcknowledgePublicationReconciliationDeliveryWith(ctx, tx, *pending)
+				if err == nil && !acknowledged {
+					return errors.New("pending reconciliation was not acknowledged")
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			status, err = inventory.ReadScanPipelineStatus(ctx, scan, 1)
+			if err != nil || status.FinishedAt == nil || status.Publication.Pending != 0 {
+				t.Fatalf("acknowledging the generation must settle the scan: %+v, %v", status, err)
 			}
 		})
 	}

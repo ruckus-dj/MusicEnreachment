@@ -355,7 +355,6 @@ func Run(ctx context.Context, config Config) error {
 	publicationLyricsPreparationWorker := jobs.NewPublicationLyricsPreparationWorker(libraryPublications, operationService)
 	obsoleteOutputCleanupRunner := service.NewObsoletePublicationOutputCleanupRunner(setupManagerRepository, registry, publicationCoordinator, nil)
 	obsoleteOutputCleanupWorker := jobs.NewObsoletePublicationOutputCleanupWorker(obsoleteOutputCleanupRunner)
-	publicationReconciliationWorker := jobs.NewPublicationReconciliationWorker(setupManagerRepository, libraryPublications, operationService)
 	publicationAutoAlbumWorker := jobs.NewPublicationAutoAlbumWorker(setupManagerRepository, libraryPublications)
 	publicationAutoAlbumWorker.SetIncomingGroupsRefresher(incomingGroups)
 	publicationSourceCleanupRequestWorker := jobs.NewPublicationSourceCleanupRequestWorker(
@@ -426,7 +425,6 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, publicationLyricsPreparationWorker)
 		registerLibraryDeletionWorker(workers, libraryDeletionWorker)
 		river.AddWorker(workers, obsoleteOutputCleanupWorker)
-		river.AddWorker(workers, publicationReconciliationWorker)
 		river.AddWorker(workers, publicationSourceCleanupRequestWorker)
 		river.AddWorker(workers, incomingMatchingReconcileWorker)
 		river.AddWorker(workers, jobs.NewSourceAnalysisRootWakeWorker(sourceAnalysis, setupManagerRepository))
@@ -555,7 +553,7 @@ func Run(ctx context.Context, config Config) error {
 	enrichmentHandoff := jobs.NewMusicBrainzEnrichmentHandoff()
 	catchUpTerminalHandoffs := func(ctx context.Context) error {
 		enrichmentHandoff.Wake()
-		_, reconcileErr := setupManagerRepository.DispatchPendingPublicationReconciliations(ctx, riverSlot)
+		publicationUpdateErr := libraryPublications.DrainPendingPublicationChanges(ctx)
 		ttlErr := jobs.RecoverTerminalMusicBrainzTTL(ctx, setupManagerRepository, operationService, nil)
 		return parkDuringToolInstallation(errors.Join(ttlErr, setupManagerRepository.RecoverTerminalSourceScanHandoffs(ctx),
 			sourceInventory.RecoverTerminalSourceAnalysisDeliveries(ctx),
@@ -567,7 +565,7 @@ func Run(ctx context.Context, config Config) error {
 			setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, 0, riverSlot),
 			setupManagerRepository.RecoverTerminalPublications(ctx),
 			matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx),
-			catchUpLocalRechecks(ctx), reconcileErr))
+			catchUpLocalRechecks(ctx), publicationUpdateErr))
 	}
 	handoffContext, stopHandoff := context.WithCancel(ctx)
 	enrichmentDispatcher := service.NewProviderEnrichmentDispatcher(registry, persistence.NewProviderCacheRepository(db), riverSlot)
@@ -644,9 +642,6 @@ func Run(ctx context.Context, config Config) error {
 					return parkDuringToolInstallation(setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, jobID, riverSlot))
 				case (persistence.AutomaticAlbumFirstLyricsArgs{}).Kind():
 					return parkDuringToolInstallation(setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, jobID, riverSlot))
-				case persistence.PublicationReconciliationOperationKind:
-					_, err := setupManagerRepository.RecoverTerminalPublicationReconciliationJob(ctx, jobID, riverSlot)
-					return parkDuringToolInstallation(err)
 				case (persistence.PublicationSourceCleanupRequestArgs{}).Kind():
 					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequest(ctx, jobID, riverSlot))
 				case persistence.IncomingMatchingReconcileJobKind:
@@ -681,22 +676,20 @@ func Run(ctx context.Context, config Config) error {
 				return setupManagerRepository.CatchUpPublicationCleanupHoldWaits(ctx, riverSlot)
 			}, logger)
 	}()
-	publicationReconciliationDone := make(chan struct{})
+	publicationUpdatesDone := make(chan struct{})
 	defer func() {
 		stopHandoff()
-		<-publicationReconciliationDone
+		<-publicationUpdatesDone
 	}()
 	go func() {
-		defer close(publicationReconciliationDone)
+		defer close(publicationUpdatesDone)
 		jobs.RunPublicationReconciliationListener(
 			handoffContext, riverListenerPool.Config().ConnConfig,
 			func(ctx context.Context, epoch, position uuid.UUID) error {
-				_, err := setupManagerRepository.DispatchPublicationReconciliationPosition(ctx, epoch, position, riverSlot)
-				return parkDuringToolInstallation(err)
+				return parkDuringToolInstallation(libraryPublications.ApplyPendingPublicationChanges(ctx, epoch, position))
 			},
 			func(ctx context.Context) error {
-				_, err := setupManagerRepository.DispatchPendingPublicationReconciliations(ctx, riverSlot)
-				return parkDuringToolInstallation(err)
+				return parkDuringToolInstallation(libraryPublications.DrainPendingPublicationChanges(ctx))
 			},
 			logger,
 		)

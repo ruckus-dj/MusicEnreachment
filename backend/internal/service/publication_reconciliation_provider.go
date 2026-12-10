@@ -26,7 +26,7 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	delta *persistence.PublicationMusicBrainzDelta,
 ) (bool, error) {
 	repository, ok := service.repository.(reconciliationProviderRepository)
-	if !ok || service.coordinator == nil || service.commands == nil || service.river == nil {
+	if !ok || service.coordinator == nil {
 		return false, errors.New("provider reconciliation dependencies are unavailable")
 	}
 	configReader, ok := service.settings.(matchingConfigurationReader)
@@ -112,6 +112,9 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	if reflect.DeepEqual(desired, snapshot.Current.Metadata.Tags) && target == snapshot.Current.Record.RelativePath {
 		return false, nil
 	}
+	if service.commands == nil || service.river == nil {
+		return false, errors.New("provider reconciliation admission dependencies are unavailable")
+	}
 	projection.Tags = patch
 	refresh := &persistence.PublicationProviderTagRefresh{
 		TargetRelativePath: target, DeltaDigest: delta.Digest(),
@@ -173,7 +176,7 @@ func planReconciliationProviderPath(
 			return current, nil, nil
 		}
 	}
-	plan := func(changes map[string]string, before bool) ([]persistence.PublicationNamespaceNode, error) {
+	candidates := func(changes map[string]string) ([]publication.NamespaceCandidate, error) {
 		tokens := make(map[string]string, len(first.TemplateTokens)+len(changes))
 		for key, value := range first.TemplateTokens {
 			tokens[key] = value
@@ -201,36 +204,34 @@ func planReconciliationProviderPath(
 		}
 		copyContext := *first
 		copyContext.TemplateTokens = tokens
-		candidates, err := firstPublicationNamespaceCandidates(&copyContext, template, components, snapshot.ReleaseID, snapshot.PositionID)
-		if err != nil {
-			return nil, err
-		}
-		if before || strings.Join(components, "/") == current {
-			return planCurrentComparisonNamespace(ctx, root, snapshot.PositionID, candidates, first.NamespaceClaims, current, &claim)
-		}
-		// Do not let first-publication planning reuse an older same-position
-		// filename: a refresh moves only to the newly rendered target (or its
-		// normal collision suffix). The existing claims still occupy their names.
-		claims := append([]persistence.PublicationNamespaceClaim(nil), first.NamespaceClaims...)
-		otherOwner := uuid.New()
-		for otherOwner == snapshot.PositionID {
-			otherOwner = uuid.New()
-		}
-		for i := range claims {
-			if claims[i].NodeKind == "file" && claims[i].OwnerPositionID != nil && *claims[i].OwnerPositionID == snapshot.PositionID {
-				claims[i].OwnerPositionID = &otherOwner
-			}
-		}
-		return planFirstPublicationNamespace(ctx, root, snapshot.PositionID, candidates, claims)
+		return firstPublicationNamespaceCandidates(&copyContext, template, components, snapshot.ReleaseID, snapshot.PositionID)
 	}
-	before, err := plan(delta.BeforePathTokens, true)
+	beforeCandidates, err := candidates(delta.BeforePathTokens)
+	if err != nil {
+		return "", nil, err
+	}
+	afterCandidates, afterErr := candidates(delta.AfterPathTokens)
+	// Identical candidates prove there is no path work even if CURRENT differs
+	// from the raw rendering (for example, because of collision resolution).
+	if afterErr == nil && reflect.DeepEqual(beforeCandidates, afterCandidates) {
+		return current, nil, nil
+	}
+	before, err := planCurrentComparisonNamespace(ctx, root, snapshot.PositionID, beforeCandidates, first.NamespaceClaims, current, &claim)
 	if err != nil {
 		return "", nil, err
 	}
 	if reconciliationNamespaceFile(before) != current {
 		return current, nil, nil
 	}
-	after, err := plan(delta.AfterPathTokens, false)
+	if afterErr != nil {
+		return "", nil, afterErr
+	}
+	var after []persistence.PublicationNamespaceNode
+	if afterCandidates[len(afterCandidates)-1].RelativePath == current {
+		after, err = planCurrentComparisonNamespace(ctx, root, snapshot.PositionID, afterCandidates, first.NamespaceClaims, current, &claim)
+	} else {
+		after, err = planReconciliationProviderMove(ctx, root, snapshot.PositionID, afterCandidates, first.NamespaceClaims)
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -239,6 +240,29 @@ func planReconciliationProviderPath(
 		return "", nil, persistence.ErrPublicationAdmissionConflict
 	}
 	return target, after, nil
+}
+
+func planReconciliationProviderMove(
+	ctx context.Context,
+	root string,
+	positionID uuid.UUID,
+	candidates []publication.NamespaceCandidate,
+	existing []persistence.PublicationNamespaceClaim,
+) ([]persistence.PublicationNamespaceNode, error) {
+	// Do not let first-publication planning reuse an older same-position
+	// filename: a refresh moves only to the newly rendered target (or its
+	// normal collision suffix). The existing claims still occupy their names.
+	claims := append([]persistence.PublicationNamespaceClaim(nil), existing...)
+	otherOwner := uuid.New()
+	for otherOwner == positionID {
+		otherOwner = uuid.New()
+	}
+	for i := range claims {
+		if claims[i].NodeKind == "file" && claims[i].OwnerPositionID != nil && *claims[i].OwnerPositionID == positionID {
+			claims[i].OwnerPositionID = &otherOwner
+		}
+	}
+	return planFirstPublicationNamespace(ctx, root, positionID, candidates, claims)
 }
 
 func reconciliationNamespaceFile(nodes []persistence.PublicationNamespaceNode) string {

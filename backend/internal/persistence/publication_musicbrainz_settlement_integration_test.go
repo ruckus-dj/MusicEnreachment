@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
@@ -16,15 +17,26 @@ func TestSettleMusicBrainzPublicationDeltaPostgreSQL(t *testing.T) {
 		name        string
 		unavailable bool
 		sameDigest  bool
+		newer       bool
 		wantPresent bool
 	}{
 		{name: "exact delta", sameDigest: true},
 		{name: "newer delta", wantPresent: true},
+		{name: "same digest at a newer generation", sameDigest: true, newer: true, wantPresent: true},
 		{name: "unavailable payload", unavailable: true, sameDigest: true, wantPresent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			repo, ctx, epoch, position := reconciliationDeliveryFixture(t)
-			reconciliationDeliveryRequest(t, repo, ctx, epoch, position, []string{musicbrainzMetadataReconciliationScope, "other"})
+			if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication
+					(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+					VALUES (?,?,?,'A.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New()); err != nil {
+					return err
+				}
+				return requestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{musicbrainzMetadataReconciliationScope, "other"})
+			}); err != nil {
+				t.Fatal(err)
+			}
 			admitted := PublicationMusicBrainzDelta{AfterTags: map[string][]string{"TITLE": {"B"}}}
 			stored := admitted
 			if !tc.sameDigest {
@@ -35,6 +47,13 @@ func TestSettleMusicBrainzPublicationDeltaPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !tc.unavailable {
+				if tc.newer {
+					if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						return requestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{musicbrainzMetadataReconciliationScope})
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if _, err := repo.db.ExecContext(ctx, `UPDATE publication_reconciliation_dirty_scope SET provider_delta=?::jsonb
 					WHERE output_epoch=? AND position_id=? AND scope=?`, string(data), epoch, position, musicbrainzMetadataReconciliationScope); err != nil {
 					t.Fatal(err)
@@ -48,7 +67,9 @@ func TestSettleMusicBrainzPublicationDeltaPostgreSQL(t *testing.T) {
 				if !exists {
 					t.Fatal("request missing")
 				}
-				return settleMusicBrainzPublicationDeltaTx(ctx, tx, epoch, position, admitted.Digest())
+				return settleMusicBrainzPublicationDeltaTx(ctx, tx, epoch, position, &PublicationProviderTagInput{
+					Refresh: &PublicationProviderTagRefresh{DeltaDigest: admitted.Digest(), ObservedGeneration: 1},
+				})
 			})
 			if err != nil {
 				t.Fatal(err)

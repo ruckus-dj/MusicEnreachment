@@ -34,6 +34,9 @@ type PublicationProviderTagRefresh struct {
 	TargetRelativePath string            `json:"target_relative_path"`
 	DeltaDigest        string            `json:"delta_digest"`
 	PathTemplate       string            `json:"path_template,omitempty"`
+	// Persistence fills this from the locked request when admitting a rewrite.
+	// Zero identifies older attempts that froze only the delta digest.
+	ObservedGeneration int64 `json:"observed_generation,omitempty"`
 }
 
 func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInput, desiredTags map[string][]string) error {
@@ -62,6 +65,9 @@ func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInpu
 	}
 	if input.Refresh != nil && (!frozenPublicationRelativePath(input.Refresh.TargetRelativePath) || !validSHA256(input.Refresh.DeltaDigest)) {
 		return errors.New("provider refresh requires a portable target path and canonical delta digest")
+	}
+	if input.Refresh != nil && input.Refresh.ObservedGeneration < 0 {
+		return errors.New("provider refresh has an invalid reconciliation generation")
 	}
 	if input.Refresh != nil && input.Refresh.TargetRelativePath != input.Current.RelativePath && strings.TrimSpace(input.Refresh.PathTemplate) == "" {
 		return errors.New("provider refresh changing path requires a path template")

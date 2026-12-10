@@ -124,7 +124,9 @@ func (request *PublicationAdmission) prepareAdmission(client RiverInserter) (Pub
 	if request.reconciliationGuard != nil {
 		guard := *request.reconciliationGuard
 		request.reconciliationGuard = &guard
-		if guard.OutputEpoch != request.ExpectedEpoch || guard.PositionID != request.PositionID || guard.OperationID == uuid.Nil || guard.ClaimToken == uuid.Nil {
+		matchesRequest := guard.OutputEpoch == request.ExpectedEpoch && guard.PositionID == request.PositionID
+		validFence := guard.validPendingUpdate() || guard.OperationID != uuid.Nil && guard.ClaimToken != uuid.Nil
+		if !matchesRequest || !validFence {
 			return PublicationInputs{}, fmt.Errorf("admit publication: reconciliation guard does not match admission: %w", ErrPublicationAdmissionConflict)
 		}
 	}
@@ -218,59 +220,27 @@ func (repository *SetupManagerRepository) admitPreparedPublication(ctx context.C
 		if err != nil || request.reconciliationGuard == nil {
 			return err
 		}
-		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
-			guard := *request.reconciliationGuard
-			if err := validateMusicBrainzDeltaAdmissionTx(ctx, tx, guard, input); err != nil {
-				return err
-			}
+		guard := *request.reconciliationGuard
+		if guard.pendingUpdate() {
+			return linkScanPipelinePublicationReconciliation(ctx, tx, guard.OutputEpoch, guard.PositionID,
+				guard.ObservedGeneration, admittedOperationID)
 		}
-		if err := recordScanPipelinePublication(ctx, tx, request.reconciliationGuard.OperationID, admittedOperationID); err != nil {
+		if err := recordScanPipelinePublication(ctx, tx, guard.OperationID, admittedOperationID); err != nil {
 			return err
 		}
-		if request.validatedAudioUpgrade || request.validatedProviderTags {
-			if err := repository.continuePublicationReconciliationWith(ctx, tx, *request.reconciliationGuard); err != nil {
-				return fmt.Errorf("admit publication: continue current-publication reconciliation: %w", err)
-			}
-		}
-		acknowledged, err := repository.AcknowledgePublicationReconciliationDeliveryWith(ctx, tx, *request.reconciliationGuard)
+		fence, err := repository.lockPublicationReconciliationDelivery(ctx, tx, guard)
 		if err != nil {
-			return fmt.Errorf("admit publication: acknowledge reconciliation delivery: %w", err)
+			return err
 		}
-		if !acknowledged {
+		if fence == nil {
 			return fmt.Errorf("admit publication: reconciliation delivery is stale: %w", ErrPublicationAdmissionConflict)
 		}
-		return err
+		return completeLegacyPublicationReconciliationWith(ctx, tx, guard, fence.legacyEventID)
 	})
 	if err != nil {
 		return uuid.Nil, err
 	}
 	return admittedOperationID, nil
-}
-
-// continuePublicationReconciliationWith restamps observed work into a successor
-// before acknowledging this delivery. Admission is not installation: the
-// metadata delta must remain until a successor can compare it against CURRENT.
-func (repository *SetupManagerRepository) continuePublicationReconciliationWith(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard) error {
-	event, err := repository.lockPublicationReconciliationDelivery(ctx, tx, guard)
-	if err != nil {
-		return err
-	}
-	if event == nil {
-		return fmt.Errorf("reconciliation delivery is stale: %w", ErrPublicationAdmissionConflict)
-	}
-	var scopes []string
-	if err := tx.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope
-		WHERE output_epoch=? AND position_id=? AND generation<=? ORDER BY scope`,
-		guard.OutputEpoch, guard.PositionID, guard.ObservedGeneration).Scan(ctx, &scopes); err != nil {
-		return fmt.Errorf("read observed dirty scopes: %w", err)
-	}
-	if len(scopes) == 0 {
-		return nil
-	}
-	if err := repository.RequestPublicationReconciliationWith(ctx, tx, guard.OutputEpoch, []uuid.UUID{guard.PositionID}, scopes); err != nil {
-		return fmt.Errorf("request successor reconciliation: %w", err)
-	}
-	return recordScanPipelinePublicationEvents(ctx, tx, guard.OperationID, guard.OutputEpoch, []uuid.UUID{guard.PositionID})
 }
 
 // AdmitPublicationWithProviderTags is the private-capability admission path for
@@ -538,6 +508,29 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	} else if err != sql.ErrNoRows {
 		return uuid.Nil, fmt.Errorf("admit publication: check active attempt: %w", err)
 	}
+	// Admission commits a concrete attempt, not the result of that attempt.
+	// Keep the pending generation intact; the retained attempt excludes it from
+	// scheduling until the result is committed or the attempt is removed.
+	if guard := request.reconciliationGuard; guard != nil {
+		locked, err := repository.lockPublicationReconciliationDelivery(ctx, tx, *guard)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if locked == nil {
+			return uuid.Nil, fmt.Errorf("admit publication: reconciliation delivery is stale: %w", ErrPublicationAdmissionConflict)
+		}
+		if locked.legacyEventID != uuid.Nil {
+			if err := rejectPublicationReconciliationToolHold(ctx, tx, guard.OperationID); err != nil {
+				return uuid.Nil, err
+			}
+		}
+		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
+			if err := validateMusicBrainzDeltaAdmissionTx(ctx, tx, *guard, input); err != nil {
+				return uuid.Nil, err
+			}
+			input.ProviderTags.Refresh.ObservedGeneration = locked.observedGeneration
+		}
+	}
 	if request.validatedAudioUpgrade && request.matchingReceiptAudioUpgrade == nil {
 		sourceSelectionTrackID, sourceSelectionChanged, err = repository.applyAutomaticAudioUpgradeSourceSelection(ctx, tx, request, input)
 		if err != nil {
@@ -553,10 +546,11 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	}
 	snapshot, _ := json.Marshal(map[string]any{"version": 1, "position_id": request.PositionID.String(), "output_epoch": epoch.String(), "intent_kind": request.IntentKind})
 	frozenInputs := append(json.RawMessage(nil), request.FrozenInputs...)
-	if request.manualLyrics != nil || request.validatedAutomaticLyricsRetry || request.validatedManualCover {
+	if request.manualLyrics != nil || request.validatedAutomaticLyricsRetry || request.validatedManualCover ||
+		input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 		frozenInputs, err = json.Marshal(input)
 		if err != nil {
-			return uuid.Nil, fmt.Errorf("admit publication: encode frozen manual lyrics input: %w", err)
+			return uuid.Nil, fmt.Errorf("admit publication: encode frozen input: %w", err)
 		}
 	}
 	var jobArgs river.JobArgs = publication.TrackArgs{OperationID: operationID}
