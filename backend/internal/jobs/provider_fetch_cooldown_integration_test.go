@@ -24,9 +24,9 @@ import (
 )
 
 func TestProviderFetchTTLCooldownSurvivesDismissPostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	db := testpostgres.OpenMigratedWithRiver(t)
 	const mbid = "11111111-1111-4111-8111-111111111111"
 	var requests atomic.Int32
 	var fail atomic.Bool

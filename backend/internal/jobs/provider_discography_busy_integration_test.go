@@ -23,9 +23,9 @@ import (
 
 func TestProviderDiscographyBusyDeliveryImmediatelyRetryablePostgreSQL(t *testing.T) {
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	db := testpostgres.OpenMigratedWithRiver(t)
 	started, unblock := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

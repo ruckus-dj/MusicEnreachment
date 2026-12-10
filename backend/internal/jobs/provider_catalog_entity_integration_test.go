@@ -23,9 +23,9 @@ import (
 
 func TestCatalogEntityRepeatedRecordingRiverPostgreSQL(t *testing.T) {
 	const recording = "10000000-0000-4000-8000-000000000004"
+	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	db := testpostgres.OpenMigratedWithRiver(t)
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
