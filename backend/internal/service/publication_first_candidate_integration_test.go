@@ -448,8 +448,14 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 		// Model a remount by replacing all native identities (root, staging,
 		// and file) while preserving the original configured path and the
 		// private file's size and modification time.
-		original, err := os.Stat(candidatePath)
+		// On Windows a path stat can defer resolving the file ID until SameFile.
+		// Capture it through a handle and close it before renaming the root.
+		candidate, err := os.Open(candidatePath)
 		if err != nil {
+			t.Fatal(err)
+		}
+		original, statErr := candidate.Stat()
+		if err := errors.Join(statErr, candidate.Close()); err != nil {
 			t.Fatal(err)
 		}
 		oldRoot := filepath.Join(t.TempDir(), "old-output")
@@ -471,6 +477,10 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 		remounted, err := os.Stat(candidatePath)
 		if err != nil || os.SameFile(original, remounted) {
 			t.Fatalf("test did not replace candidate's native identity: %v", err)
+		}
+		if remounted.Size() != original.Size() || !remounted.ModTime().Equal(original.ModTime()) {
+			t.Fatalf("replacement candidate size and mtime = %d, %s; want %d, %s",
+				remounted.Size(), remounted.ModTime(), original.Size(), original.ModTime())
 		}
 
 		installJobID := fixture.startInstall(t, 1)

@@ -152,12 +152,18 @@ func TestRiverWorkerLimitsResizeWithoutClaimingBacklog(t *testing.T) {
 	waitForStarts(analysisStarted, service.SourceAnalysisQueue, 3)
 	waitForStarts(matchingStarted, persistence.MatchingLocalQueue, 1)
 	baseline := runtime.NumGoroutine()
-	const backlog = 1201
+	const (
+		backlog = 1201
+		// This is a process-wide sample: allow for background goroutines
+		// starting after the baseline (42 observed in Windows CI). The
+		// bound still rules out allocating a goroutine per ready delivery.
+		maxBackgroundGrowth = 64
+	)
 	insertAnalysis(backlog)
 	noAnalysisStart()
 	assertAnalysis(3, backlog)
-	if growth := runtime.NumGoroutine() - baseline; growth > 32 {
-		t.Fatalf("%d ready deliveries added %d goroutines; expected bounded pool housekeeping only", backlog, growth)
+	if growth := runtime.NumGoroutine() - baseline; growth > maxBackgroundGrowth {
+		t.Fatalf("with %d ready deliveries, goroutine count grew by %d (limit %d)", backlog, growth, maxBackgroundGrowth)
 	}
 
 	if err := registry.SetSourceFileConcurrency(ctx, 2); err != nil {

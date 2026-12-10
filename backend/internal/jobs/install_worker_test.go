@@ -864,7 +864,7 @@ func testInstallationWorkerUnknownFileOnRetry(t *testing.T, mode string) {
 			t.Fatalf("unknown target was not rejected: operation=%s installation=%s", operation.State, installation.State)
 		}
 	} else {
-		before, err := os.Lstat(target)
+		before, err := statToolFileForTest(target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -873,7 +873,7 @@ func testInstallationWorkerUnknownFileOnRetry(t *testing.T, mode string) {
 				t.Fatalf("expected actionable recovery conflict, got %v", err)
 			}
 		}
-		if after, err := os.Lstat(target); err != nil || !os.SameFile(before, after) {
+		if after, err := statToolFileForTest(target); err != nil || !os.SameFile(before, after) {
 			t.Fatalf("ambiguous target removed or replaced: %v", err)
 		}
 	}
@@ -887,7 +887,7 @@ func testInstallationWorkerUnknownFileOnRetry(t *testing.T, mode string) {
 // (or changing) the observed mtime of an otherwise equivalent file.
 func replaceToolFileForTest(t *testing.T, path string, mtimeDelta time.Duration) []byte {
 	t.Helper()
-	before, err := os.Lstat(path)
+	before, err := statToolFileForTest(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -906,11 +906,22 @@ func replaceToolFileForTest(t *testing.T, path string, mtimeDelta time.Duration)
 	if err := os.Rename(temp, path); err != nil {
 		t.Fatal(err)
 	}
-	after, err := os.Lstat(path)
+	after, err := statToolFileForTest(path)
 	if err != nil || os.SameFile(before, after) || before.Size() != after.Size() || !after.ModTime().Equal(mtime) {
 		t.Fatalf("expected replacement with different native ID and mtime %s: %v, %v", mtime, after, err)
 	}
 	return content
+}
+
+// Stat through an open handle so Windows captures the file ID before the path
+// can change. Close the handle before returning so it cannot block a rename.
+func statToolFileForTest(path string) (os.FileInfo, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	return info, errors.Join(err, file.Close())
 }
 
 func TestInstallationWorkerResumesConfirmedBackupBeforeLink(t *testing.T) {

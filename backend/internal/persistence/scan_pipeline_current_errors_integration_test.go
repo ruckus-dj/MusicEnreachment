@@ -64,8 +64,8 @@ func TestScanPipelineCurrentArtworkUsesExactLatestGrant(t *testing.T) {
 	f.exec(`DELETE FROM scan_pipeline_album WHERE apply_operation_id=?`, newApply)
 	assertCurrent(latest, nil, nil)
 	status, err := inventory.ReadScanPipelineStatusReadOnly(ctx, old.ScanID, old.Attempt)
-	if err != nil || !reflect.DeepEqual(status, frozen) || !reflect.DeepEqual(status.ArtworkFailures, wantDetail) {
-		t.Fatalf("historical artwork changed: %+v; err=%v", status, err)
+	if err != nil || !equalScanPipelineHistory(frozen, status) || !reflect.DeepEqual(status.ArtworkFailures, wantDetail) {
+		t.Fatalf("historical artwork changed: before=%+v after=%+v err=%v", frozen, status, err)
 	}
 }
 
@@ -185,9 +185,27 @@ func TestScanPipelineCurrentErrorsFollowAcceptedSameIDPublicationRetry(t *testin
 	exec(`UPDATE operation SET safe_error=? WHERE id=?`, PublicationReconciliationBusyAttemptReason, id)
 	assertCurrent(0)
 	after, err := inventory.ReadScanPipelineStatusReadOnly(ctx, scan.ScanID, scan.Attempt)
-	if err != nil || !reflect.DeepEqual(frozen, after) {
+	if err != nil || !equalScanPipelineHistory(frozen, after) {
 		t.Fatalf("retry changed history: before=%+v after=%+v err=%v", frozen, after, err)
 	}
+}
+
+func equalScanPipelineHistory(before, after ScanPipelineStatus) bool {
+	// PostgreSQL and the frozen JSON can decode the same instant with
+	// different time.Location values. Compare instants and all other fields.
+	normalize := func(status ScanPipelineStatus) ScanPipelineStatus {
+		status.StartedAt = status.StartedAt.UTC()
+		if status.ScanFinishedAt != nil {
+			at := status.ScanFinishedAt.UTC()
+			status.ScanFinishedAt = &at
+		}
+		if status.FinishedAt != nil {
+			at := status.FinishedAt.UTC()
+			status.FinishedAt = &at
+		}
+		return status
+	}
+	return reflect.DeepEqual(normalize(before), normalize(after))
 }
 
 func seedScanPipelineErrorLineage(t *testing.T, db *bun.DB) (PipelineScanRunRef, uuid.UUID) {

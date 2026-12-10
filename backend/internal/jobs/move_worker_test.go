@@ -791,7 +791,7 @@ func TestMoveWorkerPreservesForeignTargetAtExactJournaledTuple(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			before, err := os.Lstat(file.TargetPath)
+			before, err := statToolFileForTest(file.TargetPath)
 			if err != nil || jobs.ObserveToolFileForTest(before) != *publication.Files[0].Payload {
 				t.Fatalf("fixture target does not match the journaled tuple: %v", err)
 			}
@@ -801,7 +801,7 @@ func TestMoveWorkerPreservesForeignTargetAtExactJournaledTuple(t *testing.T) {
 					t.Fatalf("expected actionable conflict, got %v", err)
 				}
 			}
-			after, err := os.Lstat(file.TargetPath)
+			after, err := statToolFileForTest(file.TargetPath)
 			if err != nil || !os.SameFile(before, after) || repository.root != root {
 				t.Fatalf("ambiguous target or active root changed: %s %v", repository.root, err)
 			}
