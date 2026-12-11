@@ -98,7 +98,11 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 			return runner.remover.Remove(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
 		})
 		if removeErr != nil || result == persistence.PublicationSourceCleanupRemovalBlocked {
-			failed, failErr := runner.repository.FailPublicationSourceCleanupDelivery(ctx, guard, publicationSourceCleanupSafeError)
+			// This runner has stopped invoking native removal. A cancellation
+			// must not prevent it from recording that fact before River returns.
+			settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			failed, failErr := runner.repository.FailPublicationSourceCleanupDelivery(settlementCtx, guard, publicationSourceCleanupSafeError)
+			cancel()
 			if failErr != nil {
 				return PublicationSourceCleanupBlocked, errors.Join(wrapCleanupError("record publication source cleanup failure", failErr), wrapCleanupError("remove publication source cleanup item", removeErr))
 			}

@@ -15,7 +15,6 @@ var currentOperationKindOrder = map[string]operationKindOrder{
 		{},
 		{"prepare_publication_cover"},
 		{"prepare_publication_lyrics_v1"},
-		{"publication_reconcile_v1"},
 		{"cleanup_publication_sources_v1"},
 		{"provider_recording_lookup"},
 		{"provider_recording_search"},
@@ -30,10 +29,9 @@ var currentOperationKindOrder = map[string]operationKindOrder{
 		{"move_tools_root"},
 		{"publish_track_v1"},
 	}},
-	"ru": {fallback: 5, groups: [][]string{
+	"ru": {fallback: 4, groups: [][]string{
 		{"activate"},
 		{"analyze_source"},
-		{"publication_reconcile_v1"},
 		{"install"},
 		{"refresh_genre_catalog_v1"},
 		{},

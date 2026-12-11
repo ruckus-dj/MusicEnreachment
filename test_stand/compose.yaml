@@ -1,7 +1,14 @@
 name: melotrove-go-test-stand
 
+x-log-rotation: &log-rotation
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
   app:
+    logging: *log-rotation
     build:
       context: ..
       dockerfile: deploy/docker/Dockerfile
@@ -31,6 +38,7 @@ services:
     restart: unless-stopped
 
   postgres:
+    logging: *log-rotation
     image: postgres:18
     environment:
       POSTGRES_DB: melotrove

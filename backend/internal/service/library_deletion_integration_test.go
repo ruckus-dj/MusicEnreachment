@@ -248,6 +248,15 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 		t.Fatalf("establish interrupted actual delivery baseline: outcome=%q err=%v", outcome, err)
 	}
 	if err := deletion.ExecuteDelivery(ctx, operation.ID, secondJobID, 1); err == nil {
+		t.Fatal("duplicate of the same River attempt must not acknowledge its active owner")
+	}
+	if recorded, err := deletion.DeliveryFailureWasRecorded(ctx, operation.ID, secondJobID); err != nil || recorded {
+		t.Fatalf("duplicate interrupted its active owner: recorded=%t err=%v", recorded, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET attempt=2 WHERE id=? AND state='running'`, secondJobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := deletion.ExecuteDelivery(ctx, operation.ID, secondJobID, 2); err == nil {
 		t.Fatal("interrupted delivery returned success instead of requiring a durable-recovery check")
 	}
 	if err := db.NewSelect().Model(&persisted).Where("id=?", operation.ID).Scan(ctx); err != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -98,12 +99,35 @@ func TestPublicationDeliveryLifecyclePostgreSQL(t *testing.T) {
 		run  func(*testing.T, *bun.DB)
 	}{
 		{"claim and replay", runPublicationDeliveryClaimAcquiresAndPersistsTransition},
+		{"claim shares namespace epoch", runPublicationDeliveryClaimSharesNamespaceEpoch},
 		{"stale fences and replacement", runPublicationDeliveryClaimBlocksStaleFencesButReplacesSameAttemptIdentity},
 		{"running River identity", runPublicationDeliveryReclaimsEqualRiverAttemptWithRunningJob},
 		{"retry preparation", runPublicationDeliveryRetryReplacesExecutingClaimAndRestartsPreparation},
 		{"concurrent claims", runPublicationDeliveryConcurrentEqualAttemptClaimsSerializeToOneLiveGuard},
 	} {
 		t.Run(scenario.name, func(t *testing.T) { scenario.run(t, db) })
+	}
+}
+
+func runPublicationDeliveryClaimSharesNamespaceEpoch(t *testing.T, db *bun.DB) {
+	f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`); err != nil {
+		t.Fatal(err)
+	}
+
+	repository := NewSetupManagerRepository(f.db)
+	if outcome, err := repository.ClaimPublicationDelivery(ctx, f.guard); err != nil || outcome != PublicationDeliveryAcquired {
+		t.Fatalf("claim with a shared epoch holder = %q, %v", outcome, err)
+	}
+	if live, err := repository.CheckPublicationDelivery(ctx, f.guard); err != nil || !live {
+		t.Fatalf("check with a shared epoch holder = %t, %v", live, err)
 	}
 }
 

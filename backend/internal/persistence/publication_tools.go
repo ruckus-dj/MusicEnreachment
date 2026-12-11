@@ -7,8 +7,30 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
+
+// pinCurrentPublicationTools replaces the hold only after a worker-start
+// snapshot selects a verified pair under the tools move and package guards.
+func pinCurrentPublicationTools(ctx context.Context, tx bun.Tx, operationID uuid.UUID, tools []SourceAnalysisToolSelection) error {
+	if err := validateFrozenPublicationTools(tools); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE operation_tool_read_hold SET installation_id=? WHERE operation_id=?`,
+		tools[0].InstallationID, operationID)
+	if err != nil {
+		return fmt.Errorf("pin current publication tools: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return ErrPublicationAdmissionConflict
+	}
+	return nil
+}
 
 // PublicationToolsForDelivery returns only the tool pair frozen in this exact
 // attempt, while holding the same coordination fences used by tool mutators.
@@ -71,6 +93,12 @@ func (repository *SetupManagerRepository) PublicationToolsForDelivery(ctx contex
 			return fmt.Errorf("resolve publication tools: read tools root: %w", err)
 		}
 		if attempt.CurrentFirstStart != nil && filepath.Clean(root) != attempt.CurrentFirstStart.ToolsRoot {
+			return nil
+		}
+		if attempt.SourceRepublishStart != nil && filepath.Clean(root) != attempt.SourceRepublishStart.ToolsRoot {
+			return nil
+		}
+		if attempt.ManualRewriteStart != nil && filepath.Clean(root) != attempt.ManualRewriteStart.ToolsRoot {
 			return nil
 		}
 		valid = true

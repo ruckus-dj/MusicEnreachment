@@ -58,6 +58,9 @@ type FirstPublicationAdmission struct {
 	SourceSelection        *FirstPublicationSourceSelection
 	AutomaticAlbum         *PublicationAutoAlbumRequest
 	AutomaticAlbumPosition *AutomaticAlbumPositionAdmission
+	// ConfirmedOutputRoot keeps the explicit first-publication destination
+	// fixed while execution refreshes derived inputs.
+	ConfirmedOutputRoot string
 	// Receipt optionally binds an explicit ordinary first publication to the
 	// exact association recorded by a saved matching confirmation. When present,
 	// the receipt and live association are re-proven inside the admission
@@ -81,6 +84,7 @@ type firstPublicationAdmissionHook struct {
 	automaticAlbumPosition   *AutomaticAlbumPositionAdmission
 	selectCurrentAlbumSource bool
 	receipt                  *MatchingReceiptPublicationSource
+	confirmedOutputRoot      string
 }
 
 // AdmitFirstPublicationFromPreview binds native namespace planning to this same
@@ -155,7 +159,7 @@ func (repository *SetupManagerRepository) admitFirstPublicationFromPreview(ctx c
 		copyReceipt := *first.Receipt
 		receipt = &copyReceipt
 	}
-	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, automaticAlbum: first.AutomaticAlbum, automaticAlbumPosition: albumPosition, receipt: receipt}
+	request.firstAdmission = &firstPublicationAdmissionHook{digest: first.PreviewDigest, prepare: first.PrepareFirst, sourceSelection: selection, automaticAlbum: first.AutomaticAlbum, automaticAlbumPosition: albumPosition, receipt: receipt, confirmedOutputRoot: first.ConfirmedOutputRoot}
 	return repository.AdmitPublication(ctx, request, client)
 }
 
@@ -187,24 +191,21 @@ func (repository *SetupManagerRepository) applyFirstPublicationSourceSelection(c
 		return err
 	}
 	// First publication is handled by explicit admission, not reconciliation.
-	// Still notify published positions that borrow the selected track.
+	// Notify other positions that borrow the selected track, including any with
+	// a retained first attempt.
 	var positions []uuid.UUID
-	if err := tx.NewRaw(`SELECT current.position_id FROM track_publication current
-		JOIN release_track position ON position.id=current.position_id
-		WHERE position.track_id=? AND current.epoch=? ORDER BY current.position_id`, trackID, epoch).
+	if err := tx.NewRaw(`SELECT id FROM release_track WHERE track_id=? AND id<>? ORDER BY id`, trackID, position).
 		Scan(ctx, &positions); err != nil {
-		return fmt.Errorf("admit first publication: list published source-borrowing positions: %w", err)
+		return fmt.Errorf("admit first publication: list source-borrowing positions: %w", err)
 	}
 	if len(positions) == 0 {
 		return nil
 	}
-	if err := repository.RequestPublicationReconciliationWith(ctx, tx, epoch, positions, []string{"source_selection"}); err != nil {
+	requested, err := recordPublicationReconciliationRequests(ctx, tx, epoch, positions, []string{"source_selection"})
+	if err != nil {
 		return fmt.Errorf("admit first publication: request source-selection reconciliation: %w", err)
 	}
-	if pipelineParent != uuid.Nil {
-		return recordScanPipelinePublicationEvents(ctx, tx, pipelineParent, epoch, positions)
-	}
-	return nil
+	return recordScanPipelinePublicationEvents(ctx, tx, pipelineParent, epoch, requested)
 }
 
 // applyTrackSourceSelection validates a complete association witness and changes

@@ -39,6 +39,7 @@ const (
 	localRecheckProviderRetarget
 	localRecheckProviderOutage
 	localRecheckProviderIncomplete
+	localRecheckProviderRedelivery
 )
 
 func TestLocalFallbackAndMusicBrainzRecoveryPostgreSQL(t *testing.T) {
@@ -63,11 +64,16 @@ func TestMatchingLocalRecheckBlockedProviderDoesNotOccupyDispatchPostgreSQL(t *t
 // preserved terminal classifications: an outage postpones 15 minutes, while an
 // incomplete accepted answer postpones one hour without releasing the veto.
 // TestMatchingLocalRecheckTargetWitnessFencePostgreSQL changes the comparison
-// threshold while provider HTTP is in flight. The settlement must reject the
-// stale witness and leave the obligation due instead of deciding the new target.
+// threshold while provider HTTP is in flight. The fetch must not persist a
+// stale handoff or decide the new target.
 func TestMatchingLocalRecheckTargetWitnessFencePostgreSQL(t *testing.T) {
 	t.Parallel()
 	runLocalFallbackAndMusicBrainzRecoveryMode(t, "same position", localRecheckProviderRetarget, 0)
+}
+
+func TestMatchingLocalRecheckHandoffRedeliveryPostgreSQL(t *testing.T) {
+	t.Parallel()
+	runLocalFallbackAndMusicBrainzRecoveryMode(t, "without CURRENT", localRecheckProviderRedelivery, 0)
 }
 
 func TestMatchingLocalRecheckProviderFailurePostponesPostgreSQL(t *testing.T) {
@@ -478,6 +484,8 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 		})
 		verifyMatchingLocalRecheckWitnessStale(t, ctx, fixture, recheckID, due)
 		return
+	case localRecheckProviderRedelivery:
+		verifyMatchingLocalRecheckHandoffRedelivery(t, ctx, fixture, runner, publications, client, recheckID, server.Config.Handler)
 	default:
 		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
 	}
@@ -533,6 +541,119 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 	}
 }
 
+type abortLocalRecheckSettlement struct {
+	persistence.RiverInserter
+	err error
+}
+
+func (inserter abortLocalRecheckSettlement) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	result, err := inserter.RiverInserter.InsertTx(ctx, tx, args, opts)
+	if err == nil && args.Kind() == persistence.MatchingLocalRecheckSettlementJobKind {
+		err = inserter.err
+	}
+	return result, err
+}
+
+func verifyMatchingLocalRecheckHandoffRedelivery(
+	t *testing.T, ctx context.Context, fixture analysisDispatchFixture, runner *service.MatchingLocalRecheckService,
+	publications *service.LibraryPublications, client persistence.RiverInserter, id uuid.UUID, provider http.Handler,
+) {
+	t.Helper()
+	db := fixture.database
+	dispatchMatchingLocalRecheck(t, ctx, fixture, runner, id)
+	dueJob := matchingLocalRecheckDueJob(t, ctx, fixture, id)
+	fetchID := matchingLocalRecheckFetchJob(t, ctx, fixture, id)
+	fetchArgs := matchingLocalRecheckFetchArgs(t, ctx, fixture, fetchID)
+	checkKeys := func(jobID int64, want int) {
+		t.Helper()
+		var count int
+		if err := db.NewRaw(`SELECT count(*) FROM river_job j, jsonb_object_keys(j.args) WHERE j.id=?`, jobID).
+			Scan(ctx, &count); err != nil || count != want {
+			t.Fatalf("job %d argument keys: got %d, want %d; err=%v", jobID, count, want, err)
+		}
+	}
+	checkKeys(fetchID, 2)
+
+	// Change the source and comparison input after dispatch but before fetch.
+	currentProvider := httptest.NewServer(provider)
+	defer currentProvider.Close()
+	if err := fixture.registry.SetMusicBrainzConfig(ctx, "self-hosted", currentProvider.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.settings.Set(ctx, settings.MatchingPairThresholdKey, "0.123"); err != nil {
+		t.Fatal(err)
+	}
+	setMatchingRiverJobRunning(t, ctx, db, fetchID)
+	injected := errors.New("abort after inserting settlement")
+	runner.WithPublicationAdmission(publications, abortLocalRecheckSettlement{RiverInserter: client, err: injected})
+	err := NewMatchingLocalRecheckFetchWorker(runner).Work(ctx, &river.Job[persistence.MatchingLocalRecheckFetchArgs]{
+		JobRow: &rivertype.JobRow{ID: fetchID, Attempt: 1}, Args: fetchArgs,
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("fetch with failing delivery: %v", err)
+	}
+	var resultRows, settlementRows int
+	if err := db.NewRaw(`SELECT (SELECT count(*) FROM matching_local_recheck_handoff WHERE recheck_id=?),
+		(SELECT count(*) FROM river_job WHERE kind=? AND args->>'recheck_id'=?)`,
+		id, persistence.MatchingLocalRecheckSettlementJobKind, id.String()).Scan(ctx, &resultRows, &settlementRows); err != nil ||
+		resultRows != 0 || settlementRows != 0 {
+		t.Fatalf("rolled-back handoff: results=%d settlements=%d err=%v", resultRows, settlementRows, err)
+	}
+
+	runner.WithPublicationAdmission(publications, client)
+	executeMatchingLocalRecheckFetch(t, ctx, fixture, runner, fetchID)
+	var handoffID uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM matching_local_recheck_handoff
+		WHERE recheck_id=? AND endpoint LIKE ? AND threshold='0.123' AND retrieval IS NOT NULL`,
+		id, currentProvider.URL+"/%").Scan(ctx, &handoffID); err != nil {
+		t.Fatalf("handoff did not capture current source and target: %v", err)
+	}
+	var settlementID int64
+	settlementJob := func() int64 {
+		t.Helper()
+		if err := db.NewRaw(`SELECT id FROM river_job WHERE kind=? AND args->>'handoff_id'=? ORDER BY id DESC LIMIT 1`,
+			persistence.MatchingLocalRecheckSettlementJobKind, handoffID.String()).Scan(ctx, &settlementID); err != nil {
+			t.Fatal(err)
+		}
+		return settlementID
+	}
+	checkKeys(settlementJob(), 3)
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id IN (?,?)`, dueJob.ID, fetchID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, settlementID); err != nil {
+		t.Fatal(err)
+	}
+	repo := persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(client)
+	if count, err := repo.CatchUpMatchingLocalRecheckDueJobs(ctx, 10); err != nil || count != 1 {
+		t.Fatalf("catch up missing settlement: %d, %v", count, err)
+	}
+	dispatchMatchingLocalRecheck(t, ctx, fixture, runner, id)
+	checkKeys(settlementJob(), 3)
+	// A terminal settlement is also only failed delivery, not lost evidence.
+	dueJob = matchingLocalRecheckDueJob(t, ctx, fixture, id)
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, dueJob.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, settlementID); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := repo.RecoverMatchingLocalRecheckForTerminalJob(ctx, settlementID); err != nil || !created {
+		t.Fatalf("recover discarded settlement: %v, %v", created, err)
+	}
+	oldSettlementID := settlementID
+	dispatchMatchingLocalRecheck(t, ctx, fixture, runner, id)
+	if settlementJob() == oldSettlementID {
+		t.Fatal("terminal settlement suppressed a new delivery")
+	}
+	var fetchCount int
+	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'recheck_id'=?`,
+		persistence.MatchingLocalRecheckFetchJobKind, id.String()).Scan(ctx, &fetchCount); err != nil || fetchCount != 1 {
+		t.Fatalf("recovered settlement fetched again: fetches=%d err=%v", fetchCount, err)
+	}
+	executeMatchingLocalRecheckSettlement(t, ctx, fixture, runner, id, fetchArgs.Due)
+}
+
 // driveMatchingLocalRecheckHandoff executes the production two-phase flow:
 // dispatch on matching-local-recheck, retrieval on the captured provider queue,
 // then scoring/settlement back on matching-local-recheck.
@@ -561,7 +682,7 @@ func driveBlockedMatchingLocalRecheckHandoff(
 	setMatchingRiverJobRunning(t, ctx, fixture.database, fetchJobID)
 	fetched := make(chan error, 1)
 	go func() {
-		fetched <- NewMatchingLocalRecheckFetchWorker(runner).Work(ctx, &river.Job[service.MatchingLocalRecheckFetchArgs]{
+		fetched <- NewMatchingLocalRecheckFetchWorker(runner).Work(ctx, &river.Job[persistence.MatchingLocalRecheckFetchArgs]{
 			JobRow: &rivertype.JobRow{ID: fetchJobID, Attempt: 1}, Args: fetchArgs,
 		})
 	}()
@@ -599,6 +720,14 @@ func driveBlockedMatchingLocalRecheckHandoff(
 	close(release)
 	if err := <-fetched; err != nil {
 		t.Fatalf("execute provider retrieval: %v", err)
+	}
+	if whileBlocked != nil {
+		var count int
+		if err := fixture.database.NewRaw(`SELECT count(*) FROM matching_local_recheck_handoff WHERE recheck_id=?`,
+			recheckID).Scan(ctx, &count); err != nil || count != 0 {
+			t.Fatalf("stale fetch stored evidence: count=%d, err=%v", count, err)
+		}
+		return
 	}
 	executeMatchingLocalRecheckSettlement(t, ctx, fixture, runner, recheckID, fetchArgs.Due)
 }
@@ -644,11 +773,11 @@ func matchingLocalRecheckFetchJob(t *testing.T, ctx context.Context, fixture ana
 
 func executeMatchingLocalRecheckFetch(
 	t *testing.T, ctx context.Context, fixture analysisDispatchFixture, runner *service.MatchingLocalRecheckService, jobID int64,
-) service.MatchingLocalRecheckFetchArgs {
+) persistence.MatchingLocalRecheckFetchArgs {
 	t.Helper()
 	args := matchingLocalRecheckFetchArgs(t, ctx, fixture, jobID)
 	setMatchingRiverJobRunning(t, ctx, fixture.database, jobID)
-	if err := NewMatchingLocalRecheckFetchWorker(runner).Work(ctx, &river.Job[service.MatchingLocalRecheckFetchArgs]{
+	if err := NewMatchingLocalRecheckFetchWorker(runner).Work(ctx, &river.Job[persistence.MatchingLocalRecheckFetchArgs]{
 		JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1}, Args: args,
 	}); err != nil {
 		t.Fatalf("execute provider retrieval: %v", err)
@@ -670,33 +799,33 @@ func executeMatchingLocalRecheckSettlement(
 	}
 	settlementArgs := matchingLocalRecheckSettlementArgs(t, ctx, fixture, settlementJobID)
 	setMatchingRiverJobRunning(t, ctx, fixture.database, settlementJobID)
-	if err := NewMatchingLocalRecheckSettlementWorker(runner).Work(ctx, &river.Job[service.MatchingLocalRecheckSettlementArgs]{
+	if err := NewMatchingLocalRecheckSettlementWorker(runner).Work(ctx, &river.Job[persistence.MatchingLocalRecheckSettlementArgs]{
 		JobRow: &rivertype.JobRow{ID: settlementJobID, Attempt: 1}, Args: settlementArgs,
 	}); err != nil {
 		t.Fatalf("execute Local matching recheck settlement: %v", err)
 	}
 }
 
-func matchingLocalRecheckFetchArgs(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, jobID int64) service.MatchingLocalRecheckFetchArgs {
+func matchingLocalRecheckFetchArgs(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, jobID int64) persistence.MatchingLocalRecheckFetchArgs {
 	t.Helper()
 	var raw string
 	if err := fixture.database.NewRaw(`SELECT args::text FROM river_job WHERE id=?`, jobID).Scan(ctx, &raw); err != nil {
 		t.Fatalf("read provider retrieval arguments: %v", err)
 	}
-	var args service.MatchingLocalRecheckFetchArgs
+	var args persistence.MatchingLocalRecheckFetchArgs
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		t.Fatalf("decode provider retrieval arguments: %v", err)
 	}
 	return args
 }
 
-func matchingLocalRecheckSettlementArgs(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, jobID int64) service.MatchingLocalRecheckSettlementArgs {
+func matchingLocalRecheckSettlementArgs(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, jobID int64) persistence.MatchingLocalRecheckSettlementArgs {
 	t.Helper()
 	var raw string
 	if err := fixture.database.NewRaw(`SELECT args::text FROM river_job WHERE id=?`, jobID).Scan(ctx, &raw); err != nil {
 		t.Fatalf("read settlement arguments: %v", err)
 	}
-	var args service.MatchingLocalRecheckSettlementArgs
+	var args persistence.MatchingLocalRecheckSettlementArgs
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		t.Fatalf("decode settlement arguments: %v", err)
 	}

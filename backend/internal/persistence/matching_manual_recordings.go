@@ -46,20 +46,25 @@ func (repository *IncomingMatchCandidateRepository) MatchingManualRecordingData(
 	if groupID == uuid.Nil || revision == "" || releaseID == uuid.Nil {
 		return result, ErrIncomingMatchConflict
 	}
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return err
+	options := &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
+	if prepare {
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	err := repository.db.RunInTx(ctx, options, func(ctx context.Context, tx bun.Tx) error {
+		// Status is only a snapshot. Admission must recheck the selected
+		// edition under the write fences before scheduling any requests.
+		if prepare {
+			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return err
+			}
+			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
+				return err
+			}
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return err
-		}
-		// Match the manual preview's configuration, target, source and
-		// evaluation lock order. Projection writers take an exclusive source
-		// lock, so the missing set cannot change while requests are admitted.
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
-			return err
-		}
-		source, missing, err := readManualEditionMissingRecordings(ctx, tx, groupID, revision, releaseID)
+		source, missing, err := readManualEditionMissingRecordings(ctx, tx, groupID, revision, releaseID, prepare)
 		if err != nil {
 			return err
 		}
@@ -136,23 +141,31 @@ func (repository *IncomingMatchCandidateRepository) MatchingManualRecordingData(
 	return result, err
 }
 
-func readManualEditionMissingRecordings(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, releaseID uuid.UUID) (ProviderSource, []string, error) {
+func readManualEditionMissingRecordings(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, releaseID uuid.UUID, lock bool) (ProviderSource, []string, error) {
 	var source ProviderSource
 	target := CurrentArtistCalculationInput{GroupID: groupID}
-	if err := readCurrentArtistTargetWithAuthorityTx(ctx, tx, &target, true); err != nil {
+	if err := readCurrentArtistTarget(ctx, tx, &target, true, lock); err != nil {
 		if errors.Is(err, ErrMatchingTargetNeedsRefresh) || errors.Is(err, ErrIncomingMatchingTargetInactive) {
 			return source, nil, ErrIncomingMatchConflict
 		}
 		return source, nil, err
 	}
-	source, err := readCurrentArtistSource(ctx, tx, true)
+	source, err := readCurrentArtistSource(ctx, tx, lock)
 	if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
 		return source, nil, ErrMatchingManualRecordingLayout
 	}
 	if err != nil {
 		return source, nil, err
 	}
-	header, err := lockCurrentArtistEvaluationHeader(ctx, tx, groupID, revision)
+	var header IncomingMatchEvaluationHeader
+	if lock {
+		header, err = lockCurrentArtistEvaluationHeader(ctx, tx, groupID, revision)
+	} else {
+		header, err = readIncomingMatchEvaluationHeader(ctx, tx, groupID)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && header.EvaluationRevision != revision {
+			err = ErrIncomingMatchConflict
+		}
+	}
 	if err != nil {
 		return source, nil, err
 	}
@@ -184,7 +197,7 @@ func readManualEditionMissingRecordings(ctx context.Context, tx bun.Tx, groupID 
 	if !allowed {
 		return source, nil, ErrIncomingMatchConflict
 	}
-	if err := requireCurrentMatchingRelease(ctx, tx, source.ProviderID, releaseID); err != nil {
+	if err := checkCurrentMatchingRelease(ctx, tx, source.ProviderID, releaseID, lock); err != nil {
 		return source, nil, err
 	}
 	var releases []MatchingRelease

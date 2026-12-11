@@ -3,8 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
-	"fmt"
-	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -51,40 +50,27 @@ func (worker *PublicationSourceCleanupRetryWorker) Work(ctx context.Context, job
 		return err
 	}
 
+	started := time.Now()
 	outcome, executeErr := worker.executor.ExecutePublicationSourceCleanupExplicitRetry(ctx, job.Args.OperationID, job.ID, job.Attempt)
+	logSourceCleanupOutcome(ctx, "source cleanup retry", job.Args.OperationID, job.ID, job.Attempt, started, outcome, executeErr)
 	switch outcome {
 	case service.PublicationSourceCleanupCompleted:
 		if executeErr != nil {
-			return fmt.Errorf("execute publication source cleanup retry delivery: %w", executeErr)
+			return maintenanceDeliveryError{"execute publication source cleanup retry delivery", executeErr}
 		}
 		return nil
-	case service.PublicationSourceCleanupCancelled, service.PublicationSourceCleanupFailed:
-		if executeErr != nil {
-			slog.WarnContext(ctx, "publication source cleanup retry reached a durable terminal outcome with a diagnostic", "operation_id", job.Args.OperationID, "outcome", outcome, "error", executeErr)
-		}
-		return nil
-	case service.PublicationSourceCleanupRecoveryRequired:
-		if executeErr != nil {
-			slog.WarnContext(ctx, "publication source cleanup retry requires recovery after native execution quiesced", "operation_id", job.Args.OperationID, "error", executeErr)
-		}
+	case service.PublicationSourceCleanupCancelled, service.PublicationSourceCleanupFailed, service.PublicationSourceCleanupRecoveryRequired:
 		return nil
 	case service.PublicationSourceCleanupBlocked:
 		return publicationSourceCleanupRetryBlockedError(executeErr)
 	default:
-		return fmt.Errorf("publication source cleanup retry executor returned unknown outcome %q: %w", outcome, publicationSourceCleanupRetryDiagnostic(executeErr))
+		return maintenanceDeliveryError{"publication source cleanup retry executor returned an unknown outcome", executeErr}
 	}
 }
 
 func publicationSourceCleanupRetryBlockedError(err error) error {
 	if err != nil {
-		return fmt.Errorf("publication source cleanup retry delivery remains blocked: %w", err)
+		return maintenanceDeliveryError{"publication source cleanup retry delivery remains blocked", err}
 	}
 	return errors.New("publication source cleanup retry delivery remains blocked")
-}
-
-func publicationSourceCleanupRetryDiagnostic(err error) error {
-	if err != nil {
-		return err
-	}
-	return errors.New("executor returned no diagnostic")
 }

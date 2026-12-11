@@ -37,13 +37,64 @@ it("hides stale progress while waiting for the registered retry", () => {
     state: "Waiting for retry",
     stateTone: "neutral",
     retrySchedule: `Retry scheduled for ${new Date(retryScheduledAt).toLocaleString("en")}`,
-    stage: undefined,
+    stage: "Reason not established",
     progress: undefined,
     actions: undefined,
   });
   expect(
     presentOperationRow({ ...retrying, state: "failed" }, "en"),
   ).toMatchObject({ state: "Failed", retrySchedule: undefined });
+});
+
+it("keeps delivery reasons separate from durable and attributed failures", () => {
+  const retryScheduledAt = Date.UTC(2026, 11, 8, 12, 15);
+  expect(
+    presentOperationRow(
+      { ...download, retryScheduledAt, deliveryReason: "database_error" },
+      "en",
+    ),
+  ).toMatchObject({
+    state: "Waiting for retry",
+    stage: "Database error",
+    actions: undefined,
+  });
+  expect(
+    presentOperationRow(
+      {
+        ...download,
+        state: "failed",
+        deliveryReason: "database_error",
+        safeError: "Required response unavailable.",
+        providerFailure: "MusicBrainz returned HTTP 503.",
+      },
+      "en",
+    ).error,
+  ).toBe("Required response unavailable. MusicBrainz returned HTTP 503.");
+  expect(
+    presentOperationRow(
+      { ...download, displayState: "unconfirmed", deliveryReason: "secret" },
+      "en",
+    ),
+  ).toMatchObject({
+    stage: "Reason not established",
+    actions: undefined,
+  });
+});
+
+it("distinguishes reading scan state from traversing source folders", () => {
+  const scan: OperationsScreenRow = {
+    id: "scan",
+    kind: "scan_source",
+    state: "running",
+    stage: "reading_state",
+  };
+  expect(presentOperationRow(scan, "en").stage).toBe("Reading scan state");
+  expect(presentOperationRow(scan, "ru").stage).toBe(
+    "Чтение состояния сканирования",
+  );
+  expect(
+    presentOperationRow({ ...scan, stage: "traversing" }, "en").stage,
+  ).toBe("Reading source folders");
 });
 
 it("uses the current projection instead of suggesting a dormant phase is running", () => {

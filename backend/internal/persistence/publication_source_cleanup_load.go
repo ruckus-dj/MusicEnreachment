@@ -29,7 +29,7 @@ func (repository *SetupManagerRepository) LoadPublicationSourceCleanupDelivery(c
 	if operationID == uuid.Nil {
 		return input, fmt.Errorf("load publication source cleanup delivery: operation is required")
 	}
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var operation Operation
 		if err := tx.NewSelect().Model(&operation).Where("id=?", operationID).Scan(ctx); err != nil {
 			return fmt.Errorf("read operation: %w", err)

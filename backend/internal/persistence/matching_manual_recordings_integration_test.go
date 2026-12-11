@@ -3,6 +3,7 @@
 package persistence_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,6 +132,22 @@ func TestMatchingManualSelectedEditionRecordingRecoveryPostgreSQL(t *testing.T) 
 		t.Fatalf("unrelated ranked edition admitted: %v", err)
 	}
 	check("incomplete", false, recording)
+	t.Run("status does not take the source gate", func(t *testing.T) {
+		holder, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holder.Rollback() }()
+		if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?,?)`, int32(0x4d545256), int32(4)); err != nil {
+			t.Fatal(err)
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		result, err := repository.MatchingManualRecordingData(readCtx, group, revision, release, false)
+		if err != nil || result.State != "incomplete" || !slices.Equal(result.MissingRecordingIDs, []string{recording}) {
+			t.Fatalf("read-only recording status with source gate held: got %+v err=%v", result, err)
+		}
+	})
 	requests(0)
 	exec(`UPDATE provider_source_entity SET complete=false WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
 		fixture.source, fixture.releaseKeys[0])

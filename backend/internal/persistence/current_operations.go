@@ -50,10 +50,9 @@ type CurrentOperationRow struct {
 	TargetRef             *OperationTargetRef `bun:"-"`
 	MatchingRecheckMember bool                `bun:"matching_recheck_member"`
 	RetryScheduledAt      *time.Time          `bun:"retry_scheduled_at"`
+	DeliveryReason        *string             `bun:"delivery_reason"`
 	DisplayState          string              `bun:"display_state"`
 	ProviderFailure       *string             `bun:"provider_failure"`
-
-	ReconciliationDependency *PublicationReconciliationDependency `bun:"-"`
 }
 
 type currentOperationTargetRow struct {
@@ -116,7 +115,6 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 				base.TableExpr("operation AS op")
 			}
 			return base.
-				Where(`op.kind<>?`, PublicationReconciliationOperationKind).
 				Where(`NOT EXISTS (SELECT 1 FROM matching_run retired
 					WHERE retired.operation_id=op.id AND retired.quiesced_at IS NOT NULL)`).
 				// A fenced generation that now owns the exact target replaces
@@ -190,7 +188,7 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 		// chosen page after the cheap columns have ordered and cut it.
 		page := filtered(needsTargets, projectBeforePage).ColumnExpr("op.*")
 		if projectBeforePage {
-			page.ColumnExpr("execution.display_state, execution.retry_scheduled_at")
+			page.ColumnExpr(currentOperationExecutionColumns)
 		}
 		if needsTargets {
 			page.ColumnExpr(currentOperationTargetLabel + " AS target_label").
@@ -214,7 +212,7 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 					SELECT 1 FROM matching_local_recheck_publication done
 						WHERE done.recheck_id=m.recheck_id AND done.committed_at IS NOT NULL)) AS matching_recheck_member`)
 		if !projectBeforePage {
-			selectPage.Join(currentOperationExecution).ColumnExpr("execution.display_state, execution.retry_scheduled_at")
+			selectPage.Join(currentOperationExecution).ColumnExpr(currentOperationExecutionColumns)
 		}
 		if !needsTargets {
 			selectPage.Join(currentOperationTargets).
@@ -225,10 +223,7 @@ func (repo *SetupManagerRepository) listCurrentOperations(
 		if needsTargets {
 			selectPage.Limit(currentOperationsPageSize).Offset(offset)
 		}
-		if err := selectPage.Scan(ctx, &rows); err != nil {
-			return err
-		}
-		return loadCurrentOperationReconciliationDependencies(ctx, tx, rows)
+		return selectPage.Scan(ctx, &rows)
 	})
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("list current operations: %w", err)
@@ -332,7 +327,7 @@ func currentOperationsScope(filter CurrentOperationsFilter) ([]string, []string,
 	switch filter.Kind {
 	case "":
 	case "publication":
-		kinds = []string{"publish_track_v1", "publication_reconcile_v1", "prepare_publication_lyrics_v1", currentArtworkIssueKind}
+		kinds = []string{"publish_track_v1", "prepare_publication_lyrics_v1", currentArtworkIssueKind}
 	case "analysis":
 		kinds = []string{"scan_source", "analyze_source"}
 	case "removal":
@@ -383,7 +378,7 @@ const currentOperationTargets = `
 					THEN op.input_snapshot->'work_ids'->>0 END END AS work_key
 	) AS keys ON true
 	LEFT JOIN release_track AS pos ON pos.id=CASE
-		WHEN op.kind IN ('publish_track_v1','publication_reconcile_v1')
+		WHEN op.kind='publish_track_v1'
 			AND keys.position_key ~ ` + currentOperationIDPattern + ` THEN keys.position_key::uuid
 		WHEN op.kind='delete_library_v1' AND op.input_snapshot->'scope'->>'kind'='publication'
 			AND pos.release_id::text=keys.release_key

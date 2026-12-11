@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -191,11 +192,14 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 		cover             bool
 		manualLyricsState string
 		automaticLyrics   bool
+		evidence          string
 	}{
 		{name: "plain tags"},
 		{name: "manual cover", cover: true},
 		{name: "manual lyrics value", manualLyricsState: "value"},
 		{name: "manual lyrics explicit empty", manualLyricsState: "explicit_empty"},
+		{name: "current manual lyrics with exact rename evidence", manualLyricsState: "value", evidence: "exact"},
+		{name: "current manual lyrics rejects unrelated file", manualLyricsState: "value", evidence: "unrelated"},
 		{name: "automatic lyrics retry", automaticLyrics: true},
 	}
 	for _, testCase := range cases {
@@ -325,6 +329,16 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 				t.Fatal(err)
 			}
 			size, mtime := info.Size(), info.ModTime().UnixMicro()
+			if testCase.evidence != "" {
+				recordedDigest := hex.EncodeToString(digest[:])
+				if testCase.evidence == "unrelated" {
+					recordedDigest = strings.Repeat("a", sha256.Size*2)
+				}
+				attempt.ManualRewriteStart = &persistence.CurrentManualRewriteStart{
+					Version: 1, OutputRoot: fixture.outputPath, Inputs: input,
+					Candidate: &persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: recordedDigest},
+				}
+			}
 			audio, err := json.Marshal(struct {
 				Version int                             `json:"version"`
 				Facts   persistence.PersistedAudioFacts `json:"facts"`
@@ -410,7 +424,14 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 				}
 				return true, nil
 			}
-			if err := fixture.executor.ExecutePublicationDelivery(ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			err = fixture.executor.ExecutePublicationDelivery(ctx, fixture.operationID, fixture.riverJobID, 1)
+			if testCase.evidence == "unrelated" {
+				if !errors.Is(err, persistence.ErrPublicationAdmissionConflict) || validator.calls != 0 || metadataWriter.calls != 0 {
+					t.Fatalf("unrelated target allowed recovery: err=%v validation=%d writes=%d", err, validator.calls, metadataWriter.calls)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("execute interrupted rewrite recovery: %v", err)
 			}
 			if validator.calls != 1 {

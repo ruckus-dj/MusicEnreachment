@@ -36,8 +36,8 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 	}
 	reused := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("reuse pending source analysis cache: lock source mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("reuse pending source analysis cache: lock source mutation compatibility: %w", err)
 		}
 		if step == SourceStepProbe {
 			// Cache reuse does not run the tool, but its compatibility decision
@@ -56,7 +56,7 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 			return fmt.Errorf("reuse pending source analysis cache: read work location: %w", err)
 		}
 		root := new(SourceRoot)
-		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, rootID).Scan(ctx, root); err != nil {
+		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR SHARE`, rootID).Scan(ctx, root); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
@@ -126,7 +126,7 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 			return fmt.Errorf("reuse pending source analysis cache: read successful SHA selection: %w", err)
 		}
 		var digest []byte
-		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=?`, shaVariantID).Scan(ctx, &digest); err != nil {
+		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=? FOR SHARE`, shaVariantID).Scan(ctx, &digest); err != nil {
 			return fmt.Errorf("reuse pending source analysis cache: read successful SHA digest: %w", err)
 		}
 		if len(digest) != 32 {

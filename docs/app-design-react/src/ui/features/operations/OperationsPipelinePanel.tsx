@@ -39,12 +39,18 @@ const neutralBadgeClass =
   "border-[var(--line)] bg-[var(--raised)] text-[var(--muted)]";
 const infoBadgeClass =
   "border-[color-mix(in_srgb,var(--info)_25%,transparent)] bg-[var(--info-soft)] text-[var(--info)]";
-const waitToneClass: Record<OperationsPipelineProviderState, string> = {
-  waiting_limit:
-    "border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[var(--warning-soft)] text-[var(--warning)]",
-  waiting_response:
-    "border-[color-mix(in_srgb,var(--info)_25%,transparent)] bg-[var(--info-soft)] text-[var(--info)]",
-};
+const warningBadgeClass =
+  "border-[color-mix(in_srgb,var(--warning)_30%,transparent)] bg-[var(--warning-soft)] text-[var(--warning)]";
+const providerStateToneClass: Record<OperationsPipelineProviderState, string> =
+  {
+    reading_cache: infoBadgeClass,
+    waiting_http_slot: warningBadgeClass,
+    waiting_rate_limit: warningBadgeClass,
+    http_request: infoBadgeClass,
+    processing_response: infoBadgeClass,
+    saving_result: infoBadgeClass,
+    deferred_retry: warningBadgeClass,
+  };
 
 function shortIdentifier(value: string) {
   return value.length > 12 ? `${value.slice(0, 8)}…` : value;
@@ -79,10 +85,10 @@ function RunningOperation({
         </span>
       )}
       {providerState && (
-        <span className={`${badgeClass} ${waitToneClass[providerState]}`}>
-          {providerState === "waiting_limit"
-            ? copy.waitingLimit
-            : copy.waitingResponse}
+        <span
+          className={`${badgeClass} ${providerStateToneClass[providerState]}`}
+        >
+          {copy.providerState[providerState]}
         </span>
       )}
       {count > 1 && (

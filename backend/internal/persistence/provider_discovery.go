@@ -21,6 +21,23 @@ func (repository *ProviderCacheRepository) ApplySuccessfulDiscovery(ctx context.
 	return repository.applySuccessfulDiscovery(ctx, response, nil, nil, nil)
 }
 
+// ApplySuccessfulArtistBrowse saves the browse result and its artist-card
+// delivery together, under the same configuration and operation fences.
+func (repository *ProviderCacheRepository) ApplySuccessfulArtistBrowse(ctx context.Context, response ProviderSuccessfulResponse, client RiverInserter) error {
+	ticket := response.Ticket
+	target, ok := strings.CutPrefix(ticket.CacheKey, "artist-release-browse:")
+	artist, _, hasPage := strings.Cut(target, ":")
+	id, err := canonicalArtistMBID(artist)
+	if !ok || !hasPage || err != nil || id == uuid.Nil || response.Delivery == nil {
+		return fmt.Errorf("apply successful artist browse: invalid target or delivery")
+	}
+	return repository.applySuccessfulDiscovery(ctx, response, nil, nil, func(ctx context.Context, tx bun.Tx) error {
+		return enqueueArtistCardTx(ctx, tx, client, MusicBrainzArtistCardArgs{
+			SourceID: ticket.ProviderSourceID, ConfigurationIdentity: ticket.ConfigurationIdentity, ArtistMBID: id.String(),
+		})
+	})
+}
+
 func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx context.Context, response ProviderSuccessfulResponse, owner ArtistDiscographyOwner, artist string, progress ArtistDiscographyProgress, previousOffset int, claim *ArtistDiscographyClaim) error {
 	var accepted ArtistDiscographyProgress
 	return repository.applySuccessfulDiscovery(ctx, response,

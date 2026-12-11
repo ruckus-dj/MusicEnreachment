@@ -1,5 +1,6 @@
 import type { Locale } from "../../i18n/types";
 import operationKindLabels from "./operationKindLabels.json";
+import type { OperationsPipelineProviderState } from "./pipelineSnapshot";
 
 type LocalizedText = Record<Locale, string>;
 
@@ -45,8 +46,7 @@ interface OperationsPipelineCopy {
   poolReady: (ready: number) => string;
   runningCount: (count: number) => string;
   operationId: (id: string) => string;
-  waitingLimit: string;
-  waitingResponse: string;
+  providerState: Record<OperationsPipelineProviderState, string>;
   subprocessUsage: (busy: number, limit: number) => string;
   runAttempt: (attempt: number) => string;
   runScanId: (id: string) => string;
@@ -88,8 +88,15 @@ export const operationsPipelineCopy = {
     poolReady: (ready) => `${formatNumber("en", ready)} ready`,
     runningCount: (count) => `${formatNumber("en", count)} running`,
     operationId: (id) => `Operation ${id}`,
-    waitingLimit: "Waiting for limit",
-    waitingResponse: "Waiting for response",
+    providerState: {
+      reading_cache: "Reading cache",
+      waiting_http_slot: "Waiting for an HTTP slot",
+      waiting_rate_limit: "Waiting for rate limit",
+      http_request: "HTTP request in progress",
+      processing_response: "Processing response",
+      saving_result: "Saving result",
+      deferred_retry: "Retry scheduled",
+    },
     subprocessUsage: (busy, limit) =>
       `${formatNumber("en", busy)} / ${formatNumber("en", limit)} in use`,
     runAttempt: (attempt) => `Attempt ${formatNumber("en", attempt)}`,
@@ -137,8 +144,15 @@ export const operationsPipelineCopy = {
     poolReady: (ready) => `${formatNumber("ru", ready)} готово`,
     runningCount: (count) => `${formatNumber("ru", count)} выполняется`,
     operationId: (id) => `Операция ${id}`,
-    waitingLimit: "Ожидает лимита",
-    waitingResponse: "Ожидает ответа",
+    providerState: {
+      reading_cache: "Чтение кеша",
+      waiting_http_slot: "Ожидание слота HTTP",
+      waiting_rate_limit: "Ожидание из-за лимита частоты",
+      http_request: "Выполняется HTTP-запрос",
+      processing_response: "Обработка ответа",
+      saving_result: "Сохранение результата",
+      deferred_retry: "Повтор запланирован",
+    },
     subprocessUsage: (busy, limit) =>
       `${formatNumber("ru", busy)} / ${formatNumber("ru", limit)} используется`,
     runAttempt: (attempt) => `Попытка ${formatNumber("ru", attempt)}`,

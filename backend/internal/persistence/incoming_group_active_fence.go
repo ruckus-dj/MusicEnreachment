@@ -67,13 +67,17 @@ func incomingEvaluationMatchesActiveMembers(ctx context.Context, db bun.IDB, hea
 // The caller holds the source mutation gate before taking the group row lock.
 // Raw membership remains the witness for historical seals and unlink scope.
 func readIncomingActiveGroupFence(ctx context.Context, tx bun.Tx, groupID uuid.UUID, locking bool) (incomingActiveGroupFence, error) {
-	var fence incomingActiveGroupFence
-	if groupID == uuid.Nil {
-		return fence, ErrIncomingMatchConflict
-	}
 	query := `SELECT revision FROM incoming_group WHERE id=? FOR SHARE`
 	if locking {
 		query = `SELECT revision FROM incoming_group WHERE id=? FOR UPDATE`
+	}
+	return readIncomingActiveGroupFenceWithQuery(ctx, tx, groupID, query)
+}
+
+func readIncomingActiveGroupFenceWithQuery(ctx context.Context, tx bun.Tx, groupID uuid.UUID, query string) (incomingActiveGroupFence, error) {
+	var fence incomingActiveGroupFence
+	if groupID == uuid.Nil {
+		return fence, ErrIncomingMatchConflict
 	}
 	if err := tx.NewRaw(query, groupID).Scan(ctx, &fence.RawRevision); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

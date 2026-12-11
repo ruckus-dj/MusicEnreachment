@@ -398,14 +398,14 @@ func TestParseRetryAfterRejectsInvalidAndOverflowingValues(t *testing.T) {
 	}
 }
 
-func TestLimiterMarksProviderResponseOnlyAfterAdmission(t *testing.T) {
-	operationID := uuid.New()
-	provideractivity.MarkWaitingLimit(operationID)
-	defer provideractivity.Clear(operationID)
-	ctx := provideractivity.WithOperation(context.Background(), operationID)
+func TestLimiterMarksProviderRequestOnlyAfterAdmission(t *testing.T) {
+	delivery := provideractivity.Delivery{OperationID: uuid.New(), RiverJobID: 9, Attempt: 1}
+	provideractivity.MarkStageForDelivery(delivery, provideractivity.StageReadingCache)
+	defer provideractivity.ClearDelivery(delivery)
+	ctx := provideractivity.WithDelivery(context.Background(), delivery)
 	base := roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if state, ok := provideractivity.CurrentState(operationID); !ok || state != provideractivity.WaitingResponse {
-			t.Fatalf("state at underlying request = %q, %v", state, ok)
+		if stage, ok := provideractivity.CurrentStage(delivery); !ok || stage != provideractivity.StageHTTPRequest {
+			t.Fatalf("stage at underlying request = %q, %v", stage, ok)
 		}
 		return testResponse(request, http.StatusOK, nil, io.NopCloser(strings.NewReader(""))), nil
 	})

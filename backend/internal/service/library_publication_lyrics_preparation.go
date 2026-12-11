@@ -166,10 +166,17 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 	if lookup == nil {
 		return nil
 	}
+	metadata, sourceTags, err := service.currentPublicationLyricsPreviewInput(ctx, lookup)
+	if errors.Is(err, persistence.ErrPublicationAdmissionConflict) || errors.Is(err, persistence.ErrPublicationPositionNotFound) {
+		return service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, "lyrics_input_changed")
+	}
+	if err != nil {
+		return err
+	}
 	resolution, err := service.lyrics.ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
-		SelectedSourceTags: cloneTagMap(lookup.SourceTags),
-		Metadata:           publicationLyricsLookupMetadata(lookup.Lookup),
-	}, lookup.Lookup.Enabled)
+		SelectedSourceTags: sourceTags,
+		Metadata:           publicationLyricsLookupMetadata(metadata),
+	}, metadata.Enabled)
 	if err != nil {
 		return fmt.Errorf("resolve publication lyrics lookup: %w", err)
 	}
@@ -188,10 +195,59 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 	if err := prepared.Validate(); err != nil {
 		return fmt.Errorf("validate publication lyrics lookup result: %w", err)
 	}
+	if _, _, err := service.currentPublicationLyricsPreviewInput(ctx, lookup); err != nil {
+		if errors.Is(err, persistence.ErrPublicationAdmissionConflict) || errors.Is(err, persistence.ErrPublicationPositionNotFound) {
+			return service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, "lyrics_input_changed")
+		}
+		return err
+	}
 	if _, err := repository.CompletePublicationLyricsLookup(ctx, operationID, jobID, riverAttempt, prepared); err != nil {
 		return err
 	}
 	return nil
+}
+
+// A retained-source preview authorizes one exact source and CURRENT baseline.
+// Check the command's scope before contacting LRCLIB; a different key needs a
+// new preview, not a reinterpretation of the old delivery.
+func (service *LibraryPublications) currentPublicationLyricsPreviewInput(ctx context.Context, lookup *persistence.PublicationLyricsLookup) (persistence.PublicationRepublishLyricsLookup, map[string][]string, error) {
+	contexts, canRead := service.repository.(interface {
+		ReadPublicationLyricsPreviewContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryFirstPublicationContext, bool, error)
+	})
+	if !canRead {
+		return persistence.PublicationRepublishLyricsLookup{}, nil, errors.New("publication lyrics current inputs are unavailable")
+	}
+	snapshot, enabled, err := contexts.ReadPublicationLyricsPreviewContext(ctx, lookup.ReleaseID, lookup.PositionID)
+	if err != nil {
+		return persistence.PublicationRepublishLyricsLookup{}, nil, err
+	}
+	if snapshot == nil || snapshot.Library == nil || snapshot.Library.Current == nil ||
+		snapshot.Library.Current.Record.Generation != lookup.CurrentGeneration ||
+		snapshot.Library.Current.Record.Epoch != snapshot.Library.ActiveEpoch {
+		return persistence.PublicationRepublishLyricsLookup{}, nil, persistence.ErrPublicationAdmissionConflict
+	}
+	current := snapshot.Library.Current
+	if authority := current.SourceAuthority; authority == nil || authority.Status != "present" || authority.Revision != lookup.SourceAuthorityRevision {
+		return persistence.PublicationRepublishLyricsLookup{}, nil, persistence.ErrPublicationAdmissionConflict
+	}
+	for i := range snapshot.Sources {
+		selected := &snapshot.Sources[i]
+		if selected.AssociationID != lookup.AssociationID || !selected.Selected || selected.Input.AnalysedMetadata == nil ||
+			selected.Selection.LocationID != current.SourceAuthority.SourceLocationID ||
+			selected.Selection.MediaVariantID != current.SourceAuthority.MediaVariantID {
+			continue
+		}
+		metadata := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, enabled)
+		key, err := publicationLyricsLookupKey(lookup.ReleaseID, lookup.PositionID, current, selected, metadata)
+		if err != nil {
+			return persistence.PublicationRepublishLyricsLookup{}, nil, err
+		}
+		if metadata.Enabled && key == lookup.LookupKey {
+			return metadata, cloneTagMap(selected.Input.AnalysedMetadata.Tags), nil
+		}
+		break
+	}
+	return persistence.PublicationRepublishLyricsLookup{}, nil, persistence.ErrPublicationAdmissionConflict
 }
 
 // FailPublicationLyrics settles a lookup that exhausted its delivery attempts.

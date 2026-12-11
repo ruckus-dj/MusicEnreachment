@@ -1,0 +1,108 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	"github.com/uptrace/bun"
+)
+
+func rememberLibraryArtworkDelivery(ctx context.Context, tx bun.Tx, args river.JobArgs, priority int, result *rivertype.JobInsertResult) error {
+	if result == nil || result.Job == nil || result.Job.ID < 1 {
+		return errors.New("remember library artwork delivery: missing River identity")
+	}
+	switch result.Job.State {
+	case rivertype.JobStateCompleted, rivertype.JobStateCancelled, rivertype.JobStateDiscarded:
+		return nil
+	}
+	payload, err := json.Marshal(args)
+	if err != nil {
+		return fmt.Errorf("encode library artwork demand: %w", err)
+	}
+	if priority == 0 {
+		priority = result.Job.Priority
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO library_artwork_delivery(river_job_id,job_kind,job_args,priority)
+		VALUES (?,?,?::jsonb,?) ON CONFLICT (river_job_id)
+		DO UPDATE SET priority=LEAST(library_artwork_delivery.priority,EXCLUDED.priority)`,
+		result.Job.ID, args.Kind(), string(payload), priority); err != nil {
+		return fmt.Errorf("remember library artwork delivery: %w", err)
+	}
+	return nil
+}
+
+// RecoverLibraryArtworkDeliveries uses only known admissions, not a catalog
+// sweep. A missing job is redelivered; a terminal job has spent its budget.
+func (repository *LibraryRepository) RecoverLibraryArtworkDeliveries(ctx context.Context, jobID int64, client RiverInserter) error {
+	const page = 128
+	var cursor int64
+	for {
+		var ids []int64
+		if err := repository.db.NewRaw(`SELECT d.river_job_id FROM library_artwork_delivery d
+			LEFT JOIN river_job j ON j.id=d.river_job_id
+			WHERE d.river_job_id>? AND (?=0 OR d.river_job_id=?)
+				AND (j.id IS NULL OR j.state IN ('cancelled','completed','discarded'))
+			ORDER BY d.river_job_id LIMIT ?`, cursor, jobID, jobID, page).Scan(ctx, &ids); err != nil {
+			return fmt.Errorf("find unresolved library artwork deliveries: %w", err)
+		}
+		for _, id := range ids {
+			if err := repository.recoverLibraryArtworkDelivery(ctx, id, client); err != nil {
+				return fmt.Errorf("recover library artwork delivery %d: %w", id, err)
+			}
+		}
+		if len(ids) < page {
+			return nil
+		}
+		cursor = ids[len(ids)-1]
+	}
+}
+
+func (repository *LibraryRepository) recoverLibraryArtworkDelivery(ctx context.Context, id int64, client RiverInserter) error {
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var kind string
+		var payload json.RawMessage
+		var priority int
+		if err := tx.NewRaw(`SELECT job_kind,job_args,priority FROM library_artwork_delivery WHERE river_job_id=? FOR UPDATE`, id).
+			Scan(ctx, &kind, &payload, &priority); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		var state string
+		err := tx.NewRaw(`SELECT state FROM river_job WHERE id=?`, id).Scan(ctx, &state)
+		if errors.Is(err, sql.ErrNoRows) {
+			switch kind {
+			case (LibraryArtistPhotoArgs{}).Kind():
+				var args LibraryArtistPhotoArgs
+				if err := json.Unmarshal(payload, &args); err != nil {
+					return err
+				}
+				if err := insertLibraryArtistPhotoJobTx(ctx, tx, client, args); err != nil {
+					return err
+				}
+			case (LibraryEditionArtworkArgs{}).Kind():
+				var args LibraryEditionArtworkArgs
+				if err := json.Unmarshal(payload, &args); err != nil {
+					return err
+				}
+				if _, err := insertReleaseArtworkJobTx(ctx, tx, client, args, ReleaseArtworkInsertOpts(priority)); err != nil {
+					return err
+				}
+			default:
+				return errors.New("unsupported library artwork action")
+			}
+		} else if err != nil {
+			return err
+		} else if state != "cancelled" && state != "completed" && state != "discarded" {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM library_artwork_delivery WHERE river_job_id=?`, id)
+		return err
+	})
+}

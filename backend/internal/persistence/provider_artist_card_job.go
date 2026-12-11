@@ -28,14 +28,12 @@ func (MusicBrainzArtistCardArgs) InsertOpts() river.InsertOpts {
 	}
 }
 
-func (repository *ProviderCacheRepository) EnqueueArtistCard(ctx context.Context, client RiverInserter, args MusicBrainzArtistCardArgs) error {
+func enqueueArtistCardTx(ctx context.Context, tx bun.Tx, client RiverInserter, args MusicBrainzArtistCardArgs) error {
 	if client == nil {
 		return nil
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := client.InsertTx(ctx, tx.Tx, args, nil); err != nil {
-			return fmt.Errorf("enqueue MusicBrainz artist card: %w", err)
-		}
-		return nil
-	})
+	if _, err := client.InsertTx(ctx, tx.Tx, args, nil); err != nil {
+		return fmt.Errorf("enqueue MusicBrainz artist card: %w", err)
+	}
+	return nil
 }

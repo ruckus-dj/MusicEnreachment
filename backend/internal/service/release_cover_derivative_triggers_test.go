@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"testing"
+	"testing/synctest"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -218,6 +219,37 @@ func TestReleaseCoverAcquisitionCannotChangeSelectionDuringInstallation(t *testi
 	if fixture.recordCalls != 0 {
 		t.Fatal("automatic selection changed authority while installation owned the fence")
 	}
+}
+
+func TestReleaseCoverAcquisitionCannotBumpRevisionDuringInstallation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		coordinator := publication.NewCoordinator()
+		unlock, err := coordinator.Acquire(t.Context(), []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+
+		releaseID := uuid.New()
+		fixture := &automaticCoverAcquisitionFixture{
+			cover:      persistence.ReleaseCover{ReleaseID: releaseID, Revision: 1, Mode: "automatic"},
+			candidates: &persistence.ReleaseCoverCandidates{},
+		}
+		acquisition := NewReleaseCoverAcquisition(fixture, NewReleaseCoverResolver(fixture, nil))
+		acquisition.coordinator = coordinator
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- acquisition.Ensure(ctx, releaseID) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("warning-only acquisition did not wait for installation: %v", err)
+		}
+		if fixture.recordCalls != 0 {
+			t.Fatal("warning-only acquisition changed authority while installation owned the fence")
+		}
+	})
 }
 
 func TestReleaseCoverAdmissionDerivativeUsesExpectedImage(t *testing.T) {

@@ -217,8 +217,10 @@ func (repository *SourceInventoryRepository) UpdateSourceRoot(ctx context.Contex
 		if err := lockWorkDirectoryGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("update source root: lock fingerprint mutations: %w", err)
+		// Root edits are fenced by the root row; keep legacy writers out
+		// until they also lock the source identity they use.
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("update source root: lock source mutation compatibility: %w", err)
 		}
 		current := new(SourceRoot)
 		if err := tx.NewRaw("SELECT * FROM source_root WHERE id = ? FOR UPDATE", patch.ID).Scan(ctx, current); err != nil {
@@ -304,6 +306,8 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 		if unresolvedReset {
 			return fmt.Errorf("delete source root: output reset recovery is required")
 		}
+		// Root removal can abandon an entire publication or cleanup graph
+		// that still owns work in other roots. Keep those writers excluded.
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return fmt.Errorf("delete source root: lock fingerprint mutations: %w", err)
 		}
@@ -462,6 +466,16 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 			) affected ORDER BY variant_id`, id, id).Scan(ctx, &affectedVariantIDs); err != nil {
 			return fmt.Errorf("delete source root: list associated media variants: %w", err)
 		}
+		pruning := sourceResultPruning{variants: append([]uuid.UUID(nil), affectedVariantIDs...)}
+		var completionVariantIDs []uuid.UUID
+		if err := tx.NewRaw(`SELECT DISTINCT media_variant_id FROM source_cleanup_completion WHERE source_root_id=?`,
+			id).Scan(ctx, &completionVariantIDs); err != nil {
+			return fmt.Errorf("delete source root: list cleanup completion variants: %w", err)
+		}
+		pruning.variants = append(pruning.variants, completionVariantIDs...)
+		if err := pruning.collectWorkResults(ctx, tx, works); err != nil {
+			return fmt.Errorf("delete source root: %w", err)
+		}
 		if err := deleteRootAnalysisState(ctx, tx, works, failedOperationIDs); err != nil {
 			return fmt.Errorf("delete source root: remove root analysis state: %w", err)
 		}
@@ -475,10 +489,10 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 		// A variant may have associated tracks even when its final source location
 		// disappears. Remove only associations for variants captured from this root
 		// that have no remaining location anywhere; surviving variants remain cached.
-		if err := deleteTrackSourcesWithoutLocations(ctx, tx, affectedVariantIDs); err != nil {
+		if err := pruning.deleteUnlocatedTrackSources(ctx, tx, affectedVariantIDs); err != nil {
 			return fmt.Errorf("delete source root: clean track source associations: %w", err)
 		}
-		if err := deleteOrphanedMediaVariants(ctx, tx); err != nil {
+		if err := pruning.deleteOrphans(ctx, tx); err != nil {
 			return fmt.Errorf("delete source root: %w", err)
 		}
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
@@ -486,24 +500,6 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 		}
 		return nil
 	})
-}
-
-// deleteTrackSourcesWithoutLocations removes associations for the affected
-// variants only when no source location still refers to each variant. Callers
-// must bound variantIDs to locations genuinely removed by that operation.
-func deleteTrackSourcesWithoutLocations(ctx context.Context, tx bun.IDB, variantIDs []uuid.UUID) error {
-	if len(variantIDs) == 0 {
-		return nil
-	}
-	if _, err := tx.NewRaw(`DELETE FROM track_source association
-		WHERE association.media_variant_id IN (?)
-		AND NOT EXISTS (
-			SELECT 1 FROM source_location location
-			WHERE location.media_variant_id = association.media_variant_id
-		)`, bun.List(variantIDs)).Exec(ctx); err != nil {
-		return fmt.Errorf("delete track sources without locations: %w", err)
-	}
-	return nil
 }
 
 func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operationIDs []uuid.UUID) error {
@@ -629,8 +625,10 @@ func (repository *SourceInventoryRepository) DeleteSourceScanCandidates(ctx cont
 // generation advances and the pruning of unseen locations happen only after
 // every candidate was written.
 func (repository *SourceInventoryRepository) ApplySourceScan(ctx context.Context, apply SourceScanApply) error {
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+	wide := false
+	errWideScan := errors.New("source scan needs cross-root result mutation")
+	applyTx := func(ctx context.Context, tx bun.Tx) error {
+		if err := lockSourceMutationScope(ctx, tx, wide); err != nil {
 			return fmt.Errorf("apply source scan: lock fingerprint mutations: %w", err)
 		}
 		rootID, err := operationTargetSourceRoot(ctx, tx, apply.OperationID)
@@ -668,37 +666,45 @@ func (repository *SourceInventoryRepository) ApplySourceScan(ctx context.Context
 		if err != nil {
 			return fmt.Errorf("apply source scan: %w", err)
 		}
-		var missingVariantIDs []uuid.UUID
-		if err := tx.NewRaw(`SELECT DISTINCT location.media_variant_id
-			FROM source_location location
-			WHERE location.source_root_id = ? AND location.media_variant_id IS NOT NULL
-			AND NOT EXISTS (
-				SELECT 1 FROM source_scan_candidate candidate
-				WHERE candidate.operation_id = ? AND candidate.relative_path = location.relative_path
-			)
-			ORDER BY location.media_variant_id`, root.ID, apply.OperationID).Scan(ctx, &missingVariantIDs); err != nil {
-			return fmt.Errorf("apply source scan: list variants of missing locations: %w", err)
+		var preparedPaths []string
+		candidateByPath := make(map[string]SourceScanCandidateInput, len(stored))
+		for _, candidate := range stored {
+			candidateByPath[candidate.RelativePath] = candidate
+			if candidate.PreparedAnalysis != nil {
+				preparedPaths = append(preparedPaths, candidate.RelativePath)
+			}
+		}
+		var pruning sourceResultPruning
+		missingVariantIDs, err := pruning.collectScanResults(ctx, tx, root, candidateByPath)
+		if err != nil {
+			return fmt.Errorf("apply source scan: %w", err)
+		}
+		if !wide && (len(preparedPaths) > 0 || len(pruning.variants) > 0) {
+			// Prepared analysis may migrate shared selections; orphan cleanup
+			// takes variant/result locks after applying the inventory.
+			return errWideScan
+		}
+		if len(preparedPaths) > 0 {
+			if err := pruning.collectPreparedScanWorkResults(ctx, tx, root.ID, preparedPaths); err != nil {
+				return fmt.Errorf("apply source scan: %w", err)
+			}
 		}
 		generation := root.ScanGeneration + 1
 		if err := applySourceScanCandidates(ctx, tx, root, generation, stored); err != nil {
 			return fmt.Errorf("apply source scan: %w", err)
 		}
-		for _, candidate := range stored {
-			if candidate.PreparedAnalysis == nil {
-				continue
-			}
+		if len(preparedPaths) > 0 {
 			if apply.SHA256Enabled == nil || apply.ExpectedAttempt < 1 || apply.ExpectedJobID < 1 {
 				return fmt.Errorf("apply source scan: prepared analysis requires explicit policy and delivery identity")
 			}
 			if err := publishPreparedSourceScanAnalysis(ctx, tx, root, *operation, *apply.SHA256Enabled, stored); err != nil {
 				return fmt.Errorf("apply source scan: %w", err)
 			}
-			break
 		}
-		if err := deleteTrackSourcesWithoutLocations(ctx, tx, missingVariantIDs); err != nil {
+		if err := pruning.deleteUnlocatedTrackSources(ctx, tx, missingVariantIDs); err != nil {
 			return fmt.Errorf("apply source scan: clean track sources for missing locations: %w", err)
 		}
-		if err := deleteOrphanedMediaVariants(ctx, tx); err != nil {
+		if err := pruning.deleteOrphans(ctx, tx); err != nil {
 			return fmt.Errorf("apply source scan: %w", err)
 		}
 		// Candidates are removed only now, after the generation was written in
@@ -726,7 +732,16 @@ func (repository *SourceInventoryRepository) ApplySourceScan(ctx context.Context
 			return fmt.Errorf("apply source scan: %w", err)
 		}
 		return nil
-	})
+	}
+	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	err := repository.db.RunInTx(ctx, options, applyTx)
+	if errors.Is(err, errWideScan) {
+		// Release the shared fence before taking the exclusive one and
+		// revalidate the root, delivery, and candidates in the new transaction.
+		wide = true
+		err = repository.db.RunInTx(ctx, options, applyTx)
+	}
+	return err
 }
 
 // MarkSourceRootUnavailable records that the registered directory of a scan is

@@ -58,6 +58,10 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath bool) {
 			if err != nil || input.Audio == nil || input.SourceAuthorityMode != "automatic" {
 				t.Fatalf("read admitted automatic source: %v", err)
 			}
+			// This fixture constructs the matching move admission from the
+			// FIRST attempt's source/namespace leases. Real matching moves
+			// are serial and never have a standalone FIRST grant.
+			exec(`UPDATE track_publication_attempt SET current_first_scope=NULL WHERE operation_id=?`, operationID)
 			exec(`UPDATE track_source SET decision_method='automatic',policy_version=?
 				WHERE media_variant_id=? AND track_id=(SELECT track_id FROM release_track WHERE id=?)`,
 				persistence.MatchingLayoutPolicyVersion, input.Audio.MediaVariantID, attempt.PositionID)

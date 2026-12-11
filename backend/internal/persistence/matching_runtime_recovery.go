@@ -98,7 +98,8 @@ func (repository *SetupManagerRepository) recoverMatchingRuntime(ctx context.Con
 const matchingApplyDeferredByToolInstall = "deferred:tool_installation"
 
 // RecoverUndeliveredMatchingApplies catches up terminal apply deliveries:
-// deferred deliveries are rearmed; other unfinished deliveries are failed.
+// deferred deliveries are rearmed even if pruned; other terminal deliveries
+// that did not finish their operation are failed.
 func (repository *SetupManagerRepository) RecoverUndeliveredMatchingApplies(ctx context.Context, client RiverInserter) error {
 	return repository.recoverUndeliveredMatchingApplies(ctx, client, 0)
 }
@@ -121,12 +122,17 @@ func (repository *SetupManagerRepository) recoverUndeliveredMatchingApplies(ctx 
 	}
 	if err := repository.db.NewRaw(`
 		SELECT operation.id, operation.attempt, operation.river_job_id, operation.stage
-		FROM operation JOIN river_job job ON job.id=operation.river_job_id
+		FROM operation LEFT JOIN river_job job ON job.id=operation.river_job_id
 		WHERE operation.kind=? AND operation.state IN ('queued', 'running')
-		  AND job.kind=? AND job.queue=? AND job.args=jsonb_build_object('operation_id', operation.id::text)
-		  AND job.state IN ('completed', 'cancelled', 'discarded')
+		  AND (
+		    (job.kind=? AND job.queue=? AND job.args=jsonb_build_object('operation_id', operation.id::text)
+		     AND job.state IN ('completed', 'cancelled', 'discarded'))
+		    OR (operation.stage=? AND operation.river_job_id > 0 AND job.id IS NULL)
+		  )
 		  AND (? = 0 OR operation.river_job_id=?)
-		ORDER BY operation.created_at, operation.id`, MatchingApplyOperationKind, MatchingApplyOperationKind, MatchingLocalQueue, jobID, jobID).Scan(ctx, &candidates); err != nil {
+		ORDER BY operation.created_at, operation.id`,
+		MatchingApplyOperationKind, MatchingApplyOperationKind, MatchingLocalQueue,
+		matchingApplyDeferredByToolInstall, jobID, jobID).Scan(ctx, &candidates); err != nil {
 		return fmt.Errorf("list matching applies without a delivery: %w", err)
 	}
 	for _, candidate := range candidates {

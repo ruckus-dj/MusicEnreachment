@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -220,10 +221,26 @@ func readMusicBrainzReleaseMergeTracks(ctx context.Context, tx bun.Tx,
 }
 
 func musicBrainzMergedRecordingKeysEqual(ctx context.Context, tx bun.Tx, providerID uuid.UUID, keys ...string) (bool, error) {
+	scopes := make([]string, 0, len(keys))
+	normalized := make([]string, 0, len(keys))
 	for _, key := range keys {
 		if !providerValidMBID(key) {
 			return false, nil
 		}
+		key = strings.ToLower(key)
+		normalized = append(normalized, key)
+		scopes = append(scopes, musicBrainzGraphKey("recording", key))
+	}
+	// The release scope is already held, so never wait for a recording merge.
+	// Freeze existing inbound edges too: terminal merges can flatten them
+	// without taking the alias predecessor's key.
+	if err := lockMusicBrainzGraphKeysMode(ctx, tx, providerID, true, true, scopes); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT old_mbid FROM musicbrainz_accepted_alias
+		WHERE provider_id=? AND entity_kind='recording' AND old_mbid::text IN (?)
+		ORDER BY old_mbid FOR SHARE NOWAIT`, providerID, bun.List(normalized)); err != nil {
+		return false, fmt.Errorf("lock canonical recording aliases for release rematch: %w", err)
 	}
 	var same bool
 	err := tx.NewRaw(`SELECT count(DISTINCT COALESCE(a.target_mbid::text,k.key))=1

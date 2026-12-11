@@ -29,6 +29,7 @@ func TestSourceAnalysisApplyCacheAndRetryLifecycleWithPostgreSQL(t *testing.T) {
 	t.Run("successful_probe_retry_clears_error", func(t *testing.T) { runSuccessfulProbeRetryClearsPriorProbeFailure(t, database) })
 	t.Run("fingerprint_promotion_and_digestless_rerun", func(t *testing.T) { runFingerprintPromotionAndDigestlessRerunSerializeAcrossRoots(t, database) })
 	t.Run("concurrent_sha_apply_canonical_variant", func(t *testing.T) { runConcurrentSourceSHA256ApplyUsesOneCanonicalVariant(t, database) })
+	t.Run("held_digest_does_not_block_another_file", func(t *testing.T) { runHeldDigestDoesNotBlockAnotherFile(t, database) })
 }
 
 func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
@@ -543,6 +544,71 @@ func runConcurrentSourceSHA256ApplyUsesOneCanonicalVariant(t *testing.T, databas
 	var count int
 	if err := database.NewRaw(`SELECT count(*) FROM media_variant WHERE source_sha256=?`, digest).Scan(ctx, &count); err != nil || count != 1 {
 		t.Fatalf("canonical rows = %d, %v; want exactly one", count, err)
+	}
+}
+
+func runHeldDigestDoesNotBlockAnotherFile(t *testing.T, database *bun.DB) {
+	ctx, cancel := context.WithTimeout(t.Context(), analysisRaceTimeout)
+	defer cancel()
+	repository := persistence.NewSourceInventoryRepository(database)
+	client := openScanEnqueueRiver(t, database)
+	root := createInventoryRoot(t, ctx, repository, canonicalAnalysisRootPath(t, "held-digest"))
+	establishInventory(t, ctx, database, root)
+	stamp := time.Now().UTC().Truncate(time.Microsecond)
+	makeApply := func(path string, digest []byte) persistence.SourceSHA256Apply {
+		t.Helper()
+		location := insertAnalysisLocation(t, ctx, database, root.ID, path, 512, probeMtime())
+		work := normalizedWork(t, ctx, repository, root, location, true,
+			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
+		)
+		operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
+		admitAndRunNormalizedAnalysis(t, ctx, database, repository, client, operation)
+		claim := persistence.SourceStepClaim{WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: *operation.RiverJobID, Step: persistence.SourceStepSHA256}
+		attempt, err := repository.ClaimSourceAnalysisStep(ctx, claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return persistence.SourceSHA256Apply{WorkID: work.ID, OperationID: claim.OperationID, OperationAttempt: claim.OperationAttempt, JobID: claim.JobID, StepAttempt: attempt, SHA256: digest, CalculatedAt: stamp, Algorithm: "SHA-256"}
+	}
+	digestA := sha256.Sum256([]byte("held digest"))
+	digestB := sha256.Sum256([]byte("independent digest"))
+	first := makeApply("a/track.flac", digestA[:])
+	second := makeApply("b/track.flac", digestB[:])
+	canonical := uuid.New()
+	if _, err := database.NewRaw(`INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+		VALUES(?,512,?,?,'SHA-256',?)`, canonical, digestA[:], stamp, first.OperationID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	var holderPID int
+	if err := holder.NewRaw(`SELECT pg_backend_pid() FROM media_variant WHERE id=? FOR NO KEY UPDATE`, canonical).Scan(ctx, &holderPID); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		variant, err := repository.ApplySourceSHA256(ctx, first)
+		if err == nil && variant.ID != canonical {
+			err = errors.New("shared digest selected a second canonical row")
+		}
+		result <- err
+	}()
+	assertPostgresLockWait(t, ctx, database, holderPID)
+
+	// Both deliveries are in the same root, but only the first shares the
+	// held digest. The second must finish before the first can proceed.
+	variant, err := repository.ApplySourceSHA256(ctx, second)
+	if err != nil || variant.ID == canonical {
+		t.Fatalf("independent analysis while same-root digest is locked: %+v, %v", variant, err)
+	}
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := awaitResult(t, result, "same-digest SHA application"); err != nil {
+		t.Fatal(err)
 	}
 }
 

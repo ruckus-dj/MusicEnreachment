@@ -50,8 +50,8 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 				return fmt.Errorf("claim matching delivery: lock output admission gate: %w", err)
 			}
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("claim matching delivery: lock source mutation gate: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("claim matching delivery: lock source mutation compatibility: %w", err)
 		}
 		// Provider configuration follows the source mutation gate everywhere
 		// that a matching delivery captures provider-source identity.
@@ -65,11 +65,11 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if runPlan.FenceVersion == 1 && sourceIdentity != runPlan.Identity {
 			return nil
 		}
-		var lockedGroups []uuid.UUID
-		if err := tx.NewRaw(`SELECT generation.group_id FROM incoming_matching_generation generation
-			JOIN matching_run_target target ON target.group_id=generation.group_id AND target.run_id=?
-			JOIN incoming_group current_group ON current_group.id=target.group_id
-			ORDER BY generation.group_id FOR UPDATE OF generation, current_group`, operationID).Scan(ctx, &lockedGroups); err != nil {
+		scopeErr := lockMatchingDeliverySourceEvidence(ctx, tx, operationID, runPlan.FenceVersion == 2)
+		if scopeErr != nil && !errors.Is(scopeErr, ErrMatchingTargetNeedsRefresh) {
+			return fmt.Errorf("claim matching delivery: %w", scopeErr)
+		}
+		if err := lockMatchingDeliveryTargetRows(ctx, tx, operationID); err != nil {
 			return fmt.Errorf("claim matching delivery: lock target groups and generations: %w", err)
 		}
 		var identity string
@@ -164,6 +164,10 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 				return nil
 			}
 		case 2:
+			if scopeErr != nil {
+				outcome = MatchingDeliveryGroupingDirty
+				return nil
+			}
 			fenceErr := validateMatchingRunFence(ctx, tx, operationID, runPlan.FenceVersion)
 			switch {
 			case errors.Is(fenceErr, ErrMatchingTargetNeedsRefresh):
@@ -221,8 +225,8 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 	return claim, outcome, err
 }
 
-// followUpObsoleteMatchingDelivery runs with the source mutation gate and the
-// current group's generation locked. Only uncovered eligible work needs a new
+// followUpObsoleteMatchingDelivery runs with source evidence and the current
+// group's generation fenced. Only uncovered eligible work needs a new
 // generation; the scan can follow an existing newer request without changing it.
 func followUpObsoleteMatchingDelivery(ctx context.Context, tx bun.Tx, runID uuid.UUID) error {
 	var target struct {
@@ -447,8 +451,8 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 				return fmt.Errorf("settle stale matching delivery: lock output admission gate: %w", err)
 			}
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("fail matching delivery: lock source mutation gate: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("fail matching delivery: lock source mutation compatibility: %w", err)
 		}
 		// Provider configuration follows the source mutation gate everywhere
 		// that a matching delivery captures provider-source identity.
@@ -462,11 +466,10 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 		if !canonicalStale && sourceIdentity != runPlan.Identity {
 			return nil
 		}
-		var lockedGroups []uuid.UUID
-		if err := tx.NewRaw(`SELECT generation.group_id FROM incoming_matching_generation generation
-			JOIN matching_run_target target ON target.group_id=generation.group_id AND target.run_id=?
-			JOIN incoming_group current_group ON current_group.id=target.group_id
-			ORDER BY generation.group_id FOR UPDATE OF generation, current_group`, operationID).Scan(ctx, &lockedGroups); err != nil {
+		if err := lockMatchingDeliverySourceEvidence(ctx, tx, operationID, runPlan.FenceVersion == 2); err != nil {
+			return fmt.Errorf("fail matching delivery: %w", err)
+		}
+		if err := lockMatchingDeliveryTargetRows(ctx, tx, operationID); err != nil {
 			return fmt.Errorf("fail matching delivery: lock target groups and generations: %w", err)
 		}
 		var configurationIdentity string

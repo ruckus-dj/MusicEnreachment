@@ -71,7 +71,13 @@ func validatePublicationTargetNamespace(ctx context.Context, tx bun.Tx, attempt 
 		}
 		digest := sha256.Sum256([]byte(key))
 		var claim PublicationNamespaceClaim
-		err := tx.NewSelect().Model(&claim).Where("epoch=? AND key_digest=?", attempt.Epoch, digest[:]).For("UPDATE").Scan(ctx)
+		mode := "UPDATE"
+		if key != targetCanonicalKey {
+			// The ancestor's identity is read-only. Independent files in the
+			// same album or artist directory can pin the same ancestor.
+			mode = "SHARE"
+		}
+		err := tx.NewSelect().Model(&claim).Where("epoch=? AND key_digest=?", attempt.Epoch, digest[:]).For(mode).Scan(ctx)
 		if err != nil {
 			return err
 		}

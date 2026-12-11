@@ -105,8 +105,7 @@ func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	worker := NewSourceScanWorker(scanDispatchRepository{SetupManagerRepository: setup, SourceInventoryRepository: inventory},
-		service.NewOperations(setup), roots, registry, platform)
+	worker := NewSourceScanWorker(scanDispatchRepository{SetupManagerRepository: setup, SourceInventoryRepository: inventory})
 	worker.SetAnalysisBatchInserter(failingScanBatchInsert{client})
 	job, err := client.JobGet(ctx, *applied.RiverJobID)
 	if err != nil {

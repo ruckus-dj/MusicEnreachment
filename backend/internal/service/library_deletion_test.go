@@ -32,6 +32,10 @@ func (repo *libraryDeletionConfirmationRepoFake) CaptureLibraryDeletionPreview(c
 	return persistence.LibraryDeletionPreview{}, nil, errors.New("unexpected preview capture")
 }
 
+func (repo *libraryDeletionConfirmationRepoFake) ReadPublicationFileCanonicalKey(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) (string, error) {
+	return "", errors.New("unexpected publication path lookup")
+}
+
 func (repo *libraryDeletionConfirmationRepoFake) FindLibraryDeletionConfirmation(_ context.Context, operationID uuid.UUID, digest string) (*persistence.Operation, error) {
 	repo.findCalls++
 	if repo.committed != nil && repo.committed.ID == operationID && repo.digest == digest {

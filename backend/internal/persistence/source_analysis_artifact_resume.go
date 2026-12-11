@@ -20,10 +20,10 @@ func (sourceAnalysisArtifactCleanupArgs) Kind() string { return SourceAnalysisAr
 
 // ResumeSourceAnalysisArtifactCleanupTx retires and enqueues cleanup only for
 // the supplied work. Call after releasing the exact delivery's borrower binding
-// and its work holds, in the same transaction. The caller must acquire the
-// output admission gate and then the cleanup reservation lock before locking
-// work, operation, binding, or artifact rows. Use
-// LockSourceAnalysisArtifactCleanupReservationsTx for the latter.
+// and its work holds, in the same Read Committed transaction. The caller must
+// acquire the output admission gate before locking work, operation, binding,
+// or artifact rows. Rows retired here were ready and unreachable by another
+// cleanup admission; already eligible rows are locked in ID order below.
 //
 // Active holds and borrowers are never disturbed. Already eligible artifacts
 // are resumed as well, but failed removals remain subject to explicit retry.
@@ -69,7 +69,7 @@ func ResumeSourceAnalysisArtifactCleanupTx(ctx context.Context, tx bun.Tx, workI
 	if len(candidates) == 0 {
 		return nil
 	}
-	eligible, err := eligibleCleanupArtifactIDs(ctx, tx.Tx, candidates, true)
+	eligible, err := eligibleCleanupArtifactIDs(ctx, tx.Tx, candidates)
 	if err != nil {
 		return err
 	}
@@ -94,16 +94,6 @@ func ResumeSourceAnalysisArtifactCleanupTx(ctx context.Context, tx bun.Tx, workI
 			operationID, SourceAnalysisArtifactCleanupOperationKind, string(snapshot), result.Job.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("insert cleanup operation: %w", err)
 		}
-	}
-	return nil
-}
-
-// LockSourceAnalysisArtifactCleanupReservationsTx serializes cleanup admission
-// with explicit cleanup requests. Acquire it after the output admission gate
-// and before any work or artifact row locks.
-func LockSourceAnalysisArtifactCleanupReservationsTx(ctx context.Context, tx bun.Tx) error {
-	if _, err := tx.NewRaw(`SELECT pg_advisory_xact_lock(?, 0)`, cleanupDeliveryLockNamespace).Exec(ctx); err != nil {
-		return fmt.Errorf("lock staged cleanup reservations: %w", err)
 	}
 	return nil
 }

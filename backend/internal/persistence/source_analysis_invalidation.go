@@ -19,8 +19,8 @@ func (repository *SourceInventoryRepository) InvalidateSourceAnalysisWork(ctx co
 		return fmt.Errorf("invalidate source analysis work: valid step delivery fence is required")
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("invalidate source analysis work: source mutation gate: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("invalidate source analysis work: lock source mutation compatibility: %w", err)
 		}
 		var alreadyInvalidated bool
 		if err := tx.NewRaw(`SELECT invalidated_at IS NOT NULL FROM source_analysis_work WHERE id=?`, claim.WorkID).Scan(ctx, &alreadyInvalidated); err != nil {
@@ -150,8 +150,8 @@ func (repository *SourceInventoryRepository) ObserveChangedSourceFile(ctx contex
 		return fmt.Errorf("observe changed source file: valid scan observation is required")
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("observe changed source file: source mutation gate: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("observe changed source file: lock source mutation compatibility: %w", err)
 		}
 		root := new(SourceRoot)
 		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, fence.RootID).Scan(ctx, root); err != nil {

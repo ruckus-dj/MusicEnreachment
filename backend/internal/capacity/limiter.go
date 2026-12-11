@@ -40,6 +40,11 @@ func New(limit int) *Limiter {
 // A nil limiter admits without bound, which keeps an omitted dependency usable
 // in tests. Production callers should always supply a limiter.
 func (l *Limiter) Acquire(ctx context.Context) (func(), error) {
+	return l.AcquireObserved(ctx, nil)
+}
+
+// AcquireObserved calls queued only when admission had to join the wait list.
+func (l *Limiter) AcquireObserved(ctx context.Context, queued func()) (func(), error) {
 	if l == nil {
 		return func() {}, nil
 	}
@@ -56,6 +61,9 @@ func (l *Limiter) Acquire(ctx context.Context) (func(), error) {
 	pending := &waiter{ready: make(chan struct{})}
 	l.waiters = append(l.waiters, pending)
 	l.mu.Unlock()
+	if queued != nil {
+		queued()
+	}
 
 	select {
 	case <-pending.ready:

@@ -184,7 +184,7 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 	if err != nil {
 		return err
 	}
-	return requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, evaluation.TargetRunID, positions)
+	return requestMatchingApplyPublicationReconciliation(ctx, tx, evaluation.TargetRunID, positions)
 }
 
 // Legacy evaluations have no canonical witness. A non-nil witness is always
@@ -687,7 +687,7 @@ func matchingApplyPublicationPositions(ctx context.Context, tx bun.Tx, releaseID
 // gate and invoke this inside the materialization savepoint, so a conflicted
 // apply leaves no intent behind. Replayed receipts never reach materialization
 // and therefore never request a new generation.
-func requestMatchingApplyPublicationReconciliation(ctx context.Context, database *bun.DB, tx bun.Tx, parentRunID uuid.UUID, positions []uuid.UUID) error {
+func requestMatchingApplyPublicationReconciliation(ctx context.Context, tx bun.Tx, parentRunID uuid.UUID, positions []uuid.UUID) error {
 	if len(positions) == 0 {
 		return nil
 	}
@@ -695,24 +695,11 @@ func requestMatchingApplyPublicationReconciliation(ctx context.Context, database
 	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &outputEpoch); err != nil {
 		return fmt.Errorf("apply matching evaluation: read output epoch: %w", err)
 	}
-	// Matching can create positions, but only CURRENT publications in this epoch
-	// need generic reconciliation. Attribute only those requests to the scan.
-	var published []uuid.UUID
-	if err := tx.NewRaw(`SELECT position_id FROM track_publication
-		WHERE epoch=? AND position_id IN (?) ORDER BY position_id`, outputEpoch, bun.List(positions)).
-		Scan(ctx, &published); err != nil {
-		return fmt.Errorf("apply matching evaluation: list published positions: %w", err)
-	}
-	if len(published) == 0 {
-		return nil
-	}
-	if err := NewSetupManagerRepository(database).RequestPublicationReconciliationWith(ctx, tx, outputEpoch, published, []string{"automatic_matching"}); err != nil {
+	requested, err := recordPublicationReconciliationRequests(ctx, tx, outputEpoch, positions, []string{"automatic_matching"})
+	if err != nil {
 		return fmt.Errorf("apply matching evaluation: request publication reconciliation: %w", err)
 	}
-	if parentRunID == uuid.Nil {
-		return nil
-	}
-	return recordScanPipelinePublicationEvents(ctx, tx, parentRunID, outputEpoch, published)
+	return recordScanPipelinePublicationEvents(ctx, tx, parentRunID, outputEpoch, requested)
 }
 
 func ensureAutomaticLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerReleaseID uuid.UUID, title, policy string) (uuid.UUID, bool, error) {
@@ -739,6 +726,16 @@ func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UU
 		entityTable, bindingTable, bindingColumn, localColumn = "provider_recording", "provider_local_recording", "provider_recording_id", "local_recording_id"
 	default:
 		return uuid.Nil, ErrIncomingMatchConflict
+	}
+	if err := lockMatchingBindingParent(ctx, tx, entityTable, providerID, id); err != nil {
+		return uuid.Nil, err
+	}
+	// A terminal merge can flatten an inbound alias without locking that
+	// alias's old entity. Freeze the existing edge before resolving the FK.
+	if _, err := tx.ExecContext(ctx, `SELECT a.old_mbid FROM musicbrainz_accepted_alias a
+		JOIN `+entityTable+` old ON old.provider_id=a.provider_id AND lower(old.provider_key)=a.old_mbid::text
+		WHERE old.provider_id=? AND old.id=? AND a.entity_kind=? FOR SHARE OF a NOWAIT`, providerID, id, kind); err != nil {
+		return uuid.Nil, fmt.Errorf("lock matching %s alias: %w", kind, err)
 	}
 	// A user's rematch retires the old binding, not the provider identity.
 	// Never recreate it from a frozen release edge or treat it as an alias.
@@ -767,6 +764,9 @@ func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UU
 	if !target.Valid {
 		return uuid.Nil, ErrIncomingMatchConflict
 	}
+	if err := lockMatchingBindingParent(ctx, tx, entityTable, providerID, target.UUID); err != nil {
+		return uuid.Nil, err
+	}
 	var oldOwner, targetOwner uuid.NullUUID
 	err = tx.NewRaw(`SELECT
 		(SELECT `+localColumn+` FROM `+bindingTable+` WHERE provider_id=? AND `+bindingColumn+`=?),
@@ -782,7 +782,27 @@ func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UU
 	return target.UUID, nil
 }
 
+// Matching takes the binding FK lock before checking rebind/retirement state,
+// not after inserting a new child into the binding's unique index. NOWAIT
+// keeps this safe for layouts that materialize parents in layout order.
+// table is selected from fixed SQL identifiers by the callers.
+func lockMatchingBindingParent(ctx context.Context, tx bun.Tx, table string, providerID, id uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM `+table+` WHERE provider_id=? AND id=? FOR KEY SHARE NOWAIT`, providerID, id); err != nil {
+		return fmt.Errorf("lock matching binding parent: %w", err)
+	}
+	return nil
+}
+
 func requireCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, releaseID uuid.UUID) error {
+	return checkCurrentMatchingRelease(ctx, tx, providerID, releaseID, true)
+}
+
+func checkCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, releaseID uuid.UUID, lock bool) error {
+	if lock {
+		if err := lockMatchingBindingParent(ctx, tx, "provider_release", providerID, releaseID); err != nil {
+			return err
+		}
+	}
 	var old bool
 	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM provider_release r
 		JOIN musicbrainz_accepted_alias a ON a.provider_id=r.provider_id AND a.entity_kind='release' AND a.old_mbid::text=lower(r.provider_key)
@@ -798,7 +818,7 @@ func requireCurrentMatchingRelease(ctx context.Context, tx bun.Tx, providerID, r
 
 func requireCurrentMatchingTrack(ctx context.Context, tx bun.Tx, providerID, trackID uuid.UUID) error {
 	var releaseID uuid.UUID
-	err := tx.NewRaw(`SELECT release_id FROM provider_release_track WHERE provider_id=? AND id=?`, providerID, trackID).Scan(ctx, &releaseID)
+	err := tx.NewRaw(`SELECT release_id FROM provider_release_track WHERE provider_id=? AND id=? FOR KEY SHARE NOWAIT`, providerID, trackID).Scan(ctx, &releaseID)
 	if err != nil {
 		return fmt.Errorf("resolve matching track release: %w", err)
 	}
@@ -1460,10 +1480,12 @@ func attachTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.U
 		return fmt.Errorf("apply matching evaluation: %w", err)
 	}
 	var existing []struct {
-		TrackID uuid.UUID `bun:"track_id"`
-		Method  string    `bun:"decision_method"`
+		TrackID  uuid.UUID  `bun:"track_id"`
+		Method   string     `bun:"decision_method"`
+		Metadata *uuid.UUID `bun:"source_metadata_result_id"`
 	}
-	if err := tx.NewRaw(`SELECT track_id, decision_method FROM track_source WHERE media_variant_id=? ORDER BY track_id FOR UPDATE`, variantID).Scan(ctx, &existing); err != nil {
+	if err := tx.NewRaw(`SELECT track_id, decision_method, source_metadata_result_id
+		FROM track_source WHERE media_variant_id=? ORDER BY track_id FOR UPDATE`, variantID).Scan(ctx, &existing); err != nil {
 		return fmt.Errorf("apply matching evaluation: inspect track source: %w", err)
 	}
 	for _, source := range existing {
@@ -1480,9 +1502,15 @@ func attachTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.U
 			} else if authority.method == "automatic" && source.Method != authority.method {
 				return fmt.Errorf("apply matching evaluation: %w", ErrMatchingManualProtection)
 			}
-			if sourceMetadataResultID != nil {
+			if sourceMetadataResultID != nil && !sameOptionalUUID(sourceMetadataResultID, source.Metadata) {
 				if _, err := tx.NewRaw(`UPDATE track_source SET source_metadata_result_id=? WHERE track_id=? AND media_variant_id=?`, sourceMetadataResultID, trackID, variantID).Exec(ctx); err != nil {
 					return fmt.Errorf("apply matching evaluation: associate source metadata result: %w", err)
+				}
+				if source.Metadata != nil {
+					pruning := sourceResultPruning{metadata: []uuid.UUID{*source.Metadata}}
+					if err := pruning.deleteOrphans(ctx, tx); err != nil {
+						return fmt.Errorf("apply matching evaluation: %w", err)
+					}
 				}
 			}
 			return nil

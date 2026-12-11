@@ -14,11 +14,14 @@ import (
 // latest observation wins after cover observations are prioritized, with the
 // winning capture UUID as a stable tie-breaker. Winning capture facts move as
 // one unit; metadata from separate observations is never mixed.
-// Callers hold lockSourceFingerprintMutations before taking source-analysis row
-// locks, so concurrent SHA promotion and metadata application share arbitration.
 func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byte, candidate SourceMetadataResult) (*SourceMetadataResult, error) {
 	if len(digest) != 32 || candidate.ID == uuid.Nil {
 		return nil, fmt.Errorf("upsert canonical source metadata: valid digest and candidate identity are required")
+	}
+	// Use the same digest row as SHA promotion and fingerprint arbitration.
+	// It also protects the first insertion, when no metadata row exists yet.
+	if err := tx.NewRaw(`SELECT id FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, digest).Scan(ctx, new(uuid.UUID)); err != nil {
+		return nil, fmt.Errorf("upsert canonical source metadata: lock source digest: %w", err)
 	}
 	var candidateDigest []byte
 	var candidateExists bool

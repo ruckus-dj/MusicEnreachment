@@ -67,6 +67,7 @@ type OperationSnapshot struct {
 	TargetRef             *OperationTargetRef
 	MatchingRecheckMember bool
 	RetryScheduledAt      *time.Time
+	DeliveryReason        *string
 	DisplayState          string
 	ProviderFailure       *string
 	BytesCompleted        int64
@@ -76,19 +77,6 @@ type OperationSnapshot struct {
 	StartedAt             *time.Time
 	FinishedAt            *time.Time
 	UpdatedAt             time.Time
-
-	// ReconciliationDependency is a current-list explanation, not a command.
-	ReconciliationDependency *PublicationReconciliationDependency
-}
-
-type PublicationReconciliationDependency struct {
-	Kind             string     `json:"kind" enum:"blocking_publication,successor"`
-	OperationID      uuid.UUID  `json:"operation_id"`
-	State            string     `json:"state"`
-	DisplayState     string     `json:"display_state" enum:"failed,running,queued,waiting_retry,waiting_dependency,unconfirmed,succeeded"`
-	Stage            string     `json:"stage"`
-	SafeError        *string    `json:"safe_error,omitempty"`
-	RetryScheduledAt *time.Time `json:"retry_scheduled_at,omitempty"`
 }
 
 // OperationTargetRef is the JSON shape of a current-operation target identity.
@@ -163,19 +151,11 @@ type sourceAnalysisPendingAdmitter interface {
 }
 
 // ToolsOperationQueue handles tool installations and tools-directory moves.
-const ToolsOperationQueue = "tools"
+const ToolsOperationQueue = persistence.ToolsOperationQueue
 
 // OperationJobArgs carries only the durable tool operation ID. Workers reload
 // their immutable inputs from the operation snapshot.
-type OperationJobArgs struct {
-	OperationID uuid.UUID `json:"operation_id"`
-}
-
-func (OperationJobArgs) Kind() string { return "operation_v1" }
-
-func (OperationJobArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: ToolsOperationQueue}
-}
+type OperationJobArgs = persistence.ToolsOperationArgs
 
 // Operations provides the REST source of truth; Subscribe is only a wake-up
 // signal, so reconnecting clients must re-read the operation snapshot.
@@ -351,14 +331,9 @@ func (s *Operations) ListCurrentSnapshots(ctx context.Context, query CurrentOper
 		snapshot.TargetRef = operationTargetRef(rows[index].TargetRef)
 		snapshot.MatchingRecheckMember = rows[index].MatchingRecheckMember
 		snapshot.RetryScheduledAt = rows[index].RetryScheduledAt
+		snapshot.DeliveryReason = rows[index].DeliveryReason
 		snapshot.DisplayState = rows[index].DisplayState
 		snapshot.ProviderFailure = rows[index].ProviderFailure
-		if dependency := rows[index].ReconciliationDependency; dependency != nil {
-			snapshot.ReconciliationDependency = &PublicationReconciliationDependency{
-				Kind: dependency.Kind, OperationID: dependency.OperationID, State: dependency.State, DisplayState: dependency.DisplayState,
-				Stage: dependency.Stage, SafeError: dependency.SafeError, RetryScheduledAt: dependency.RetryScheduledAt,
-			}
-		}
 		snapshots = append(snapshots, snapshot)
 	}
 	return snapshots, total, issueCount, nil
@@ -630,9 +605,6 @@ func (s *Operations) Retry(ctx context.Context, id uuid.UUID) (*persistence.Oper
 	if existing.Kind == "publish_track_v1" {
 		return nil, fmt.Errorf("retry operation: publication retry requires a River client")
 	}
-	if existing.Kind == persistence.PublicationReconciliationOperationKind {
-		return nil, fmt.Errorf("retry operation: publication reconciliation has been retired")
-	}
 	if existing.State != "failed" {
 		return nil, fmt.Errorf("only failed operations can be retried")
 	}
@@ -702,8 +674,6 @@ func (s *Operations) enqueueRetry(ctx context.Context, existing *persistence.Ope
 		return nil, err
 	}
 	switch existing.Kind {
-	case persistence.PublicationReconciliationOperationKind:
-		return nil, fmt.Errorf("retry operation: publication reconciliation has been retired")
 	case "matching_evaluation_v1":
 		matching, ok := s.enqueuer.(matchingRetryEnqueuer)
 		if !ok || s.river == nil {

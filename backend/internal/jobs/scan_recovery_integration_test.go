@@ -66,7 +66,7 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	}
 
 	scanRepository := &unreadableScopeScanRepository{scanDispatchRepository: scanDispatchRepository{setupManager, inventory}, path: "album"}
-	worker := NewSourceScanWorker(scanRepository, operations, roots, registry, platform)
+	worker := NewSourceScanWorker(scanRepository)
 	riverClient, listenerPool := startScanDispatchRiver(t, databaseURL, database, worker)
 	defer listenerPool.Close()
 	defer stopRiverClient(t, riverClient)

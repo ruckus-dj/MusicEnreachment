@@ -30,6 +30,7 @@ var ErrLibraryDeletionReleaseNotFound = persistence.ErrLibraryReleaseNotFound
 var ErrLibraryDeletionConfirmationUnavailable = errors.New("library deletion confirmation is unavailable or expired")
 
 type libraryDeletionRepository interface {
+	publicationFileKeyReader
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
 	CaptureLibraryDeletionPreview(context.Context, string, uuid.UUID, uuid.UUID, func(context.Context, string, persistence.LibraryDeletionPreview, map[uuid.UUID]uuid.UUID) ([]json.RawMessage, error)) (persistence.LibraryDeletionPreview, []json.RawMessage, error)
 	FindLibraryDeletionConfirmation(context.Context, uuid.UUID, string) (*persistence.Operation, error)
@@ -250,11 +251,16 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 	if operationID == uuid.Nil || riverJobID <= 0 || riverAttempt <= 0 {
 		return errors.New("library deletion delivery identity is invalid")
 	}
-	unlock, err := service.acquire(ctx)
+	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: OutputResetResource, Mode: publication.Shared}})
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	releaseDelivery, err := service.acquireDelivery(ctx, operationID)
+	if err != nil {
+		return err
+	}
+	defer releaseDelivery()
 	operation, err := service.repository.GetOperation(ctx, operationID)
 	if err != nil {
 		return fmt.Errorf("read library deletion operation: %w", err)
@@ -277,7 +283,9 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 		switch outcome {
 		case persistence.LibraryDeletionDeliveryRecoveryRequired, persistence.LibraryDeletionDeliveryInterrupted:
 			return fmt.Errorf("library deletion delivery requires explicit recovery")
-		case persistence.LibraryDeletionDeliveryAlreadyOwned, persistence.LibraryDeletionDeliveryAlreadyTerminal, persistence.LibraryDeletionDeliveryStale:
+		case persistence.LibraryDeletionDeliveryAlreadyOwned:
+			return errors.New("library deletion delivery is already owned")
+		case persistence.LibraryDeletionDeliveryAlreadyTerminal, persistence.LibraryDeletionDeliveryStale:
 			return nil
 		case persistence.LibraryDeletionDeliveryBlocked:
 			return errors.New("library deletion delivery was blocked without a durable recovery outcome")
@@ -287,12 +295,37 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 	}
 	operation, err = service.repository.GetOperation(ctx, operationID)
 	if err != nil {
-		return fmt.Errorf("read claimed library deletion snapshot: %w", err)
+		return service.fail(ctx, guard, fmt.Errorf("read claimed library deletion snapshot: %w", err))
 	}
 	var snapshot persistence.LibraryDeletionOperationSnapshot
 	if operation == nil || json.Unmarshal(operation.InputSnapshot, &snapshot) != nil {
 		return service.fail(ctx, guard, errors.New("claimed deletion snapshot is unavailable"))
 	}
+	resources := make([]publication.ResourceLock, 0, len(snapshot.Scope.PublicationIDs))
+	for _, position := range snapshot.Scope.PublicationIDs {
+		resources = append(resources, publicationWriterResources(uuid.Nil, position, "")...)
+	}
+	witnesses := make(map[uuid.UUID]persistence.LibraryDeletionPublicationWitness, len(snapshot.ResidualPublicationIDs))
+	for _, raw := range snapshot.OwnershipWitnesses {
+		witness, err := persistence.DecodeLibraryDeletionPublicationWitness(raw)
+		if err != nil {
+			return service.fail(ctx, guard, err)
+		}
+		if !slices.Contains(snapshot.ResidualPublicationIDs, witness.PositionID) {
+			continue
+		}
+		keys, err := registeredPublicationWriterResources(ctx, service.repository, witness.Epoch, witness.PositionID, witness.Generation, witness.RelativePath)
+		if err != nil {
+			return service.fail(ctx, guard, err)
+		}
+		witnesses[witness.PositionID] = witness
+		resources = append(resources, keys...)
+	}
+	unlockWriters, err := service.coordinator.Acquire(ctx, resources)
+	if err != nil {
+		return service.fail(ctx, guard, err)
+	}
+	defer unlockWriters()
 	for _, positionID := range slices.Clone(snapshot.ResidualPublicationIDs) {
 		settled, settleErr := service.repository.SettleLibraryDeletionPublication(ctx, guard, positionID,
 			func(callbackCtx context.Context, raw json.RawMessage) error {
@@ -300,13 +333,18 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 				if err != nil {
 					return fmt.Errorf("decode frozen output authority: %w", err)
 				}
+				expected, ok := witnesses[positionID]
+				if !ok || witness.PositionID != expected.PositionID || witness.Epoch != expected.Epoch ||
+					witness.Generation != expected.Generation || witness.RelativePath != expected.RelativePath {
+					return persistence.ErrLibraryDeletionConflict
+				}
 				return removeRegisteredOutput(callbackCtx, service.opener, witness.OutputRoot, witness.RelativePath, witness.NativePath, *witness.FileSize, *witness.ModifiedAt)
 			})
 		if settleErr != nil {
 			return service.fail(ctx, guard, settleErr)
 		}
 		if !settled {
-			return errors.New("library deletion delivery no longer owns publication settlement")
+			return service.fail(ctx, guard, errors.New("library deletion delivery no longer owns publication settlement"))
 		}
 	}
 	finalized, err := service.repository.FinalizeLibraryDeletion(ctx, guard)
@@ -314,7 +352,7 @@ func (service *LibraryDeletionService) ExecuteDelivery(ctx context.Context, oper
 		return service.fail(ctx, guard, err)
 	}
 	if !finalized {
-		return errors.New("library deletion delivery could not finalize its frozen scope")
+		return service.fail(ctx, guard, errors.New("library deletion delivery could not finalize its frozen scope"))
 	}
 	return nil
 }
@@ -323,11 +361,16 @@ func (service *LibraryDeletionService) Retry(ctx context.Context, operationID uu
 	if err := service.validateDependencies(ctx); err != nil {
 		return nil, err
 	}
-	unlock, err := service.acquire(ctx)
+	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: OutputResetResource, Mode: publication.Shared}})
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	releaseDelivery, err := service.acquireDelivery(ctx, operationID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseDelivery()
 	return service.repository.RetryLibraryDeletionOperationAndEnqueue(ctx, operationID, client)
 }
 
@@ -352,10 +395,21 @@ func (service *LibraryDeletionService) DeliveryFailureWasRecorded(ctx context.Co
 }
 
 func (service *LibraryDeletionService) fail(ctx context.Context, guard persistence.LibraryDeletionDeliveryGuard, cause error) error {
-	if ctx.Err() == nil {
-		if _, err := service.repository.FailLibraryDeletionDelivery(ctx, guard, libraryDeletionFailureMessage); err != nil {
-			return errors.Join(fmt.Errorf("library deletion failed: %w", cause), fmt.Errorf("record deletion failure: %w", err))
-		}
+	safe := libraryDeletionFailureMessage
+	switch {
+	case errors.Is(cause, persistence.ErrRegisteredOutputChanged), errors.Is(cause, persistence.ErrLibraryDeletionConflict):
+		safe = "The confirmed deletion scope or file changed. No conflicting file was removed."
+	case errors.Is(cause, persistence.ErrRegisteredOutputPathChanged):
+		safe = "The confirmed output path changed. Deletion did not continue."
+	case errors.Is(cause, context.DeadlineExceeded):
+		safe = "Library deletion timed out. Retry explicitly to verify and continue the confirmed scope."
+	case errors.Is(cause, context.Canceled):
+		safe = "Library deletion was cancelled. Retry explicitly to verify and continue the confirmed scope."
+	}
+	settlementCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if _, err := service.repository.FailLibraryDeletionDelivery(settlementCtx, guard, safe); err != nil {
+		return errors.Join(fmt.Errorf("library deletion failed: %w", cause), fmt.Errorf("record deletion failure: %w", err))
 	}
 	return fmt.Errorf("library deletion failed: %w", cause)
 }
@@ -376,6 +430,15 @@ func (service *LibraryDeletionService) acquire(ctx context.Context) (func(), err
 		return nil, fmt.Errorf("acquire publication mutation coordinator for library deletion: %w", err)
 	}
 	return unlock, nil
+}
+
+// A rescued delivery can observe new River state while the old native callback
+// is still returning after losing its database connection. Within this process,
+// neither rescue nor explicit retry may settle that owner before it has stopped.
+func (service *LibraryDeletionService) acquireDelivery(ctx context.Context, operationID uuid.UUID) (func(), error) {
+	return service.coordinator.Acquire(ctx, []publication.ResourceLock{{
+		Key: "library-deletion-delivery:" + operationID.String(), Mode: publication.Exclusive,
+	}})
 }
 
 func (service *LibraryDeletionService) cachePreview(preview LibraryDeletionPreview) {

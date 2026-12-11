@@ -3,8 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
-	"fmt"
-	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -41,22 +40,26 @@ func (worker *LibraryDeletionWorker) Work(ctx context.Context, job *river.Job[pe
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	started := time.Now()
 	executeErr := worker.executor.ExecuteDelivery(ctx, job.Args.OperationID, job.ID, job.Attempt)
 	if worker.operations != nil {
 		worker.operations.Notify(job.Args.OperationID)
 	}
 	if executeErr == nil {
+		logMaintenanceStage(ctx, "library deletion", job.Args.OperationID, job.ID, job.Attempt, "delete", started, nil)
 		return nil
 	}
 	handled, lookupErr := worker.executor.DeliveryFailureWasRecorded(ctx, job.Args.OperationID, job.ID)
 	if lookupErr != nil {
-		return fmt.Errorf("read library deletion failure outcome: %w", errors.Join(executeErr, lookupErr))
+		logMaintenanceOutcome(ctx, "library deletion", job.Args.OperationID, job.ID, job.Attempt, "delete", started, "failure_state_unavailable", true)
+		return maintenanceDeliveryError{"read library deletion failure outcome", errors.Join(executeErr, lookupErr)}
 	}
 	if handled {
-		slog.WarnContext(ctx, "library deletion failed durably and requires explicit retry", "operation_id", job.Args.OperationID, "error", executeErr)
+		logMaintenanceOutcome(ctx, "library deletion", job.Args.OperationID, job.ID, job.Attempt, "delete", started, "explicit_recovery_required", true)
 		return nil
 	}
-	return fmt.Errorf("execute library deletion delivery: %w", executeErr)
+	logMaintenanceStage(ctx, "library deletion", job.Args.OperationID, job.ID, job.Attempt, "delete", started, executeErr)
+	return maintenanceDeliveryError{"execute library deletion delivery", executeErr}
 }
 
 var _ river.Worker[persistence.LibraryDeletionOperationArgs] = (*LibraryDeletionWorker)(nil)

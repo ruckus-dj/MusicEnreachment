@@ -1,0 +1,131 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/uptrace/bun"
+)
+
+// RecoverMissingPublicationAssetDeliveries restores only a preflight which
+// has not produced a receipt or claimed file execution. No external mutation
+// can be retried by this path.
+func (repository *SetupManagerRepository) RecoverMissingPublicationAssetDeliveries(ctx context.Context, jobID int64, client RiverInserter) error {
+	cursor := uuid.Nil
+	const page = 128
+	var result error
+	for {
+		var ids []uuid.UUID
+		if err := repository.db.NewRaw(`SELECT o.id FROM operation o
+		JOIN track_publication_attempt a ON a.operation_id=o.id
+		LEFT JOIN river_job j ON j.id=o.river_job_id
+		WHERE o.kind='publish_track_v1' AND o.state='queued' AND a.phase='queued'
+			AND o.river_job_id IS NOT NULL AND (?=0 OR o.river_job_id=?) AND o.id>? AND j.id IS NULL AND a.prepared_lyrics IS NULL
+			AND (a.frozen_inputs->>'initial_lyrics' IS NOT NULL OR a.frozen_inputs->>'automatic_lyrics_retry' IS NOT NULL)
+			AND NOT EXISTS (SELECT 1 FROM publication_execution_claim claim WHERE claim.operation_id=o.id)
+		ORDER BY o.id LIMIT ?`, jobID, jobID, cursor, page).Scan(ctx, &ids); err != nil {
+			return errors.Join(result, fmt.Errorf("find missing publication asset deliveries: %w", err))
+		}
+		for _, id := range ids {
+			result = errors.Join(result, repository.recoverMissingPublicationAssetDelivery(ctx, id, jobID, client))
+		}
+		if len(ids) < page {
+			return result
+		}
+		cursor = ids[len(ids)-1]
+	}
+}
+
+func (repository *SetupManagerRepository) recoverMissingPublicationAssetDelivery(ctx context.Context, id uuid.UUID, jobID int64, client RiverInserter) error {
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		var epoch, positionID uuid.UUID
+		err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton FOR SHARE`).Scan(ctx, &epoch)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.NewRaw(`SELECT p.id FROM release_track p JOIN track_publication_attempt a ON a.position_id=p.id
+			WHERE a.operation_id=? FOR UPDATE OF p`, id).Scan(ctx, &positionID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		attempt := new(TrackPublicationAttempt)
+		if err := tx.NewSelect().Model(attempt).Where("operation_id=?", id).For("UPDATE").Scan(ctx); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if attempt.Phase != "queued" || attempt.PositionID != positionID || attempt.Epoch != epoch ||
+			attempt.PreparedLyrics != nil || !publicationAttemptNeedsPreparedLyrics(attempt.FrozenInputs) {
+			return nil
+		}
+		operation, err := repository.GetOperationForUpdate(ctx, tx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if operation.Kind != "publish_track_v1" || operation.State != "queued" || operation.RiverJobID == nil ||
+			(jobID != 0 && *operation.RiverJobID != jobID) {
+			return nil
+		}
+		var busy bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM river_job WHERE id=?)
+			OR EXISTS (SELECT 1 FROM publication_execution_claim WHERE operation_id=?)`, *operation.RiverJobID, id).Scan(ctx, &busy); err != nil {
+			return err
+		}
+		if busy {
+			return nil
+		}
+		input, err := DecodePublicationInputs(attempt.FrozenInputs)
+		if err != nil {
+			return err
+		}
+		hold := new(PublicationSourceHold)
+		holdErr := tx.NewSelect().Model(hold).Where("operation_id=?", id).For("UPDATE").Scan(ctx)
+		if holdErr != nil && !errors.Is(holdErr, sql.ErrNoRows) {
+			return holdErr
+		}
+		if (input.Audio != nil) != (holdErr == nil) || holdErr == nil &&
+			(hold.ApplicationAttempt != operation.Attempt || hold.RiverJobID != *operation.RiverJobID ||
+				hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(*hold, *input.Audio)) {
+			return nil // No usable admission authority; ordinary recovery settles it.
+		}
+		job, err := client.InsertTx(ctx, tx.Tx, publication.AssetsArgs{OperationID: id}, nil)
+		if err != nil {
+			return fmt.Errorf("redeliver publication assets: %w", err)
+		}
+		if job == nil || job.Job == nil || job.Job.ID <= 0 {
+			return errors.New("redeliver publication assets: missing job identity")
+		}
+		if holdErr == nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, id); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE operation SET river_job_id=?,updated_at=now() WHERE id=?`, job.Job.ID, id); err != nil {
+			return err
+		}
+		if holdErr == nil {
+			hold.RiverJobID = job.Job.ID
+			if _, err := tx.NewInsert().Model(hold).Exec(ctx); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

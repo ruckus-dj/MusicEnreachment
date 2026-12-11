@@ -509,7 +509,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 		}
 		capturesByLocation[capture.LocationID] = capture
 	}
-	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx); err != nil {
+	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, []uuid.UUID{layout.ProviderReleaseID}, false); err != nil {
 		return err
 	}
 	selected, err := readMatchingLocalSelectionSnapshotTx(ctx, tx, []uuid.UUID{layout.ProviderReleaseID})

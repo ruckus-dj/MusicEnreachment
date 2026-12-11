@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -32,7 +33,7 @@ func (handoff *MusicBrainzEnrichmentHandoff) Run(ctx context.Context, config *pg
 			if ctx.Err() != nil {
 				return
 			}
-			logger.WarnContext(ctx, "listen for MusicBrainz enrichment handoff", "error", err)
+			logger.WarnContext(ctx, "listen for MusicBrainz enrichment handoff", "reason", classifyBackgroundError(err))
 			waitForMatchingHandoffRetry(ctx)
 		}
 	})
@@ -50,16 +51,21 @@ func (handoff *MusicBrainzEnrichmentHandoff) runDispatch(ctx context.Context, di
 		case <-handoff.wake:
 		}
 		for ctx.Err() == nil {
+			started := time.Now()
 			err := dispatch(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				logger.WarnContext(ctx, "dispatch MusicBrainz enrichment handoff", "error", err)
-				waitForMatchingHandoffRetry(ctx)
-				continue
+			if ctx.Err() != nil {
+				return
 			}
-			break
+			level := slog.LevelDebug
+			if err != nil {
+				level = slog.LevelWarn
+			}
+			logger.Log(ctx, level, "MusicBrainz enrichment handoff", "stage", "dispatch",
+				"reason", maintenanceReason(err), "duration_ms", time.Since(started).Milliseconds())
+			if err == nil {
+				break
+			}
+			waitForMatchingHandoffRetry(ctx)
 		}
 	}
 }

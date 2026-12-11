@@ -26,15 +26,16 @@ type libraryArtworkPhotoFixture struct {
 	err       error
 }
 
-func (fixture *libraryArtworkPhotoFixture) Resolve(_ context.Context, artistID uuid.UUID) (service.LibraryArtistPhotoResponse, error) {
+func (fixture *libraryArtworkPhotoFixture) ResolveBoundArtistPhoto(_ context.Context, artistID uuid.UUID, _ string) (service.LibraryArtistPhotoResponse, error) {
 	fixture.artistIDs = append(fixture.artistIDs, artistID)
 	return service.LibraryArtistPhotoResponse{}, fixture.err
 }
 
 type libraryArtworkProviderFixture struct {
-	front   []string
-	gallery []string
-	err     error
+	front    []string
+	gallery  []string
+	defaults []string
+	err      error
 }
 
 func (fixture *libraryArtworkProviderFixture) EnsureFront(_ context.Context, mbid string) error {
@@ -45,6 +46,11 @@ func (fixture *libraryArtworkProviderFixture) EnsureFront(_ context.Context, mbi
 func (fixture *libraryArtworkProviderFixture) EnsureGallery(_ context.Context, mbid string) error {
 	fixture.gallery = append(fixture.gallery, mbid)
 	return fixture.err
+}
+
+func (fixture *libraryArtworkProviderFixture) SelectEditionDefaults(_ context.Context, mbid string) error {
+	fixture.defaults = append(fixture.defaults, mbid)
+	return nil
 }
 
 func visibleArtworkArtist(id uuid.UUID, mbid string) *persistence.LibraryCatalogArtist {
@@ -123,6 +129,22 @@ func TestLibraryEditionArtworkWorkerUsesExactEdition(t *testing.T) {
 	}
 	if !reflect.DeepEqual(artwork.front, []string{releaseMBID}) || !reflect.DeepEqual(artwork.gallery, []string{releaseMBID}) {
 		t.Fatalf("provider work front=%v gallery=%v, want both exact edition", artwork.front, artwork.gallery)
+	}
+}
+
+func TestLibraryEditionArtworkFrontRetryOnlyFillsCache(t *testing.T) {
+	t.Parallel()
+	mbid := uuid.NewString()
+	artwork := &libraryArtworkProviderFixture{}
+	worker := NewLibraryEditionArtworkWorker(artwork)
+	job := &river.Job[service.LibraryEditionArtworkArgs]{Args: service.LibraryEditionArtworkArgs{
+		ReleaseMBID: mbid, FrontOnly: true,
+	}}
+	if err := worker.Work(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(artwork.front, []string{mbid}) || len(artwork.gallery) != 0 || len(artwork.defaults) != 0 {
+		t.Fatalf("front retry changed artwork selection or gallery: %+v", artwork)
 	}
 }
 

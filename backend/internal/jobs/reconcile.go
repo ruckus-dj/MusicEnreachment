@@ -65,6 +65,7 @@ type interruptedSourceAnalysisRecovery interface {
 }
 
 type interruptedSourceAnalysisArtifactCleanupRecovery interface {
+	RestoreMissingSourceAnalysisArtifactCleanupDelivery(context.Context, uuid.UUID, int, *int64) (bool, error)
 	RecoverInterruptedSourceAnalysisArtifactCleanupAtStartup(context.Context, uuid.UUID, int, int64) error
 }
 
@@ -116,6 +117,36 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 			if live {
 				return nil
 			}
+			if operation.State == "queued" {
+				if recovery, ok := repository.(interface {
+					RestoreMissingMaintenanceDelivery(context.Context, *persistence.Operation) (bool, error)
+				}); ok {
+					restored, restoreErr := recovery.RestoreMissingMaintenanceDelivery(ctx, operation)
+					if errors.Is(restoreErr, persistence.ErrWorkBlocksToolInstallation) || errors.Is(restoreErr, persistence.ErrToolInstallationActive) {
+						return nil
+					}
+					if restored || restoreErr != nil {
+						return restoreErr
+					}
+				}
+			}
+			switch operation.Kind {
+			case persistence.LibraryDeletionOperationKind:
+				if recovery, ok := repository.(interface {
+					RecoverInterruptedLibraryDeletionAtStartup(context.Context, *persistence.Operation) error
+				}); ok {
+					return recovery.RecoverInterruptedLibraryDeletionAtStartup(ctx, operation)
+				}
+				return nil
+			case PublicationSourceCleanupJobKind, PublicationSourceCleanupRetryJobKind,
+				persistence.ObsoletePublicationOutputCleanupOperationKind:
+				// Their retained claims and exact file authority require their own
+				// settlement protocol. A generic failed state is not recovery.
+				slog.WarnContext(ctx, "interrupted cleanup retained its filesystem authority",
+					"operation_id", operation.ID, "application_attempt", operation.Attempt,
+					"kind", operation.Kind, "reason", "recovery_not_verified")
+				return nil
+			}
 			if operation.RiverJobID != nil && persistence.IsRecoverableMusicBrainzTerminalOperation(operation) &&
 				!persistence.IsMusicBrainzTTLOperation(operation) {
 				// Terminal catch-up checks the job's ownership and settles matching
@@ -133,12 +164,6 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 				// an isLive miss; River may still rescue queued/running deliveries.
 				return nil
 			}
-			if operation.Kind == persistence.PublicationReconciliationOperationKind && operation.ToolsReadRequired {
-				// Generic recovery calls Operations.Fail, which removes tool holds.
-				// A reconciliation hold is native-command safety authority; startup
-				// cannot infer command quiescence from a missing/live River delivery.
-				return fmt.Errorf("recover publication reconciliation %s: ffmpeg read hold is retained; establish native-command quiescence before releasing it", operation.ID)
-			}
 			if operation.Kind == "matching_evaluation_v1" {
 				if scanner, ok := repository.(matchingRuntimeScannerOwnership); ok {
 					owned, err := scanner.IsMatchingRuntimeScannerOwnedOperation(ctx, operation.ID)
@@ -150,11 +175,12 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 					}
 				}
 			}
+			preserveToolsClaim := false
 			if (operation.Kind == "install" || operation.Kind == "move_tools_root") && operation.RiverJobID != nil {
 				recoveryOperation := *operation
-				preserveMoveStaging := operation.Kind == "move_tools_root" && moveNeedsRollbackOnRetry(operation.Stage)
+				preserveToolsClaim = operation.Kind == "move_tools_root" && moveNeedsRollbackOnRetry(operation.Stage)
 				defer func() {
-					if recoveryErr != nil || preserveMoveStaging {
+					if recoveryErr != nil || preserveToolsClaim {
 						if claims, ok := repository.(interface {
 							AbandonToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
 						}); ok {
@@ -179,8 +205,25 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 			}
 			if operation.Kind == persistence.SourceAnalysisArtifactCleanupOperationKind {
 				recovery, ok := repository.(interruptedSourceAnalysisArtifactCleanupRecovery)
-				if !ok || operation.RiverJobID == nil {
+				if !ok {
 					return fmt.Errorf("recover source analysis artifact cleanup: exact-fence persistence recovery is unavailable")
+				}
+				if operation.State == "queued" && operation.Stage == "queued" && operation.StartedAt == nil {
+					restored, err := recovery.RestoreMissingSourceAnalysisArtifactCleanupDelivery(
+						ctx,
+						operation.ID,
+						operation.Attempt,
+						operation.RiverJobID,
+					)
+					if restored || errors.Is(err, persistence.ErrToolInstallationActive) {
+						return nil
+					}
+					if err != nil {
+						return fmt.Errorf("restore staged cleanup delivery for %s: %w", operation.ID, err)
+					}
+				}
+				if operation.RiverJobID == nil {
+					return fmt.Errorf("recover source analysis artifact cleanup: exact delivery identity is unavailable")
 				}
 				if err := recovery.RecoverInterruptedSourceAnalysisArtifactCleanupAtStartup(ctx, operation.ID, operation.Attempt, *operation.RiverJobID); err != nil {
 					return fmt.Errorf("recover source analysis artifact cleanup %s: %w", operation.ID, err)
@@ -202,6 +245,7 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 			if operation.Kind == "install" {
 				var snapshot service.InstallInputSnapshot
 				if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil || snapshot.SchemaVersion != 2 || snapshot.ToolsRoot == "" {
+					preserveToolsClaim = true
 					_, err := failInterruptedInstallation(ctx, repository, operations, operation, "The installation snapshot predates tools-directory pinning and cannot be safely recovered. Start a new installation.")
 					if err != nil {
 						return fmt.Errorf("fail installation without a pinned tools directory: %w", err)
@@ -213,6 +257,9 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 					return fmt.Errorf("read tools directory while recovering installation %s: %w", operation.ID, err)
 				}
 				if !exists || currentRoot != snapshot.ToolsRoot {
+					// The journal lives under the confirmed root, not the current
+					// one. Do not release its claim or inspect another directory.
+					preserveToolsClaim = true
 					if _, err := failInterruptedInstallation(ctx, repository, operations, operation, "The tools directory changed since this installation was queued. Start a new installation."); err != nil {
 						return fmt.Errorf("fail installation with a stale tools directory: %w", err)
 					}
@@ -220,6 +267,7 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 				}
 				publicationExists, err := hasInstallPublicationEvidence(ctx, operation, runtimeSettings)
 				if errors.Is(err, errInvalidInstallPublicationEvidence) {
+					preserveToolsClaim = true
 					if err := failInvalidInstallPublication(ctx, repository, operations, operation); err != nil {
 						return fmt.Errorf("fail operation with invalid publication evidence: %w", err)
 					}
@@ -231,6 +279,7 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 				if publicationExists || operationStageAfterRetries(operation.Stage) == "files_materialized" {
 					completed, err := reconcileMaterializedInstallation(ctx, repository, operations, operation, runtimeSettings, lifecycle)
 					if errors.Is(err, errInvalidInstallPublicationEvidence) {
+						preserveToolsClaim = true
 						if err := failInvalidInstallPublication(ctx, repository, operations, operation); err != nil {
 							return fmt.Errorf("fail operation with invalid publication evidence: %w", err)
 						}
@@ -254,11 +303,11 @@ func ReconcileInterruptedOperations(ctx context.Context, repository interruptedO
 				}
 			}
 			preserveMoveStaging := operation.Kind == "move_tools_root" && moveNeedsRollbackOnRetry(operation.Stage)
-			root, err := interruptedOperationStagingRoot(ctx, operation, runtimeSettings)
-			if err != nil {
-				return fmt.Errorf("resolve staging root for operation %s: %w", operation.ID, err)
-			}
-			if root != "" && !preserveMoveStaging && operation.Kind != "install" {
+			if operation.Kind == "move_tools_root" && !preserveMoveStaging {
+				root, err := interruptedMoveStagingRoot(operation)
+				if err != nil {
+					return fmt.Errorf("resolve move staging root for operation %s: %w", operation.ID, err)
+				}
 				if err := tools.CleanupOperationStaging(root, operation.ID); err != nil {
 					return fmt.Errorf("clean interrupted operation %s staging: %w", operation.ID, err)
 				}
@@ -682,25 +731,13 @@ func reconcileMaterializedInstallation(ctx context.Context, repository interrupt
 	return true, nil
 }
 
-func interruptedOperationStagingRoot(ctx context.Context, operation *persistence.Operation, runtimeSettings interruptedOperationSettings) (string, error) {
-	if operation.Kind == "move_tools_root" {
-		var snapshot struct {
-			NewRoot string `json:"new_root"`
-		}
-		if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil {
-			return "", fmt.Errorf("decode tools-root move snapshot: %w", err)
-		}
-		if snapshot.NewRoot == "" {
-			return "", fmt.Errorf("tools-root move snapshot has no target root")
-		}
-		return snapshot.NewRoot, nil
+func interruptedMoveStagingRoot(operation *persistence.Operation) (string, error) {
+	var snapshot service.MoveSnapshot
+	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil {
+		return "", fmt.Errorf("decode tools-root move snapshot: %w", err)
 	}
-	root, exists, err := runtimeSettings.GetToolsDirectory(ctx)
-	if err != nil {
-		return "", err
+	if snapshot.SchemaVersion != 1 || !filepath.IsAbs(snapshot.NewRoot) || filepath.Clean(snapshot.NewRoot) != snapshot.NewRoot {
+		return "", errors.New("tools-root move has no validated destination")
 	}
-	if !exists {
-		return "", nil
-	}
-	return root, nil
+	return snapshot.NewRoot, nil
 }

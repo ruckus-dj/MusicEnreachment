@@ -9,6 +9,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -93,6 +94,83 @@ func runCleanupAcceptanceAdmissionAndAtomicRollback(t *testing.T, db *bun.DB) {
 	if operations != 0 || jobs != 0 {
 		t.Fatalf("failed admission left operation/job rows: %d/%d", operations, jobs)
 	}
+}
+
+func runCleanupReservationLocksOnlyOverlappingArtifacts(t *testing.T, db *bun.DB) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	repo := NewSetupManagerRepository(db)
+	overlapping := insertCleanupAcceptanceArtifactAtRoot(t, ctx, db, SourceAnalysisArtifactCleanupEligible, t.TempDir())
+	disjoint := insertCleanupAcceptanceArtifactAtRoot(t, ctx, db, SourceAnalysisArtifactCleanupEligible, t.TempDir())
+	blockedClient := &pausingCleanupInserter{entered: make(chan struct{}), release: make(chan struct{})}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := repo.AdmitSourceAnalysisArtifactCleanupWithArgsFactory(ctx, []uuid.UUID{overlapping}, blockedClient,
+			cleanupAcceptanceArgsFactory, nil)
+		firstDone <- err
+	}()
+	select {
+	case <-blockedClient.entered:
+	case err := <-firstDone:
+		t.Fatalf("first admission returned before holding the reservation lock: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	secondClient := &cleanupAcceptanceInserter{jobID: 765402}
+	overlap := startCoordinationTransaction(t, db, func(ctx context.Context, tx bun.Tx) error {
+		return resumeCleanupReservationForTest(ctx, tx, overlapping, secondClient)
+	})
+	assertWaitingForPostgresLock(t, db, awaitCoordinationPID(t, overlap.pid))
+
+	disjointCtx, cancelDisjoint := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelDisjoint()
+	disjointClient := &cleanupAcceptanceInserter{jobID: 765403}
+	if _, err := repo.AdmitSourceAnalysisArtifactCleanupWithArgsFactory(disjointCtx, []uuid.UUID{disjoint}, disjointClient,
+		cleanupAcceptanceArgsFactory, nil); err != nil {
+		t.Fatalf("disjoint reservation did not proceed while the first was uncommitted: %v", err)
+	}
+	close(blockedClient.release)
+	assertTransactionSucceeded(t, firstDone)
+	assertTransactionSucceeded(t, overlap.done)
+	if secondClient.called != 0 {
+		t.Fatal("automatic admission reserved an artifact already reserved by the concurrent explicit admission")
+	}
+}
+
+type pausingCleanupInserter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (inserter *pausingCleanupInserter) InsertTx(
+	ctx context.Context,
+	_ *sql.Tx,
+	_ river.JobArgs,
+	_ *river.InsertOpts,
+) (*rivertype.JobInsertResult, error) {
+	close(inserter.entered)
+	select {
+	case <-inserter.release:
+		return &rivertype.JobInsertResult{Job: &rivertype.JobRow{ID: 765401}}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func cleanupAcceptanceArgsFactory(id uuid.UUID) river.JobArgs {
+	return cleanupAcceptanceArgs{OperationID: id}
+}
+
+func resumeCleanupReservationForTest(ctx context.Context, tx bun.Tx, artifactID uuid.UUID, client RiverInserter) error {
+	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+		return err
+	}
+	var workID uuid.UUID
+	if err := tx.NewRaw(`SELECT work_id FROM source_analysis_artifact WHERE id=?`, artifactID).Scan(ctx, &workID); err != nil {
+		return err
+	}
+	return ResumeSourceAnalysisArtifactCleanupTx(ctx, tx, []uuid.UUID{workID}, client)
 }
 
 func initializeRiver(t *testing.T, _ context.Context, db *bun.DB) {

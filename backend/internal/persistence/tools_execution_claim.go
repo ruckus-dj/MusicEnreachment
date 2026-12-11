@@ -85,6 +85,20 @@ func (repository *SetupManagerRepository) AbandonToolsExecutionDelivery(ctx cont
 	return nil
 }
 
+// RecordToolsExecutionIssue retains the operator action without settling the
+// operation or releasing its filesystem recovery claim.
+func (repository *SetupManagerRepository) RecordToolsExecutionIssue(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, borrower, safe string) error {
+	_, err := repository.db.NewRaw(`UPDATE operation AS o SET safe_error=?, updated_at=now()
+		WHERE o.id=? AND o.attempt=? AND o.river_job_id=? AND o.kind=? AND o.state='running'
+		AND EXISTS (SELECT 1 FROM tools_execution_claim c WHERE c.operation_id=o.id
+			AND c.attempt=o.attempt AND c.river_job_id=o.river_job_id AND c.borrower=o.kind AND c.borrowed)`,
+		safe, operationID, attempt, riverJobID, borrower).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("record blocked tools operation: %w", err)
+	}
+	return nil
+}
+
 // ReleaseToolsExecutionDelivery removes only the claim owned by this delivery.
 func (repository *SetupManagerRepository) ReleaseToolsExecutionDelivery(ctx context.Context, operationID uuid.UUID, attempt int, riverJobID int64, borrower string) error {
 	_, err := repository.db.NewDelete().Table("tools_execution_claim").

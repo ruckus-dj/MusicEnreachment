@@ -248,8 +248,25 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if authority.Mode != "manual" || authority.Revision != 1 {
 		t.Fatalf("manual authority after confirmation = %+v", authority)
 	}
+	// A replacement work can own the live variant while the saved association
+	// still pins metadata that belonged to a retired work.
+	detachedMetadataID := uuid.New()
+	if _, err := db.NewInsert().Model(&persistence.SourceMetadataResult{
+		ID: detachedMetadataID, WinningResultID: detachedMetadataID, ObservedTags: json.RawMessage(`{}`),
+		Provenance: json.RawMessage(`{}`), ObservedAt: time.Now().UTC(), AppliedOperationID: uuid.New(),
+	}).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=? WHERE id=?`,
+		detachedMetadataID, receiptSource.TrackSourceID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := candidates.UnlinkIncomingGroupMatching(ctx, fixture.group.ID, active.Groups[0].Revision, authority.Revision, []uuid.UUID{sourceID}, uuid.New()); err != nil {
 		t.Fatalf("unlink manual association: %v", err)
+	}
+	var retained bool
+	if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_metadata_result WHERE id=?)`, detachedMetadataID).Scan(ctx, &retained); err != nil || retained {
+		t.Fatalf("metadata without any reference after unlink: exists=%v err=%v", retained, err)
 	}
 	restored, err := groups.Snapshot(ctx)
 	if err != nil || len(restored.Groups) != 1 || restored.Groups[0].ID != fixture.group.ID ||

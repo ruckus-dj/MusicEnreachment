@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
@@ -80,7 +81,7 @@ func PrepareWithWorkerLimits(
 	client, err := river.NewClient[*sql.Tx](driver, &river.Config{
 		Workers:      workers,
 		Queues:       queues,
-		Middleware:   []rivertype.Middleware{requireConfiguredQueue(queues)},
+		Middleware:   []rivertype.Middleware{requireConfiguredQueue(queues), diagnoseDelivery(slog.Default())},
 		PeriodicJobs: periodicJobs,
 		// A failed operation may own a River job that River considers completed.
 		// Stock age-based pruning cannot see that ownership and would break Retry.

@@ -25,12 +25,28 @@ func lockPublicationSourceCleanupPolicy(ctx context.Context, database bun.IDB, s
 	return advisoryXactLock(ctx, database, shared, toolsCoordinationNamespace, publicationSourceCleanupPolicyGateKey)
 }
 
-// lockSourceFingerprintMutations serializes transactions that can publish,
-// select, or retire digest-keyed fingerprint and metadata results. Acquire it before any
-// root, location, work, operation, or step row lock; callers of lower-level
-// promotion/retirement helpers are responsible for holding this gate.
+// lockSourceFingerprintMutations is the compatibility fence for transactions
+// that still need to exclude changes across multiple sources, including legacy
+// reference migration, orphan retirement and matching/publication writes that
+// read source authority before changing it. Take it before source row locks.
 func lockSourceFingerprintMutations(ctx context.Context, database bun.IDB) error {
 	return advisoryXactLock(ctx, database, false, toolsCoordinationNamespace, sourceFingerprintMutationGateKey)
+}
+
+// lockSourceMutationCompatibility lets transactions with their own source row
+// protection run concurrently, while still excluding legacy wide writers.
+// Acquire it at the same point as the exclusive fence; never upgrade it.
+// Analysis locks the current work before the digest; grouping revision and
+// scan attribution are updated after source and result rows.
+func lockSourceMutationCompatibility(ctx context.Context, tx bun.Tx) error {
+	return advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, sourceFingerprintMutationGateKey)
+}
+
+func lockSourceMutationScope(ctx context.Context, tx bun.Tx, wide bool) error {
+	if wide {
+		return lockSourceFingerprintMutations(ctx, tx)
+	}
+	return lockSourceMutationCompatibility(ctx, tx)
 }
 
 func lockSourceAnalysisAdmissionEnvironment(ctx context.Context, tx bun.Tx) error {

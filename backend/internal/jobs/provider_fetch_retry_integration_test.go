@@ -47,8 +47,8 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 		{"server error exhausts application budget", []int{503, 503, 503}, 25, persistence.MusicBrainzUnavailableStage, "HTTP 503", 0},
 		{"rate limit exhausts smaller River budget", []int{429, 429}, 2, persistence.MusicBrainzUnavailableStage, "HTTP 429", 0},
 		{"not found is terminal", []int{404}, 25, "provider_entity_not_found", "no longer returns", 0},
-		{"invalid payload is terminal", []int{http.StatusOK}, 25, "provider_fetch_failed", "cached data was retained", 0},
-		{"configuration change fences retry", []int{0, configurationChanged}, 25, "provider_fetch_failed", "cached data was retained", 0},
+		{"invalid payload is terminal", []int{http.StatusOK}, 25, "provider_fetch_failed", "invalid response", 0},
+		{"configuration change fences retry", []int{0, configurationChanged}, 25, "provider_fetch_failed", "configuration changed", 0},
 		{"server cooldown outlasts adapter timeout", []int{429, cooling, 200}, 2, "provider_response_saved", "", 90 * time.Second},
 		{"server cooldown outlasts retry window", []int{429, cooling, retryWindowExpired}, 2, "provider_fetch_failed", "retry window expired", time.Hour},
 	} {

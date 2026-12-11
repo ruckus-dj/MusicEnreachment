@@ -10,16 +10,30 @@
 
 export type OperationsPipelineStatus = "loading" | "ready" | "error";
 
-export type OperationsPipelineProviderState =
-  | "waiting_limit"
-  | "waiting_response";
+const providerStates = [
+  "reading_cache",
+  "waiting_http_slot",
+  "waiting_rate_limit",
+  "http_request",
+  "processing_response",
+  "saving_result",
+  "deferred_retry",
+] as const;
+
+export type OperationsPipelineProviderState = (typeof providerStates)[number];
+
+export function parseOperationsPipelineProviderState(
+  value: string | undefined,
+): OperationsPipelineProviderState | undefined {
+  return providerStates.find((state) => state === value);
+}
 
 export interface OperationsPipelineRunningOperation {
   /** Operation or job kind reported by the pipeline snapshot. */
   kind: string;
   /** Present when the running operation is identifiable to the operator. */
   operationId?: string;
-  /** Present for provider deliveries that are not progressing yet. */
+  /** Present only when the current step of the provider delivery is known. */
   providerState?: OperationsPipelineProviderState;
 }
 

@@ -78,6 +78,23 @@ func newOutputResetTestService(repository outputResetRepository, logicalAreas []
 	return service
 }
 
+func TestOutputResetInlineRecoveryCannotSettleAnotherJournal(t *testing.T) {
+	token := uuid.New()
+	repository := &outputResetRepositoryStub{
+		journal: persistence.OutputResetJournal{Token: token, State: "committed"},
+	}
+	reset := newOutputResetTestService(repository, nil)
+	if err := reset.recoverOutputReset(t.Context(), uuid.New()); err == nil {
+		t.Fatal("inline recovery accepted another command's journal")
+	}
+	if err := reset.recoverOutputReset(t.Context(), token); err != nil {
+		t.Fatalf("inline recovery declined the exact committed journal: %v", err)
+	}
+	if err := reset.RecoverOutputReset(t.Context()); err != nil {
+		t.Fatalf("startup recovery declined the retained committed journal: %v", err)
+	}
+}
+
 func TestOutputResetDefersFilesystemMutationUntilRepositoryPreparation(t *testing.T) {
 	parent := outputResetTestTempDir(t)
 	oldRoot := filepath.Join(parent, "old")

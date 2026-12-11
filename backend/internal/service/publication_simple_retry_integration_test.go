@@ -64,11 +64,16 @@ func TestPublicationRejectsChangedSourceAfterCandidatePreparationPostgreSQL(t *t
 // afterPublicationToolsResolved observes the resolver's final delivery fence.
 // No native command is needed to place a deterministic fault at this boundary.
 func afterPublicationToolsResolved(executor *PublicationExecutor, callback func()) {
-	executor.repository = &publicationToolResolutionBoundary{publicationExecutorRepository: executor.repository, callback: callback}
+	executor.repository = &publicationToolResolutionBoundary{
+		publicationExecutorRepository: executor.repository,
+		currentSourceRepublishStarter: executor.repository.(currentSourceRepublishStarter),
+		callback:                      callback,
+	}
 }
 
 type publicationToolResolutionBoundary struct {
 	publicationExecutorRepository
+	currentSourceRepublishStarter
 	callback  func()
 	readTools bool
 }
@@ -212,6 +217,9 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 				t.Fatalf("read desired comment metadata: %v", err)
 			}
 			comment, _ := json.Marshal(map[string]any{"state": "value", "value": value})
+			if value == "" {
+				comment = json.RawMessage(`{"state":"absent"}`)
+			}
 			updated, err := metadataService.Update(ctx, librarymetadata.ScopeRelease, releaseID, releaseID, current.Revision, map[string]json.RawMessage{"comment": comment})
 			if err != nil || updated.Revision <= current.Revision {
 				t.Fatalf("update desired comment revision %d => %d: %v", current.Revision, updated.Revision, err)
@@ -260,15 +268,29 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err != nil || baselineAuthority == nil {
 			t.Fatalf("read baseline source authority = %+v, %v", baselineAuthority, err)
 		}
-		updateComment("before-move recovery")
-		beforeMoveAttempt, beforeMoveJobID := admitRepublish()
 		writer := &countingSourceRepublishMetadataWriter{delegate: metadata.Writer{}}
 		executor.metadata = writer
+		updateComment("will be reverted before delivery")
+		unchangedAttempt, unchangedJob := admitRepublish()
+		updateComment("")
+		if err := executor.ExecutePublicationDelivery(ctx, unchangedAttempt.OperationID, unchangedJob, 1); err != nil {
+			t.Fatalf("settle republish made unchanged while queued: %v", err)
+		}
+		var unchangedCurrent persistence.TrackPublication
+		if err := db.NewSelect().Model(&unchangedCurrent).Where("position_id=?", before.PositionID).Scan(ctx); err != nil ||
+			unchangedCurrent.Generation != before.Generation || writer.calls != 0 {
+			t.Fatalf("unchanged republish rewrote CURRENT: generation=%s writer calls=%d err=%v",
+				unchangedCurrent.Generation, writer.calls, err)
+		}
+		updateComment("before-move recovery")
+		beforeMoveAttempt, beforeMoveJobID := admitRepublish()
+		updateComment("current before first execution")
 		priorBoot := uuid.New()
 		afterPublicationToolsResolved(executor, func() { panic("simulated process interruption before candidate installation") })
 		if err := executor.ExecutePublicationDelivery(ctx, beforeMoveAttempt.OperationID, beforeMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "simulated process interruption") {
 			t.Fatalf("before-move interrupted delivery error = %v", err)
 		}
+		updateComment("current on retry")
 		oldTarget, err := (metadata.Reader{}).Read(ctx, filepath.Join(output, filepath.FromSlash(target)), metadata.ReadRequest{})
 		if err != nil || len(oldTarget.Tags["COMMENT"]) != 0 {
 			t.Fatalf("CURRENT target after before-move interruption = %#v, %v; want original metadata", oldTarget.Tags, err)
@@ -299,7 +321,7 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatalf("CURRENT after before-move recovery = %+v, %v", firstRepublish, err)
 		}
 		firstOutput, err := (metadata.Reader{}).Read(ctx, filepath.Join(output, filepath.FromSlash(target)), metadata.ReadRequest{})
-		if err != nil || len(firstOutput.Tags["COMMENT"]) != 1 || firstOutput.Tags["COMMENT"][0] != "before-move recovery" {
+		if err != nil || len(firstOutput.Tags["COMMENT"]) != 1 || firstOutput.Tags["COMMENT"][0] != "current on retry" {
 			t.Fatalf("native before-move recovery output = %#v, %v", firstOutput.Tags, err)
 		}
 
@@ -338,16 +360,16 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatalf("installed after-move candidate before recovery = %#v, %v", installed.Tags, err)
 		}
 		// Ordinary redelivery after the result transaction rolls back leaves the
-		// claim quiescent. It must freshly prepare from the still-present source,
-		// even though the candidate had already replaced CURRENT.
+		// claim quiescent. The exact already-installed candidate must be
+		// registered without re-encoding.
 		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2 WHERE id=?`, afterMoveJobID); err != nil {
 			t.Fatal(err)
 		}
 		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 2); err != nil {
 			t.Fatalf("ordinary quiescent after-move redelivery: %v", err)
 		}
-		if writer.calls != 3 {
-			t.Fatalf("writer calls after ordinary after-move redelivery = %d, want full fresh preparation (3)", writer.calls)
+		if writer.calls != 2 {
+			t.Fatalf("writer calls after ordinary after-move redelivery = %d, want no further preparation", writer.calls)
 		}
 		var ordinarilySettled persistence.TrackPublication
 		if err := db.NewSelect().Model(&ordinarilySettled).Where("position_id=?", before.PositionID).Scan(ctx); err != nil || ordinarilySettled.Generation != afterMoveAttempt.CandidateGeneration {
@@ -388,8 +410,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 2); err != nil {
 			t.Fatalf("missing-final source-backed retry: %v", err)
 		}
-		if writer.calls != 5 {
-			t.Fatalf("writer calls after missing-final retry = %d, want full source preparation (5)", writer.calls)
+		if writer.calls != 4 {
+			t.Fatalf("writer calls after missing-final retry = %d, want full source preparation (4)", writer.calls)
 		}
 		missingFinalOutput, err := (metadata.Reader{}).Read(ctx, finalPath, metadata.ReadRequest{})
 		if err != nil || len(missingFinalOutput.Tags["COMMENT"]) != 1 || missingFinalOutput.Tags["COMMENT"][0] != "missing-final retry" {
@@ -404,9 +426,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatalf("attempt after missing-final retry = %+v, %v; want settled", attempt, err)
 		}
 
-		// An interrupted republish must reprepare from its frozen source when the
-		// same-path target was externally modified and fails content validation.
-		// The observed identity must still fence the eventual atomic replacement.
+		// A mismatching target is not the installed candidate or the known
+		// predecessor and must not be overwritten by interruption recovery.
 		oldCurrentBytes, err := os.ReadFile(finalPath)
 		if err != nil {
 			t.Fatalf("read CURRENT before ownership-drift scenario: %v", err)
@@ -463,9 +484,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		}
 		executor = NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{})
 		executor.metadata = writer
-		writer.failNextOptionalAssets = true
-		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "injected source-republish preparation failure") {
-			t.Fatalf("interrupted source-republish preparation error = %v", err)
+		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err == nil || !strings.Contains(err.Error(), "does not match the recorded candidate") {
+			t.Fatalf("interrupted source-republish target mismatch error = %v", err)
 		}
 		attempt, err = manager.ReadPublicationAttempt(ctx, afterMoveAttempt.OperationID)
 		if err != nil || attempt == nil || attempt.ResumeMode != persistence.PublicationResumeModeInspectSourceRepublishTarget {
@@ -475,14 +495,17 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err != nil || len(stillExternal.Tags["COMMENT"]) != 1 || stillExternal.Tags["COMMENT"][0] != "external modification" {
 			t.Fatalf("target after failed source-backed preparation = %#v, %v", stillExternal.Tags, err)
 		}
+		if err := os.Remove(finalPath); err != nil {
+			t.Fatalf("remove foreign target before authorized retry: %v", err)
+		}
 		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=2 WHERE id=?`, afterMoveJobID); err != nil {
 			t.Fatal(err)
 		}
 		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 2); err != nil {
 			t.Fatalf("externally modified target source-backed recovery retry: %v", err)
 		}
-		if writer.calls != 8 {
-			t.Fatalf("writer calls after external-target recovery = %d, want failed and successful preparations (8)", writer.calls)
+		if writer.calls != 6 {
+			t.Fatalf("writer calls after external-target recovery = %d, want one preparation after absence (6)", writer.calls)
 		}
 		driftedOutput, err := (metadata.Reader{}).Read(ctx, finalPath, metadata.ReadRequest{})
 		if err != nil || len(driftedOutput.Tags["COMMENT"]) != 1 || driftedOutput.Tags["COMMENT"][0] != "ownership drift replacement" {
@@ -545,7 +568,7 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if !inspectedStickyMode {
 			t.Fatal("source-free recovery did not observe sticky inspection mode")
 		}
-		if writer.calls != 9 {
+		if writer.calls != 7 {
 			t.Fatalf("writer calls after source-free inspection recovery = %d, want no re-preparation", writer.calls)
 		}
 		var recovered persistence.TrackPublication
@@ -559,8 +582,8 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 		if err := executor.ExecutePublicationDelivery(ctx, afterMoveAttempt.OperationID, afterMoveJobID, 1); err != nil {
 			t.Fatalf("completed source-free redelivery: %v", err)
 		}
-		if writer.calls != 9 {
-			t.Fatalf("writer calls after completed redelivery = %d, want 9", writer.calls)
+		if writer.calls != 7 {
+			t.Fatalf("writer calls after completed redelivery = %d, want 7", writer.calls)
 		}
 	}})
 }

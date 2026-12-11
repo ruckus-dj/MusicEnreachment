@@ -41,7 +41,7 @@ func RunOperationChangeListener(
 		if ctx.Err() != nil {
 			return
 		}
-		logger.WarnContext(ctx, "listen for operation changes", "error", err)
+		logger.WarnContext(ctx, "listen for operation changes", "reason", classifyBackgroundError(err))
 		select {
 		case <-ctx.Done():
 			return
@@ -65,7 +65,7 @@ func listenOperationChanges(
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if err := conn.Close(closeCtx); err != nil {
-			logger.WarnContext(closeCtx, "close operation change listener", "error", err)
+			logger.WarnContext(closeCtx, "close operation change listener", "reason", classifyBackgroundError(err))
 		}
 	}()
 	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{persistence.OperationChangeChannel}.Sanitize()); err != nil {

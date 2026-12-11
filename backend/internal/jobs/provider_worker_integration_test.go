@@ -636,9 +636,15 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	durations := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case durations <- r.FormValue("duration"):
+		default:
+		}
 		if requests.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("provider-private-body queue-test-key"))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -684,6 +690,29 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAcoustIDDelivery(first, "failed")
+	failed, err := repo.GetOperation(ctx, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failed.SafeError == nil || !strings.Contains(*failed.SafeError, "HTTP 503") ||
+		strings.Contains(*failed.SafeError, "queue-test-key") ||
+		strings.Contains(*failed.SafeError, "provider-private-body") ||
+		strings.Contains(*failed.SafeError, server.URL) {
+		t.Fatalf("unsafe or imprecise AcoustID error: %v", failed.SafeError)
+	}
+	newFingerprintID := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_fingerprint_result
+		(id,fpcalc_version,version_banner,algorithm_namespace,algorithm_id,fingerprint,reported_duration,calculated_at,applied_operation_id,parser_contract_version,winning_result_id)
+		VALUES (?,'1.5.1','fpcalc version 1.5.1','chromaprint',1,'AQAA',181,now(),?,1,?)`, newFingerprintID, uuid.New(), newFingerprintID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_fingerprint_result_id=?
+		WHERE work_id=? AND step='fingerprint'`, newFingerprintID, work.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.SetAcoustIDApplicationKey(ctx, "queue-test-new-key"); err != nil {
+		t.Fatal(err)
+	}
 	retry, err := service.NewOperationsWithRiver(repo, client).Retry(ctx, first.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -691,6 +720,9 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	assertAcoustIDDelivery(retry, "succeeded")
 	if requests.Load() != 2 {
 		t.Fatalf("AcoustID requests = %d; want one per explicit attempt", requests.Load())
+	}
+	if got := []string{<-durations, <-durations}; got[0] != "180" || got[1] != "181" {
+		t.Fatalf("AcoustID request durations = %v; want old input then current input on retry", got)
 	}
 }
 

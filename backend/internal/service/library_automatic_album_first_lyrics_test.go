@@ -71,7 +71,7 @@ func (*currentAlbumFirstLyricsFixture) ReadPublicationAssetPreparation(context.C
 	panic("first lookup must not claim a publication attempt")
 }
 
-func (*currentAlbumFirstLyricsFixture) CommitPublicationAssetPreparation(context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationPreparedLyrics) (bool, error) {
+func (*currentAlbumFirstLyricsFixture) CommitPublicationAssetPreparation(context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationAssetCurrentInput, persistence.PublicationPreparedLyrics) (bool, error) {
 	panic("first lookup must not settle a publication attempt")
 }
 

@@ -64,6 +64,57 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("shows only confirmed provider stages reported by the pipeline API", async () => {
+  const stages = [
+    ["reading_cache", "Reading cache"],
+    ["waiting_http_slot", "Waiting for an HTTP slot"],
+    ["waiting_rate_limit", "Waiting for rate limit"],
+    ["http_request", "HTTP request in progress"],
+    ["processing_response", "Processing response"],
+    ["saving_result", "Saving result"],
+    ["deferred_retry", "Retry scheduled"],
+  ] as const;
+  const kind = "provider_release_lookup";
+  const running = [
+    ...stages.map(([stage]) => ({
+      kind,
+      operation_id: `lookup-${stage}`,
+      provider_state: stage,
+    })),
+    { kind, provider_state: "future_stage" },
+    { kind },
+  ];
+  server.use(
+    http.get("/api/operations/pipeline", () =>
+      HttpResponse.json({
+        pools: [
+          {
+            name: "provider-musicbrainz",
+            busy: running.length,
+            limit: running.length,
+            ready: 0,
+            running,
+          },
+        ],
+        subprocesses: { busy: 0, limit: 1 },
+        runs: [],
+      }),
+    ),
+  );
+  renderScreen();
+  const pool = await screen.findByRole("row", {
+    name: /^MusicBrainz requests/,
+  });
+  for (const [, label] of stages) {
+    expect(within(pool).getByText(label)).toBeVisible();
+  }
+  const jobs = within(pool).getAllByRole("listitem");
+  expect(jobs).toHaveLength(stages.length + 1);
+  expect(within(pool).queryByText("future_stage")).not.toBeInTheDocument();
+  const unknown = within(pool).getByText("2 running").closest("li");
+  expect(unknown).toHaveTextContent(/^Release lookup\s*2 running$/);
+});
+
 it("shows a localized scheduled retry instead of active preparation in the row and details", async () => {
   const retryAt = "2026-12-08T12:15:00Z";
   server.use(
@@ -81,6 +132,7 @@ it("shows a localized scheduled retry instead of active preparation in the row a
             created_at: "2026-12-08T12:00:00Z",
             updated_at: "2026-12-08T12:01:00Z",
             retry_scheduled_at: retryAt,
+            delivery_reason: "database_error",
           },
           {
             id: "active-publication",
@@ -104,6 +156,7 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   const active = screen.getByRole("row", { name: /Active track/ });
   const englishSchedule = `Retry scheduled for ${new Date(retryAt).toLocaleString("en")}`;
   expect(waiting).toHaveTextContent("Waiting for retry");
+  expect(waiting).toHaveTextContent("Database error");
   expect(waiting).toHaveTextContent(englishSchedule);
   expect(waiting).not.toHaveTextContent("Preparing publication");
   expect(active).toHaveTextContent("Running");
@@ -112,6 +165,7 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   fireEvent.click(within(waiting).getByRole("button", { name: "Details" }));
   const dialog = screen.getByRole("dialog");
   expect(dialog).toHaveTextContent(englishSchedule);
+  expect(dialog).toHaveTextContent("Database error");
   expect(within(dialog).queryByRole("button", { name: "Retry" })).toBeNull();
   fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
 
@@ -119,6 +173,7 @@ it("shows a localized scheduled retry instead of active preparation in the row a
   await screen.findByText("Ожидает повтора");
   const translated = await screen.findByRole("row", { name: /Waiting track/ });
   expect(translated).toHaveTextContent("Ожидает повтора");
+  expect(translated).toHaveTextContent("Ошибка базы данных");
   expect(translated).toHaveTextContent(
     `Повтор запланирован на ${new Date(retryAt).toLocaleString("ru")}`,
   );
@@ -215,96 +270,6 @@ it("follows River retry transitions after operation wakes without a durable oper
 });
 
 it.each([
-  {
-    kind: "blocking_publication",
-    state: "running",
-    stage: "preparing",
-    retry_scheduled_at: "2026-12-08T12:15:00Z",
-    badge: "Blocked",
-    label: "Blocking publication",
-    detail: "Waiting for retry",
-  },
-  {
-    kind: "successor",
-    state: "failed",
-    stage: "failed",
-    safe_error: "Newer delivery failed.",
-    badge: "Superseded",
-    label: "Newer reconciliation",
-    detail: "Newer delivery failed.",
-  },
-])("explains a parked reconciliation through its $kind without adding a retry", async (scenario) => {
-  const { badge, label, detail, ...dependency } = scenario;
-  const operationId = "323e4567-e89b-42d3-a456-426614174000";
-  server.use(
-    http.get("/api/operations/current", () =>
-      HttpResponse.json({
-        operations: [
-          {
-            id: "parked-reconciliation",
-            kind: "publication_reconcile_v1",
-            state: "failed",
-            stage: "waiting",
-            safe_error: "publication attempt is retained",
-            bytes_completed: 0,
-            target_label: "Waiting track",
-            target_ref: {
-              kind: "position",
-              release_id: releaseId,
-              position_id: positionId,
-            },
-            created_at: "2026-12-08T12:00:00Z",
-            updated_at: "2026-12-08T12:01:00Z",
-            reconciliation_dependency: {
-              ...dependency,
-              operation_id: operationId,
-            },
-          },
-          {
-            id: "independent-failure",
-            kind: "publication_reconcile_v1",
-            state: "failed",
-            stage: "failed",
-            safe_error: "Independent failure.",
-            bytes_completed: 0,
-            target_label: "Failed track",
-            created_at: "2026-12-08T12:02:00Z",
-            updated_at: "2026-12-08T12:03:00Z",
-          },
-        ],
-        total: 2,
-      }),
-    ),
-  );
-  renderScreen();
-  const parked = await screen.findByRole("row", { name: /Waiting track/ });
-  expect(parked).toHaveTextContent(badge);
-  expect(within(parked).queryByRole("button", { name: "Retry" })).toBeNull();
-  const failed = screen.getByRole("row", { name: /Failed track/ });
-  expect(
-    within(failed).getByRole("button", { name: "Retry" }),
-  ).toBeInTheDocument();
-  fireEvent.click(within(parked).getByRole("button", { name: "Details" }));
-  const dialog = screen.getByRole("dialog");
-  expect(dialog).toHaveTextContent(label);
-  expect(dialog).toHaveTextContent(detail);
-  expect(dialog).toHaveTextContent(operationId);
-  expect(dialog).not.toHaveTextContent("publication attempt is retained");
-  if (scenario.retry_scheduled_at) {
-    expect(dialog).toHaveTextContent(
-      new Date(scenario.retry_scheduled_at).toLocaleString("en"),
-    );
-  }
-  expect(
-    within(dialog).getByRole("link", { name: "Open track publication" }),
-  ).toHaveAttribute(
-    "href",
-    `#/library/releases/${releaseId}/positions/${positionId}?tab=publication`,
-  );
-  expect(within(dialog).queryByRole("button", { name: "Retry" })).toBeNull();
-});
-
-it.each([
   "pipeline",
   "current",
 ] as const)("recovers a busy %s read after the last SSE wake without retrying the other route", async (busyRoute) => {
@@ -366,7 +331,7 @@ it.each([
             running: [
               {
                 kind: "provider_release_lookup",
-                provider_state: wake ? "waiting_response" : "waiting_limit",
+                provider_state: wake ? "http_request" : "waiting_rate_limit",
               },
             ],
           },
@@ -378,7 +343,7 @@ it.each([
   );
   renderScreen();
   expect(await screen.findByText("Initial source")).toBeInTheDocument();
-  expect(await screen.findByText("Waiting for limit")).toBeInTheDocument();
+  expect(await screen.findByText("Waiting for rate limit")).toBeInTheDocument();
   const stream = streams[0];
   if (!stream) throw new Error("Missing operations SSE connection.");
   wake = true;
@@ -393,7 +358,9 @@ it.each([
     () => {
       expect(
         screen.getByText(
-          busyRoute === "pipeline" ? "Waiting for response" : "Fresh source",
+          busyRoute === "pipeline"
+            ? "HTTP request in progress"
+            : "Fresh source",
         ),
       ).toBeInTheDocument();
     },
@@ -547,7 +514,7 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
   let pipelineReads = 0;
   let pipelineUnavailable = false;
   let coverRecovered = false;
-  let providerState = "waiting_limit";
+  let providerState = "waiting_http_slot";
   let target = "Initial source";
   server.use(
     http.get("/api/operations/current", ({ request }) => {
@@ -645,7 +612,9 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
   const pipeline = within(
     screen.getByRole("region", { name: "Background pipeline" }),
   );
-  expect(await pipeline.findByText("Waiting for limit")).toBeInTheDocument();
+  expect(
+    await pipeline.findByText("Waiting for an HTTP slot"),
+  ).toBeInTheDocument();
   expect(pipeline.getByText("2 / 4 in use")).toBeInTheDocument();
   expect(pipeline.getByText("Music folder")).toBeInTheDocument();
   expect(pipeline.getAllByText("2 manual")).toHaveLength(2);
@@ -716,13 +685,13 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
     expect(pipelineReads).toBe(2);
   });
 
-  providerState = "waiting_response";
+  providerState = "processing_response";
   act(() => {
     for (let i = 0; i < 10; i += 1) {
       stream.dispatchEvent(new Event("pipeline-changed"));
     }
   });
-  expect(await pipeline.findByText("Waiting for response")).toBeInTheDocument();
+  expect(await pipeline.findByText("Processing response")).toBeInTheDocument();
   expect(pipelineReads).toBe(3);
   await waitFor(() => expect(visiblePages).toHaveLength(3));
 
@@ -744,7 +713,7 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
   expect(
     await pipeline.findByText("Could not load pipeline state."),
   ).toBeInTheDocument();
-  expect(pipeline.queryByText("Waiting for response")).not.toBeInTheDocument();
+  expect(pipeline.queryByText("Processing response")).not.toBeInTheDocument();
   expect(pipelineReads).toBe(5);
   await waitFor(() => expect(visiblePages).toHaveLength(6));
 
@@ -753,7 +722,7 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
   pipelineUnavailable = false;
   act(() => stream.dispatchEvent(new Event("open")));
   expect(await screen.findByText("Reconnected source")).toBeInTheDocument();
-  expect(await pipeline.findByText("Waiting for response")).toBeInTheDocument();
+  expect(await pipeline.findByText("Processing response")).toBeInTheDocument();
   expect(pipelineReads).toBe(6);
   expect(visiblePages).toHaveLength(7);
   expect(

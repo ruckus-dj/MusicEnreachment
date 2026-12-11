@@ -94,6 +94,18 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 		t.Fatal(err)
 	}
 	seedWaitingPublicationAsset(t, ctx, db, registry, operationID, job.Job.ID)
+	lostID := job.Job.ID
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, lostID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RecoverMissingPublicationAssetDeliveries(ctx, lostID, client); err != nil {
+		t.Fatal(err)
+	}
+	operation, err := repository.GetOperation(ctx, operationID)
+	if err != nil || operation.RiverJobID == nil || *operation.RiverJobID == lostID {
+		t.Fatalf("restore publication asset preflight: %+v, %v", operation, err)
+	}
+	job.Job.ID = *operation.RiverJobID
 	events, unsubscribe := client.Subscribe(river.EventKindJobFailed, river.EventKindJobCompleted)
 	defer unsubscribe()
 	if err := client.Start(t.Context()); err != nil {
@@ -105,7 +117,7 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	select {
 	case metadata := <-lookup.started:
 		if metadata.Artist != "Artist" || metadata.Title != "Title" || metadata.Duration != 12.25 {
-			t.Fatalf("lookup did not use frozen metadata: %+v", metadata)
+			t.Fatalf("lookup did not use current saved metadata: %+v", metadata)
 		}
 	case event := <-events:
 		t.Fatalf("asset delivery returned before querying LRCLIB: %s, %+v", event.Kind, event.Job.Errors)
@@ -124,10 +136,11 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	if count := countJobs(publication.Queue) + countJobs(publication.PreparationQueue); count != 0 {
 		t.Fatalf("publication jobs while lyrics are pending = %d; want 0", count)
 	}
-	// A later metadata edit neither blocks on the HTTP request nor changes
-	// the frozen authority for this already-confirmed first publication.
-	if _, err := db.ExecContext(ctx, `UPDATE release_track SET metadata_revision=metadata_revision+1
-		WHERE id=(SELECT position_id FROM track_publication_attempt WHERE operation_id=?)`, operationID); err != nil {
+	// Changing the applicable metadata while HTTP is running must not block.
+	// The receipt from the old lookup cannot be handed off.
+	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET observed_tags='{"TITLE":["New title"],"ARTIST":["Artist"]}'
+		WHERE id=(SELECT step.success_metadata_result_id FROM publication_source_hold h
+			JOIN source_analysis_step step ON step.work_id=h.work_id AND step.step='metadata' WHERE h.operation_id=?)`, operationID); err != nil {
 		t.Fatal(err)
 	}
 	unrelated := uuid.New()
@@ -143,6 +156,14 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 		t.Fatalf("unrelated publication could not use its idle slot: %v", ctx.Err())
 	}
 	unblock()
+	select {
+	case metadata := <-lookup.started:
+		if metadata.Title != "New title" {
+			t.Fatalf("retry reused stale lookup metadata: %+v", metadata)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	select {
 	case id := <-prepared:
 		if id != operationID {
@@ -181,7 +202,7 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton`).Scan(ctx, &epoch); err != nil {
 		t.Fatal(err)
 	}
-	workID, variantID, scanID := uuid.New(), uuid.New(), uuid.New()
+	workID, variantID, scanID, metadataID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	releaseID, trackID, positionID, candidateID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	artistID, recordingID := uuid.New(), uuid.New()
 	installationID := uuid.New()
@@ -201,7 +222,7 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 			AudioFacts: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &lossless, Channels: &channels,
 				Container: publication.AudioContainerFLAC, SupportedSourceContainer: true},
 			AnalysedMetadata: &persistence.PublicationAnalysedMetadata{
-				Tags:            map[string][]string{"TITLE": {"Title"}, "ARTIST": {"Artist"}, "ALBUM": {"Album"}},
+				Tags:            map[string][]string{"TITLE": {"Old title"}, "ARTIST": {"Artist"}, "ALBUM": {"Album"}},
 				DurationSeconds: &duration, MetadataResultID: uuid.New(), WinningResultID: uuid.New(),
 			},
 		},
@@ -225,9 +246,15 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 		{`INSERT INTO release_track(id,release_id,track_id,recording_id,position) VALUES (?,?,?,?,0)`, []any{positionID, releaseID, trackID, recordingID}},
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'scan_source','succeeded','succeeded','{}',now())`, []any{scanID}},
 		{`INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-			VALUES (?,?,1,'1','{}','{}',now(),?,1)`, []any{variantID, location.SizeBytes, scanID}},
+			VALUES (?,?,1,'1','{"format":{"duration":"12.25"}}','{}',now(),?,1)`, []any{variantID, location.SizeBytes, scanID}},
 		{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
 			VALUES (?,?,?,?,?,?,?,?,false,?,?)`, []any{workID, location.ID, root.ID, root.ConfiguredPath, root.ConfiguredPath, location.RelativePath, location.SizeBytes, location.Mtime, scanID, location.ID}},
+		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
+			VALUES (?,'{"TITLE":["Title"],"ARTIST":["Artist"],"ALBUM":["Album"]}','{}',now(),?,?)`, []any{metadataID, metadataID, scanID}},
+		{`INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_metadata_result_id)
+			VALUES (?,'metadata','succeeded','executed',?)`, []any{workID, metadataID}},
+		{`INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_probe_variant_id)
+			VALUES (?,'probe','succeeded','executed',?)`, []any{workID, variantID}},
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,finished_at)
 			VALUES (?,'publish_track_v1','succeeded','queued',jsonb_build_object('version',1,'position_id',?::text,'output_epoch',?::text,'intent_kind','audio'),1,?,now())`,
 			[]any{operationID, positionID, epoch, jobID}},

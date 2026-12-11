@@ -23,7 +23,7 @@ type pendingGraphFixture struct {
 	source     ProviderSource
 	release    uuid.UUID
 	position   uuid.UUID
-	guard      PublicationReconciliationDeliveryGuard
+	guard      PendingPublicationUpdate
 	witness    *PublicationReconciliationNoop
 	releaseKey string
 }
@@ -54,12 +54,39 @@ func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 	if committed, err := repo.CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); err != nil || !committed {
 		t.Fatalf("establish CURRENT publication = %v, %v", committed, err)
 	}
+	seedLocalNoopAuthority(t, ctx, f.db, f.guard.Epoch, f.guard.ExpectedPositionID, f.guard.CandidateGeneration)
+	fixture := prepareBoundPublicationProvider(t, f)
+	// Retain the source and all binding identities; withdraw only accepted graph
+	// evidence so the strict binding lookup remains valid.
+	if _, err := f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=field_evidence-'__tracks' WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source.ID, pendingGraphTestReleaseKey).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return repo.RequestPublicationReconciliationWith(ctx, tx, f.guard.Epoch, []uuid.UUID{fixture.position}, []string{"publication_result_test"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := repo.ReadPendingPublicationUpdate(ctx, f.guard.Epoch, fixture.position)
+	if err != nil || guard == nil {
+		t.Fatalf("read initial pending publication update = %+v, %v", guard, err)
+	}
+	decision, err := repo.EvaluatePublicationReconciliationCurrent(ctx, fixture.release, *guard, fixture.source.Endpoint, pendingGraphTestIdentity)
+	if err != nil || decision.Action != AllNoop || decision.Noop == nil {
+		t.Fatalf("metadata-only missing-evidence baseline = %+v, %v", decision, err)
+	}
+	fixture.guard, fixture.witness = *guard, decision.Noop
+	return fixture
+}
+
+func prepareBoundPublicationProvider(t *testing.T, f publicationExecutionFixture) pendingGraphFixture {
+	t.Helper()
+	ctx := t.Context()
+	repo := NewSetupManagerRepository(f.db)
 	position := f.guard.ExpectedPositionID
 	var release uuid.UUID
 	if err := f.db.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, position).Scan(ctx, &release); err != nil {
 		t.Fatal(err)
 	}
-	seedLocalNoopAuthority(t, ctx, f.db, f.guard.Epoch, position, f.guard.CandidateGeneration)
 	if _, err := f.db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_config_identity',?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, pendingGraphTestIdentity).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -117,35 +144,16 @@ func preparePendingGraphFixture(t *testing.T) pendingGraphFixture {
 	}); err != nil || baselineContext == nil || baselineContext.Position.ID != graph.Tracks[0].ID {
 		t.Fatalf("valid accepted provider binding baseline = %+v, %v", baselineContext, err)
 	}
-	// Retain the source and all binding identities; withdraw only accepted graph
-	// evidence so the strict binding lookup remains valid.
-	if _, err := f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=field_evidence-'__tracks' WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, pendingGraphTestReleaseKey).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return repo.RequestPublicationReconciliationWith(ctx, tx, f.guard.Epoch, []uuid.UUID{position}, []string{"publication_result_test"})
-	}); err != nil {
-		t.Fatal(err)
-	}
-	guard, err := repo.ReadPendingPublicationUpdate(ctx, f.guard.Epoch, position)
-	if err != nil || guard == nil {
-		t.Fatalf("read initial pending publication update = %+v, %v", guard, err)
-	}
-	decision, err := repo.EvaluatePublicationReconciliationCurrent(ctx, release, *guard, source.Endpoint, pendingGraphTestIdentity)
-	if err != nil || decision.Action != AllNoop || decision.Noop == nil {
-		t.Fatalf("metadata-only missing-evidence baseline = %+v, %v", decision, err)
-	}
-	return pendingGraphFixture{f: f, repo: repo, cache: cache, source: source, release: release, position: position, guard: *guard, witness: decision.Noop, releaseKey: pendingGraphTestReleaseKey}
+	return pendingGraphFixture{f: f, repo: repo, cache: cache, source: source, release: release, position: position, releaseKey: pendingGraphTestReleaseKey}
 }
 
-func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, fixture pendingGraphFixture) {
+func refreshBoundPublicationProvider(t *testing.T, ctx context.Context, fixture pendingGraphFixture, refreshedTitle string) {
 	t.Helper()
 	refresh, err := fixture.cache.BeginRefresh(ctx, fixture.source.ID, "release-lookup:"+fixture.releaseKey, pendingGraphTestIdentity)
 	if err != nil {
 		t.Fatal(err)
 	}
 	graph := pendingGraphAuthorityGraph(t)
-	const refreshedTitle = "Refreshed provider release"
 	graph.Entities = graph.Entities[:1]
 	graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}
 	graph.Releases[0].Title = refreshedTitle
@@ -178,6 +186,11 @@ func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, f
 	if err := fixture.cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: refresh, FetchedAt: time.Now().UTC(), Payload: encoded, Graph: graph}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, fixture pendingGraphFixture) {
+	t.Helper()
+	refreshBoundPublicationProvider(t, ctx, fixture, "Refreshed provider release")
 	var requested int64
 	if err := fixture.f.db.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request WHERE output_epoch=? AND position_id=?`, fixture.guard.OutputEpoch, fixture.position).Scan(ctx, &requested); err != nil {
 		t.Fatal(err)
@@ -196,5 +209,34 @@ func assertAcceptedRefreshWakesPendingGraph(t *testing.T, ctx context.Context, f
 	if err := fixture.f.db.NewRaw(`SELECT (SELECT count(*) FROM operation WHERE kind='publication_reconcile_v1'),
 		(SELECT count(*) FROM river_job WHERE kind='publication_reconcile_v1')`).Scan(ctx, &genericOperations, &genericJobs); err != nil || genericOperations != 0 || genericJobs != 0 {
 		t.Fatalf("generic reconciliation operations=%d jobs=%d err=%v", genericOperations, genericJobs, err)
+	}
+}
+
+func TestMusicBrainzRefreshPersistsDeltaDuringFirstPublicationPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := preparePublicationResultFixture(t)
+	if _, err := f.db.ExecContext(ctx, `UPDATE local_track SET metadata=jsonb_set(
+		metadata,'{artist_credit_origin}','{"version":1,"kind":"provider_position"}'::jsonb,true)
+		WHERE id=(SELECT track_id FROM release_track WHERE id=?)`, f.guard.ExpectedPositionID); err != nil {
+		t.Fatal(err)
+	}
+	fixture := prepareBoundPublicationProvider(t, f)
+	const title = "Refreshed during first publication"
+	refreshBoundPublicationProvider(t, ctx, fixture, title)
+	if pending, err := fixture.repo.ReadPendingPublicationUpdate(ctx, f.guard.Epoch, fixture.position); err != nil || pending != nil {
+		t.Fatalf("provider update should wait for first settlement: %+v, %v", pending, err)
+	}
+	if committed, err := fixture.repo.CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); err != nil || !committed {
+		t.Fatalf("settle first publication = %v, %v", committed, err)
+	}
+	guard, err := fixture.repo.ReadPendingPublicationUpdate(ctx, f.guard.Epoch, fixture.position)
+	if err != nil || guard == nil || guard.ObservedGeneration != 1 {
+		t.Fatalf("settlement did not release provider update: %+v, %v", guard, err)
+	}
+	delta, err := fixture.repo.ReadPublicationMusicBrainzDelta(ctx, *guard)
+	if err != nil || delta == nil || len(delta.AfterTags["ALBUM"]) != 1 ||
+		delta.AfterTags["ALBUM"][0] != title || delta.AfterPathTokens["ALBUM_NAME"] != title {
+		t.Fatalf("first publication lost accepted MusicBrainz tag/path diff: %+v, %v", delta, err)
 	}
 }

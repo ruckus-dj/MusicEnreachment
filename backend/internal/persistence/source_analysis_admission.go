@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -54,16 +55,17 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 	sort.Slice(workIDs, func(i, j int) bool { return strings.Compare(workIDs[i].String(), workIDs[j].String()) < 0 })
 	ordinaryBatch := snapshot.Mode == SourceAnalysisModeBatch && snapshot.RetryFailedOperationID == nil
 	retrying := snapshot.RetryFailedOperationID != nil && *snapshot.RetryFailedOperationID == operation.ID
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	withdrawsSuccessfulResult := errors.New("source analysis admission must withdraw a successful result")
+	wide := false
+	admit := func(ctx context.Context, tx bun.Tx) error {
 		if err := lockSourceAnalysisAdmissionEnvironment(ctx, tx); err != nil {
 			return fmt.Errorf("admit source analysis: %w", err)
 		}
-		// Ordinary pending work reserves delivery only. Keep the canonical
-		// result fence for explicit/retained retries and fingerprint reruns;
-		// the latter can withdraw a successful result from the read model.
+		// Ordinary pending batches already use only the root/work/step
+		// reservation protocol. Narrow the former wide fence on the other paths.
 		if !ordinaryBatch {
-			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-				return fmt.Errorf("admit source analysis: lock digest-keyed result mutations: %w", err)
+			if err := lockSourceMutationScope(ctx, tx, wide); err != nil {
+				return fmt.Errorf("admit source analysis: lock source mutation scope: %w", err)
 			}
 		}
 		if snapshot.ToolsReadRequired {
@@ -173,7 +175,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				!sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) {
 				return fmt.Errorf("admit source analysis: %w", ErrSourceAnalysisStale)
 			}
-			query := tx.NewSelect().Model((*SourceAnalysisStep)(nil)).Column("work_id", "step", "state", "last_operation_id", "input_snapshot").Where("work_id = ?", item.ID)
+			query := tx.NewSelect().Model((*SourceAnalysisStep)(nil)).Column("work_id", "step", "state", "last_operation_id", "input_snapshot").Where("work_id = ?", item.ID).Order("step ASC")
 			if snapshot.Mode == SourceAnalysisModeSingleStep {
 				query.Where("step = ?", *snapshot.TargetStep)
 			} else if snapshot.SelectedSteps != nil {
@@ -337,6 +339,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return fmt.Errorf("admit source analysis: selected retry step changed during admission")
 			}
 			current.ProposedInput = selected[index].ProposedInput
+			current.LocationID = selected[index].LocationID
 			selected[index] = current
 		}
 		if needsProbe && !hasSourceAnalysisTool(snapshot.Tools, "ffmpeg", "ffprobe") && !*snapshot.CacheOnlyReuse ||
@@ -350,6 +353,18 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 		if snapshot.ToolsReadRequired {
 			if err := validatePinnedInstallations(ctx, tx, snapshot.Tools); err != nil {
 				return fmt.Errorf("admit source analysis: %w", err)
+			}
+		}
+		var invalidatedLocations []uuid.UUID
+		for _, row := range selected {
+			if row.State == "succeeded" {
+				// Unlike retries or recovered pending intent, this rerun
+				// withdraws a result. Restart before mutating anything; never
+				// upgrade compatibility while holding source rows.
+				if !wide {
+					return withdrawsSuccessfulResult
+				}
+				invalidatedLocations = append(invalidatedLocations, row.LocationID)
 			}
 		}
 		var jobID int64
@@ -421,19 +436,11 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 				return fmt.Errorf("admit source analysis: hold installation %s: %w", tool.InstallationID, err)
 			}
 		}
-		var invalidatedLocations []uuid.UUID
 		for _, row := range selected {
 			if _, err := tx.NewRaw(`UPDATE source_analysis_step SET state='queued',input_snapshot=?::jsonb,safe_error=NULL,skip_reason=NULL,
 				execution_operation_id=?,execution_operation_attempt=?,execution_job_id=?,updated_at=now()
 				WHERE work_id=? AND step=?`, row.ProposedInput, operation.ID, operation.Attempt, jobID, row.WorkID, row.Step).Exec(ctx); err != nil {
 				return fmt.Errorf("admit source analysis: queue %s step: %w", row.Step, err)
-			}
-			// Re-queueing a previously successful step (an explicit fingerprint
-			// rerun) discards the result the materialized incoming grouping was
-			// built from. Mark the read model stale in this same admission
-			// transaction; a pending re-queue does not change any published result.
-			if row.State == "succeeded" {
-				invalidatedLocations = append(invalidatedLocations, row.LocationID)
 			}
 		}
 		// Recovery can readmit a batch's individual step as a single-step
@@ -448,7 +455,14 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 			}
 		}
 		return nil
-	})
+	}
+	optionsReadCommitted := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	err = repository.db.RunInTx(ctx, optionsReadCommitted, admit)
+	if errors.Is(err, withdrawsSuccessfulResult) {
+		wide = true
+		return repository.db.RunInTx(ctx, optionsReadCommitted, admit)
+	}
+	return err
 }
 
 // activeSourceRootMutationExists is called only after locking the source root.

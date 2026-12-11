@@ -21,7 +21,13 @@ import (
 )
 
 type ProviderCacheRepository struct {
-	db bun.IDB
+	db             bun.IDB
+	libraryArtwork RiverInserter
+}
+
+func (repository *ProviderCacheRepository) WithLibraryArtworkJobs(client RiverInserter) *ProviderCacheRepository {
+	repository.libraryArtwork = client
+	return repository
 }
 
 const acoustIDCacheLockNamespace int32 = 0x41434f55 // "ACOU"
@@ -125,39 +131,6 @@ func (repository *ProviderCacheRepository) BeginAcoustIDRefresh(ctx context.Cont
 	return ticket, err
 }
 
-// GetCurrentAcoustIDResponse reads an accepted cache entry only under the
-// captured credential revision and fixed official source identity.
-func (repository *ProviderCacheRepository) GetCurrentAcoustIDResponse(ctx context.Context, sourceID uuid.UUID, cacheKey string) (*ProviderCachedResponse, error) {
-	var response *ProviderCachedResponse
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "acoustid-config"); err != nil {
-			return err
-		}
-		if err := lockAcoustIDCacheKeys(ctx, tx, sourceID, []string{cacheKey}, true); err != nil {
-			return fmt.Errorf("get cached AcoustID response: %w", err)
-		}
-		var sourceIdentity string
-		if err := tx.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=?`, sourceID).Scan(ctx, &sourceIdentity); err != nil {
-			return fmt.Errorf("get cached AcoustID response: read source: %w", err)
-		}
-		if sourceIdentity != acoustIDSourceIdentity {
-			return fmt.Errorf("get cached AcoustID response: source configuration changed")
-		}
-		cached := new(ProviderCachedResponse)
-		err := tx.NewRaw(`SELECT provider_source_id,provider_id,cache_key,payload,fetched_at,revision,generation,fetch_order
-			FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`, sourceID, cacheKey).Scan(ctx, cached)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("get cached AcoustID response: read cache: %w", err)
-		}
-		response = cached
-		return nil
-	})
-	return response, err
-}
-
 // GetAcoustIDMatchingSnapshot reads accepted official-source payloads without
 // binding their eligibility to the current application-key revision. A missing
 // response (or a reservation with no payload) is represented as nil.
@@ -254,7 +227,7 @@ func (repository *ProviderCacheRepository) ApplyAcoustIDResponse(ctx context.Con
 		}
 		var sourceIdentity string
 		var providerID uuid.UUID
-		if err := tx.NewRaw(`SELECT provider_id,configuration_identity FROM provider_source WHERE id=? FOR UPDATE`, ticket.ProviderSourceID).Scan(ctx, &providerID, &sourceIdentity); err != nil || providerID != ticket.ProviderID || sourceIdentity != acoustIDSourceIdentity {
+		if err := tx.NewRaw(`SELECT provider_id,configuration_identity FROM provider_source WHERE id=? FOR SHARE`, ticket.ProviderSourceID).Scan(ctx, &providerID, &sourceIdentity); err != nil || providerID != ticket.ProviderID || sourceIdentity != acoustIDSourceIdentity {
 			return fmt.Errorf("apply AcoustID response: source configuration changed")
 		}
 		var generation, order int64
@@ -293,7 +266,13 @@ func (repository *ProviderCacheRepository) CreateProviderSource(ctx context.Cont
 	if source.ProviderID == uuid.Nil || strings.TrimSpace(source.Namespace) == "" || source.Endpoint == "" || source.ConfigurationIdentity == "" {
 		return fmt.Errorf("create provider source: provider, namespace, endpoint, and configuration identity are required")
 	}
-	if _, err := repository.db.NewInsert().Model(source).Exec(ctx); err != nil {
+	if err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := lockProviderProjectionMembership(ctx, tx, source.ProviderID); err != nil {
+			return err
+		}
+		_, err := tx.NewInsert().Model(source).Exec(ctx)
+		return err
+	}); err != nil {
 		return fmt.Errorf("create provider source: %w", err)
 	}
 	return nil
@@ -1429,6 +1408,9 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 		}
 	}
 	providerID := ticket.ProviderID
+	if err := lockMusicBrainzRegistryGraph(ctx, tx, providerID, graph); err != nil {
+		return err
+	}
 	searchOrBrowse := strings.Contains(ticket.CacheKey, "-search:") ||
 		strings.HasPrefix(ticket.CacheKey, "artist-release-browse:")
 	artistIDs := make(map[uuid.UUID]uuid.UUID, len(graph.Artists))

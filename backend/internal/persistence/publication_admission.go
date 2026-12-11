@@ -58,7 +58,7 @@ type PublicationAdmission struct {
 	metadataRevision              int64
 	firstAdmission                *firstPublicationAdmissionHook
 	sourceRepublishAdmission      *sourceRepublishAdmissionHook
-	reconciliationGuard           *PublicationReconciliationDeliveryGuard
+	reconciliationGuard           *PendingPublicationUpdate
 	validatedProviderTags         bool
 	// namespaceAdoption is the private cross-position same-path grant set only
 	// by the matching-recheck bridge. Generic admission cannot populate it.
@@ -113,9 +113,9 @@ func (request *PublicationAdmission) prepareAdmission(client RiverInserter) (Pub
 		return PublicationInputs{}, fmt.Errorf("admit publication: first publication and matching recheck cover receipt conflict: %w", ErrPublicationAdmissionConflict)
 	}
 	// A receipt-bound upgrade is a typed single-transaction admission. It never
-	// consumes or acknowledges a reconciliation delivery.
+	// consumes or acknowledges a pending publication generation.
 	if request.matchingReceiptAudioUpgrade != nil && request.reconciliationGuard != nil {
-		return PublicationInputs{}, fmt.Errorf("admit publication: receipt audio upgrade and reconciliation delivery conflict: %w", ErrPublicationAdmissionConflict)
+		return PublicationInputs{}, fmt.Errorf("admit publication: receipt audio upgrade and pending publication update conflict: %w", ErrPublicationAdmissionConflict)
 	}
 	if request.matchingReceiptAudioUpgrade != nil && (request.firstAdmission != nil || request.sourceRepublishAdmission != nil ||
 		request.matchingRecheckCoverInput != nil || request.namespaceAdoption != nil || request.namespacePredecessor != nil) {
@@ -125,8 +125,7 @@ func (request *PublicationAdmission) prepareAdmission(client RiverInserter) (Pub
 		guard := *request.reconciliationGuard
 		request.reconciliationGuard = &guard
 		matchesRequest := guard.OutputEpoch == request.ExpectedEpoch && guard.PositionID == request.PositionID
-		validFence := guard.validPendingUpdate() || guard.OperationID != uuid.Nil && guard.ClaimToken != uuid.Nil
-		if !matchesRequest || !validFence {
+		if !matchesRequest || !guard.validPendingUpdate() {
 			return PublicationInputs{}, fmt.Errorf("admit publication: reconciliation guard does not match admission: %w", ErrPublicationAdmissionConflict)
 		}
 	}
@@ -221,21 +220,8 @@ func (repository *SetupManagerRepository) admitPreparedPublication(ctx context.C
 			return err
 		}
 		guard := *request.reconciliationGuard
-		if guard.pendingUpdate() {
-			return linkScanPipelinePublicationReconciliation(ctx, tx, guard.OutputEpoch, guard.PositionID,
-				guard.ObservedGeneration, admittedOperationID)
-		}
-		if err := recordScanPipelinePublication(ctx, tx, guard.OperationID, admittedOperationID); err != nil {
-			return err
-		}
-		fence, err := repository.lockPublicationReconciliationDelivery(ctx, tx, guard)
-		if err != nil {
-			return err
-		}
-		if fence == nil {
-			return fmt.Errorf("admit publication: reconciliation delivery is stale: %w", ErrPublicationAdmissionConflict)
-		}
-		return completeLegacyPublicationReconciliationWith(ctx, tx, guard, fence.legacyEventID)
+		return linkScanPipelinePublicationReconciliation(ctx, tx, guard.OutputEpoch, guard.PositionID,
+			guard.ObservedGeneration, admittedOperationID)
 	})
 	if err != nil {
 		return uuid.Nil, err
@@ -304,7 +290,7 @@ func (request *PublicationAdmission) matchingRecheckInstall() bool {
 		request.matchingRecheckCoverInput.ReleaseID == request.ExpectedReleaseID
 }
 
-func (repository *SetupManagerRepository) AdmitPublicationProviderTagsFromReconciliation(ctx context.Context, request PublicationAdmission, guard PublicationReconciliationDeliveryGuard, client RiverInserter) (uuid.UUID, error) {
+func (repository *SetupManagerRepository) AdmitPublicationProviderTagsFromReconciliation(ctx context.Context, request PublicationAdmission, guard PendingPublicationUpdate, client RiverInserter) (uuid.UUID, error) {
 	if guard.PositionID != request.PositionID || guard.OutputEpoch != request.ExpectedEpoch {
 		return uuid.Nil, ErrPublicationAdmissionConflict
 	}
@@ -325,7 +311,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticAudioUpgrade(ctx context
 	return repository.AdmitPublication(ctx, request, client)
 }
 
-func (repository *SetupManagerRepository) AdmitAutomaticAudioUpgradeFromReconciliation(ctx context.Context, request PublicationAdmission, guard PublicationReconciliationDeliveryGuard, client RiverInserter) (uuid.UUID, error) {
+func (repository *SetupManagerRepository) AdmitAutomaticAudioUpgradeFromReconciliation(ctx context.Context, request PublicationAdmission, guard PendingPublicationUpdate, client RiverInserter) (uuid.UUID, error) {
 	if guard.PositionID != request.PositionID || guard.OutputEpoch != request.ExpectedEpoch {
 		return uuid.Nil, ErrPublicationAdmissionConflict
 	}
@@ -512,23 +498,18 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	// Keep the pending generation intact; the retained attempt excludes it from
 	// scheduling until the result is committed or the attempt is removed.
 	if guard := request.reconciliationGuard; guard != nil {
-		locked, err := repository.lockPublicationReconciliationDelivery(ctx, tx, *guard)
+		current, err := lockPendingPublicationUpdate(ctx, tx, *guard)
 		if err != nil {
 			return uuid.Nil, err
 		}
-		if locked == nil {
-			return uuid.Nil, fmt.Errorf("admit publication: reconciliation delivery is stale: %w", ErrPublicationAdmissionConflict)
-		}
-		if locked.legacyEventID != uuid.Nil {
-			if err := rejectPublicationReconciliationToolHold(ctx, tx, guard.OperationID); err != nil {
-				return uuid.Nil, err
-			}
+		if !current {
+			return uuid.Nil, fmt.Errorf("admit publication: pending update is stale: %w", ErrPublicationAdmissionConflict)
 		}
 		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 			if err := validateMusicBrainzDeltaAdmissionTx(ctx, tx, *guard, input); err != nil {
 				return uuid.Nil, err
 			}
-			input.ProviderTags.Refresh.ObservedGeneration = locked.observedGeneration
+			input.ProviderTags.Refresh.ObservedGeneration = guard.ObservedGeneration
 		}
 	}
 	if request.validatedAudioUpgrade && request.matchingReceiptAudioUpgrade == nil {
@@ -594,6 +575,15 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 			Version: 1, Album: *hook.automaticAlbum, PositionID: request.PositionID,
 			AssociationID: hook.sourceSelection.AssociationID, Namespace: *hook.automaticAlbumPosition.Namespace,
 		}
+	} else if hook != nil && hook.confirmedOutputRoot != "" {
+		if hook.sourceSelection == nil || hook.sourceSelection.AssociationID == uuid.Nil {
+			return uuid.Nil, ErrPublicationAdmissionConflict
+		}
+		attempt.CurrentFirstScope = &CurrentFirstPublicationScope{
+			Version: 1, ExplicitReleaseID: request.ExpectedReleaseID, PositionID: request.PositionID,
+			AssociationID: hook.sourceSelection.AssociationID, Receipt: hook.receipt,
+			Namespace: CurrentFirstPublicationNamespace{OutputRoot: hook.confirmedOutputRoot},
+		}
 	}
 	if _, err := tx.NewInsert().Model(attempt).Exec(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: create attempt: %w", err)
@@ -645,11 +635,12 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		if err := tx.NewRaw(`SELECT id FROM release_track WHERE track_id=? ORDER BY id`, sourceSelectionTrackID).Scan(ctx, &positions); err != nil {
 			return uuid.Nil, fmt.Errorf("admit audio upgrade: list source-borrowing positions: %w", err)
 		}
-		if err := repository.RequestPublicationReconciliationWith(ctx, tx, epoch, positions, []string{"source_selection"}); err != nil {
+		requested, err := recordPublicationReconciliationRequests(ctx, tx, epoch, positions, []string{"source_selection"})
+		if err != nil {
 			return uuid.Nil, fmt.Errorf("admit audio upgrade: request source-selection reconciliation: %w", err)
 		}
 		if request.reconciliationGuard != nil {
-			if err := recordScanPipelinePublicationEvents(ctx, tx, operationID, epoch, positions); err != nil {
+			if err := recordScanPipelinePublicationEvents(ctx, tx, operationID, epoch, requested); err != nil {
 				return uuid.Nil, err
 			}
 		}

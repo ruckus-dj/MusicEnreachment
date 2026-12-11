@@ -210,7 +210,7 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 		return false, fmt.Errorf("commit publication prepared candidate: encode candidate: %w", err)
 	}
 	changed := false
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err = repository.db.RunInTx(ctx, firstCandidateTransactionOptions(guard), func(ctx context.Context, tx bun.Tx) error {
 		// Match admission and source-hold delivery order: output admission,
 		// then the source fingerprint gate, then source/authority row locks.
 		// The gate must precede the table guards below; otherwise a source edit
@@ -366,14 +366,15 @@ func (repository *SetupManagerRepository) CheckFirstPublicationCandidateCurrent(
 		return false, err
 	}
 	current := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, firstCandidateTransactionOptions(guard), func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("check first publication candidate: acquire output admission: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+		currentFirst := guard.PlanCurrentFirst != nil
+		if err := lockSourceMutationScope(ctx, tx, !currentFirst); err != nil {
 			return fmt.Errorf("check first publication candidate: lock source mutations: %w", err)
 		}
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check first publication candidate")
+		attempt, _, claim, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "check first publication candidate", currentFirst)
 		if err != nil || !live {
 			return err
 		}
@@ -412,12 +413,21 @@ func (repository *SetupManagerRepository) InstallPreparedPublicationCandidate(
 		return false, errors.New("install prepared publication candidate: native callback is required")
 	}
 	committed := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, firstCandidateTransactionOptions(guard), func(ctx context.Context, tx bun.Tx) error {
 		var err error
 		committed, err = repository.commitPublicationResultTx(ctx, tx, guard, result, install)
 		return err
 	})
 	return committed && err == nil, err
+}
+
+func firstCandidateTransactionOptions(guard PublicationDeliveryGuard) *sql.TxOptions {
+	if guard.PlanCurrentFirst != nil {
+		// Explicit plans need a coherent read of tags, settings and assets.
+		// Source, authority and target leases are still checked separately.
+		return &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+	}
+	return &sql.TxOptions{Isolation: sql.LevelReadCommitted}
 }
 
 func publicationFirstAudioCandidateInput(attempt *TrackPublicationAttempt, input PublicationInputs) bool {
@@ -600,7 +610,7 @@ func checkFirstPublicationCandidateCurrentTx(
 			return currentFirstHeldAuthority(ctx, tx, attempt, guard, input, true)
 		}
 		current, err := loadCurrentFirstPlan(ctx, tx, attempt, guard)
-		if errors.Is(err, ErrCurrentFirstPublicationManualTakeover) {
+		if errors.Is(err, ErrCurrentFirstPublicationManualTakeover) || errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) {
 			return false, nil
 		}
 		return sameCurrentFirstPlan(attempt.CurrentFirstStart, current), err

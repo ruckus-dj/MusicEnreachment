@@ -19,12 +19,6 @@ export interface OperationsScreenCopy extends OperationsListCopy {
   noConfirmedDelivery: string;
   waitingToStart: string;
   retryScheduledFor: (time: string) => string;
-  blocked: string;
-  superseded: string;
-  blockingPublication: string;
-  newerReconciliation: string;
-  relatedOperationId: string;
-  reviewTrackPublication: string;
   queued: string;
   allKinds: string;
   kindPublication: string;
@@ -85,12 +79,6 @@ export const operationsScreenCopy = {
     noConfirmedDelivery: "No active delivery has been confirmed.",
     waitingToStart: "Waiting to start",
     retryScheduledFor: (time: string) => `Retry scheduled for ${time}`,
-    blocked: "Blocked",
-    superseded: "Superseded",
-    blockingPublication: "Blocking publication",
-    newerReconciliation: "Newer reconciliation",
-    relatedOperationId: "Operation ID",
-    reviewTrackPublication: "Open track publication",
     queued: "Queued",
     allKinds: "All kinds",
     kindPublication: "Publication",
@@ -149,12 +137,6 @@ export const operationsScreenCopy = {
     noConfirmedDelivery: "Активная попытка не подтверждена.",
     waitingToStart: "Ожидает запуска",
     retryScheduledFor: (time: string) => `Повтор запланирован на ${time}`,
-    blocked: "Заблокирована",
-    superseded: "Заменена",
-    blockingPublication: "Блокирующая публикация",
-    newerReconciliation: "Более новая сверка",
-    relatedOperationId: "ID операции",
-    reviewTrackPublication: "Открыть публикацию трека",
     queued: "В очереди",
     allKinds: "Все типы",
     kindPublication: "Публикация",

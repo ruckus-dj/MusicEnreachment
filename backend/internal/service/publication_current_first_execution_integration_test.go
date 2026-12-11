@@ -220,6 +220,56 @@ func TestCurrentFirstPreparationConflictsOnPostStartChange(t *testing.T) {
 	})
 }
 
+func TestExplicitFirstRestartsPrivateCandidateWithCurrentInputsAtSameTarget(t *testing.T) {
+	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
+		queued := fixture.readAttempt(t)
+		if queued.CurrentFirstScope == nil || queued.CurrentFirstScope.ExplicitReleaseID != fixture.releaseID {
+			t.Fatalf("explicit first publication has no durable grant: %+v", queued)
+		}
+		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]First worker read")
+		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
+		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatalf("prepare explicit first publication: %v", err)
+		}
+		prepared := fixture.readAttempt(t)
+		if prepared.CurrentFirstStart == nil || prepared.PreparedCandidate == nil ||
+			prepared.CurrentFirstStart.Lyrics.Lyrics != "[00:01.00]First worker read" {
+			t.Fatalf("first candidate has wrong lyrics plan: %+v", prepared)
+		}
+		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]After handoff")
+		if err := persistence.NewSettingsRepository(fixture.db).Set(fixture.ctx, settings.PublicationPathTemplateKey, "Retarget/{TRACK_NAME}.{EXT}"); err != nil {
+			t.Fatal(err)
+		}
+		job := fixture.startInstall(t, 1)
+		if err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 1); err != nil {
+			t.Fatalf("restart preparation of stale private candidate: %v", err)
+		}
+		fixture.assertNoCurrent(t)
+		fixture.reload(t)
+		if fixture.target != prepared.PreparedCandidate.Result.Observation.RelativePath {
+			t.Fatalf("explicit publication changed its confirmed target: %q", fixture.target)
+		}
+		fixture.startPreparation(t)
+		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
+			t.Fatalf("reprepare explicit first publication: %v", err)
+		}
+		replacement := fixture.readAttempt(t)
+		if replacement.CurrentFirstStart == nil || replacement.CurrentFirstStart.Lyrics.Lyrics != "[00:01.00]After handoff" {
+			t.Fatalf("replacement candidate did not reread lyrics: %+v", replacement)
+		}
+		job = fixture.startInstall(t, 1)
+		if err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 1); err != nil {
+			t.Fatalf("install current explicit candidate: %v", err)
+		}
+		fixture.assertCurrent(t, replacement)
+		if runner.encodeCalls() != 2 {
+			t.Fatalf("encode calls = %d, want one for each genuinely different plan", runner.encodeCalls())
+		}
+	})
+}
+
 func TestCurrentFirstReturnsToDispatcherAfterAlbumRetired(t *testing.T) {
 	t.Run("previously consumed", func(t *testing.T) { testCurrentFirstAlbumHandback(t, false, false) })
 	t.Run("manual sibling", func(t *testing.T) { testCurrentFirstAlbumHandback(t, true, false) })

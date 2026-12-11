@@ -116,9 +116,10 @@ func NewIncomingGroupingRepository(db *bun.DB) *IncomingGroupingRepository {
 }
 
 // InvalidateIncomingGrouping marks the materialized grouping stale and advances
-// its epoch. The caller MUST hold the source mutation gate and use the same
-// transaction as the inventory/analysis mutation. Lock order is canonical source
-// row(s), then this grouping state row. It intentionally does not request analysis.
+// its epoch. The caller holds source mutation compatibility (or the exclusive
+// fence) and uses the same transaction as the inventory/analysis mutation.
+// Lock order is canonical source row(s), then this grouping state row.
+// It intentionally does not request analysis.
 func InvalidateIncomingGrouping(ctx context.Context, tx bun.IDB) error {
 	if err := markIncomingGroupingStale(ctx, tx); err != nil {
 		return err
@@ -143,7 +144,8 @@ func markIncomingGroupingStale(ctx context.Context, tx bun.IDB) error {
 // invalidateIncomingGroupingForLocations invalidates the partition and fences
 // saved matching targets that include the changed analysis locations. Refresh
 // compares the new partition to the saved one and requests changed/new groups.
-// As for InvalidateIncomingGrouping, the caller holds the source mutation gate.
+// As for InvalidateIncomingGrouping, the caller holds source mutation
+// compatibility (or the exclusive fence).
 func invalidateIncomingGroupingForLocations(ctx context.Context, tx bun.IDB, locationIDs ...uuid.UUID) error {
 	return invalidateIncomingGroupingForAnalysis(ctx, tx, locationIDs, incomingSharedAnalysisResults{})
 }
@@ -455,7 +457,7 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 			return nil
 		}
 		replacement, computeErr := prepareIncomingGroupingReplacement(partition.Captures, partition.Groups, false, compute)
-		err = repository.withGroupingWrite(ctx, func(ctx context.Context, tx bun.Tx, state IncomingGroupingState) error {
+		err = repository.withGroupingWrite(ctx, false, func(ctx context.Context, tx bun.Tx, state IncomingGroupingState) error {
 			if onlyIfDirty && !state.NeedsRefresh {
 				return nil // Another writer covered this refresh.
 			}
@@ -478,15 +480,20 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 }
 
 func (repository *IncomingGroupingRepository) withGroupingWrite(
-	ctx context.Context, write func(context.Context, bun.Tx, IncomingGroupingState) error,
+	ctx context.Context, freezeSources bool, write func(context.Context, bun.Tx, IncomingGroupingState) error,
 ) error {
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("lock canonical source mutation gate: %w", err)
+		if err := lockSourceMutationScope(ctx, tx, freezeSources); err != nil {
+			return fmt.Errorf("lock incoming grouping source compatibility: %w", err)
 		}
-		if err := lockCurrentIncomingSourceRows(ctx, tx); err != nil {
-			return err
+		if freezeSources {
+			if err := lockCurrentIncomingSourceRows(ctx, tx); err != nil {
+				return err
+			}
 		}
+		// Optimistic publication does not lock or change source rows. An
+		// analysis writer either already advanced the revision or will
+		// invalidate the newly installed groups in its own transaction.
 		var state IncomingGroupingState
 		if err := tx.NewRaw(`SELECT revision, needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &state.Revision, &state.NeedsRefresh); err != nil {
 			return fmt.Errorf("lock incoming grouping state: %w", err)
@@ -499,7 +506,7 @@ func (repository *IncomingGroupingRepository) computeGroupingLocked(ctx context.
 	if compute == nil {
 		return fmt.Errorf("incoming grouping computation is required")
 	}
-	return repository.withGroupingWrite(ctx, func(ctx context.Context, tx bun.Tx, state IncomingGroupingState) error {
+	return repository.withGroupingWrite(ctx, true, func(ctx context.Context, tx bun.Tx, state IncomingGroupingState) error {
 		if expectedEpoch != nil && state.Revision != *expectedEpoch {
 			return ErrIncomingGroupingConflict
 		}

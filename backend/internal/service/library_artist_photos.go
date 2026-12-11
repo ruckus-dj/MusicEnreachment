@@ -277,7 +277,17 @@ func (service *LibraryArtistPhotos) Read(ctx context.Context, artistID uuid.UUID
 // persists the verified photo. The durable photo worker uses it; any explicit
 // refresh must use it too instead of a read API. A stored photo is returned
 // without contacting a provider.
-func (service *LibraryArtistPhotos) Resolve(ctx context.Context, artistID uuid.UUID) (LibraryArtistPhotoResponse, error) {
+// ResolveBoundArtistPhoto rechecks the exact binding at the provider boundary.
+// A relink between the worker's eligibility read and this call is not a request
+// to download a different artist.
+func (service *LibraryArtistPhotos) ResolveBoundArtistPhoto(ctx context.Context, artistID uuid.UUID, expectedMBID string) (LibraryArtistPhotoResponse, error) {
+	if validatedMusicBrainzArtistMBID([]string{expectedMBID}) != expectedMBID || expectedMBID == "" {
+		return LibraryArtistPhotoResponse{}, errors.New("artist photo binding identity is invalid")
+	}
+	return service.resolveArtistPhoto(ctx, artistID, expectedMBID)
+}
+
+func (service *LibraryArtistPhotos) resolveArtistPhoto(ctx context.Context, artistID uuid.UUID, expectedMBID string) (LibraryArtistPhotoResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return LibraryArtistPhotoResponse{}, err
 	}
@@ -294,10 +304,13 @@ func (service *LibraryArtistPhotos) Resolve(ctx context.Context, artistID uuid.U
 		return LibraryArtistPhotoResponse{}, fmt.Errorf("resolve library artist photo: %w", err)
 	}
 	if !artist.ArtistExists {
+		if expectedMBID != "" {
+			return LibraryArtistPhotoResponse{}, nil
+		}
 		return LibraryArtistPhotoResponse{}, ErrLibraryArtistNotFound
 	}
 	mbid := validatedMusicBrainzArtistMBID(artist.ProviderKeys)
-	if mbid == "" {
+	if mbid == "" || expectedMBID != "" && mbid != expectedMBID {
 		return LibraryArtistPhotoResponse{}, nil
 	}
 	config, err := service.configuration.GetMusicBrainzConfig(ctx)

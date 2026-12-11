@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"sort"
 
@@ -705,7 +706,8 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		Audio: audioInputCopy(&selected.Input), DesiredTags: cloneDesiredPublicationTags(preview.DesiredTags.Tags),
 		Tools: append([]persistence.SourceAnalysisToolSelection(nil), selectedTools...),
 		SourceRepublish: &persistence.PublicationSourceRepublishInput{
-			Current: currentWitness, Mode: mode, SourceAuthority: sourceAuthority,
+			OutputRoot: filepath.Clean(runtimeSettings.OutputDirectory),
+			Current:    currentWitness, Mode: mode, SourceAuthority: sourceAuthority,
 			Association: persistence.PublicationRepublishAssociation{ID: selected.AssociationID, LocationID: selected.Selection.LocationID, MediaVariantID: selected.Selection.MediaVariantID},
 			Lyrics:      lyrics, LyricsAuthority: lyricsAuthorityValue, LyricsLookup: lyricsLookup, Cover: cover,
 		},

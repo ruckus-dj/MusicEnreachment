@@ -11,7 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -50,6 +52,46 @@ func testDo(t *testing.T, client *http.Client, ctx context.Context, path string)
 		done <- err
 	}()
 	return done
+}
+
+func TestPoolOnlyReportsAnActualSlotWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := providerpool.New(1, 0)
+		deliveries := [2]provideractivity.Delivery{
+			{OperationID: uuid.New(), RiverJobID: 1, Attempt: 1},
+			{OperationID: uuid.New(), RiverJobID: 2, Attempt: 1},
+		}
+		for _, delivery := range deliveries {
+			provideractivity.MarkStageForDelivery(delivery, provideractivity.StageReadingCache)
+			defer provideractivity.ClearDelivery(delivery)
+		}
+		client := &http.Client{Transport: pool.Transport(roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			if request.URL.Path == "/first" {
+				if stage, _ := provideractivity.CurrentStage(deliveries[0]); stage != provideractivity.StageReadingCache {
+					t.Errorf("immediate admission unexpectedly changed state to %q", stage)
+				}
+			}
+			return testResponse(request, io.NopCloser(strings.NewReader("body"))), nil
+		}))}
+		first := provideractivity.WithDelivery(t.Context(), deliveries[0])
+		held, err := client.Do(testRequest(t, first, "/first"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = held.Body.Close() }()
+		second := provideractivity.WithDelivery(t.Context(), deliveries[1])
+		done := testDo(t, client, second, "/second")
+		synctest.Wait()
+		if stage, _ := provideractivity.CurrentStage(deliveries[1]); stage != provideractivity.StageWaitingHTTPSlot {
+			t.Errorf("blocked delivery reports %q, want confirmed slot wait", stage)
+		}
+		if err := held.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestPoolUsageAndObserver(t *testing.T) {

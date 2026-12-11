@@ -68,15 +68,14 @@ type incomingMatchingReconcileDispatcher struct {
 }
 
 func (dispatcher incomingMatchingReconcileDispatcher) DispatchPendingMatchingReconciliations(ctx context.Context) error {
-	if dispatcher.matchingRuntime != nil {
-		if err := dispatcher.matchingRuntime.RecoverMatchingRuntime(ctx, dispatcher.river); err != nil {
-			return err
-		}
-		if err := dispatcher.matchingRuntime.RecoverUndeliveredMatchingApplies(ctx, dispatcher.river); err != nil {
-			return err
-		}
+	if dispatcher.matchingRuntime == nil {
+		return dispatcher.repository.DispatchPendingMatchingReconciliations(ctx, dispatcher.river, dispatcher.logger)
 	}
-	return dispatcher.repository.DispatchPendingMatchingReconciliations(ctx, dispatcher.river, dispatcher.logger)
+	return errors.Join(
+		dispatcher.matchingRuntime.RecoverMatchingRuntime(ctx, dispatcher.river),
+		dispatcher.matchingRuntime.RecoverUndeliveredMatchingApplies(ctx, dispatcher.river),
+		dispatcher.repository.DispatchPendingMatchingReconciliations(ctx, dispatcher.river, dispatcher.logger),
+	)
 }
 
 // Startup does not wait for a queued installation: River hasn't started yet.
@@ -249,7 +248,8 @@ func Run(ctx context.Context, config Config) error {
 	)
 	operationService, apiOperations, riverSlot := newOperationServices(setupManagerRepository, riverSlot, sourceAnalysis)
 	genreCatalog.WithOperations(operationService)
-	providerFetch := service.NewProviderFetchService(registry, providerFactory, persistence.NewProviderCacheRepository(db)).WithDurableOperations(setupManagerRepository, riverSlot)
+	providerCache := persistence.NewProviderCacheRepository(db).WithLibraryArtworkJobs(riverSlot)
+	providerFetch := service.NewProviderFetchService(registry, providerFactory, providerCache).WithDurableOperations(setupManagerRepository, riverSlot)
 	matchingReconcileDispatcher := incomingMatchingReconcileDispatcher{
 		repository: sourceInventory, matchingRuntime: setupManagerRepository,
 		river: riverSlot, logger: logger,
@@ -376,10 +376,11 @@ func Run(ctx context.Context, config Config) error {
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	}, tools.NewLifecycle(nil))
 	installWorker.SetMoveWorker(moveWorker)
+	installWorker.SetExecutionInputsReader(setupManagerRepository)
+	moveWorker.SetExecutionInputsReader(setupManagerRepository)
 	sourceRoots := service.NewSourceRoots(sourceInventory, registry)
 	scanWorker := jobs.NewSourceScanWorker(
 		scanWorkerRepository{SetupManagerRepository: setupManagerRepository, SourceInventoryRepository: sourceInventory},
-		operationService, sourceRoots, registry, platform,
 	)
 	analysisWorker := jobs.NewSourceAnalysisWorker(
 		analysisWorkerRepository{SetupManagerRepository: setupManagerRepository, SourceInventoryRepository: sourceInventory},
@@ -535,15 +536,6 @@ func Run(ctx context.Context, config Config) error {
 	catchUpLocalRechecks := func(ctx context.Context) error {
 		const pageSize = 128
 		for {
-			count, err := localRecheckRepository.RecoverMatchingLocalRecheckTerminals(ctx, pageSize)
-			if err != nil {
-				return err
-			}
-			if count < pageSize {
-				break
-			}
-		}
-		for {
 			count, err := localRecheckRepository.CatchUpMatchingLocalRecheckDueJobs(ctx, pageSize)
 			if err != nil || count < pageSize {
 				return err
@@ -555,15 +547,28 @@ func Run(ctx context.Context, config Config) error {
 		enrichmentHandoff.Wake()
 		publicationUpdateErr := libraryPublications.DrainPendingPublicationChanges(ctx)
 		ttlErr := jobs.RecoverTerminalMusicBrainzTTL(ctx, setupManagerRepository, operationService, nil)
+		recoverPublications := func() error {
+			// A temporary preflight recovery failure must not hand missing
+			// preflights to generic finalization, or skip unrelated recovery.
+			if err := setupManagerRepository.RecoverMissingPublicationAssetDeliveries(ctx, 0, riverSlot); err != nil {
+				return err
+			}
+			return setupManagerRepository.RecoverTerminalPublications(ctx)
+		}
 		return parkDuringToolInstallation(errors.Join(ttlErr, setupManagerRepository.RecoverTerminalSourceScanHandoffs(ctx),
 			sourceInventory.RecoverTerminalSourceAnalysisDeliveries(ctx),
+			setupManagerRepository.CatchUpMissingSourceAnalysisArtifactCleanupDeliveries(ctx, 0),
+			setupManagerRepository.RecoverTerminalSourceAnalysisArtifactCleanupDeliveries(ctx, 0),
+			setupManagerRepository.CatchUpMissingMaintenanceDeliveries(ctx, 0),
 			catchUpSourceCleanup(ctx),
 			setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequests(ctx, riverSlot),
 			setupManagerRepository.RecoverTerminalAutomaticAlbumPlanners(ctx),
 			setupManagerRepository.RecoverTerminalAutomaticAlbumChildren(ctx),
 			setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, 0, riverSlot),
 			setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, 0, riverSlot),
-			setupManagerRepository.RecoverTerminalPublications(ctx),
+			setupManagerRepository.RecoverPublicationLyricsLookups(ctx, 0, riverSlot),
+			libraryRepository.RecoverLibraryArtworkDeliveries(ctx, 0, riverSlot),
+			recoverPublications(),
 			matchingReconcileDispatcher.DispatchPendingMatchingReconciliations(ctx),
 			catchUpLocalRechecks(ctx), publicationUpdateErr))
 	}
@@ -590,6 +595,18 @@ func Run(ctx context.Context, config Config) error {
 			riverListenerPool.Config().ConnConfig,
 			groupingPool,
 			matchingReconcileDispatcher.dispatchNew,
+			jobs.IncomingMatchingHandoffRecovery{
+				GroupingDirty: func(ctx context.Context) (bool, error) {
+					state, err := groupingRepository.State(ctx)
+					return state.NeedsRefresh, err
+				},
+				RecoverOutbox: func(ctx context.Context) error {
+					return parkDuringToolInstallation(errors.Join(
+						sourceInventory.RecoverMatchingReconciliationBatch(ctx, riverSlot, logger),
+						catchUpLocalRechecks(ctx),
+					))
+				},
+			},
 			logger,
 		)
 	}()
@@ -609,10 +626,19 @@ func Run(ctx context.Context, config Config) error {
 					FROM river_job WHERE id=$1 AND state IN ('completed','cancelled','discarded')`, jobID).Scan(&kind, &toolInstall)
 				if errors.Is(err, sql.ErrNoRows) {
 					// The terminal job may have been pruned before this
-					// notification was consumed. Recover its exact cover owner.
+					// notification was consumed. Recover by exact owner.
+					enrichmentHandoff.Wake()
 					return parkDuringToolInstallation(errors.Join(
 						setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, jobID, riverSlot),
 						setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, jobID, riverSlot),
+						setupManagerRepository.RecoverPublicationLyricsLookups(ctx, jobID, riverSlot),
+						setupManagerRepository.RecoverMissingPublicationAssetDeliveries(ctx, jobID, riverSlot),
+						libraryRepository.RecoverLibraryArtworkDeliveries(ctx, jobID, riverSlot),
+						sourceInventory.RecoverMatchingReconciliationForTerminalJob(ctx, riverSlot, jobID),
+						setupManagerRepository.RecoverMatchingApplyForTerminalJob(ctx, riverSlot, jobID),
+						setupManagerRepository.CatchUpMissingMaintenanceDeliveries(ctx, jobID),
+						setupManagerRepository.CatchUpMissingSourceAnalysisArtifactCleanupDeliveries(ctx, jobID),
+						setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequests(ctx, riverSlot),
 					))
 				}
 				if err != nil {
@@ -642,8 +668,14 @@ func Run(ctx context.Context, config Config) error {
 					return parkDuringToolInstallation(setupManagerRepository.RecoverAutomaticFirstCoverDeliveries(ctx, jobID, riverSlot))
 				case (persistence.AutomaticAlbumFirstLyricsArgs{}).Kind():
 					return parkDuringToolInstallation(setupManagerRepository.RecoverAutomaticFirstLyricsDeliveries(ctx, jobID, riverSlot))
+				case publication.LyricsPreparationOperationKind:
+					return setupManagerRepository.RecoverPublicationLyricsLookups(ctx, jobID, riverSlot)
+				case (persistence.LibraryArtistPhotoArgs{}).Kind(), (persistence.LibraryEditionArtworkArgs{}).Kind():
+					return libraryRepository.RecoverLibraryArtworkDeliveries(ctx, jobID, riverSlot)
 				case (persistence.PublicationSourceCleanupRequestArgs{}).Kind():
 					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalPublicationSourceCleanupRequest(ctx, jobID, riverSlot))
+				case persistence.SourceAnalysisArtifactCleanupJobKind:
+					return parkDuringToolInstallation(setupManagerRepository.RecoverTerminalSourceAnalysisArtifactCleanupDeliveries(ctx, jobID))
 				case persistence.IncomingMatchingReconcileJobKind:
 					return parkDuringToolInstallation(sourceInventory.RecoverMatchingReconciliationForTerminalJob(ctx, riverSlot, jobID))
 				case (persistence.MatchingEvaluationWakeArgs{}).Kind(), (persistence.CurrentArtistCalculationJobArgs{}).Kind():
@@ -694,6 +726,7 @@ func Run(ctx context.Context, config Config) error {
 			logger,
 		)
 	}()
+	defer jobs.StartQueueWorkerWakeups(ctx, riverClient, queueLimits, logger)()
 	if err := riverClient.Start(ctx); err != nil {
 		return fmt.Errorf("start River: %w", err)
 	}
@@ -703,7 +736,6 @@ func Run(ctx context.Context, config Config) error {
 		defer cancel()
 		_ = riverClient.Stop(shutdown)
 	}()
-	defer jobs.StartQueueWorkerWakeups(ctx, riverClient, queueLimits, logger)()
 	toolCatalog := service.NewCatalogService(catalog, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	})

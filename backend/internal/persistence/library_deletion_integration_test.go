@@ -253,6 +253,30 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		if err := json.Unmarshal(jobArgs["operation_id"], &argOperationID); err != nil || argOperationID != operation.ID {
 			t.Fatalf("River args operation ID = %s, want %s (err %v)", argOperationID, operation.ID, err)
 		}
+		if rollbackInsert {
+			old, err := repository.GetOperation(ctx, operation.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *old.RiverJobID); err != nil {
+				t.Fatal(err)
+			}
+			repository.SetRiverInserter(client)
+			if changed, err := repository.RestoreMissingMaintenanceDelivery(ctx, old); err != nil || !changed {
+				t.Fatalf("restore deletion delivery: changed=%t err=%v", changed, err)
+			}
+			operation, err = repository.GetOperation(ctx, old.ID)
+			if err != nil || operation.RiverJobID == nil {
+				t.Fatalf("read replacement deletion delivery: %v", err)
+			}
+			if *operation.RiverJobID == *old.RiverJobID || operation.Attempt != old.Attempt+1 || string(operation.InputSnapshot) != string(old.InputSnapshot) {
+				t.Fatalf("replacement deletion job=%d old=%d attempt=%d old=%d same snapshot=%t",
+					*operation.RiverJobID, *old.RiverJobID, operation.Attempt, old.Attempt, string(operation.InputSnapshot) == string(old.InputSnapshot))
+			}
+			if changed, err := repository.RestoreMissingMaintenanceDelivery(ctx, old); err != nil || changed {
+				t.Fatalf("stale deletion delivery restored: changed=%t err=%v", changed, err)
+			}
+		}
 		if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *operation.RiverJobID).Exec(ctx); err != nil {
 			t.Fatalf("mark inserted River delivery running: %v", err)
 		}
@@ -270,6 +294,11 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		}
 		if !libraryDeletionClaimMatches(claim, guard) || claim.RiverJobID != *operation.RiverJobID {
 			t.Fatalf("delivery claim does not bind inserted job and operation: %+v", claim)
+		}
+		duplicate := guard
+		duplicate.ClaimUUID, duplicate.DeliveryToken = uuid.New(), uuid.NewString()
+		if outcome, err := repository.ClaimLibraryDeletionDelivery(ctx, duplicate); err != nil || outcome != LibraryDeletionDeliveryAlreadyOwned {
+			t.Fatalf("duplicate delivery changed a running owner: outcome=%q err=%v", outcome, err)
 		}
 		return guard
 	}
@@ -479,12 +508,12 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	if err != nil || reconciliationGuard == nil || reconciliationGuard.ObservedGeneration <= oldGuard.ObservedGeneration {
 		t.Fatalf("read successor pending update=%+v err=%v", reconciliationGuard, err)
 	}
-	ack := func(guard PublicationReconciliationDeliveryGuard) bool {
+	ack := func(guard PendingPublicationUpdate) bool {
 		t.Helper()
 		var acknowledged bool
 		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			var err error
-			acknowledged, err = repository.AcknowledgePublicationReconciliationDeliveryWith(ctx, tx, guard)
+			acknowledged, err = repository.AcknowledgePendingPublicationUpdateWith(ctx, tx, guard)
 			return err
 		}); err != nil {
 			t.Fatalf("acknowledge deletion-target reconciliation: %v", err)
@@ -498,13 +527,21 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	if settled, err := repository.SettleLibraryDeletionPublication(ctx, artistGuard, artistTargetPosition, func(context.Context, json.RawMessage) error { return nil }); err != nil || !settled {
 		t.Fatalf("settle first artist CURRENT publication: settled=%t err=%v", settled, err)
 	}
-	failed, err := repository.FailLibraryDeletionDelivery(ctx, artistGuard, "injected artist deletion interruption")
-	if err != nil || !failed {
-		t.Fatalf("fail partially settled artist deletion: failed=%t err=%v", failed, err)
+	interrupted, err := repository.GetOperation(ctx, artistGuard.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RecoverInterruptedLibraryDeletionAtStartup(ctx, interrupted); err != nil {
+		t.Fatalf("recover partially settled artist deletion: %v", err)
 	}
 	failedOperation, err := repository.GetOperation(ctx, artistGuard.OperationID)
-	if err != nil {
-		t.Fatalf("read failed artist deletion: %v", err)
+	if err != nil || failedOperation.State != "failed" || failedOperation.Stage != "deletion_recovery_required" {
+		t.Fatalf("read interrupted artist deletion: %+v, %v", failedOperation, err)
+	}
+	var retainedClaim PublicationExecutionClaim
+	if err := db.NewSelect().Model(&retainedClaim).Where("operation_id=?", artistGuard.OperationID).Scan(ctx); err != nil ||
+		!libraryDeletionClaimMatches(retainedClaim, artistGuard) || retainedClaim.State != "recovery_required" {
+		t.Fatalf("startup recovery lost captured claim: %+v, %v", retainedClaim, err)
 	}
 	var failedSnapshot LibraryDeletionOperationSnapshot
 	if err := decodeStrictJSON(failedOperation.InputSnapshot, &failedSnapshot); err != nil || !slices.Equal(failedSnapshot.ResidualPublicationIDs, []uuid.UUID{artistTargetPosition2}) {
@@ -537,18 +574,12 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	if finalized, err := repository.FinalizeLibraryDeletion(ctx, retriedArtistGuard); err != nil || !finalized {
 		t.Fatalf("finalize artist deletion: finalized=%t err=%v", finalized, err)
 	}
-	var reconciliationRequests, reconciliationEvents, reconciliationOperations int
+	var reconciliationRequests int
 	if err := db.NewRaw(`SELECT count(*) FROM publication_reconciliation_request WHERE position_id IN (?,?)`, artistTargetPosition, artistTargetPosition2).Scan(ctx, &reconciliationRequests); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.NewRaw(`SELECT count(*) FROM publication_reconciliation_event WHERE position_id IN (?,?)`, artistTargetPosition, artistTargetPosition2).Scan(ctx, &reconciliationEvents); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.NewRaw(`SELECT count(*) FROM operation WHERE kind=?`, PublicationReconciliationOperationKind).Scan(ctx, &reconciliationOperations); err != nil {
-		t.Fatal(err)
-	}
-	if reconciliationRequests != 0 || reconciliationEvents != 0 || reconciliationOperations != 0 {
-		t.Fatalf("settled reconciliation retirement: requests=%d events=%d operations=%d", reconciliationRequests, reconciliationEvents, reconciliationOperations)
+	if reconciliationRequests != 0 {
+		t.Fatalf("settled reconciliation retirement: requests=%d", reconciliationRequests)
 	}
 	var artistVisible, artistExists bool
 	var artistTargetReleases, retainedForeignReleases, retainedForeignPositions int

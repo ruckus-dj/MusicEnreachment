@@ -52,6 +52,7 @@ func StartQueueWorkerWakeups(
 				if !open {
 					return
 				}
+				logDeliverySettlement(ctx, logger, event)
 				if flag := limits.backlogged[event.Job.Queue]; flag != nil && flag.Load() {
 					pending[event.Job.Queue] = struct{}{}
 					if flush == nil {
@@ -72,7 +73,7 @@ func StartQueueWorkerWakeups(
 				})
 				stopNotify()
 				if err != nil && ctx.Err() == nil {
-					logger.WarnContext(ctx, "wake River queues after delivery completion", "error", err)
+					logger.WarnContext(ctx, "wake River queues after delivery completion", "reason", classifyBackgroundError(err))
 				}
 			}
 		}

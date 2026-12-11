@@ -203,12 +203,15 @@ func (l *Limiter) wait(ctx context.Context) error {
 		delay := ready.Sub(now)
 		l.mu.Unlock()
 
+		finishWait := provideractivity.ObserveWait(ctx, provideractivity.StageWaitingRateLimit)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			finishWait(ctx.Err())
 			return ctx.Err()
 		case <-timer.C:
+			finishWait(nil)
 		}
 	}
 }

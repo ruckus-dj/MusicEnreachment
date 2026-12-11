@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image/png"
 	"math"
+	"path/filepath"
 	"strings"
 
 	"github.com/google/uuid"
@@ -15,9 +16,10 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
 
-// PublicationSourceRepublishInput freezes all source-derived authority needed
-// to republish a selected source without performing preview-time lookups again.
+// PublicationSourceRepublishInput carries command authority and an observation
+// of derived values. New preparation refreshes the latter independently.
 type PublicationSourceRepublishInput struct {
+	OutputRoot      string                           `json:"output_root,omitempty"`
 	Current         PublicationCurrentWitness        `json:"current"`
 	Mode            string                           `json:"mode"`
 	SourceAuthority PublicationSourceAuthority       `json:"source_authority"`
@@ -87,6 +89,9 @@ type PublicationRepublishCover struct {
 }
 
 func (input PublicationSourceRepublishInput) Validate(audio PublicationAudioInput) error {
+	if input.OutputRoot != "" && (!filepath.IsAbs(input.OutputRoot) || filepath.Clean(input.OutputRoot) != input.OutputRoot) {
+		return errors.New("source republish output root must be an absolute normalized path")
+	}
 	if err := input.Current.Validate(); err != nil {
 		return fmt.Errorf("invalid current witness: %w", err)
 	}

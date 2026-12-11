@@ -42,8 +42,8 @@ func (delta *PublicationMusicBrainzDelta) Digest() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// ReadPublicationMusicBrainzDelta reads only the work visible to this delivery.
-func (repository *SetupManagerRepository) ReadPublicationMusicBrainzDelta(ctx context.Context, guard PublicationReconciliationDeliveryGuard) (*PublicationMusicBrainzDelta, error) {
+// ReadPublicationMusicBrainzDelta reads only the work visible to this pending generation.
+func (repository *SetupManagerRepository) ReadPublicationMusicBrainzDelta(ctx context.Context, guard PendingPublicationUpdate) (*PublicationMusicBrainzDelta, error) {
 	var delta *PublicationMusicBrainzDelta
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var err error
@@ -53,13 +53,12 @@ func (repository *SetupManagerRepository) ReadPublicationMusicBrainzDelta(ctx co
 	return delta, err
 }
 
-func readPublicationMusicBrainzDeltaTx(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard) (*PublicationMusicBrainzDelta, error) {
+func readPublicationMusicBrainzDeltaTx(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate) (*PublicationMusicBrainzDelta, error) {
 	if tx.Tx == nil {
 		return nil, fmt.Errorf("read MusicBrainz publication delta: transaction is required")
 	}
-	repository := &SetupManagerRepository{}
-	event, err := repository.lockPublicationReconciliationDelivery(ctx, tx, guard)
-	if err != nil || event == nil {
+	current, err := lockPendingPublicationUpdate(ctx, tx, guard)
+	if err != nil || !current {
 		return nil, err
 	}
 	var data []byte

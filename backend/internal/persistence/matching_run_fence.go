@@ -283,7 +283,8 @@ func validateMatchingRunFenceWithRequestMode(ctx context.Context, tx bun.Tx, run
 	var group struct {
 		Revision string `bun:"revision"`
 	}
-	if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR UPDATE`, target.GroupID).Scan(ctx, &group); err != nil {
+	// Match delivery's group lock without upgrading it against FK key shares.
+	if err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR NO KEY UPDATE`, target.GroupID).Scan(ctx, &group); err != nil {
 		return ErrIncomingMatchConflict
 	}
 	if !requireCurrentCapture {

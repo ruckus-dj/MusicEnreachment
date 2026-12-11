@@ -76,9 +76,11 @@ type OperationsPipelinePool struct {
 }
 
 type OperationsPipelineRunning struct {
-	Kind          string     `json:"kind"`
-	OperationID   *uuid.UUID `json:"operation_id,omitempty"`
-	ProviderState string     `json:"provider_state,omitempty"`
+	Kind        string     `json:"kind"`
+	OperationID *uuid.UUID `json:"operation_id,omitempty"`
+	// ProviderState is an observed stage of this exact running delivery. An
+	// absent value does not imply a slot wait or a provider outage.
+	ProviderState string `json:"provider_state,omitempty"`
 }
 
 type OperationsPipelineSubprocesses struct {
@@ -147,6 +149,7 @@ type OperationResponse struct {
 	TargetRef              *service.OperationTargetRef                       `json:"target_ref,omitempty"`
 	MatchingRecheckMember  bool                                              `json:"matching_recheck_member,omitempty"`
 	RetryScheduledAt       *time.Time                                        `json:"retry_scheduled_at,omitempty" nullable:"true" doc:"Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume."`
+	DeliveryReason         *string                                           `json:"delivery_reason,omitempty" enum:"cancelled,deadline_exceeded,database_error,filesystem_error,network_error,worker_panic,reason_unknown" doc:"Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry."`
 	DisplayState           string                                            `json:"display_state,omitempty" enum:"failed,running,queued,waiting_retry,waiting_dependency,unconfirmed" doc:"Current list presentation and filter state, not the durable operation state."`
 	BytesCompleted         int64                                             `json:"bytes_completed"`
 	BytesTotal             *int64                                            `json:"bytes_total,omitempty"`
@@ -157,8 +160,6 @@ type OperationResponse struct {
 	FinishedAt             *time.Time                                        `json:"finished_at,omitempty"`
 	UpdatedAt              time.Time                                         `json:"updated_at"`
 	CleanupResults         []service.SourceAnalysisArtifactCleanupItemResult `json:"cleanup_results,omitempty"`
-
-	ReconciliationDependency *service.PublicationReconciliationDependency `json:"reconciliation_dependency,omitempty" doc:"Related work for a publication reconciliation parked behind a retained attempt. Only populated by the current list; not a retry authorization."`
 }
 
 // operationReadAdmission bounds both active reads and requests waiting for one.
@@ -436,13 +437,13 @@ func operationResponse(snapshot service.OperationSnapshot) OperationResponse {
 		TargetRef:              snapshot.TargetRef,
 		MatchingRecheckMember:  snapshot.MatchingRecheckMember,
 		RetryScheduledAt:       snapshot.RetryScheduledAt,
+		DeliveryReason:         snapshot.DeliveryReason,
 		DisplayState:           snapshot.DisplayState,
 		BytesCompleted:         snapshot.BytesCompleted, BytesTotal: snapshot.BytesTotal,
 		SafeError: snapshot.SafeError, CreatedAt: snapshot.CreatedAt,
 		StartedAt: snapshot.StartedAt, FinishedAt: snapshot.FinishedAt, UpdatedAt: snapshot.UpdatedAt,
 
-		ReconciliationDependency: snapshot.ReconciliationDependency,
-		ProviderFailure:          snapshot.ProviderFailure,
+		ProviderFailure: snapshot.ProviderFailure,
 	}
 }
 

@@ -208,7 +208,8 @@ func TestLibraryMetadataUpdatePreservesManualSyncedLyricsBytesAndRemoval(t *test
 		Version: librarymetadata.EnvelopeVersion, Scope: librarymetadata.ScopePosition, Desired: map[string]librarymetadata.FieldValue{},
 	}}}
 	service := NewLibraryMetadataService(repository)
-	result, err := service.Update(context.Background(), librarymetadata.ScopePosition, uuid.New(), uuid.New(), 4,
+	releaseID, positionID := uuid.New(), uuid.New()
+	result, err := service.Update(context.Background(), librarymetadata.ScopePosition, releaseID, positionID, 4,
 		libraryMetadataChanges(t, `{"synced_lyrics":{"state":"value","value":"[00:01.00]雪\r\n[00:02.00]café"}}`))
 	if err != nil {
 		t.Fatal(err)
@@ -217,7 +218,7 @@ func TestLibraryMetadataUpdatePreservesManualSyncedLyricsBytesAndRemoval(t *test
 	if field.Value != lyrics || field.Authority != librarymetadata.AuthorityManual || field.Provenance.Kind != librarymetadata.ProvenanceManual {
 		t.Fatalf("saved field = %#v, want exact manual lyrics", field)
 	}
-	removed, err := service.Update(context.Background(), librarymetadata.ScopePosition, uuid.New(), uuid.New(), 4,
+	removed, err := service.Update(context.Background(), librarymetadata.ScopePosition, releaseID, positionID, result.Revision,
 		libraryMetadataChanges(t, `{"synced_lyrics":{"state":"explicit_empty"}}`))
 	if err != nil {
 		t.Fatal(err)
@@ -253,6 +254,21 @@ func TestLibraryMetadataUpdateForwardsRevisionAndIdentity(t *testing.T) {
 	}
 	if result.Revision != 8 {
 		t.Fatalf("revision = %d, want 8", result.Revision)
+	}
+}
+
+func TestLibraryMetadataUpdateRejectsAReadFromAnEarlierRevision(t *testing.T) {
+	repository := &fakeLibraryMetadataRepository{current: persistence.LibraryMetadata{Revision: 7, Envelope: librarymetadata.Envelope{
+		Version: librarymetadata.EnvelopeVersion, Scope: librarymetadata.ScopeRelease, Desired: map[string]librarymetadata.FieldValue{},
+	}}}
+	service := NewLibraryMetadataService(repository)
+	changes := libraryMetadataChanges(t, `{"comment":{"state":"value","value":"saved"}}`)
+	_, err := service.Update(t.Context(), librarymetadata.ScopeRelease, uuid.New(), uuid.New(), 8, changes)
+	if !errors.Is(err, ErrLibraryMetadataConflict) {
+		t.Fatalf("update from revision 7 with expected revision 8: %v, want conflict", err)
+	}
+	if len(repository.updates) != 0 {
+		t.Fatalf("repository updates = %d, want no write from a different revision", len(repository.updates))
 	}
 }
 

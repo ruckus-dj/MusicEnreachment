@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +16,11 @@ import (
 const (
 	obsoleteOutputCleanupFailureStage = "cleanup"
 	obsoleteOutputCleanupFailureSafe  = "obsolete publication output cleanup failed"
+)
+
+var (
+	ErrRegisteredOutputPathChanged = errors.New("registered output path no longer matches the configured output")
+	ErrRegisteredOutputChanged     = errors.New("registered output metadata changed")
 )
 
 // ReadObsoletePublicationOutputCleanup returns the live authority for a cleanup
@@ -52,6 +59,10 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: lock output admission gate: %w", err)
 		}
+		var activeEpoch uuid.UUID
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &activeEpoch); err != nil {
+			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace epoch: %w", err)
+		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -69,9 +80,8 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 			}
 			return fmt.Errorf("execute obsolete publication output cleanup: lock authority: %w", err)
 		}
-		var activeEpoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &activeEpoch); err != nil {
-			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace epoch: %w", err)
+		if activeEpoch != row.Epoch {
+			return nil
 		}
 		claim := new(PublicationNamespaceClaim)
 		if err := tx.NewSelect().Model(claim).Where("id = ? AND epoch = ? AND relative_path = ? AND node_kind = 'file' AND owner_position_id = ?", row.NamespaceClaimID, row.Epoch, row.RelativePath, row.PositionID).For("UPDATE").Scan(ctx); err != nil {
@@ -86,9 +96,6 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 				return nil
 			}
 			return fmt.Errorf("execute obsolete publication output cleanup: lock namespace reservation: %w", err)
-		}
-		if activeEpoch != row.Epoch {
-			return nil
 		}
 		var protected bool
 		if err := tx.NewRaw(`
@@ -125,16 +132,24 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		}
 		acquired = true
 		callbackErr = remove(ctx, *row)
+		finished := time.Now().UTC()
+		reason, safeError := obsoleteOutputCleanupCause(callbackErr)
+		level := slog.LevelDebug
+		if callbackErr != nil {
+			level = slog.LevelWarn
+		}
+		slog.Log(ctx, level, "obsolete output cleanup filesystem step",
+			"operation_id", operationID, "job_id", riverJobID, "application_attempt", applicationAttempt,
+			"stage", "unlink", "reason", reason, "duration_ms", finished.Sub(now).Milliseconds())
 		if callbackErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			safeError := obsoleteOutputCleanupFailureSafe
 			row.State, row.SafeError = "failed", &safeError
 			if _, err := tx.NewUpdate().Model(row).Column("state", "safe_error").WherePK().Exec(ctx); err != nil {
 				return fmt.Errorf("execute obsolete publication output cleanup: record failure authority: %w", err)
 			}
-			operation.State, operation.Stage, operation.FinishedAt, operation.SafeError, operation.UpdatedAt = "failed", obsoleteOutputCleanupFailureStage, &now, &safeError, now
+			operation.State, operation.Stage, operation.FinishedAt, operation.SafeError, operation.UpdatedAt = "failed", obsoleteOutputCleanupFailureStage, &finished, &safeError, finished
 			if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK().Exec(ctx); err != nil {
 				return fmt.Errorf("execute obsolete publication output cleanup: record failure: %w", err)
 			}
@@ -155,7 +170,7 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 				return fmt.Errorf("execute obsolete publication output cleanup: release namespace claim: %w", err)
 			}
 		}
-		operation.State, operation.Stage, operation.FinishedAt, operation.SafeError, operation.UpdatedAt = "succeeded", "finished", &now, nil, now
+		operation.State, operation.Stage, operation.FinishedAt, operation.SafeError, operation.UpdatedAt = "succeeded", "finished", &finished, nil, finished
 		if _, err := tx.NewUpdate().Model(operation).Column("state", "stage", "finished_at", "safe_error", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("execute obsolete publication output cleanup: finish operation: %w", err)
 		}
@@ -168,4 +183,23 @@ func (repository *SetupManagerRepository) ExecuteObsoletePublicationOutputCleanu
 		return true, fmt.Errorf("execute obsolete publication output cleanup: %w", callbackErr)
 	}
 	return acquired, nil
+}
+
+func obsoleteOutputCleanupCause(err error) (reason, safe string) {
+	switch {
+	case err == nil:
+		return "ok", ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded", "Obsolete output cleanup timed out."
+	case errors.Is(err, context.Canceled):
+		return "cancelled", "Obsolete output cleanup was cancelled."
+	case errors.Is(err, ErrRegisteredOutputPathChanged):
+		return "output_path_changed", "The registered output is not in the current output directory."
+	case errors.Is(err, ErrRegisteredOutputChanged):
+		return "ownership_conflict", "The registered output file changed. It was not removed."
+	case errors.Is(err, fs.ErrPermission):
+		return "permission_denied", "The obsolete output could not be removed because access was denied."
+	default:
+		return "unlink_failed", obsoleteOutputCleanupFailureSafe
+	}
 }

@@ -10,6 +10,14 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// PendingPublicationUpdate identifies one observed pending
+// generation. It does not authorize file changes or publication execution.
+type PendingPublicationUpdate struct {
+	OutputEpoch        uuid.UUID
+	PositionID         uuid.UUID
+	ObservedGeneration int64
+}
+
 // This lookup is a scheduling hint, not admission authority. Revalidation
 // under the output-admission gate rejects a changed generation or a retained
 // publication attempt. An attempt of any phase blocks planning for its position.
@@ -24,11 +32,11 @@ const selectPendingPublicationUpdates = `
 // this position, or nil if no work is pending or an attempt owns the position.
 func (repository *SetupManagerRepository) ReadPendingPublicationUpdate(
 	ctx context.Context, epoch, position uuid.UUID,
-) (*PublicationReconciliationDeliveryGuard, error) {
+) (*PendingPublicationUpdate, error) {
 	if epoch == uuid.Nil || position == uuid.Nil {
 		return nil, errors.New("read pending publication update: epoch and position are required")
 	}
-	var guard PublicationReconciliationDeliveryGuard
+	var guard PendingPublicationUpdate
 	err := repository.db.NewRaw(selectPendingPublicationUpdates+` AND r.output_epoch=? AND r.position_id=?`,
 		epoch, position).Scan(ctx, &guard)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -41,27 +49,19 @@ func (repository *SetupManagerRepository) ReadPendingPublicationUpdate(
 }
 
 // ListPendingPublicationUpdates catches up actionable work in the current epoch.
-func (repository *SetupManagerRepository) ListPendingPublicationUpdates(ctx context.Context) ([]PublicationReconciliationDeliveryGuard, error) {
-	var guards []PublicationReconciliationDeliveryGuard
+func (repository *SetupManagerRepository) ListPendingPublicationUpdates(ctx context.Context) ([]PendingPublicationUpdate, error) {
+	var guards []PendingPublicationUpdate
 	if err := repository.db.NewRaw(selectPendingPublicationUpdates+` ORDER BY r.position_id`).Scan(ctx, &guards); err != nil {
 		return nil, fmt.Errorf("list pending publication updates: %w", err)
 	}
 	return guards, nil
 }
 
-func (guard PublicationReconciliationDeliveryGuard) pendingUpdate() bool {
-	return guard.OperationID == uuid.Nil && guard.RiverJobID == 0
+func (guard PendingPublicationUpdate) validPendingUpdate() bool {
+	return guard.OutputEpoch != uuid.Nil && guard.PositionID != uuid.Nil && guard.ObservedGeneration > 0
 }
 
-func (guard PublicationReconciliationDeliveryGuard) validPendingUpdate() bool {
-	if guard.OutputEpoch == uuid.Nil || guard.PositionID == uuid.Nil || guard.ObservedGeneration <= 0 {
-		return false
-	}
-	return guard.pendingUpdate() && guard.ClaimToken == uuid.Nil && guard.ApplicationAttempt == 0 &&
-		guard.RiverAttempt == 0 && guard.DeliveryEpoch == 0
-}
-
-func lockPendingPublicationUpdate(ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard) (bool, error) {
+func lockPendingPublicationUpdate(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate) (bool, error) {
 	if !guard.validPendingUpdate() {
 		return false, errors.New("publication reconciliation requires a valid pending generation fence")
 	}

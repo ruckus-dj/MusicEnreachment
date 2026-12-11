@@ -3,8 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
-	"fmt"
-	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -51,40 +50,41 @@ func (worker *PublicationSourceCleanupWorker) Work(ctx context.Context, job *riv
 		return err
 	}
 
+	started := time.Now()
 	outcome, executeErr := worker.executor.ExecutePublicationSourceCleanupDelivery(ctx, job.Args.OperationID, job.ID, job.Attempt)
+	logSourceCleanupOutcome(ctx, "source cleanup", job.Args.OperationID, job.ID, job.Attempt, started, outcome, executeErr)
 	switch outcome {
 	case service.PublicationSourceCleanupCompleted:
 		if executeErr != nil {
-			return fmt.Errorf("execute publication source cleanup delivery: %w", executeErr)
+			return maintenanceDeliveryError{"execute publication source cleanup delivery", executeErr}
 		}
 		return nil
-	case service.PublicationSourceCleanupCancelled, service.PublicationSourceCleanupFailed:
-		if executeErr != nil {
-			slog.WarnContext(ctx, "publication source cleanup reached a durable terminal outcome with a diagnostic", "operation_id", job.Args.OperationID, "outcome", outcome, "error", executeErr)
-		}
-		return nil
-	case service.PublicationSourceCleanupRecoveryRequired:
-		if executeErr != nil {
-			slog.WarnContext(ctx, "publication source cleanup requires recovery after native execution quiesced", "operation_id", job.Args.OperationID, "error", executeErr)
-		}
+	case service.PublicationSourceCleanupCancelled, service.PublicationSourceCleanupFailed, service.PublicationSourceCleanupRecoveryRequired:
 		return nil
 	case service.PublicationSourceCleanupBlocked:
 		return cleanupWorkerBlockedError(executeErr)
 	default:
-		return fmt.Errorf("publication source cleanup executor returned unknown outcome %q: %w", outcome, cleanupWorkerDiagnostic(executeErr))
+		return maintenanceDeliveryError{"publication source cleanup executor returned an unknown outcome", executeErr}
 	}
+}
+
+func logSourceCleanupOutcome(ctx context.Context, family string, operationID uuid.UUID, jobID int64, attempt int, started time.Time, outcome service.PublicationSourceCleanupRunOutcome, err error) {
+	reason := "unknown_outcome"
+	switch outcome {
+	case service.PublicationSourceCleanupCompleted, service.PublicationSourceCleanupCancelled,
+		service.PublicationSourceCleanupFailed, service.PublicationSourceCleanupRecoveryRequired, service.PublicationSourceCleanupBlocked:
+		reason = string(outcome)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		reason = maintenanceReason(err)
+	}
+	logMaintenanceOutcome(ctx, family, operationID, jobID, attempt, "delivery", started, reason,
+		err != nil || outcome != service.PublicationSourceCleanupCompleted)
 }
 
 func cleanupWorkerBlockedError(err error) error {
 	if err != nil {
-		return fmt.Errorf("publication source cleanup delivery remains blocked: %w", err)
+		return maintenanceDeliveryError{"publication source cleanup delivery remains blocked", err}
 	}
 	return errors.New("publication source cleanup delivery remains blocked")
-}
-
-func cleanupWorkerDiagnostic(err error) error {
-	if err != nil {
-		return err
-	}
-	return errors.New("executor returned no diagnostic")
 }

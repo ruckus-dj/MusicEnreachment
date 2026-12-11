@@ -10,8 +10,8 @@ import (
 )
 
 // ensureReadySourceWorkVariant captures a work's immutable identity only once it
-// has durably completed all requested analysis. Callers hold the source
-// mutation gate and the canonical source/work rows in their transaction.
+// has durably completed all requested analysis. Callers hold the source/work
+// rows and source mutation compatibility (or the exclusive fence).
 func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAnalysisWork, location SourceLocation) error {
 	if work.ID == uuid.Nil || location.ID == uuid.Nil {
 		return fmt.Errorf("ensure source work variant identity: work and location are required")

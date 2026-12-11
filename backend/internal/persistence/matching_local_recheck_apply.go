@@ -361,5 +361,5 @@ func lockMatchingLocalRecheckEvidence(ctx context.Context, tx bun.Tx, evidence [
 			return err
 		}
 	}
-	return lockMatchingLocalCatalogEvidenceTx(ctx, tx)
+	return nil
 }

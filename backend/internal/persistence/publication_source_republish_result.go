@@ -88,13 +88,15 @@ func validateSourceRepublishResultTx(
 	if err := validateSourceRepublishTagsAndAssets(actualMetadata.Tags, assets, input, attempt.ResumeMode, receipt); err != nil {
 		return nil, nil, err
 	}
-	lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
-		republish.LyricsAuthority.ExpectedMetadataRevision, republish.LyricsAuthority.Desired)
-	if err != nil {
-		return nil, nil, fmt.Errorf("validate source-republish lyrics authority: %w", err)
-	}
-	if !lyricsCurrent {
-		return nil, nil, fmt.Errorf("source-republish lyrics authority changed: %w", ErrPublicationAdmissionConflict)
+	if !isCurrentSourceRepublishRecovery(attempt) {
+		lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
+			republish.LyricsAuthority.ExpectedMetadataRevision, republish.LyricsAuthority.Desired)
+		if err != nil {
+			return nil, nil, fmt.Errorf("validate source-republish lyrics authority: %w", err)
+		}
+		if !lyricsCurrent {
+			return nil, nil, fmt.Errorf("source-republish lyrics authority changed: %w", ErrPublicationAdmissionConflict)
+		}
 	}
 	coverProjection, err := sourceRepublishCoverProjectionTx(ctx, tx, attempt, republish.Cover, assets.Cover, receipt.CoverOutcome)
 	if err != nil {
@@ -289,12 +291,14 @@ func sourceRepublishCoverProjectionTx(
 	actual PublicationCoverOutcome,
 	outcome PublicationSourceRepublishCoverOutcome,
 ) (*PublicationCoverEmbeddingProjection, error) {
-	coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, frozen, true)
-	if err != nil {
-		return nil, fmt.Errorf("validate source-republish cover authority: %w", err)
-	}
-	if !coverCurrent {
-		return nil, fmt.Errorf("source-republish cover authority changed or is pending: %w", ErrPublicationAdmissionConflict)
+	if !isCurrentSourceRepublishRecovery(attempt) {
+		coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, frozen, true)
+		if err != nil {
+			return nil, fmt.Errorf("validate source-republish cover authority: %w", err)
+		}
+		if !coverCurrent {
+			return nil, fmt.Errorf("source-republish cover authority changed or is pending: %w", ErrPublicationAdmissionConflict)
+		}
 	}
 	if frozen.Derivation == "absent" {
 		if actual.State != PublicationAssetAbsent || outcome != PublicationSourceRepublishCoverNotRequested {
@@ -389,6 +393,15 @@ func recordSourceRepublishManualLyricsTx(
 ) error {
 	if input.LyricsAuthority.Desired == nil || input.LyricsAuthority.Desired.Authority != librarymetadata.AuthorityManual {
 		return nil
+	}
+	if isCurrentSourceRepublishRecovery(attempt) {
+		current, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
+			input.LyricsAuthority.ExpectedMetadataRevision, input.LyricsAuthority.Desired)
+		if err != nil || !current {
+			// A receipt for already installed bytes cannot clear newer desired
+			// lyrics or claim that those lyrics were applied.
+			return err
+		}
 	}
 	manual := PublicationManualLyricsInput{
 		ExpectedMetadataRevision:   input.LyricsAuthority.ExpectedMetadataRevision,

@@ -110,6 +110,62 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 	if err := db.NewRaw(`SELECT args->>'mbid' FROM river_job WHERE kind=? AND state='available'`, (MusicBrainzCatalogEntityArgs{}).Kind()).Scan(ctx, &keys); err != nil || fmt.Sprint(keys) != "[20000000-0000-4000-8000-000000000003]" {
 		t.Fatalf("final page keys=%v err=%v", keys, err)
 	}
+	var lostJobID int64
+	if err := db.NewRaw(`DELETE FROM river_job WHERE kind=? AND state='available' RETURNING id`,
+		(MusicBrainzCatalogEntityArgs{}).Kind()).Scan(ctx, &lostJobID); err != nil {
+		t.Fatal(err)
+	}
+	n, err = repo.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 2)
+	if err != nil || n != 1 {
+		t.Fatalf("recover deleted delivery from the settled cursor: inserted=%d err=%v", n, err)
+	}
+	if err := db.NewRaw(`SELECT args->>'mbid' FROM river_job WHERE kind=? AND state='available' AND id<>?`,
+		(MusicBrainzCatalogEntityArgs{}).Kind(), lostJobID).Scan(ctx, &keys); err != nil || fmt.Sprint(keys) != "[20000000-0000-4000-8000-000000000003]" {
+		t.Fatalf("recovered keys=%v err=%v", keys, err)
+	}
+
+	// A newer predecessor request must redeliver the entity after discard
+	// without sacrificing the failed delivery's history.
+	prior := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: "config", EntityKind: "recording", MBID: "20000000-0000-4000-8000-000000000004"}
+	opts := prior.InsertOpts()
+	old, err := client.Insert(ctx, prior, &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=max_attempts,attempted_at=now() WHERE id=?`, old.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET fields=?::jsonb,content_revision=2
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		fmt.Sprintf(`{"normalized_tracks":[{"recording_provider_key":"%s"}]}`, prior.MBID), source.ID, release); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment SET content_revision=2,next_offset=0,settled_at=NULL
+		WHERE provider_source_id=? AND predecessor_kind='release' AND predecessor_mbid=?`, source.ID, release); err != nil {
+		t.Fatal(err)
+	}
+	n, err = repo.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 3)
+	if err != nil || n != 0 {
+		t.Fatalf("new request during last attempt: inserted=%d err=%v", n, err)
+	}
+	if err := db.NewRaw(`SELECT next_offset, settled_at IS NOT NULL FROM provider_musicbrainz_enrichment
+		WHERE provider_source_id=? AND predecessor_kind='release' AND predecessor_mbid=?`, source.ID, release).
+		Scan(ctx, &offset, &settled); err != nil || offset != 0 || settled {
+		t.Fatalf("request during final attempt lost: offset=%d settled=%v err=%v", offset, settled, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, old.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	n, err = repo.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 2)
+	if err != nil || n != 1 {
+		t.Fatalf("new request after discard: inserted=%d err=%v", n, err)
+	}
+	var oldDiscarded, newAvailable bool
+	if err := db.NewRaw(`SELECT bool_or(id=? AND state='discarded'), bool_or(id<>? AND state='available')
+		FROM river_job WHERE kind=? AND args->>'mbid'=?`, old.Job.ID, old.Job.ID, prior.Kind(), prior.MBID).
+		Scan(ctx, &oldDiscarded, &newAvailable); err != nil || !oldDiscarded || !newAvailable {
+		t.Fatalf("old delivery retained=%v, replacement available=%v: %v", oldDiscarded, newAvailable, err)
+	}
 }
 
 func TestProviderCatalogEnrichmentReconcilesBoundedAcceptedData(t *testing.T) {

@@ -1,0 +1,40 @@
+//go:build integration
+
+package persistence
+
+import (
+	"context"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
+)
+
+func pendingPublicationFixture(t *testing.T) (*SetupManagerRepository, context.Context, uuid.UUID, uuid.UUID) {
+	t.Helper()
+	ctx := context.Background()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	initializeRiver(t, ctx, db)
+	position, release, track := uuid.New(), uuid.New(), uuid.New()
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO local_release(id,title) VALUES (?,'reconciliation')`, release); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'track')`, track); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0)`, position, release, track); err != nil {
+			return err
+		}
+		return seedRecordingCreditBaselineTx(ctx, tx, position, track, "track", "Reconciliation artist")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var epoch uuid.UUID
+	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return NewSetupManagerRepository(db), ctx, epoch, position
+}

@@ -79,6 +79,21 @@ func TestNewLibraryReleaseAdmitsArtistPhotoAtomicallyPostgreSQL(t *testing.T) {
 	if len(jobs) != 1 || jobs[0].ArtistID != artistID.String() || jobs[0].MBID != artistMBID.String() || jobs[0].Queue != LibraryArtistPhotoQueue {
 		t.Fatalf("photo jobs = %+v; want one exact job, no duplicates or local-only artist", jobs)
 	}
+	var missing, replacement int64
+	if err := db.NewRaw(`DELETE FROM river_job WHERE kind=? RETURNING id`, kind).Scan(ctx, &missing); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.RecoverLibraryArtworkDeliveries(ctx, missing, failAfterArtistPhotoInsert{RiverInserter: client, err: injected}); !errors.Is(err, injected) {
+		t.Fatalf("artwork redelivery did not roll back: %v", err)
+	}
+	if err := repo.RecoverLibraryArtworkDeliveries(ctx, missing, client); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT j.id FROM river_job j JOIN library_artwork_delivery d ON d.river_job_id=j.id
+		WHERE j.kind=? AND j.args->>'artist_id'=? AND j.args->>'artist_mbid'=?`, kind, artistID.String(), artistMBID.String()).
+		Scan(ctx, &replacement); err != nil || replacement == missing {
+		t.Fatalf("photo replacement id=%d after lost %d: %v", replacement, missing, err)
+	}
 }
 
 type failAfterArtistPhotoInsert struct {

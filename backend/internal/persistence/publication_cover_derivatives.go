@@ -155,11 +155,14 @@ func savePublicationCoverDerivativeReadyVersion(ctx context.Context, database bu
 		return errors.New("save publication cover derivative: PNG bytes are required")
 	}
 	digest := sha256.Sum256(png)
-	result, err := database.NewRaw(`INSERT INTO publication_cover_derivative
+	result, err := database.NewRaw(`WITH guard AS MATERIALIZED (
+		SELECT pg_advisory_xact_lock(hashtextextended(?, 0))
+	)
+		INSERT INTO publication_cover_derivative
 		(original_sha256, transform_version, state, png_bytes, png_sha256, png_size)
-		VALUES (?, ?, 'ready', ?, ?, ?)
+		SELECT ?, ?, 'ready', ?, ?, ? FROM guard
 		ON CONFLICT (original_sha256, transform_version) DO NOTHING`,
-		originalSHA256, version, png, digest[:], int64(len(png))).Exec(ctx)
+		publicationCoverDerivativeWriteKey(originalSHA256, version), originalSHA256, version, png, digest[:], int64(len(png))).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("save publication cover derivative: insert ready result: %w", err)
 	}
@@ -184,11 +187,14 @@ func savePublicationCoverDerivativeUnusableVersion(ctx context.Context, database
 	if err := validatePublicationCoverDerivativeKey(database, originalSHA256, version); err != nil {
 		return fmt.Errorf("save publication cover derivative: %w", err)
 	}
-	result, err := database.NewRaw(`INSERT INTO publication_cover_derivative
+	result, err := database.NewRaw(`WITH guard AS MATERIALIZED (
+		SELECT pg_advisory_xact_lock(hashtextextended(?, 0))
+	)
+		INSERT INTO publication_cover_derivative
 		(original_sha256, transform_version, state)
-		VALUES (?, ?, 'unusable')
+		SELECT ?, ?, 'unusable' FROM guard
 		ON CONFLICT (original_sha256, transform_version) DO NOTHING`,
-		originalSHA256, version).Exec(ctx)
+		publicationCoverDerivativeWriteKey(originalSHA256, version), originalSHA256, version).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("save publication cover derivative: insert unusable result: %w", err)
 	}
@@ -207,6 +213,13 @@ func savePublicationCoverDerivativeUnusableVersion(ctx context.Context, database
 		return fmt.Errorf("save publication cover derivative: %w", ErrPublicationCoverDerivativeConflict)
 	}
 	return nil
+}
+
+// This guards committed evidence, not the separate lease used to coalesce
+// native transforms. A consumer can also protect the absence of the row
+// without waiting for unrelated writes or blocking until a transform finishes.
+func publicationCoverDerivativeWriteKey(originalSHA256 []byte, version int) string {
+	return fmt.Sprintf("publication-cover-evidence:%d:%s", version, hex.EncodeToString(originalSHA256))
 }
 
 // WithPublicationCoverDerivativeLock holds a per-digest PostgreSQL session

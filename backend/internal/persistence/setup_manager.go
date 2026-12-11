@@ -3,9 +3,7 @@ package persistence
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -194,22 +192,12 @@ func (repository *SetupManagerRepository) CreateOperationAndEnqueue(ctx context.
 	})
 }
 
-// AcoustIDLookupCapture is the immutable source provenance selected while the
-// admission transaction holds the canonical source-mutation fence.
+// AcoustIDLookupCapture validates the selected provenance at admission. Workers
+// read the selected provenance again when they execute the work command.
 type AcoustIDLookupCapture struct {
-	WorkID                  uuid.UUID
-	FingerprintRowID        uuid.UUID
-	WinningResultID         uuid.UUID
-	WinnerFingerprint       string
-	AlgorithmNamespace      string
-	AlgorithmID             int
-	FPCalcVersion           string
-	ParserContractVersion   int
-	SavedReportedDuration   float64
-	SHA256                  string
-	ImmutableMemberIdentity string
-	ProviderSourceID        uuid.UUID
-	ConfigurationIdentity   string
+	AcoustIDLookupRequestIdentity
+	ProviderSourceID      uuid.UUID
+	ConfigurationIdentity string
 }
 
 // CreateAcoustIDLookupOperationAndEnqueue reads the selected successful
@@ -231,40 +219,12 @@ func (repository *SetupManagerRepository) CreateAcoustIDLookupOperationAndEnqueu
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("admit AcoustID lookup: lock output admission gate: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: lock source mutation gate: %w", err)
-		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "acoustid-config"); err != nil {
 			return fmt.Errorf("admit AcoustID lookup: lock credential configuration: %w", err)
 		}
-		var rootID, locationID uuid.UUID
-		if err := tx.NewRaw(`SELECT source_root_id,location_id FROM source_analysis_work WHERE id=?`, workID).Scan(ctx, &rootID, &locationID); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: select current work: %w", err)
-		}
-		root, location, work := new(SourceRoot), new(SourceLocation), new(SourceAnalysisWork)
-		if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, rootID).Scan(ctx, root); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: lock source root: %w", err)
-		}
-		if err := tx.NewRaw(`SELECT * FROM source_location WHERE id=? AND source_root_id=? FOR UPDATE`, locationID, rootID).Scan(ctx, location); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: lock source location: %w", err)
-		}
-		if err := tx.NewRaw(`SELECT * FROM source_analysis_work WHERE id=? FOR UPDATE`, workID).Scan(ctx, work); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: lock source work: %w", err)
-		}
-		step := new(SourceAnalysisStep)
-		if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='fingerprint' FOR UPDATE`, workID).Scan(ctx, step); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: select successful fingerprint step: %w", err)
-		}
-		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != root.ConfiguredPath ||
-			work.CurrentLocationID == nil || *work.CurrentLocationID != location.ID || work.LocationID != location.ID || work.SourceRootID != root.ID ||
-			work.ConfiguredPath != root.ConfiguredPath || work.InventoryPath != *root.InventoryPath ||
-			location.RelativePath != work.RelativePath || location.SizeBytes != work.SizeBytes || !sourceAnalysisMtime(location.Mtime).Equal(sourceAnalysisMtime(work.Mtime)) ||
-			step.State != "succeeded" || step.SuccessFingerprintResultID == nil {
-			return fmt.Errorf("admit AcoustID lookup: %w", ErrSourceAnalysisStale)
-		}
-		fingerprint := new(SourceFingerprintResult)
-		if err := tx.NewRaw(`SELECT * FROM media_fingerprint_result WHERE id=?`, *step.SuccessFingerprintResultID).Scan(ctx, fingerprint); err != nil {
-			return fmt.Errorf("admit AcoustID lookup: read selected fingerprint result: %w", err)
+		identity, err := readAcoustIDLookupIdentity(ctx, tx, workID)
+		if err != nil {
+			return fmt.Errorf("admit AcoustID lookup: %w", err)
 		}
 		var key, revision string
 		var rows []AppSetting
@@ -288,25 +248,7 @@ func (repository *SetupManagerRepository) CreateAcoustIDLookupOperationAndEnqueu
 			return fmt.Errorf("admit AcoustID lookup: resolve official provider source: %w", err)
 		}
 		capture := AcoustIDLookupCapture{
-			WorkID: work.ID, FingerprintRowID: fingerprint.ID, WinningResultID: fingerprint.WinningResultID,
-			WinnerFingerprint: fingerprint.Fingerprint, AlgorithmNamespace: fingerprint.AlgorithmNamespace,
-			AlgorithmID: int(fingerprint.AlgorithmID), FPCalcVersion: fingerprint.FPCalcVersion,
-			ParserContractVersion: fingerprint.ParserContractVersion, SavedReportedDuration: fingerprint.ReportedDuration,
-			ImmutableMemberIdentity: work.ID.String(), ProviderSourceID: source.ID, ConfigurationIdentity: revision,
-		}
-		if len(fingerprint.SourceSHA256) != 0 {
-			capture.SHA256 = hex.EncodeToString(fingerprint.SourceSHA256)
-		} else {
-			var digest []byte
-			err := tx.NewRaw(`SELECT variant.source_sha256 FROM source_analysis_step AS selected
-				JOIN media_variant AS variant ON variant.id=selected.success_sha_variant_id
-				WHERE selected.work_id=? AND selected.step='sha256' AND selected.state='succeeded'`, workID).Scan(ctx, &digest)
-			if err != nil && err != sql.ErrNoRows {
-				return fmt.Errorf("admit AcoustID lookup: read selected SHA-256: %w", err)
-			}
-			if err == nil && len(digest) != 0 {
-				capture.SHA256 = hex.EncodeToString(digest)
-			}
+			AcoustIDLookupRequestIdentity: identity, ProviderSourceID: source.ID, ConfigurationIdentity: revision,
 		}
 		operation, err := build(capture)
 		if err != nil {
@@ -316,53 +258,19 @@ func (repository *SetupManagerRepository) CreateAcoustIDLookupOperationAndEnqueu
 			return fmt.Errorf("admit AcoustID lookup: built operation does not match captured provider configuration")
 		}
 		var intent struct {
-			SchemaVersion           int       `json:"schema_version"`
-			WorkID                  uuid.UUID `json:"work_id"`
-			FingerprintRowID        uuid.UUID `json:"fingerprint_row_id"`
-			WinningResultID         uuid.UUID `json:"winning_result_id"`
-			WinnerFingerprint       string    `json:"winner_fingerprint"`
-			AlgorithmNamespace      string    `json:"algorithm_namespace"`
-			AlgorithmID             int       `json:"algorithm_id"`
-			FPCalcVersion           string    `json:"fpcalc_version"`
-			ParserContractVersion   int       `json:"parser_contract_version"`
-			SavedReportedDuration   float64   `json:"saved_reported_duration"`
-			SHA256                  string    `json:"sha256,omitempty"`
-			ImmutableMemberIdentity string    `json:"immutable_member_identity,omitempty"`
-			LookupDuration          int       `json:"lookup_duration"`
+			SchemaVersion int       `json:"schema_version"`
+			WorkID        uuid.UUID `json:"work_id"`
 		}
 		if err := json.Unmarshal(operation.InputSnapshot, &intent); err != nil {
 			return fmt.Errorf("admit AcoustID lookup: invalid encoded intent: %w", err)
 		}
-		duration := 0
-		if capture.SavedReportedDuration > 0 && capture.SavedReportedDuration < float64(int(^uint(0)>>1)) {
-			duration = int(capture.SavedReportedDuration)
+		if intent.SchemaVersion != 1 || intent.WorkID != capture.WorkID {
+			return fmt.Errorf("admit AcoustID lookup: encoded intent differs from selected work")
 		}
-		if intent.SchemaVersion != 1 || intent.WorkID != capture.WorkID || intent.FingerprintRowID != capture.FingerprintRowID ||
-			intent.WinningResultID != capture.WinningResultID || intent.WinnerFingerprint != capture.WinnerFingerprint ||
-			intent.AlgorithmNamespace != capture.AlgorithmNamespace || intent.AlgorithmID != capture.AlgorithmID ||
-			intent.FPCalcVersion != capture.FPCalcVersion || intent.ParserContractVersion != capture.ParserContractVersion ||
-			intent.SavedReportedDuration != capture.SavedReportedDuration || intent.SHA256 != capture.SHA256 ||
-			intent.ImmutableMemberIdentity != capture.ImmutableMemberIdentity || intent.LookupDuration != duration || duration == 0 {
-			return fmt.Errorf("admit AcoustID lookup: encoded intent differs from selected source provenance")
-		}
-		canonical, err := json.Marshal(struct {
-			WorkID                  uuid.UUID `json:"work_id"`
-			FingerprintRowID        uuid.UUID `json:"fingerprint_row_id"`
-			WinningResultID         uuid.UUID `json:"winning_result_id"`
-			WinnerFingerprint       string    `json:"winner_fingerprint"`
-			AlgorithmNamespace      string    `json:"algorithm_namespace"`
-			AlgorithmID             int       `json:"algorithm_id"`
-			FPCalcVersion           string    `json:"fpcalc_version"`
-			ParserContractVersion   int       `json:"parser_contract_version"`
-			SavedReportedDuration   float64   `json:"saved_reported_duration"`
-			SHA256                  string    `json:"sha256,omitempty"`
-			ImmutableMemberIdentity string    `json:"immutable_member_identity,omitempty"`
-		}{capture.WorkID, capture.FingerprintRowID, capture.WinningResultID, capture.WinnerFingerprint, capture.AlgorithmNamespace, capture.AlgorithmID, capture.FPCalcVersion, capture.ParserContractVersion, capture.SavedReportedDuration, capture.SHA256, capture.ImmutableMemberIdentity})
+		cacheKey, err := AcoustIDRequestCacheKey(capture.AcoustIDLookupRequestIdentity)
 		if err != nil {
 			return fmt.Errorf("admit AcoustID lookup: encode captured cache identity: %w", err)
 		}
-		digest := sha256.Sum256(canonical)
-		cacheKey := "acoustid-lookup-v1:" + hex.EncodeToString(digest[:])
 		if operation.ProviderCacheKey == nil || *operation.ProviderCacheKey != cacheKey {
 			return fmt.Errorf("admit AcoustID lookup: cache identity differs from selected source provenance")
 		}
@@ -1574,10 +1482,6 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		}
 		var jobID int64
 		if locked.Kind == "install" || locked.Kind == "move_tools_root" || locked.Kind == "activate" || locked.Kind == "delete" {
-			retrier, ok := client.(RiverRetrier)
-			if !ok {
-				return fmt.Errorf("retry operation: transactional River retry is unavailable")
-			}
 			if locked.RiverJobID == nil || locked.Attempt < 1 || args == nil || args.Kind() != "operation_v1" {
 				return fmt.Errorf("retry operation: original River delivery is unavailable")
 			}
@@ -1596,22 +1500,37 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 			}
 			var state, kind, queue string
 			var argsMatch bool
-			if err := tx.NewRaw(`SELECT state, kind, queue, args = ?::jsonb FROM river_job WHERE id = ? FOR UPDATE`,
-				string(expectedArgs), *locked.RiverJobID).Scan(ctx, &state, &kind, &queue, &argsMatch); err != nil {
+			err = tx.NewRaw(`SELECT state, kind, queue, args = ?::jsonb FROM river_job WHERE id = ? FOR UPDATE`,
+				string(expectedArgs), *locked.RiverJobID).Scan(ctx, &state, &kind, &queue, &argsMatch)
+			if errors.Is(err, sql.ErrNoRows) && (locked.Kind == "install" || locked.Kind == "move_tools_root") {
+				inserted, err := client.InsertTx(ctx, tx.Tx, args, retryOptions)
+				if err != nil {
+					return fmt.Errorf("retry operation: replace missing River job: %w", err)
+				}
+				if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
+					return errors.New("retry operation: replacement River job identity is unavailable")
+				}
+				jobID = inserted.Job.ID
+			} else if err != nil {
 				return fmt.Errorf("retry operation: lock original River job: %w", err)
+			} else {
+				if kind != "operation_v1" || queue != "tools" || !argsMatch ||
+					(state != "completed" && state != "discarded" && state != "cancelled") {
+					return fmt.Errorf("retry operation: original River delivery is not terminal or does not match")
+				}
+				retrier, ok := client.(RiverRetrier)
+				if !ok {
+					return fmt.Errorf("retry operation: transactional River retry is unavailable")
+				}
+				job, err := retrier.JobRetryTx(ctx, tx.Tx, *locked.RiverJobID)
+				if err != nil {
+					return fmt.Errorf("retry operation: rearm River job: %w", err)
+				}
+				if job == nil || job.ID != *locked.RiverJobID || string(job.State) != "available" {
+					return fmt.Errorf("retry operation: River job was not rearmed")
+				}
+				jobID = job.ID
 			}
-			if kind != "operation_v1" || queue != "tools" || !argsMatch ||
-				(state != "completed" && state != "discarded" && state != "cancelled") {
-				return fmt.Errorf("retry operation: original River delivery is not terminal or does not match")
-			}
-			job, err := retrier.JobRetryTx(ctx, tx.Tx, *locked.RiverJobID)
-			if err != nil {
-				return fmt.Errorf("retry operation: rearm River job: %w", err)
-			}
-			if job == nil || job.ID != *locked.RiverJobID || string(job.State) != "available" {
-				return fmt.Errorf("retry operation: River job was not rearmed")
-			}
-			jobID = job.ID
 		} else {
 			result, err := client.InsertTx(ctx, tx.Tx, args, retryOptions)
 			if err != nil {
@@ -1716,24 +1635,29 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 		if recoveryJobID != 0 && (current.RiverJobID == nil || *current.RiverJobID != recoveryJobID) {
 			return nil
 		}
-		var jobState string
-		if current.RiverJobID != nil {
-			err = tx.NewRaw(`SELECT state FROM river_job WHERE id=? AND kind=? AND queue=?
-				AND args=jsonb_build_object('operation_id', ?::text) FOR UPDATE`,
-				*current.RiverJobID, MatchingApplyOperationKind, MatchingLocalQueue, id.String()).Scan(ctx, &jobState)
-		} else {
-			err = sql.ErrNoRows
-		}
-		if errors.Is(err, sql.ErrNoRows) {
+		if current.RiverJobID == nil {
 			if recoverActive {
 				return nil
 			}
 			return fmt.Errorf("requeue matching apply: current River delivery is missing or invalid")
 		}
-		if err != nil {
+		var jobState string
+		var ownsDelivery bool
+		err = tx.NewRaw(`SELECT state, kind=? AND queue=? AND args=jsonb_build_object('operation_id', ?::text)
+			FROM river_job WHERE id=? FOR UPDATE`,
+			MatchingApplyOperationKind, MatchingLocalQueue, id.String(), *current.RiverJobID).Scan(ctx, &jobState, &ownsDelivery)
+		missing := errors.Is(err, sql.ErrNoRows)
+		if err != nil && !missing {
 			return fmt.Errorf("requeue matching apply: lock current River delivery: %w", err)
 		}
-		if jobState != "completed" && jobState != "cancelled" && jobState != "discarded" {
+		replaceMissing := missing && recoverActive && current.Stage == matchingApplyDeferredByToolInstall && *current.RiverJobID > 0
+		if !ownsDelivery && !replaceMissing {
+			if recoverActive {
+				return nil
+			}
+			return fmt.Errorf("requeue matching apply: current River delivery is missing or invalid")
+		}
+		if !replaceMissing && jobState != "completed" && jobState != "cancelled" && jobState != "discarded" {
 			if recoverActive {
 				return nil // River owns live deliveries and rescues interrupted workers.
 			}
@@ -1768,13 +1692,27 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 				return err
 			}
 		}
-		retrier, ok := client.(RiverRetrier)
-		if !ok {
-			return fmt.Errorf("requeue matching apply: River retry client is required")
+		var delivery *rivertype.JobRow
+		if replaceMissing {
+			// The durable deferral already owns this exact apply. Replace only
+			// its vanished delivery; the operation ID, intent and attempt stay fixed.
+			var inserted *rivertype.JobInsertResult
+			inserted, err = client.InsertTx(ctx, tx.Tx, MatchingApplyOperationArgs{OperationID: id}, nil)
+			if inserted != nil {
+				delivery = inserted.Job
+			}
+		} else {
+			retrier, ok := client.(RiverRetrier)
+			if !ok {
+				return fmt.Errorf("requeue matching apply: River retry client is required")
+			}
+			delivery, err = retrier.JobRetryTx(ctx, tx.Tx, *current.RiverJobID)
 		}
-		retried, err := retrier.JobRetryTx(ctx, tx.Tx, *current.RiverJobID)
 		if err != nil {
 			if recoverActive && errors.Is(err, ErrToolInstallationActive) {
+				if current.Stage == matchingApplyDeferredByToolInstall {
+					return nil
+				}
 				// Leave an exact, durable retry signal and continue recovering
 				// the other operations before River starts the installation.
 				if _, err := tx.NewUpdate().Model(current).Set("stage = ?", matchingApplyDeferredByToolInstall).
@@ -1783,11 +1721,17 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 				}
 				return nil
 			}
-			return fmt.Errorf("requeue matching apply: retry River job: %w", err)
+			return fmt.Errorf("requeue matching apply: rearm River delivery: %w", err)
 		}
-		if retried == nil || retried.ID != *current.RiverJobID || retried.State != "available" {
-			return fmt.Errorf("requeue matching apply: River did not rearm the current delivery")
+		if delivery == nil || delivery.ID < 1 || delivery.State != "available" {
+			return fmt.Errorf("requeue matching apply: River returned an invalid rearmed delivery")
 		}
+		// Replacement must have a new identity; an ordinary retry must keep it.
+		sameDelivery := delivery.ID == *current.RiverJobID
+		if sameDelivery == replaceMissing {
+			return fmt.Errorf("requeue matching apply: River returned an unexpected delivery identity")
+		}
+		current.RiverJobID = &delivery.ID
 		now := time.Now().UTC()
 		current.State, current.Stage = "queued", "retry:queued"
 		current.SafeError, current.StartedAt, current.FinishedAt = nil, nil, nil
@@ -1797,7 +1741,8 @@ func (repository *SetupManagerRepository) requeueMatchingApplyOperation(ctx cont
 			current.Attempt++
 		}
 		current.UpdatedAt = now
-		if _, err := tx.NewUpdate().Model(current).Column("state", "stage", "safe_error", "started_at", "finished_at", "provider_delivery_claimed_at", "provider_execution_epoch", "attempt", "updated_at").WherePK().Exec(ctx); err != nil {
+		if _, err := tx.NewUpdate().Model(current).Column("state", "stage", "river_job_id", "safe_error", "started_at",
+			"finished_at", "provider_delivery_claimed_at", "provider_execution_epoch", "attempt", "updated_at").WherePK().Exec(ctx); err != nil {
 			return fmt.Errorf("requeue matching apply: update operation: %w", err)
 		}
 		operation = current
@@ -1856,7 +1801,6 @@ func (repository *SetupManagerRepository) DismissOperation(ctx context.Context, 
 		Where("NOT EXISTS (SELECT 1 FROM source_analysis_artifact_cleanup_item WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM publication_source_hold WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM manual_matching_receipt WHERE retired_by_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_reconciliation_event WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM publication_source_cleanup_request WHERE originating_operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id = operation.id)").
 		Where("kind <> 'delete_library_v1' OR (state = 'succeeded' AND jsonb_array_length(input_snapshot->'residual_publication_ids') = 0)").
@@ -1893,7 +1837,6 @@ func (repository *SetupManagerRepository) DeleteSucceededBefore(ctx context.Cont
 		Where("NOT EXISTS (SELECT 1 FROM source_analysis_work_execution WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM source_analysis_artifact_cleanup_item WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM publication_source_hold WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_reconciliation_event WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM publication_source_cleanup_request WHERE originating_operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM matching_run WHERE operation_id = operation.id)").
 		Where("NOT EXISTS (SELECT 1 FROM matching_apply_request WHERE apply_operation_id = operation.id OR parent_run_id IN (SELECT id FROM matching_run WHERE operation_id = operation.id))").

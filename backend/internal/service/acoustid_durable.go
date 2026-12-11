@@ -1,37 +1,35 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"strings"
+	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
-// acoustIDLookupInput is copied from saved selected provenance during admission.
-// Workers use this immutable copy and never reread a canonical row.
-type acoustIDLookupInput struct {
-	WorkID                  uuid.UUID `json:"work_id"`
-	FingerprintRowID        uuid.UUID `json:"fingerprint_row_id"`
-	WinningResultID         uuid.UUID `json:"winning_result_id"`
-	WinnerFingerprint       string    `json:"winner_fingerprint"`
-	AlgorithmNamespace      string    `json:"algorithm_namespace"`
-	AlgorithmID             int       `json:"algorithm_id"`
-	FPCalcVersion           string    `json:"fpcalc_version"`
-	ParserContractVersion   int       `json:"parser_contract_version"`
-	SavedReportedDuration   float64   `json:"saved_reported_duration"`
-	SHA256                  string    `json:"sha256,omitempty"`
-	ImmutableMemberIdentity string    `json:"immutable_member_identity,omitempty"`
+type acoustIDLookupIntent struct {
+	SchemaVersion int       `json:"schema_version"`
+	WorkID        uuid.UUID `json:"work_id"`
 }
 
-type acoustIDLookupIntent struct {
-	SchemaVersion int `json:"schema_version"`
-	acoustIDLookupInput
-	LookupDuration int `json:"lookup_duration"`
+func decodeAcoustIDLookupIntent(raw []byte) (acoustIDLookupIntent, error) {
+	var intent acoustIDLookupIntent
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&intent); err != nil || intent.SchemaVersion != 1 || intent.WorkID == uuid.Nil ||
+		decoder.Decode(new(any)) != io.EOF {
+		return acoustIDLookupIntent{}, errors.New("invalid AcoustID lookup command")
+	}
+	return intent, nil
 }
 
 type acoustIDCachedResponse struct {
@@ -67,28 +65,15 @@ func (service *ProviderFetchService) StartAcoustIDLookup(ctx context.Context, wo
 	operationID := uuid.New()
 	args := ProviderFetchOperationArgs{OperationID: operationID}
 	if err := service.operations.CreateAcoustIDLookupOperationAndEnqueue(ctx, workID, explicitRefresh, service.river, args, acoustIDFetchInsertOpts(), func(capture persistence.AcoustIDLookupCapture) (*persistence.Operation, error) {
-		input := acoustIDLookupInput{
-			WorkID: capture.WorkID, FingerprintRowID: capture.FingerprintRowID, WinningResultID: capture.WinningResultID,
-			WinnerFingerprint: capture.WinnerFingerprint, AlgorithmNamespace: capture.AlgorithmNamespace,
-			AlgorithmID: capture.AlgorithmID, FPCalcVersion: capture.FPCalcVersion, ParserContractVersion: capture.ParserContractVersion,
-			SavedReportedDuration: capture.SavedReportedDuration, SHA256: capture.SHA256, ImmutableMemberIdentity: capture.ImmutableMemberIdentity,
-		}
-		lookupDuration, valid := acoustid.LookupDuration(input.SavedReportedDuration)
-		if !valid {
+		if _, valid := acoustid.LookupDuration(capture.SavedReportedDuration); !valid {
 			return nil, fmt.Errorf("AcoustID lookup input is invalid")
 		}
-		intent := acoustIDLookupIntent{SchemaVersion: 1, acoustIDLookupInput: input, LookupDuration: lookupDuration}
+		intent := acoustIDLookupIntent{SchemaVersion: 1, WorkID: capture.WorkID}
 		snapshot, err := json.Marshal(intent)
 		if err != nil {
 			return nil, fmt.Errorf("encode AcoustID lookup intent: %w", err)
 		}
-		cacheIdentity := persistence.AcoustIDLookupRequestIdentity{
-			WorkID: input.WorkID, FingerprintRowID: input.FingerprintRowID, WinningResultID: input.WinningResultID,
-			WinnerFingerprint: input.WinnerFingerprint, AlgorithmNamespace: input.AlgorithmNamespace, AlgorithmID: input.AlgorithmID,
-			FPCalcVersion: input.FPCalcVersion, ParserContractVersion: input.ParserContractVersion,
-			SavedReportedDuration: input.SavedReportedDuration, SHA256: input.SHA256, ImmutableMemberIdentity: input.ImmutableMemberIdentity,
-		}
-		cacheKey, err := persistence.AcoustIDRequestCacheKey(cacheIdentity)
+		cacheKey, err := persistence.AcoustIDRequestCacheKey(capture.AcoustIDLookupRequestIdentity)
 		if err != nil {
 			return nil, fmt.Errorf("encode AcoustID cache identity: %w", err)
 		}
@@ -106,55 +91,76 @@ func (service *ProviderFetchService) StartAcoustIDLookup(ctx context.Context, wo
 }
 
 func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch, jobID int64) error {
-	fail := func() error {
-		return operations.FailForProviderDelivery(ctx, operation, epoch, "provider_fetch_failed", "AcoustID lookup could not be completed; cached data was retained.")
+	started := time.Now()
+	fail := func(code, safe string, status int) error {
+		attrs := []any{"operation_id", operation.ID, "job_id", jobID, "execution_epoch", epoch,
+			"reason", code, "elapsed_ms", time.Since(started).Milliseconds()}
+		if delivery, ok := provideractivity.DeliveryFromContext(ctx); ok {
+			attrs = append(attrs, "attempt", delivery.Attempt)
+			if stage, ok := provideractivity.CurrentStage(delivery); ok {
+				attrs = append(attrs, "stage", stage)
+			}
+		}
+		if status != 0 {
+			attrs = append(attrs, "http_status", status)
+		}
+		slog.WarnContext(ctx, "AcoustID lookup failed", attrs...)
+		return operations.FailForProviderDelivery(ctx, operation, epoch, "provider_fetch_failed", safe+" Cached data was retained.")
 	}
 	if operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil || operation.ProviderCacheKey == nil {
-		return fail()
+		return fail("invalid_command", "The AcoustID command does not have a provider identity.", 0)
 	}
-	var intent acoustIDLookupIntent
-	decoder := json.NewDecoder(strings.NewReader(string(operation.InputSnapshot)))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&intent); err != nil || intent.SchemaVersion != 1 {
-		return fail()
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return fail()
+	intent, err := decodeAcoustIDLookupIntent(operation.InputSnapshot)
+	if err != nil {
+		return fail("invalid_command", "The AcoustID command has an invalid source identity.", 0)
 	}
 	if err := operations.RunningForProviderDelivery(ctx, operation, epoch, "fetching_acoustid"); err != nil {
 		return err
 	}
-	cached, err := service.cache.GetCurrentAcoustIDResponse(ctx, *operation.ProviderSourceID, *operation.ProviderCacheKey)
-	if err != nil {
-		return fail()
+	fence := persistence.ProviderDeliveryFence{OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch}
+	input, err := service.cache.ReadCurrentAcoustIDLookup(ctx, intent.WorkID, *operation.ProviderSourceID, fence)
+	if errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		return fail("source_changed", "The source or its usable fingerprint is no longer current.", 0)
 	}
-	if cached != nil && len(cached.Payload) > 0 && !operation.ProviderExplicitRefresh {
+	if err != nil {
+		return fail("read_failed", "The current AcoustID inputs could not be read.", 0)
+	}
+	if input.Cached && !operation.ProviderExplicitRefresh {
 		return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_cache_reused")
 	}
 	_, present, currentRevision, err := service.registry.ReadAcoustIDCredential(ctx)
-	if err != nil || !present || currentRevision != *operation.ProviderConfigurationIdentity {
-		return fail()
-	}
-	duration, validDuration := acoustid.LookupDuration(intent.SavedReportedDuration)
-	if !validDuration || duration != intent.LookupDuration {
-		return fail()
-	}
-	ticket, err := service.cache.BeginAcoustIDRefresh(ctx, *operation.ProviderSourceID, *operation.ProviderCacheKey, *operation.ProviderConfigurationIdentity)
 	if err != nil {
-		return fail()
+		return fail("read_failed", "The AcoustID configuration could not be read.", 0)
 	}
-	result, err := service.factory.LookupAcoustIDUnderRevision(ctx, *operation.ProviderConfigurationIdentity, intent.WinnerFingerprint, intent.LookupDuration)
-	if err != nil || !result.Available {
-		return fail()
+	if !present || currentRevision != input.Revision {
+		return fail("configuration_changed", "The AcoustID configuration changed before the request.", 0)
 	}
+	duration, validDuration := acoustid.LookupDuration(input.ReportedDuration)
+	if !validDuration {
+		return fail("invalid_input", "The saved fingerprint duration is invalid.", 0)
+	}
+	ticket, err := service.cache.BeginAcoustIDRefresh(ctx, *operation.ProviderSourceID, input.CacheKey, input.Revision)
+	if err != nil {
+		return fail("refresh_reservation_failed", "The AcoustID result could not be reserved.", 0)
+	}
+	started = time.Now()
+	result, err := service.factory.LookupAcoustIDUnderRevision(ctx, input.Revision, input.Fingerprint, duration)
+	if err != nil {
+		code, status, safe := acoustid.FailureDiagnostic(err)
+		return fail(code, safe, status)
+	}
+	if !result.Available {
+		return fail("configuration_unavailable", "The current AcoustID configuration is unavailable.", 0)
+	}
+	provideractivity.MarkStage(ctx, provideractivity.StageProcessingResponse)
+	started = time.Now()
 	payload, err := json.Marshal(acoustIDCachedResponse{Available: result.Available, Results: result.Matches, Raw: result.Raw})
 	if err != nil {
-		return fail()
+		return fail("encode_failed", "The AcoustID result could not be encoded.", 0)
 	}
-	if err := service.cache.ApplyAcoustIDResponse(ctx, ticket, *operation.ProviderConfigurationIdentity, service.now().UTC(), payload, persistence.ProviderDeliveryFence{
-		OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch,
-	}); err != nil {
-		return fail()
+	provideractivity.MarkStage(ctx, provideractivity.StageSavingResult)
+	if err := service.cache.ApplyAcoustIDResponse(ctx, ticket, input.Revision, service.now().UTC(), payload, fence); err != nil {
+		return fail("save_failed", "The AcoustID result could not be saved.", 0)
 	}
 	return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_response_saved")
 }

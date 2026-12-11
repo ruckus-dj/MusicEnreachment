@@ -230,11 +230,29 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	confirmation.PreviewDigest = digest
+	client := newSourceRepublishRiverClient(t, ctx, db)
+	injected := errors.New("injected edition artwork enqueue failure")
+	repo.WithArtistPhotoJobs(failAfterArtistPhotoInsert{RiverInserter: client, err: injected})
+	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, injected) {
+		t.Fatalf("artwork admission did not fail the binding transaction: %v", err)
+	}
+	var rolledBackBinding uuid.UUID
+	if err := db.NewRaw(`SELECT provider_release_id FROM provider_local_release WHERE local_release_id=?`, local).
+		Scan(ctx, &rolledBackBinding); err != nil || rolledBackBinding != oldRelease {
+		t.Fatalf("failed artwork handoff committed release binding=%s: %v", rolledBackBinding, err)
+	}
+	repo.WithArtistPhotoJobs(client)
 	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); err != nil {
 		t.Fatalf("replay: %v", err)
+	}
+	var artworkJobs int
+	if err := db.NewRaw(`SELECT count(*) FROM river_job j JOIN library_artwork_delivery d ON d.river_job_id=j.id
+		WHERE j.kind=? AND j.args->>'release_mbid'=?`, (LibraryEditionArtworkArgs{}).Kind(), target.String()).
+		Scan(ctx, &artworkJobs); err != nil || artworkJobs != 1 {
+		t.Fatalf("rematch artwork jobs=%d, want one exact edition after replay: %v", artworkJobs, err)
 	}
 	var releaseID, trackID, positionTrack uuid.UUID
 	var title string

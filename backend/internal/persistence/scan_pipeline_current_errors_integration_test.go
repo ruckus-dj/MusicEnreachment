@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/uptrace/bun"
 )
 
@@ -119,34 +117,22 @@ func TestScanPipelineCurrentArtworkDeduplicatesBeforeDetailLimit(t *testing.T) {
 	}
 }
 
-func TestScanPipelineCurrentErrorsFollowAcceptedSameIDPublicationRetry(t *testing.T) {
+func TestScanPipelineCurrentErrorsFollowSameIDPublicationRetry(t *testing.T) {
 	t.Parallel()
-	repo, ctx, epoch, position := reconciliationDeliveryFixture(t)
-	client, err := river.NewClient(riverdatabasesql.New(repo.db.DB), &river.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	inventory := NewSourceInventoryRepository(repo.db)
-	scan, matching := seedScanPipelineErrorLineage(t, repo.db)
-	reconciliationDeliveryRequest(t, repo, ctx, epoch, position, []string{"scope"})
-	inserter := new(reconciliationDeliveryInserter)
-	if changed, err := repo.DispatchPublicationReconciliationPosition(ctx, epoch, position, inserter); err != nil || !changed {
-		t.Fatalf("dispatch changed=%v err=%v", changed, err)
-	}
-	id, job := inserter.args[0].OperationID, inserter.ids[0]
+	fixture := newPublicationExecutionFixture(t)
+	ctx, db, id := t.Context(), fixture.db, fixture.guard.OperationID
+	inventory := NewSourceInventoryRepository(db)
+	scan, matching := seedScanPipelineErrorLineage(t, db)
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := repo.db.ExecContext(ctx, query, args...); err != nil {
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
 	exec(`INSERT INTO scan_pipeline_publication(parent_operation_id,operation_id) VALUES(?,?)`, matching, id)
 	exhaust := func() {
 		t.Helper()
-		exec(`UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, job)
-		if changed, err := repo.RecoverTerminalPublicationReconciliationJob(ctx, job, inserter); err != nil || !changed {
-			t.Fatalf("terminal changed=%v err=%v", changed, err)
-		}
+		exec(`UPDATE operation SET state='failed',stage='failed',finished_at=clock_timestamp(),safe_error='test failure' WHERE id=?`, id)
 	}
 	assertCurrent := func(want int) {
 		t.Helper()
@@ -157,10 +143,7 @@ func TestScanPipelineCurrentErrorsFollowAcceptedSameIDPublicationRetry(t *testin
 	}
 	retry := func() {
 		t.Helper()
-		op, err := repo.RetryPublicationReconciliationOperation(ctx, id, client)
-		if err != nil || op == nil || op.ID != id || op.State != "queued" {
-			t.Fatalf("retry op=%+v err=%v", op, err)
-		}
+		exec(`UPDATE operation SET state='queued',stage='queued',finished_at=NULL,safe_error=NULL,attempt=attempt+1 WHERE id=?`, id)
 	}
 	exhaust()
 	frozen, err := inventory.ReadScanPipelineStatus(ctx, scan.ScanID, scan.Attempt)
@@ -176,13 +159,6 @@ func TestScanPipelineCurrentErrorsFollowAcceptedSameIDPublicationRetry(t *testin
 	assertCurrent(1)
 	retry()
 	exec(`UPDATE operation SET state='succeeded',stage='finished',finished_at=clock_timestamp() WHERE id=?`, id)
-	assertCurrent(0)
-	exec(`UPDATE publication_reconciliation_request SET reconciled_generation=requested_generation
-		WHERE output_epoch=? AND position_id=?`, epoch, position)
-	exec(`UPDATE operation SET state='failed',stage='waiting',safe_error='waiting for source decisions',
-		finished_at=clock_timestamp() WHERE id=?`, id)
-	assertCurrent(1)
-	exec(`UPDATE operation SET safe_error=? WHERE id=?`, PublicationReconciliationBusyAttemptReason, id)
 	assertCurrent(0)
 	after, err := inventory.ReadScanPipelineStatusReadOnly(ctx, scan.ScanID, scan.Attempt)
 	if err != nil || !equalScanPipelineHistory(frozen, after) {

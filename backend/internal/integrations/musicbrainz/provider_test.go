@@ -668,7 +668,7 @@ func TestSearchContextCancellationIsBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	_, err = provider.SearchReleases(ctx, "query", 0, 25)
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v", err)
 	}
 }

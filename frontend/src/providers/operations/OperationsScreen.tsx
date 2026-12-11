@@ -22,7 +22,6 @@ import type {
 import { useI18n } from "../../app/i18n/host";
 import { incomingGroupMatchingHref } from "../../ui/features/incoming/incomingGroupsRoute";
 import {
-  type LibraryPositionTab,
   libraryPositionHref,
   libraryReleaseHref,
 } from "../../ui/features/library/libraryDetailRoute";
@@ -43,7 +42,10 @@ import type {
   OperationsRowAction,
   OperationsScreenRow,
 } from "../../ui/features/operations/operationsScreenModel";
-import type { AutomaticPublicationIssue } from "../../ui/features/operations/pipelineSnapshot";
+import {
+  type AutomaticPublicationIssue,
+  parseOperationsPipelineProviderState,
+} from "../../ui/features/operations/pipelineSnapshot";
 import {
   sourceDetailHref,
   sourceLocationHref,
@@ -201,10 +203,7 @@ function reconcilePage(
   };
 }
 
-function targetHref(
-  ref: OperationTargetRef | undefined,
-  positionTab?: LibraryPositionTab,
-) {
+function targetHref(ref: OperationTargetRef | undefined) {
   if (!ref) return undefined;
   const {
     group_id: groupId,
@@ -217,7 +216,7 @@ function targetHref(
   if (ref.kind === "group" && groupId)
     return incomingGroupMatchingHref(groupId);
   if (ref.kind === "position" && releaseId && positionId)
-    return libraryPositionHref(releaseId, positionId, { tab: positionTab });
+    return libraryPositionHref(releaseId, positionId);
   if (ref.kind === "release" && releaseId) return libraryReleaseHref(releaseId);
   if (ref.kind === "artist" && artistId)
     return libraryArtistRouteHref(artistId);
@@ -298,13 +297,9 @@ function operationRow(
   actionsAvailable: boolean,
 ): OperationsScreenRow {
   const failed = operation.state === "failed";
-  const dependency = operation.reconciliation_dependency;
   const actions: OperationsRowAction[] = [];
 
-  const canRetry =
-    GENERIC_RETRY_KINDS.has(operation.kind) ||
-    (operation.kind === "publication_reconcile_v1" &&
-      operation.stage === "failed");
+  const canRetry = GENERIC_RETRY_KINDS.has(operation.kind);
   if (actionsAvailable && failed && canRetry) {
     actions.push({
       kind: "retry",
@@ -331,27 +326,14 @@ function operationRow(
   return {
     id: operation.id,
     targetLabel: operation.target_label,
-    targetHref: targetHref(
-      operation.target_ref,
-      dependency ? "publication" : undefined,
-    ),
+    targetHref: targetHref(operation.target_ref),
     tool: toolInstallIdentity(operation),
     kind: operation.kind,
     state: operation.state,
     displayState: operation.display_state,
     stage: operation.stage,
     retryScheduledAt: operation.retry_scheduled_at,
-    reconciliationDependency: dependency
-      ? {
-          kind: dependency.kind,
-          operationId: dependency.operation_id,
-          state: dependency.state,
-          displayState: dependency.display_state,
-          stage: dependency.stage,
-          safeError: dependency.safe_error,
-          retryScheduledAt: dependency.retry_scheduled_at,
-        }
-      : undefined,
+    deliveryReason: operation.delivery_reason,
     progress: {
       completed: operation.bytes_completed,
       total: operation.bytes_total,
@@ -442,11 +424,9 @@ export function useOperationsModel({
           running: (pool.running ?? []).map((job) => ({
             kind: job.kind,
             operationId: job.operation_id,
-            providerState:
-              job.provider_state === "waiting_limit" ||
-              job.provider_state === "waiting_response"
-                ? job.provider_state
-                : undefined,
+            providerState: parseOperationsPipelineProviderState(
+              job.provider_state,
+            ),
           })),
         })),
         subprocesses: pipelineData.subprocesses,

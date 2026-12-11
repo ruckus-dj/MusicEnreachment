@@ -611,6 +611,9 @@ func syncMusicBrainzProviderSource(ctx context.Context, tx bun.Tx) error {
 	if err := tx.NewRaw(`SELECT id FROM provider WHERE code = ?`, providerCode).Scan(ctx, &providerID); err != nil {
 		return err
 	}
+	if err := lockProviderProjectionMembership(ctx, tx, providerID); err != nil {
+		return err
+	}
 	_, err := tx.NewRaw(`INSERT INTO provider_source(id, provider_id, namespace, endpoint, configuration_identity)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (provider_id, namespace) DO UPDATE SET endpoint=EXCLUDED.endpoint,

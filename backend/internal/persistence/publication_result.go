@@ -111,11 +111,26 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			WHERE operation_id=? AND predecessor_position_id<>position_id)`, guard.OperationID).Scan(ctx, &matchingMove); err != nil {
 			return fmt.Errorf("commit publication result: identify matching move: %w", err)
 		}
+		var currentFirstInstall bool
+		if install != nil && !matchingMove {
+			if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication_attempt
+				WHERE operation_id=? AND current_first_scope IS NOT NULL AND expected_generation IS NULL
+					AND prepared_candidate IS NOT NULL)`, guard.OperationID).Scan(ctx, &currentFirstInstall); err != nil {
+				return fmt.Errorf("commit publication result: identify current first installer: %w", err)
+			}
+		}
 		// A guarded prepared install validates the first source selection under
 		// the same table guards as admission. Take the source fingerprint gate
 		// before those guards and before any authority row lock so a source edit
 		// cannot deadlock on a row this transaction already fenced.
-		if matchingMove || install != nil {
+		if currentFirstInstall {
+			// A first install only reads source fingerprint/metadata evidence
+			// and publishes into an already reserved namespace. Unlike replacing
+			// CURRENT, it cannot retire a predecessor's claims or associations.
+			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+				return err
+			}
+		} else if matchingMove || install != nil {
 			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 				return err
 			}
@@ -128,9 +143,12 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				return err
 			}
 		}
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "commit publication result")
+		attempt, _, claim, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "commit publication result", currentFirstInstall)
 		if err != nil || !live {
 			return err
+		}
+		if currentFirstInstall && (attempt.CurrentFirstScope == nil || attempt.ExpectedGeneration != nil || attempt.PreparedCandidate == nil) {
+			return ErrPublicationAdmissionConflict
 		}
 		if claim.State != "executing" || attempt.Phase != "preparing" && attempt.Phase != "staged" && attempt.Phase != "validated" && attempt.Phase != "exposing" {
 			if claim.State == "executing" {
@@ -227,6 +245,11 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 			return nil
 		}
 		observation := result.Observation.Clone()
+		if sourceRepublish && input.SourceRepublish.OutputRoot != "" &&
+			(attempt.SourceRepublishStart == nil ||
+				!sameJSONValue(mustPublicationJSON(result.InstalledOwnership.Identity), mustPublicationJSON(attempt.SourceRepublishStart.Candidate))) {
+			return errors.New("commit publication result: source-republish candidate does not match installation evidence")
+		}
 		if observation.QualityPolicyVersion != input.QualityPolicyVersion || !publicationResultPathMatches(attempt.NamespaceManifest, observation.RelativePath) {
 			if sourceRepublish {
 				return errors.New("commit publication result: source-republish observation does not match its frozen policy or namespace")
@@ -282,6 +305,12 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				if !sourceRepublishCurrent(current, authority, input, attempt.Epoch) {
 					return fmt.Errorf("commit publication result: source-republish CURRENT or baseline authority changed: %w", ErrPublicationAdmissionConflict)
 				}
+				if attempt.SourceRepublishStart != nil {
+					live, err := lockCurrentSourceRepublishAssociation(ctx, tx, attempt, input)
+					if err != nil || !live {
+						return errors.Join(err, ErrPublicationAdmissionConflict)
+					}
+				}
 			}
 			if validAudioUpgradeExecution(input) {
 				var authority PositionSourceAuthority
@@ -294,6 +323,10 @@ func (repository *SetupManagerRepository) commitPublicationResultTx(
 				if !audioUpgradeCurrent(current, authority, input, attempt.Epoch) {
 					return nil
 				}
+			}
+			if start := attempt.ManualRewriteStart; start != nil &&
+				!sameJSONValue(mustPublicationJSON(result.InstalledOwnership.Identity), mustPublicationJSON(start.Candidate)) {
+				return nil
 			}
 			if input.ManualLyrics != nil && !manualLyricsResultCurrent(ctx, tx, attempt.PositionID, *input.ManualLyrics, current) {
 				return nil

@@ -17,7 +17,7 @@ func TestMain(m *testing.M) {
 func TestRollbackCommandPreservesRiverAndDoesNotReapply(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
-	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL, kind text NOT NULL DEFAULT 'fixture')`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL, kind text NOT NULL DEFAULT 'fixture', args jsonb)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO river_job(id,state) VALUES(1,'available')`); err != nil {

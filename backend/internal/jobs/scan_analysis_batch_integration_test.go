@@ -59,10 +59,6 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 	}
 	worker := NewSourceScanWorker(
 		scanDispatchRepository{SetupManagerRepository: setup, SourceInventoryRepository: inventory},
-		service.NewOperations(setup),
-		roots,
-		registry,
-		platform,
 	)
 	scans := service.NewSourceScanOperations(inventory, roots, registry, platform, client)
 	first, err := scans.Start(ctx, root.ID)

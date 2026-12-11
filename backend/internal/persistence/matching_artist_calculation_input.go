@@ -41,20 +41,21 @@ type CurrentArtistCalculationStart struct {
 	Order int64
 }
 
-// ReadCurrentArtistCalculationStart reads a coherent set of current values and
-// allocates their order before releasing the locks. Scoring happens after this
-// short transaction. No admission capture, seal, or provider receipt is read.
+// ReadCurrentArtistCalculationStart reads a coherent snapshot for scoring.
+// Publication rechecks that evidence against live inputs under its write fences.
 func (repository *SetupManagerRepository) ReadCurrentArtistCalculationStart(ctx context.Context, groupID uuid.UUID, releaseIDs []string) (CurrentArtistCalculationStart, error) {
 	var start CurrentArtistCalculationStart
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		input, err := readCurrentArtistCalculationInputTx(ctx, tx, groupID, releaseIDs)
+	// nextval allocates the ordering token, so this transaction cannot be
+	// read-only even though it doesn't change any matching inputs.
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+		if err := tx.NewRaw(`SELECT nextval('public.incoming_match_calculation_start_seq')`).Scan(ctx, &start.Order); err != nil {
+			return fmt.Errorf("allocate current artist calculation order: %w", err)
+		}
+		input, err := readCurrentArtistCalculationInput(ctx, tx, groupID, releaseIDs, false)
 		if err != nil {
 			return err
 		}
 		start.CurrentArtistCalculationInput = input
-		if err := tx.NewRaw(`SELECT nextval('public.incoming_match_calculation_start_seq')`).Scan(ctx, &start.Order); err != nil {
-			return fmt.Errorf("allocate current artist calculation order: %w", err)
-		}
 		return nil
 	})
 	if err != nil {
@@ -67,6 +68,10 @@ func (repository *SetupManagerRepository) ReadCurrentArtistCalculationStart(ctx 
 // start read. The caller must take any output admission gate first and keep
 // this read's locks through the write. It must not lock evaluation rows first.
 func readCurrentArtistCalculationInputTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, releaseIDs []string) (CurrentArtistCalculationInput, error) {
+	return readCurrentArtistCalculationInput(ctx, tx, groupID, releaseIDs, true)
+}
+
+func readCurrentArtistCalculationInput(ctx context.Context, tx bun.Tx, groupID uuid.UUID, releaseIDs []string, lock bool) (CurrentArtistCalculationInput, error) {
 	input := CurrentArtistCalculationInput{GroupID: groupID}
 	if groupID == uuid.Nil || len(releaseIDs) > MatchingReleaseShortlistLimit || !slices.IsSorted(releaseIDs) {
 		return input, errors.New("current artist calculation requires a group and a bounded sorted shortlist")
@@ -76,12 +81,12 @@ func readCurrentArtistCalculationInputTx(ctx context.Context, tx bun.Tx, groupID
 			return input, errors.New("current artist calculation has invalid release identities")
 		}
 	}
-	input, err := readCurrentMatchingCalculationTargetTx(ctx, tx, groupID)
+	input, err := readCurrentMatchingCalculationTarget(ctx, tx, groupID, lock)
 	if err != nil {
 		return input, err
 	}
 	input.Witness.ReleaseIDs = append([]string{}, releaseIDs...)
-	source, err := readCurrentArtistSource(ctx, tx, true)
+	source, err := readCurrentArtistSource(ctx, tx, lock)
 	if err != nil {
 		return input, err
 	}
@@ -105,17 +110,23 @@ func readCurrentArtistCalculationInputTx(ctx context.Context, tx bun.Tx, groupID
 }
 
 func readCurrentMatchingCalculationTargetTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID) (CurrentArtistCalculationInput, error) {
+	return readCurrentMatchingCalculationTarget(ctx, tx, groupID, true)
+}
+
+func readCurrentMatchingCalculationTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, lock bool) (CurrentArtistCalculationInput, error) {
 	input := CurrentArtistCalculationInput{GroupID: groupID}
-	if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
-		return input, err
+	if lock {
+		if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
+			return input, err
+		}
+		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			return input, fmt.Errorf("lock current matching source mutations: %w", err)
+		}
+		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
+			return input, fmt.Errorf("lock current matching settings: %w", err)
+		}
 	}
-	if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-		return input, fmt.Errorf("lock current matching source mutations: %w", err)
-	}
-	if err := lockToolsMoveGateShared(ctx, tx); err != nil {
-		return input, fmt.Errorf("lock current matching settings: %w", err)
-	}
-	threshold, err := matchingLayoutTargetPairThreshold(ctx, tx)
+	threshold, err := readMatchingLayoutPairThreshold(ctx, tx, lock)
 	if err != nil {
 		return input, err
 	}
@@ -123,38 +134,47 @@ func readCurrentMatchingCalculationTargetTx(ctx context.Context, tx bun.Tx, grou
 	if err != nil {
 		return input, err
 	}
-	if err := readCurrentArtistTargetTx(ctx, tx, &input); err != nil {
+	if err := readCurrentArtistTarget(ctx, tx, &input, false, lock); err != nil {
 		return input, err
 	}
 	input.Witness.TargetSHA256, input.ScoringCaptures, err = projectCurrentArtistTarget(input, threshold)
 	return input, err
 }
 
-func readCurrentArtistTargetTx(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput) error {
-	return readCurrentArtistTargetWithAuthorityTx(ctx, tx, input, false)
+func readCurrentArtistTargetWithAuthorityTx(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, allowManual bool) error {
+	return readCurrentArtistTarget(ctx, tx, input, allowManual, true)
 }
 
-func readCurrentArtistTargetWithAuthorityTx(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, allowManual bool) error {
-	// Scope locks to the same group/root rows as the layout target reader.
-	if err := lockMatchingLayoutTargetRoots(ctx, tx, input.GroupID); err != nil {
-		return err
+func readCurrentArtistTarget(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, allowManual, lock bool) error {
+	lockClause := ""
+	if lock {
+		// Scope locks to the same group/root rows as the layout target reader.
+		if err := lockMatchingLayoutTargetRoots(ctx, tx, input.GroupID); err != nil {
+			return err
+		}
+		lockClause = ` FOR SHARE`
 	}
 	var dirty bool
-	if err := tx.NewRaw(`SELECT revision, needs_refresh FROM incoming_grouping_state WHERE singleton=true FOR SHARE`).
+	if err := tx.NewRaw(`SELECT revision, needs_refresh FROM incoming_grouping_state WHERE singleton=true`+lockClause).
 		Scan(ctx, &input.GroupingEpoch, &dirty); err != nil {
 		return fmt.Errorf("read current artist grouping state: %w", err)
 	}
 	if dirty {
 		return ErrMatchingTargetNeedsRefresh
 	}
-	err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=? FOR SHARE`, input.GroupID).Scan(ctx, &input.GroupRevision)
+	err := tx.NewRaw(`SELECT revision FROM incoming_group WHERE id=?`+lockClause, input.GroupID).Scan(ctx, &input.GroupRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrIncomingMatchConflict
 	}
 	if err != nil {
 		return fmt.Errorf("read current artist group: %w", err)
 	}
-	authority, err := lockIncomingGroupMatchingAuthority(ctx, tx, input.GroupID)
+	var authority IncomingGroupMatchingAuthority
+	if lock {
+		authority, err = lockIncomingGroupMatchingAuthority(ctx, tx, input.GroupID)
+	} else {
+		authority, err = readIncomingGroupMatchingAuthority(ctx, tx, input.GroupID, false)
+	}
 	if err != nil {
 		return err
 	}

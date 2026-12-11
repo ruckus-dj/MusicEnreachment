@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -46,22 +47,20 @@ func scanOperationMatchesCapture(captured, locked *Operation, rootID uuid.UUID) 
 
 // RetrySourceScanOperationAndEnqueue re-runs one failed scan of a source root as
 // a new complete traversal under the same operation id: the candidates of the
-// failed attempt are dropped and the original traversal job is rearmed in one
+// failed attempt are dropped and the traversal job is rearmed in one
 // transaction, so a retry that cannot be delivered leaves the operation failed
 // with its candidates intact and its immutable snapshot preserved.
+// If River pruned the original delivery, a replacement carries only the same
+// operation ID; the root and its settings are read by the new attempt.
 //
 // The transaction reads the operation and its immutable snapshot without a lock,
 // then locks the root before locking and revalidating the operation. The root lock
 // serializes the path/generation check with edits and scan application; the
 // active-scan check prevents a retry from racing a new traversal. Disabled roots
 // and operations that are not failed scans are refused as well.
-func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx context.Context, id uuid.UUID, client RiverInserter, _ river.JobArgs, _ *river.InsertOpts) (*Operation, error) {
+func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx context.Context, id uuid.UUID, client RiverInserter, args river.JobArgs, opts *river.InsertOpts) (*Operation, error) {
 	if client == nil {
 		return nil, fmt.Errorf("retry source scan: River client is required")
-	}
-	retrier, ok := client.(RiverRetrier)
-	if !ok {
-		return nil, fmt.Errorf("retry source scan: transactional River retry is unavailable")
 	}
 	var operation *Operation
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
@@ -113,32 +112,17 @@ func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx
 		if active {
 			return fmt.Errorf("retry source scan: %w", ErrSourceRootActiveScan)
 		}
-		if locked.RiverJobID == nil {
-			return fmt.Errorf("retry source scan: original River job is missing")
-		}
-		var state, kind string
-		var argsMatch bool
-		if err := tx.NewRaw(`SELECT state, kind, args = jsonb_build_object('operation_id', ?::text)
-			FROM river_job WHERE id = ? FOR UPDATE`, locked.ID.String(), *locked.RiverJobID).
-			Scan(ctx, &state, &kind, &argsMatch); err != nil {
-			return fmt.Errorf("retry source scan: lock original River job: %w", err)
-		}
-		if kind != "scan_source_v1" || !argsMatch || (state != "completed" && state != "discarded" && state != "cancelled") {
-			return fmt.Errorf("retry source scan: original River delivery is not the terminal scan delivery")
-		}
 		// Whatever the failed attempt left behind goes before the job that walks
 		// the tree again, so no candidate of the failed attempt can be applied.
 		if _, err := tx.NewDelete().Model((*SourceScanCandidate)(nil)).
 			Where("operation_id = ?", locked.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("retry source scan: drop the candidates of the failed attempt: %w", err)
 		}
-		job, err := retrier.JobRetryTx(ctx, tx.Tx, *locked.RiverJobID)
+		delivery, err := retrySourceScanDelivery(ctx, tx, client, locked, args, opts)
 		if err != nil {
-			return fmt.Errorf("retry source scan: rearm River job: %w", err)
+			return err
 		}
-		if job == nil || job.ID != *locked.RiverJobID || string(job.State) != "available" {
-			return fmt.Errorf("retry source scan: River job was not rearmed")
-		}
+		locked.RiverJobID = &delivery
 		locked.State = "queued"
 		if !strings.HasPrefix(locked.Stage, "retry:") {
 			locked.Stage = "retry:" + locked.Stage
@@ -164,4 +148,51 @@ func (repository *SetupManagerRepository) RetrySourceScanOperationAndEnqueue(ctx
 		return nil, err
 	}
 	return operation, nil
+}
+
+func retrySourceScanDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation, args river.JobArgs, opts *river.InsertOpts) (int64, error) {
+	const kind = "scan_source_v1"
+	if operation.RiverJobID != nil {
+		var state, jobKind string
+		var argsMatch bool
+		err := tx.NewRaw(`SELECT state, kind, args = jsonb_build_object('operation_id', ?::text)
+			FROM river_job WHERE id = ? FOR UPDATE`, operation.ID.String(), *operation.RiverJobID).
+			Scan(ctx, &state, &jobKind, &argsMatch)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// A pruned delivery cannot still be queued or executing.
+		case err != nil:
+			return 0, fmt.Errorf("retry source scan: lock original River job: %w", err)
+		default:
+			if jobKind != kind || !argsMatch || (state != "completed" && state != "discarded" && state != "cancelled") {
+				return 0, fmt.Errorf("retry source scan: original River delivery is not the terminal scan delivery")
+			}
+			retrier, ok := client.(RiverRetrier)
+			if !ok {
+				return 0, fmt.Errorf("retry source scan: transactional River retry is unavailable")
+			}
+			job, err := retrier.JobRetryTx(ctx, tx.Tx, *operation.RiverJobID)
+			if err != nil {
+				return 0, fmt.Errorf("retry source scan: rearm River job: %w", err)
+			}
+			if job == nil || job.ID != *operation.RiverJobID || string(job.State) != "available" {
+				return 0, fmt.Errorf("retry source scan: River job was not rearmed")
+			}
+			return job.ID, nil
+		}
+	}
+
+	payload, err := json.Marshal(args)
+	if err != nil || args == nil || args.Kind() != kind ||
+		string(payload) != `{"operation_id":"`+operation.ID.String()+`"}` {
+		return 0, fmt.Errorf("retry source scan: invalid replacement delivery")
+	}
+	result, err := client.InsertTx(ctx, tx.Tx, args, opts)
+	if err != nil {
+		return 0, fmt.Errorf("retry source scan: insert replacement delivery: %w", err)
+	}
+	if result == nil || result.Job == nil || result.Job.ID < 1 || string(result.Job.State) != "available" {
+		return 0, fmt.Errorf("retry source scan: replacement delivery is not available")
+	}
+	return result.Job.ID, nil
 }

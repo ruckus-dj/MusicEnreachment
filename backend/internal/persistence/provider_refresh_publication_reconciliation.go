@@ -22,7 +22,7 @@ import (
 const providerRefreshReconciliationScope = "provider_refresh"
 
 // A generic graph refresh grants no audio authority. Only the exact, accepted
-// MusicBrainz projection diff below can dirty a CURRENT publication.
+// MusicBrainz projection diff below can dirty a publication.
 func requestProviderRefreshPublicationReconciliation(context.Context, bun.Tx, ProviderRefreshTicket, acceptedProviderSourceChanges) error {
 	return nil
 }
@@ -43,7 +43,7 @@ type musicBrainzPublicationCapture struct {
 	positions map[uuid.UUID]musicBrainzPublicationBefore
 }
 
-// Capture only positions reached by the existing CURRENT router before changing
+// Capture positions with CURRENT or a retained first attempt, before changing
 // the source graph. The output gate and source lock are already held by caller.
 func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, source ProviderSource, root ProviderSourceEntity) (*musicBrainzPublicationCapture, error) {
 	keys := acceptedProviderSourceChanges{}
@@ -57,7 +57,7 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 	default:
 		return nil, nil
 	}
-	epoch, positions, err := providerRefreshCurrentPositions(ctx, tx, ticket, keys)
+	epoch, positions, err := providerRefreshPublicationPositions(ctx, tx, ticket, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -74,20 +74,41 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 	}
 	for _, position := range positions {
 		var releaseID uuid.UUID
-		var audioRaw []byte
+		var audioRaw, inputsRaw []byte
 		var currentPath string
-		err := tx.NewRaw(`SELECT position.release_id,publication.actual_audio,publication.relative_path
-			FROM release_track position JOIN track_publication publication ON publication.position_id=position.id
-			WHERE position.id=? AND publication.epoch=?`, position, epoch).Scan(ctx, &releaseID, &audioRaw, &currentPath)
+		err := tx.NewRaw(`SELECT position.release_id,publication.actual_audio,
+			COALESCE(publication.relative_path, ''), COALESCE(attempt.current_first_start->'inputs', attempt.frozen_inputs)
+			FROM release_track position
+			LEFT JOIN track_publication publication ON publication.position_id=position.id AND publication.epoch=?
+			LEFT JOIN track_publication_attempt attempt
+				ON attempt.position_id=position.id AND attempt.epoch=? AND attempt.expected_generation IS NULL
+			WHERE position.id=?`, epoch, epoch, position).Scan(ctx, &releaseID, &audioRaw, &currentPath, &inputsRaw)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		var audio PublicationCurrentAudio
-		if decodeStrictJSON(audioRaw, &audio) != nil {
-			continue
+		var container publication.AudioContainer
+		var extension string
+		if len(audioRaw) != 0 {
+			var audio PublicationCurrentAudio
+			if decodeStrictJSON(audioRaw, &audio) != nil {
+				continue
+			}
+			container, extension = audio.Facts.Container, strings.TrimPrefix(path.Ext(currentPath), ".")
+		} else {
+			input, err := DecodePublicationInputs(inputsRaw)
+			if err != nil || input.Audio == nil {
+				continue
+			}
+			// A started attempt's output format can differ from both its
+			// admission seed and runtime settings. Project for its output.
+			plan, err := publication.PlanAudioTransform(input.Format, input.Audio.AudioFacts.AudioSourceFacts())
+			if err != nil {
+				continue
+			}
+			container, extension = plan.OutputContainer, plan.Extension
 		}
 		var provider *PublicationProviderTagContext
 		var pending bool
@@ -101,7 +122,7 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 		if provider == nil {
 			continue
 		}
-		provider.OutputContainer = audio.Facts.Container
+		provider.OutputContainer = container
 		protection, err := BuildPublicationProviderTagProtection(provider)
 		if err != nil {
 			return nil, err
@@ -118,7 +139,7 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 		capture.positions[position] = musicBrainzPublicationBefore{
 			context: provider, base: base, protected: protection.Keys,
 			tags:       projection.Tags,
-			extension:  strings.TrimPrefix(path.Ext(currentPath), "."),
+			extension:  extension,
 			pathTokens: BuildMusicBrainzPublicationPathTokens(provider, base, protection.Keys),
 		}
 	}
@@ -247,17 +268,20 @@ func writeMusicBrainzPublicationDelta(ctx context.Context, tx bun.Tx, epoch, pos
 	// was captured. Only observations after locking its request can prune work.
 	var metadataRaw []byte
 	var unsettled bool
-	err := tx.NewRaw(`SELECT p.actual_metadata, EXISTS (
-		SELECT 1 FROM track_publication_attempt a WHERE a.position_id=p.position_id AND a.epoch=p.epoch)
-		FROM track_publication p WHERE p.epoch=? AND p.position_id=?`, epoch, position).Scan(ctx, &metadataRaw, &unsettled)
+	err := tx.NewRaw(`SELECT p.actual_metadata,a.operation_id IS NOT NULL
+		FROM release_track position
+		LEFT JOIN track_publication p ON p.epoch=? AND p.position_id=position.id
+		LEFT JOIN track_publication_attempt a ON a.epoch=? AND a.position_id=position.id
+		WHERE position.id=? AND (p.position_id IS NOT NULL OR (a.operation_id IS NOT NULL AND a.expected_generation IS NULL))`,
+		epoch, epoch, position).Scan(ctx, &metadataRaw, &unsettled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read CURRENT for MusicBrainz reconciliation: %w", err)
+		return fmt.Errorf("read publication state for MusicBrainz reconciliation: %w", err)
 	}
 	var observed PublicationCommitMetadata
-	if strictMetadata(metadataRaw, &observed) != nil {
+	if len(metadataRaw) != 0 && strictMetadata(metadataRaw, &observed) != nil {
 		return nil
 	}
 	var oldRaw []byte
@@ -350,7 +374,7 @@ func sameMusicBrainzDeltaAuthority(delta PublicationMusicBrainzDelta, source uui
 		delta.ConfigurationIdentity == configuration && delta.ReleaseKey == release && delta.TrackKey == track
 }
 
-func providerRefreshCurrentPositions(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, accepted acceptedProviderSourceChanges) (uuid.UUID, []uuid.UUID, error) {
+func providerRefreshPublicationPositions(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, accepted acceptedProviderSourceChanges) (uuid.UUID, []uuid.UUID, error) {
 	releaseKeys := providerChangeKeys(accepted.ReleaseKeys)
 	recordingKeys := providerChangeKeys(accepted.RecordingKeys)
 	artistKeys := providerChangeKeys(accepted.ArtistKeys)
@@ -373,28 +397,28 @@ func providerRefreshCurrentPositions(ctx context.Context, tx bun.Tx, ticket Prov
 				JOIN provider_release release ON release.provider_id=refreshed.provider_id AND release.provider_key=refreshed.provider_key
 				JOIN provider_local_release binding ON binding.provider_id=release.provider_id AND binding.provider_release_id=release.id
 				JOIN release_track position ON position.release_id=binding.local_release_id
-				JOIN track_publication publication ON publication.position_id=position.id AND publication.epoch=?
+				JOIN reconciliation_target target ON target.position_id=position.id
 				WHERE refreshed.provider_source_id=? AND refreshed.provider_id=? AND refreshed.entity_kind='release' AND refreshed.provider_key IN (?)`,
-			args: []any{epoch, ticket.ProviderSourceID, ticket.ProviderID, bun.List(releaseKeys)},
+			args: []any{ticket.ProviderSourceID, ticket.ProviderID, bun.List(releaseKeys)},
 		},
 		{
 			query: `SELECT DISTINCT position.id FROM provider_source_release_track source_track
 				JOIN provider_release_track track ON track.provider_id=source_track.provider_id AND track.id=source_track.track_id
 				JOIN provider_local_track binding ON binding.provider_id=track.provider_id AND binding.provider_track_id=track.id
 				JOIN release_track position ON position.track_id=binding.local_track_id
-				JOIN track_publication publication ON publication.position_id=position.id AND publication.epoch=?
+				JOIN reconciliation_target target ON target.position_id=position.id
 				WHERE source_track.provider_source_id=? AND source_track.provider_id=? AND source_track.release_id IN (
 					SELECT id FROM provider_release WHERE provider_id=? AND provider_key IN (?))`,
-			args: []any{epoch, ticket.ProviderSourceID, ticket.ProviderID, ticket.ProviderID, bun.List(trackReleaseKeys)},
+			args: []any{ticket.ProviderSourceID, ticket.ProviderID, ticket.ProviderID, bun.List(trackReleaseKeys)},
 		},
 		{
 			query: `SELECT DISTINCT position.id FROM provider_source_entity refreshed
 				JOIN provider_recording recording ON recording.provider_id=refreshed.provider_id AND recording.provider_key=refreshed.provider_key
 				JOIN provider_local_recording binding ON binding.provider_id=recording.provider_id AND binding.provider_recording_id=recording.id
 				JOIN release_track position ON position.recording_id=binding.local_recording_id
-				JOIN track_publication publication ON publication.position_id=position.id AND publication.epoch=?
+				JOIN reconciliation_target target ON target.position_id=position.id
 				WHERE refreshed.provider_source_id=? AND refreshed.provider_id=? AND refreshed.entity_kind='recording' AND refreshed.provider_key IN (?)`,
-			args: []any{epoch, ticket.ProviderSourceID, ticket.ProviderID, bun.List(recordingKeys)},
+			args: []any{ticket.ProviderSourceID, ticket.ProviderID, bun.List(recordingKeys)},
 		},
 		{
 			query: `SELECT DISTINCT position.id FROM provider_source_entity refreshed
@@ -403,30 +427,30 @@ func providerRefreshCurrentPositions(ctx context.Context, tx bun.Tx, ticket Prov
 					AND credit.provider_id=artist.provider_id AND credit.artist_id=artist.id
 			JOIN provider_local_release binding ON binding.provider_id=credit.provider_id AND binding.provider_release_id=credit.release_id
 			JOIN release_track position ON position.release_id=binding.local_release_id
-			JOIN track_publication publication ON publication.position_id=position.id AND publication.epoch=?
+			JOIN reconciliation_target target ON target.position_id=position.id
 				WHERE refreshed.provider_source_id=? AND refreshed.provider_id=? AND refreshed.entity_kind='artist' AND refreshed.provider_key IN (?)`,
-			args: []any{epoch, ticket.ProviderSourceID, ticket.ProviderID, bun.List(artistKeys)},
+			args: []any{ticket.ProviderSourceID, ticket.ProviderID, bun.List(artistKeys)},
 		},
 		{
 			query: `SELECT DISTINCT position.id FROM provider_source_entity refreshed
 				JOIN provider_recording recording ON recording.provider_id=refreshed.provider_id AND recording.provider_key=refreshed.provider_key
 				JOIN provider_local_recording binding ON binding.provider_id=recording.provider_id AND binding.provider_recording_id=recording.id
 			JOIN release_track position ON position.recording_id=binding.local_recording_id
-			JOIN track_publication publication ON publication.position_id=position.id AND publication.epoch=?
+			JOIN reconciliation_target target ON target.position_id=position.id
 			CROSS JOIN LATERAL jsonb_array_elements(CASE
 				WHEN jsonb_typeof(refreshed.fields->'artist-credit')='array' THEN refreshed.fields->'artist-credit'
 				ELSE '[]'::jsonb END) credit
 			WHERE refreshed.provider_source_id=? AND refreshed.provider_id=? AND refreshed.entity_kind='recording'
 				AND jsonb_exists(refreshed.field_evidence,'artist-credit')
 				AND lower(credit->'artist'->>'id') IN (?)`,
-			args: []any{epoch, ticket.ProviderSourceID, ticket.ProviderID, bun.List(artistKeys)},
+			args: []any{ticket.ProviderSourceID, ticket.ProviderID, bun.List(artistKeys)},
 		},
 		{
 			query: `SELECT DISTINCT position.id FROM provider_source_entity refreshed
 				JOIN provider_release release ON release.provider_id=refreshed.provider_id AND release.provider_key=refreshed.provider_key
 				JOIN provider_local_release binding ON binding.provider_id=release.provider_id AND binding.provider_release_id=release.id
 			JOIN release_track position ON position.release_id=binding.local_release_id
-			JOIN track_publication publication ON publication.position_id=position.id AND publication.epoch=?
+			JOIN reconciliation_target target ON target.position_id=position.id
 			JOIN provider_local_recording recording_binding ON recording_binding.provider_id=release.provider_id
 				AND recording_binding.local_recording_id=position.recording_id
 			JOIN provider_recording recording ON recording.provider_id=recording_binding.provider_id
@@ -443,7 +467,7 @@ func providerRefreshCurrentPositions(ctx context.Context, tx bun.Tx, ticket Prov
 				AND normalized_track->>'position'=position.position::text
 				AND lower(normalized_track->>'recording_provider_key')=recording.provider_key
 				AND lower(credit->'artist'->>'id') IN (?)`,
-			args: []any{epoch, ticket.ProviderSourceID, ticket.ProviderID, bun.List(artistKeys)},
+			args: []any{ticket.ProviderSourceID, ticket.ProviderID, bun.List(artistKeys)},
 		},
 	}
 	inputs := [][]string{releaseKeys, trackReleaseKeys, recordingKeys, artistKeys, artistKeys, artistKeys}
@@ -452,8 +476,9 @@ func providerRefreshCurrentPositions(ctx context.Context, tx bun.Tx, ticket Prov
 			continue
 		}
 		var affected []uuid.UUID
-		if err := tx.NewRaw(query.query, query.args...).Scan(ctx, &affected); err != nil {
-			return uuid.Nil, nil, fmt.Errorf("derive current positions for refreshed provider graph: %w", err)
+		args := append([]any{epoch, epoch}, query.args...)
+		if err := tx.NewRaw(`WITH reconciliation_target AS (`+publicationReconciliationTargets+`) `+query.query, args...).Scan(ctx, &affected); err != nil {
+			return uuid.Nil, nil, fmt.Errorf("derive publication positions for refreshed provider graph: %w", err)
 		}
 		for _, position := range affected {
 			positions[position] = struct{}{}

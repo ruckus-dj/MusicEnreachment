@@ -12,7 +12,7 @@ import (
 
 type publicationAssetRepository interface {
 	ReadPublicationAssetPreparation(context.Context, uuid.UUID, int64, int) (*persistence.PublicationAssetPreparation, error)
-	CommitPublicationAssetPreparation(context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationPreparedLyrics) (bool, error)
+	CommitPublicationAssetPreparation(context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationAssetCurrentInput, persistence.PublicationPreparedLyrics) (bool, error)
 	GetInstallation(context.Context, uuid.UUID) (*persistence.ToolInstallation, error)
 }
 
@@ -55,9 +55,10 @@ func (service *PublicationAssetPreparer) PreparePublicationAssets(ctx context.Co
 	}
 	var result persistence.PublicationPreparedLyrics
 	switch input := capture.Input; {
-	case input.InitialLyrics != nil:
-		acquisition, err := resolveInitialPublicationLyrics(ctx, service.lyrics, *input.InitialLyrics,
-			initialLyricsCapture(input).Tags, initialLyricsLookupMetadataFromFrozen(input))
+	case capture.Current.InitialLyrics != nil:
+		audio := persistence.PublicationInputs{Audio: &persistence.PublicationAudioInput{AnalysedMetadata: capture.Current.Metadata}}
+		acquisition, err := resolveInitialPublicationLyricsWithSetting(ctx, service.lyrics, *capture.Current.InitialLyrics,
+			initialLyricsCapture(audio).Tags, initialLyricsLookupMetadataFromFrozen(audio), &capture.Current.LRCLIBEnabled)
 		if err != nil {
 			return fmt.Errorf("prepare initial publication lyrics: %w", err)
 		}
@@ -73,7 +74,7 @@ func (service *PublicationAssetPreparer) PreparePublicationAssets(ctx context.Co
 	default:
 		return errors.New("publication does not require lyrics preparation")
 	}
-	if _, err := service.repository.CommitPublicationAssetPreparation(ctx, service.river, capture.Guard, result); err != nil {
+	if _, err := service.repository.CommitPublicationAssetPreparation(ctx, service.river, capture.Guard, capture.Current, result); err != nil {
 		return fmt.Errorf("handoff prepared publication: %w", err)
 	}
 	return nil

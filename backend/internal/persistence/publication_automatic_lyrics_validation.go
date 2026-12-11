@@ -29,9 +29,14 @@ func validatePublicationLyricsCurrentAuthority(ctx context.Context, tx bun.Tx, p
 	if revision != expectedRevision {
 		return false, nil
 	}
+	current, ok := decodePublicationLyricsAuthority(raw)
+	return ok && sameJSONValue(json.RawMessage(mustJSON(current)), json.RawMessage(mustJSON(desired))), nil
+}
+
+func decodePublicationLyricsAuthority(raw []byte) (*librarymetadata.FieldValue, bool) {
 	var root map[string]json.RawMessage
 	if json.Unmarshal(raw, &root) != nil || root == nil {
-		return false, nil
+		return nil, false
 	}
 	var envelope librarymetadata.Envelope
 	if local := root["local_metadata"]; len(local) == 0 {
@@ -40,11 +45,11 @@ func validatePublicationLyricsCurrentAuthority(ctx context.Context, tx bun.Tx, p
 		var err error
 		envelope, err = librarymetadata.DecodeEnvelope(local)
 		if err != nil {
-			return false, nil
+			return nil, false
 		}
 	}
 	if envelope.Scope != librarymetadata.ScopePosition {
-		return false, nil
+		return nil, false
 	}
 	var current *librarymetadata.FieldValue
 	if field, exists := envelope.Desired["synced_lyrics"]; exists {
@@ -52,7 +57,7 @@ func validatePublicationLyricsCurrentAuthority(ctx context.Context, tx bun.Tx, p
 		copy.Value = clonePublicationJSONValue(field.Value)
 		current = &copy
 	}
-	return sameJSONValue(json.RawMessage(mustJSON(current)), json.RawMessage(mustJSON(desired))), nil
+	return current, true
 }
 
 func validateAutomaticLyricsRetryAdmission(ctx context.Context, tx bun.Tx, request PublicationAdmission, input *PublicationInputs, current TrackPublication) error {

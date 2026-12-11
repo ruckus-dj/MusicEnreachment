@@ -326,7 +326,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 			identity, _ = input.File.Stat(context.WithoutCancel(ctx))
 		}
 		if closeErr := input.Close(); closeErr != nil {
-			slog.WarnContext(ctx, "close prepared source analysis input", "work", workID, "operation", operation.ID, "error", closeErr)
+			slog.WarnContext(ctx, "close prepared source analysis input", "work_id", workID, "operation_id", operation.ID, "reason", classifyBackgroundError(closeErr))
 			return
 		}
 		if input.ArtifactID != nil {
@@ -476,7 +476,7 @@ func (worker *SourceAnalysisWorker) retireStagedArtifact(ctx context.Context, fe
 			return removeErr
 		})
 	if err != nil {
-		slog.WarnContext(ctx, "retire used source analysis artifact", "work", fence.WorkID, "operation", fence.OperationID, "error", err)
+		slog.WarnContext(ctx, "retire used source analysis artifact", "work_id", fence.WorkID, "operation_id", fence.OperationID, "reason", classifyBackgroundError(err))
 	}
 }
 

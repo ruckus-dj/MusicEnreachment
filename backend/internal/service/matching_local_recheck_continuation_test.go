@@ -72,32 +72,31 @@ func TestLocalCanonicalRefsCompatible(t *testing.T) {
 func TestLocalRecheckContinuationRequiresItsTargetOwner(t *testing.T) {
 	due := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	id := uuid.New()
-	target := MatchingLocalRecheckTargetWitness{Threshold: "0.5", LocalDigest: "digest"}
-	args := MatchingLocalRecheckSettlementArgs{
-		RecheckID: id, Due: due, Target: target,
-		Retrieval: MatchingLocalRecheckRetrievalResult{
-			NoResult: true,
-			Owner:    &MatchingLocalRecheckContinuationOwner{RecheckID: id, Due: due, Target: target},
-		},
-	}
-	data, err := json.Marshal(args)
+	target := &persistence.MatchingLocalRecheckTarget{ID: id, Next: due, Threshold: 0.5, LocalDigest: "digest"}
+	witness, err := matchingLocalRecheckWitness(*target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored MatchingLocalRecheckSettlementArgs
+	result := MatchingLocalRecheckRetrievalResult{
+		NoResult: true,
+		Owner:    &MatchingLocalRecheckContinuationOwner{RecheckID: id, Due: due, Target: witness},
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored MatchingLocalRecheckRetrievalResult
 	if err := json.Unmarshal(data, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateLocalRecheckContinuationOwner(restored); err != nil {
+	if err := validateLocalRecheckContinuationOwner(target, restored.Owner); err != nil {
 		t.Fatalf("owned empty result should resume: %v", err)
 	}
-	restored.Retrieval.Owner = nil
-	if err := validateLocalRecheckContinuationOwner(restored); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+	if err := validateLocalRecheckContinuationOwner(target, nil); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 		t.Fatalf("missing owner: %v", err)
 	}
-	restored.Retrieval.Owner = args.Retrieval.Owner
-	restored.RecheckID = uuid.New()
-	if err := validateLocalRecheckContinuationOwner(restored); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+	target.ID = uuid.New()
+	if err := validateLocalRecheckContinuationOwner(target, restored.Owner); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 		t.Fatalf("another target: %v", err)
 	}
 }
@@ -162,6 +161,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 type localContinuationRepository struct {
 	matchingLocalRecheckRepository
 	target    persistence.MatchingLocalRecheckTarget
+	handoff   persistence.MatchingLocalRecheckHandoff
 	postponed bool
 	retained  bool
 }
@@ -206,15 +206,22 @@ func TestLocalEmptyProofsContinueToRetain(t *testing.T) {
 	}
 }
 
-func (repo *localContinuationRepository) ReadMatchingLocalRecheckHandoffTarget(_ context.Context, id uuid.UUID, due time.Time, _ persistence.AutomaticFallbackProviderSource) (*persistence.MatchingLocalRecheckTarget, bool, error) {
+func (repo *localContinuationRepository) ReadMatchingLocalRecheckHandoffTarget(_ context.Context, id uuid.UUID, due time.Time, _ persistence.AutomaticFallbackProviderSource) (*persistence.MatchingLocalRecheckTarget, *persistence.MatchingLocalRecheckHandoff, error) {
 	if id != repo.target.ID || !due.Equal(repo.target.Next) {
-		return nil, false, nil
+		return nil, nil, nil
 	}
-	return &repo.target, true, nil
+	target := repo.target
+	return &target, &repo.handoff, nil
+}
+
+type localContinuationRetriever struct{ ProviderFetchService }
+
+func (*localContinuationRetriever) ResolveCurrentMusicBrainzSource(context.Context) (persistence.AutomaticFallbackProviderSource, error) {
+	return persistence.AutomaticFallbackProviderSource{ID: uuid.New()}, nil
 }
 
 func (repo *localContinuationRepository) PostponeMatchingLocalRecheck(_ context.Context, expected persistence.MatchingLocalRecheckTarget, next time.Time) error {
-	if expected.ID != repo.target.ID || !expected.Next.Equal(repo.target.Next) || !next.After(expected.Next) {
+	if expected.ID != repo.target.ID || expected.HandoffID != repo.handoff.ID || !expected.Next.Equal(repo.target.Next) || !next.After(expected.Next) {
 		return errors.New("postponement did not use exact target")
 	}
 	repo.postponed = true
@@ -240,20 +247,30 @@ func TestLegacyArtistlessSettlementPostponesExactTarget(t *testing.T) {
 				result.SearchKeys = map[uuid.UUID]MatchingSearchKeys{uuid.New(): {Release: "release-search:0:10:album"}}
 				result.SearchScores = map[string]map[string]persistence.MatchingSearchScore{}
 			}
-			repo := &localContinuationRepository{target: target}
-			service := NewMatchingLocalRecheckService(repo, &ProviderFetchService{})
-			err = service.ExecuteMatchingLocalRecheckSettlement(context.Background(), MatchingLocalRecheckSettlementArgs{
-				RecheckID: target.ID, Due: due, Target: witness, Retrieval: result,
+			data, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo := &localContinuationRepository{target: target, handoff: persistence.MatchingLocalRecheckHandoff{ID: uuid.New(), Retrieval: data}}
+			service := NewMatchingLocalRecheckService(repo, &localContinuationRetriever{})
+			err = service.ExecuteMatchingLocalRecheckSettlement(context.Background(), persistence.MatchingLocalRecheckSettlementArgs{
+				RecheckID: target.ID, Due: due, HandoffID: repo.handoff.ID,
 			})
 			if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) || !repo.postponed {
 				t.Fatalf("legacy result: err=%v postponed=%v", err, repo.postponed)
 			}
 			repo.postponed = false
-			err = service.ExecuteMatchingLocalRecheckSettlement(context.Background(), MatchingLocalRecheckSettlementArgs{
-				RecheckID: target.ID, Due: due.Add(-time.Second), Target: witness, Retrieval: result,
+			err = service.ExecuteMatchingLocalRecheckSettlement(context.Background(), persistence.MatchingLocalRecheckSettlementArgs{
+				RecheckID: target.ID, Due: due.Add(-time.Second), HandoffID: repo.handoff.ID,
 			})
 			if err != nil || repo.postponed {
 				t.Fatalf("stale delivery: err=%v postponed=%v", err, repo.postponed)
+			}
+			err = service.ExecuteMatchingLocalRecheckSettlement(context.Background(), persistence.MatchingLocalRecheckSettlementArgs{
+				RecheckID: target.ID, Due: due, HandoffID: uuid.New(),
+			})
+			if err != nil || repo.postponed {
+				t.Fatalf("wrong handoff owner: err=%v postponed=%v", err, repo.postponed)
 			}
 		})
 	}

@@ -63,7 +63,7 @@ func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluation
 	if err := persistMatchingLeftoverGroup(ctx, tx, header.GroupID, header.EvaluationRevision, plan.omitted, plan.leftoverLocations); err != nil {
 		return err
 	}
-	return requestMatchingApplyPublicationReconciliation(ctx, repository.db, tx, header.TargetRunID, positions)
+	return requestMatchingApplyPublicationReconciliation(ctx, tx, header.TargetRunID, positions)
 }
 
 // Lock order matches the publisher: the live target/authority and provider

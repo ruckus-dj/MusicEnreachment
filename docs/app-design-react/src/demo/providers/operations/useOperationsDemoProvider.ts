@@ -53,6 +53,7 @@ const secondAnalysisOperationId = "e34a6c19-2b7f-4d58-8a06-1c9d5e4b7703";
 const matchingOperationId = "2f8b5d70-4c1a-49e3-8b25-6d0a7c3f8804";
 const publicationOperationId = "9d1e7b42-8a3c-4f60-b7d1-5e2c9a0b9905";
 const musicBrainzOperationId = "6a3c8e15-5d2b-4a97-9c04-7f1e6b2d8806";
+const musicBrainzRetryOperationId = "ae3c8e15-5d2b-4a97-9c04-7f1e6b2d8806";
 const acoustIdOperationId = "b7e2f4d1-0c6a-4b83-95e7-3a8d1c5f7707";
 const settledAt = "2026-11-30T19:42:00Z";
 
@@ -113,13 +114,13 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         name: "provider-musicbrainz",
         busy: 1,
-        limit: 1,
+        limit: 2,
         ready: 2,
         running: [
           {
             kind: "provider_release_lookup",
             operationId: musicBrainzOperationId,
-            providerState: "waiting_limit",
+            providerState: "waiting_http_slot",
           },
         ],
       },
@@ -139,7 +140,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
           {
             kind: "provider_acoustid_lookup",
             operationId: acoustIdOperationId,
-            providerState: "waiting_response",
+            providerState: "reading_cache",
           },
         ],
       },
@@ -232,13 +233,13 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         name: "provider-musicbrainz",
         busy: 1,
-        limit: 1,
+        limit: 2,
         ready: 1,
         running: [
           {
             kind: "provider_release_lookup",
             operationId: musicBrainzOperationId,
-            providerState: "waiting_response",
+            providerState: "http_request",
           },
         ],
       },
@@ -251,10 +252,16 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       },
       {
         name: "provider-acoustid",
-        busy: 0,
+        busy: 1,
         limit: 1,
         ready: 2,
-        running: [],
+        running: [
+          {
+            kind: "provider_acoustid_lookup",
+            operationId: acoustIdOperationId,
+            providerState: "processing_response",
+          },
+        ],
       },
     ],
     subprocesses: { busy: 3, limit: 4 },
@@ -337,10 +344,21 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       },
       {
         name: "provider-musicbrainz",
-        busy: 0,
-        limit: 1,
+        busy: 2,
+        limit: 2,
         ready: 0,
-        running: [],
+        running: [
+          {
+            kind: "provider_release_lookup",
+            operationId: musicBrainzOperationId,
+            providerState: "saving_result",
+          },
+          {
+            kind: "provider_artist_search",
+            operationId: musicBrainzRetryOperationId,
+            providerState: "deferred_retry",
+          },
+        ],
       },
       {
         name: "provider-lrclib",
@@ -358,7 +376,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
           {
             kind: "provider_acoustid_lookup",
             operationId: acoustIdOperationId,
-            providerState: "waiting_limit",
+            providerState: "waiting_rate_limit",
           },
         ],
       },
@@ -440,7 +458,7 @@ const pipelineSnapshots: readonly OperationsPipelineSnapshot[] = [
       {
         name: "provider-musicbrainz",
         busy: 0,
-        limit: 1,
+        limit: 2,
         ready: 0,
         running: [],
       },

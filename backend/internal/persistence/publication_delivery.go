@@ -56,7 +56,7 @@ func (repository *SetupManagerRepository) CheckPublicationDelivery(ctx context.C
 	}
 	valid := false
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		_, _, _, ok, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check publication delivery")
+		_, _, _, ok, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "check publication delivery", true)
 		valid = ok
 		return err
 	})
@@ -66,7 +66,11 @@ func (repository *SetupManagerRepository) CheckPublicationDelivery(ctx context.C
 // Lock order is output admission gate, epoch, position, attempt, operation,
 // River job, claim. The actual River row must remain running at its frozen attempt.
 func lockAndValidatePublicationDelivery(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, action string) (*TrackPublicationAttempt, *Operation, *PublicationExecutionClaim, bool, error) {
-	attempt, op, claim, live, err := lockPublicationDeliveryIdentity(ctx, tx, guard, action)
+	return lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, action, false)
+}
+
+func lockAndValidatePublicationDeliveryWithEpoch(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, action string, sharedEpoch bool) (*TrackPublicationAttempt, *Operation, *PublicationExecutionClaim, bool, error) {
+	attempt, op, claim, live, err := lockPublicationDeliveryIdentityWithEpoch(ctx, tx, guard, action, sharedEpoch)
 	if err != nil || !live {
 		return attempt, op, claim, live, err
 	}
@@ -84,7 +88,7 @@ func lockAndValidatePublicationDelivery(ctx context.Context, tx bun.Tx, guard Pu
 	return attempt, op, claim, true, nil
 }
 
-func lockPublicationDeliveryIdentity(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, action string) (*TrackPublicationAttempt, *Operation, *PublicationExecutionClaim, bool, error) {
+func lockPublicationDeliveryIdentityWithEpoch(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, action string, sharedEpoch bool) (*TrackPublicationAttempt, *Operation, *PublicationExecutionClaim, bool, error) {
 	fail := func(err error) (*TrackPublicationAttempt, *Operation, *PublicationExecutionClaim, bool, error) {
 		return nil, nil, nil, false, err
 	}
@@ -92,7 +96,11 @@ func lockPublicationDeliveryIdentity(ctx context.Context, tx bun.Tx, guard Publi
 		return fail(fmt.Errorf("%s: acquire output admission: %w", action, err))
 	}
 	var epoch uuid.UUID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+	epochLock := "FOR UPDATE"
+	if sharedEpoch {
+		epochLock = "FOR SHARE"
+	}
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true `+epochLock).Scan(ctx, &epoch); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, nil, false, nil
 		}

@@ -11,14 +11,24 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+const incomingMatchingRecoveryInterval = 30 * time.Second
+
+// IncomingMatchingHandoffRecovery checks only committed, unfinished obligations.
+type IncomingMatchingHandoffRecovery struct {
+	GroupingDirty func(context.Context) (bool, error)
+	RecoverOutbox func(context.Context) error
+}
+
 // RunIncomingMatchingHandoff runs the grouping and outbox dispatch pools until
 // ctx is canceled. A successful grouping pass wakes dispatch, but never waits
-// for it. Subscribing before the initial pass also covers missed notifications.
+// for it. Subscribing before the initial pass covers disconnects; periodic
+// recovery also covers a missed wake while the listener remains connected.
 func RunIncomingMatchingHandoff(
 	ctx context.Context,
 	config *pgx.ConnConfig,
 	grouping *IncomingGroupingPool,
 	dispatch func(context.Context) error,
+	recovery IncomingMatchingHandoffRecovery,
 	logger *slog.Logger,
 ) {
 	dispatchWake := make(chan struct{}, 1)
@@ -32,15 +42,52 @@ func RunIncomingMatchingHandoff(
 			if ctx.Err() != nil {
 				return
 			}
-			logger.WarnContext(ctx, "listen for incoming matching handoff", "error", err)
+			logger.WarnContext(ctx, "listen for incoming matching handoff", "reason", classifyBackgroundError(err))
 			waitForMatchingHandoffRetry(ctx)
 		}
 	})
 	workers.Go(func() {
 		runIncomingMatchingDispatch(ctx, dispatchWake, dispatch, logger, grouping.setDispatchRunning)
 	})
+	if recovery.GroupingDirty != nil && recovery.RecoverOutbox != nil {
+		workers.Go(func() {
+			recovery.run(ctx, grouping, logger)
+		})
+	}
 	grouping.run(ctx, dispatchWake, logger)
 	workers.Wait()
+}
+
+func (recovery IncomingMatchingHandoffRecovery) run(ctx context.Context, grouping *IncomingGroupingPool, logger *slog.Logger) {
+	ticker := time.NewTicker(incomingMatchingRecoveryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			recovery.recoverOnce(ctx, grouping, logger)
+		}
+	}
+}
+
+func (recovery IncomingMatchingHandoffRecovery) recoverOnce(ctx context.Context, grouping *IncomingGroupingPool, logger *slog.Logger) {
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	dirty, err := recovery.GroupingDirty(checkCtx)
+	if err != nil && ctx.Err() == nil {
+		logger.WarnContext(ctx, "check for dirty incoming grouping", "reason", classifyBackgroundError(err))
+	}
+	if dirty && err == nil && ctx.Err() == nil {
+		grouping.request(true)
+	}
+	// A dirty grouping pass can be blocked independently of dispatch. Recover
+	// the outbox even when the grouping check fails or grouping is still busy.
+	dispatchCtx, cancelDispatch := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelDispatch()
+	if err := recovery.RecoverOutbox(dispatchCtx); err != nil && ctx.Err() == nil {
+		logger.WarnContext(ctx, "recover incoming matching outbox batch", "reason", classifyBackgroundError(err))
+	}
 }
 
 func runIncomingMatchingDispatch(
@@ -66,7 +113,7 @@ func runIncomingMatchingDispatch(
 				if ctx.Err() != nil {
 					break
 				}
-				logger.WarnContext(ctx, "dispatch incoming matching handoff", "error", err)
+				logger.WarnContext(ctx, "dispatch incoming matching handoff", "reason", classifyBackgroundError(err))
 				waitForMatchingHandoffRetry(ctx)
 				continue
 			}
@@ -91,7 +138,7 @@ func listenHandoffChannel(ctx context.Context, config *pgx.ConnConfig, channel, 
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if err := conn.Close(closeCtx); err != nil {
-			logger.WarnContext(closeCtx, "close handoff listener", "handoff", name, "error", err)
+			logger.WarnContext(closeCtx, "close handoff listener", "handoff", name, "reason", classifyBackgroundError(err))
 		}
 	}()
 

@@ -324,9 +324,13 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 	var originalCurrentAudio persistence.PersistedAudioFacts
 	var committedGeneration uuid.UUID
 	var binariesForDelivery toolsManagedExecutables
+	preparationCommands, err := NewPublicationJobCommands(4<<20, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
 	scenario := publicationDeliveryScenario{
-		beforeAdmission:       beforeAdmission,
-		skipStagedPreparation: true,
+		beforeAdmission:     beforeAdmission,
+		preparationCommands: preparationCommands,
 		run: func(ctx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, _ *PublicationExecutor, operationID uuid.UUID, firstJob int64, source, output, target string, _ []byte) {
 			settingsRepo := persistence.NewSettingsRepository(db)
 			registry := settings.New(settingsRepo, nil)

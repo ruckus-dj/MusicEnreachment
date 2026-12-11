@@ -139,10 +139,11 @@ type sourceEncoderTagFixture struct{}
 // River delivery while reusing this integration fixture's real admission.
 type publicationDeliveryScenario struct {
 	beforeAdmission func(context.Context, *bun.DB, *persistence.SetupManagerRepository, uuid.UUID)
+	// Override the fake media runner when the initial scoped FIRST needs to
+	// produce a real prepared artifact for the scenario.
+	preparationCommands PublicationCommandRunner
 	// skipStagedPreparation preserves a fixture that deliberately repurposes the
-	// admitted first-publication attempt as a complex serial recovery shape
-	// (audio upgrade or matching recheck). The scenario drives that shape with
-	// its own executor instead of consuming a staged candidate.
+	// admitted first-publication attempt as a serial matching recheck move.
 	skipStagedPreparation bool
 	run                   func(context.Context, *bun.DB, *persistence.SetupManagerRepository, *PublicationExecutor, uuid.UUID, int64, string, string, string, []byte)
 }
@@ -587,13 +588,17 @@ func testPublicationSourceExecution(t *testing.T, target string, confirmation ..
 			}
 			riverJobID = *op.RiverJobID
 		}
-		executor := NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), audioDeliveryTestCommands{}).WithPreparedCandidateInserter(libraryPublicationTestInserter{})
+		var commands PublicationCommandRunner = audioDeliveryTestCommands{}
 		skipStagedPreparation := false
 		for _, option := range confirmation {
-			if scenario, ok := option.(publicationDeliveryScenario); ok && scenario.skipStagedPreparation {
-				skipStagedPreparation = true
+			if scenario, ok := option.(publicationDeliveryScenario); ok {
+				skipStagedPreparation = scenario.skipStagedPreparation
+				if scenario.preparationCommands != nil {
+					commands = scenario.preparationCommands
+				}
 			}
 		}
+		executor := NewPublicationExecutor(manager, registry, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}, publication.NewCoordinator(), uuid.New(), commands).WithPreparedCandidateInserter(libraryPublicationTestInserter{})
 		riverJobID = startPreparedPublicationFixture(t, ctx, db, manager, registry, executor, operationID, riverJobID, skipStagedPreparation)
 		for _, option := range confirmation {
 			if scenario, ok := option.(publicationDeliveryScenario); ok {

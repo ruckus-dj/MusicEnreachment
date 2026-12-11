@@ -34,7 +34,7 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 	outputRoot string,
 	root sourcefs.OutputDirectory,
 	commands *simplePublicationTrackingRunner,
-) (bool, error) {
+) (recovered bool, resultErr error) {
 	manualLyricsRewrite := input.ManualLyrics != nil && input.Rewrite != nil &&
 		(input.Rewrite.AudioFacts.Container == publication.AudioContainerFLAC && input.Rewrite.AudioFacts.Codec == "flac" ||
 			input.Rewrite.AudioFacts.Container == publication.AudioContainerMKA && input.Rewrite.AudioFacts.Codec == "mp3") &&
@@ -52,6 +52,11 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 		attempt.CandidateGeneration != guard.CandidateGeneration || input.Validate() != nil {
 		return false, nil
 	}
+	start := attempt.ManualRewriteStart
+	if start != nil && start.Candidate == nil {
+		// New deliveries without a recorded candidate could not have renamed.
+		return false, nil
+	}
 	if automaticLyricsRetry && (input.ManualLyrics != nil || input.ManualCover != nil || input.AudioUpgrade != nil ||
 		input.ProviderTags != nil || input.SourceRepublish != nil || input.InitialLyrics != nil) {
 		return false, nil
@@ -63,6 +68,9 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 			return false, fmt.Errorf("read interrupted cover-rewrite receipt: %w", err)
 		}
 		if !valid {
+			if start != nil {
+				return false, persistence.ErrPublicationAdmissionConflict
+			}
 			return false, nil
 		}
 		coverReceipt = &receipt
@@ -72,10 +80,16 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 		return false, err
 	}
 	if !publicationTargetIsExactlyReserved(target, nodes) || target.RelativePath != input.Rewrite.RelativePath {
+		if start != nil {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
 		return false, nil
 	}
 	parent, chain, err := openExistingPublicationParent(ctx, root, target.RelativePath)
 	if errors.Is(err, fs.ErrNotExist) {
+		if start != nil {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -89,6 +103,9 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 	name := path.Base(target.RelativePath)
 	file, err := mutation.OpenExistingRegular(ctx, name)
 	if errors.Is(err, fs.ErrNotExist) {
+		if start != nil {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -100,6 +117,9 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 		return false, fmt.Errorf("stat interrupted tag-rewrite target: %w", err)
 	}
 	if !before.Mode().IsRegular() || before.Size() < 0 {
+		if start != nil {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
 		return false, nil
 	}
 	targetPath := filepath.Join(outputRoot, filepath.FromSlash(target.RelativePath))
@@ -115,6 +135,25 @@ func (executor *PublicationExecutor) recoverInterruptedTagRewrite(
 			_ = os.RemoveAll(tempDir)
 		}
 	}()
+	if start != nil {
+		size, mtime := before.Size(), before.ModTime().UnixMicro()
+		observed := persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: digest}
+		if !samePublicationFileIdentity(observed, *start.Candidate) {
+			// A crash before rename leaves the original intact. A different
+			// file does not grant permission to refresh or adopt anything.
+			if samePublicationFileIdentity(observed, input.Rewrite.Ownership) {
+				return false, nil
+			}
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
+		defer func() {
+			// Once the exact renamed candidate is observed, a failed
+			// content check must not replace its plan with new inputs.
+			if !recovered && resultErr == nil {
+				resultErr = persistence.ErrPublicationAdmissionConflict
+			}
+		}()
+	}
 	if commands.QuiescenceUnknown() {
 		return false, errors.New("publication command quiescence is unknown")
 	}
@@ -818,7 +857,12 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 		*authorizedObservedReplacement = identity
 		return false, true, nil
 	}
-	if target.RelativePath == current.RelativePath && digest == current.Ownership.SHA256 {
+	var exactRecordedCandidate bool
+	if start := attempt.SourceRepublishStart; start != nil && start.Candidate != nil {
+		exactRecordedCandidate = samePublicationFileIdentity(observedIdentity, *start.Candidate)
+	}
+	if target.RelativePath == current.RelativePath && digest == current.Ownership.SHA256 &&
+		(!exactRecordedCandidate || samePublicationFileIdentity(observedIdentity, current.Ownership)) {
 		if !samePublicationFileIdentity(observedIdentity, current.Ownership) {
 			if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
 				return false, false, err
@@ -839,6 +883,9 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 			return false, false, errors.Join(err, errors.New("unchanged CURRENT did not authorize source-republish preparation"))
 		}
 		return false, true, nil
+	}
+	if attempt.SourceRepublishStart != nil && !exactRecordedCandidate {
+		return false, false, errors.New("source-republish target does not match the recorded candidate")
 	}
 	if commands.QuiescenceUnknown() {
 		return false, false, errors.New("publication command quiescence is unknown")
@@ -888,7 +935,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	}
 	expectedCover, coverReceipt, err := sourceRepublishRecoveryCoverResult(input.SourceRepublish.Cover, assets.Cover)
 	if err != nil {
-		if ctx.Err() == nil && isDefinitePublicationStageMismatch(err) && !commands.QuiescenceUnknown() {
+		if attempt.SourceRepublishStart == nil && ctx.Err() == nil && isDefinitePublicationStageMismatch(err) && !commands.QuiescenceUnknown() {
 			if _, verifyErr := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); verifyErr != nil {
 				return false, false, errors.Join(err, verifyErr)
 			}
@@ -898,7 +945,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	}
 	observation, err := sourceRepublishValidator.ValidateSourceRepublish(ctx, inspectionPath, input, expectedCover)
 	if err != nil {
-		if ctx.Err() != nil || !isDefinitePublicationStageMismatch(err) {
+		if attempt.SourceRepublishStart != nil || ctx.Err() != nil || !isDefinitePublicationStageMismatch(err) {
 			return false, false, fmt.Errorf("validate interrupted source-republish target: %w", err)
 		}
 		if commands.QuiescenceUnknown() {
@@ -918,8 +965,10 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	if _, err := verifyInterruptedSourceRepublishTarget(ctx, root, chain, mutation, name, file, before); err != nil {
 		return false, false, err
 	}
-	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
-		return false, false, err
+	if attempt.SourceRepublishStart == nil {
+		if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
+			return false, false, err
+		}
 	}
 	currentAuthority, err := executor.repository.CheckPublicationResultCurrent(ctx, guard)
 	if err != nil || !currentAuthority {
@@ -1027,8 +1076,10 @@ func (executor *PublicationExecutor) resumeObservedSourceRepublishPreparation(
 	target string,
 	observed persistence.PublicationFileIdentity,
 ) (persistence.PublicationFileIdentity, error) {
-	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
-		return persistence.PublicationFileIdentity{}, err
+	if input.SourceRepublish.OutputRoot == "" {
+		if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
+			return persistence.PublicationFileIdentity{}, err
+		}
 	}
 	current, err := executor.repository.CheckPublicationResultCurrent(ctx, guard)
 	if err != nil || !current {

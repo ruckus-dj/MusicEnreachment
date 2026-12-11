@@ -28,6 +28,9 @@ type PipelineQueueState struct {
 // empty for periodic, dispatch, and other jobs that own no operation row.
 type PipelineQueueRunning struct {
 	Kind           string
+	JobID          int64
+	Attempt        int
+	ProviderEpoch  int64
 	OperationID    *uuid.UUID
 	OperationKind  string
 	OperationState string
@@ -81,12 +84,15 @@ func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Co
 		var running []struct {
 			Queue          string         `bun:"queue"`
 			Kind           string         `bun:"kind"`
+			JobID          int64          `bun:"job_id"`
+			Attempt        int            `bun:"attempt"`
+			ProviderEpoch  int64          `bun:"provider_epoch"`
 			OperationID    sql.NullString `bun:"operation_id"`
 			OperationKind  sql.NullString `bun:"operation_kind"`
 			OperationState sql.NullString `bun:"operation_state"`
 		}
-		if err := tx.NewRaw(`SELECT job.queue, job.kind, job.args->>'operation_id' AS operation_id,
-				op.kind AS operation_kind, op.state AS operation_state
+		if err := tx.NewRaw(`SELECT job.queue, job.kind, job.id AS job_id, job.attempt, job.args->>'operation_id' AS operation_id,
+				op.kind AS operation_kind, op.state AS operation_state, COALESCE(op.provider_execution_epoch, 0) AS provider_epoch
 			FROM river_job job
 			LEFT JOIN operation op ON op.id = CASE
 				WHEN jsonb_exists(job.args, 'operation_id') AND pg_input_is_valid(job.args->>'operation_id', 'uuid')
@@ -102,7 +108,7 @@ func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Co
 			if state == nil {
 				continue
 			}
-			entry := PipelineQueueRunning{Kind: job.Kind}
+			entry := PipelineQueueRunning{Kind: job.Kind, JobID: job.JobID, Attempt: job.Attempt, ProviderEpoch: job.ProviderEpoch}
 			if job.OperationID.Valid {
 				if id, err := uuid.Parse(job.OperationID.String); err == nil {
 					entry.OperationID = &id

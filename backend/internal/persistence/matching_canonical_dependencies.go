@@ -358,6 +358,16 @@ func validateMatchingCanonicalDependenciesTx(ctx context.Context, tx bun.Tx, dep
 	if sourceIdentity != identity || code != "musicbrainz" {
 		return ErrMatchingCanonicalDependenciesStale
 	}
+	graphKeys := make([]string, 0, len(deps.Entities)+len(deps.Discographies))
+	for _, ref := range deps.Entities {
+		graphKeys = append(graphKeys, musicBrainzGraphKey(ref.Kind, ref.MBID))
+	}
+	for _, ref := range deps.Discographies {
+		graphKeys = append(graphKeys, musicBrainzGraphKey("artist", ref.ArtistMBID))
+	}
+	if err := lockMusicBrainzGraphKeysMode(ctx, tx, providerID, true, true, graphKeys); err != nil {
+		return err
+	}
 	for start := 0; start < len(deps.Entities); {
 		end := start + 1
 		for end < len(deps.Entities) && deps.Entities[end].Kind == deps.Entities[start].Kind {

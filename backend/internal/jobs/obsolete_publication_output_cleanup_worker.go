@@ -3,7 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
-	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -31,8 +31,11 @@ func (worker *ObsoletePublicationOutputCleanupWorker) Work(ctx context.Context, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := worker.runner.Execute(ctx, job.Args.OperationID, job.ID); err != nil {
-		return fmt.Errorf("execute obsolete publication output cleanup: %w", err)
+	started := time.Now()
+	err := worker.runner.Execute(ctx, job.Args.OperationID, job.ID)
+	logMaintenanceStage(ctx, "obsolete output cleanup", job.Args.OperationID, job.ID, job.Attempt, "delivery", started, err)
+	if err != nil {
+		return maintenanceDeliveryError{"execute obsolete publication output cleanup", err}
 	}
 	return nil
 }

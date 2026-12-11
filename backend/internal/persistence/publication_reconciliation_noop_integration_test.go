@@ -23,21 +23,26 @@ func TestUnpublishedPublicationReconciliationRejectsLateCurrentPostgreSQL(t *tes
 	if err := f.db.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, position).Scan(ctx, &release); err != nil {
 		t.Fatal(err)
 	}
-	guard, _ := startPublicationReconciliationForResult(t, ctx, repo, f.guard.Epoch, position)
-	acknowledged, err := repo.AcknowledgePublicationReconciliationUnpublished(ctx, release, guard)
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return repo.RequestPublicationReconciliationWith(ctx, tx, f.guard.Epoch, []uuid.UUID{position}, []string{"test"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := repo.ReadPendingPublicationUpdate(ctx, f.guard.Epoch, position)
+	if err != nil || guard == nil {
+		t.Fatalf("read pending publication update: %v, %v", guard, err)
+	}
+	acknowledged, err := repo.AcknowledgePublicationReconciliationUnpublished(ctx, release, *guard)
 	if err != nil || acknowledged {
 		t.Fatalf("late CURRENT was accepted as unpublished: acknowledged=%v err=%v", acknowledged, err)
 	}
 	var dirty int
-	var eventState string
 	if err := f.db.NewRaw(`SELECT count(*) FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=?`, guard.OutputEpoch, position).Scan(ctx, &dirty); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.NewRaw(`SELECT state FROM publication_reconciliation_event WHERE operation_id=?`, guard.OperationID).Scan(ctx, &eventState); err != nil {
-		t.Fatal(err)
-	}
-	if dirty == 0 || eventState != "dispatched" {
-		t.Fatalf("rejected unpublished proof lost live obligation: dirty=%d event=%s", dirty, eventState)
+	pending, err := repo.ReadPendingPublicationUpdate(ctx, guard.OutputEpoch, position)
+	if dirty == 0 || err != nil || pending == nil || *pending != *guard {
+		t.Fatalf("rejected unpublished proof lost live obligation: dirty=%d pending=%v error=%v", dirty, pending, err)
 	}
 }
 

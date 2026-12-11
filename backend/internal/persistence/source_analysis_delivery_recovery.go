@@ -99,11 +99,6 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("recover source analysis: lock output admission gate: %w", err)
 		}
-		if client != nil {
-			if err := LockSourceAnalysisArtifactCleanupReservationsTx(ctx, tx); err != nil {
-				return err
-			}
-		}
 		rootIDs := make(map[uuid.UUID]struct{}, len(held)+1)
 		if captured.TargetSourceRootID != nil {
 			rootIDs[*captured.TargetSourceRootID] = struct{}{}

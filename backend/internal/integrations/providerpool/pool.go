@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/capacity"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 // Pool is safe for concurrent use. It is shared by every transport it creates,
@@ -124,14 +125,22 @@ func (p *Pool) acquire(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p.usageMu.Lock()
-	p.waiting++
-	p.usageMu.Unlock()
-	p.notifyChange()
+	var finishWait func(error)
+	release, err := p.slots.AcquireObserved(ctx, func() {
+		finishWait = provideractivity.ObserveWait(ctx, provideractivity.StageWaitingHTTPSlot)
+		p.usageMu.Lock()
+		p.waiting++
+		p.usageMu.Unlock()
+		p.notifyChange()
+	})
+	if finishWait != nil {
+		finishWait(err)
+	}
 
-	release, err := p.slots.Acquire(ctx)
 	p.usageMu.Lock()
-	p.waiting--
+	if finishWait != nil {
+		p.waiting--
+	}
 	if err == nil {
 		p.busy++
 	}
@@ -187,12 +196,15 @@ func (p *Pool) waitStart(ctx context.Context) error {
 			return nil
 		}
 		p.mu.Unlock()
+		finishWait := provideractivity.ObserveWait(ctx, provideractivity.StageWaitingRateLimit)
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			finishWait(ctx.Err())
 			return ctx.Err()
 		case <-timer.C:
+			finishWait(nil)
 		}
 	}
 }

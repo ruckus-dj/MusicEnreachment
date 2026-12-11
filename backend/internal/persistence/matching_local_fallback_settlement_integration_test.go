@@ -98,7 +98,7 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 		defer func() { _ = blocker.Rollback() }()
 		lockCtx, cancel := context.WithTimeout(run.ctx, 5*time.Second)
 		defer cancel()
-		if _, err := blocker.ExecContext(lockCtx, `LOCK TABLE provider_source_entity IN ACCESS EXCLUSIVE MODE`); err != nil {
+		if _, err := blocker.ExecContext(lockCtx, `SELECT id FROM provider WHERE code='local' FOR UPDATE`); err != nil {
 			t.Fatalf("hold Local catalog writer lock: %v", err)
 		}
 		candidates := persistence.NewIncomingMatchCandidateRepository(run.db)

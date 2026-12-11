@@ -443,8 +443,9 @@ it("shows the background pipeline loading and advancing through live queue and r
   const musicBrainzPool = within(queues).getByRole("row", {
     name: /^MusicBrainz requests/,
   });
-  expect(musicBrainzPool).toHaveTextContent("Waiting for limit");
+  expect(musicBrainzPool).toHaveTextContent("Waiting for an HTTP slot");
   expect(musicBrainzPool).toHaveTextContent("6a3c8e15…");
+  expect(region).toHaveTextContent("Reading cache");
 
   expect(region).toHaveTextContent("2 / 4 in use");
   const runs = within(region).getByRole("list", { name: "Scan runs" });
@@ -461,7 +462,8 @@ it("shows the background pipeline loading and advancing through live queue and r
   expect(finishedRun).toHaveTextContent("1 error");
 
   advance(demoPipelineStepDelayMs);
-  expect(musicBrainzPool).toHaveTextContent("Waiting for response");
+  expect(musicBrainzPool).toHaveTextContent("HTTP request in progress");
+  expect(region).toHaveTextContent("Processing response");
   expect(region).toHaveTextContent("3 / 4 in use");
   const nextActiveRun = within(runs).getByText("Входящие").closest("li");
   if (!nextActiveRun) throw new Error("Missing next pipeline run");
@@ -470,6 +472,9 @@ it("shows the background pipeline loading and advancing through live queue and r
   expect(nextActiveRun).toHaveTextContent("In progress");
 
   advance(demoPipelineStepDelayMs);
+  expect(musicBrainzPool).toHaveTextContent("Saving result");
+  expect(region).toHaveTextContent("Waiting for rate limit");
+  expect(region).toHaveTextContent("Retry scheduled");
   advance(demoPipelineStepDelayMs);
   const settledRun = within(runs).getByText("Входящие").closest("li");
   if (!settledRun) throw new Error("Missing settled pipeline run");
@@ -478,7 +483,7 @@ it("shows the background pipeline loading and advancing through live queue and r
   expect(region).toHaveTextContent("0 / 4 in use");
 });
 
-it("localizes pipeline headings, queue and stage copy and provider waits", () => {
+it("localizes pipeline headings, queue and stage copy and provider steps", () => {
   window.localStorage.setItem("music-design-v2-language", "ru");
   render(
     <I18nProvider>
@@ -497,10 +502,19 @@ it("localizes pipeline headings, queue and stage copy and provider waits", () =>
   expect(within(region).getByText("Очереди")).toBeVisible();
   expect(within(region).getByText("Тяжёлые подпроцессы")).toBeVisible();
   expect(within(region).getByText("2 / 4 используется")).toBeVisible();
-  expect(within(region).getAllByText("Ожидает лимита").length).toBeGreaterThan(
-    0,
-  );
-  expect(within(region).getByText("Ожидает ответа")).toBeVisible();
+  expect(within(region).getByText("Ожидание слота HTTP")).toBeVisible();
+  expect(within(region).getByText("Чтение кеша")).toBeVisible();
   expect(within(region).getByText("Прогоны сканирования")).toBeVisible();
   expect(within(region).getAllByText(/^Завершён/).length).toBeGreaterThan(0);
+
+  advance(demoPipelineStepDelayMs);
+  expect(within(region).getByText("Выполняется HTTP-запрос")).toBeVisible();
+  expect(within(region).getByText("Обработка ответа")).toBeVisible();
+
+  advance(demoPipelineStepDelayMs);
+  expect(within(region).getByText("Сохранение результата")).toBeVisible();
+  expect(
+    within(region).getByText("Ожидание из-за лимита частоты"),
+  ).toBeVisible();
+  expect(within(region).getByText("Повтор запланирован")).toBeVisible();
 });

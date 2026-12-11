@@ -27,6 +27,7 @@ type MatchingLocalRecheckTarget struct {
 	// ProviderConfigurationIdentity fences postponement by a provider delivery.
 	// An empty value is only current while no MusicBrainz configuration is saved.
 	ProviderConfigurationIdentity string
+	HandoffID                     uuid.UUID
 }
 
 func (repository *IncomingMatchCandidateRepository) ListDueMatchingLocalRechecks(ctx context.Context, limit int) ([]uuid.UUID, error) {
@@ -34,18 +35,14 @@ func (repository *IncomingMatchCandidateRepository) ListDueMatchingLocalRechecks
 		return nil, errors.New("local recheck limit must be between 1 and 16")
 	}
 	ids := make([]uuid.UUID, 0, limit)
-	// A batch of active provider or settlement jobs must not hide other due
-	// obligations. Ignore deliveries from an obsolete provider configuration.
-	err := repository.db.NewRaw(`SELECT recheck.id FROM matching_local_recheck recheck
-		WHERE recheck.state='waiting' AND recheck.next_recheck_at<=now()
+	// A batch of active exact claims must not hide other due obligations.
+	err := repository.db.NewRaw(`SELECT r.id FROM matching_local_recheck r
+		WHERE r.state='waiting' AND r.next_recheck_at<=now()
 		AND NOT EXISTS (
-			SELECT 1 FROM river_job job WHERE job.kind IN (?,?) AND job.state IN (?)
-			AND job.args->>'recheck_id'=recheck.id::text
-			AND (job.args->>'due')::timestamptz=recheck.next_recheck_at
-			AND job.args->>'configuration_identity'=(SELECT setting_value FROM app_setting
-				WHERE setting_name='musicbrainz_config_identity')
+			SELECT 1 FROM river_job j WHERE j.kind IN (?,?) AND j.state IN (?)
+			AND `+matchingLocalRecheckExactClaimSQL+` AND `+matchingLocalRecheckOwnsDeliverySQL+`
 		)
-		ORDER BY recheck.next_recheck_at,recheck.id LIMIT ?`,
+		ORDER BY r.next_recheck_at,r.id LIMIT ?`,
 		MatchingLocalRecheckFetchJobKind, MatchingLocalRecheckSettlementJobKind,
 		bun.List(matchingLocalRecheckActiveJobStates), limit).Scan(ctx, &ids)
 	return ids, err
@@ -183,7 +180,13 @@ func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID
 		incumbent.ProviderReleaseID == uuid.Nil || incumbent.LocalReleaseID == uuid.Nil || len(incumbent.Sources) == 0 {
 		return nil, incumbent, errors.New("local matching recheck incumbent is invalid")
 	}
-	local, err := readMatchingLocalSelectionSnapshotTx(ctx, tx, []uuid.UUID{incumbent.ProviderReleaseID})
+	releaseIDs := []uuid.UUID{incumbent.ProviderReleaseID}
+	if lock {
+		if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, releaseIDs, false); err != nil {
+			return nil, incumbent, err
+		}
+	}
+	local, err := readMatchingLocalSelectionSnapshotTx(ctx, tx, releaseIDs)
 	if err != nil {
 		return nil, incumbent, err
 	}
@@ -237,6 +240,15 @@ func (repository *IncomingMatchCandidateRepository) PostponeMatchingLocalRecheck
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return fmt.Errorf("postpone Local matching recheck: lock provider configuration: %w", err)
 		}
+		if target.HandoffID != uuid.Nil {
+			_, _, err := lockMatchingLocalRecheckTarget(ctx, tx, target)
+			if errors.Is(err, ErrIncomingMatchConflict) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
 		var updated time.Time
 		err := tx.NewRaw(`UPDATE matching_local_recheck SET next_recheck_at=?
 			WHERE id=? AND next_recheck_at=? AND state='waiting' AND next_recheck_at<?
@@ -248,6 +260,9 @@ func (repository *IncomingMatchCandidateRepository) PostponeMatchingLocalRecheck
 			return nil
 		}
 		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM matching_local_recheck_handoff WHERE recheck_id=?`, target.ID); err != nil {
 			return err
 		}
 		return enqueueMatchingLocalRecheckDueTx(ctx, tx, repository.riverInserter, target.ID, updated)
@@ -295,6 +310,17 @@ func lockMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, expected Mat
 	}
 	if err != nil {
 		return nil, incumbent, err
+	}
+	if expected.HandoffID != uuid.Nil {
+		var owned bool
+		if err := tx.NewRaw(`SELECT EXISTS (
+			SELECT 1 FROM matching_local_recheck_handoff WHERE recheck_id=? AND id=? AND due_at=?
+		)`, expected.ID, expected.HandoffID, expected.Next).Scan(ctx, &owned); err != nil {
+			return nil, incumbent, err
+		}
+		if !owned {
+			return nil, incumbent, ErrIncomingMatchConflict
+		}
 	}
 	current, incumbent, err := readMatchingLocalRecheckTarget(ctx, tx, expected.ID, true)
 	if err != nil {

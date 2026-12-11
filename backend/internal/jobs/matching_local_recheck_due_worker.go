@@ -8,10 +8,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
-const MatchingLocalRecheckQueue = service.MatchingLocalRecheckQueue
+const MatchingLocalRecheckQueue = persistence.MatchingLocalRecheckQueue
 const matchingLocalRecheckLocalTimeout = 10 * time.Minute
 
 type matchingLocalRecheckDueRunner interface {

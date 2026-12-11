@@ -8,14 +8,6 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// Migrated delivery rows remain in operation history, but the pending request
-// or its real publication successor now owns any live issue.
-const currentPublicationReconciliationVisible = `NOT (op.kind='publication_reconcile_v1' AND (
-	op.stage='retired' OR (op.stage='waiting' AND EXISTS (
-		SELECT 1 FROM scan_pipeline_publication_request request WHERE request.parent_operation_id=op.id
-	))
-))`
-
 func recordScanPipelinePublication(ctx context.Context, tx bun.IDB, parent, child uuid.UUID) error {
 	if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_publication
 		SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM scan_pipeline_operation_end WHERE operation_id=?)
@@ -78,16 +70,6 @@ func recordScanPipelinePublicationManual(ctx context.Context, tx bun.IDB, epoch,
 		SET settled_at=?,manual=true WHERE output_epoch=? AND position_id=? AND settled_at IS NULL`,
 		failed.FinishedAt, epoch, position).Exec(ctx); err != nil {
 		return fmt.Errorf("record manual pending publication update before explicit retry: %w", err)
-	}
-	if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_operation_end(operation_id,stage,settled_at,manual)
-		SELECT op.id,op.stage,GREATEST(op.finished_at,?),true
-		FROM publication_reconciliation_event event JOIN operation op ON op.id=event.operation_id
-		WHERE event.output_epoch=? AND event.position_id=? AND event.state='completed'
-		  AND op.stage='waiting' AND op.safe_error=?
-		  AND NOT EXISTS (SELECT 1 FROM scan_pipeline_publication WHERE parent_operation_id=op.id)
-		  AND NOT EXISTS (SELECT 1 FROM scan_pipeline_publication_request WHERE parent_operation_id=op.id)
-		ON CONFLICT DO NOTHING`, failed.FinishedAt, epoch, position, PublicationReconciliationBusyAttemptReason).Exec(ctx); err != nil {
-		return fmt.Errorf("record manual publication blocker before explicit retry: %w", err)
 	}
 	return nil
 }

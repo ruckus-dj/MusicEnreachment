@@ -182,45 +182,6 @@ func TestCurrentOperationsExposeRetryTimeWithoutChangingOperationState(t *testin
 	}
 }
 
-func TestCurrentOperationsExposeReconciliationDependencyWithoutRetryAuthorization(t *testing.T) {
-	t.Parallel()
-	parked := persistence.Operation{ID: uuid.New(), Kind: "publication_reconcile_v1", State: "failed", Stage: "waiting"}
-	blocker := uuid.New()
-	scheduledAt := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC)
-	repository := &currentOperationsAPIRepository{
-		transitionOperationsRepository: &transitionOperationsRepository{rows: map[uuid.UUID]*persistence.Operation{parked.ID: &parked}},
-		rows: []persistence.CurrentOperationRow{{
-			Operation: parked,
-			ReconciliationDependency: &persistence.PublicationReconciliationDependency{
-				Kind: "blocking_publication", OperationID: blocker, State: "running", DisplayState: "waiting_retry", Stage: "preparing",
-				RetryScheduledAt: &scheduledAt,
-			},
-		}},
-	}
-	router := chi.NewRouter()
-	api.RegisterAll(api.New(router), api.Dependencies{Operations: service.NewOperations(repository)})
-	body := decodeOperationBody(t, transitionRequest(t, router, http.MethodGet, "/operations/current?status=failed", ""))
-	rows, ok := body["operations"].([]any)
-	if !ok || len(rows) != 1 {
-		t.Fatalf("unexpected current list: %v", body)
-	}
-	row, ok := rows[0].(map[string]any)
-	if !ok || row["state"] != "failed" || row["stage"] != "waiting" {
-		t.Fatalf("unexpected parked row: %v", rows[0])
-	}
-	dependency, ok := row["reconciliation_dependency"].(map[string]any)
-	if !ok || len(dependency) != 6 || dependency["kind"] != "blocking_publication" ||
-		dependency["operation_id"] != blocker.String() || dependency["state"] != "running" ||
-		dependency["display_state"] != "waiting_retry" ||
-		dependency["stage"] != "preparing" || dependency["retry_scheduled_at"] != scheduledAt.Format(time.RFC3339) {
-		t.Fatalf("unexpected dependency: %v", row["reconciliation_dependency"])
-	}
-	detail := decodeOperationBody(t, transitionRequest(t, router, http.MethodGet, "/operations/"+parked.ID.String(), ""))
-	if _, present := detail["reconciliation_dependency"]; present {
-		t.Fatal("ordinary operation snapshot unexpectedly includes current-list dependency")
-	}
-}
-
 func (repository *activeSourceScanAPIRepository) ListActiveSourceScanOperations(context.Context) ([]persistence.Operation, error) {
 	return []persistence.Operation{repository.scan}, nil
 }

@@ -41,7 +41,7 @@ func (repository *automaticLyricsRetryRepository) ReadPublicationAssetPreparatio
 }
 
 func (*automaticLyricsRetryRepository) CommitPublicationAssetPreparation(
-	context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationPreparedLyrics,
+	context.Context, persistence.RiverInserter, persistence.PublicationDeliveryGuard, persistence.PublicationAssetCurrentInput, persistence.PublicationPreparedLyrics,
 ) (bool, error) {
 	return true, nil
 }
@@ -221,7 +221,8 @@ func newAutomaticLyricsRetryFixture(t *testing.T) *automaticLyricsRetryFixture {
 		Epoch: uuid.New(), CandidateGeneration: uuid.New(), ExpectedPositionID: uuid.New(),
 	}
 	repository := &automaticLyricsRetryRepository{
-		capture:      &persistence.PublicationAssetPreparation{Input: input, Guard: guard},
+		capture: &persistence.PublicationAssetPreparation{Input: input, Guard: guard,
+			Current: persistence.PublicationAssetCurrentInput{LRCLIBEnabled: true}},
 		installation: pinned.installation,
 	}
 	commands := &automaticLyricsRetryCommands{quiescence: true}

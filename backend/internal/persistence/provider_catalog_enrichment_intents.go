@@ -24,7 +24,8 @@ func recordMusicBrainzEnrichmentIntentTx(ctx context.Context, tx bun.Tx, sourceI
 		(provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid, content_revision)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid)
-		DO UPDATE SET content_revision=EXCLUDED.content_revision, next_offset=0, settled_at=NULL
+		DO UPDATE SET content_revision=EXCLUDED.content_revision, next_offset=0, settled_at=NULL,
+			outstanding_deliveries='{}'::jsonb
 		WHERE provider_musicbrainz_enrichment.content_revision < EXCLUDED.content_revision`,
 		sourceID, configID, kind, mbid, revision)
 	if err != nil {

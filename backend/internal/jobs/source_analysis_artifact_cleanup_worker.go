@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -27,7 +28,17 @@ func NewSourceAnalysisArtifactCleanupWorker(repository sourceAnalysisArtifactCle
 	return &SourceAnalysisArtifactCleanupWorker{repository: repository, operations: operations, cleaner: sourcefs.NewCleaner()}
 }
 
-func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job *river.Job[service.SourceAnalysisArtifactCleanupJobArgs]) error {
+func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job *river.Job[service.SourceAnalysisArtifactCleanupJobArgs]) (result error) {
+	if job == nil || job.JobRow == nil || job.Args.OperationID == uuid.Nil || job.ID < 1 {
+		return errCleanupDeliveryFence
+	}
+	deliveryStarted := time.Now()
+	defer func() {
+		logMaintenanceStage(ctx, "staged artifact cleanup", job.Args.OperationID, job.ID, job.Attempt, "delivery", deliveryStarted, result)
+		if result != nil {
+			result = maintenanceDeliveryError{"staged artifact cleanup delivery did not finish", result}
+		}
+	}()
 	operation, err := worker.repository.GetOperation(ctx, job.Args.OperationID)
 	if err != nil {
 		return err
@@ -40,11 +51,17 @@ func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job
 		return err
 	}
 	err = worker.repository.RunSourceAnalysisArtifactCleanupDelivery(ctx, fence, func(ctx context.Context, artifact persistence.SourceAnalysisArtifact) (persistence.SourceAnalysisArtifactCleanupOutcome, error) {
+		started := time.Now()
 		if artifact.CleanupWorkDirectory == "" {
-			return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "The staged analysis artifact could not be cleaned up."}, nil
+			logMaintenanceOutcome(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, "work_directory_missing", true)
+			return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "The registered work directory is unavailable."}, nil
 		}
 		_, err := worker.cleaner.RemoveRegistered(ctx, artifact.CleanupWorkDirectory, artifact.RelativeOutputPath)
+		logMaintenanceStage(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, err)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "Staged artifact cleanup timed out."}, nil
+			}
 			return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "The staged analysis artifact could not be cleaned up."}, nil
 		}
 		return persistence.SourceAnalysisArtifactCleanupOutcome{Succeeded: true}, nil

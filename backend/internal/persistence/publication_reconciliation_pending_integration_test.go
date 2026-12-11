@@ -13,7 +13,7 @@ import (
 
 func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testing.T) {
 	t.Parallel()
-	repo, ctx, epoch, position := reconciliationDeliveryFixture(t)
+	repo, ctx, epoch, position := pendingPublicationFixture(t)
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := repo.db.ExecContext(ctx, query, args...); err != nil {
@@ -23,7 +23,7 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 	request := func(ctx context.Context, tx bun.Tx) error {
 		return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position, position}, []string{"source_selection"})
 	}
-	read := func() *PublicationReconciliationDeliveryGuard {
+	read := func() *PendingPublicationUpdate {
 		t.Helper()
 		guard, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position)
 		if err != nil {
@@ -67,7 +67,7 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 	}
 	var rows int
 	if err := repo.db.NewRaw(`SELECT (SELECT count(*) FROM operation) +
-		(SELECT count(*) FROM river_job) + (SELECT count(*) FROM publication_reconciliation_event)`).Scan(ctx, &rows); err != nil || rows != 0 {
+		(SELECT count(*) FROM river_job)`).Scan(ctx, &rows); err != nil || rows != 0 {
 		t.Fatalf("pending work created execution rows: %d, %v", rows, err)
 	}
 	parent := uuid.New()
@@ -78,12 +78,12 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	ack := func(guard PublicationReconciliationDeliveryGuard) bool {
+	ack := func(guard PendingPublicationUpdate) bool {
 		t.Helper()
 		var ok bool
 		if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			var err error
-			ok, err = repo.AcknowledgePublicationReconciliationDeliveryWith(ctx, tx, guard)
+			ok, err = repo.AcknowledgePendingPublicationUpdateWith(ctx, tx, guard)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -123,5 +123,89 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 		WHERE parent_operation_id=? AND output_epoch=? AND position_id=? AND generation=?`,
 		parent, epoch, position, latest.ObservedGeneration).Scan(ctx, &settled); err != nil || !settled {
 		t.Fatalf("no-op did not settle the scan generation: %v, %v", settled, err)
+	}
+}
+
+func TestReconciliationDemandSurvivesFirstPublicationSettlementPostgreSQL(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []string{"installed", "abandoned"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx := t.Context()
+			f := newPublicationExecutionFixture(t)
+			repo := NewSetupManagerRepository(f.db)
+			epoch, position := f.guard.Epoch, f.guard.ExpectedPositionID
+			request := func(ctx context.Context, tx bun.Tx) error {
+				return repo.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"source_selection"})
+			}
+			rollback := errors.New("roll back input mutation")
+			if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				if err := request(ctx, tx); err != nil {
+					return err
+				}
+				return rollback
+			}); !errors.Is(err, rollback) {
+				t.Fatal(err)
+			}
+			var rows int
+			if err := f.db.NewRaw(`SELECT count(*) FROM publication_reconciliation_request`).Scan(ctx, &rows); err != nil || rows != 0 {
+				t.Fatalf("rolled-back request persisted: rows=%d, error=%v", rows, err)
+			}
+			if err := f.db.RunInTx(ctx, nil, request); err != nil {
+				t.Fatal(err)
+			}
+
+			// Leave settlement uncommitted on a separate connection. A producer
+			// must still see the retained first attempt, not a gap with no owner.
+			settlement, err := f.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = settlement.Rollback() }()
+			if outcome == "installed" {
+				if _, err := settlement.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
+					ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+					VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, f.guard.CandidateGeneration); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := settlement.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := settlement.ExecContext(ctx, `UPDATE operation SET state='succeeded',stage='succeeded',finished_at=now() WHERE id=?`, f.guard.OperationID); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.RunInTx(ctx, nil, request); err != nil {
+				t.Fatal(err)
+			}
+			if pending, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position); err != nil || pending != nil {
+				t.Fatalf("work became actionable before first settlement: %+v, %v", pending, err)
+			}
+			var releaseID uuid.UUID
+			if err := f.db.NewRaw(`SELECT release_id FROM release_track WHERE id=?`, position).Scan(ctx, &releaseID); err != nil {
+				t.Fatal(err)
+			}
+			guard := PendingPublicationUpdate{OutputEpoch: epoch, PositionID: position, ObservedGeneration: 2}
+			if acknowledged, err := repo.AcknowledgePublicationReconciliationUnpublished(ctx, releaseID, guard); err != nil || acknowledged {
+				t.Fatalf("retained first attempt acknowledged as unpublished: %v, %v", acknowledged, err)
+			}
+			if err := settlement.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			pending, err := repo.ReadPendingPublicationUpdate(ctx, epoch, position)
+			if err != nil || pending == nil || *pending != guard {
+				t.Fatalf("latest generation lost across first settlement: %+v, %v", pending, err)
+			}
+			facts, err := repo.ResolvePublicationReconciliationContext(ctx, guard)
+			if err != nil || facts == nil || facts.HasCurrentPublication != (outcome == "installed") ||
+				len(facts.DirtyScopes) != 1 || facts.DirtyScopes[0].Generation != 2 {
+				t.Fatalf("wrong reconciliation facts after first settlement: %+v, %v", facts, err)
+			}
+			if acknowledged, err := repo.AcknowledgePublicationReconciliationUnpublished(ctx, releaseID, guard); err != nil || acknowledged != (outcome == "abandoned") {
+				t.Fatalf("acknowledge unpublished after %s settlement: %v, %v", outcome, acknowledged, err)
+			}
+			if err := f.db.NewRaw(`SELECT (SELECT count(*) FROM operation) + (SELECT count(*) FROM river_job)`).Scan(ctx, &rows); err != nil || rows != 2 {
+				t.Fatalf("pending reconciliation created work outside first admission: rows=%d, error=%v", rows, err)
+			}
+		})
 	}
 }

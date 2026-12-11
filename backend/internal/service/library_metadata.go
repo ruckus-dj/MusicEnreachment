@@ -216,7 +216,11 @@ func (service *LibraryMetadataService) update(ctx context.Context, scope library
 		return LibraryMetadataResult{}, errors.New("library metadata is unavailable")
 	}
 	if service.coordinator != nil {
-		release, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+		// Owner-row revision checks coordinate concurrent metadata saves. Still
+		// exclude native publication mutations across their check/install/commit.
+		release, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{
+			{Key: GlobalPublicationMutationResource, Mode: publication.Shared},
+		})
 		if err != nil {
 			return LibraryMetadataResult{}, fmt.Errorf("acquire library metadata mutation resource: %w", err)
 		}
@@ -288,6 +292,11 @@ func (service *LibraryMetadataService) update(ctx context.Context, scope library
 			field.Value = canonical
 		}
 		current.Envelope.Desired[name] = field
+	}
+	// The merge must be based on the revision the caller confirmed, not just
+	// written over a row that happens to reach that revision before the CAS.
+	if current.Revision != expected {
+		return LibraryMetadataResult{}, fmt.Errorf("update library metadata: %w", ErrLibraryMetadataConflict)
 	}
 	result, err := service.repository.UpdateMetadata(ctx, scope, releaseID, ownerID, expected, current.Envelope, artist)
 	if errors.Is(err, persistence.ErrLibraryMetadataArtistNotFound) {

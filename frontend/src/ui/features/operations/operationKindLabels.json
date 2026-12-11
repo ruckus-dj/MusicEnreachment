@@ -22,7 +22,6 @@
     "prepare_publication_cover": { "en": "Prepare publication cover", "ru": "Подготовка обложки для публикации" },
     "delete_library_v1": { "en": "Library removal", "ru": "Удаление из медиатеки" },
     "cleanup_publication_sources_v1": { "en": "Published source cleanup", "ru": "Очистка исходных файлов публикации" },
-    "publication_reconcile_v1": { "en": "Publication recovery", "ru": "Восстановление публикации" },
     "retry_publication_sources_v1": { "en": "Source cleanup retry", "ru": "Повторная очистка исходных файлов публикации" },
     "obsolete_publication_output_cleanup_v1": { "en": "Obsolete publication cleanup", "ru": "Очистка устаревших файлов публикации" },
     "refresh_genre_catalog_v1": { "en": "Genre catalog refresh", "ru": "Обновление каталога жанров" }

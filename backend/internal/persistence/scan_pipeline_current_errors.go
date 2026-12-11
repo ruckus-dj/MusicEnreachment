@@ -54,7 +54,6 @@ func (repository *SourceInventoryRepository) ReadScanPipelineCurrentErrors(
 			scanPipelineCurrentErrorsSQL,
 			string(input),
 			bun.Ident("parent.id"),
-			PublicationReconciliationBusyAttemptReason,
 			maxScanPipelineArtworkFailures+1,
 		).Scan(ctx, &rows)
 	})
@@ -81,7 +80,7 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 	ops AS (
 		SELECT work.scan_operation_id,work.scan_attempt,op.id,op.kind,op.state,op.stage,op.finished_at,
 			op.safe_error,op.input_snapshot,
-			op.kind IN ('publication_reconcile_v1','publish_track_v1') AS publication,
+			op.kind = 'publish_track_v1' AS publication,
 			run.quiesced_at IS NOT NULL OR EXISTS (
 				SELECT 1 FROM matching_run_target old_target
 				JOIN incoming_matching_generation generation ON generation.group_id=old_target.group_id
@@ -117,28 +116,15 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 	),
 	publication_errors AS (
 		SELECT op.scan_operation_id,op.scan_attempt,op.id FROM ops op
-		WHERE op.publication AND op.state='failed'
-			AND ` + currentPublicationReconciliationVisible + `
+		WHERE op.kind='publish_track_v1' AND op.state='failed'
 			-- A newer attempt must own the same position, epoch and intent.
-			AND NOT (op.kind='publish_track_v1' AND EXISTS (
+			AND NOT EXISTS (
 				SELECT 1 FROM track_publication_attempt attempt JOIN operation newer ON newer.id=attempt.operation_id
 				WHERE attempt.position_id=(op.input_snapshot->>'position_id')::uuid
 					AND attempt.epoch=(op.input_snapshot->>'output_epoch')::uuid
 					AND attempt.intent_kind=op.input_snapshot->>'intent_kind'
 					AND newer.id<>op.id AND newer.created_at>op.finished_at
-			))
-			AND NOT (op.kind='publication_reconcile_v1' AND EXISTS (
-				SELECT 1 FROM publication_reconciliation_event event
-				JOIN publication_reconciliation_request request USING(output_epoch,position_id)
-				WHERE event.operation_id=op.id AND (
-					(op.stage='waiting' AND op.safe_error=? AND request.reconciled_generation>=event.observed_generation)
-					OR EXISTS (
-						SELECT 1 FROM publication_reconciliation_event newer
-						WHERE newer.output_epoch=event.output_epoch AND newer.position_id=event.position_id
-							AND newer.id<>event.id AND newer.observed_generation>event.observed_generation
-					)
-				)
-			))
+			)
 	),
 	albums AS (
 		SELECT work.scan_operation_id,work.scan_attempt,album.apply_operation_id,album.artwork_failure_release_id,

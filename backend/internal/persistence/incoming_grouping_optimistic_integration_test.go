@@ -150,6 +150,39 @@ func TestIncomingGroupingRefreshFallsBackAfterRepeatedInvalidationPostgreSQL(t *
 	}
 }
 
+func TestIncomingGroupingOptimisticPublicationDoesNotLockUnrelatedSourceRowsPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	root := SourceRoot{DisplayName: "Unrelated root", ConfiguredPath: "/unrelated", ProcessingMode: "in_place"}
+	if err := NewSourceInventoryRepository(db).CreateSourceRoot(ctx, &root); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	if err := lockSourceMutationCompatibility(ctx, holder); err != nil {
+		t.Fatal(err)
+	}
+	if err := holder.NewRaw(`SELECT id FROM source_root WHERE id=? FOR UPDATE`, root.ID).Scan(ctx, new(uuid.UUID)); err != nil {
+		t.Fatal(err)
+	}
+
+	repository := NewIncomingGroupingRepository(db)
+	if err := repository.RefreshIfNeeded(ctx, func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+		return current, nil
+	}); err != nil {
+		t.Fatalf("optimistic refresh while an unrelated source writer holds a root: %v", err)
+	}
+	state, err := repository.State(ctx)
+	if err != nil || state.NeedsRefresh {
+		t.Fatalf("grouping state = %+v, %v; want clean", state, err)
+	}
+}
+
 func waitGroupingTestSignal(t *testing.T, ctx context.Context, signal <-chan struct{}, what string) {
 	t.Helper()
 	select {

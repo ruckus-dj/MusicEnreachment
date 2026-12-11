@@ -57,16 +57,6 @@ type scanDispatchLocation struct {
 	SafeError    *string   `bun:"safe_error"`
 }
 
-type recordingScanPathValidator struct {
-	delegate service.SourceScanPathValidator
-	calls    int
-}
-
-func (validator *recordingScanPathValidator) ValidateSourcePath(ctx context.Context, path string, rootID *uuid.UUID) (string, error) {
-	validator.calls++
-	return validator.delegate.ValidateSourcePath(ctx, path, rootID)
-}
-
 // TestSourceScanWorkerRiverDispatchPostgreSQL drives the scan worker through the
 // real River dispatcher and real PostgreSQL: a delivery scans, applies and
 // succeeds; a duplicate delivery does not walk the tree again; a traversal that
@@ -102,10 +92,8 @@ func TestSourceScanWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		t.Fatalf("create the source root: %v", err)
 	}
 
-	operations := service.NewOperations(setupManager)
-	pathValidator := &recordingScanPathValidator{delegate: roots}
 	scanRepository := &unreadableScopeScanRepository{scanDispatchRepository: scanDispatchRepository{setupManager, inventory}, path: "locked"}
-	worker := NewSourceScanWorker(scanRepository, operations, pathValidator, registry, platform)
+	worker := NewSourceScanWorker(scanRepository)
 	riverClient, listenerPool := startScanDispatchRiver(t, databaseURL, database, worker)
 	defer listenerPool.Close()
 	defer stopRiverClient(t, riverClient)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 
 	"github.com/google/uuid"
@@ -454,6 +455,9 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			}
 			return transactionManifest, nil
 		},
+	}
+	if album == nil {
+		first.ConfirmedOutputRoot = filepath.Clean(runtimeSettings.OutputDirectory)
 	}
 	if hasReceipt {
 		first.Receipt = &receiptValue

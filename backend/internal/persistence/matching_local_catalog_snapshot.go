@@ -269,8 +269,8 @@ func readMatchingLocalSelectionSnapshotTx(ctx context.Context, tx bun.Tx, ids []
 // decision is stale and ErrIncomingMatchConflict is returned.
 //
 // The caller must use READ COMMITTED and take its output/source gates and any
-// necessary provider_source row locks before calling. Never acquire those row
-// locks after taking the catalog fence: refresh owns them before graph writes.
+// necessary provider_source row locks before calling. The additional catalog
+// locks are acquired without waiting: refresh owns its source before graph writes.
 // Contention acquiring the catalog fence is a transaction error, not stale
 // evidence; retry the whole transaction. No pooled reads or network I/O belong
 // under the fence.
@@ -301,7 +301,7 @@ func ValidateMatchingLocalLayoutEvidenceTx(ctx context.Context, tx bun.Tx, expec
 			return err
 		}
 	}
-	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx); err != nil {
+	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, ids, true); err != nil {
 		return err
 	}
 	catalog, err := readMatchingLocalSelectionHeadersTx(ctx, tx)
@@ -327,43 +327,134 @@ func ValidateMatchingLocalLayoutEvidenceTx(ctx context.Context, tx bun.Tx, expec
 	return nil
 }
 
-// lockMatchingLocalCatalogEvidenceTx freezes every relation that the Local
-// header and layout digests read for the rest of the caller's transaction.
-// Local catalog writers take no advisory gate, so SHARE table locks are the
-// writer-compatible fence: they conflict with the ROW EXCLUSIVE locks taken by
-// LocalProviderRepository.Save and by an accepted provider refresh. Holding them
-// before the reads makes phantom inserts and concurrent updates either visible
-// as a digest change or blocked until this transaction ends.
-//
-// provider_source_entity is locked first because an accepted provider refresh
-// writes source evidence before the shared provider graph; the remaining order
-// follows the same writer path (artist, release, recording) and then the Local
-// release graph order (release credit before track). The credit-before-track
-// order follows LocalProviderRepository.Save, the direct Local writer; a
-// normalized MusicBrainz refresh inserts only the shared track identity. The
-// legacy global track/credit path is not used by normalized provider responses.
-// Cross-provider recordings and artists referenced by a Local layout are covered
-// by provider_recording, provider_artist, and provider_source_entity, so a
-// MusicBrainz refresh cannot change a shortlisted Local layout between
-// validation and application.
-//
-// Do not lock provider_source here: refresh holds that row FOR UPDATE before
-// touching projections, matching the publication provider readers.
-func lockMatchingLocalCatalogEvidenceTx(ctx context.Context, tx bun.Tx) error {
-	// Keep this order explicit. A writer that already holds ROW EXCLUSIVE on one
-	// relation and later needs another must never find this transaction holding
-	// the later lock while waiting for the earlier one.
-	for _, relation := range []string{
-		"provider_source_entity",
-		"provider_artist",
-		"provider_release",
-		"provider_recording",
-		"provider_release_artist_credit",
-		"provider_release_track",
-	} {
-		if _, err := tx.ExecContext(ctx, "LOCK TABLE "+relation+" IN SHARE MODE NOWAIT"); err != nil {
-			return mapMatchingLocalCatalogLockError(fmt.Errorf("lock matching local catalog evidence: guard %s: %w", relation, err))
+func lockMatchingLocalCatalogEvidenceTx(ctx context.Context, tx bun.Tx, ids []uuid.UUID, allHeaders bool) error {
+	lock := func(label, query string, args ...any) error {
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return mapMatchingLocalCatalogLockError(fmt.Errorf("lock matching local catalog evidence: guard %s: %w", label, err))
 		}
+		return nil
+	}
+
+	// Preserve negative header evidence as well: release inserts take a foreign
+	// key lock on the Local provider, and new edges take one on their release.
+	releaseScope, edgeScope, args := "", "", []any{localProviderID}
+	if allHeaders {
+		if err := lock("local provider", `SELECT id FROM provider WHERE id=? FOR UPDATE NOWAIT`, localProviderID); err != nil {
+			return err
+		}
+	} else {
+		if len(ids) == 0 {
+			return errors.New("matching local catalog scope requires selected releases")
+		}
+		releaseScope, edgeScope = " AND id IN (?)", " AND release_id IN (?)"
+		args = append(args, bun.List(ids))
+	}
+	if err := lock("local releases", `SELECT id FROM provider_release WHERE provider_id=?`+releaseScope+
+		` ORDER BY id FOR UPDATE NOWAIT`, args...); err != nil {
+		return err
+	}
+	// The separate statements see any inserts committed before their parent
+	// lock. Lock even absent edges: an existing inactive row can become present.
+	if err := lock("local release credits", `SELECT release_id FROM provider_release_artist_credit
+		WHERE provider_id=?`+edgeScope+` ORDER BY release_id,position FOR SHARE NOWAIT`, args...); err != nil {
+		return err
+	}
+	if err := lock("local release tracks", `SELECT id FROM provider_release_track
+		WHERE provider_id=?`+edgeScope+` ORDER BY id FOR SHARE NOWAIT`, args...); err != nil {
+		return err
+	}
+	if err := lock("header artists", `SELECT a.id FROM provider_artist a WHERE EXISTS (
+		SELECT 1 FROM provider_release_artist_credit c WHERE c.provider_id=? AND c.present AND c.artist_id=a.id`+edgeScope+`
+	) ORDER BY a.id FOR SHARE NOWAIT`, args...); err != nil || len(ids) == 0 {
+		return err
+	}
+
+	if err := lock("shortlisted recordings", `SELECT r.id FROM provider_recording r WHERE EXISTS (
+		SELECT 1 FROM provider_release_track t WHERE t.provider_id=? AND t.release_id IN (?) AND t.present AND t.recording_id=r.id
+	) ORDER BY r.id FOR SHARE NOWAIT`, localProviderID, bun.List(ids)); err != nil {
+		return err
+	}
+	// Recording projections select across sources; prevent a new source from
+	// becoming a better witness. Recording rows and track edges are now stable.
+	const shortlistedRecordingProviders = `SELECT r.provider_id FROM provider_recording r
+		JOIN provider_release_track t ON t.recording_id=r.id
+		WHERE t.provider_id=? AND t.release_id IN (?) AND t.present`
+	var recordingProviders []uuid.UUID
+	if err := tx.NewRaw(shortlistedRecordingProviders+` GROUP BY r.provider_id ORDER BY r.provider_id`,
+		localProviderID, bun.List(ids)).Scan(ctx, &recordingProviders); err != nil {
+		return fmt.Errorf("read shortlisted recording providers: %w", err)
+	}
+	for _, providerID := range recordingProviders {
+		if err := tryLockProviderProjectionMembership(ctx, tx, providerID); err != nil {
+			return err
+		}
+	}
+	if err := lock("shortlisted recording sources", `SELECT id FROM provider_source
+		WHERE provider_id IN (`+shortlistedRecordingProviders+`) ORDER BY id FOR SHARE NOWAIT`, localProviderID, bun.List(ids)); err != nil {
+		return err
+	}
+
+	// Release credit names can come from any release/recording in the configured
+	// MusicBrainz source, not only from projections already mentioning the artist.
+	var creditProviders []uuid.UUID
+	if err := tx.NewRaw(`SELECT DISTINCT p.id FROM provider_release_artist_credit c JOIN provider_artist a ON a.id=c.artist_id
+		JOIN provider p ON p.id=a.provider_id WHERE c.provider_id=? AND c.release_id IN (?) AND c.present AND p.code='musicbrainz'
+		ORDER BY p.id`, localProviderID, bun.List(ids)).Scan(ctx, &creditProviders); err != nil {
+		return fmt.Errorf("read shortlisted MusicBrainz credits: %w", err)
+	}
+	if len(creditProviders) != 0 {
+		var locked bool
+		if err := tx.NewRaw(`SELECT pg_try_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config").Scan(ctx, &locked); err != nil {
+			return fmt.Errorf("lock shortlisted MusicBrainz configuration: %w", err)
+		}
+		if !locked {
+			return ErrMatchingLocalCatalogLocked
+		}
+		if err := tryLockProviderProjectionMembership(ctx, tx, creditProviders[0]); err != nil {
+			return err
+		}
+		source, found, err := catalogMusicBrainzSource(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if found {
+			if err := lock("shortlisted MusicBrainz credit source", `SELECT id FROM provider_source
+				WHERE id=? FOR SHARE NOWAIT`, source.ID); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Fallback credits in Local recording metadata may name a cross-provider
+	// artist. Accepted recording projections' artist writes use the source locks
+	// above; unlike projected credits, these metadata credits need row locks.
+	return lock("shortlisted recording credit artists", `SELECT a.id FROM provider_artist a WHERE a.id IN (
+		SELECT (c.credit->>'artist_id')::uuid FROM provider_release_track t JOIN provider_recording r ON r.id=t.recording_id
+		CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.metadata->'credits')='array'
+			THEN r.metadata->'credits' ELSE '[]'::jsonb END) AS c(credit)
+		WHERE t.provider_id=? AND t.release_id IN (?) AND t.present AND c.credit->>'artist_id' IS NOT NULL
+	) ORDER BY a.id FOR SHARE NOWAIT`, localProviderID, bun.List(ids))
+}
+
+// Runtime source registration participates in this provider-specific fence.
+// Unlike locking the provider FK parent, it does not also block unrelated
+// provider catalog inserts during a selected-release proof.
+func lockProviderProjectionMembership(ctx context.Context, tx bun.Tx, providerID uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?),hashtext(?))`,
+		"provider-projection-membership", providerID.String()); err != nil {
+		return fmt.Errorf("lock provider projection membership: %w", err)
+	}
+	return nil
+}
+
+func tryLockProviderProjectionMembership(ctx context.Context, tx bun.Tx, providerID uuid.UUID) error {
+	var locked bool
+	if err := tx.NewRaw(`SELECT pg_try_advisory_xact_lock_shared(hashtext(?),hashtext(?))`,
+		"provider-projection-membership", providerID.String()).Scan(ctx, &locked); err != nil {
+		return fmt.Errorf("lock matching local provider projection membership: %w", err)
+	}
+	if !locked {
+		return ErrMatchingLocalCatalogLocked
 	}
 	return nil
 }

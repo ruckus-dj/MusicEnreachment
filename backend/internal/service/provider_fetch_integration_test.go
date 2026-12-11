@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -155,9 +156,9 @@ func (failingArtistCardInserter) InsertTx(context.Context, *sql.Tx, river.JobArg
 	return nil, errors.New("queue unavailable")
 }
 
-func TestArtistDiscographySurvivesCardEnqueueFailurePostgreSQL(t *testing.T) {
+func TestArtistDiscographyCompletionRollsBackOnCardEnqueueFailurePostgreSQL(t *testing.T) {
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	db := testpostgres.OpenMigrated(t)
+	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
 	var browseCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -178,13 +179,41 @@ func TestArtistDiscographySurvivesCardEnqueueFailurePostgreSQL(t *testing.T) {
 	cache := persistence.NewProviderCacheRepository(db)
 	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache).
 		WithDurableOperations(nil, failingArtistCardInserter{})
+	if err := fetch.EnsureArtistDiscography(ctx, artist); err == nil || !strings.Contains(err.Error(), "queue unavailable") {
+		t.Fatalf("failed card enqueue must fail discography completion: %v", err)
+	}
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist}
+	if snapshot, err := cache.ReadArtistDiscography(ctx, key); err != nil || snapshot != nil {
+		t.Fatalf("completion survived a failed enqueue: %v, %v", snapshot, err)
+	}
+	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch.WithDurableOperations(nil, client)
 	for range 2 {
 		if err := fetch.EnsureArtistDiscography(ctx, artist); err != nil {
-			t.Fatalf("discography failed after card enqueue error: %v", err)
+			t.Fatalf("retry discography completion with working queue: %v", err)
 		}
 	}
-	if browseCalls.Load() != 1 {
-		t.Fatalf("browse requests = %d, want one", browseCalls.Load())
+	if snapshot, err := cache.ReadArtistDiscography(ctx, key); err != nil || snapshot == nil {
+		t.Fatalf("successful retry did not persist completion: %v, %v", snapshot, err)
+	}
+	var queued int
+	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'artist_mbid'=?`,
+		(persistence.MusicBrainzArtistCardArgs{}).Kind(), artist).Scan(ctx, &queued); err != nil || queued != 1 {
+		t.Fatalf("successful retry must commit one card delivery: count=%d, error=%v", queued, err)
+	}
+	if browseCalls.Load() != 2 {
+		t.Fatalf("browse requests = %d, want one failed completion and one successful retry", browseCalls.Load())
 	}
 }
 

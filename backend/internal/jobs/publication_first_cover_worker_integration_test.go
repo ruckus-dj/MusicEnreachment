@@ -30,8 +30,8 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 	}{
 		{name: "a different writer repairs the current decision before settlement", repair: true},
 		{name: "exhausted missing front is actionable but never absence"},
-		{name: "cancelled delivery cannot strand demand or renew its budget", orphan: "cancelled"},
-		{name: "pruned delivery cannot strand demand or renew its budget", orphan: "pruned"},
+		{name: "cancelled provider delivery hands off fallback", orphan: "cancelled"},
+		{name: "deleted provider delivery is replaced without claiming exhaustion", orphan: "pruned"},
 		{name: "unlinked malformed witness settles without replacing the image", orphan: "cancelled", local: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -132,7 +132,7 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch scenario.orphan {
-			case "cancelled":
+			case "cancelled", "pruned":
 				if err := InstallRiverTerminalTrigger(ctx, db.DB); err != nil {
 					t.Fatal(err)
 				}
@@ -166,7 +166,11 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 				case <-listenCtx.Done():
 					t.Fatal("terminal listener did not subscribe")
 				}
-				if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, execution.ID); err != nil {
+				mutation := `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`
+				if scenario.orphan == "pruned" {
+					mutation = `DELETE FROM river_job WHERE id=?`
+				}
+				if _, err := db.ExecContext(ctx, mutation, execution.ID); err != nil {
 					t.Fatal(err)
 				}
 				select {
@@ -175,19 +179,23 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 						t.Fatal(err)
 					}
 				case <-listenCtx.Done():
-					t.Fatal("cancelled cover delivery did not wake live recovery")
-				}
-			case "pruned":
-				if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, execution.ID); err != nil {
-					t.Fatal(err)
-				}
-				if err := manager.RecoverAutomaticFirstCoverDeliveries(ctx, 0, client); err != nil {
-					t.Fatal(err)
+					t.Fatal("lost or terminal cover delivery did not wake live recovery")
 				}
 			default:
 				if err := manager.FinishAutomaticAlbumFirstCover(ctx, args, execution, true, client); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if scenario.orphan != "" && !scenario.local {
+				var fallback bool
+				if err := db.NewRaw(`SELECT COALESCE((job.args->>'fallback')::boolean,false)
+					FROM scan_pipeline_album album JOIN river_job job ON job.id=album.job_id
+					WHERE album.apply_operation_id=? AND job.kind=? AND job.id<>? AND job.state='available'`, applyID, args.Kind(), execution.ID).
+					Scan(ctx, &fallback); err != nil || fallback != (scenario.orphan == "cancelled") {
+					t.Fatalf("recovered cover delivery fallback=%t: %v", fallback, err)
+				}
+				readiness(false)
+				return
 			}
 			if !scenario.repair {
 				if _, err := manager.EnqueueAutomaticAlbumFirstCover(ctx, request, positionID, editionID, client); !errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverUnavailable) {

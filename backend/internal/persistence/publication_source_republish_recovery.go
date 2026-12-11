@@ -86,7 +86,7 @@ func (repository *SetupManagerRepository) resumeSourceRepublishPreparation(
 			return nil
 		}
 
-		input, err := DecodePublicationInputs(attempt.FrozenInputs)
+		input, err := publicationExecutionInputs(attempt)
 		if err != nil {
 			return fmt.Errorf("resume source-republish preparation: decode frozen inputs: %w", err)
 		}
@@ -126,20 +126,24 @@ func (repository *SetupManagerRepository) resumeSourceRepublishPreparation(
 		if !sourceRepublishCurrent(current, authority, input, guard.Epoch) {
 			return nil
 		}
-		lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
-			input.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, input.SourceRepublish.LyricsAuthority.Desired)
-		if err != nil {
-			return fmt.Errorf("resume source-republish preparation: validate lyrics authority: %w", err)
-		}
-		if !lyricsCurrent {
-			return nil
-		}
-		coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, input.SourceRepublish.Cover, false)
-		if err != nil {
-			return fmt.Errorf("resume source-republish preparation: validate cover authority: %w", err)
-		}
-		if !coverCurrent {
-			return nil
+		if attempt.SourceRepublishStart != nil {
+			if live, err := lockCurrentSourceRepublishAssociation(ctx, tx, attempt, input); err != nil || !live {
+				return err
+			}
+			if evidence.kind == sourceRepublishTargetInstalledAfterReplacement &&
+				!sameJSONValue(mustPublicationJSON(evidence.identity), mustPublicationJSON(attempt.SourceRepublishStart.Candidate)) {
+				return nil
+			}
+		} else {
+			lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
+				input.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, input.SourceRepublish.LyricsAuthority.Desired)
+			if err != nil || !lyricsCurrent {
+				return err
+			}
+			coverCurrent, err := validateSourceRepublishCoverAuthorityTx(ctx, tx, attempt.PositionID, input.SourceRepublish.Cover, false)
+			if err != nil || !coverCurrent {
+				return err
+			}
 		}
 		if _, err := validateSourceRepublishAttemptNamespace(ctx, tx, attempt, input); err != nil {
 			if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {

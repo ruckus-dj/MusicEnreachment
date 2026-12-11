@@ -18,9 +18,9 @@ func upsertCanonicalFingerprintResult(ctx context.Context, tx bun.IDB, digest []
 	if len(digest) != 32 || candidate.ID == uuid.Nil {
 		return nil, fmt.Errorf("upsert canonical source fingerprint: valid digest and candidate identity are required")
 	}
-	// SHA application normally already owns this row lock. Taking it here too
-	// serializes fingerprint promotion with other writers for the same digest.
-	if err := tx.NewRaw(`SELECT id FROM media_variant WHERE source_sha256=? FOR UPDATE`, digest).Scan(ctx, new(uuid.UUID)); err != nil && err != sql.ErrNoRows {
+	// All SHA-keyed writers arbitrate on the canonical variant, including
+	// the first fingerprint insertion before a result row exists.
+	if err := tx.NewRaw(`SELECT id FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, digest).Scan(ctx, new(uuid.UUID)); err != nil {
 		return nil, fmt.Errorf("upsert canonical source fingerprint: lock source digest: %w", err)
 	}
 

@@ -1,12 +1,14 @@
 package musicbrainz
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -15,7 +17,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"go.uploadedlobster.com/mbtypes"
 	mb "go.uploadedlobster.com/musicbrainzws2"
 	"golang.org/x/time/rate"
 )
@@ -37,7 +38,6 @@ type ProviderOptions struct {
 }
 
 type Provider struct {
-	client     *mb.Client
 	httpClient *http.Client
 	endpoint   string
 	gate       *PublicRateGate
@@ -142,9 +142,8 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 	}
 	// Only direct lookups suppress redirects; searches retain the configured policy.
 	copyClient := *httpClient
-	// All provider calls use callContext. A second deadline on the HTTP client
-	// can cancel the transport before our context records the deadline cause.
-	// The SDK flattens the resulting HTTP client timeout into a string.
+	// The governed transport owns the separate admission and wire deadlines.
+	// A client timeout would combine the two and hide the phase that expired.
 	copyClient.Timeout = 0
 	previousRedirect := copyClient.CheckRedirect
 	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -160,10 +159,7 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 		return nil
 	}
 	httpClient = &copyClient
-	client := mb.NewWithHTTPClient(mb.AppInfo{Name: "MeloTrove", Version: "0.1.0", URL: "https://github.com/ruckus/MusicEnreachment"}, httpClient)
-	client.SetUserAgent(providerUserAgent)
-	client.SetBaseURL(endpoint)
-	return &Provider{client: client, httpClient: httpClient, endpoint: endpoint, gate: gate}, nil
+	return &Provider{httpClient: httpClient, endpoint: endpoint, gate: gate}, nil
 }
 
 func endpointHost(endpoint string) string {
@@ -220,9 +216,9 @@ func (p *Provider) lookupStatus(c *responseCollector, kind, id string) error {
 		if status == http.StatusTooManyRequests || status >= 500 {
 			return nil // Preserve existing temporary-unavailable classification.
 		}
-		return errors.New("unexpected musicbrainz lookup status")
+		return &httpStatusError{status: status}
 	}
-	return errors.New("invalid musicbrainz entity redirect")
+	return fmt.Errorf("%w: invalid entity redirect", ErrInvalidResponse)
 }
 
 // lookupOriginHost compares effective ports, including the HTTP default.
@@ -238,10 +234,8 @@ func lookupOriginHost(u *url.URL) string {
 	return originHost(u)
 }
 
-var errMusicBrainzRequestDeadline = errors.New("musicbrainz request deadline")
-
 func (p *Provider) callContext(ctx context.Context) (context.Context, context.CancelFunc, *responseCollector) {
-	ctx, cancel := context.WithTimeoutCause(ctx, RequestTimeout, errMusicBrainzRequestDeadline)
+	ctx, cancel := context.WithCancel(ctx)
 	collector := &responseCollector{}
 	return context.WithValue(ctx, requestCollectorKey{}, collector), cancel, collector
 }
@@ -250,42 +244,37 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (LookupResult, e
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz artist id")
 	}
-	started := time.Now()
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
 	collector.directLookup = true
-	artist, err := p.client.LookupArtist(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
-		"genres", "url-rels",
-	}})
-	if lookupErr := p.lookupStatus(collector, "artist", id); lookupErr != nil {
-		return LookupResult{}, lookupErr
+	if err := p.lookup(ctx, collector, "artist", id, "genres url-rels"); err != nil {
+		return LookupResult{}, err
 	}
-	if err != nil {
-		return LookupResult{}, safeProviderError(ctx, err)
-	}
-	if err := validateCapturedResponse(collector); err != nil {
+	started := time.Now()
+	var artist mb.Artist
+	if err := decodeCapturedResponse(collector, &artist); err != nil {
 		return LookupResult{}, err
 	}
 	rawBody := collector.last()
 	if err := ValidateLookupPayload("artist", id, rawBody); err != nil {
-		return LookupResult{}, err
+		return LookupResult{}, ErrInvalidResponse
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &raw); err != nil {
-		return LookupResult{}, errors.New("invalid musicbrainz artist response")
+		return LookupResult{}, ErrInvalidResponse
 	}
 	var rawID, name string
 	if unmarshalString(raw["id"], &rawID) != nil || !validMBID(rawID) ||
 		!strings.EqualFold(rawID, id) || !strings.EqualFold(string(artist.ID), id) {
-		return LookupResult{}, errors.New("invalid musicbrainz lookup entity id")
+		return LookupResult{}, ErrInvalidResponse
 	}
 	if unmarshalString(raw["name"], &name) != nil || name != artist.Name || strings.TrimSpace(name) == "" {
-		return LookupResult{}, errors.New("invalid musicbrainz lookup entity name")
+		return LookupResult{}, ErrInvalidResponse
 	}
 	if _, _, err := parseScore(raw["score"]); err != nil {
-		return LookupResult{}, err
+		return LookupResult{}, ErrInvalidResponse
 	}
-	slog.DebugContext(ctx, "musicbrainz direct lookup completed", "kind", "artist", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds())
+	slog.DebugContext(ctx, "musicbrainz direct lookup completed", append([]any{"kind", "artist", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds()}, directLookupLogAttrs(ctx)...)...)
 	return LookupResult{Entity: projectEntity(raw, rawBody, string(artist.ID), "", artist.Name, artist.Score), Raw: cloneRaw(rawBody)}, nil
 }
 
@@ -293,38 +282,33 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (LookupResult, 
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz release id")
 	}
-	started := time.Now()
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
 	collector.directLookup = true
-	release, err := p.client.LookupRelease(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
-		"artists", "artist-credits", "recordings", "labels", "release-groups", "genres", "isrcs",
-		"recording-level-rels", "work-level-rels", "work-rels", "artist-rels", "url-rels",
-	}})
-	if lookupErr := p.lookupStatus(collector, "release", id); lookupErr != nil {
-		return LookupResult{}, lookupErr
+	if err := p.lookup(ctx, collector, "release", id, "artists artist-credits recordings labels release-groups genres isrcs "+
+		"recording-level-rels work-level-rels work-rels artist-rels url-rels"); err != nil {
+		return LookupResult{}, err
 	}
-	if err != nil {
-		return LookupResult{}, safeProviderError(ctx, err)
-	}
-	if err := validateCapturedResponse(collector); err != nil {
+	started := time.Now()
+	var release mb.Release
+	if err := decodeCapturedResponse(collector, &release); err != nil {
 		return LookupResult{}, err
 	}
 	rawBody := collector.last()
 	if err := ValidateLookupPayload("release", id, rawBody); err != nil {
-		return LookupResult{}, err
+		return LookupResult{}, ErrInvalidResponse
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &raw); err != nil {
-		return LookupResult{}, errors.New("invalid musicbrainz release response")
+		return LookupResult{}, ErrInvalidResponse
 	}
 	if err := validateLookupEntity(raw, id, string(release.ID), release.Title); err != nil {
-		return LookupResult{}, err
+		return LookupResult{}, ErrInvalidResponse
 	}
 	var media []json.RawMessage
 	mediaRaw := raw["media"]
 	mediaComplete := !isMissingOrNull(mediaRaw) && json.Unmarshal(mediaRaw, &media) == nil
-	slog.DebugContext(ctx, "musicbrainz direct lookup completed", "kind", "release", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds())
+	slog.DebugContext(ctx, "musicbrainz direct lookup completed", append([]any{"kind", "release", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds()}, directLookupLogAttrs(ctx)...)...)
 	return LookupResult{
 		Entity: projectEntity(raw, rawBody, string(release.ID), release.Title, "", release.Score),
 		Raw:    cloneRaw(rawBody), ReleaseMediaComplete: mediaComplete,
@@ -335,34 +319,29 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (LookupResult
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz recording id")
 	}
-	started := time.Now()
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
 	collector.directLookup = true
-	recording, err := p.client.LookupRecording(ctx, mbtypes.MBID(id), mb.IncludesFilter{Includes: []string{
-		"artists", "artist-credits", "releases", "genres", "isrcs", "work-level-rels", "work-rels", "artist-rels",
-	}})
-	if lookupErr := p.lookupStatus(collector, "recording", id); lookupErr != nil {
-		return LookupResult{}, lookupErr
+	if err := p.lookup(ctx, collector, "recording", id, "artists artist-credits releases genres isrcs work-level-rels work-rels artist-rels"); err != nil {
+		return LookupResult{}, err
 	}
-	if err != nil {
-		return LookupResult{}, safeProviderError(ctx, err)
-	}
-	if err := validateCapturedResponse(collector); err != nil {
+	started := time.Now()
+	var recording mb.Recording
+	if err := decodeCapturedResponse(collector, &recording); err != nil {
 		return LookupResult{}, err
 	}
 	rawBody := collector.last()
 	if err := ValidateLookupPayload("recording", id, rawBody); err != nil {
-		return LookupResult{}, err
+		return LookupResult{}, ErrInvalidResponse
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &raw); err != nil {
-		return LookupResult{}, errors.New("invalid musicbrainz recording response")
+		return LookupResult{}, ErrInvalidResponse
 	}
 	if err := validateLookupEntity(raw, id, string(recording.ID), recording.Title); err != nil {
-		return LookupResult{}, err
+		return LookupResult{}, ErrInvalidResponse
 	}
-	slog.DebugContext(ctx, "musicbrainz direct lookup completed", "kind", "recording", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds())
+	slog.DebugContext(ctx, "musicbrainz direct lookup completed", append([]any{"kind", "recording", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds()}, directLookupLogAttrs(ctx)...)...)
 	return LookupResult{Entity: projectEntity(raw, rawBody, string(recording.ID), recording.Title, "", recording.Score), Raw: cloneRaw(rawBody)}, nil
 }
 
@@ -372,11 +351,11 @@ func (p *Provider) SearchReleases(ctx context.Context, query string, offset, lim
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
 	}
-	result, err := p.client.SearchReleases(ctx, mb.SearchFilter{Query: query, Includes: []string{"artists", "artist-credits", "recordings", "labels", "release-groups"}}, mb.Paginator{Offset: offset, Limit: limit})
-	if err != nil {
-		return SearchResult{}, safeProviderError(ctx, err)
-	}
-	if err := validateCapturedResponse(collector); err != nil {
+	params := pageQuery(offset, limit)
+	params.Set("query", query)
+	params.Set("inc", "artists artist-credits recordings labels release-groups")
+	var result mb.SearchReleasesResult
+	if err := p.getPage(ctx, collector, "/release/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
 	projected, err := projectSearch(collector.last(), "releases", result.Count, result.Offset, result.Created, result.Releases)
@@ -393,11 +372,11 @@ func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, l
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
 	}
-	result, err := p.client.SearchRecordings(ctx, mb.SearchFilter{Query: query, Includes: []string{"artists", "artist-credits", "releases"}}, mb.Paginator{Offset: offset, Limit: limit})
-	if err != nil {
-		return SearchResult{}, safeProviderError(ctx, err)
-	}
-	if err := validateCapturedResponse(collector); err != nil {
+	params := pageQuery(offset, limit)
+	params.Set("query", query)
+	params.Set("inc", "artists artist-credits releases")
+	var result mb.SearchRecordingsResult
+	if err := p.getPage(ctx, collector, "/recording/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
 	projected, err := projectSearch(collector.last(), "recordings", result.Count, result.Offset, result.Created, result.Recordings)
@@ -416,11 +395,10 @@ func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limi
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
 	}
-	result, err := p.client.SearchArtists(ctx, mb.SearchFilter{Query: query}, mb.Paginator{Offset: offset, Limit: limit})
-	if err != nil {
-		return SearchResult{}, safeProviderError(ctx, err)
-	}
-	if err := validateCapturedResponse(collector); err != nil {
+	params := pageQuery(offset, limit)
+	params.Set("query", query)
+	var result mb.SearchArtistsResult
+	if err := p.getPage(ctx, collector, "/artist/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
 	if result.Offset != offset {
@@ -450,13 +428,11 @@ func (p *Provider) BrowseReleasesByArtist(ctx context.Context, artistID string, 
 	if !validRequestedMBID(artistID) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
 		return SearchResult{}, errors.New("invalid musicbrainz artist browse parameters")
 	}
-	result, err := p.client.BrowseReleases(ctx, mb.ReleaseFilter{
-		ArtistMBID: mbtypes.MBID(artistID), Includes: []string{"artist-credits", "labels", "release-groups"},
-	}, mb.Paginator{Offset: offset, Limit: limit})
-	if err != nil {
-		return SearchResult{}, safeProviderError(ctx, err)
-	}
-	if err := validateCapturedResponse(collector); err != nil {
+	params := pageQuery(offset, limit)
+	params.Set("artist", artistID)
+	params.Set("inc", "artist-credits labels release-groups")
+	var result mb.BrowseReleasesResult
+	if err := p.getPage(ctx, collector, "/release/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
 	projected, err := projectBrowseReleases(collector.last(), result.Count, result.Offset, offset, result.Releases)
@@ -475,28 +451,14 @@ func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (GenrePage,
 	}
 	ctx, cancel, collector := p.callContext(ctx)
 	defer cancel()
-	endpoint, err := url.Parse(p.endpoint + "/genre/all")
-	if err != nil {
-		return GenrePage{}, errors.New("invalid musicbrainz genre endpoint")
-	}
-	query := endpoint.Query()
+	query := pageQuery(offset, limit)
 	query.Set("fmt", "json")
-	query.Set("limit", strconv.Itoa(limit))
-	query.Set("offset", strconv.Itoa(offset))
-	endpoint.RawQuery = query.Encode()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	status, err := p.get(ctx, "/genre/all", query, false)
 	if err != nil {
-		return GenrePage{}, errors.New("create musicbrainz genre request")
+		return GenrePage{}, err
 	}
-	request.Header.Set("User-Agent", providerUserAgent)
-	request.Header.Set("Accept", "application/json")
-	response, err := p.httpClient.Do(request)
-	if err != nil {
-		return GenrePage{}, safeProviderError(ctx, err)
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return GenrePage{}, fmt.Errorf("musicbrainz returned HTTP %d", response.StatusCode)
+	if status < 200 || status >= 300 {
+		return GenrePage{}, fmt.Errorf("musicbrainz returned HTTP %d", status)
 	}
 	if err := validateCapturedResponse(collector); err != nil {
 		return GenrePage{}, err
@@ -533,14 +495,115 @@ func validateSearch(query string, offset, limit int) error {
 	return nil
 }
 
+func pageQuery(offset, limit int) url.Values {
+	return url.Values{"offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}}
+}
+
+func (p *Provider) lookup(ctx context.Context, collector *responseCollector, kind, id, includes string) error {
+	status, err := p.get(ctx, "/"+kind+"/"+id, url.Values{"inc": {includes}}, !durableLookupRetries(ctx))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if statusErr := p.lookupStatus(collector, kind, id); statusErr != nil {
+		return statusErr
+	}
+	if err == nil && status != http.StatusOK {
+		return safeProviderError(ctx)
+	}
+	return err
+}
+
+func (p *Provider) getPage(ctx context.Context, collector *responseCollector, path string, query url.Values, target any) error {
+	status, err := p.get(ctx, path, query, true)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return safeProviderError(ctx)
+	}
+	return decodeCapturedResponse(collector, target)
+}
+
+// get uses the governed client directly rather than handing request URLs or
+// upstream errors to an SDK logger. The transport buffers at most one bounded
+// body per attempt under the wire deadline.
+func (p *Provider) get(ctx context.Context, path string, query url.Values, retry bool) (int, error) {
+	const maxRetries = 5
+	endpoint := p.endpoint + path + "?" + query.Encode()
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return 0, errors.New("create musicbrainz request")
+		}
+		request.Header.Set("User-Agent", providerUserAgent)
+		request.Header.Set("Accept", "application/json")
+		response, err := p.httpClient.Do(request)
+		if err != nil {
+			return 0, safeProviderError(ctx)
+		}
+		// The governed transport has already read and closed the upstream body.
+		_ = response.Body.Close()
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		status := response.StatusCode
+		if !retry || attempt == maxRetries ||
+			(status != http.StatusTooManyRequests && (status < 500 || status == http.StatusNotImplemented)) {
+			return status, nil
+		}
+		if err := waitMusicBrainzRateInterval(ctx, retryDelay(response, attempt)); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// Preserve the previous client policy: one second by default, integer
+// Retry-After on 429/503 (capped at 60s), and jittered backoff for zero.
+// The public gate also observes server cooldowns independently.
+func retryDelay(response *http.Response, attempt int) time.Duration {
+	if response.StatusCode != http.StatusTooManyRequests && response.StatusCode != http.StatusServiceUnavailable {
+		return time.Second
+	}
+	seconds, err := strconv.Atoi(response.Header.Get("Retry-After"))
+	if err != nil {
+		return time.Second
+	}
+	switch {
+	case seconds < 0 || seconds >= 60:
+		return 60 * time.Second
+	case seconds > 0:
+		return time.Duration(seconds) * time.Second
+	default:
+		const minimum = 100 * time.Millisecond
+		half := (minimum << attempt) / 2
+		return max(minimum, half+rand.N(half))
+	}
+}
+
+func decodeCapturedResponse(collector *responseCollector, target any) error {
+	if err := validateCapturedResponse(collector); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(collector.last(), target); err != nil {
+		return ErrInvalidResponse
+	}
+	return nil
+}
+
 func validateCapturedResponse(collector *responseCollector) error {
 	body := collector.last()
+	if len(bytes.TrimSpace(body)) == 0 {
+		return ErrEmptyResponse
+	}
 	if len(body) > ResponseBodyLimit {
-		return errors.New("musicbrainz response exceeds size limit")
+		return fmt.Errorf("%w: body exceeds size limit", ErrInvalidResponse)
 	}
 	contentType := strings.ToLower(strings.TrimSpace(strings.Split(collector.latestContentType(), ";")[0]))
 	if contentType != "application/json" && !strings.HasSuffix(contentType, "+json") {
-		return errors.New("musicbrainz returned an unexpected content type")
+		return fmt.Errorf("%w: unexpected content type", ErrInvalidResponse)
 	}
 	return nil
 }
@@ -737,10 +800,53 @@ var ErrTemporarilyUnavailable = errors.New("musicbrainz is temporarily unavailab
 // dispatch. It may be retried by River but is not evidence of a provider outage.
 var ErrLookupAdmissionTimeout = errors.New("musicbrainz lookup timed out waiting for provider capacity")
 
-type availabilityError struct{ reason string }
+var (
+	ErrEmptyResponse   = errors.New("musicbrainz returned an empty response")
+	ErrInvalidResponse = errors.New("musicbrainz returned an invalid response")
+	errNetworkFailure  = errors.New("musicbrainz network request failed")
+)
+
+type availabilityError struct {
+	reason string
+	code   string
+	status int
+}
 
 func (e *availabilityError) Error() string { return e.reason }
 func (*availabilityError) Unwrap() error   { return ErrTemporarilyUnavailable }
+
+type httpStatusError struct{ status int }
+
+func (failure *httpStatusError) Error() string {
+	return fmt.Sprintf("MusicBrainz returned HTTP %d.", failure.status)
+}
+
+// FailureDiagnostic returns only allow-listed provider diagnostics. It never
+// renders the original error, the request URL, or any of the response body.
+func FailureDiagnostic(err error) (code string, status int, safe string) {
+	var unavailable *availabilityError
+	var httpFailure *httpStatusError
+	switch {
+	case errors.As(err, &unavailable):
+		return unavailable.code, unavailable.status, unavailable.reason
+	case errors.As(err, &httpFailure):
+		return "http_status", httpFailure.status, httpFailure.Error()
+	case errors.Is(err, ErrEntityNotFound):
+		return "not_found", http.StatusNotFound, "MusicBrainz did not find the requested entity (HTTP 404)."
+	case errors.Is(err, ErrLookupAdmissionTimeout):
+		return "admission_deadline", 0, "The MusicBrainz lookup timed out waiting for provider capacity."
+	case errors.Is(err, ErrEmptyResponse):
+		return "empty_response", 0, "MusicBrainz returned an empty response."
+	case errors.Is(err, ErrInvalidResponse):
+		return "invalid_response", 0, "MusicBrainz returned an invalid response."
+	case errors.Is(err, errNetworkFailure):
+		return "network_failure", 0, "The MusicBrainz network request failed."
+	case errors.Is(err, context.Canceled):
+		return "cancelled", 0, "The MusicBrainz request was cancelled."
+	default:
+		return "", 0, ""
+	}
+}
 
 // UnavailableReason returns a safe diagnostic without provider URLs, bodies,
 // request parameters or upstream transport errors.
@@ -755,29 +861,32 @@ func UnavailableReason(err error) string {
 	return ""
 }
 
-func safeProviderError(ctx context.Context, _ error) error {
-	providerDeadline := errors.Is(context.Cause(ctx), errMusicBrainzRequestDeadline)
+func safeProviderError(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
 		collector.mu.Lock()
-		err, unavailable, dispatched := collector.preWireError, collector.unavailable, collector.dispatched
+		err, unavailable := collector.preWireError, collector.unavailable
+		status, networkFailed := collector.lastStatus, collector.networkFailed
 		collector.mu.Unlock()
-		if collector.directLookup && durableLookupRetries(ctx) {
-			if ctx.Err() != nil && !providerDeadline {
-				return ctx.Err()
-			}
-			if !dispatched && providerDeadline && (err == nil || isRequestTimeout(ctx, err)) {
-				return ErrLookupAdmissionTimeout
-			}
-		}
 		if err != nil {
 			return err
 		}
-		if unavailable != nil && (ctx.Err() == nil || providerDeadline) {
+		if unavailable != nil {
 			return unavailable
 		}
-	}
-	if ctx.Err() != nil {
-		return errors.New("musicbrainz request timed out")
+		switch {
+		case status != 0 && status != http.StatusOK:
+			return &httpStatusError{status: status}
+		case networkFailed:
+			return errNetworkFailure
+		case status == http.StatusOK:
+			if err := validateCapturedResponse(collector); err != nil {
+				return err
+			}
+			return ErrInvalidResponse
+		}
 	}
 	return errors.New("musicbrainz request failed")
 }

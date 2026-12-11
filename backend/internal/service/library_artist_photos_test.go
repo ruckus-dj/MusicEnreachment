@@ -20,6 +20,12 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
+// Exercise the resolver/cache across many provider bindings. The production
+// worker additionally supplies the expected identity.
+func (service *LibraryArtistPhotos) Resolve(ctx context.Context, artistID uuid.UUID) (LibraryArtistPhotoResponse, error) {
+	return service.resolveArtistPhoto(ctx, artistID, "")
+}
+
 type artistPhotoRepositoryFixture struct {
 	mu      sync.Mutex
 	binding persistence.LibraryArtistPhotoBinding
@@ -350,6 +356,20 @@ func TestLibraryArtistPhotosCachesNoPhoto(t *testing.T) {
 	}
 	if resolver.callCount() != 1 {
 		t.Fatalf("resolver calls = %d, want 1", resolver.callCount())
+	}
+}
+
+func TestLibraryArtistPhotosDoesNotRetargetAnOldBinding(t *testing.T) {
+	t.Parallel()
+	repository := &artistPhotoRepositoryFixture{binding: artistPhotoBinding(uuid.NewString())}
+	configuration := &artistPhotoSettingsFixture{config: settings.MusicBrainzConfig{Identity: "config-1"}}
+	factory := &artistPhotoProviderFactoryFixture{provider: testArtistPhotoProvider(t)}
+	resolver := &artistPhotoResolverFixture{}
+	photos := NewLibraryArtistPhotos(repository, configuration, factory, resolver)
+
+	result, err := photos.ResolveBoundArtistPhoto(t.Context(), uuid.New(), uuid.NewString())
+	if err != nil || result.Photo != nil || factory.calls.Load() != 0 || resolver.callCount() != 0 {
+		t.Fatalf("relinked artist used the old delivery: response=%+v calls=%d err=%v", result, factory.calls.Load(), err)
 	}
 }
 

@@ -57,6 +57,8 @@ func (service *ReleaseCovers) admit(ctx context.Context, releaseID uuid.UUID, re
 			return ReleaseCoverBatch{}, err
 		}
 	}
+	// Apply changes effective cover authority and both variants admit attempts
+	// for a whole release. Keep the wide fence against ordinary native installs.
 	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
 	if err != nil {
 		return ReleaseCoverBatch{}, fmt.Errorf("acquire publication mutation lock: %w", err)

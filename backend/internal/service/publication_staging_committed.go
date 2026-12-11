@@ -11,6 +11,10 @@ import (
 // sweepCommittedPublication cleans the already-open private directory after
 // settlement. It never uses the destination as cleanup proof.
 func (work *publicationStagingCandidate) sweepCommittedPublication(ctx context.Context, store publicationStagingStore) (resultErr error) {
+	return work.sweepSettledPublication(ctx, store, "")
+}
+
+func (work *publicationStagingCandidate) sweepSettledPublication(ctx context.Context, store publicationStagingStore, unusedCandidate string) (resultErr error) {
 	if err := work.verify(ctx); err != nil {
 		return err
 	}
@@ -25,7 +29,7 @@ func (work *publicationStagingCandidate) sweepCommittedPublication(ctx context.C
 		return err
 	}
 	for _, entry := range entries {
-		if entry.Name != publicationStagingWriterLock {
+		if entry.Name != publicationStagingWriterLock && entry.Name != unusedCandidate {
 			return errors.New("committed publication staging contains unexpected files")
 		}
 	}

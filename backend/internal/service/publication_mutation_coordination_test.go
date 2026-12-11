@@ -145,3 +145,24 @@ func TestPublicationMetadataAndOutputResetShareMutationCoordinator(t *testing.T)
 		})
 	}
 }
+
+func TestPublicationMetadataSaveCanOverlapSharedCoordinatorHolder(t *testing.T) {
+	coordinator := publication.NewCoordinator()
+	unlock, err := coordinator.Acquire(t.Context(), []publication.ResourceLock{
+		{Key: GlobalPublicationMutationResource, Mode: publication.Shared},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	repository := &coordinatedMetadataRepository{called: make(chan struct{})}
+	metadata := NewLibraryMetadataService(repository).WithPublicationCoordinator(coordinator)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result, err := metadata.Update(ctx, librarymetadata.ScopeRelease, uuid.New(), uuid.New(), 1,
+		map[string]json.RawMessage{"comment": json.RawMessage(`{"state":"value","value":"saved"}`)})
+	if err != nil || result.Revision != 2 {
+		t.Fatalf("metadata save with a shared holder: revision=%d, error=%v", result.Revision, err)
+	}
+}

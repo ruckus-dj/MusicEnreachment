@@ -216,6 +216,19 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	if err := repository.RecoverAutomaticFirstLyricsDeliveries(ctx, 0, client); err != nil {
 		t.Fatal(err)
 	}
+	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{sibling}, nil, client); err != nil || !enqueued {
+		t.Fatalf("resume missing sibling lookup: %t, %v", enqueued, err)
+	}
+	replacement := makeRunning(sibling)
+	if replacement.ID == siblingExecution.ID {
+		t.Fatal("lost lyrics lookup reused a missing delivery")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, replacement.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RecoverAutomaticFirstLyricsDeliveries(ctx, replacement.ID, client); err != nil {
+		t.Fatal(err)
+	}
 	var wakeID int64
 	if err := db.NewRaw(`SELECT job.id FROM scan_pipeline_album album JOIN river_job job ON job.id=album.job_id
 		WHERE album.apply_operation_id=? AND album.completed_at IS NULL AND job.kind=? AND job.queue=?

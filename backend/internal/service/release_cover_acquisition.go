@@ -199,16 +199,16 @@ func (acquisition *ReleaseCoverAcquisition) ensure(ctx context.Context, releaseI
 		if err := ensurePublicationCoverDerivative(ctx, acquisition.derivatives, resolved.Data); err != nil {
 			return fmt.Errorf("prepare automatic release cover derivative: %w", err)
 		}
-		// Share the installation fence with Apply. In particular, an absent
-		// first-audio receipt must not pass its recheck and then race a new
-		// automatic selection during the native rename.
-		if acquisition.coordinator != nil {
-			unlock, err := acquisition.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
-			if err != nil {
-				return fmt.Errorf("acquire publication mutation lock for automatic cover selection: %w", err)
-			}
-			defer unlock()
+	}
+	// A new selection changes first-audio authority, and even a warning-only
+	// write advances the revision frozen into source republish. Keep both out
+	// of the ordinary installer's gap between its authority check and rename.
+	if acquisition.coordinator != nil {
+		unlock, err := acquisition.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+		if err != nil {
+			return fmt.Errorf("acquire publication mutation lock for automatic cover result: %w", err)
 		}
+		defer unlock()
 	}
 
 	binding := expectedMBID

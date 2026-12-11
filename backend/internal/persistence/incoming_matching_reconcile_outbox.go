@@ -84,7 +84,14 @@ func (repository *SourceInventoryRepository) DispatchPendingMatchingReconciliati
 	if len(loggers) > 0 && loggers[0] != nil {
 		logger = loggers[0]
 	}
-	return repository.dispatchMatchingReconciliations(ctx, client, logger, true, 0)
+	return repository.dispatchMatchingReconciliations(ctx, client, logger, true, 0, 0)
+}
+
+// RecoverMatchingReconciliationBatch re-delivers at most one page of existing
+// obligations when a notification is lost. Concurrent dispatchers own skipped rows.
+func (repository *SourceInventoryRepository) RecoverMatchingReconciliationBatch(ctx context.Context, client RiverInserter, logger *slog.Logger) error {
+	const batchSize = 128
+	return repository.dispatchMatchingReconciliations(ctx, client, logger, true, 0, batchSize)
 }
 
 // RecoverMatchingReconciliationForTerminalJob replaces only the outbox
@@ -93,35 +100,38 @@ func (repository *SourceInventoryRepository) RecoverMatchingReconciliationForTer
 	if jobID < 1 {
 		return fmt.Errorf("recover matching reconciliation: invalid River job ID")
 	}
-	return repository.dispatchMatchingReconciliations(ctx, client, nil, true, jobID)
+	return repository.dispatchMatchingReconciliations(ctx, client, nil, true, jobID, 0)
 }
 
 // DispatchNewMatchingReconciliations dispatches only new outbox
 // events. Delivery replacement is startup/periodic recovery work.
 func (repository *SourceInventoryRepository) DispatchNewMatchingReconciliations(ctx context.Context, client RiverInserter) error {
-	return repository.dispatchMatchingReconciliations(ctx, client, nil, false, 0)
+	return repository.dispatchMatchingReconciliations(ctx, client, nil, false, 0, 0)
 }
 
-func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx context.Context, client RiverInserter, logger *slog.Logger, recoverDeliveries bool, jobID int64) error {
+func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx context.Context, client RiverInserter, logger *slog.Logger, recoverDeliveries bool, jobID int64, limit int) error {
 	if client == nil {
 		return fmt.Errorf("dispatch matching reconciliations: River client is required")
 	}
-	query := `SELECT e.* FROM incoming_matching_reconcile_event AS e WHERE e.state='pending'
-		ORDER BY e.created_at,e.id FOR UPDATE OF e`
+	query := `SELECT e.* FROM incoming_matching_reconcile_event AS e WHERE e.state='pending'`
+	var args []any
 	if recoverDeliveries {
 		query = `SELECT e.* FROM incoming_matching_reconcile_event AS e
 			LEFT JOIN river_job AS r ON r.id=e.registered_job_id
 			WHERE (? = 0 AND e.state='pending') OR (e.state='dispatched'
 				AND (? = 0 OR e.registered_job_id=?)
-				AND (r.id IS NULL OR r.state IN ('cancelled','discarded','completed')))
-			ORDER BY e.created_at,e.id FOR UPDATE OF e`
+				AND (r.id IS NULL OR r.state IN ('cancelled','discarded','completed')))`
+		args = []any{jobID, jobID, jobID}
+	}
+	query += ` ORDER BY e.created_at,e.id`
+	if limit > 0 {
+		query += ` LIMIT ? FOR UPDATE OF e SKIP LOCKED`
+		args = append(args, limit)
+	} else {
+		query += ` FOR UPDATE OF e`
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		rows := make([]IncomingMatchingReconcileEvent, 0)
-		args := []any(nil)
-		if recoverDeliveries {
-			args = []any{jobID, jobID, jobID}
-		}
 		if err := tx.NewRaw(query, args...).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("dispatch matching reconciliations: lock eligible events: %w", err)
 		}

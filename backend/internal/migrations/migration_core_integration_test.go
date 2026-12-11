@@ -16,16 +16,16 @@ import (
 	"github.com/uptrace/bun/migrate"
 )
 
-const initialSchemaMigration = "20261206000500"
+const initialSchemaMigration = "20261212000100"
 
-var currentMigrationNames = []string{initialSchemaMigration, "20261210000500", "20261210000600"}
+var currentMigrationNames = []string{initialSchemaMigration}
 
-func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
+func TestBaselineAppliesIdempotentlyAndRollsBackAsOneGroup(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.Open(t)
 	testpostgres.Reset(t, db)
 	ctx := context.Background()
-	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL, kind text NOT NULL DEFAULT 'fixture')`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL, kind text NOT NULL DEFAULT 'fixture', args jsonb)`); err != nil {
 		t.Fatalf("create River-owned table fixture: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO river_job(id,state) VALUES(1,'available')`); err != nil {
@@ -53,9 +53,10 @@ func TestCurrentMigrationsApplyIdempotentlyAndRollbackAsOneGroup(t *testing.T) {
 		t.Fatalf("rollback clean baseline migration group: %v", err)
 	}
 	assertMigrationGroup(t, rolledBack, currentMigrationNames, "rolled back")
-	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request"} {
+	for _, table := range []string{"scan_pipeline_run", "scan_pipeline_analysis", "scan_pipeline_publication_request",
+		"automatic_publication_outcome", "matching_local_recheck_handoff", "library_artwork_delivery"} {
 		if relationName(t, db, table) != nil {
-			t.Errorf("scan attribution table %s remains after rollback", table)
+			t.Errorf("application table %s remains after rollback", table)
 		}
 	}
 	for _, table := range []string{"app_setting", "operation", "source_root", "media_metadata_result", "release_track", "publication_manual_lyrics_receipt", "publication_lyrics_lookup", "publication_cover_derivative", "collection", "collection_artist", "collection_release"} {
@@ -90,7 +91,7 @@ func TestUnsafeBaselineRollbackIsAtomic(t *testing.T) {
 	if _, err := migrator.Migrate(ctx); err != nil {
 		t.Fatalf("apply baseline migrations: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL, kind text NOT NULL DEFAULT 'fixture')`); err != nil {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE river_job (id bigint PRIMARY KEY, state text NOT NULL, kind text NOT NULL DEFAULT 'fixture', args jsonb)`); err != nil {
 		t.Fatalf("create River-owned table fixture: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO river_job(id,state) VALUES(1,'available')`); err != nil {
@@ -419,7 +420,7 @@ func assertCurrentSchema(t *testing.T, database *bun.DB) {
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_library_deletion_target_shape' AND pg_get_constraintdef(oid) LIKE '%artist_release_ids%' AND pg_get_constraintdef(oid) LIKE '%artist_reference_release_ids%' AND pg_get_constraintdef(oid) LIKE '%warning_release_ids%'`, &artistDeletionScopeShape, 1},
 		{`SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='manual_matching_receipt' AND column_name='original_local_release_id' AND is_nullable='NO'`, &manualReceiptOriginalRelease, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.manual_matching_receipt'::regclass AND conname='manual_matching_receipt_retirement_shape' AND contype='c'`, &manualReceiptRetirementShape, 1},
-		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_kind_check' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%delete_library_v1%' AND pg_get_constraintdef(oid) LIKE '%publish_track_v1%' AND pg_get_constraintdef(oid) LIKE '%cleanup_publication_sources_v1%' AND pg_get_constraintdef(oid) LIKE '%publication_reconcile_v1%' AND pg_get_constraintdef(oid) LIKE '%retry_publication_sources_v1%' AND pg_get_constraintdef(oid) LIKE '%obsolete_publication_output_cleanup_v1%' AND pg_get_constraintdef(oid) LIKE '%refresh_genre_catalog_v1%'`, &deletionOperationKind, 1},
+		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_kind_check' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%delete_library_v1%' AND pg_get_constraintdef(oid) LIKE '%publish_track_v1%' AND pg_get_constraintdef(oid) LIKE '%cleanup_publication_sources_v1%' AND pg_get_constraintdef(oid) LIKE '%retry_publication_sources_v1%' AND pg_get_constraintdef(oid) LIKE '%obsolete_publication_output_cleanup_v1%' AND pg_get_constraintdef(oid) LIKE '%refresh_genre_catalog_v1%'`, &deletionOperationKind, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_mutation_has_target_installation' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%delete_library_v1%' AND pg_get_constraintdef(oid) LIKE '%refresh_genre_catalog_v1%'`, &deletionMutationTarget, 1},
 		{`SELECT count(*) FROM pg_constraint WHERE conrelid='public.operation'::regclass AND conname='operation_target_identity' AND contype='c' AND pg_get_constraintdef(oid) LIKE '%delete_library_v1%' AND pg_get_constraintdef(oid) LIKE '%refresh_genre_catalog_v1%'`, &deletionTargetIdentity, 1},
 		{`SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='valid_library_deletion_uuid_array' AND proargtypes='3802'::oidvector`, &deletionUUIDArrayValidator, 1},

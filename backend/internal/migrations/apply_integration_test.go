@@ -26,6 +26,15 @@ func TestApplyInstallsBaselineAndIsIdempotent(t *testing.T) {
 		t.Fatal("Apply did not create the application schema")
 	}
 	assertBaselineHistory(t, db, 1)
+	var pristineSeeds bool
+	if err := db.NewRaw(`SELECT
+		EXISTS (SELECT 1 FROM genre_catalog WHERE singleton AND items='[]'::jsonb AND refresh_request='{"status":"idle"}'::jsonb)
+		AND EXISTS (SELECT 1 FROM incoming_grouping_state WHERE singleton AND revision=0 AND needs_refresh)
+		AND EXISTS (SELECT 1 FROM publication_namespace_state WHERE singleton AND output_epoch IS NOT NULL)
+		AND EXISTS (SELECT 1 FROM provider WHERE id='00000000-0000-4000-8000-000000000001' AND code='local')`).
+		Scan(ctx, &pristineSeeds); err != nil || !pristineSeeds {
+		t.Fatalf("pristine baseline seeds present = %t, %v", pristineSeeds, err)
+	}
 
 	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatalf("reapply baseline migrations: %v", err)
@@ -69,6 +78,8 @@ func TestApplyRejectsUnknownAppliedMigrationWithoutTouchingSchema(t *testing.T) 
 		{name: "20261205130000", reason: "superseded last incremental migration"},
 		{name: "20261205140000", reason: "baseline without MusicBrainz lookup status"},
 		{name: "20261205150000", reason: "baseline without MusicBrainz merge authority"},
+		{name: "20261206000500", reason: "previous application baseline"},
+		{name: "20261211001700", reason: "superseded final incremental migration"},
 		{name: "20990101000000", reason: "unknown newer migration name"},
 	} {
 		t.Run(applied.name, func(t *testing.T) {

@@ -206,7 +206,7 @@ it("chooses the current server path after breadcrumb navigation", async () => {
   );
   await screen.findByRole("heading", { name: copy.title });
 
-  fireEvent.click(screen.getByRole("button", { name: "mnt" }));
+  fireEvent.click(await screen.findByRole("button", { name: "mnt" }));
   await screen.findByRole("button", { name: `${copy.editPath}: /mnt` });
   const choose = screen.getByRole("button", { name: copy.choose });
   expect(choose).toBeEnabled();

@@ -60,11 +60,6 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("settle source analysis: lock output admission gate: %w", err)
 		}
-		if repository.riverInserter != nil {
-			if err := LockSourceAnalysisArtifactCleanupReservationsTx(ctx, tx); err != nil {
-				return err
-			}
-		}
 		var rootID *uuid.UUID
 		if err := tx.NewRaw(`SELECT target_source_root_id FROM operation WHERE id=?`, operationID).Scan(ctx, &rootID); err != nil {
 			return fmt.Errorf("settle source analysis: read root target: %w", err)

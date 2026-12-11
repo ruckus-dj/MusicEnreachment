@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -44,7 +45,10 @@ func (s *OutputReset) acquirePublicationMutation(ctx context.Context) (func(), e
 	if s.coordinator == nil {
 		return func() {}, nil
 	}
-	release, err := s.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+	release, err := s.coordinator.Acquire(ctx, []publication.ResourceLock{
+		{Key: OutputResetResource, Mode: publication.Exclusive},
+		{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("acquire output reset publication resource: %w", err)
 	}
@@ -149,8 +153,12 @@ func (s *OutputReset) ResetRuntime(ctx context.Context, expectedTools, expectedO
 		return nil
 	})
 	if err != nil {
-		if recoveryErr := s.RecoverOutputReset(ctx); recoveryErr != nil {
-			return token, fmt.Errorf("output reset failed: %w; recovery failed: %v", err, recoveryErr)
+		if token != uuid.Nil {
+			recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if recoveryErr := s.recoverOutputReset(recoveryCtx, token); recoveryErr != nil {
+				return token, fmt.Errorf("output reset failed: %w; recovery failed: %v", err, recoveryErr)
+			}
 		}
 		return token, err
 	}
@@ -172,10 +180,22 @@ func (s *OutputReset) registryCoordinate(ctx context.Context, tools, output stri
 // can only be rolled back when this process still has the creation identities;
 // otherwise recovery fails closed for operator action.
 func (s *OutputReset) RecoverOutputReset(ctx context.Context) error {
+	release, err := s.acquirePublicationMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return s.recoverOutputReset(ctx, uuid.Nil)
+}
+
+func (s *OutputReset) recoverOutputReset(ctx context.Context, expectedToken uuid.UUID) error {
 	if s.repository == nil {
 		return fmt.Errorf("output reset repository is required")
 	}
 	return s.repository.RecoverOutputReset(ctx, func(ctx context.Context, journal persistence.OutputResetJournal) error {
+		if expectedToken != uuid.Nil && journal.Token != expectedToken {
+			return fmt.Errorf("an earlier output reset is retained for recovery")
+		}
 		if journal.State == "committed" {
 			return nil
 		}

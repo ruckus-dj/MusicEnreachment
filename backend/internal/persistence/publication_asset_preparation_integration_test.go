@@ -18,8 +18,8 @@ func TestPublicationAssetPreparationCommitPostgreSQL(t *testing.T) {
 	ctx := context.Background()
 	f := newPublicationExecutionFixture(t)
 	pubSourceProtectionHoldWithFixture(t, f)
-	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET kind=?,queue=?,state='running',attempt=1 WHERE id=?`,
-		(publication.AssetsArgs{}).Kind(), publication.AssetsQueue, f.guard.RiverJobID); err != nil {
+	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET kind=?,queue=?,state='running',attempt=1,args=jsonb_build_object('operation_id',?::text) WHERE id=?`,
+		(publication.AssetsArgs{}).Kind(), publication.AssetsQueue, f.guard.OperationID, f.guard.RiverJobID); err != nil {
 		t.Fatal(err)
 	}
 	var hold PublicationSourceHold
@@ -43,8 +43,7 @@ func TestPublicationAssetPreparationCommitPostgreSQL(t *testing.T) {
 	input.Audio.RelativePath = hold.RelativePath
 	input.Audio.SizeBytes = hold.SizeBytes
 	input.Audio.MTime = hold.Mtime.UTC()
-	// Initial lyrics remain admission-fenced: this fixture intentionally keeps
-	// the frozen revision stale to prove execution does not recheck it.
+	// Deliberately keep the admitted lyrics revision stale.
 	frozen, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +70,7 @@ func TestPublicationAssetPreparationCommitPostgreSQL(t *testing.T) {
 		Source: "lrclib", Lyrics: lyrics, SHA256: hex.EncodeToString(digest[:]),
 	}
 	inserter := new(publicationAdmissionInserter)
-	changed, err := repository.CommitPublicationAssetPreparation(ctx, inserter, capture.Guard, prepared)
+	changed, err := repository.CommitPublicationAssetPreparation(ctx, inserter, capture.Guard, capture.Current, prepared)
 	if err != nil || !changed {
 		t.Fatalf("commit publication asset preparation = %t, %v", changed, err)
 	}
@@ -104,7 +103,7 @@ func TestPublicationAssetPreparationCommitPostgreSQL(t *testing.T) {
 		t.Fatalf("source hold job = %d, %v; want %d", holdJobID, err, inserter.id)
 	}
 	// A replay of the old asset guard is a stale no-op.
-	changed, err = repository.CommitPublicationAssetPreparation(ctx, inserter, capture.Guard, prepared)
+	changed, err = repository.CommitPublicationAssetPreparation(ctx, inserter, capture.Guard, capture.Current, prepared)
 	if err != nil || changed {
 		t.Fatalf("replayed asset commit = %t, %v; want false, nil", changed, err)
 	}
@@ -119,8 +118,8 @@ func TestPublicationAssetPreparationRequiresFrozenSourceHoldPostgreSQL(t *testin
 	t.Parallel()
 	ctx := context.Background()
 	f := newPublicationExecutionFixture(t)
-	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET kind=?,queue=?,state='running',attempt=1 WHERE id=?`,
-		(publication.AssetsArgs{}).Kind(), publication.AssetsQueue, f.guard.RiverJobID); err != nil {
+	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET kind=?,queue=?,state='running',attempt=1,args=jsonb_build_object('operation_id',?::text) WHERE id=?`,
+		(publication.AssetsArgs{}).Kind(), publication.AssetsQueue, f.guard.OperationID, f.guard.RiverJobID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt
@@ -133,7 +132,7 @@ func TestPublicationAssetPreparationRequiresFrozenSourceHoldPostgreSQL(t *testin
 		t.Fatalf("read publication asset preparation = %+v, %v", capture, err)
 	}
 	inserter := new(publicationAdmissionInserter)
-	changed, err := repository.CommitPublicationAssetPreparation(ctx, inserter, capture.Guard,
+	changed, err := repository.CommitPublicationAssetPreparation(ctx, inserter, capture.Guard, capture.Current,
 		PublicationPreparedLyrics{Source: "none"})
 	if !errors.Is(err, ErrPublicationAssetPreparationConflict) || changed || inserter.args != nil {
 		t.Fatalf("missing source hold commit = %t, %v, args=%#v; want conflict before insert", changed, err, inserter.args)

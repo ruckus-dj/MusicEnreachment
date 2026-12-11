@@ -132,7 +132,7 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	finalAttempt := job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts
 	if finalAttempt && transientPublicationAutoAlbum(err) {
 		slog.WarnContext(ctx, "automatic album publication deferred for a transient dependency",
-			"apply_operation_id", id, "attempt", job.Attempt, "error", err)
+			"apply_operation_id", id, "attempt", job.Attempt, "reason", classifyBackgroundError(err))
 		return river.JobSnooze(publicationAutoAlbumTransientSnooze)
 	}
 	if !finalAttempt || job.MaxAttempts < 1 {

@@ -723,17 +723,6 @@ func lockLibraryDeletionDependencies(ctx context.Context, tx bun.IDB, dependency
 	return nil
 }
 
-const settledLibraryDeletionReconciliationEventPredicate = `e.state='completed' AND e.completed_at IS NOT NULL
-	AND NOT e.delivery_claimed AND e.claim_token IS NULL
-	AND e.observed_generation<=r.reconciled_generation
-	AND e.registered_job_id IS NOT NULL AND o.river_job_id IS NOT NULL AND o.river_job_id=e.registered_job_id
-	AND ((o.state='succeeded' AND o.stage='completed' AND o.finished_at IS NOT NULL)
-		OR (o.state='failed' AND o.stage='waiting' AND o.finished_at IS NOT NULL
-			AND o.safe_error IS NOT NULL AND r.parked_reason IS NOT NULL AND r.parked_reason=o.safe_error
-			AND r.evaluated_generation IS NOT NULL AND e.observed_generation<=r.evaluated_generation)) IS TRUE
-	AND (j.id IS NULL OR (j.state IN ('completed','cancelled','discarded') AND j.finalized_at IS NOT NULL)) IS TRUE
-	AND NOT EXISTS (SELECT 1 FROM operation_tool_read_hold h WHERE h.operation_id=o.id)`
-
 func libraryDeletionPositionBlocked(ctx context.Context, tx bun.IDB, positionID, epoch, generation uuid.UUID) (bool, error) {
 	var blocked bool
 	err := tx.NewRaw(`WITH target AS (SELECT ?::uuid AS position_id, ?::uuid AS epoch, ?::uuid AS generation)
@@ -760,11 +749,7 @@ func libraryDeletionPositionBlocked(ctx context.Context, tx bun.IDB, positionID,
 			OR EXISTS(SELECT 1 FROM publication_source_cleanup_request r, target t WHERE r.position_id=t.position_id)
 			OR EXISTS(SELECT 1 FROM publication_reconciliation_request r, target t WHERE r.position_id=t.position_id AND (
 				r.requested_generation>r.reconciled_generation
-				OR EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id)
-				OR EXISTS(SELECT 1 FROM publication_reconciliation_event e
-					JOIN operation o ON o.id=e.operation_id
-					LEFT JOIN river_job j ON j.id=e.registered_job_id
-					WHERE e.output_epoch=r.output_epoch AND e.position_id=r.position_id AND NOT (`+settledLibraryDeletionReconciliationEventPredicate+`)))
+				OR EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id))
 			)
 			OR EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope r, target t WHERE r.position_id=t.position_id)`,
 		positionID, epoch, generation).Scan(ctx, &blocked)
@@ -775,7 +760,7 @@ func libraryDeletionPositionBlocked(ctx context.Context, tx bun.IDB, positionID,
 }
 
 // retireSettledLibraryDeletionReconciliation removes only bookkeeping whose
-// obligation and delivery are durably complete. The caller has validated the
+// generation is durably reconciled. The caller has validated the
 // exclusive deletion scope, including its epoch, releases, positions, and lack
 // of CURRENT outputs, while holding the exclusive source-mutation gate. The
 // shared output-admission gate alone does not serialize reconciliation producers.
@@ -787,18 +772,12 @@ func retireSettledLibraryDeletionReconciliation(ctx context.Context, tx bun.IDB,
 	if err := tx.NewRaw(`SELECT EXISTS(
 		SELECT 1 FROM publication_reconciliation_request r WHERE r.position_id IN (?) AND (
 			r.requested_generation>r.reconciled_generation
-			OR EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id)
-			OR EXISTS(SELECT 1 FROM publication_reconciliation_event e
-				JOIN operation o ON o.id=e.operation_id LEFT JOIN river_job j ON j.id=e.registered_job_id
-				WHERE e.output_epoch=r.output_epoch AND e.position_id=r.position_id AND NOT (`+settledLibraryDeletionReconciliationEventPredicate+`)))
+			OR EXISTS(SELECT 1 FROM publication_reconciliation_dirty_scope d WHERE d.output_epoch=r.output_epoch AND d.position_id=r.position_id))
 		)`, bun.List(positionIDs)).Scan(ctx, &outstanding); err != nil {
 		return fmt.Errorf("finalize library deletion: verify reconciliation obligations: %w", err)
 	}
 	if outstanding {
 		return ErrLibraryDeletionConflict
-	}
-	if _, err := tx.NewRaw(`DELETE FROM publication_reconciliation_event WHERE position_id IN (?)`, bun.List(positionIDs)).Exec(ctx); err != nil {
-		return fmt.Errorf("finalize library deletion: retire settled reconciliation events: %w", err)
 	}
 	if _, err := tx.NewRaw(`DELETE FROM publication_reconciliation_request WHERE position_id IN (?)`, bun.List(positionIDs)).Exec(ctx); err != nil {
 		return fmt.Errorf("finalize library deletion: retire settled reconciliation requests: %w", err)
@@ -1033,9 +1012,18 @@ func (repository *SetupManagerRepository) ClaimLibraryDeletionDelivery(
 			return nil
 		}
 		if operation.State == "running" {
-			if len(claims) == 1 && claims[0].State == "executing" && libraryDeletionClaimMatches(claims[0], guard) {
-				outcome = LibraryDeletionDeliveryAlreadyOwned
-				return nil
+			if len(claims) == 1 {
+				claim := claims[0]
+				if claim.ApplicationAttempt != guard.ApplicationAttempt || claim.RiverJobID != guard.RiverJobID || claim.Epoch != epoch {
+					outcome = LibraryDeletionDeliveryBlocked
+					return nil
+				}
+				if claim.State == "executing" && claim.RiverAttempt >= guard.RiverAttempt {
+					// A duplicate delivery cannot mark an active owner as
+					// interrupted, even if it generated a new claim token.
+					outcome = LibraryDeletionDeliveryAlreadyOwned
+					return nil
+				}
 			}
 			if err := lockAndValidateLibraryDeletionRiver(ctx, tx, guard); err != nil {
 				if errors.Is(err, sql.ErrNoRows) {
@@ -1669,6 +1657,8 @@ func deleteLibraryDeletionOrphans(ctx context.Context, tx bun.IDB, preview Libra
 		}{
 			{`DELETE FROM provider_local_track WHERE local_track_id IN (?)`, "orphan track provider mappings"},
 			{`DELETE FROM track_artist WHERE track_id IN (?)`, "orphan track credits"},
+			// Library deletion removes the catalog association, not the
+			// underlying source analysis or its cached media variant.
 			{`DELETE FROM track_source WHERE track_id IN (?)`, "orphan track source associations"},
 			{`DELETE FROM local_track WHERE id IN (?)`, "orphan tracks"},
 		} {

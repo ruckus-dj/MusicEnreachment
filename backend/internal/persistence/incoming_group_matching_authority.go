@@ -43,8 +43,16 @@ func lockIncomingGroupMatchingAuthority(ctx context.Context, tx bun.Tx, groupID 
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "incoming-group-matching-authority:"+groupID.String()); err != nil {
 		return IncomingGroupMatchingAuthority{}, fmt.Errorf("lock incoming group matching authority: %w", err)
 	}
+	return readIncomingGroupMatchingAuthority(ctx, tx, groupID, true)
+}
+
+func readIncomingGroupMatchingAuthority(ctx context.Context, tx bun.Tx, groupID uuid.UUID, locking bool) (IncomingGroupMatchingAuthority, error) {
 	authority := IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"}
-	err := tx.NewRaw(`SELECT mode, revision FROM incoming_group_matching_authority WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &authority.Mode, &authority.Revision)
+	query := `SELECT mode, revision FROM incoming_group_matching_authority WHERE group_id=?`
+	if locking {
+		query += ` FOR UPDATE`
+	}
+	err := tx.NewRaw(query, groupID).Scan(ctx, &authority.Mode, &authority.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return authority, nil
 	}
@@ -188,11 +196,15 @@ func (repository *IncomingMatchCandidateRepository) UnlinkIncomingGroupMatching(
 			}
 		}
 		var removed []uuid.UUID
+		var pruning sourceResultPruning
 		for _, sourceID := range canonicalIDs {
-			if _, err := tx.NewRaw(`DELETE FROM track_source WHERE media_variant_id=? AND decision_method='manual'`, sourceID).Exec(ctx); err != nil {
+			if _, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source WHERE media_variant_id=? AND decision_method='manual'`, sourceID); err != nil {
 				return fmt.Errorf("unlink matching: remove manual source association: %w", err)
 			}
 			removed = append(removed, sourceID)
+		}
+		if err := pruning.deleteOrphans(ctx, tx); err != nil {
+			return fmt.Errorf("unlink matching: %w", err)
 		}
 		result = IncomingGroupUnlinkResult{GroupID: groupID, Mode: "manual", AuthorityRevision: authority.Revision + 1, GroupRevision: fence.ActiveRevision, RemovedSourceIDs: removed}
 		if _, err := tx.NewRaw(`UPDATE incoming_group_matching_authority SET revision=?,updated_at=now() WHERE group_id=? AND revision=? AND mode='manual'`, result.AuthorityRevision, groupID, authority.Revision).Exec(ctx); err != nil {

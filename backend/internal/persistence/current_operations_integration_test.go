@@ -373,6 +373,7 @@ func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *test
 		wrongOwner  bool
 		replacedJob bool
 		wrongKind   bool
+		snoozed     bool
 		claim       bool
 		display     string
 		wantRetry   bool
@@ -382,6 +383,8 @@ func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *test
 		{name: "active worker", state: "running", jobState: "running", claim: true, display: "running"},
 		{name: "worker has not claimed the attempt", state: "running", jobState: "running", display: "queued"},
 		{name: "scheduled first attempt", state: "queued", jobState: "scheduled", display: "queued"},
+		{name: "snoozed retry", state: "running", jobState: "scheduled", snoozed: true, display: "waiting_retry", wantRetry: true},
+		{name: "snoozed delivery now eligible", state: "running", jobState: "available", snoozed: true, display: "queued"},
 		{name: "pending handoff", state: "running", jobState: "pending", display: "queued"},
 		{name: "failed operation", state: "failed", jobState: "retryable", display: "failed"},
 		{name: "no registered job", state: "running", display: "unconfirmed"},
@@ -404,8 +407,9 @@ func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *test
 			if tt.jobState != "" {
 				jobID = &fixture.guard.RiverJobID
 				if _, err := db.NewRaw(`UPDATE river_job SET state=?::river_job_state,kind=?,
-					args=jsonb_build_object('operation_id',?::text),scheduled_at=? WHERE id=?`,
-					tt.jobState, kind, owner, scheduledAt, jobID).Exec(ctx); err != nil {
+					args=jsonb_build_object('operation_id',?::text),scheduled_at=?,
+					metadata=CASE WHEN ?::boolean THEN '{"snoozes":1}'::jsonb ELSE '{}'::jsonb END WHERE id=?`,
+					tt.jobState, kind, owner, scheduledAt, tt.snoozed, jobID).Exec(ctx); err != nil {
 					t.Fatalf("update fixture delivery: %v", err)
 				}
 			}
@@ -462,8 +466,8 @@ func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *test
 		filter string
 		want   []string
 	}{
-		{filter: "attention", want: []string{"failed", "unconfirmed", "unconfirmed", "unconfirmed", "running", "waiting_retry", "waiting_retry"}},
-		{filter: "queued", want: []string{"waiting_retry", "waiting_retry", "queued", "queued", "queued", "queued"}},
+		{filter: "attention", want: []string{"failed", "unconfirmed", "unconfirmed", "unconfirmed", "running", "waiting_retry", "waiting_retry", "waiting_retry"}},
+		{filter: "queued", want: []string{"waiting_retry", "waiting_retry", "waiting_retry", "queued", "queued", "queued", "queued", "queued"}},
 		{filter: "running", want: []string{"running"}},
 		{filter: "failed", want: []string{"failed"}},
 	} {
@@ -484,9 +488,9 @@ func TestListCurrentOperationsProjectsOnlyTheRegisteredRetryableDelivery(t *test
 		})
 	}
 	rows, total, err := repository.ListCurrentOperations(ctx, CurrentOperationsFilter{
-		Status: "queued", Kind: "publication", Sort: "state", Direction: "asc", Offset: 2,
+		Status: "queued", Kind: "publication", Sort: "state", Direction: "asc", Offset: 3,
 	})
-	if err != nil || total != 6 || len(rows) != 4 {
+	if err != nil || total != 8 || len(rows) != 5 {
 		t.Fatalf("queued second slice: rows=%v total=%d err=%v", rows, total, err)
 	}
 	for _, row := range rows {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,12 +65,12 @@ func TestPublicationReconciliationListenerCommittedRequestPostgreSQL(t *testing.
 
 	type result struct {
 		epoch, position uuid.UUID
-		guard           *persistence.PublicationReconciliationDeliveryGuard
+		guard           *persistence.PendingPublicationUpdate
 		err             error
 	}
 	dispatched := make(chan result, 4)
 	type catchup struct {
-		guards []persistence.PublicationReconciliationDeliveryGuard
+		guards []persistence.PendingPublicationUpdate
 		err    error
 	}
 	caught := make(chan catchup, 4)
@@ -127,9 +128,7 @@ func TestPublicationReconciliationListenerCommittedRequestPostgreSQL(t *testing.
 			t.Fatalf("notification = %+v, want exact committed pending update", got)
 		}
 		guard := got.guard
-		if guard.OutputEpoch != epoch || guard.PositionID != position || guard.ObservedGeneration <= 0 ||
-			guard.OperationID != uuid.Nil || guard.RiverJobID != 0 || guard.ClaimToken != uuid.Nil ||
-			guard.ApplicationAttempt != 0 || guard.RiverAttempt != 0 || guard.DeliveryEpoch != 0 {
+		if guard.OutputEpoch != epoch || guard.PositionID != position || guard.ObservedGeneration <= 0 {
 			t.Fatalf("unexpected direct pending guard: %+v", guard)
 		}
 	case <-ctx.Done():
@@ -167,4 +166,69 @@ func TestPublicationReconciliationListenerCommittedRequestPostgreSQL(t *testing.
 	case <-ctx.Done():
 		t.Fatal("listener did not reconnect and catch up")
 	}
+}
+
+func TestPublicationReconciliationListenerKeepsIndependentPositionsAndLaterWakePostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	config, err := pgx.ParseConfig(testpostgres.URL(t, db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch, first, second := uuid.New(), uuid.New(), uuid.New()
+	subscription := make(chan struct{}, 1)
+	entered := make(chan uuid.UUID, 4)
+	releaseFirst := make(chan struct{})
+	var firstVisits atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunPublicationReconciliationListener(ctx, config, func(ctx context.Context, _, position uuid.UUID) error {
+			entered <- position
+			if position == first && firstVisits.Add(1) == 1 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-releaseFirst:
+				}
+			}
+			return nil
+		}, func(context.Context) error {
+			subscription <- struct{}{}
+			return nil
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	defer func() { cancel(); <-done }()
+	select {
+	case <-subscription:
+	case <-ctx.Done():
+		t.Fatal("listener did not subscribe")
+	}
+	wake := func(position uuid.UUID) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `SELECT pg_notify(?,?)`,
+			persistence.PublicationReconciliationWakeChannel, epoch.String()+":"+position.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(position uuid.UUID) {
+		t.Helper()
+		select {
+		case got := <-entered:
+			if got != position {
+				t.Fatalf("dispatched %s, expected %s", got, position)
+			}
+		case <-ctx.Done():
+			t.Fatalf("position %s was blocked or lost", position)
+		}
+	}
+	wake(first)
+	expect(first)
+	wake(first)
+	wake(second)
+	expect(second)
+	close(releaseFirst)
+	expect(first)
 }

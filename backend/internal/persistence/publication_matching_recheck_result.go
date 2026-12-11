@@ -302,16 +302,17 @@ func matchingRecheckPredecessorCanRetireTx(
 }
 
 func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, member *publicationMatchingRecheckMember, previous TrackPublication) error {
-	if _, err := tx.NewRaw(`DELETE FROM track_source source USING matching_local_recheck recheck, release_track position
+	var pruning sourceResultPruning
+	if _, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source source USING matching_local_recheck recheck, release_track position
 		WHERE recheck.id=? AND recheck.state='publishing' AND position.id=? AND position.track_id=source.track_id
 		AND source.decision_method='automatic' AND source.policy_version=?
 		AND EXISTS (SELECT 1 FROM jsonb_array_elements(recheck.incumbent_snapshot->'sources') entry
 			WHERE entry->>'release_track_id'=position.id::text AND entry->>'track_source_id'=source.id::text
 			AND entry->>'media_variant_id'=source.media_variant_id::text AND entry->'track_source_inserted'='true'::jsonb)`,
-		member.RecheckID, previous.PositionID, MatchingLayoutPolicyVersion).Exec(ctx); err != nil {
+		member.RecheckID, previous.PositionID, MatchingLayoutPolicyVersion); err != nil {
 		return fmt.Errorf("retire moved automatic matching association: %w", err)
 	}
-	return nil
+	return pruning.deleteOrphans(ctx, tx)
 }
 
 // settlePublicationMatchingRecheckResultTx marks the exact receipt committed and

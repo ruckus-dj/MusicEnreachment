@@ -51,6 +51,33 @@ func TestDurableRecordingLookupDeadline(t *testing.T) {
 	})
 }
 
+func TestDurableRecordingLookupAdmissionDoesNotConsumeWireDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const mbid = "6a097417-63d6-4bdb-b52c-0f559c53c6b8"
+		const admissionDelay = 45 * time.Second
+		provider, err := NewProvider(ProviderOptions{
+			BaseURL: "https://provider.invalid",
+			HTTPClient: &http.Client{Transport: musicBrainzTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+				<-req.Context().Done()
+				return nil, context.Cause(req.Context())
+			})},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := WithPreWireCheck(WithDurableLookupRetries(t.Context()), func(context.Context) error {
+			time.Sleep(admissionDelay)
+			return nil
+		})
+		start := time.Now()
+		_, err = provider.LookupRecording(ctx, mbid)
+		code, _, _ := FailureDiagnostic(err)
+		if code != "http_deadline" || time.Since(start) != admissionDelay+RequestTimeout {
+			t.Fatalf("wire deadline = %s after admission, code=%q error=%v", time.Since(start)-admissionDelay, code, err)
+		}
+	})
+}
+
 func TestDurableRecordingLookupAdmissionDeadline(t *testing.T) {
 	const mbid = "6a097417-63d6-4bdb-b52c-0f559c53c6b8"
 	refused := errors.New("pre-wire refusal")
@@ -218,15 +245,57 @@ func TestDurableLookupPreservesPublicCooldown(t *testing.T) {
 	if !errors.As(err, &deferred) || deferred.Remaining != 30*time.Second || calls != 1 {
 		t.Fatalf("cooling lookup should defer without dispatch: err=%v calls=%d", err, calls)
 	}
+}
 
-	// A deadline before admission is retryable without masquerading as
-	// an outage, unlike a timeout while communicating with the provider.
-	expired, cancel := context.WithDeadlineCause(ctx, now.Add(-time.Second), errMusicBrainzRequestDeadline)
-	defer cancel()
-	expired = context.WithValue(expired, requestCollectorKey{}, &responseCollector{directLookup: true})
-	err = safeProviderError(expired, context.DeadlineExceeded)
-	if !errors.Is(err, ErrLookupAdmissionTimeout) || errors.Is(err, ErrTemporarilyUnavailable) {
-		t.Fatalf("admission deadline classified incorrectly: %v", err)
+func TestNonDurableRetryBackoff(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		status      int
+		retryAfter  string
+		deadline    time.Duration
+		wantCalls   int
+		wantElapsed time.Duration
+	}{
+		{name: "default wait and retry limit", status: 502, wantCalls: 6, wantElapsed: 5 * time.Second},
+		{name: "retry after", status: 429, retryAfter: "2", wantCalls: 6, wantElapsed: 10 * time.Second},
+		{name: "deadline interrupts wait", status: 503, retryAfter: "30", deadline: 3 * time.Second, wantCalls: 1, wantElapsed: 3 * time.Second},
+		{name: "retry after cap", status: 503, retryAfter: "120", deadline: 61 * time.Second, wantCalls: 2, wantElapsed: 61 * time.Second},
+		{name: "not implemented", status: 501, wantCalls: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				provider, err := NewProvider(ProviderOptions{
+					BaseURL: "https://provider.invalid",
+					HTTPClient: &http.Client{Transport: musicBrainzTestRoundTripper(func(*http.Request) (*http.Response, error) {
+						calls++
+						return &http.Response{StatusCode: tt.status, Header: http.Header{"Retry-After": {tt.retryAfter}},
+							Body: io.NopCloser(strings.NewReader("untrusted upstream response"))}, nil
+					})},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := t.Context()
+				if tt.deadline != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tt.deadline)
+					defer cancel()
+				}
+				start := time.Now()
+				_, err = provider.SearchReleases(ctx, "test query", 0, 25)
+				if tt.deadline != 0 {
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("error = %v; want caller deadline", err)
+					}
+				} else if code, status, _ := FailureDiagnostic(err); code != "http_status" || status != tt.status {
+					t.Fatalf("error = %v; want HTTP %d diagnostic", err, tt.status)
+				}
+				if elapsed := time.Since(start); calls != tt.wantCalls || elapsed != tt.wantElapsed {
+					t.Fatalf("calls=%d, elapsed=%s; want %d, %s", calls, elapsed, tt.wantCalls, tt.wantElapsed)
+				}
+			})
+		})
 	}
 }
 

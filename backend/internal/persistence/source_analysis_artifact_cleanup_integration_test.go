@@ -23,6 +23,8 @@ func TestCleanupDeliveryDatabaseGroupWithPostgreSQL(t *testing.T) {
 	t.Run("DeliverySessionSerializesSameOperation", func(t *testing.T) { runCleanupDeliverySessionSerializesSameOperation(t, database) })
 	t.Run("StartupRecoveryFailsPersistedRunningAndQueuedOrphans", func(t *testing.T) { runCleanupStartupRecoveryFailsPersistedRunningAndQueuedOrphans(t, database) })
 	t.Run("RecoveryWaitsForActiveDeliveryClaim", func(t *testing.T) { runCleanupRecoveryWaitsForActiveDeliveryClaim(t, database) })
+	t.Run("RestoreOnlyMissingUnstartedDeliveries", func(t *testing.T) { runCleanupRestoreOnlyMissingUnstartedDeliveries(t, database) })
+	t.Run("ReservationLocksOnlyOverlappingArtifacts", func(t *testing.T) { runCleanupReservationLocksOnlyOverlappingArtifacts(t, database) })
 	t.Run("StagedExtensionSQLMatchesGo", func(t *testing.T) {
 		root, work, artifact := uuid.New(), uuid.New(), uuid.New()
 		stem := sourcefs.StagedArtifactPath(root, work, artifact, "")

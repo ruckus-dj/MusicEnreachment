@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -95,7 +96,7 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 			if err != nil {
 				return false, err
 			}
-			return fresh != nil && fresh.Guard == capture.Guard &&
+			return fresh != nil && fresh.Guard == capture.Guard && reflect.DeepEqual(fresh.Current, capture.Current) &&
 				sameSimplePublicationInputs(fresh.Input, capture.Input), nil
 		})
 	if err != nil {
@@ -131,9 +132,9 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 		return zero, fmt.Errorf("read current publication metadata: %w", err)
 	}
 	lookupTags, lookupMetadata := automaticLyricsRetryLookupInputs(metadataCapture, duration)
-	resolved, err := service.lyrics.Resolve(ctx, PublicationLyricsResolutionRequest{
+	resolved, err := service.lyrics.ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
 		SelectedSourceTags: lookupTags, Metadata: lookupMetadata,
-	})
+	}, capture.Current.LRCLIBEnabled)
 	if err != nil {
 		return zero, fmt.Errorf("resolve current publication lyrics: %w", err)
 	}

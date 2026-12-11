@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 // The safe reasons a failed source scan reports. An operator reads one of them
@@ -45,19 +45,15 @@ type scanWorkerRepository interface {
 	service.SourceScanRepository
 	scanDeliveryRepository
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
+	ReadSourceScanInputs(context.Context, persistence.SourceScanIdentityFence) (*persistence.SourceRoot, bool, error)
 	ApplySourceEnumeration(context.Context, persistence.SourceEnumerationApply) error
 	MarkSourceRootUnavailable(context.Context, persistence.SourceScanUnavailable) error
 }
 
 type scanDeliveryRepository interface {
 	StartSourceScanDelivery(context.Context, uuid.UUID, int, int64) error
+	SetSourceScanDeliveryStage(context.Context, uuid.UUID, int, int64, string) error
 	FinishSourceScanDelivery(context.Context, uuid.UUID, int, int64, string, string, string) error
-}
-
-// scanSHA256SettingReader is the one runtime setting a scan reads: whether the
-// enumeration samples SHA-256.
-type scanSHA256SettingReader interface {
-	GetSHA256Enabled(context.Context) (bool, error)
 }
 
 type scanAnalysisDeliveryRepository interface {
@@ -70,10 +66,6 @@ type scanAnalysisDeliveryRepository interface {
 type SourceScanWorker struct {
 	river.WorkerDefaults[service.ScanSourceJobArgs]
 	repository scanWorkerRepository
-	operations *service.Operations
-	paths      service.SourceScanPathValidator
-	settings   scanSHA256SettingReader
-	platform   settings.PlatformState
 	analysis   persistence.RiverBatchInserter
 }
 
@@ -82,11 +74,8 @@ func (worker *SourceScanWorker) SetAnalysisBatchInserter(client persistence.Rive
 	worker.analysis = client
 }
 
-func NewSourceScanWorker(repository scanWorkerRepository, operations *service.Operations, paths service.SourceScanPathValidator, runtimeSettings scanSHA256SettingReader, platform settings.PlatformState) *SourceScanWorker {
-	return &SourceScanWorker{
-		repository: repository, operations: operations, paths: paths,
-		settings: runtimeSettings, platform: platform,
-	}
+func NewSourceScanWorker(repository scanWorkerRepository) *SourceScanWorker {
+	return &SourceScanWorker{repository: repository}
 }
 
 // Work revalidates every precondition, walks the root, applies the verified
@@ -97,6 +86,7 @@ func NewSourceScanWorker(repository scanWorkerRepository, operations *service.Op
 // inventory untouched and fail the operation with a safe reason; the candidates
 // of the failed attempt are dropped, so no partial snapshot survives it.
 func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service.ScanSourceJobArgs]) error {
+	started := time.Now()
 	operation, err := worker.repository.GetOperation(ctx, job.Args.OperationID)
 	if err != nil {
 		return err
@@ -119,26 +109,43 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	if err := delivery.StartSourceScanDelivery(ctx, operation.ID, operation.Attempt, job.ID); err != nil {
 		return err
 	}
+	if err := delivery.SetSourceScanDeliveryStage(ctx, operation.ID, operation.Attempt, job.ID, "reading_state"); err != nil {
+		return err
+	}
 	snapshot, err := scanSourceSnapshot(operation)
 	if err != nil {
-		slog.Warn("source scan input is invalid", "operation", operation.ID.String(), "cause", err)
+		logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "invalid_intent", started)
 		return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeInvalidInput)
 	}
-	root, err := worker.repository.GetSourceRoot(ctx, snapshot.SourceRootID)
+	root, sha256Enabled, err := worker.repository.ReadSourceScanInputs(ctx, persistence.SourceScanIdentityFence{
+		OperationID: operation.ID, RootID: snapshot.SourceRootID, ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID,
+	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "root_missing", started)
 			return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeRootGone)
 		}
-		return err
+		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
+			return nil
+		}
+		logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "inputs_read_failed", started)
+		return fmt.Errorf("read current source scan inputs: %w", err)
 	}
 	// The apply of this operation committed before the process stopped. The
 	// operation's durable root target is sufficient to finish the delivery.
 	if root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operation.ID {
+		logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "inventory_already_applied", started)
 		return worker.finishApplied(ctx, operation)
 	}
 	if errors.Is(sourcefs.ValidateRootPathSupport(root.ConfiguredPath), service.ErrUnsupportedSourceRoot) {
+		logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "unsupported_root", started)
 		return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeUnsupported)
 	}
+	logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "ok", started)
+	if err := delivery.SetSourceScanDeliveryStage(ctx, operation.ID, operation.Attempt, job.ID, service.SourceScanStageTraversing); err != nil {
+		return err
+	}
+	started = time.Now()
 	scan := service.NewSourceScan(worker.repository)
 	request := service.SourceScanRequest{
 		OperationID: operation.ID, RootID: root.ID, ExpectedConfiguredPath: root.ConfiguredPath,
@@ -147,49 +154,66 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	scopes, err := scan.EnumerateObserved(ctx, request)
 	if err != nil {
 		if ctx.Err() != nil {
-			return err
+			logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageTraversing, "interrupted", started)
+			return ctx.Err()
 		}
-		slog.Warn("source scan enumeration failed", "operation", operation.ID.String(), "cause", err)
 		if errors.Is(err, service.ErrSourceRootInaccessible) {
+			logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageTraversing, "root_inaccessible", started)
 			if markErr := worker.recordUnavailableRoot(ctx, operation); markErr != nil {
 				return markErr
 			}
 			return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafePath)
 		}
 		if errors.Is(err, service.ErrUnsupportedSourceRoot) {
+			logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageTraversing, "unsupported_root", started)
 			return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafeUnsupported)
 		}
+		logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageTraversing, "enumeration_failed", started)
 		return worker.fail(ctx, operation, service.SourceScanStageTraversing, scanSafeTraversal)
 	}
-	if worker.settings == nil {
-		return fmt.Errorf("source scan SHA-256 setting reader is unavailable")
-	}
-	sha256Enabled, err := worker.settings.GetSHA256Enabled(ctx)
-	if err != nil {
-		return fmt.Errorf("read current SHA-256 setting for source enumeration: %w", err)
-	}
 	failureSafeError := ""
+	reason := "ok"
 	if len(scopes) > 0 {
+		reason = "incomplete_enumeration"
 		failureSafeError = scanSafeTraversal
 		for _, scope := range scopes {
 			if scope.Kind == "root" {
+				reason = "root_inaccessible"
 				failureSafeError = scanSafePath
 				break
 			}
 		}
 	}
+	logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageTraversing, reason, started)
+	if err := delivery.SetSourceScanDeliveryStage(ctx, operation.ID, operation.Attempt, job.ID, service.SourceScanStageApplying); err != nil {
+		return err
+	}
+	started = time.Now()
 	if err := worker.repository.ApplySourceEnumeration(ctx, persistence.SourceEnumerationApply{
 		OperationID: operation.ID, ExpectedConfiguredPath: root.ConfiguredPath,
 		ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID, SHA256Enabled: sha256Enabled,
 		Scopes: scopes, FailureSafeError: failureSafeError,
 	}); err != nil {
 		if ctx.Err() != nil {
-			return err
+			logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageApplying, "interrupted", started)
+			return ctx.Err()
 		}
-		slog.Warn("source enumeration apply failed", "operation", operation.ID.String(), "cause", err)
+		logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageApplying, "inventory_commit_failed", started)
 		return worker.fail(ctx, operation, service.SourceScanStageApplying, scanSafeApply)
 	}
+	logSourceScanStage(ctx, operation, job.Attempt, service.SourceScanStageApplying, reason, started)
 	return worker.finishApplied(ctx, operation)
+}
+
+func logSourceScanStage(ctx context.Context, operation *persistence.Operation, riverAttempt int, stage, reason string, started time.Time) {
+	level := slog.LevelDebug
+	if reason != "ok" && reason != "inventory_already_applied" {
+		level = slog.LevelWarn
+	}
+	slog.Log(ctx, level, "source scan stage",
+		"operation_id", operation.ID, "source_root_id", operation.TargetSourceRootID,
+		"application_attempt", operation.Attempt, "job_id", scanOperationJobID(operation), "attempt", riverAttempt,
+		"stage", stage, "reason", reason, "duration_ms", time.Since(started).Milliseconds())
 }
 
 // finishApplied reloads the outcome committed with the enumeration. An

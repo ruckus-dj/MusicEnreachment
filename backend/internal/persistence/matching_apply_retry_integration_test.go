@@ -122,6 +122,35 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 		t.Fatalf("retry did not accept current result: operation=%+v err=%v", got, err)
 	}
 	assertState("available", op.Attempt+1, false)
+	setState("running", "deferred:tool_installation", "discarded")
+	lostJobID := jobID
+	if _, err := db.NewRaw(`DELETE FROM river_job WHERE id=?`, lostJobID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	setRevision("newer-current-result")
+	if err := setup.RecoverUndeliveredMatchingApplies(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+	unchanged, err := setup.GetOperation(ctx, id)
+	if err != nil || unchanged.RiverJobID == nil || *unchanged.RiverJobID != lostJobID {
+		t.Fatalf("recovery retargeted a superseded apply: operation=%+v err=%v", unchanged, err)
+	}
+	setRevision(header.EvaluationRevision)
+	if err := setup.RecoverUndeliveredMatchingApplies(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := setup.GetOperation(ctx, id)
+	if err != nil || recovered.RiverJobID == nil || *recovered.RiverJobID == lostJobID {
+		t.Fatalf("lost deferred delivery was not replaced: operation=%+v err=%v", recovered, err)
+	}
+	jobID = *recovered.RiverJobID
+	if recovered.State != "queued" || recovered.ProviderExecutionEpoch <= unchanged.ProviderExecutionEpoch {
+		t.Fatalf("recovery did not reset the execution fence: %+v", recovered)
+	}
+	if err := setup.RecoverMatchingApplyForTerminalJob(ctx, client, lostJobID); err != nil {
+		t.Fatal(err)
+	}
+	assertState("available", op.Attempt+1, false)
 	setState("failed", "failed", "discarded")
 	if _, err := db.NewRaw(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome) VALUES (?,?,'applied')`, id, fixture.group.ID).Exec(ctx); err != nil {
 		t.Fatal(err)

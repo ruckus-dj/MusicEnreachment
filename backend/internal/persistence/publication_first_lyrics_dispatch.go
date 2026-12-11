@@ -89,11 +89,22 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 					if err != nil {
 						return err
 					}
-					previous.Exhausted = !active
+					if !active {
+						exists, err := automaticFirstLyricsDeliveryExists(ctx, tx, row.ApplyOperationID, position.PositionID, previous)
+						if err != nil {
+							return err
+						}
+						previous.Exhausted = exists
+						if !exists {
+							position.FirstLyricsLookup = nil
+						}
+					}
 				}
-				exhausted = exhausted || previous.Exhausted
-				pending = pending || !previous.Exhausted
-				continue
+				if position.FirstLyricsLookup != nil {
+					exhausted = exhausted || previous.Exhausted
+					pending = pending || !previous.Exhausted
+					continue
+				}
 			}
 			// The locked exact demand above owns deduplication. River's
 			// running-job uniqueness would swallow a replacement wake if a job

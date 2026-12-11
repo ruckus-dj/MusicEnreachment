@@ -26,7 +26,7 @@ func TestSettleMusicBrainzPublicationDeltaPostgreSQL(t *testing.T) {
 		{name: "unavailable payload", unavailable: true, sameDigest: true, wantPresent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, ctx, epoch, position := reconciliationDeliveryFixture(t)
+			repo, ctx, epoch, position := pendingPublicationFixture(t)
 			if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication
 					(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)

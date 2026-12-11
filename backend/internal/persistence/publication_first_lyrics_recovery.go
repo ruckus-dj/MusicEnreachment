@@ -22,9 +22,13 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstLyricsDeliveries(
 		WHERE (scope.position->'first_lyrics_lookup'->>'job_id')::bigint > 0
 			AND NOT COALESCE((scope.position->'first_lyrics_lookup'->>'exhausted')::boolean,false)
 			AND scope.position->'prerequisites' IS NULL
-			AND (job.id IS NULL OR job.state IN ('completed','cancelled','discarded'))
+			AND (job.id IS NULL OR job.state IN ('completed','cancelled','discarded')
+				OR job.kind<>? OR job.queue<>?
+				OR job.args->>'apply_operation_id' IS DISTINCT FROM album.apply_operation_id::text
+				OR job.args->>'position_id' IS DISTINCT FROM scope.position->>'position_id'
+				OR job.args->>'lookup_key' IS DISTINCT FROM scope.position->'first_lyrics_lookup'->>'key')
 			AND (?=0 OR (scope.position->'first_lyrics_lookup'->>'job_id')::bigint=?)
-		ORDER BY album.apply_operation_id`, jobID, jobID).Scan(ctx, &owners); err != nil {
+		ORDER BY album.apply_operation_id`, (AutomaticAlbumFirstLyricsArgs{}).Kind(), publication.AssetsQueue, jobID, jobID).Scan(ctx, &owners); err != nil {
 		return fmt.Errorf("find unresolved automatic first lyrics deliveries: %w", err)
 	}
 	var result error
@@ -59,8 +63,18 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstLyricsDeliveries(
 				}
 				// Retire the delivery, not the key. A definitive fact is
 				// independent of this attempt and wins over its terminal state.
-				lookup.JobID = 0
-				lookup.Exhausted = fact == nil
+				present, err := automaticFirstLyricsDeliveryExists(ctx, tx, owner, position.PositionID, lookup)
+				if err != nil {
+					return err
+				}
+				if !present && fact == nil {
+					// The dispatcher must re-read the lookup and either
+					// reuse an applicable fact or admit a replacement.
+					position.FirstLyricsLookup = nil
+				} else {
+					lookup.JobID = 0
+					lookup.Exhausted = fact == nil
+				}
 				changedPosition = position.PositionID
 			}
 			if changedPosition == uuid.Nil {
@@ -76,6 +90,16 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstLyricsDeliveries(
 		result = errors.Join(result, err)
 	}
 	return result
+}
+
+func automaticFirstLyricsDeliveryExists(ctx context.Context, tx bun.Tx, applyID, positionID uuid.UUID, lookup *automaticFirstLyricsLookup) (bool, error) {
+	var exists bool
+	err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM river_job WHERE id=? AND kind=? AND queue=?
+		AND args->>'apply_operation_id'=? AND args->>'position_id'=? AND args->>'lookup_key'=?
+	)`, lookup.JobID, (AutomaticAlbumFirstLyricsArgs{}).Kind(), publication.AssetsQueue,
+		applyID.String(), positionID.String(), lookup.Key).Scan(ctx, &exists)
+	return exists, err
 }
 
 func automaticFirstLyricsDeliveryActive(ctx context.Context, tx bun.Tx, applyID, positionID uuid.UUID, lookup *automaticFirstLyricsLookup) (bool, error) {

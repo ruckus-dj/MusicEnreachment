@@ -45,7 +45,9 @@ func validateAndLockReceiptPublicationSource(ctx context.Context, tx bun.IDB, po
 
 func validateAndLockPublicationSourceIdentity(ctx context.Context, tx bun.IDB, source PublicationSourceSelection, frozen PublicationAudioInput) error {
 	var root SourceRoot
-	if err := tx.NewSelect().Model(&root).Where("id=?", source.RootID).For("UPDATE").Scan(ctx); err != nil {
+	// This validation never changes the root. Keep a configuration/unmount
+	// update out without serializing independent source files under one root.
+	if err := tx.NewSelect().Model(&root).Where("id=?", source.RootID).For("SHARE").Scan(ctx); err != nil {
 		return fmt.Errorf("admit publication: lock source root: %w", err)
 	}
 	if root.Status != SourceRootStatusAvailable || root.ConfiguredPath != frozen.ConfiguredRootPath || root.InventoryPath == nil || *root.InventoryPath != frozen.InventoryRootPath {
@@ -482,8 +484,11 @@ func (repository *SetupManagerRepository) CheckPublicationSourceHoldForDelivery(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("check publication source hold: acquire output admission: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("check publication source hold: acquire source mutation gate: %w", err)
+		// The root, location, work, and selected probe row locks below fence
+		// analysis for this exact input. Keep compatibility with wide source
+		// association/cleanup writers until their authority is scoped too.
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("check publication source hold: lock source mutation compatibility: %w", err)
 		}
 		var hold PublicationSourceHold
 		if err := tx.NewSelect().Model(&hold).Where("operation_id=? AND application_attempt=? AND river_job_id=? AND hold_uuid=?", guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, holdUUID).Scan(ctx); err != nil {
@@ -532,7 +537,7 @@ func (repository *SetupManagerRepository) CheckPublicationSourceHoldForDelivery(
 		} else if err := validateSelectedPublicationSource(ctx, tx, publicationAttempt.PositionID, source.WorkID, source.MediaVariantID); err != nil {
 			return err
 		}
-		_, _, _, guarded, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check publication source hold")
+		_, _, _, guarded, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "check publication source hold", true)
 		if err != nil {
 			return err
 		}

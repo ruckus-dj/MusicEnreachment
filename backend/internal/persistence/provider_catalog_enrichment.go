@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -17,10 +19,12 @@ const catalogEnrichmentPageSize = 64
 var catalogEnrichmentMBID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type catalogEnrichmentIntent struct {
-	Kind     string    `bun:"predecessor_kind"`
-	MBID     uuid.UUID `bun:"predecessor_mbid"`
-	Revision int64     `bun:"content_revision"`
-	Offset   int       `bun:"next_offset"`
+	Kind       string           `bun:"predecessor_kind"`
+	MBID       uuid.UUID        `bun:"predecessor_mbid"`
+	Revision   int64            `bun:"content_revision"`
+	Offset     int              `bun:"next_offset"`
+	Deliveries map[string]int64 `bun:"outstanding_deliveries,type:jsonb"`
+	Settled    bool             `bun:"settled"`
 }
 
 type catalogEnrichmentItem struct {
@@ -39,6 +43,18 @@ func (repository *ProviderCacheRepository) DispatchMusicBrainzEnrichmentPage(ctx
 		limit = catalogEnrichmentPageSize
 	}
 	inserted := 0
+	for _, kind := range []string{"discography", "release"} {
+		n, err := repository.dispatchMusicBrainzEnrichmentKind(ctx, client, source, kind, limit)
+		if err != nil {
+			return inserted, fmt.Errorf("dispatch MusicBrainz enrichment %s: %w", kind, err)
+		}
+		inserted += n
+	}
+	return inserted, nil
+}
+
+func (repository *ProviderCacheRepository) dispatchMusicBrainzEnrichmentKind(ctx context.Context, client RiverInserter, source ProviderSource, kind string, limit int) (int, error) {
+	var inserted int
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return err
@@ -53,26 +69,23 @@ func (repository *ProviderCacheRepository) DispatchMusicBrainzEnrichmentPage(ctx
 		if !valid {
 			return errors.New("MusicBrainz source or configuration changed")
 		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "musicbrainz-enrichment-dispatch"); err != nil {
+		// Serialize only the producers sharing this source and queue budget.
+		// Release and recording budgets are independent, as are other sources.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`,
+			"musicbrainz-enrichment-budget:"+kind, source.ID.String()); err != nil {
 			return err
 		}
-		progressed := false
-		capacity := make(map[string]bool, 2)
-		for _, predecessorKind := range []string{"discography", "release"} {
-			n, progress, hasCapacity, err := dispatchMusicBrainzEnrichmentKind(ctx, tx, client, source, predecessorKind, limit)
-			if err != nil {
-				return err
-			}
-			inserted += n
-			progressed = progressed || progress
-			capacity[predecessorKind] = hasCapacity
+		n, progressed, capacity, err := dispatchMusicBrainzEnrichmentKind(ctx, tx, client, source, kind, limit)
+		if err != nil {
+			return err
 		}
-		if progressed && (capacity["discography"] || capacity["release"]) {
+		inserted = n
+		if progressed && capacity {
 			var pending bool
 			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_musicbrainz_enrichment
-				WHERE provider_source_id=? AND configuration_identity=? AND settled_at IS NULL
-				AND ((predecessor_kind='discography' AND ?) OR (predecessor_kind='release' AND ?)))`,
-				source.ID, source.ConfigurationIdentity, capacity["discography"], capacity["release"]).Scan(ctx, &pending); err != nil {
+				WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=?
+				AND (settled_at IS NULL OR `+catalogEnrichmentRepairNeeded+`))`,
+				source.ID, source.ConfigurationIdentity, kind).Scan(ctx, &pending); err != nil {
 				return err
 			}
 			if pending {
@@ -84,10 +97,18 @@ func (repository *ProviderCacheRepository) DispatchMusicBrainzEnrichmentPage(ctx
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("dispatch MusicBrainz enrichment: %w", err)
+		return 0, err
 	}
 	return inserted, nil
 }
+
+// A terminal job has spent this request's retry budget. A missing job has
+// not proved that it did. Keep its exact key until repaired or superseded.
+const catalogEnrichmentRepairNeeded = `(outstanding_deliveries <> '{}'::jsonb AND EXISTS (
+	SELECT 1 FROM jsonb_each_text(outstanding_deliveries) delivery(key,job_id)
+	LEFT JOIN river_job job ON job.id=delivery.job_id::bigint
+	WHERE job.id IS NULL OR job.state IN ('completed','cancelled','discarded')
+))`
 
 func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client RiverInserter, source ProviderSource, predecessorKind string, limit int) (int, bool, bool, error) {
 	entityKind := "release"
@@ -96,13 +117,15 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 	}
 	var active int
 	if err := tx.NewRaw(`SELECT count(*) FROM (SELECT 1 FROM river_job WHERE kind=? AND queue=? AND priority=4
-  AND state IN ('available','pending','running','retryable','scheduled') AND args->>'entity_kind'=? LIMIT ?) active`,
-		(MusicBrainzCatalogEntityArgs{}).Kind(), MusicBrainzFetchQueue, entityKind, limit).Scan(ctx, &active); err != nil {
+  AND state IN ('available','pending','running','retryable','scheduled') AND args->>'entity_kind'=?
+  AND args->>'source_id'=? AND args->>'configuration_identity'=? LIMIT ?) active`,
+		(MusicBrainzCatalogEntityArgs{}).Kind(), MusicBrainzFetchQueue, entityKind, source.ID.String(), source.ConfigurationIdentity, limit).Scan(ctx, &active); err != nil {
 		return 0, false, false, err
 	}
 	var intent catalogEnrichmentIntent
 	err := tx.NewRaw(`SELECT predecessor_kind,predecessor_mbid,content_revision,next_offset FROM provider_musicbrainz_enrichment
-  WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=? AND settled_at IS NULL
+  WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=?
+  AND (settled_at IS NULL OR `+catalogEnrichmentRepairNeeded+`)
   ORDER BY predecessor_mbid LIMIT 1`, source.ID, source.ConfigurationIdentity, predecessorKind).Scan(ctx, &intent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, active < limit, nil
@@ -133,8 +156,9 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 		return 0, false, false, err
 	}
 	var current catalogEnrichmentIntent
-	err = tx.NewRaw(`SELECT predecessor_kind,predecessor_mbid,content_revision,next_offset FROM provider_musicbrainz_enrichment
-  WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=? AND predecessor_mbid=? AND settled_at IS NULL FOR UPDATE`,
+	err = tx.NewRaw(`SELECT predecessor_kind,predecessor_mbid,content_revision,next_offset,
+      outstanding_deliveries, settled_at IS NOT NULL AS settled FROM provider_musicbrainz_enrichment
+  WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=? AND predecessor_mbid=? FOR UPDATE`,
 		source.ID, source.ConfigurationIdentity, intent.Kind, intent.MBID).Scan(ctx, &current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, active < limit, nil
@@ -145,12 +169,21 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 	if current.Revision != intent.Revision || current.Offset != intent.Offset {
 		return 0, true, active < limit, nil
 	}
-	if !valid || intent.Offset >= length {
-		_, err := tx.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment SET settled_at=now() WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=? AND predecessor_mbid=?`, source.ID, source.ConfigurationIdentity, intent.Kind, intent.MBID)
+	if !valid {
+		_, err := tx.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment SET settled_at=now(),outstanding_deliveries='{}'::jsonb WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=? AND predecessor_mbid=?`, source.ID, source.ConfigurationIdentity, intent.Kind, intent.MBID)
 		return 0, true, active < limit, err
 	}
+	if current.Deliveries == nil {
+		current.Deliveries = make(map[string]int64)
+	}
+	inserted, repaired, err := repairCatalogEnrichmentDeliveries(ctx, tx, client, source, entityKind, current.Deliveries, limit-active)
+	if err != nil {
+		return 0, false, false, err
+	}
 	var items []catalogEnrichmentItem
-	if predecessorKind == "discography" {
+	if current.Settled {
+		// Only the delivery ledger is outstanding, not the discovery cursor.
+	} else if predecessorKind == "discography" {
 		err = tx.NewRaw(`SELECT n AS item_offset, COALESCE(d.release_mbids->>n,'') AS item_key FROM provider_artist_discography d
    CROSS JOIN LATERAL generate_series(?,LEAST(? - 1, ? + ? - 1)) n
    WHERE d.provider_source_id=? AND d.configuration_identity=? AND d.artist_mbid=? ORDER BY n`, intent.Offset, length, intent.Offset, catalogEnrichmentPageSize, source.ID, source.ConfigurationIdentity, intent.MBID).Scan(ctx, &items)
@@ -162,8 +195,8 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 	if err != nil {
 		return 0, false, false, err
 	}
-	inserted := 0
 	offset := intent.Offset
+	awaitingTerminal := false
 	for _, item := range items {
 		key := strings.ToLower(item.Key)
 		if !catalogEnrichmentMBID.MatchString(key) {
@@ -174,28 +207,106 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 		if err != nil {
 			return 0, false, false, err
 		}
-		var noJob bool
-		if err := tx.NewRaw(`SELECT NOT EXISTS (SELECT 1 FROM river_job WHERE kind=? AND args->>'source_id'=? AND args->>'configuration_identity'=? AND args->>'entity_kind'=? AND args->>'mbid'=?
-   AND state IN ('available','pending','running','retryable','scheduled','discarded'))`, (MusicBrainzCatalogEntityArgs{}).Kind(), source.ID.String(), source.ConfigurationIdentity, entityKind, key).Scan(ctx, &noJob); err != nil {
+		if ready {
+			offset++
+			continue
+		}
+		args := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, EntityKind: entityKind, MBID: key}
+		jobID, finalAttemptRunning, err := activeCatalogEnrichmentJob(ctx, tx, args)
+		if err != nil {
 			return 0, false, false, err
 		}
-		if !ready && noJob {
+		if finalAttemptRunning {
+			// A new request cannot be consumed by an old delivery which
+			// might fail without another attempt. Reconsider the item on
+			// the terminal wake; a successful cache write will satisfy it.
+			awaitingTerminal = true
+			break
+		}
+		if jobID == 0 {
 			if active+inserted >= limit {
 				break
 			}
-			args := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, EntityKind: entityKind, MBID: key}
-			opts := args.InsertOpts()
-			result, err := client.InsertTx(ctx, tx.Tx, args, &opts)
+			var enqueued bool
+			jobID, enqueued, err = enqueueCatalogEnrichmentTx(ctx, tx, client, args)
 			if err != nil {
 				return 0, false, false, err
 			}
-			if !result.UniqueSkippedAsDuplicate {
+			if enqueued {
 				inserted++
 			}
 		}
+		current.Deliveries[key] = jobID
 		offset++
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment SET next_offset=?,settled_at=CASE WHEN ?>=? THEN now() ELSE NULL END
-  WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=? AND predecessor_mbid=?`, offset, offset, length, source.ID, source.ConfigurationIdentity, intent.Kind, intent.MBID)
-	return inserted, offset != intent.Offset, active+inserted < limit, err
+	_, err = tx.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment
+    SET next_offset=?,settled_at=CASE WHEN ?>=? THEN COALESCE(settled_at,now()) ELSE NULL END,outstanding_deliveries=?::jsonb
+    WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=? AND predecessor_mbid=?`,
+		offset, offset, length, current.Deliveries, source.ID, source.ConfigurationIdentity, intent.Kind, intent.MBID)
+	return inserted, repaired || offset != intent.Offset, !awaitingTerminal && active+inserted < limit, err
+}
+
+func activeCatalogEnrichmentJob(ctx context.Context, tx bun.Tx, args MusicBrainzCatalogEntityArgs) (int64, bool, error) {
+	var id int64
+	var final bool
+	err := tx.NewRaw(`SELECT id, state='running' AND attempt>=max_attempts
+		FROM river_job WHERE kind=? AND queue=? AND args->>'source_id'=? AND args->>'configuration_identity'=?
+		AND args->>'entity_kind'=? AND args->>'mbid'=? AND state IN ('available','pending','running','retryable','scheduled')
+		ORDER BY id DESC LIMIT 1`, args.Kind(), MusicBrainzFetchQueue, args.SourceID.String(), args.ConfigurationIdentity, args.EntityKind, args.MBID).
+		Scan(ctx, &id, &final)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return id, final, err
+}
+
+func repairCatalogEnrichmentDeliveries(ctx context.Context, tx bun.Tx, client RiverInserter, source ProviderSource, entityKind string, deliveries map[string]int64, budget int) (int, bool, error) {
+	inserted, changed := 0, false
+	for _, key := range slices.Sorted(maps.Keys(deliveries)) {
+		var state string
+		err := tx.NewRaw(`SELECT state FROM river_job WHERE id=?`, deliveries[key]).Scan(ctx, &state)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			ready, err := catalogEntityReady(ctx, tx, source.ID, entityKind, key)
+			if err != nil {
+				return 0, false, err
+			}
+			if ready {
+				delete(deliveries, key)
+				changed = true
+				continue
+			}
+			if inserted >= budget {
+				continue
+			}
+			args := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, EntityKind: entityKind, MBID: key}
+			id, enqueued, err := enqueueCatalogEnrichmentTx(ctx, tx, client, args)
+			if err != nil {
+				return 0, false, err
+			}
+			deliveries[key] = id
+			if enqueued {
+				inserted++
+			}
+			changed = true
+		case err != nil:
+			return 0, false, err
+		case state == "completed" || state == "discarded" || state == "cancelled":
+			delete(deliveries, key)
+			changed = true
+		}
+	}
+	return inserted, changed, nil
+}
+
+func enqueueCatalogEnrichmentTx(ctx context.Context, tx bun.Tx, client RiverInserter, args MusicBrainzCatalogEntityArgs) (int64, bool, error) {
+	opts := args.InsertOpts()
+	result, err := client.InsertTx(ctx, tx.Tx, args, &opts)
+	if err != nil {
+		return 0, false, err
+	}
+	if result == nil || result.Job == nil || result.Job.ID < 1 {
+		return 0, false, errors.New("enqueue catalog enrichment: River job identity is missing")
+	}
+	return result.Job.ID, !result.UniqueSkippedAsDuplicate, nil
 }

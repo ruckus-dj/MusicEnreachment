@@ -30,7 +30,7 @@ func (MusicBrainzCatalogEntityArgs) InsertOpts() river.InsertOpts {
 		Queue: MusicBrainzFetchQueue, Priority: 4, MaxAttempts: 5,
 		UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{
 			rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning,
-			rivertype.JobStateRetryable, rivertype.JobStateScheduled, rivertype.JobStateDiscarded,
+			rivertype.JobStateRetryable, rivertype.JobStateScheduled,
 		}},
 	}
 }

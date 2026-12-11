@@ -19,7 +19,7 @@ type libraryArtworkArtistProjection interface {
 }
 
 type libraryArtistPhotoResolver interface {
-	Resolve(context.Context, uuid.UUID) (service.LibraryArtistPhotoResponse, error)
+	ResolveBoundArtistPhoto(context.Context, uuid.UUID, string) (service.LibraryArtistPhotoResponse, error)
 }
 
 type libraryArtworkEditionProvider interface {
@@ -68,7 +68,7 @@ func (worker *LibraryArtistPhotoWorker) Work(ctx context.Context, job *river.Job
 	if got := service.CanonicalMusicBrainzArtistMBIDFromLinks(artist.ProviderLinks); got == "" || got != args.ArtistMBID {
 		return nil // The exact identity changed; the new sweep will enqueue it.
 	}
-	if _, err := worker.photos.Resolve(ctx, args.ArtistID); err != nil {
+	if _, err := worker.photos.ResolveBoundArtistPhoto(ctx, args.ArtistID, args.ArtistMBID); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}

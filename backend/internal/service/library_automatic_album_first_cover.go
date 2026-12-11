@@ -27,7 +27,7 @@ type automaticFirstCoverAcquirer interface {
 var ErrAutomaticFirstCoverProviderUnresolved = errors.New("exact provider front artwork is unresolved")
 
 func (service *LibraryPublications) PrepareAutomaticAlbumFirstCover(ctx context.Context, args persistence.AutomaticAlbumFirstCoverArgs) error {
-	return service.prepareAutomaticAlbumFirstCover(ctx, args, false)
+	return service.prepareAutomaticAlbumFirstCover(ctx, args, args.Fallback)
 }
 
 func (service *LibraryPublications) FallbackAutomaticAlbumFirstCover(ctx context.Context, args persistence.AutomaticAlbumFirstCoverArgs) error {

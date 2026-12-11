@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/uptrace/bun"
 )
 
 const analysisSourceOperationKind = "analyze_source"
@@ -68,56 +67,6 @@ func (repository *SourceInventoryRepository) GetSourceMediaVariant(ctx context.C
 		return nil, fmt.Errorf("get source media variant: %w", err)
 	}
 	return variant, nil
-}
-
-// deleteOrphanedMediaVariants removes every variant that no location links and
-// no operation holds. A location link and an operation hold are the only reasons
-// a variant must survive, so this is the single cleanup the normalized analysis
-// applies, scan reconciliation and root deletion call: a variant is deleted only inside
-// the transaction that removed its last reference, never through the nullable
-// foreign key because unlink was already written explicitly.
-func deleteOrphanedMediaVariants(ctx context.Context, tx bun.IDB) error {
-	if _, err := tx.NewRaw(
-		`DELETE FROM media_variant AS variant
-			 WHERE variant.source_sha256 IS NULL
-			   AND NOT EXISTS (SELECT 1 FROM source_location AS location WHERE location.media_variant_id = variant.id)
-			   AND NOT EXISTS (SELECT 1 FROM source_analysis_step AS step
-			       WHERE step.success_sha_variant_id = variant.id OR step.success_probe_variant_id = variant.id)
-			   AND NOT EXISTS (SELECT 1 FROM source_work_variant_identity AS identity WHERE identity.media_variant_id = variant.id)
-			   AND NOT EXISTS (SELECT 1 FROM media_probe_cache AS cache WHERE cache.result_id = variant.id)
-			   AND NOT EXISTS (SELECT 1 FROM track_source AS track_source WHERE track_source.media_variant_id = variant.id)
-			   AND NOT EXISTS (SELECT 1 FROM operation_source_work_hold AS hold
-			       JOIN source_analysis_step AS step ON step.work_id = hold.work_id
-			       WHERE hold.operation_id IN (SELECT id FROM operation WHERE state IN ('queued', 'running'))
-			         AND (step.success_sha_variant_id = variant.id OR step.success_probe_variant_id = variant.id))
-			   AND NOT EXISTS (SELECT 1 FROM publication_source_hold AS hold WHERE hold.media_variant_id = variant.id)`,
-	).Exec(ctx); err != nil {
-		return fmt.Errorf("delete orphaned media variants: %w", err)
-	}
-	if _, err := tx.NewRaw(
-		`DELETE FROM media_fingerprint_result AS result
-			 WHERE NOT EXISTS (SELECT 1 FROM source_analysis_step AS step WHERE step.success_fingerprint_result_id = result.id)
-			   AND result.source_sha256 IS NULL
-			   AND NOT EXISTS (SELECT 1 FROM operation_source_work_hold AS hold
-		       JOIN source_analysis_step AS step ON step.work_id = hold.work_id
-		       WHERE hold.operation_id IN (SELECT id FROM operation WHERE state IN ('queued', 'running'))
-		         AND step.success_fingerprint_result_id = result.id)`,
-	).Exec(ctx); err != nil {
-		return fmt.Errorf("delete orphaned source fingerprint results: %w", err)
-	}
-	if _, err := tx.NewRaw(
-		`DELETE FROM media_metadata_result AS result
-				 WHERE result.source_sha256 IS NULL
-				   AND NOT EXISTS (SELECT 1 FROM source_analysis_step AS step WHERE step.success_metadata_result_id=result.id)
-				   AND NOT EXISTS (SELECT 1 FROM track_source AS source WHERE source.source_metadata_result_id=result.id)
-			   AND NOT EXISTS (SELECT 1 FROM operation_source_work_hold AS hold
-			       JOIN source_analysis_step AS step ON step.work_id=hold.work_id
-			       WHERE hold.operation_id IN (SELECT id FROM operation WHERE state IN ('queued','running'))
-			         AND step.success_metadata_result_id=result.id)`,
-	).Exec(ctx); err != nil {
-		return fmt.Errorf("delete orphaned source metadata results: %w", err)
-	}
-	return nil
 }
 
 // sameOptionalUUID compares two nullable identifiers, treating nil as a value

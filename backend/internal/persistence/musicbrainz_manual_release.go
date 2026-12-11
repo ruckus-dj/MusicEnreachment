@@ -280,6 +280,9 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 		if err := applyMusicBrainzManualReleaseBindings(ctx, tx, input.Source.ProviderID, state); err != nil {
 			return err
 		}
+		if err := enqueueLibraryReleaseArtworkTx(ctx, tx, repository.artistPhotoJobs, input.LocalID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO musicbrainz_manual_release_receipt
 			(request_id,provider_id,source_id,configuration_identity,local_release_id,retired_mbid,target_mbid,preview_digest,intent)
 			VALUES (?,?,?,?,?,?,?,?,?::jsonb)`, requestID, input.Source.ProviderID, input.Source.ID, state.Configuration,
@@ -324,10 +327,6 @@ func lockMusicBrainzManualReleaseScope(
 		return state, err
 	}
 	source := input.Source
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?),hashtext(?))`,
-		"musicbrainz-merge", source.ProviderID.String()); err != nil {
-		return state, err
-	}
 	err := tx.NewRaw(`SELECT s.id FROM provider_source s JOIN provider p ON p.id=s.provider_id
 		JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
 		WHERE s.id=? AND s.provider_id=? AND p.code='musicbrainz' AND s.endpoint=? AND s.configuration_identity=?
@@ -339,12 +338,10 @@ func lockMusicBrainzManualReleaseScope(
 		return state, fmt.Errorf("lock source for manual musicbrainz release rematch: %w", err)
 	}
 	state.Configuration, state.LocalID = source.ConfigurationIdentity, input.LocalID
-	// Provider-tag publication readers lock these tables before the output
-	// epoch. Acquire the write-compatible locks in that order, not at UPDATE.
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE provider_local_release, provider_local_track IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+	if err := lockMusicBrainzBindingScope(ctx, tx, source.ProviderID, "release", input.OldMBID.String(), input.TargetMBID.String()); err != nil {
 		return state, fmt.Errorf("lock bindings for manual musicbrainz release rematch: %w", err)
 	}
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE NOWAIT`).
 		Scan(ctx, &state.OutputEpoch); err != nil {
 		return state, fmt.Errorf("lock publication namespace for manual musicbrainz release rematch: %w", err)
 	}

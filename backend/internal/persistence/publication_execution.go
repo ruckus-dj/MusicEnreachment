@@ -27,7 +27,8 @@ type PublicationDeliveryGuard struct {
 	CandidateGeneration uuid.UUID
 	ExpectedPositionID  uuid.UUID
 	// PlanCurrentFirst is process-local and not part of durable claim identity.
-	PlanCurrentFirst *CurrentFirstPublicationPlanner
+	PlanCurrentFirst    *CurrentFirstPublicationPlanner
+	PlanSourceRepublish *CurrentSourceRepublishPlanner
 }
 
 type PublicationDeliveryClaimOutcome string
@@ -54,12 +55,14 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 	}
 	outcome := PublicationDeliveryBlocked
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		// Lock order: output gate, position, attempt, operation, River job.
+		// Lock order: output gate, epoch, position, attempt, operation, River job, claim.
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("claim publication delivery: acquire output admission: %w", err)
 		}
 		var epoch uuid.UUID
-		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {
+		// Claiming changes only this position's delivery state, not the namespace.
+		// Keep the fence against namespace writers without serializing other claims.
+		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR SHARE`).Scan(ctx, &epoch); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -153,9 +156,12 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 			if err != nil {
 				return fmt.Errorf("claim publication delivery: read frozen input version: %w", err)
 			}
-			if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
+			if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget || sourceRepublishCandidateNeedsInspection(attempt) {
 				if version != PublicationSourceRepublishInputsVersion || (claim.State != "executing" && claim.State != "quiescent") {
 					return nil
+				}
+				if err := markSourceRepublishInspectionMode(ctx, tx, attempt); err != nil {
+					return err
 				}
 				if err := replacePublicationExecutionClaim(ctx, tx, claim, guard); err != nil {
 					return err
@@ -164,7 +170,7 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 				return nil
 			}
 			if claim.State == "executing" && claim.BootUUID != guard.BootUUID {
-				if version == PublicationSourceRepublishInputsVersion {
+				if version == PublicationSourceRepublishInputsVersion && attempt.SourceRepublishStart == nil {
 					result, err := tx.NewRaw(`UPDATE track_publication_attempt SET resume_mode=?
 						WHERE operation_id=? AND resume_mode=?`, PublicationResumeModeInspectSourceRepublishTarget,
 						guard.OperationID, PublicationResumeModePrepare).Exec(ctx)
@@ -205,6 +211,11 @@ func (repository *SetupManagerRepository) ClaimPublicationDelivery(ctx context.C
 		// A running operation without its durable claim cannot safely be borrowed.
 		if op.State != "queued" || attempt.Phase != "queued" {
 			return nil
+		}
+		if sourceRepublishCandidateNeedsInspection(attempt) {
+			if err := markSourceRepublishInspectionMode(ctx, tx, attempt); err != nil {
+				return err
+			}
 		}
 		if attempt.ResumeMode == PublicationResumeModeInspectSourceRepublishTarget {
 			version, err := frozenPublicationInputVersion(attempt.FrozenInputs)

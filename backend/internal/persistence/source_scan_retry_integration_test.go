@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -18,6 +20,57 @@ import (
 type scanRetryFailingRiver struct {
 	RiverInserter
 	calls int
+}
+
+type missingScanRetryArgs struct {
+	OperationID uuid.UUID `json:"operation_id"`
+}
+
+func (missingScanRetryArgs) Kind() string { return "scan_source_v1" }
+
+func TestSourceScanRetryRestoresPrunedDeliveryPostgreSQL(t *testing.T) {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	manager := NewSetupManagerRepository(db)
+	root := &SourceRoot{ID: uuid.New(), ConfiguredPath: t.TempDir(), DisplayName: "Music", ProcessingMode: "in_place"}
+	if err := NewSourceInventoryRepository(db).CreateSourceRoot(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.New()
+	snapshot, err := json.Marshal(sourceScanSnapshot{SchemaVersion: 3, SourceRootID: root.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingID := int64(9000000)
+	safeError := "scan failed"
+	finished := time.Now()
+	op := &Operation{ID: id, Kind: sourceScanOperationKind, State: "failed", Stage: "traversing",
+		InputSnapshot: snapshot, TargetSourceRootID: &root.ID, Attempt: 1, RiverJobID: &missingID, SafeError: &safeError, FinishedAt: &finished}
+	if err := manager.CreateOperation(ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := &river.InsertOpts{Queue: "source-scan"}
+	if _, err := manager.RetrySourceScanOperationAndEnqueue(ctx, id, client, missingScanRetryArgs{OperationID: uuid.New()}, opts); err == nil {
+		t.Fatal("retry accepted a replacement targeting another operation")
+	}
+	retried, err := manager.RetrySourceScanOperationAndEnqueue(ctx, id, client, missingScanRetryArgs{OperationID: id}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retried.ID != id || retried.Attempt != 2 || retried.State != "queued" ||
+		retried.RiverJobID == nil || *retried.RiverJobID == missingID {
+		t.Fatalf("unexpected replacement delivery: %+v", retried)
+	}
+	var matches bool
+	if err := db.NewRaw(`SELECT kind='scan_source_v1' AND queue='source-scan' AND state='available'
+		AND args=jsonb_build_object('operation_id', ?::text) FROM river_job WHERE id=?`,
+		id.String(), *retried.RiverJobID).Scan(ctx, &matches); err != nil || !matches {
+		t.Fatalf("replacement job matches=%t, err=%v", matches, err)
+	}
 }
 
 func (r *scanRetryFailingRiver) JobRetryTx(context.Context, *sql.Tx, int64) (*rivertype.JobRow, error) {

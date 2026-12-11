@@ -66,6 +66,22 @@ type PublicationLyricsLookupStart struct {
 	SourceTags              map[string][]string
 }
 
+// ReadPublicationLyricsPreviewContext captures the retained-source facts and
+// provider enablement together, without retaining a transaction during HTTP.
+func (repository *SetupManagerRepository) ReadPublicationLyricsPreviewContext(ctx context.Context, releaseID, positionID uuid.UUID) (*LibraryFirstPublicationContext, bool, error) {
+	var snapshot *LibraryFirstPublicationContext
+	var enabled bool
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, positionID, &snapshot); err != nil {
+			return err
+		}
+		var err error
+		enabled, err = readPublicationLyricsProviderEnabled(ctx, tx)
+		return err
+	})
+	return snapshot, enabled, err
+}
+
 func (start PublicationLyricsLookupStart) Validate() error {
 	if start.OperationID == uuid.Nil || start.LookupKey == "" || start.ReleaseID == uuid.Nil || start.PositionID == uuid.Nil ||
 		start.CurrentGeneration == uuid.Nil || start.SourceAuthorityRevision == uuid.Nil || start.AssociationID == uuid.Nil ||
@@ -83,11 +99,18 @@ func (start PublicationLyricsLookupStart) Validate() error {
 // A result row is never mutated after it becomes ready, so callers may use its
 // lyrics as the exact preview witness for the same key.
 func (repository *SetupManagerRepository) ReadPublicationLyricsLookup(ctx context.Context, key string) (*PublicationLyricsLookup, error) {
-	if repository == nil || repository.db == nil || key == "" {
+	if repository == nil || repository.db == nil {
+		return nil, errors.New("read publication lyrics lookup: repository is unavailable")
+	}
+	return readPublicationLyricsLookup(ctx, repository.db, key)
+}
+
+func readPublicationLyricsLookup(ctx context.Context, database bun.IDB, key string) (*PublicationLyricsLookup, error) {
+	if key == "" {
 		return nil, errors.New("read publication lyrics lookup: key is required")
 	}
 	lookup := new(PublicationLyricsLookup)
-	if err := repository.db.NewSelect().Model(lookup).Where("lookup_key = ?", key).Scan(ctx); err != nil {
+	if err := database.NewSelect().Model(lookup).Where("lookup_key = ?", key).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -202,7 +225,7 @@ func (repository *SetupManagerRepository) ClaimPublicationLyricsLookupDelivery(c
 		}
 		var riverKind, riverQueue, riverState string
 		var riverJobAttempt int
-		if err := tx.NewRaw(`SELECT kind,queue,state,attempt FROM river_job WHERE id=?`, jobID).
+		if err := tx.NewRaw(`SELECT kind,queue,state,attempt FROM river_job WHERE id=? AND args->>'operation_id'=?`, jobID, operationID.String()).
 			Scan(ctx, &riverKind, &riverQueue, &riverState, &riverJobAttempt); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil

@@ -147,12 +147,8 @@ hooks и mock-сценарии в `frontend/src/api/generated/`. Эта кома
 
 `backend/internal/migrations/migrations.go` объявляет `embed.FS` через
 `//go:embed *.sql` и вызывает `Migrations.Discover(files)`. Начальная SQL-пара
-создаёт актуальную схему сразу, без переноса данных из дорелизных схем:
-
-```text
-20261206000500_baseline.tx.up.sql
-20261206000500_baseline.tx.down.sql
-```
+`*_baseline.tx.up.sql` / `*_baseline.tx.down.sql` создаёт актуальную схему
+сразу, без переноса данных из дорелизных схем.
 
 При запуске сервер вызывает `migrations.Apply`: проверяет историю Bun и
 применяет только новые миграции. Нераспознанная история блокирует запуск;

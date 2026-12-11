@@ -8,6 +8,43 @@ import (
 	"testing/synctest"
 )
 
+func TestIncomingMatchingRecoveryCatchesUpWithoutNotification(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		pool := NewIncomingGroupingPool(nil)
+		dispatches := 0
+		passes := make(chan int)
+		recovery := IncomingMatchingHandoffRecovery{
+			GroupingDirty: func(context.Context) (bool, error) {
+				if dispatches == 0 {
+					return false, errors.New("grouping check unavailable")
+				}
+				return dispatches >= 2, nil
+			},
+			RecoverOutbox: func(ctx context.Context) error {
+				dispatches++
+				select {
+				case passes <- dispatches:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+		go recovery.run(ctx, pool, slog.Default())
+		for i, wantWakes := range []int{0, 0, 1, 1} {
+			if gotPass := <-passes; gotPass != i+1 {
+				t.Fatalf("outbox pass = %d, want %d", gotPass, i+1)
+			}
+			if got := len(pool.wake); got != wantWakes {
+				t.Fatalf("after outbox pass %d: grouping wakes = %d, want %d", i+1, got, wantWakes)
+			}
+		}
+	})
+}
+
 func TestIncomingMatchingDispatchRetriesWithoutAnotherWake(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

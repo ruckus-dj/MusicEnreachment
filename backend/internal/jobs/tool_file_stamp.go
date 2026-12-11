@@ -1,12 +1,15 @@
 package jobs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 )
+
+var errAmbiguousToolTarget = errors.New("tool recovery cannot establish file ownership; inspect and move the file aside, then retry")
 
 // toolFileStamp describes an observation at an expected path, not a file ID.
 // The path is bound by the journal's operation and per-file record. Only file
@@ -26,7 +29,7 @@ func (stamp *toolFileStamp) matches(info os.FileInfo) bool {
 }
 
 func ambiguousToolTarget(path string) error {
-	return fmt.Errorf("tool recovery cannot establish ownership of %q; inspect and move the file aside, then retry", path)
+	return fmt.Errorf("recovery target %q: %w", path, errAmbiguousToolTarget)
 }
 
 func inspectToolFile(root, path string, allowSymlink bool) (os.FileInfo, error) {

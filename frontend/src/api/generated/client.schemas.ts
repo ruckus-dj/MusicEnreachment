@@ -177,6 +177,22 @@ export interface SourceAnalysisArtifactCleanupItemResult {
 }
 
 /**
+ * Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry.
+ */
+export type OperationResponseDeliveryReason = typeof OperationResponseDeliveryReason[keyof typeof OperationResponseDeliveryReason];
+
+
+export const OperationResponseDeliveryReason = {
+  cancelled: 'cancelled',
+  deadline_exceeded: 'deadline_exceeded',
+  database_error: 'database_error',
+  filesystem_error: 'filesystem_error',
+  network_error: 'network_error',
+  worker_panic: 'worker_panic',
+  reason_unknown: 'reason_unknown',
+} as const;
+
+/**
  * Current list presentation and filter state, not the durable operation state.
  */
 export type OperationResponseDisplayState = typeof OperationResponseDisplayState[keyof typeof OperationResponseDisplayState];
@@ -190,37 +206,6 @@ export const OperationResponseDisplayState = {
   waiting_dependency: 'waiting_dependency',
   unconfirmed: 'unconfirmed',
 } as const;
-
-export type PublicationReconciliationDependencyDisplayState = typeof PublicationReconciliationDependencyDisplayState[keyof typeof PublicationReconciliationDependencyDisplayState];
-
-
-export const PublicationReconciliationDependencyDisplayState = {
-  failed: 'failed',
-  running: 'running',
-  queued: 'queued',
-  waiting_retry: 'waiting_retry',
-  waiting_dependency: 'waiting_dependency',
-  unconfirmed: 'unconfirmed',
-  succeeded: 'succeeded',
-} as const;
-
-export type PublicationReconciliationDependencyKind = typeof PublicationReconciliationDependencyKind[keyof typeof PublicationReconciliationDependencyKind];
-
-
-export const PublicationReconciliationDependencyKind = {
-  blocking_publication: 'blocking_publication',
-  successor: 'successor',
-} as const;
-
-export interface PublicationReconciliationDependency {
-  display_state: PublicationReconciliationDependencyDisplayState;
-  kind: PublicationReconciliationDependencyKind;
-  operation_id: string;
-  retry_scheduled_at?: string;
-  safe_error?: string;
-  stage: string;
-  state: string;
-}
 
 export interface OperationTargetRef {
   artist_id?: string;
@@ -240,6 +225,8 @@ export interface OperationResponse {
   /** @nullable */
   cleanup_results?: SourceAnalysisArtifactCleanupItemResult[] | null;
   created_at: string;
+  /** Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry. */
+  delivery_reason?: OperationResponseDeliveryReason;
   /** Current list presentation and filter state, not the durable operation state. */
   display_state?: OperationResponseDisplayState;
   finished_at?: string;
@@ -248,8 +235,6 @@ export interface OperationResponse {
   matching_recheck_member?: boolean;
   /** Safe reason of an attributed provider failure, shown under the matching issue rather than as another issue. */
   provider_failure?: string;
-  /** Related work for a publication reconciliation parked behind a retained attempt. Only populated by the current list; not a retry authorization. */
-  reconciliation_dependency?: PublicationReconciliationDependency;
   /**
      * Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume.
      * @nullable

@@ -16,7 +16,9 @@ import (
 )
 
 type obsoleteOutputCleanupRepository interface {
+	publicationFileKeyReader
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
+	ReadObsoletePublicationOutputCleanup(context.Context, uuid.UUID) (*persistence.ObsoletePublicationOutputCleanup, error)
 	ExecuteObsoletePublicationOutputCleanup(context.Context, uuid.UUID, int, int64, func(context.Context, persistence.ObsoletePublicationOutputCleanup) error) (bool, error)
 }
 
@@ -46,7 +48,7 @@ func (runner *ObsoletePublicationOutputCleanupRunner) Execute(ctx context.Contex
 	if ctx == nil || operationID == uuid.Nil || riverJobID < 1 {
 		return errors.New("obsolete publication output cleanup identity is invalid")
 	}
-	release, err := runner.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+	release, err := runner.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: OutputResetResource, Mode: publication.Shared}})
 	if err != nil {
 		return err
 	}
@@ -62,8 +64,30 @@ func (runner *ObsoletePublicationOutputCleanupRunner) Execute(ctx context.Contex
 	if err != nil {
 		return fmt.Errorf("read output settings: %w", err)
 	}
-	_, err = runner.repository.ExecuteObsoletePublicationOutputCleanup(ctx, operationID, operation.Attempt, riverJobID, func(ctx context.Context, authority persistence.ObsoletePublicationOutputCleanup) error {
-		return runner.remove(ctx, authority, runtime.OutputDirectory)
+	authority, err := runner.repository.ReadObsoletePublicationOutputCleanup(ctx, operationID)
+	if err != nil || authority == nil {
+		return err
+	}
+	resources, err := registeredPublicationWriterResources(ctx, runner.repository, authority.Epoch, authority.PositionID, authority.Generation, authority.RelativePath)
+	if err != nil {
+		// Another delivery can finish between these read-only lookups.
+		current, readErr := runner.repository.ReadObsoletePublicationOutputCleanup(ctx, operationID)
+		if readErr == nil && current == nil {
+			return nil
+		}
+		return err
+	}
+	unlock, err := runner.coordinator.Acquire(ctx, resources)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = runner.repository.ExecuteObsoletePublicationOutputCleanup(ctx, operationID, operation.Attempt, riverJobID, func(ctx context.Context, current persistence.ObsoletePublicationOutputCleanup) error {
+		if current.Epoch != authority.Epoch || current.PositionID != authority.PositionID || current.Generation != authority.Generation ||
+			current.RelativePath != authority.RelativePath || current.NamespaceClaimID != authority.NamespaceClaimID {
+			return persistence.ErrPublicationAdmissionConflict
+		}
+		return runner.remove(ctx, current, runtime.OutputDirectory)
 	})
 	if err == nil || ctx.Err() != nil {
 		return err
@@ -89,7 +113,7 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 	rootPath := filepath.Clean(outputDirectory)
 	if !filepath.IsAbs(rootPath) || !persistencePathPortable(relativePath) ||
 		nativePath != filepath.Join(rootPath, filepath.FromSlash(relativePath)) || size < 0 {
-		return errors.New("output authority path does not match runtime output directory")
+		return persistence.ErrRegisteredOutputPathChanged
 	}
 	root, err := opener.OpenRoot(ctx, rootPath)
 	if err != nil {
@@ -184,7 +208,7 @@ func removeRegisteredOutput(ctx context.Context, opener sourcefs.OutputOpener, o
 		return err
 	}
 	if !info.Mode().IsRegular() || info.Size() != size || info.ModTime().UnixMicro() != mtime {
-		return errors.New("registered output metadata changed")
+		return persistence.ErrRegisteredOutputChanged
 	}
 	return cleanup.RemoveOwnedRegular(ctx, leaf, parentIdentity, info)
 }

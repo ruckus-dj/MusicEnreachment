@@ -12,6 +12,8 @@ import (
 
 const moveRestoreLeaseFile = "lease"
 
+var errMissingMoveRestoreLease = errors.New("move recovery directory has no matching lease; inspect and move the entry aside, then retry")
+
 // The journal reserves a random directory beside the source, so its recovery
 // copy is on the source volume. The matching marker proves an exclusive mkdir
 // completed; directory times and native directory IDs are never consulted.
@@ -50,5 +52,5 @@ func checkMoveRestoreLease(root, dir string, lease uuid.UUID) error {
 			}
 		}
 	}
-	return fmt.Errorf("move recovery directory %q has no matching lease; inspect and move the entry aside, then retry", dir)
+	return fmt.Errorf("move recovery directory %q: %w", dir, errMissingMoveRestoreLease)
 }

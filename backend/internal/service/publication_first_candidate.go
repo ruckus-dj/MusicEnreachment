@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -63,8 +64,15 @@ func (executor *PublicationExecutor) prepareFirstPublicationCandidate(
 		if attempt.ExpectedGeneration != nil {
 			return errors.New("publication candidate preparation is unavailable")
 		}
-		if err := checkFirstPublicationCandidateCurrent(ctx, store, guard); err != nil {
+		current, err := store.CheckFirstPublicationCandidateCurrent(ctx, guard)
+		if err != nil {
 			return err
+		}
+		if !current {
+			if attempt.CurrentFirstScope != nil && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+				return persistence.ErrPublicationAdmissionConflict // the retry rereads the plan
+			}
+			return river.JobCancel(persistence.ErrPublicationAdmissionConflict)
 		}
 	} else {
 		current := input.AudioUpgrade.Current
@@ -320,8 +328,34 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	var createdParent sourcefs.OutputDirectory
 	if !alreadyMoved {
 		if !refresh && input.AudioUpgrade == nil {
-			if err := checkFirstPublicationCandidateCurrent(ctx, store, guard); err != nil {
+			current, err := store.CheckFirstPublicationCandidateCurrent(ctx, guard)
+			if err != nil {
 				return err
+			}
+			if !current {
+				if restarter, ok := store.(interface {
+					RestartExplicitFirstCandidate(context.Context, persistence.PublicationDeliveryGuard, string, persistence.RiverInserter) (bool, error)
+				}); ok && attempt.CurrentFirstScope != nil && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+					privateInfo, digest, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, true)
+					if err != nil {
+						return err
+					}
+					if recorded.SizeBytes == nil || recorded.MTime == nil || privateInfo.Size() != *recorded.SizeBytes ||
+						privateInfo.ModTime().UnixMicro() != *recorded.MTime || digest != recorded.SHA256 {
+						return river.JobCancel(errors.New("stale publication candidate no longer matches its private receipt"))
+					}
+					restarted, err := restarter.RestartExplicitFirstCandidate(ctx, guard, receipt.InputsDigest, executor.candidateJobs)
+					if err != nil {
+						return err
+					}
+					if restarted {
+						if cleanupErr := work.sweepSettledPublication(ctx, store, receipt.FileName); cleanupErr != nil {
+							slog.WarnContext(ctx, "clean superseded publication staging", "error", cleanupErr)
+						}
+						return nil
+					}
+				}
+				return river.JobCancel(persistence.ErrPublicationAdmissionConflict)
 			}
 		}
 		if input.Audio != nil {
@@ -491,17 +525,6 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		if cleanupErr := work.sweepCommittedPublication(cleanupCtx, store); cleanupErr != nil {
 			slog.WarnContext(cleanupCtx, "clean committed publication staging", "error", cleanupErr)
 		}
-	}
-	return nil
-}
-
-func checkFirstPublicationCandidateCurrent(ctx context.Context, store publicationCandidateStore, guard persistence.PublicationDeliveryGuard) error {
-	current, err := store.CheckFirstPublicationCandidateCurrent(ctx, guard)
-	if err != nil {
-		return err
-	}
-	if !current {
-		return river.JobCancel(persistence.ErrPublicationAdmissionConflict)
 	}
 	return nil
 }

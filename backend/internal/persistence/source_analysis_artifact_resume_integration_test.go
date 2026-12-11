@@ -148,9 +148,6 @@ func TestSourceAnalysisArtifactResumePreservesActiveWorkPostgreSQL(t *testing.T)
 		if err := persistence.AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := persistence.LockSourceAnalysisArtifactCleanupReservationsTx(ctx, tx); err != nil {
-			return err
-		}
 		return persistence.ResumeSourceAnalysisArtifactCleanupTx(ctx, tx, []uuid.UUID{borrowed.work.ID, held.work.ID}, borrowed.client)
 	}); err != nil {
 		t.Fatal(err)

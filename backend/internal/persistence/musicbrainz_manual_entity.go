@@ -80,7 +80,7 @@ type musicBrainzManualEntityState struct {
 
 func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent LibraryMusicBrainzRematchIntent) (musicBrainzManualReleaseState, error) {
 	var state musicBrainzManualReleaseState
-	_, binding, _, _, _, ok := manualEntityTables(intent.Kind)
+	_, _, _, _, _, ok := manualEntityTables(intent.Kind)
 	if !ok || intent.LocalID == uuid.Nil || intent.OldMBID == uuid.Nil || intent.TargetMBID == uuid.Nil ||
 		intent.OldMBID == intent.TargetMBID || intent.FreshAfter.IsZero() {
 		return state, ErrLibraryReleaseRematchConflict
@@ -95,9 +95,6 @@ func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent Lib
 		return state, err
 	}
 	source := intent.Source
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?),hashtext(?))`, "musicbrainz-merge", source.ProviderID.String()); err != nil {
-		return state, err
-	}
 	err := tx.NewRaw(`SELECT s.id FROM provider_source s JOIN provider p ON p.id=s.provider_id
 		JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
 		WHERE s.id=? AND s.provider_id=? AND p.code='musicbrainz' AND s.endpoint=? AND s.configuration_identity=?
@@ -108,11 +105,11 @@ func lockMusicBrainzManualEntityScope(ctx context.Context, tx bun.Tx, intent Lib
 	if err != nil {
 		return state, fmt.Errorf("lock source for manual musicbrainz entity rematch: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `LOCK TABLE `+binding+` IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+	if err := lockMusicBrainzBindingScope(ctx, tx, source.ProviderID, intent.Kind, intent.OldMBID.String(), intent.TargetMBID.String()); err != nil {
 		return state, fmt.Errorf("lock manual musicbrainz entity bindings: %w", err)
 	}
 	state.Configuration, state.LocalID = source.ConfigurationIdentity, intent.LocalID
-	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &state.OutputEpoch); err != nil {
+	if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE NOWAIT`).Scan(ctx, &state.OutputEpoch); err != nil {
 		return state, fmt.Errorf("lock publication namespace for manual musicbrainz entity rematch: %w", err)
 	}
 	return state, nil
@@ -265,6 +262,11 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 		}
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return errors.Join(err, ErrLibraryReleaseRematchConflict)
+		}
+		if intent.Kind == "artist" {
+			if err := enqueueRematchedArtistPhotoTx(ctx, tx, repository.artistPhotoJobs, intent.LocalID, intent.TargetMBID.String()); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO musicbrainz_manual_entity_receipt
 			(preview_digest,provider_id,entity_kind,old_provider_entity_id,intent) VALUES (?,?,?,?,?::jsonb)`,

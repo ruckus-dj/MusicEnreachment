@@ -202,7 +202,7 @@ func TestOperationsPipelineReadBuildsBoundedSnapshot(t *testing.T) {
 	if provider.Name != "provider-musicbrainz-public" || provider.Busy != 1 || provider.Ready != 2 || provider.Limit != 1 {
 		t.Fatalf("provider pool = %+v", provider)
 	}
-	if len(provider.Running) != 1 || provider.Running[0].ProviderState != "waiting_limit" ||
+	if len(provider.Running) != 1 || provider.Running[0].ProviderState != "" ||
 		provider.Running[0].OperationID == nil || *provider.Running[0].OperationID != providerOperationID {
 		t.Fatalf("provider running = %+v", provider.Running)
 	}
@@ -240,12 +240,18 @@ func TestOperationsPipelineReadBuildsBoundedSnapshot(t *testing.T) {
 
 func TestOperationsPipelineReadReportsProviderResponseWait(t *testing.T) {
 	operationID := uuid.New()
-	provideractivity.MarkWaitingResponseFor(operationID)
-	defer provideractivity.Clear(operationID)
+	delivery := provideractivity.Delivery{OperationID: operationID, RiverJobID: 73, Attempt: 2, ExecutionEpoch: 5}
+	prior := delivery
+	prior.ExecutionEpoch--
+	provideractivity.MarkStageForDelivery(prior, provideractivity.StageWaitingRateLimit)
+	defer provideractivity.ClearDelivery(prior)
+	provideractivity.MarkStageForDelivery(delivery, provideractivity.StageHTTPRequest)
+	defer provideractivity.ClearDelivery(delivery)
 	queues := &pipelineQueueFixture{states: []persistence.PipelineQueueState{{
 		Name: "provider-musicbrainz-public", Busy: 1,
 		Running: []persistence.PipelineQueueRunning{{
-			Kind: "provider_fetch_v1", OperationID: &operationID,
+			Kind: "provider_fetch_v1", OperationID: &operationID, JobID: delivery.RiverJobID,
+			Attempt: delivery.Attempt, ProviderEpoch: delivery.ExecutionEpoch,
 			OperationKind: "provider_release_lookup", OperationState: "running",
 		}},
 	}}}
@@ -258,8 +264,8 @@ func TestOperationsPipelineReadReportsProviderResponseWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read pipeline: %v", err)
 	}
-	if got := snapshot.Pools[0].Running[0].ProviderState; got != "waiting_response" {
-		t.Fatalf("provider state = %q, want waiting_response", got)
+	if got := snapshot.Pools[0].Running[0].ProviderState; got != "http_request" {
+		t.Fatalf("provider state = %q, want http_request", got)
 	}
 }
 

@@ -111,14 +111,6 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 			return fmt.Errorf("record MusicBrainz lookup issue: delivery is stale")
 		}
 	}
-	if issue.Status == MusicBrainzLookupReplacementPending {
-		// Alias acceptance is provider-wide, including across configured sources.
-		// Match the merge transaction's order: provider alias gate, then source.
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`,
-			"musicbrainz-merge", ticket.ProviderID.String()); err != nil {
-			return fmt.Errorf("record MusicBrainz lookup issue: lock aliases: %w", err)
-		}
-	}
 	var providerID uuid.UUID
 	var identity, providerCode string
 	if err := tx.NewRaw(`SELECT s.provider_id,s.configuration_identity,p.code FROM provider_source s JOIN provider p ON p.id=s.provider_id WHERE s.id=? FOR UPDATE OF s`, ticket.ProviderSourceID).Scan(ctx, &providerID, &identity, &providerCode); err != nil {
@@ -137,9 +129,14 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	}
 	var conflictReason, classifiedOrder any
 	if issue.Status == MusicBrainzLookupReplacementPending {
+		if err := lockMusicBrainzGraphKeys(ctx, tx, providerID, true, musicBrainzGraphKey(kind, mbid)); err != nil {
+			return fmt.Errorf("record MusicBrainz lookup issue: lock alias identity: %w", err)
+		}
 		var terminal, original string
+		// A merge of the terminal may flatten this inbound alias without
+		// taking its old MBID lock. Freeze the existing edge as well.
 		err := tx.NewRaw(`SELECT target_mbid::text,issue_target_mbid::text
-			FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid=?`,
+			FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND old_mbid=? FOR SHARE`,
 			ticket.ProviderID, kind, mbid).Scan(ctx, &terminal, &original)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("record MusicBrainz lookup issue: read accepted alias: %w", err)

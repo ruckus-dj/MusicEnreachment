@@ -470,7 +470,7 @@ func TestScanPipelineWaitsForMatchingFollowupAndScheduledPublication(t *testing.
 		t.Fatalf("read newer pending generation = %+v, %v", guard, err)
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		acknowledged, err := manager.AcknowledgePublicationReconciliationDeliveryWith(ctx, tx, *guard)
+		acknowledged, err := manager.AcknowledgePendingPublicationUpdateWith(ctx, tx, *guard)
 		if err == nil && !acknowledged {
 			t.Error("newer generation did not acknowledge the scan's pending request")
 		}

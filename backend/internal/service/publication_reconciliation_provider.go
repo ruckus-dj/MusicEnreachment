@@ -17,13 +17,13 @@ import (
 type reconciliationProviderRepository interface {
 	matchingRecheckPublicationRepository
 	ReadLibraryFirstPublicationContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryFirstPublicationContext, error)
-	AdmitPublicationProviderTagsFromReconciliation(context.Context, persistence.PublicationAdmission, persistence.PublicationReconciliationDeliveryGuard, persistence.RiverInserter) (uuid.UUID, error)
+	AdmitPublicationProviderTagsFromReconciliation(context.Context, persistence.PublicationAdmission, persistence.PendingPublicationUpdate, persistence.RiverInserter) (uuid.UUID, error)
 }
 
 func (service *LibraryPublications) reconcileProviderDelta(
 	ctx context.Context,
 	releaseID uuid.UUID,
-	guard persistence.PublicationReconciliationDeliveryGuard,
+	guard persistence.PendingPublicationUpdate,
 	delta *persistence.PublicationMusicBrainzDelta,
 ) (bool, error) {
 	repository, ok := service.repository.(reconciliationProviderRepository)
@@ -38,7 +38,13 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	if !ok {
 		return false, errors.New("provider reconciliation planning settings are unavailable")
 	}
-	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
+	// Planning may inspect the CURRENT file and the destination namespace, but
+	// does not write either. Fence the owned CURRENT against its native writers
+	// and reset. Admission revalidates the provider delta, CURRENT, pending
+	// generation and destination reservation in one transaction.
+	resources := append(publicationWriterResources(guard.OutputEpoch, guard.PositionID, ""),
+		publication.ResourceLock{Key: OutputResetResource, Mode: publication.Shared})
+	unlock, err := service.coordinator.Acquire(ctx, resources)
 	if err != nil {
 		return false, err
 	}
@@ -132,6 +138,11 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	if prepared == nil || prepared.Admission == nil {
 		return false, persistence.ErrPublicationAdmissionConflict
 	}
+	unlockCompatibility, err := service.acquireReconciliationTransaction(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlockCompatibility()
 	id, err := repository.AdmitPublicationProviderTagsFromReconciliation(ctx, *prepared.Admission, guard, service.river)
 	if err != nil {
 		return false, err

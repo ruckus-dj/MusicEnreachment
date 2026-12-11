@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -28,9 +29,11 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 	if len(apply.Scopes) > 0 && apply.FailureSafeError == "" {
 		return fmt.Errorf("apply source enumeration: unreadable scopes require a safe failure reason")
 	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("apply source enumeration: lock fingerprint mutations: %w", err)
+	wide := false
+	errPruningRequired := errors.New("source enumeration may prune shared results")
+	applyTx := func(ctx context.Context, tx bun.Tx) error {
+		if err := lockSourceMutationScope(ctx, tx, wide); err != nil {
+			return fmt.Errorf("apply source enumeration: lock source mutation compatibility: %w", err)
 		}
 		rootID, err := operationTargetSourceRoot(ctx, tx, apply.OperationID)
 		if err != nil {
@@ -108,19 +111,48 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		}
 		rootChanged := root.InventoryPath == nil || root.Stale() || root.Status != SourceRootStatusAvailable
 		inventoryChanged := rootChanged || len(candidates) != len(oldLocations)
-		missingObservedVariantIDs := make([]uuid.UUID, 0)
+		var pruning sourceResultPruning
+		var missingVariantIDs []uuid.UUID
+		var missingLocations, affectedLocations []SourceLocation
 		for _, location := range oldLocations {
 			candidate, seen := candidateByPath[location.RelativePath]
 			if !seen || root.Stale() || candidate.SizeBytes != location.SizeBytes ||
 				!sourceAnalysisMtime(candidate.Mtime).Equal(sourceAnalysisMtime(location.Mtime)) {
 				inventoryChanged = true
-				if err := recordScanPipelineAffectedLocation(ctx, tx, operation, location); err != nil {
-					return err
+				affectedLocations = append(affectedLocations, location)
+				if location.MediaVariantID != nil {
+					pruning.variants = append(pruning.variants, *location.MediaVariantID)
 				}
 			}
-			if !seen && location.MediaVariantID != nil {
-				missingObservedVariantIDs = append(missingObservedVariantIDs, *location.MediaVariantID)
+			if !seen {
+				missingLocations = append(missingLocations, location)
+				if location.MediaVariantID != nil {
+					missingVariantIDs = append(missingVariantIDs, *location.MediaVariantID)
+				}
 			}
+		}
+		if len(missingLocations) > 0 {
+			locationIDs := make([]uuid.UUID, 0, len(missingLocations))
+			for _, location := range missingLocations {
+				locationIDs = append(locationIDs, location.ID)
+			}
+			var historicalVariantIDs []uuid.UUID
+			if err := tx.NewRaw(`SELECT DISTINCT identity.media_variant_id
+				FROM source_analysis_work work JOIN source_work_variant_identity identity ON identity.work_id=work.id
+				WHERE work.source_root_id=? AND work.location_id IN (?)`, root.ID, bun.List(locationIDs)).Scan(ctx, &historicalVariantIDs); err != nil {
+				return fmt.Errorf("apply source enumeration: read variants of missing locations: %w", err)
+			}
+			missingVariantIDs = append(missingVariantIDs, historicalVariantIDs...)
+			pruning.variants = append(pruning.variants, historicalVariantIDs...)
+		}
+		if !wide && len(pruning.variants) > 0 {
+			// Invalidation can take the grouping lock; other roots can hold
+			// a shared variant before taking that lock. Keep the wide fence
+			// when later cleanup needs variant anchors.
+			return errPruningRequired
+		}
+		for _, location := range oldLocations {
+			candidate, seen := candidateByPath[location.RelativePath]
 			var old SourceAnalysisWork
 			err := tx.NewRaw(`SELECT * FROM source_analysis_work WHERE current_location_id=? FOR UPDATE`, location.ID).Scan(ctx, &old)
 			if err == sql.ErrNoRows {
@@ -197,13 +229,14 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			}
 		}
 
-		missingVariantIDs, err := pruneEnumeratedLocations(ctx, tx, root.ID, apply.OperationID)
-		if err != nil {
+		if err := pruneEnumeratedLocations(ctx, tx, root.ID, missingLocations); err != nil {
 			return fmt.Errorf("apply source enumeration: reconcile missing locations: %w", err)
 		}
-		missingVariantIDs = append(missingVariantIDs, missingObservedVariantIDs...)
-		if err := deleteTrackSourcesWithoutLocations(ctx, tx, missingVariantIDs); err != nil {
+		if err := pruning.deleteUnlocatedTrackSources(ctx, tx, missingVariantIDs); err != nil {
 			return fmt.Errorf("apply source enumeration: clean track sources for missing locations: %w", err)
+		}
+		if err := pruning.deleteOrphans(ctx, tx); err != nil {
+			return fmt.Errorf("apply source enumeration: %w", err)
 		}
 		if _, err := tx.NewDelete().Model((*SourceScanCandidate)(nil)).Where("operation_id=?", operation.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source enumeration: remove applied candidates: %w", err)
@@ -230,62 +263,49 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 				return fmt.Errorf("apply source enumeration: %w", err)
 			}
 		}
+		// Take the grouping revision lock before writing pipeline folders,
+		// matching the optimistic grouping publisher and analysis settlement.
+		for _, location := range affectedLocations {
+			if err := recordScanPipelineAffectedLocation(ctx, tx, operation, location); err != nil {
+				return err
+			}
+		}
 		return recordScanPipelineInventory(ctx, tx, operation, root.ID, generation, inventoryChanged, groupingPending)
-	})
+	}
+	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	err := repository.db.RunInTx(ctx, options, applyTx)
+	if errors.Is(err, errPruningRequired) {
+		// Revalidate the root and delivery after releasing the shared fence.
+		wide = true
+		err = repository.db.RunInTx(ctx, options, applyTx)
+	}
+	return err
 }
 
-func pruneEnumeratedLocations(ctx context.Context, tx bun.Tx, rootID, operationID uuid.UUID) ([]uuid.UUID, error) {
-	var locations []struct {
-		ID           uuid.UUID `bun:"id"`
-		RelativePath string    `bun:"relative_path"`
-	}
-	if err := tx.NewRaw(`SELECT location.id, location.relative_path
-		FROM source_location location
-		WHERE location.source_root_id=?
-		AND NOT EXISTS (
-			SELECT 1 FROM source_scan_candidate candidate
-			WHERE candidate.operation_id=? AND candidate.relative_path=location.relative_path
-		)
-		ORDER BY location.relative_path FOR UPDATE OF location`, rootID, operationID).Scan(ctx, &locations); err != nil {
-		return nil, err
-	}
-	missingVariantIDs := make([]uuid.UUID, 0)
+func pruneEnumeratedLocations(ctx context.Context, tx bun.Tx, rootID uuid.UUID, locations []SourceLocation) error {
 	for _, location := range locations {
 		held, err := sourceHoldExists(ctx, tx, rootID, location.ID, uuid.Nil)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if held {
-			return nil, fmt.Errorf("source location %q is pinned by a publication hold", location.RelativePath)
+			return fmt.Errorf("source location %q is pinned by a publication hold", location.RelativePath)
 		}
-		var locationVariantIDs []uuid.UUID
-		if err := tx.NewRaw(`SELECT variant_id FROM (
-			SELECT media_variant_id AS variant_id FROM source_location
-			WHERE id=? AND media_variant_id IS NOT NULL
-			UNION
-			SELECT identity.media_variant_id AS variant_id
-			FROM source_analysis_work work
-			JOIN source_work_variant_identity identity ON identity.work_id=work.id
-			WHERE work.source_root_id=? AND work.location_id=?
-		) affected ORDER BY variant_id`, location.ID, rootID, location.ID).Scan(ctx, &locationVariantIDs); err != nil {
-			return nil, fmt.Errorf("read variants for missing source location: %w", err)
-		}
-		missingVariantIDs = append(missingVariantIDs, locationVariantIDs...)
 		var workID uuid.UUID
 		err = tx.NewRaw(`SELECT id FROM source_analysis_work WHERE current_location_id=? FOR UPDATE`, location.ID).Scan(ctx, &workID)
 		if err != nil && err != sql.ErrNoRows {
-			return nil, err
+			return err
 		}
 		if err == nil {
 			if err := retireSourceAnalysisWork(ctx, tx, workID); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		if _, err := tx.NewDelete().Model((*SourceLocation)(nil)).Where("id=?", location.ID).Exec(ctx); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return missingVariantIDs, nil
+	return nil
 }
 
 func validSourceEnumerationScope(scope SourceEnumerationScope) bool {

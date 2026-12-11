@@ -17,20 +17,37 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 		return false, err
 	}
 	current := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	var options *sql.TxOptions
+	if guard.PlanSourceRepublish != nil {
+		options = &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+	}
+	err := repository.db.RunInTx(ctx, options, func(ctx context.Context, tx bun.Tx) error {
+		if guard.PlanSourceRepublish != nil {
+			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return err
+			}
+			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if err := lockProviderTagDeliveryAuthority(ctx, tx, guard); err != nil {
 			return err
 		}
-		attempt, _, claim, live, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "check publication result freshness")
+		attempt, _, claim, live, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "check publication result freshness", guard.PlanSourceRepublish != nil)
 		if err != nil || !live {
 			return err
 		}
 		if claim.State != "executing" {
 			return nil
 		}
-		input, err := DecodePublicationInputs(attempt.FrozenInputs)
+		input, err := publicationExecutionInputs(attempt)
 		if err != nil || (!input.SupportsExecution() && !validManualLyricsRewrite(input) && !validAudioUpgradeExecution(input) && !validProviderTagRewrite(input) && !validSourceRepublishPreparation(input)) || input.IntentKind != attempt.IntentKind {
 			return nil
+		}
+		if attempt.ManualRewriteStart != nil {
+			fresh, live, err := currentManualRewriteInputs(ctx, tx, attempt, input)
+			current = live && sameJSONValue(mustPublicationJSON(fresh), mustPublicationJSON(input))
+			return err
 		}
 		if validProviderTagRewrite(input) {
 			var publication TrackPublication
@@ -44,6 +61,11 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 			return nil
 		}
 		if validSourceRepublishPreparation(input) {
+			if attempt.SourceRepublishStart != nil && !isCurrentSourceRepublishRecovery(attempt) {
+				plan, err := loadCurrentSourceRepublishPlan(ctx, tx, attempt, guard)
+				current = sameCurrentSourceRepublishPlan(attempt.SourceRepublishStart, plan)
+				return err
+			}
 			if attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != input.SourceRepublish.Current.Generation {
 				return nil
 			}
@@ -63,6 +85,10 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 			}
 			if !sourceRepublishCurrent(publication, authority, input, attempt.Epoch) {
 				return nil
+			}
+			if isCurrentSourceRepublishRecovery(attempt) {
+				current, err = lockCurrentSourceRepublishAssociation(ctx, tx, attempt, input)
+				return err
 			}
 			lyricsCurrent, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID,
 				input.SourceRepublish.LyricsAuthority.ExpectedMetadataRevision, input.SourceRepublish.LyricsAuthority.Desired)

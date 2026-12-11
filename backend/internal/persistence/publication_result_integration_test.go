@@ -104,24 +104,6 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	}
 }
 
-func startPublicationReconciliationForResult(t *testing.T, ctx context.Context, repository *SetupManagerRepository, epoch, position uuid.UUID) (PublicationReconciliationDeliveryGuard, *reconciliationDeliveryInserter) {
-	t.Helper()
-	reconciliationDeliveryRequest(t, repository, ctx, epoch, position, []string{"publication_result_test"})
-	inserter := new(reconciliationDeliveryInserter)
-	if dispatched, err := repository.DispatchPendingPublicationReconciliations(ctx, inserter); err != nil || dispatched != 1 {
-		t.Fatalf("dispatch initial reconciliation=%d err=%v", dispatched, err)
-	}
-	jobID, operationID := inserter.ids[0], inserter.args[0].OperationID
-	if _, err := repository.db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, jobID); err != nil {
-		t.Fatal(err)
-	}
-	guard, outcome, err := repository.ClaimPublicationReconciliationDelivery(ctx, operationID, jobID, 1)
-	if err != nil || outcome != PublicationReconciliationClaimed {
-		t.Fatalf("claim reconciliation=%s err=%v", outcome, err)
-	}
-	return guard, inserter
-}
-
 func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

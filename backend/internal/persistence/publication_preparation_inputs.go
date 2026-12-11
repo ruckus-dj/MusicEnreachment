@@ -31,7 +31,7 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 		if err := lockProviderTagDeliveryAuthorityForLoad(ctx, tx, guard, true); err != nil {
 			return err
 		}
-		attempt, operation, _, ok, err := lockAndValidatePublicationDelivery(ctx, tx, guard, "read publication preparation inputs")
+		attempt, operation, _, ok, err := lockAndValidatePublicationDeliveryWithEpoch(ctx, tx, guard, "read publication preparation inputs", true)
 		if err != nil || !ok || attempt.Phase != "preparing" || operation.Stage != "preparing" {
 			return err
 		}
@@ -41,6 +41,16 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 		}
 		if !decoded.SupportsExecution() && !validProviderTagRewrite(decoded) && !validSourceRepublishPreparation(decoded) && (!manualLyricsFLAC || !validManualLyricsRewrite(decoded)) {
 			return fmt.Errorf("read publication preparation inputs: frozen publication contract is admitted but not executable")
+		}
+		if attempt.ManualRewriteStart != nil {
+			// Use the worker-start projection, but prove the same scoped
+			// CURRENT is still authoritative until the native rename.
+			current, live, err := currentManualRewriteInputs(ctx, tx, attempt, decoded)
+			if err != nil || !live || !sameJSONValue(mustPublicationJSON(current), mustPublicationJSON(decoded)) {
+				return err
+			}
+			input, valid = decoded, true
+			return nil
 		}
 		if validSourceRepublishPreparation(decoded) {
 			if attempt.ExpectedGeneration == nil || *attempt.ExpectedGeneration != decoded.SourceRepublish.Current.Generation {

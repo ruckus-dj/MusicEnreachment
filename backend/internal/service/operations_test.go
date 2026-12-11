@@ -53,22 +53,6 @@ func TestPublicationRetryWithoutRiverRejectsWithoutMutation(t *testing.T) {
 	}
 }
 
-func TestRetiredPublicationReconciliationCannotBeRetried(t *testing.T) {
-	existing := &persistence.Operation{
-		ID: uuid.New(), Kind: persistence.PublicationReconciliationOperationKind, State: "failed",
-	}
-	base := &memoryOperations{values: map[uuid.UUID]*persistence.Operation{existing.ID: existing}}
-	queue := &riverMemoryOperations{memoryOperations: base}
-	for _, operations := range []*Operations{NewOperations(base), NewOperationsWithRiver(queue, noOpRiverInserter{})} {
-		if got, err := operations.Retry(context.Background(), existing.ID); err == nil || got != nil {
-			t.Fatalf("retry of retired operation = (%v, %v), want rejection", got, err)
-		}
-	}
-	if existing.State != "failed" || base.updates != 0 || queue.genericRetries != 0 {
-		t.Fatal("retry changed retired operation")
-	}
-}
-
 func TestLibraryDeletionRejectsGenericRetryWithoutMutation(t *testing.T) {
 	jobID := int64(75)
 	operation := &persistence.Operation{

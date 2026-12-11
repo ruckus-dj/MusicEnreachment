@@ -65,7 +65,12 @@ func returnCurrentFirstPublicationTx(ctx context.Context, tx bun.Tx, attempt *Tr
 	_, err := tx.ExecContext(ctx, `UPDATE operation SET state='failed',stage=?,tools_read_required=false,
 		safe_error='Current inputs changed before preparation. No publication was installed.',
 		finished_at=now(),updated_at=now() WHERE id=?`, CurrentFirstPublicationReturnedStage, attempt.OperationID)
-	return err
+	if err != nil {
+		return err
+	}
+	// The attempt-delete trigger only sees requests already visible at
+	// deletion. Wake even if a concurrent producer commits one before us.
+	return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
 }
 
 func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirstPublicationScope, operationID uuid.UUID, client RiverInserter) error {

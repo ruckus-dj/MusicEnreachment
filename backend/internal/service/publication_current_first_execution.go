@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -34,7 +35,10 @@ func currentFirstPublicationNamespace(snapshot *persistence.LibraryFirstPublicat
 
 // planCurrentFirstExecution operates only on the guarded database snapshot.
 // The lyrics reader retrieves an exact saved fact in that same transaction.
-func (executor *PublicationExecutor) planCurrentFirstExecution(ctx context.Context, scope persistence.CurrentFirstPublicationScope, snapshot persistence.FirstPublicationAdmissionSnapshot, readLyrics persistence.CurrentFirstLyricsReader) (*persistence.CurrentFirstPublicationPlan, error) {
+func (executor *PublicationExecutor) planCurrentFirstExecution(ctx context.Context, scope persistence.CurrentFirstPublicationScope, snapshot persistence.FirstPublicationAdmissionSnapshot, intent persistence.CurrentFirstPublicationIntent, readLyrics persistence.CurrentFirstLyricsReader) (*persistence.CurrentFirstPublicationPlan, error) {
+	if scope.ExplicitReleaseID != [16]byte{} {
+		return executor.planExplicitFirstExecution(ctx, scope, snapshot, intent, readLyrics)
+	}
 	if snapshot.Settings[settings.PublicationAutoCompleteAlbumsKey] != "true" {
 		return nil, nil
 	}
@@ -118,4 +122,127 @@ func (executor *PublicationExecutor) planCurrentFirstExecution(ctx context.Conte
 			InitialLyrics: initialLyricsAuthorityInput(&track), Tools: tools,
 		},
 	}, nil
+}
+
+func (executor *PublicationExecutor) planExplicitFirstExecution(ctx context.Context, scope persistence.CurrentFirstPublicationScope, snapshot persistence.FirstPublicationAdmissionSnapshot, intent persistence.CurrentFirstPublicationIntent, readLyrics persistence.CurrentFirstLyricsReader) (*persistence.CurrentFirstPublicationPlan, error) {
+	runtime, err := settings.ParsePublicationPlanningValues(snapshot.Settings)
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(runtime.OutputDirectory) || filepath.Clean(runtime.OutputDirectory) != scope.Namespace.OutputRoot || !filepath.IsAbs(runtime.ToolsDirectory) {
+		return nil, nil
+	}
+	var selected *persistence.FirstPublicationSource
+	for i := range snapshot.Context.Sources {
+		source := &snapshot.Context.Sources[i]
+		if source.Selected && source.AssociationID == scope.AssociationID &&
+			source.Selection.RootID == intent.Audio.RootID && source.Selection.LocationID == intent.Audio.LocationID &&
+			source.Selection.MediaVariantID == intent.Audio.MediaVariantID && source.Selection.WorkID == intent.Audio.WorkID &&
+			source.Quality.StreamIndex == intent.Audio.AudioFacts.StreamIndex {
+			selected = source
+			break
+		}
+	}
+	if selected == nil {
+		return nil, nil
+	}
+	format := publication.AudioPublicationFormat(runtime.PublicationFormat)
+	transform, err := publication.PlanAudioTransform(format, selected.Quality.AudioSourceFacts())
+	confirmedTransform, confirmedErr := publication.PlanAudioTransform(intent.Format, intent.Audio.AudioFacts.AudioSourceFacts())
+	if err != nil || confirmedErr != nil || transform.Extension != confirmedTransform.Extension {
+		return nil, nil
+	}
+	var installation *persistence.ToolInstallation
+	for i := range snapshot.Installations {
+		if snapshot.Installations[i].ID.String() == runtime.ActiveFFmpegInstallation {
+			installation = &snapshot.Installations[i]
+			break
+		}
+	}
+	tools, err := selectedFFmpegPairFromInstallation(installation, executor.platform)
+	if err != nil {
+		return nil, nil
+	}
+	tags := withFirstPublicationTitle(snapshot.Context).Tags
+	tags.OutputContainer = transform.OutputContainer
+	audio := audioInputCopy(&selected.Input)
+	var sourceTags map[string][]string
+	if audio.AnalysedMetadata != nil {
+		sourceTags = audio.AnalysedMetadata.Tags
+	}
+	projection, err := publication.ProjectSelectedSourceTags(tags, sourceTags, transform.Action)
+	if err != nil {
+		return nil, err
+	}
+	authority := initialLyricsAuthorityInput(snapshot.Context)
+	lyrics, lookupKey, ready, err := planExplicitFirstLyrics(ctx, authority, audio, sourceTags, runtime.LRCLIBEnabled, intent, readLyrics)
+	if err != nil || !ready {
+		return nil, err
+	}
+	return &persistence.CurrentFirstPublicationPlan{
+		Namespace: scope.Namespace, ToolsRoot: filepath.Clean(runtime.ToolsDirectory),
+		Source: selected.Selection, Lyrics: lyrics, LyricsLookupKey: lookupKey,
+		Inputs: persistence.PublicationInputs{
+			Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
+			IntentKind: "audio", SourceAuthorityMode: intent.SourceMode, Format: format, Audio: audio,
+			DesiredTags: cloneDesiredPublicationTags(projection.Tags), InitialLyrics: authority, Tools: tools,
+		},
+	}, nil
+}
+
+func planExplicitFirstLyrics(ctx context.Context, authority *persistence.PublicationInitialLyricsInput, audio *persistence.PublicationAudioInput, sourceTags map[string][]string, enabled bool, intent persistence.CurrentFirstPublicationIntent, readLyrics persistence.CurrentFirstLyricsReader) (persistence.PublicationPreparedLyrics, string, bool, error) {
+	empty := persistence.PublicationPreparedLyrics{Source: "none"}
+	if field := authority.Desired; field != nil {
+		if field.Authority == librarymetadata.AuthorityManual || field.Provenance.Kind == librarymetadata.ProvenanceManual {
+			var plan FirstPublicationLyricsPlan
+			applyFirstPublicationManualLyrics(&plan, field)
+			switch plan.State {
+			case "absent":
+				return empty, "", true, nil
+			case "value":
+				return persistence.PublicationPreparedLyrics{Source: "manual", Lyrics: plan.Lyrics, SHA256: plan.SHA256}, "", true, nil
+			default:
+				return empty, "", false, nil
+			}
+		}
+		if field.State == librarymetadata.StateExplicitEmpty {
+			return empty, "", true, nil
+		}
+	}
+	lookup := initialLyricsLookupMetadataFromFrozen(persistence.PublicationInputs{Audio: audio})
+	if !enabled || lookup.Duration <= 0 {
+		// With provider access disabled this computes only the source-tag result.
+		off := false
+		result, err := (*PublicationLyricsResolver)(nil).resolve(ctx, PublicationLyricsResolutionRequest{
+			SelectedSourceTags: sourceTags, Metadata: lookup,
+		}, &off)
+		if enabled && result.Source == "none" && result.WarningCode == "" {
+			result.WarningCode = "lyrics_lookup_metadata_incomplete"
+		}
+		return persistence.PublicationPreparedLyrics{Source: result.Source, Lyrics: result.Lyrics, SHA256: result.SHA256, WarningCode: result.WarningCode}, "", err == nil, err
+	}
+	if text, warning := firstPublicationSourceSyncedLyrics(sourceTags); text != "" || warning != "" {
+		if text != "" {
+			return persistence.PublicationPreparedLyrics{Source: "source", Lyrics: text, SHA256: lyricsSHA256(text)}, "", true, nil
+		}
+		empty.WarningCode = "lyrics_source_selection_required"
+		return empty, "", true, nil
+	}
+	key := lookup.ExactLookupKey()
+	result, err := readLyrics(key)
+	if err != nil {
+		return empty, "", false, err
+	}
+	if result != nil {
+		prepared, err := result.Prepared()
+		return prepared, key, err == nil, err
+	}
+	binding := persistence.PublicationFirstLyricsInputDigest(persistence.PublicationAssetCurrentInput{
+		InitialLyrics: authority, Metadata: audio.AnalysedMetadata, LRCLIBEnabled: enabled,
+	})
+	if intent.PreparedLyrics != nil && intent.PreparedLyrics.InputDigest == binding &&
+		(intent.PreparedLyrics.Source == "lrclib" || intent.PreparedLyrics.Source == "none") {
+		return *intent.PreparedLyrics, key, true, nil
+	}
+	return empty, "", false, persistence.ErrCurrentFirstPublicationLyricsNeedPreparation
 }

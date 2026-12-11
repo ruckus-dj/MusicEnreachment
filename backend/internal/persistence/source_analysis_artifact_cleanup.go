@@ -1,7 +1,6 @@
 package persistence
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -9,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/uptrace/bun"
 )
 
 const SourceAnalysisArtifactCleanupOperationKind = "cleanup_source_analysis_artifacts"
@@ -196,41 +195,37 @@ func (repository *SetupManagerRepository) AdmitSourceAnalysisArtifactCleanupWith
 		copyOptions.MaxAttempts = 1
 		insertOptions = &copyOptions
 	}
-	err = repository.WithOutputAdmissionSession(ctx, func(session *OutputAdmissionSession) error {
-		return session.RunInTx(ctx, func(tx *sql.Tx) error {
-			// Serialize reservations before reading snapshots: a queued job
-			// owns its set even before the worker has claimed the first item.
-			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, 0)`, cleanupDeliveryLockNamespace); err != nil {
-				return fmt.Errorf("lock staged cleanup reservations: %w", err)
-			}
-			eligible, err := eligibleCleanupArtifactIDs(ctx, tx, ids, true)
-			if err != nil {
-				return err
-			}
-			if len(eligible) != len(ids) {
-				return fmt.Errorf("selected cleanup artifact set is no longer fully eligible")
-			}
-			args := argsFactory(operation.ID)
-			if args == nil || args.Kind() != SourceAnalysisArtifactCleanupJobKind {
-				return fmt.Errorf("admit source analysis artifact cleanup: cleanup River job arguments are required")
-			}
-			if err := validateCleanupJobArgs(args, operation.ID); err != nil {
-				return fmt.Errorf("admit source analysis artifact cleanup: %w", err)
-			}
-			result, err := client.InsertTx(ctx, tx, args, insertOptions)
-			if err != nil {
-				return fmt.Errorf("insert cleanup River job: %w", err)
-			}
-			operation.RiverJobID = &result.Job.ID
-			_, err = tx.ExecContext(ctx, `INSERT INTO operation
+	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		eligible, err := eligibleCleanupArtifactIDs(ctx, tx.Tx, ids)
+		if err != nil {
+			return err
+		}
+		if len(eligible) != len(ids) {
+			return fmt.Errorf("selected cleanup artifact set is no longer fully eligible")
+		}
+		args := argsFactory(operation.ID)
+		if args == nil || args.Kind() != SourceAnalysisArtifactCleanupJobKind {
+			return fmt.Errorf("admit source analysis artifact cleanup: cleanup River job arguments are required")
+		}
+		if err := validateCleanupJobArgs(args, operation.ID); err != nil {
+			return fmt.Errorf("admit source analysis artifact cleanup: %w", err)
+		}
+		result, err := client.InsertTx(ctx, tx.Tx, args, insertOptions)
+		if err != nil {
+			return fmt.Errorf("insert cleanup River job: %w", err)
+		}
+		operation.RiverJobID = &result.Job.ID
+		_, err = tx.Tx.ExecContext(ctx, `INSERT INTO operation
 				(id,kind,state,stage,input_snapshot,attempt,river_job_id)
 				VALUES ($1,$2,'queued','queued',$3::jsonb,1,$4)`,
-				operation.ID, operation.Kind, string(snapshot), result.Job.ID)
-			if err != nil {
-				return fmt.Errorf("insert cleanup operation: %w", err)
-			}
-			return nil
-		})
+			operation.ID, operation.Kind, string(snapshot), result.Job.ID)
+		if err != nil {
+			return fmt.Errorf("insert cleanup operation: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -283,21 +278,9 @@ func (repository *SetupManagerRepository) RunSourceAnalysisArtifactCleanupDelive
 				fence.OperationID, SourceAnalysisArtifactCleanupOperationKind, fence.OperationAttempt, fence.JobID).Scan(&snapshot); err != nil {
 				return fmt.Errorf("read fenced cleanup operation: %w", err)
 			}
-			var operationSnapshot SourceAnalysisArtifactCleanupSnapshot
-			decoder := json.NewDecoder(bytes.NewReader(snapshot))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&operationSnapshot); err != nil {
-				return fmt.Errorf("decode cleanup operation snapshot: %w", err)
-			}
-			if err := decoder.Decode(new(any)); err != io.EOF {
-				return fmt.Errorf("cleanup operation snapshot contains trailing JSON")
-			}
 			var err error
-			ids, err = strictArtifactIDs(operationSnapshot.ArtifactIDs)
-			if err != nil || len(ids) != len(operationSnapshot.ArtifactIDs) {
-				return fmt.Errorf("cleanup operation snapshot contains invalid artifact identifiers")
-			}
-			return nil
+			ids, err = decodeCleanupArtifactIDs(snapshot)
+			return err
 		}); err != nil {
 			return err
 		}
@@ -547,7 +530,7 @@ func (repository *SetupManagerRepository) recoverInterruptedSourceAnalysisArtifa
 			if live {
 				return fmt.Errorf("recover source analysis artifact cleanup: River delivery became live")
 			}
-			const safeError = "The artifact cleanup was interrupted. Retry the operation."
+			const safeError = "Artifact cleanup was interrupted. Select the remaining artifacts again to retry."
 			rows, err := tx.QueryContext(ctx, `SELECT artifact_id FROM source_analysis_artifact_cleanup_item
 				WHERE operation_id=$1 AND operation_attempt=$2 AND job_id=$3 AND state='claimed' ORDER BY artifact_id FOR UPDATE`, operationID, attempt, jobID)
 			if err != nil {
@@ -687,9 +670,34 @@ func (repository *SetupManagerRepository) ListSourceAnalysisArtifactCleanupItems
 	return items, nil
 }
 
-func eligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID, lock bool) ([]uuid.UUID, error) {
+func eligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID) ([]uuid.UUID, error) {
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("at least one artifact identifier is required")
+	}
+	// All reservation writers lock candidate artifact rows in ID order, then
+	// check eligibility in a fresh Read Committed statement. A lock wait in
+	// the eligibility statement itself would not refresh its view of another
+	// transaction's newly inserted queued reservation.
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM source_analysis_artifact
+		WHERE id = ANY($1::uuid[]) AND state IN ('cleanup_eligible','cleanup_failed')
+		ORDER BY id FOR UPDATE`, uuidArray(ids))
+	if err != nil {
+		return nil, fmt.Errorf("lock staged cleanup artifacts: %w", err)
+	}
+	locked := make([]uuid.UUID, 0, len(ids))
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("read locked staged cleanup artifact: %w", err)
+		}
+		locked = append(locked, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read locked staged cleanup artifacts: %w", err)
+	}
+	if len(locked) == 0 {
+		return locked, nil
 	}
 	query := `SELECT artifact.id FROM source_analysis_artifact artifact
 		WHERE artifact.id = ANY($1::uuid[])
@@ -707,11 +715,9 @@ func eligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID
 			SELECT 1 FROM operation reservation WHERE reservation.kind='cleanup_source_analysis_artifacts'
 			AND reservation.state IN ('queued','running')
 			AND reservation.input_snapshot->'artifact_ids' @> jsonb_build_array(artifact.id::text)
-		)`
-	if lock {
-		query += " FOR UPDATE OF artifact"
-	}
-	rows, err := tx.QueryContext(ctx, query, uuidArray(ids))
+		)
+		ORDER BY artifact.id`
+	rows, err = tx.QueryContext(ctx, query, uuidArray(locked))
 	if err != nil {
 		return nil, fmt.Errorf("select eligible cleanup artifacts: %w", err)
 	}
@@ -727,8 +733,19 @@ func eligibleCleanupArtifactIDs(ctx context.Context, tx *sql.Tx, ids []uuid.UUID
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sort.Slice(selected, func(i, j int) bool { return selected[i].String() < selected[j].String() })
 	return selected, nil
+}
+
+func decodeCleanupArtifactIDs(snapshot []byte) ([]uuid.UUID, error) {
+	var value SourceAnalysisArtifactCleanupSnapshot
+	if err := decodeStrictJSON(snapshot, &value); err != nil {
+		return nil, fmt.Errorf("decode cleanup operation snapshot: %w", err)
+	}
+	ids, err := strictArtifactIDs(value.ArtifactIDs)
+	if err != nil {
+		return nil, fmt.Errorf("cleanup operation snapshot contains invalid artifact identifiers: %w", err)
+	}
+	return ids, nil
 }
 
 func strictArtifactIDs(ids []uuid.UUID) ([]uuid.UUID, error) {

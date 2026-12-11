@@ -53,15 +53,7 @@ export interface OperationsScreenRow {
   displayState?: OperationsDisplayState;
   stage?: string;
   retryScheduledAt?: string | number | null;
-  reconciliationDependency?: {
-    kind: "blocking_publication" | "successor";
-    operationId: string;
-    state: string;
-    displayState?: OperationsDisplayState;
-    stage: string;
-    safeError?: string;
-    retryScheduledAt?: string | number | null;
-  };
+  deliveryReason?: string;
   targetLabel?: string;
   targetHref?: string;
   targetDetail?: string;

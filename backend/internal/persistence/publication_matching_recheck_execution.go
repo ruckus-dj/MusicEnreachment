@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -102,6 +103,7 @@ func (repository *SetupManagerRepository) InstallMatchingRecheckSamePath(
 // itself; the installer must also prove the native target identity.
 type MatchingRecheckPublicationMoveInput struct {
 	SamePath               bool
+	PredecessorPositionID  uuid.UUID
 	Current                PublicationCurrentWitness
 	CandidatePayloadSHA256 string
 }
@@ -148,7 +150,7 @@ func (repository *SetupManagerRepository) ReadMatchingRecheckPublicationMoveInpu
 		if err != nil {
 			return err
 		}
-		result = &MatchingRecheckPublicationMoveInput{SamePath: member.SamePath, Current: witness.Current}
+		result = &MatchingRecheckPublicationMoveInput{SamePath: member.SamePath, PredecessorPositionID: *member.PredecessorPositionID, Current: witness.Current}
 		if member.CandidatePayloadSHA256 != nil {
 			result.CandidatePayloadSHA256 = *member.CandidatePayloadSHA256
 		}

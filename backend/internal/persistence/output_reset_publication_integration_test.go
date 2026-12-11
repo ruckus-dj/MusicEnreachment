@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -86,6 +87,50 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 		return err
 	}); err != nil {
 		t.Fatal(err)
+	}
+	oldCleanup, err := repository.GetOperation(ctx, cleanupOperation.ID)
+	if err != nil || oldCleanup.RiverJobID == nil {
+		t.Fatalf("read obsolete cleanup operation: %+v, %v", oldCleanup, err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *oldCleanup.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	client := newSourceRepublishRiverClient(t, ctx, db)
+	repository.SetRiverInserter(client)
+	if changed, err := repository.RestoreMissingMaintenanceDelivery(ctx, oldCleanup); err != nil || !changed {
+		var retained, oldJob bool
+		if queryErr := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM obsolete_publication_output_cleanup WHERE operation_id=? AND state='queued'),
+			EXISTS(SELECT 1 FROM river_job WHERE id=?)`, oldCleanup.ID, *oldCleanup.RiverJobID).Scan(ctx, &retained, &oldJob); queryErr != nil {
+			t.Fatal(queryErr)
+		}
+		t.Fatalf("restore obsolete cleanup delivery: changed=%t state=%s started=%t retained=%t oldJob=%t err=%v",
+			changed, oldCleanup.State, oldCleanup.StartedAt != nil, retained, oldJob, err)
+	}
+	cleanupOperation, err = repository.GetOperation(ctx, oldCleanup.ID)
+	if err != nil || cleanupOperation.RiverJobID == nil || *cleanupOperation.RiverJobID == *oldCleanup.RiverJobID ||
+		cleanupOperation.Attempt != oldCleanup.Attempt+1 || string(cleanupOperation.InputSnapshot) != string(oldCleanup.InputSnapshot) {
+		t.Fatalf("replacement obsolete cleanup operation = %+v, %v", cleanupOperation, err)
+	}
+	if changed, err := repository.RestoreMissingMaintenanceDelivery(ctx, oldCleanup); err != nil || changed {
+		t.Fatalf("stale obsolete cleanup delivery restored: changed=%t err=%v", changed, err)
+	}
+	callsBeforeReset := 0
+	remove := func(context.Context, ObsoletePublicationOutputCleanup) error { callsBeforeReset++; return nil }
+	if acquired, err := repository.ExecuteObsoletePublicationOutputCleanup(ctx, oldCleanup.ID, oldCleanup.Attempt, *oldCleanup.RiverJobID, remove); err != nil || acquired || callsBeforeReset != 0 {
+		t.Fatalf("stale cleanup delivery: acquired=%t calls=%d err=%v", acquired, callsBeforeReset, err)
+	}
+	cancelCtx, cancel := context.WithCancel(ctx)
+	acquired, err := repository.ExecuteObsoletePublicationOutputCleanup(cancelCtx, cleanupOperation.ID, cleanupOperation.Attempt, *cleanupOperation.RiverJobID, func(_ context.Context, authority ObsoletePublicationOutputCleanup) error {
+		callsBeforeReset++
+		if authority.NamespaceClaimID != obsoleteClaim || authority.Generation != obsoleteGeneration {
+			t.Errorf("replacement changed cleanup authority: %+v", authority)
+		}
+		cancel()
+		return context.Canceled
+	})
+	cancel()
+	if acquired || !errors.Is(err, context.Canceled) || callsBeforeReset != 1 {
+		t.Fatalf("replacement cleanup delivery: acquired=%t calls=%d err=%v", acquired, callsBeforeReset, err)
 	}
 	recheck := seedMatchingRecheckBatch(t, db)
 	publish, candidate := uuid.New(), uuid.New()

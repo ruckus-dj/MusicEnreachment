@@ -58,7 +58,7 @@ func validateMusicBrainzRefreshPathTemplateTx(ctx context.Context, tx bun.Tx, in
 }
 
 func validateMusicBrainzDeltaAdmissionTx(
-	ctx context.Context, tx bun.Tx, guard PublicationReconciliationDeliveryGuard, input PublicationInputs,
+	ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate, input PublicationInputs,
 ) error {
 	provider := input.ProviderTags
 	refresh := provider.Refresh

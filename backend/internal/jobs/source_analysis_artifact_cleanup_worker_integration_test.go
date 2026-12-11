@@ -5,6 +5,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -26,6 +27,7 @@ func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	riverClient := openCleanupWorkerRiver(t, db.DB)
 	repository := persistence.NewSetupManagerRepository(db)
+	repository.SetRiverInserter(persistence.NewWorkEnqueuer(db.DB, riverClient))
 	settingsRepository := persistence.NewSettingsRepository(db)
 	runtimeSettings := settings.New(settingsRepository, nil)
 	outputRoot, err := filepath.EvalSymlinks(t.TempDir())
@@ -98,7 +100,28 @@ func TestSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T) {
 		t.Fatal("admitted cleanup operation has no River job ID")
 	}
 	operations := service.NewOperations(repository)
+	oldJob := *operation.RiverJobID
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, oldJob); err != nil {
+		t.Fatalf("lose queued cleanup delivery: %v", err)
+	}
+	if err := ReconcileInterruptedOperations(ctx, repository, operations, repository.RiverJobLiveness, runtimeSettings); err != nil {
+		t.Fatalf("restore queued cleanup delivery at startup: %v", err)
+	}
+	recovered, err := repository.GetOperation(ctx, operation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.State != "queued" || recovered.Attempt != operation.Attempt+1 ||
+		recovered.RiverJobID == nil || *recovered.RiverJobID == oldJob {
+		t.Fatalf("operation's exact delivery was not restored: %+v", recovered)
+	}
+	operation = recovered
 	worker := NewSourceAnalysisArtifactCleanupWorker(repository, operations)
+	if err := worker.Work(ctx, &river.Job[service.SourceAnalysisArtifactCleanupJobArgs]{
+		JobRow: &rivertype.JobRow{ID: oldJob}, Args: service.SourceAnalysisArtifactCleanupJobArgs{OperationID: operation.ID},
+	}); !errors.Is(err, errCleanupDeliveryFence) {
+		t.Fatalf("old cleanup job was not fenced: %v", err)
+	}
 	if err := worker.Work(ctx, &river.Job[service.SourceAnalysisArtifactCleanupJobArgs]{
 		JobRow: &rivertype.JobRow{ID: *operation.RiverJobID}, Args: service.SourceAnalysisArtifactCleanupJobArgs{OperationID: operation.ID},
 	}); err != nil {

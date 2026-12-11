@@ -38,6 +38,33 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		t.Fatalf("validate empty local catalog proof: %v", err)
 	}
 
+	otherProvider := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO provider(id,code) VALUES (?,?)`, otherProvider, "unrelated"); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Rollback() }()
+	if _, err := writer.ExecContext(ctx, `INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES(?,?,?,'Unrelated')`,
+		uuid.New(), otherProvider, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	if err := validate(emptySelection.HeaderDigest, nil, emptySelection.Layouts.Digest); err != nil {
+		t.Fatalf("unrelated provider write blocked empty Local proof: %v", err)
+	}
+	if _, err := writer.ExecContext(ctx, `INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES(?,?,?,'Phantom')`,
+		uuid.New(), localProviderID, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	if err := validate(emptySelection.HeaderDigest, nil, emptySelection.Layouts.Digest); !errors.Is(err, ErrMatchingLocalCatalogLocked) {
+		t.Fatalf("uncommitted phantom error = %v, want %v", err, ErrMatchingLocalCatalogLocked)
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
 	artistID, recordingID, releaseID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES(?,?,?,?)`, artistID, localProviderID, uuid.NewString(), "Local Artist"); err != nil {
 		t.Fatal(err)
@@ -82,6 +109,30 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	}
 	if err := validate(selection.HeaderDigest, releaseIDs, layouts.Digest); err != nil {
 		t.Fatalf("validate current local evidence: %v", err)
+	}
+
+	// A selected-only publication/recheck proof must not take the whole
+	// header fence: another Local release can be saved concurrently.
+	fence, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = fence.Rollback() }()
+	if err := lockMatchingLocalCatalogEvidenceTx(ctx, fence, releaseIDs, false); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedID := uuid.New()
+	writeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(writeCtx, `INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES(?,?,?,'Unrelated')`,
+		unrelatedID, localProviderID, uuid.NewString()); err != nil {
+		t.Fatalf("other Local release blocked by selected-only proof: %v", err)
+	}
+	if err := fence.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM provider_release WHERE id=?`, unrelatedID); err != nil {
+		t.Fatal(err)
 	}
 
 	// A recording mutation changes only the shortlisted layout digest; the

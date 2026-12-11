@@ -133,13 +133,51 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		if err := db.NewRaw(`SELECT state FROM publication_lyrics_lookup WHERE lookup_key=?`, lookup.Key).Scan(ctx, &beforeAttempt); err != nil || beforeAttempt != persistence.PublicationLyricsLookupRunning {
 			t.Fatalf("stale terminal transition changed row state=%q err=%v", beforeAttempt, err)
 		}
+		remote := &publicationLyricsLookupFixture{result: lrclib.LookupResult{Found: true, Lyrics: resolved}}
 		workerPublications := NewLibraryPublications(manager, registry, libraryPublicationTestInserter{}, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}).
-			WithLyricsResolver(NewPublicationLyricsResolver(registry, &publicationLyricsLookupFixture{
-				result: lrclib.LookupResult{Found: true, Lyrics: resolved},
-			})).
+			WithLyricsResolver(NewPublicationLyricsResolver(registry, remote)).
 			WithPublicationCommands(audioDeliveryTestCommands{})
+		if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result
+			SET observed_tags = jsonb_set(observed_tags, '{TITLE}', '["Changed title"]')`); err != nil {
+			t.Fatal(err)
+		}
 		if err := workerPublications.PreparePublicationLyricsDelivery(ctx, lookup.OperationID, *operation.RiverJobID, 2); err != nil {
-			t.Fatalf("execute lyrics preparation delivery: %v", err)
+			t.Fatalf("settle stale lyrics preparation delivery: %v", err)
+		}
+		staleOperation, err := manager.GetOperation(ctx, lookup.OperationID)
+		if err != nil || staleOperation.State != "failed" || staleOperation.SafeError == nil || *staleOperation.SafeError != "lyrics_input_changed" || len(remote.metadata) != 0 {
+			t.Fatalf("stale lyrics command was not rejected before HTTP: operation=%+v requests=%d error=%v", staleOperation, len(remote.metadata), err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result
+			SET observed_tags = jsonb_set(observed_tags, '{TITLE}', '["Published track"]')`); err != nil {
+			t.Fatal(err)
+		}
+		_, err = publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, confirmation)
+		var replacement *PublicationLyricsPendingError
+		if !errors.As(err, &replacement) || replacement.OperationID == lookup.OperationID {
+			t.Fatalf("replace failed lyrics preparation: %v", err)
+		}
+		lookup.OperationID = replacement.OperationID
+		operation, err = manager.GetOperation(ctx, lookup.OperationID)
+		if err != nil || operation == nil || operation.RiverJobID == nil {
+			t.Fatalf("read replacement lyrics operation: %+v, %v", operation, err)
+		}
+		missingJobID := *operation.RiverJobID
+		if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, missingJobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := manager.RecoverPublicationLyricsLookups(ctx, missingJobID, libraryPublicationTestInserter{}); err != nil {
+			t.Fatal(err)
+		}
+		operation, err = manager.GetOperation(ctx, lookup.OperationID)
+		if err != nil || operation == nil || operation.RiverJobID == nil || *operation.RiverJobID == missingJobID || operation.Attempt != 2 {
+			t.Fatalf("recover deleted lyrics delivery: %+v, %v", operation, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, *operation.RiverJobID); err != nil {
+			t.Fatal(err)
+		}
+		if err := workerPublications.PreparePublicationLyricsDelivery(ctx, lookup.OperationID, *operation.RiverJobID, 1); err != nil {
+			t.Fatalf("execute replacement lyrics preparation delivery: %v", err)
 		}
 		var settled struct {
 			State   string `bun:"state"`

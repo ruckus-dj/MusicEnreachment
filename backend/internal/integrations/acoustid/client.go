@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -40,7 +41,42 @@ var (
 	ErrRequest                = errors.New("AcoustID lookup request failed")
 	ErrResponse               = errors.New("invalid AcoustID lookup response")
 	ErrApplicationKeyRejected = errors.New("AcoustID application key was rejected")
+	errAdmissionDeadline      = errors.New("AcoustID admission deadline")
+	errHTTPDeadline           = errors.New("AcoustID HTTP deadline")
+	errEmptyResponse          = errors.New("AcoustID returned an empty response")
 )
+
+type httpStatusError struct{ status int }
+
+func (failure httpStatusError) Error() string {
+	return fmt.Sprintf("AcoustID returned HTTP %d.", failure.status)
+}
+func (failure httpStatusError) Unwrap() error { return ErrResponse }
+
+// FailureDiagnostic never formats an upstream error, response body or URL.
+func FailureDiagnostic(err error) (code string, status int, safe string) {
+	var failedStatus httpStatusError
+	switch {
+	case errors.As(err, &failedStatus):
+		return "http_status", failedStatus.status, failedStatus.Error()
+	case errors.Is(err, errAdmissionDeadline):
+		return "admission_deadline", 0, "The AcoustID request timed out waiting for admission."
+	case errors.Is(err, errHTTPDeadline):
+		return "http_deadline", 0, "The AcoustID HTTP request timed out."
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline", 0, "The AcoustID lookup exceeded its allowed time."
+	case errors.Is(err, context.Canceled):
+		return "cancelled", 0, "The AcoustID lookup was cancelled."
+	case errors.Is(err, errEmptyResponse):
+		return "empty_response", 0, "AcoustID returned an empty response."
+	case errors.Is(err, ErrResponse):
+		return "invalid_response", 0, "AcoustID returned an invalid response."
+	case errors.Is(err, ErrRequest):
+		return "network_failure", 0, "The AcoustID request could not be completed."
+	default:
+		return "unknown", 0, "AcoustID lookup failed for an unknown reason."
+	}
+}
 
 // Waiter is implemented by the shared application-level request limiter.
 type Waiter interface {
@@ -130,7 +166,13 @@ func (c *Client) Lookup(ctx context.Context, applicationKey, fingerprint string,
 	if err != nil {
 		return LookupResult{}, err
 	}
-	if response.statusCode != http.StatusOK || response.mediaType != "application/json" {
+	if response.statusCode != http.StatusOK {
+		return LookupResult{}, httpStatusError{status: response.statusCode}
+	}
+	if len(bytes.TrimSpace(response.body)) == 0 {
+		return LookupResult{}, errEmptyResponse
+	}
+	if response.mediaType != "application/json" {
 		return LookupResult{}, ErrResponse
 	}
 	data := response.body
@@ -227,6 +269,12 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 
 	if c.waiter != nil {
 		if err := c.waiter.Wait(ctx); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return formResponse{}, errAdmissionDeadline
+			}
+			if errors.Is(err, context.Canceled) {
+				return formResponse{}, context.Canceled
+			}
 			return formResponse{}, ErrRequest
 		}
 	}
@@ -247,15 +295,31 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 	transportClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := transportClient.Do(req)
 	if err != nil {
-		return formResponse{}, ErrRequest
+		return formResponse{}, safeRequestFailure(ctx, err, ErrRequest)
 	}
 	defer func() { _ = response.Body.Close() }()
 	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(response.Header.Get("Content-Type"), ";", 2)[0]))
 	data, err := readResponse(response)
 	if err != nil {
-		return formResponse{}, ErrResponse
+		if response.StatusCode != http.StatusOK {
+			return formResponse{}, httpStatusError{status: response.StatusCode}
+		}
+		return formResponse{}, safeRequestFailure(ctx, err, ErrResponse)
 	}
 	return formResponse{statusCode: response.StatusCode, mediaType: mediaType, body: data}, nil
+}
+
+func safeRequestFailure(ctx context.Context, err, fallback error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errHTTPDeadline
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	return fallback
 }
 
 type verificationResponse struct {

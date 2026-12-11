@@ -33,12 +33,11 @@ func TestMusicBrainzCatalogEntityArgs(t *testing.T) {
 	want := map[rivertype.JobState]bool{
 		rivertype.JobStateAvailable: true, rivertype.JobStatePending: true, rivertype.JobStateRunning: true,
 		rivertype.JobStateRetryable: true, rivertype.JobStateScheduled: true,
-		rivertype.JobStateDiscarded: true,
 	}
 	for _, state := range opts.UniqueOpts.ByState {
 		delete(want, state)
 	}
-	if len(want) != 0 || len(opts.UniqueOpts.ByState) != 6 {
+	if len(want) != 0 || len(opts.UniqueOpts.ByState) != 5 {
 		t.Fatalf("unexpected unique states: %v", opts.UniqueOpts.ByState)
 	}
 }

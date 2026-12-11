@@ -100,16 +100,9 @@ func (repository *IncomingMatchCandidateRepository) PreviewMatchingLocal(ctx con
 		return MatchingLocalPreview{}, errors.New("local matching intent is invalid")
 	}
 	var result MatchingLocalPreview
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("preview local matching: lock output admission gate: %w", err)
-		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("preview local matching: lock source mutations: %w", err)
-		}
-		if err := lockCurrentIncomingSourceRows(ctx, tx); err != nil {
-			return err
-		}
+	// A preview authorizes no writes. Confirmation rechecks its digest under
+	// the write fences, so the preview only needs one consistent snapshot.
+	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
 		result, err = previewMatchingLocalTx(ctx, tx, groupID, intent, false)
 		return err
@@ -263,7 +256,13 @@ func matchingLocalConfirmedSources(ctx context.Context, tx bun.Tx, releaseID uui
 
 func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, intent MatchingLocalIntent, locking bool) (MatchingLocalPreview, error) {
 	var result MatchingLocalPreview
-	fence, err := readIncomingActiveGroupFence(ctx, tx, groupID, locking)
+	var fence incomingActiveGroupFence
+	var err error
+	if locking {
+		fence, err = readIncomingActiveGroupFence(ctx, tx, groupID, true)
+	} else {
+		fence, err = readIncomingActiveGroupFenceWithQuery(ctx, tx, groupID, `SELECT revision FROM incoming_group WHERE id=?`)
+	}
 	if err != nil || fence.ActiveRevision != intent.ExpectedGroupRevision {
 		return result, ErrIncomingMatchConflict
 	}
@@ -271,7 +270,12 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 	if err := tx.NewRaw(`SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &needsRefresh); err != nil || needsRefresh {
 		return result, ErrIncomingMatchConflict
 	}
-	authority, err := lockIncomingGroupMatchingAuthority(ctx, tx, groupID)
+	var authority IncomingGroupMatchingAuthority
+	if locking {
+		authority, err = lockIncomingGroupMatchingAuthority(ctx, tx, groupID)
+	} else {
+		authority, err = readIncomingGroupMatchingAuthority(ctx, tx, groupID, false)
+	}
 	if err != nil {
 		return result, err
 	}

@@ -90,7 +90,6 @@ func newSourceApplicationFixture(t *testing.T, tc testContainer) sourceApplicati
 	)
 	worker := jobs.NewSourceScanWorker(
 		scanWorkerRepository{SetupManagerRepository: setupManager, SourceInventoryRepository: inventory},
-		operations, roots, registry, platform,
 	)
 	worker.SetAnalysisBatchInserter(tc.riverClient)
 	analysisWorker := jobs.NewSourceAnalysisWorker(

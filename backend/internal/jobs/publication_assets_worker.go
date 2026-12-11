@@ -46,6 +46,9 @@ func (worker *PublicationAssetWorker) Work(ctx context.Context, job *river.Job[p
 		if ctx.Err() == nil && errors.Is(workCtx.Err(), context.DeadlineExceeded) {
 			return river.JobSnooze(time.Second)
 		}
+		if errors.Is(err, persistence.ErrPublicationAssetInputsChanged) {
+			return river.JobSnooze(time.Second)
+		}
 		if errors.Is(err, persistence.ErrPublicationAssetPreparationConflict) {
 			return river.JobCancel(err)
 		}

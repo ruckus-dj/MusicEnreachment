@@ -219,22 +219,11 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			SELECT op.id,op.kind,COALESCE(ending.stage,op.stage) AS stage,
 				CASE WHEN ending.operation_id IS NULL THEN op.state ELSE 'failed' END AS state,
 				COALESCE(ending.settled_at,op.finished_at) AS finished_at,
-				GREATEST(COALESCE(ending.settled_at,run.quiesced_at,op.finished_at),parked.stopped_at) AS settled_at,
+				COALESCE(ending.settled_at,run.quiesced_at,op.finished_at) AS settled_at,
 				(ending.operation_id IS NULL AND run.quiesced_at IS NULL AND op.state IN ('queued','running')) AS pending,
-				(ending.operation_id IS NULL AND parked.event_id IS NOT NULL AND parked.stopped_at IS NULL) AS publication_retry_pending,
-				(COALESCE(ending.manual,false) OR parked.stopped_at IS NOT NULL) AS publication_manual
+				COALESCE(ending.manual,false) AS publication_manual
 			FROM work JOIN operation op USING(id) LEFT JOIN matching_run run ON run.id=op.id
 			LEFT JOIN scan_pipeline_operation_end ending ON ending.operation_id=op.id
-			LEFT JOIN LATERAL (
-				SELECT event.id AS event_id,retained.finished_at AS stopped_at
-				FROM publication_reconciliation_event event
-				JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=event.output_epoch
-				LEFT JOIN track_publication_attempt attempt ON attempt.position_id=event.position_id AND attempt.epoch=event.output_epoch
-				LEFT JOIN operation retained ON retained.id=attempt.operation_id AND retained.state='failed'
-				WHERE event.operation_id=op.id AND op.stage='waiting' AND op.state='failed' AND op.safe_error=?
-				  AND NOT EXISTS (SELECT 1 FROM scan_pipeline_publication successor WHERE successor.parent_operation_id=op.id)
-				  AND NOT EXISTS (SELECT 1 FROM scan_pipeline_publication_request request WHERE request.parent_operation_id=op.id)
-			) parked ON true
 		),
 		publication_requests AS (
 			SELECT request.position_id,request.output_epoch,
@@ -277,19 +266,13 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 				OR COALESCE(jsonb_path_exists(request.scope,'$[*].first_cover_demand'),false) AS owned) dependency
 		),
 		pending_publication_ops AS (
-			SELECT id,kind FROM ops
-			WHERE kind IN ('publication_reconcile_v1','publish_track_v1') AND (pending OR publication_retry_pending)
+			SELECT id FROM ops WHERE kind='publish_track_v1' AND pending
 		),
 		pending_publication_positions(position_id,output_epoch) AS (
 			SELECT position_id,output_epoch FROM publication_requests WHERE pending
 			UNION ALL
-			SELECT event.position_id,event.output_epoch FROM pending_publication_ops op
-			JOIN publication_reconciliation_event event ON event.operation_id=op.id
-			WHERE op.kind='publication_reconcile_v1'
-			UNION ALL
 			SELECT attempt.position_id,attempt.epoch FROM pending_publication_ops op
 			JOIN track_publication_attempt attempt ON attempt.operation_id=op.id
-			WHERE op.kind='publish_track_v1'
 			UNION ALL
 			SELECT (pos->>'position_id')::uuid,album.output_epoch FROM albums album
 			CROSS JOIN LATERAL jsonb_array_elements(album.scope) pos
@@ -322,11 +305,11 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 		)
 		SELECT
 			(SELECT count(*) FROM dispositions WHERE acknowledged_at IS NULL) +
-			(SELECT count(*) FROM ops WHERE kind NOT IN ('publication_reconcile_v1','publish_track_v1') AND pending) +
+			(SELECT count(*) FROM ops WHERE kind <> 'publish_track_v1' AND pending) +
 			(SELECT count(*) FROM rechecks WHERE NOT manual)
 				AS matching_pending,
 			(SELECT count(*) FROM ops child
-				WHERE child.kind NOT IN ('publication_reconcile_v1','publish_track_v1') AND child.state='failed'
+				WHERE child.kind <> 'publish_track_v1' AND child.state='failed'
 					  AND NOT EXISTS (
 						SELECT 1 FROM matching_provider_dependency dependency
 						JOIN ops parent ON parent.id=dependency.parent_run_id
@@ -349,7 +332,7 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 			(EXISTS (SELECT 1 FROM publication_requests WHERE pending) OR
 			 EXISTS (SELECT 1 FROM pending_publication_ops) OR EXISTS (SELECT 1 FROM albums WHERE pending))
 				AS publication_work_pending,
-			(SELECT count(*) FROM ops WHERE kind IN ('publication_reconcile_v1','publish_track_v1') AND state='failed' AND stage NOT IN ('waiting','retired')) +
+			(SELECT count(*) FROM ops WHERE kind='publish_track_v1' AND state='failed' AND stage NOT IN ('waiting','retired')) +
 			(SELECT count(*) FROM albums WHERE failed) AS publication_failed,
 			(SELECT count(*) FROM ops WHERE publication_manual) +
 				(SELECT count(DISTINCT position_id) FROM publication_requests WHERE manual) +
@@ -369,7 +352,7 @@ func readScanPipelineSuccessors(ctx context.Context, tx bun.Tx, scanID uuid.UUID
 				(SELECT max(settled_at) FROM albums)) AS last_settlement
 		FROM scan`
 	var status scanPipelineSuccessorStatus
-	err := tx.NewRaw(query, scanID, attempt, PublicationReconciliationBusyAttemptReason, maxScanPipelineArtworkFailures+1,
+	err := tx.NewRaw(query, scanID, attempt, maxScanPipelineArtworkFailures+1,
 		ScanPipelineAutomaticAlbumLyricsUnavailable, maxScanPipelineLyricsFailures+1, maxScanPipelinePublicationManualFailures+1).Scan(ctx, &status)
 	return status, err
 }

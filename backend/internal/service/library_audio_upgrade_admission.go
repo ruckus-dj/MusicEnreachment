@@ -23,7 +23,7 @@ type automaticAudioUpgradeAdmissionRepository interface {
 	firstPublicationContextReader
 	ReadPositionSourceAuthority(context.Context, uuid.UUID) (*persistence.PositionSourceAuthority, error)
 	ReadReceiptBoundTrackSourceIDs(context.Context, uuid.UUID) (map[uuid.UUID]struct{}, error)
-	AdmitAutomaticAudioUpgradeFromReconciliation(context.Context, persistence.PublicationAdmission, persistence.PublicationReconciliationDeliveryGuard, persistence.RiverInserter) (uuid.UUID, error)
+	AdmitAutomaticAudioUpgradeFromReconciliation(context.Context, persistence.PublicationAdmission, persistence.PendingPublicationUpdate, persistence.RiverInserter) (uuid.UUID, error)
 }
 
 // admitAutomaticAudioUpgrade freezes a source-authorized audio improvement
@@ -32,7 +32,7 @@ type automaticAudioUpgradeAdmissionRepository interface {
 func (service *LibraryPublications) admitAutomaticAudioUpgrade(
 	ctx context.Context,
 	releaseID, positionID uuid.UUID,
-	guard persistence.PublicationReconciliationDeliveryGuard,
+	guard persistence.PendingPublicationUpdate,
 ) (uuid.UUID, error) {
 	if service == nil || service.repository == nil || service.settings == nil || service.river == nil ||
 		service.coordinator == nil || releaseID == uuid.Nil || positionID == uuid.Nil ||

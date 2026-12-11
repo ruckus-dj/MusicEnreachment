@@ -12,8 +12,6 @@ import (
 )
 
 // musicBrainzMerge is a captured observation and exact accepted target witness.
-// This transaction is deliberately private and has no production caller: every
-// binding writer and canonical reader must participate in the rebind fence first.
 type musicBrainzMerge struct {
 	Source                   ProviderSource
 	Kind                     string
@@ -65,12 +63,6 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return err
 		}
-		// Different configured sources can report aliases for the same provider.
-		// Serialize only merge transactions in that provider's alias graph.
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`,
-			"musicbrainz-merge", source.ProviderID.String()); err != nil {
-			return err
-		}
 		var valid bool
 		err := tx.NewRaw(`SELECT EXISTS (
 			SELECT 1 FROM provider_source s JOIN provider p ON p.id=s.provider_id
@@ -98,6 +90,9 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		}
 		if !valid {
 			return fmt.Errorf("source configuration changed: %w", errMusicBrainzMergeStale)
+		}
+		if err := lockMusicBrainzBindingScope(ctx, tx, source.ProviderID, input.Kind, input.OldMBID, input.TargetMBID); err != nil {
+			return err
 		}
 		var existing, existingIdentity string
 		var existingSource uuid.UUID
@@ -206,6 +201,16 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 					if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT musicbrainz_merge_move`); err != nil {
 						return err
 					}
+				} else if merge.OldOwnerID != uuid.Nil {
+					switch merge.Kind {
+					case "artist":
+						err = enqueueRematchedArtistPhotoTx(ctx, tx, repository.libraryArtwork, merge.OldOwnerID, merge.TargetMBID)
+					case "release":
+						err = enqueueLibraryReleaseArtworkTx(ctx, tx, repository.libraryArtwork, merge.OldOwnerID)
+					}
+					if err != nil {
+						return fmt.Errorf("enqueue artwork for accepted MusicBrainz binding: %w", err)
+					}
 				}
 				if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT musicbrainz_merge_move`); err != nil {
 					return err
@@ -245,8 +250,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 	return conflict, nil
 }
 
-// moveMusicBrainzArtistBinding is not safe to wire until all binding writers
-// and canonical readers use the same identity fence as the merge transaction.
+// moveMusicBrainzArtistBinding requires the binding scope held by acceptMusicBrainzMerge.
 func moveMusicBrainzArtistBinding(ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext) (string, error) {
 	if merge.OldOwnerID == uuid.Nil {
 		return "", nil

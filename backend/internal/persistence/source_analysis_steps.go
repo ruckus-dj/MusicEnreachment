@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -240,16 +241,17 @@ func selectsSourceAnalysisStep(selections []SourceAnalysisStepSelection, workID 
 }
 
 // ApplySourceSHA256 commits the digest independently and promotes selected
-// probe/fingerprint successes into canonical caches only when those caches are
-// empty. INSERT and SELECT are separate statements for READ COMMITTED races.
+// results. INSERT and SELECT are separate statements for READ COMMITTED races.
 func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Context, apply SourceSHA256Apply) (*SourceMediaVariant, error) {
 	if len(apply.SHA256) != 32 || apply.OperationID == uuid.Nil || apply.WorkID == uuid.Nil || apply.OperationAttempt < 1 || apply.StepAttempt < 1 || apply.JobID < 1 || apply.Algorithm == "" || apply.CalculatedAt.IsZero() {
 		return nil, fmt.Errorf("apply source sha256: valid digest and delivery fence are required")
 	}
 	var canonical *SourceMediaVariant
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("apply source sha256: lock fingerprint mutations: %w", err)
+	widePromotion := false
+	errWidePromotion := errors.New("source sha256 promotion may migrate references outside this work")
+	applyTx := func(ctx context.Context, tx bun.Tx) error {
+		if err := lockSourceMutationScope(ctx, tx, widePromotion); err != nil {
+			return fmt.Errorf("apply source sha256: lock source mutation compatibility: %w", err)
 		}
 		locked, err := lockSourceAnalysisStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepSHA256)
 		if err != nil {
@@ -270,12 +272,40 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if locked.Operation.State != "running" {
 			return fmt.Errorf("apply source sha256: %w", ErrSourceAnalysisStale)
 		}
+		if !widePromotion {
+			// Legacy pre-SHA results can already be selected by another work
+			// or a track association. Promotion moves those references, so
+			// don't take their locks out of work order. Scoped cache reuse can
+			// only add references to SHA-keyed results, not these candidates.
+			var mayMoveReferences bool
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM source_analysis_step step
+				LEFT JOIN media_fingerprint_result fingerprint ON fingerprint.id=step.success_fingerprint_result_id
+				LEFT JOIN media_metadata_result metadata ON metadata.id=step.success_metadata_result_id
+				WHERE step.work_id=? AND (
+					(fingerprint.id IS NOT NULL AND fingerprint.source_sha256 IS NULL AND EXISTS (
+						SELECT 1 FROM source_analysis_step other
+						WHERE other.success_fingerprint_result_id=fingerprint.id AND other.work_id<>step.work_id
+					))
+					OR (metadata.id IS NOT NULL AND metadata.source_sha256 IS NULL AND (
+						EXISTS (SELECT 1 FROM source_analysis_step other
+							WHERE other.success_metadata_result_id=metadata.id AND other.work_id<>step.work_id)
+						OR EXISTS (SELECT 1 FROM track_source source WHERE source.source_metadata_result_id=metadata.id)
+					))
+				)
+			)`, locked.Work.ID).Scan(ctx, &mayMoveReferences); err != nil {
+				return fmt.Errorf("apply source sha256: check selected results: %w", err)
+			}
+			if mayMoveReferences {
+				return errWidePromotion
+			}
+		}
 		if _, err := tx.NewRaw(`INSERT INTO media_variant (id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
 			VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (source_sha256) DO NOTHING`, uuid.New(), locked.Work.SizeBytes, apply.SHA256, apply.CalculatedAt, apply.Algorithm, apply.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source sha256: insert canonical digest: %w", err)
 		}
 		canonical = new(SourceMediaVariant)
-		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE source_sha256=?`, apply.SHA256).Scan(ctx, canonical); err != nil {
+		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, apply.SHA256).Scan(ctx, canonical); err != nil {
 			return fmt.Errorf("apply source sha256: select canonical digest: %w", err)
 		}
 		if canonical.SizeBytes != locked.Work.SizeBytes {
@@ -303,7 +333,15 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 			return fmt.Errorf("apply source sha256: %w", err)
 		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepSHA256, true)
-	})
+	}
+	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	err := repository.db.RunInTx(ctx, options, applyTx)
+	if errors.Is(err, errWidePromotion) {
+		// Release the shared fence and recheck all delivery fences in a new
+		// transaction; an advisory lock upgrade can deadlock.
+		widePromotion = true
+		err = repository.db.RunInTx(ctx, options, applyTx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -319,8 +357,8 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 	}
 	var result *SourceMediaVariant
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("apply source probe: lock fingerprint mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("apply source probe: lock source mutation compatibility: %w", err)
 		}
 		locked, err := lockSourceAnalysisStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepProbe)
 		if err != nil {
@@ -354,7 +392,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 		var shared incomingSharedAnalysisResults
 		if canonicalID != nil {
 			canonical := new(SourceMediaVariant)
-			if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR UPDATE`, *canonicalID).Scan(ctx, canonical); err != nil {
+			if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR NO KEY UPDATE`, *canonicalID).Scan(ctx, canonical); err != nil {
 				return fmt.Errorf("apply source probe: lock canonical identity: %w", err)
 			}
 			if canonical.FFProbeVersion == nil {
@@ -422,8 +460,8 @@ func (repository *SourceInventoryRepository) ApplySourceFingerprint(ctx context.
 	}
 	var selected *SourceFingerprintResult
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("apply source fingerprint: lock fingerprint mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("apply source fingerprint: lock source mutation compatibility: %w", err)
 		}
 		locked, err := lockSourceAnalysisStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepFingerprint)
 		if err != nil {
@@ -523,8 +561,8 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 	result := prepareSourceMetadataResult(apply)
 	var selected *SourceMetadataResult
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("apply source metadata: lock canonical result mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("apply source metadata: lock source mutation compatibility: %w", err)
 		}
 		locked, err := lockSourceAnalysisStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepMetadata)
 		if err != nil {
@@ -658,8 +696,8 @@ func (repository *SourceInventoryRepository) ReuseSourceFingerprint(ctx context.
 	}
 	var selected *SourceFingerprintResult
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("reuse source fingerprint: lock fingerprint mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("reuse source fingerprint: lock source mutation compatibility: %w", err)
 		}
 		locked, err := lockSourceAnalysisStep(ctx, tx, claim.WorkID, claim.OperationID, claim.OperationAttempt, claim.JobID, SourceStepFingerprint)
 		if err != nil {
@@ -670,7 +708,7 @@ func (repository *SourceInventoryRepository) ReuseSourceFingerprint(ctx context.
 			return fmt.Errorf("reuse source fingerprint: no successful SHA identity is selected")
 		}
 		variant := new(SourceMediaVariant)
-		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, *shaStep.SuccessSHAVariantID).Scan(ctx, variant); err != nil {
+		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR SHARE`, *shaStep.SuccessSHAVariantID).Scan(ctx, variant); err != nil {
 			return fmt.Errorf("reuse source fingerprint: read current digest: %w", err)
 		}
 		selected = new(SourceFingerprintResult)
@@ -721,8 +759,8 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 	}
 	var selected *SourceMediaVariant
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("reuse source probe: lock fingerprint mutations: %w", err)
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("reuse source probe: lock source mutation compatibility: %w", err)
 		}
 		locked, err := lockSourceAnalysisStep(ctx, tx, claim.WorkID, claim.OperationID, claim.OperationAttempt, claim.JobID, SourceStepProbe)
 		if err != nil {
@@ -733,7 +771,7 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 			return fmt.Errorf("reuse source probe: no successful current SHA identity is selected")
 		}
 		var digest []byte
-		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=?`, *sha.SuccessSHAVariantID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
+		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=? FOR SHARE`, *sha.SuccessSHAVariantID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
 			return fmt.Errorf("reuse source probe: selected SHA identity is unavailable")
 		}
 		selected = new(SourceMediaVariant)
@@ -858,7 +896,9 @@ func lockSourceAnalysisStep(ctx context.Context, tx bun.Tx, workID, operationID 
 		return nil, err
 	}
 	locked := new(lockedSourceStep)
-	if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR UPDATE`, rootID).Scan(ctx, &locked.Root); err != nil {
+	// Shared root authority prevents path changes and scan publication without
+	// making different locations in one root contend for an exclusive lock.
+	if err := tx.NewRaw(`SELECT * FROM source_root WHERE id=? FOR SHARE`, rootID).Scan(ctx, &locked.Root); err != nil {
 		return nil, ErrSourceAnalysisStale
 	}
 	if err := tx.NewRaw(`SELECT * FROM source_location WHERE id=? AND source_root_id=? FOR UPDATE`, locationID, rootID).Scan(ctx, &locked.Location); err != nil {

@@ -576,7 +576,6 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	for _, query := range []string{
 		`SELECT count(*) FROM track_publication WHERE position_id=?`,
 		`SELECT count(*) FROM track_publication_attempt WHERE position_id=?`,
-		`SELECT count(*) FROM publication_reconciliation_event WHERE position_id=?`,
 	} {
 		var count int
 		if err := db.NewRaw(query, positionID).Scan(ctx, &count); err != nil || count != 0 {

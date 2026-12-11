@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -14,9 +16,6 @@ import (
 type publicationReconciliationServiceRepository struct {
 	*automaticAdmissionServiceRepository
 	facts            *persistence.PublicationReconciliationContext
-	parked           bool
-	parkResult       bool
-	parkReason       string
 	decision         persistence.PublicationReconciliationDecision
 	evaluateErr      error
 	evaluateCalls    int
@@ -28,45 +27,36 @@ type publicationReconciliationServiceRepository struct {
 	unpublishedCalls int
 }
 
-func (repository *publicationReconciliationServiceRepository) ResolvePublicationReconciliationContext(context.Context, persistence.PublicationReconciliationDeliveryGuard) (*persistence.PublicationReconciliationContext, error) {
+func (repository *publicationReconciliationServiceRepository) ResolvePublicationReconciliationContext(context.Context, persistence.PendingPublicationUpdate) (*persistence.PublicationReconciliationContext, error) {
 	return repository.facts, nil
 }
 
-func (repository *publicationReconciliationServiceRepository) EvaluatePublicationReconciliationCurrent(context.Context, uuid.UUID, persistence.PublicationReconciliationDeliveryGuard, string, string) (persistence.PublicationReconciliationDecision, error) {
+func (repository *publicationReconciliationServiceRepository) EvaluatePublicationReconciliationCurrent(context.Context, uuid.UUID, persistence.PendingPublicationUpdate, string, string) (persistence.PublicationReconciliationDecision, error) {
 	repository.evaluateCalls++
 	return repository.decision, repository.evaluateErr
 }
 
-func (repository *publicationReconciliationServiceRepository) AcknowledgePublicationReconciliationNoop(_ context.Context, _ persistence.PublicationReconciliationDeliveryGuard, _ *persistence.PublicationReconciliationNoop) (bool, error) {
+func (repository *publicationReconciliationServiceRepository) AcknowledgePublicationReconciliationNoop(_ context.Context, _ persistence.PendingPublicationUpdate, _ *persistence.PublicationReconciliationNoop) (bool, error) {
 	repository.ackCalls++
 	return repository.ackResult, repository.ackErr
 }
 
-func (repository *publicationReconciliationServiceRepository) AcknowledgePublicationReconciliationUnpublished(_ context.Context, _ uuid.UUID, _ persistence.PublicationReconciliationDeliveryGuard) (bool, error) {
+func (repository *publicationReconciliationServiceRepository) AcknowledgePublicationReconciliationUnpublished(_ context.Context, _ uuid.UUID, _ persistence.PendingPublicationUpdate) (bool, error) {
 	repository.unpublishedCalls++
 	return repository.unpublishedAck, repository.unpublishedErr
 }
 
-func (repository *publicationReconciliationServiceRepository) ParkPublicationReconciliationBusyAttempt(_ context.Context, _ persistence.PublicationReconciliationDeliveryGuard, generation int64, reason string) (bool, error) {
-	if generation != repository.facts.RequestedGeneration {
-		return false, nil
-	}
-	repository.parked = repository.parkResult
-	repository.parkReason = reason
-	return repository.parkResult, nil
-}
-
 type pendingPublicationUpdatesTestRepository struct {
 	publicationReconciliationServiceRepository
-	pending  []persistence.PublicationReconciliationDeliveryGuard
+	pending  []persistence.PendingPublicationUpdate
 	failedID uuid.UUID
 	readErr  error
-	resolved []persistence.PublicationReconciliationDeliveryGuard
+	resolved []persistence.PendingPublicationUpdate
 }
 
 func (repository *pendingPublicationUpdatesTestRepository) ReadPendingPublicationUpdate(
 	_ context.Context, epoch, positionID uuid.UUID,
-) (*persistence.PublicationReconciliationDeliveryGuard, error) {
+) (*persistence.PendingPublicationUpdate, error) {
 	if positionID == repository.failedID {
 		return nil, repository.readErr
 	}
@@ -80,12 +70,12 @@ func (repository *pendingPublicationUpdatesTestRepository) ReadPendingPublicatio
 
 func (repository *pendingPublicationUpdatesTestRepository) ListPendingPublicationUpdates(
 	context.Context,
-) ([]persistence.PublicationReconciliationDeliveryGuard, error) {
+) ([]persistence.PendingPublicationUpdate, error) {
 	return repository.pending, nil
 }
 
 func (repository *pendingPublicationUpdatesTestRepository) ResolvePublicationReconciliationContext(
-	_ context.Context, guard persistence.PublicationReconciliationDeliveryGuard,
+	_ context.Context, guard persistence.PendingPublicationUpdate,
 ) (*persistence.PublicationReconciliationContext, error) {
 	repository.resolved = append(repository.resolved, guard)
 	return repository.facts, nil
@@ -103,31 +93,34 @@ func TestApplyPendingPublicationChanges(t *testing.T) {
 		{name: "no-op without a producer or output directory", pending: true, wantAck: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			guard := persistence.PublicationReconciliationDeliveryGuard{
+			guard := persistence.PendingPublicationUpdate{
 				OutputEpoch: uuid.New(), PositionID: uuid.New(), ObservedGeneration: 3,
 			}
 			repository := &pendingPublicationUpdatesTestRepository{
 				publicationReconciliationServiceRepository: publicationReconciliationServiceRepository{
 					facts: &persistence.PublicationReconciliationContext{
 						ReleaseID: uuid.New(), RequestedGeneration: 3,
-						HasCurrentPublication: true, HasActiveAttempt: tt.active,
+						HasCurrentPublication: true,
 					},
 					decision: persistence.PublicationReconciliationDecision{
 						Action: persistence.AllNoop, Noop: &persistence.PublicationReconciliationNoop{},
 					},
-					ackResult: true, parkResult: true,
+					ackResult: true,
 				},
 			}
+			if tt.active {
+				repository.facts = nil
+			}
 			if tt.pending {
-				repository.pending = []persistence.PublicationReconciliationDeliveryGuard{guard}
+				repository.pending = []persistence.PendingPublicationUpdate{guard}
 			}
 			service := newLibraryPublications(repository, nil, nil, tools.Platform{}).
 				WithPublicationCoordinator(publication.NewCoordinator())
 			if err := service.ApplyPendingPublicationChanges(t.Context(), guard.OutputEpoch, guard.PositionID); err != nil {
 				t.Fatal(err)
 			}
-			if repository.parked || repository.ackCalls != tt.wantAck || repository.evaluateCalls != tt.wantAck {
-				t.Fatalf("parked=%t, acknowledged=%d, evaluated=%d", repository.parked, repository.ackCalls, repository.evaluateCalls)
+			if repository.ackCalls != tt.wantAck || repository.evaluateCalls != tt.wantAck {
+				t.Fatalf("acknowledged=%d, evaluated=%d", repository.ackCalls, repository.evaluateCalls)
 			}
 			if tt.pending && (len(repository.resolved) != 1 || repository.resolved[0] != guard) {
 				t.Fatalf("resolved guards = %+v, want [%+v]", repository.resolved, guard)
@@ -149,7 +142,7 @@ func TestDrainPendingPublicationChangesContinuesAfterAnError(t *testing.T) {
 			},
 			unpublishedAck: true,
 		},
-		pending: []persistence.PublicationReconciliationDeliveryGuard{
+		pending: []persistence.PendingPublicationUpdate{
 			{OutputEpoch: epoch, PositionID: broken, ObservedGeneration: 1},
 			{OutputEpoch: epoch, PositionID: ready, ObservedGeneration: 1},
 		},
@@ -176,8 +169,70 @@ func TestReconcilePublicationDefersExistingPublicationWithoutReplacingIt(t *test
 	if err := service.ReconcilePublication(context.Background(), guard); err == nil {
 		t.Fatal("existing publication did not preserve intent for retry")
 	}
-	if repository.parked {
-		t.Fatalf("parked=%v reason=%q", repository.parked, repository.parkReason)
+	if repository.ackCalls != 0 || repository.unpublishedCalls != 0 {
+		t.Fatal("failed evaluation consumed the pending generation")
+	}
+}
+
+func TestReconciliationOfIndependentPositionDoesNotWaitForPlanner(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		hasCurrent bool
+	}{
+		{name: "current no-op", hasCurrent: true},
+		{name: "unpublished"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				guard := persistence.PendingPublicationUpdate{
+					OutputEpoch: uuid.New(), PositionID: uuid.New(), ObservedGeneration: 1,
+				}
+				coordinator := publication.NewCoordinator()
+				repository := &publicationReconciliationServiceRepository{
+					facts: &persistence.PublicationReconciliationContext{
+						ReleaseID: uuid.New(), RequestedGeneration: 1, HasCurrentPublication: tt.hasCurrent,
+					},
+					decision: persistence.PublicationReconciliationDecision{
+						Action: persistence.AllNoop, Noop: &persistence.PublicationReconciliationNoop{},
+					},
+					ackResult:      true,
+					unpublishedAck: true,
+				}
+				service := newLibraryPublications(repository, nil, nil, tools.Platform{}).
+					WithPublicationCoordinator(coordinator)
+				otherGuard := guard
+				otherGuard.PositionID = uuid.New()
+				unlock, err := service.acquireReconciliationPosition(t.Context(), otherGuard)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock()
+
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if err := service.ReconcilePublication(ctx, guard); err != nil {
+					t.Fatalf("reconciling independent position while another planner holds its locks: %v", err)
+				}
+				if repository.ackCalls+repository.unpublishedCalls != 1 {
+					t.Fatalf("acknowledgements: no-op=%d unpublished=%d", repository.ackCalls, repository.unpublishedCalls)
+				}
+
+				// A lock on this position must stop both evaluation and acknowledgement.
+				unlockSamePosition, err := coordinator.Acquire(t.Context(), publicationWriterResources(guard.OutputEpoch, guard.PositionID, ""))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlockSamePosition()
+				samePositionContext, cancelSamePosition := context.WithTimeout(t.Context(), 10*time.Millisecond)
+				defer cancelSamePosition()
+				if err := service.ReconcilePublication(samePositionContext, guard); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("reconciling the position held by a writer: %v, want deadline exceeded", err)
+				}
+				if repository.ackCalls+repository.unpublishedCalls != 1 {
+					t.Fatal("reconciliation acknowledged work for a position held by a writer")
+				}
+			})
+		})
 	}
 }
 
@@ -278,43 +333,6 @@ func TestReconcilePublicationCurrentRoutesOnlyProvenNoopToAcknowledgement(t *tes
 		}
 		if repository.ackCalls != 0 {
 			t.Fatalf("acknowledgements=%d", repository.ackCalls)
-		}
-	})
-}
-
-func TestReconcilePublicationDefersRetainedAttempts(t *testing.T) {
-	t.Run("retained attempt", func(t *testing.T) {
-		base, runtime, _, _, guard := automaticAdmissionFixture(t)
-		repository := &publicationReconciliationServiceRepository{
-			automaticAdmissionServiceRepository: base,
-			parkResult:                          true,
-			facts: &persistence.PublicationReconciliationContext{
-				ReleaseID: base.snapshot.Library.ReleaseID, RequestedGeneration: 2, HasActiveAttempt: true,
-			},
-		}
-		service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
-		if err := service.ReconcilePublication(context.Background(), guard); err != nil {
-			t.Fatalf("retained attempt was not safely parked: %v", err)
-		}
-		if !repository.parked || repository.parkReason != persistence.PublicationReconciliationBusyAttemptReason || base.manualCalls != 0 {
-			t.Fatalf("parked=%v first admissions=%d", repository.parked, base.manualCalls)
-		}
-	})
-
-	t.Run("busy condition changed", func(t *testing.T) {
-		base, runtime, _, _, guard := automaticAdmissionFixture(t)
-		repository := &publicationReconciliationServiceRepository{
-			automaticAdmissionServiceRepository: base,
-			facts: &persistence.PublicationReconciliationContext{
-				ReleaseID: base.snapshot.Library.ReleaseID, RequestedGeneration: 2, HasActiveAttempt: true,
-			},
-		}
-		service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
-		if err := service.ReconcilePublication(context.Background(), guard); err == nil {
-			t.Fatal("changed busy condition was reported as success")
-		}
-		if repository.parked || base.manualCalls != 0 {
-			t.Fatalf("parked=%v first admissions=%d", repository.parked, base.manualCalls)
 		}
 	})
 }

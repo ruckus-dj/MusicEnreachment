@@ -32,6 +32,7 @@ type obsoleteCleanupRepoFake struct {
 	callbackErr   error
 	callbackCalls int
 	state         string
+	canonicalKey  string
 }
 
 func (r *obsoleteCleanupRepoFake) GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error) {
@@ -43,6 +44,17 @@ func (r *obsoleteCleanupRepoFake) GetOperation(context.Context, uuid.UUID) (*per
 		op.State = r.state
 	}
 	return &op, nil
+}
+
+func (r *obsoleteCleanupRepoFake) ReadObsoletePublicationOutputCleanup(context.Context, uuid.UUID) (*persistence.ObsoletePublicationOutputCleanup, error) {
+	return r.authority, nil
+}
+
+func (r *obsoleteCleanupRepoFake) ReadPublicationFileCanonicalKey(_ context.Context, _, _, _ uuid.UUID, relative string) (string, error) {
+	if r.canonicalKey != "" {
+		return r.canonicalKey, nil
+	}
+	return relative, nil
 }
 func (r *obsoleteCleanupRepoFake) ExecuteObsoletePublicationOutputCleanup(ctx context.Context, _ uuid.UUID, _ int, _ int64, fn func(context.Context, persistence.ObsoletePublicationOutputCleanup) error) (bool, error) {
 	if r.executeErr != nil {

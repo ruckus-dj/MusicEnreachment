@@ -223,6 +223,8 @@ func (service *ReleaseCovers) save(ctx context.Context, releaseID uuid.UUID, exp
 	if service.coordinator == nil {
 		return release()
 	}
+	// A pending draft leaves the selected generation intact but changes the
+	// mode and revision frozen into ordinary source republish and cover rewrites.
 	unlock, err := service.coordinator.Acquire(ctx, []publication.ResourceLock{{Key: GlobalPublicationMutationResource, Mode: publication.Exclusive}})
 	if err != nil {
 		return ReleaseCoverSummary{}, fmt.Errorf("acquire publication mutation lock: %w", err)

@@ -81,60 +81,59 @@ func TestMatchingLocalRecheckDueRecoveryPostgreSQL(t *testing.T) {
 		t.Fatalf("catch-up scheduled_at = %v, %v", scheduled, err)
 	}
 
-	for _, kind := range []string{MatchingLocalRecheckFetchJobKind, MatchingLocalRecheckSettlementJobKind} {
+	for _, kind := range []string{MatchingLocalRecheckDueJobKind, MatchingLocalRecheckFetchJobKind, MatchingLocalRecheckSettlementJobKind} {
 		t.Run(kind, func(t *testing.T) {
 			obligation := addObligation()
+			finalized := time.Now().UTC().Truncate(time.Microsecond)
 			var jobID int64
+			dueKey := "due"
+			if kind == MatchingLocalRecheckDueJobKind {
+				dueKey = "due_at"
+			}
 			if err := db.NewRaw(`INSERT INTO river_job (kind,state,finalized_at,args)
-				VALUES (?,'discarded',now(),jsonb_build_object('recheck_id',?::text,'due',?::text,'configuration_identity',?::text))
-				RETURNING id`, kind, obligation.String(), due.Format(time.RFC3339Nano), config).Scan(ctx, &jobID); err != nil {
+				VALUES (?,'discarded',?,jsonb_build_object('recheck_id',?::text,?::text,?::text))
+				RETURNING id`, kind, finalized, obligation.String(), dueKey, due.Format(time.RFC3339Nano)).Scan(ctx, &jobID); err != nil {
 				t.Fatal(err)
 			}
 			created, err := repo.RecoverMatchingLocalRecheckForTerminalJob(ctx, jobID)
-			if err != nil || created {
-				t.Fatalf("unchanged poison recovery = %v, %v", created, err)
-			}
-			count, err := repo.CatchUpMatchingLocalRecheckDueJobs(ctx, 10)
-			if err != nil || count != 0 {
-				t.Fatalf("poison catch-up = %d, %v", count, err)
-			}
-			newConfig := uuid.NewString()
-			if _, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`, newConfig); err != nil {
-				t.Fatal(err)
-			}
-			created, err = repo.RecoverMatchingLocalRecheckForTerminalJob(ctx, jobID)
 			if err != nil || !created {
-				t.Fatalf("stale recovery = %v, %v", created, err)
+				t.Fatalf("terminal recovery = %v, %v", created, err)
+			}
+			var job struct {
+				ID          int64     `bun:"id"`
+				Due         time.Time `bun:"due"`
+				ScheduledAt time.Time `bun:"scheduled_at"`
+			}
+			if err := db.NewRaw(`SELECT id,scheduled_at,(args->>'due_at')::timestamptz AS due FROM river_job
+				WHERE kind=? AND args->>'recheck_id'=? AND id>?`,
+				MatchingLocalRecheckDueJobKind, obligation.String(), jobID).Scan(ctx, &job); err != nil ||
+				!job.Due.Equal(due) || !job.ScheduledAt.Equal(finalized.Add(15*time.Minute)) {
+				t.Fatalf("recovered schedule = %+v, %v", job, err)
 			}
 			created, err = repo.RecoverMatchingLocalRecheckForTerminalJob(ctx, jobID)
 			if err != nil || created {
 				t.Fatalf("duplicate recovery = %v, %v", created, err)
 			}
-			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now()
-				WHERE kind=? AND args->>'recheck_id'=?`, MatchingLocalRecheckDueJobKind, obligation.String()); err != nil {
+			if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, job.ID); err != nil {
 				t.Fatal(err)
 			}
-			created, err = repo.RecoverMatchingLocalRecheckForTerminalJob(ctx, jobID)
-			if err != nil || created {
-				t.Fatalf("completed successor recovery = %v, %v", created, err)
-			}
-			if _, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`, config); err != nil {
-				t.Fatal(err)
+			count, err := repo.CatchUpMatchingLocalRecheckDueJobs(ctx, 10)
+			if err != nil || count != 1 {
+				t.Fatalf("lost successor catch-up = %d, %v", count, err)
 			}
 		})
 	}
 	stale := addObligation()
-	var terminalID int64
-	if err := db.NewRaw(`INSERT INTO river_job (kind,state,finalized_at,args)
-		VALUES (?,'completed',now(),jsonb_build_object('recheck_id',?::text,'due',?::text,'configuration_identity',?::text))
-		RETURNING id`, MatchingLocalRecheckFetchJobKind, stale.String(), due.Format(time.RFC3339Nano), uuid.NewString()).Scan(ctx, &terminalID); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO river_job (kind,state,finalized_at,args)
+		VALUES (?,'completed',now(),jsonb_build_object('recheck_id',?::text,'due',?::text))`,
+		MatchingLocalRecheckFetchJobKind, stale.String(), due.Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
-	count, err = repo.RecoverMatchingLocalRecheckTerminals(ctx, 10)
+	count, err = repo.CatchUpMatchingLocalRecheckDueJobs(ctx, 10)
 	if err != nil || count != 1 {
 		t.Fatalf("terminal catch-up = %d, %v; want 1", count, err)
 	}
-	count, err = repo.RecoverMatchingLocalRecheckTerminals(ctx, 10)
+	count, err = repo.CatchUpMatchingLocalRecheckDueJobs(ctx, 10)
 	if err != nil || count != 0 {
 		t.Fatalf("repeated terminal catch-up = %d, %v", count, err)
 	}

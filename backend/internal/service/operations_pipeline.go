@@ -305,17 +305,15 @@ func pipelineProviderState(job persistence.PipelineQueueRunning) string {
 	if job.OperationID == nil || !isPipelineProviderKind(job.OperationKind) {
 		return ""
 	}
-	if state, ok := provideractivity.CurrentState(*job.OperationID); ok {
-		return string(state)
+	// Report only a stage confirmed by the delivery itself. A queued or running
+	// provider job without a recorded stage has no known wait reason.
+	delivery := provideractivity.Delivery{
+		OperationID: *job.OperationID, RiverJobID: job.JobID, Attempt: job.Attempt, ExecutionEpoch: job.ProviderEpoch,
 	}
-	switch job.OperationState {
-	case "queued", "running":
-		// A running delivery may still be waiting for provider admission or
-		// cache work; only the transport marks an actual in-flight response.
-		return string(provideractivity.WaitingLimit)
-	default:
-		return ""
+	if stage, ok := provideractivity.CurrentStage(delivery); ok {
+		return string(stage)
 	}
+	return ""
 }
 
 func isPipelineProviderKind(kind string) bool {

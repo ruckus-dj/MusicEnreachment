@@ -22,6 +22,33 @@ type LocalizedText = Record<Locale, string>;
 
 const kindLabels: Record<string, LocalizedText> = operationKinds.kinds;
 
+const deliveryReasonLabels = new Map<string, LocalizedText>([
+  ["cancelled", { en: "Attempt cancelled", ru: "Попытка отменена" }],
+  [
+    "deadline_exceeded",
+    { en: "Attempt timed out", ru: "Время выполнения попытки истекло" },
+  ],
+  ["database_error", { en: "Database error", ru: "Ошибка базы данных" }],
+  [
+    "filesystem_error",
+    { en: "File system error", ru: "Ошибка файловой системы" },
+  ],
+  ["network_error", { en: "Network error", ru: "Ошибка сети" }],
+  [
+    "worker_panic",
+    { en: "Worker stopped unexpectedly", ru: "Воркер аварийно завершился" },
+  ],
+  [
+    "reason_unknown",
+    { en: "Reason not established", ru: "Причина не установлена" },
+  ],
+]);
+
+function deliveryReasonLabel(reason: string | undefined, locale: Locale) {
+  return (deliveryReasonLabels.get(reason ?? "") ??
+    deliveryReasonLabels.get("reason_unknown"))?.[locale];
+}
+
 const stageLabels: Record<string, LocalizedText> = {
   ...sourceCleanupOperationCopy.stages,
   ...sourceScanOperationStages,
@@ -163,7 +190,6 @@ const targetLabels: Record<string, LocalizedText> = {
     en: "Published source files",
     ru: "Исходные файлы публикации",
   },
-  publication_reconcile_v1: { en: "Publication", ru: "Публикация" },
   retry_publication_sources_v1: {
     en: "Published source files",
     ru: "Исходные файлы публикации",
@@ -340,26 +366,20 @@ export function presentOperationRow(
   const copy = operationsScreenCopy[locale];
   const retrySchedule = operationRetrySchedule(row, locale);
   const displayState = operationPresentationState(row);
-  const dependency = row.reconciliationDependency;
-  const dependencyState = dependency
-    ? operationPresentationState(dependency)
-    : undefined;
-  const dependencyRetry = dependency
-    ? operationRetrySchedule(dependency, locale)
-    : undefined;
-  const state = dependency
-    ? dependency.kind === "blocking_publication"
-      ? copy.blocked
-      : copy.superseded
-    : operationDisplayLabel(displayState, locale);
-  const stage = operationDisplayDetail(row, displayState, locale);
+  const state = operationDisplayLabel(displayState, locale);
+  const stage =
+    displayState === "waiting_retry" ||
+    (displayState === "unconfirmed" && row.deliveryReason)
+      ? deliveryReasonLabel(row.deliveryReason, locale)
+      : operationDisplayDetail(row, displayState, locale);
   const failed = row.state === "failed";
   const failureText =
     row.kind === "prepare_publication_cover"
       ? locale === "ru"
         ? "Откройте релиз и проверьте обложку. При необходимости обновите её и запустите публикацию вручную."
         : "Open the release and check its cover. If needed, update it and publish manually."
-      : [row.safeError, row.providerFailure].filter(Boolean).join(" ");
+      : [row.safeError, row.providerFailure].filter(Boolean).join(" ") ||
+        deliveryReasonLabel(row.deliveryReason, locale);
   return {
     id: row.id,
     target: operationTargetLabel(row, locale),
@@ -367,41 +387,19 @@ export function presentOperationRow(
     targetDetail: row.targetDetail,
     operation: operationKindLabel(row.kind, locale),
     state,
-    stateTone: dependency
-      ? "neutral"
-      : failed
-        ? "error"
-        : displayState === "running" || displayState === "queued"
-          ? "info"
-          : "neutral",
-    stage:
-      dependency || (row.kind === "install" && state === stage)
-        ? undefined
-        : stage,
+    stateTone: failed
+      ? "error"
+      : displayState === "running" || displayState === "queued"
+        ? "info"
+        : "neutral",
+    stage: row.kind === "install" && state === stage ? undefined : stage,
     retrySchedule,
-    relatedOperation:
-      dependency && dependencyState
-        ? {
-            label:
-              dependency.kind === "blocking_publication"
-                ? copy.blockingPublication
-                : copy.newerReconciliation,
-            state: operationDisplayLabel(dependencyState, locale),
-            detail:
-              dependencyRetry ??
-              operationDisplayDetail(dependency, dependencyState, locale),
-            safeError:
-              dependency.state === "failed" ? dependency.safeError : undefined,
-            reference: `${copy.relatedOperationId}: ${dependency.operationId}`,
-            trackLabel: copy.reviewTrackPublication,
-          }
-        : undefined,
     progress:
       displayState === "running"
         ? measuredProgressLabel(row, locale)
         : undefined,
     created: formatOperationTimestamp(row.createdAt, locale),
-    error: failed && !dependency ? failureText || undefined : undefined,
+    error: failed ? failureText : undefined,
     actions: failed
       ? row.actions?.map((action) => {
           if (action.kind === "reviewRemoval") {

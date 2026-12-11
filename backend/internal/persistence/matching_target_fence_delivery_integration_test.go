@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -17,6 +18,96 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
+
+func TestMatchingDeliveryClaimAndFailureDoNotLockOtherSourcesPostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := newAutomaticMatchingTargetFenceFixture(t)
+	root := createInventoryRoot(t, f.ctx, persistence.NewSourceInventoryRepository(f.db), "/srv/unrelated-matching-root")
+	if _, err := f.db.ExecContext(f.ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, f.jobID); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := f.db.BeginTx(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	// This is the compatibility fence of a scoped source writer, not the
+	// exclusive fence still used by legacy association writers.
+	if _, err := holder.ExecContext(f.ctx, `SELECT pg_advisory_xact_lock_shared(?,?)`, int32(0x4d545256), int32(4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.ExecContext(f.ctx, `SELECT id FROM source_root WHERE id=? FOR UPDATE`, root.ID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+	defer cancel()
+	claim, outcome, err := f.repository.ClaimMatchingDelivery(ctx, f.runID, 1, f.jobID, 1)
+	if err != nil || outcome != persistence.MatchingDeliveryClaimed {
+		t.Fatalf("claim blocked by unrelated source: outcome=%v err=%v", outcome, err)
+	}
+	if changed, err := f.repository.FailMatchingDelivery(ctx, f.runID, 1, f.jobID, claim, "test failure"); err != nil || !changed {
+		t.Fatalf("failure settlement blocked by unrelated source: changed=%v err=%v", changed, err)
+	}
+}
+
+func TestMatchingDeliveryClaimLocksSelectedEvidenceBeforeGroupingPostgreSQL(t *testing.T) {
+	t.Parallel()
+	f := newAutomaticMatchingTargetFenceFixture(t)
+	if _, err := f.db.ExecContext(f.ctx, `UPDATE river_job SET state='running',attempt=1 WHERE id=?`, f.jobID); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := f.db.BeginTx(f.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	var pid int
+	if err := holder.NewRaw(`SELECT pg_backend_pid()`).Scan(f.ctx, &pid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.ExecContext(f.ctx, `UPDATE media_metadata_result SET observed_tags='{"ALBUM":["Changed"]}'
+		WHERE id=(SELECT step.success_metadata_result_id
+			FROM matching_run_target target JOIN incoming_group_member_location location ON location.group_id=target.group_id
+			JOIN source_analysis_step step ON step.work_id=location.work_id AND step.step='metadata'
+			WHERE target.run_id=? ORDER BY location.location_id LIMIT 1)`, f.runID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 5*time.Second)
+	defer cancel()
+	type result struct {
+		outcome persistence.MatchingDeliveryClaimOutcome
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, outcome, err := f.repository.ClaimMatchingDelivery(ctx, f.runID, 1, f.jobID, 1)
+		done <- result{outcome, err}
+	}()
+	assertPostgresLockWait(t, ctx, f.db, pid)
+	if _, err := holder.ExecContext(ctx, `SELECT revision FROM incoming_grouping_state WHERE singleton FOR UPDATE NOWAIT`); err != nil {
+		t.Fatalf("claim locked grouping state before locking selected evidence: %v", err)
+	}
+	if _, err := holder.ExecContext(ctx, `SELECT groups.id FROM incoming_group groups JOIN matching_run_target target ON target.group_id=groups.id
+		WHERE target.run_id=? FOR UPDATE OF groups NOWAIT`, f.runID); err != nil {
+		t.Fatalf("claim locked target group before locking selected evidence: %v", err)
+	}
+	if _, err := holder.ExecContext(ctx, `SELECT generation.group_id FROM incoming_matching_generation generation
+		JOIN matching_run_target target ON target.group_id=generation.group_id
+		WHERE target.run_id=? FOR UPDATE OF generation NOWAIT`, f.runID); err != nil {
+		t.Fatalf("claim locked target generation before locking selected evidence: %v", err)
+	}
+	if err := holder.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil || got.outcome != persistence.MatchingDeliveryObsolete {
+			t.Fatalf("claim accepted evidence changed by lock holder: outcome=%v err=%v", got.outcome, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
 
 func TestMatchingTargetFenceDeliveryRejectsChangedCapturedSourcePostgreSQL(t *testing.T) {
 	t.Parallel()

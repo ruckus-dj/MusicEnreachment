@@ -8,20 +8,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// resolveInitialPublicationLyrics classifies frozen local authority before
-// consulting automatic sources. The supplied source tags and lookup metadata
-// must come from the held selected source; this function never applies a local
-// manual value to the output.
-func resolveInitialPublicationLyrics(
-	ctx context.Context,
-	resolver *PublicationLyricsResolver,
-	authority persistence.PublicationInitialLyricsInput,
-	preparedSourceTags map[string][]string,
-	lookupMetadata lrclib.Metadata,
-) (persistence.PublicationInitialLyricsAcquisitionRecord, error) {
-	return resolveInitialPublicationLyricsWithSetting(ctx, resolver, authority, preparedSourceTags, lookupMetadata, nil)
-}
-
+// resolveInitialPublicationLyricsWithSetting classifies current local authority
+// before consulting automatic sources. It never applies a local manual value.
 func resolveInitialPublicationLyricsWithSetting(
 	ctx context.Context,
 	resolver *PublicationLyricsResolver,

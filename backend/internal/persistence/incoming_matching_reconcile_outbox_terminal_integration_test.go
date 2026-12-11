@@ -66,4 +66,40 @@ func TestMatchingReconciliationTerminalRecoveryIsExactPostgreSQL(t *testing.T) {
 	if err != nil || again.RegisteredJobID == nil || *again.RegisteredJobID != *recovered.RegisteredJobID {
 		t.Fatalf("duplicate terminal notification changed delivery: %+v, %v", again, err)
 	}
+
+	// No listener consumes these events. A bounded catch-up covers both
+	// pending registration and a terminal owner pruned before recovery.
+	if _, err := db.NewRaw(`DELETE FROM river_job WHERE id=?`, *b.RegisteredJobID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewRaw(`INSERT INTO incoming_matching_reconcile_event (id,source_operation_id,source_attempt,reason)
+		SELECT gen_random_uuid(),gen_random_uuid(),1,'analysis_success' FROM generate_series(1,128)`).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RecoverMatchingReconciliationBatch(ctx, client, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertPending := func(want int) {
+		t.Helper()
+		var count int
+		if err := db.NewRaw(`SELECT count(*) FROM incoming_matching_reconcile_event WHERE state='pending'`).Scan(ctx, &count); err != nil {
+			t.Fatal(err)
+		}
+		if count != want {
+			t.Fatalf("pending reconciliation obligations = %d, want %d", count, want)
+		}
+	}
+	assertPending(2)
+	if err := repository.RecoverMatchingReconciliationBatch(ctx, client, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertPending(0)
+	missing, err := repository.GetIncomingMatchingReconciliationEvent(ctx, second)
+	if err != nil || missing.RegisteredJobID == nil || *missing.RegisteredJobID == *b.RegisteredJobID || missing.DeliveryEpoch != b.DeliveryEpoch+1 {
+		t.Fatalf("pruned delivery not replaced exactly once: %+v, %v", missing, err)
+	}
+	live, err := repository.GetIncomingMatchingReconciliationEvent(ctx, first)
+	if err != nil || live.RegisteredJobID == nil || *live.RegisteredJobID != *recovered.RegisteredJobID {
+		t.Fatalf("catch-up replaced live delivery: %+v, %v", live, err)
+	}
 }

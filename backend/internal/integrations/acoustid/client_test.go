@@ -190,12 +190,14 @@ func TestLookupErrorsAreSafeAndRejectMalformedResponses(t *testing.T) {
 		status      int
 		body        string
 		oversized   bool
+		wantCode    string
 	}{
-		{name: "malformed", contentType: "application/json", status: http.StatusOK, body: `{"status":"ok",`},
-		{name: "wrong content type", contentType: "text/plain", status: http.StatusOK, body: applicationKey},
-		{name: "bad score", contentType: "application/json", status: http.StatusOK, body: `{"status":"ok","results":[{"score":1.1}]}`},
-		{name: "remote error", contentType: "application/json", status: http.StatusBadGateway, body: applicationKey},
-		{name: "oversized", contentType: "application/json", status: http.StatusOK, oversized: true},
+		{name: "malformed", contentType: "application/json", status: http.StatusOK, body: `{"status":"ok",`, wantCode: "invalid_response"},
+		{name: "wrong content type", contentType: "text/plain", status: http.StatusOK, body: applicationKey, wantCode: "invalid_response"},
+		{name: "bad score", contentType: "application/json", status: http.StatusOK, body: `{"status":"ok","results":[{"score":1.1}]}`, wantCode: "invalid_response"},
+		{name: "remote error", contentType: "application/json", status: http.StatusBadGateway, body: applicationKey, wantCode: "http_status"},
+		{name: "oversized", contentType: "application/json", status: http.StatusOK, oversized: true, wantCode: "invalid_response"},
+		{name: "empty", contentType: "application/json", status: http.StatusOK, wantCode: "empty_response"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -212,6 +214,11 @@ func TestLookupErrorsAreSafeAndRejectMalformedResponses(t *testing.T) {
 			if err == nil || strings.Contains(err.Error(), applicationKey) || test.body != "" && strings.Contains(err.Error(), test.body) {
 				t.Errorf("unsafe/unexpected error = %v", err)
 			}
+			code, status, safe := FailureDiagnostic(err)
+			if code != test.wantCode || (code == "http_status" && status != test.status) ||
+				strings.Contains(safe, applicationKey) || strings.Contains(safe, server.URL) {
+				t.Errorf("unexpected diagnostic = %q, %d, %q", code, status, safe)
+			}
 		})
 	}
 }
@@ -224,12 +231,12 @@ func TestLookupHonorsCancellationAndLimiterFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err := NewClientWithEndpoint(server.Client(), nil, server.URL).Lookup(ctx, applicationKey, fingerprint, 1)
-	if !errors.Is(err, ErrRequest) {
+	if !errors.Is(err, context.Canceled) {
 		t.Errorf("cancellation error = %v", err)
 	}
 	failedWaiter := &testWaiter{err: context.Canceled}
 	_, err = NewClientWithEndpoint(server.Client(), failedWaiter, server.URL).Lookup(context.Background(), applicationKey, fingerprint, 1)
-	if !errors.Is(err, ErrRequest) || failedWaiter.calls != 1 {
+	if !errors.Is(err, context.Canceled) || failedWaiter.calls != 1 {
 		t.Errorf("limiter error/calls = %v/%d", err, failedWaiter.calls)
 	}
 }
@@ -256,8 +263,8 @@ func TestLookupBoundsBlockingWaiter(t *testing.T) {
 			}
 			start := time.Now()
 			_, err := client.Lookup(ctx, applicationKey, fingerprint, 1)
-			if !errors.Is(err, ErrRequest) {
-				t.Fatalf("blocking waiter error = %v, want ErrRequest", err)
+			if code, _, _ := FailureDiagnostic(err); code != "admission_deadline" {
+				t.Fatalf("blocking waiter error = %v, code=%q; want admission_deadline", err, code)
 			}
 			if calls != 0 {
 				t.Errorf("HTTP calls = %d, want 0", calls)

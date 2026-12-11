@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -34,6 +35,7 @@ type MoveWorker struct {
 	platform   tools.Platform
 	lifecycle  *tools.Lifecycle
 	pending    movePendingDispatcher
+	inputs     toolsExecutionInputsReader
 }
 
 type movePendingDispatcher interface {
@@ -56,6 +58,10 @@ func (worker *MoveWorker) SetPendingDispatcher(dispatcher movePendingDispatcher)
 	worker.pending = dispatcher
 }
 
+func (worker *MoveWorker) SetExecutionInputsReader(reader toolsExecutionInputsReader) {
+	worker.inputs = reader
+}
+
 func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Operation) error {
 	if operation.State == "succeeded" {
 		var completed service.MoveSnapshot
@@ -75,19 +81,20 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 	}
 	var snapshot service.MoveSnapshot
 	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil {
-		return worker.fail(ctx, operation, err)
+		return worker.failBeforeRecovery(ctx, operation, err)
 	}
 	if err := validateMoveSnapshot(snapshot, worker.platform.GOOS); err != nil {
 		switch operationStageAfterRetries(operation.Stage) {
 		case "switched", "rollback_pending", "rolled_back":
 			return err
 		}
-		return worker.fail(ctx, operation, err)
+		return worker.failBeforeRecovery(ctx, operation, err)
 	}
-	currentRoot, exists, err := worker.settings.GetToolsDirectory(ctx)
+	inputs, err := worker.readCurrentInputs(ctx)
 	if err != nil {
 		return err
 	}
+	currentRoot, exists := inputs.ToolsRoot, inputs.ToolsRoot != ""
 	if exists && currentRoot == snapshot.OldRoot && operation.State == "running" && operation.Stage == "rolled_back" {
 		if err := cleanupOldSourceRestoreStaging(snapshot, operation.ID); err != nil {
 			return err
@@ -143,19 +150,12 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		return tools.CleanupOperationStaging(snapshot.NewRoot, operation.ID)
 	}
 	if !exists || currentRoot != snapshot.OldRoot {
-		return worker.fail(ctx, operation, fmt.Errorf("current tools root does not match move snapshot"))
+		return worker.failBeforeRecovery(ctx, operation, fmt.Errorf("current tools root does not match move snapshot"))
 	}
-	outputRoot, hasOutput, err := worker.settings.GetOutputDirectory(ctx)
-	if err != nil {
-		return err
+	if inputs.OutputRoot != "" && settings.PathsOverlap(inputs.OutputRoot, snapshot.NewRoot) {
+		return worker.failBeforeRecovery(ctx, operation, fmt.Errorf("new tools root overlaps output root"))
 	}
-	if hasOutput && settings.PathsOverlap(outputRoot, snapshot.NewRoot) {
-		return worker.fail(ctx, operation, fmt.Errorf("new tools root overlaps output root"))
-	}
-	installations, err := worker.repository.ListInstallations(ctx, "", worker.platform.GOOS, worker.platform.GOARCH)
-	if err != nil {
-		return err
-	}
+	installations := inputs.Installations
 	expectedTargets := make(map[string]persistence.ToolInstallation)
 	readyByID := make(map[uuid.UUID]persistence.ToolInstallation, len(installations))
 	for _, installation := range installations {
@@ -169,23 +169,23 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		}
 	}
 	if len(expectedTargets) != len(snapshot.Files) {
-		return worker.fail(ctx, operation, fmt.Errorf("move snapshot does not match managed installations"))
+		return worker.failBeforeRecovery(ctx, operation, fmt.Errorf("move snapshot does not match managed installations"))
 	}
 	targets := make(map[string]struct{}, len(snapshot.Files))
 	for _, file := range snapshot.Files {
 		installation, ok := expectedTargets[filepath.Clean(file.TargetPath)]
 		if !ok || installation.ID != file.InstallationID || filepath.Clean(installation.RelativePath) != filepath.Clean(file.RelativePath) ||
 			installation.PackageKind != string(file.PackageKind) || installation.ReleaseIdentity != file.ReleaseIdentity {
-			return worker.fail(ctx, operation, fmt.Errorf("move snapshot does not match managed installation identity"))
+			return worker.failBeforeRecovery(ctx, operation, fmt.Errorf("move snapshot does not match managed installation identity"))
 		}
 		targets[filepath.Clean(file.TargetPath)] = struct{}{}
 	}
 	if len(targets) != len(expectedTargets) {
-		return worker.fail(ctx, operation, fmt.Errorf("move snapshot contains duplicate target paths"))
+		return worker.failBeforeRecovery(ctx, operation, fmt.Errorf("move snapshot contains duplicate target paths"))
 	}
 	for _, conflict := range snapshot.ConfirmedConflicts {
 		if _, ok := targets[filepath.Clean(conflict)]; !ok {
-			return worker.fail(ctx, operation, fmt.Errorf("move snapshot contains an unowned conflict path"))
+			return worker.failBeforeRecovery(ctx, operation, fmt.Errorf("move snapshot contains an unowned conflict path"))
 		}
 	}
 	// Forward execution requires the canonical version frozen for every file.
@@ -330,6 +330,29 @@ func (worker *MoveWorker) Work(ctx context.Context, operation *persistence.Opera
 		return err
 	}
 	return tools.CleanupOperationStaging(snapshot.NewRoot, operation.ID)
+}
+
+func (worker *MoveWorker) readCurrentInputs(ctx context.Context) (persistence.ToolsExecutionInputs, error) {
+	if worker.inputs != nil {
+		return worker.inputs.ReadToolsExecutionInputs(ctx, nil, worker.platform.GOOS, worker.platform.GOARCH)
+	}
+	root, _, err := worker.settings.GetToolsDirectory(ctx)
+	if err != nil {
+		return persistence.ToolsExecutionInputs{}, err
+	}
+	output, _, err := worker.settings.GetOutputDirectory(ctx)
+	if err != nil {
+		return persistence.ToolsExecutionInputs{}, err
+	}
+	installations, err := worker.repository.ListInstallations(ctx, "", worker.platform.GOOS, worker.platform.GOARCH)
+	return persistence.ToolsExecutionInputs{ToolsRoot: root, OutputRoot: output, Installations: installations}, err
+}
+
+func (worker *MoveWorker) failBeforeRecovery(ctx context.Context, operation *persistence.Operation, cause error) error {
+	if moveNeedsRollbackOnRetry(operation.Stage) {
+		return cause
+	}
+	return worker.fail(ctx, operation, cause)
 }
 
 func validateMoveSnapshot(snapshot service.MoveSnapshot, goos string) error {
@@ -975,7 +998,7 @@ func (worker *MoveWorker) fail(ctx context.Context, operation *persistence.Opera
 	if ctx.Err() != nil {
 		return cause
 	}
-	if err := worker.operations.Fail(ctx, operation.ID, "move", "The tools directory move failed. The current tools directory is unchanged."); err != nil {
+	if err := worker.operations.FailForDelivery(ctx, operation, "move", "The tools directory move failed. The current tools directory is unchanged."); err != nil {
 		return fmt.Errorf("%v; mark move failed: %w", cause, err)
 	}
 	worker.dispatchPending(ctx, operation.ID)
@@ -986,7 +1009,10 @@ func (worker *MoveWorker) dispatchPending(ctx context.Context, operationID uuid.
 	if worker.pending == nil {
 		return
 	}
+	started := time.Now()
 	if err := worker.pending.DispatchPending(context.WithoutCancel(ctx)); err != nil {
-		slog.WarnContext(ctx, "pending source analysis dispatch failed after tools root move", "operation", operationID, "cause", err)
+		slog.WarnContext(ctx, "pending source analysis dispatch failed after tools root move",
+			"operation_id", operationID, "stage", "dispatch_pending", "reason", maintenanceReason(err),
+			"duration_ms", time.Since(started).Milliseconds())
 	}
 }

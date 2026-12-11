@@ -522,53 +522,6 @@ END $$;
 
 
 --
--- Name: check_publication_reconciliation_owner(uuid); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.check_publication_reconciliation_owner(p_operation_id uuid) RETURNS void
-    LANGUAGE plpgsql
-    AS $$
-DECLARE op public.operation%ROWTYPE;
-BEGIN
-    SELECT * INTO op FROM public.operation WHERE id=p_operation_id;
-    IF NOT FOUND THEN RETURN; END IF;
-    IF op.kind <> 'publication_reconcile_v1' THEN
-        IF EXISTS (SELECT 1 FROM public.publication_reconciliation_event WHERE operation_id=op.id) THEN
-            RAISE EXCEPTION 'publication reconciliation event requires its matching operation kind' USING ERRCODE='23514';
-        END IF;
-        RETURN;
-    END IF;
-    IF op.state IN ('queued','running') OR EXISTS (SELECT 1 FROM public.publication_reconciliation_event WHERE operation_id=op.id) THEN
-        IF NOT EXISTS (SELECT 1 FROM public.publication_reconciliation_event e
-            JOIN public.publication_reconciliation_request r USING (output_epoch,position_id)
-            WHERE e.operation_id=op.id AND e.position_id=(op.input_snapshot->>'position_id')::uuid
-              AND e.output_epoch=(op.input_snapshot->>'output_epoch')::uuid AND e.observed_generation<=r.requested_generation
-              AND (op.state NOT IN ('queued','running') OR e.state IN ('pending','dispatched'))) THEN
-            RAISE EXCEPTION 'publication reconciliation operation requires a matching event' USING ERRCODE='23514';
-        END IF;
-    END IF;
-END $$;
-
-
---
--- Name: check_publication_reconciliation_owner_trigger(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.check_publication_reconciliation_owner_trigger() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-BEGIN
-    IF TG_TABLE_NAME='operation' THEN
-        PERFORM public.check_publication_reconciliation_owner(COALESCE(NEW.id,OLD.id));
-    ELSE
-        IF TG_OP <> 'INSERT' THEN PERFORM public.check_publication_reconciliation_owner(OLD.operation_id); END IF;
-        IF TG_OP <> 'DELETE' THEN PERFORM public.check_publication_reconciliation_owner(NEW.operation_id); END IF;
-    END IF;
-    RETURN NULL;
-END $$;
-
-
---
 -- Name: check_release_artist_old_parent(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1243,55 +1196,6 @@ BEGIN
     RETURN NEW;
 END;
 $$;
-
-
---
--- Name: guard_publication_reconciliation_event_update(); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.guard_publication_reconciliation_event_update() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-DECLARE
-    retry_allowed boolean := false;
-BEGIN
-    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.operation_id IS DISTINCT FROM OLD.operation_id
-       OR NEW.output_epoch IS DISTINCT FROM OLD.output_epoch OR NEW.position_id IS DISTINCT FROM OLD.position_id THEN
-        RAISE EXCEPTION 'publication reconciliation event identity is immutable' USING ERRCODE='23514';
-    END IF;
-    IF OLD.state = 'completed' AND NEW.state = 'dispatched'
-       AND NEW.registered_job_id IS NOT DISTINCT FROM OLD.registered_job_id
-       AND NEW.delivery_epoch = OLD.delivery_epoch + 1
-       AND NEW.highest_delivery_attempt = 0 AND NOT NEW.delivery_claimed
-       AND NEW.claim_token IS NULL AND NEW.completed_at IS NULL THEN
-        SELECT EXISTS (
-            SELECT 1 FROM public.operation o
-            JOIN public.publication_reconciliation_request r
-              ON r.output_epoch=OLD.output_epoch AND r.position_id=OLD.position_id
-            JOIN public.publication_namespace_state n ON n.singleton AND n.output_epoch=r.output_epoch
-            JOIN public.river_job j ON j.id=OLD.registered_job_id
-            WHERE o.id=OLD.operation_id AND o.kind='publication_reconcile_v1'
-              AND o.state='failed' AND o.stage='failed'
-              AND o.safe_error='publication reconciliation delivery failed; manual intervention required'
-              AND o.river_job_id=j.id AND j.state='available' AND j.kind='publication_reconcile_v1'
-              AND j.args->>'operation_id'=OLD.operation_id::text
-              AND r.requested_generation=OLD.observed_generation
-              AND NOT EXISTS (SELECT 1 FROM public.operation_tool_read_hold h WHERE h.operation_id=o.id)
-              AND NOT EXISTS (SELECT 1 FROM public.publication_reconciliation_event e
-                  WHERE e.output_epoch=OLD.output_epoch AND e.position_id=OLD.position_id
-                    AND e.id<>OLD.id AND e.state IN ('pending','dispatched'))
-        ) INTO retry_allowed;
-    END IF;
-    IF (OLD.state <> 'pending' AND NEW.observed_generation IS DISTINCT FROM OLD.observed_generation)
-       OR NEW.observed_generation < OLD.observed_generation
-       OR NEW.delivery_epoch < OLD.delivery_epoch
-       OR (NEW.delivery_epoch=OLD.delivery_epoch AND NEW.highest_delivery_attempt < OLD.highest_delivery_attempt)
-       OR (OLD.state <> 'pending' AND NEW.registered_job_id IS DISTINCT FROM OLD.registered_job_id AND NEW.delivery_epoch<=OLD.delivery_epoch)
-       OR (OLD.state IN ('completed','cancelled') AND NEW.state IS DISTINCT FROM OLD.state AND NOT retry_allowed) THEN
-        RAISE EXCEPTION 'publication reconciliation event frontier cannot move backwards' USING ERRCODE='23514';
-    END IF;
-    RETURN NEW;
-END $$;
 
 
 --
@@ -2159,6 +2063,29 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+
+
+--
+-- Name: notify_pending_publication_update_after_attempt_delete(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.notify_pending_publication_update_after_attempt_delete() RETURNS trigger
+    LANGUAGE plpgsql SET search_path = pg_catalog, public
+AS $notify$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM public.publication_reconciliation_request request
+        JOIN public.publication_namespace_state ns ON ns.singleton AND ns.output_epoch=request.output_epoch
+        JOIN public.publication_reconciliation_dirty_scope scope
+          ON scope.output_epoch=request.output_epoch AND scope.position_id=request.position_id
+        WHERE request.output_epoch=OLD.epoch AND request.position_id=OLD.position_id
+          AND request.requested_generation>request.reconciled_generation
+    ) THEN
+        PERFORM pg_notify('publication_reconciliation_wake', OLD.epoch::text || ':' || OLD.position_id::text);
+    END IF;
+    RETURN OLD;
+END;
+$notify$;
 
 
 --
@@ -3819,6 +3746,27 @@ END),
 
 
 --
+-- Name: automatic_publication_outcome; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.automatic_publication_outcome (
+    -- Manual confirmations own a grant UUID even without a matching operation.
+    apply_operation_id uuid NOT NULL,
+    output_epoch uuid NOT NULL,
+    release_id uuid NOT NULL,
+    position_id uuid NOT NULL,
+    state text NOT NULL CHECK (state IN ('admitted', 'superseded', 'blocked')),
+    reason text NOT NULL DEFAULT '',
+    warning text NOT NULL DEFAULT '',
+    publication_operation_id uuid,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (apply_operation_id, position_id),
+    CHECK ((state = 'admitted') = (publication_operation_id IS NOT NULL)),
+    CHECK ((state = 'blocked') = (reason <> ''))
+);
+
+
+--
 -- Name: cover_art_archive_image; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4261,6 +4209,18 @@ CREATE TABLE public.library_artist_photo (
 
 
 --
+-- Name: library_artwork_delivery; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.library_artwork_delivery (
+    river_job_id bigint PRIMARY KEY,
+    job_kind text NOT NULL CHECK (job_kind IN ('library_artist_photo_v1', 'library_edition_artwork_v1')),
+    job_args jsonb NOT NULL,
+    priority integer NOT NULL CHECK (priority BETWEEN 1 AND 4)
+);
+
+
+--
 -- Name: library_recording_search_result; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4671,6 +4631,27 @@ CREATE TABLE public.matching_local_recheck (
 
 
 --
+-- Name: matching_local_recheck_handoff; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.matching_local_recheck_handoff (
+    recheck_id uuid PRIMARY KEY,
+    id uuid NOT NULL UNIQUE,
+    due_at timestamptz NOT NULL,
+    provider_source_id uuid NOT NULL,
+    provider_id uuid NOT NULL,
+    endpoint text NOT NULL,
+    configuration_identity text NOT NULL,
+    threshold text NOT NULL,
+    local_digest text NOT NULL,
+    failure text NOT NULL CHECK (failure IN ('', 'outage', 'incomplete')),
+    retrieval jsonb,
+    CHECK ((failure = '') = (retrieval IS NOT NULL)),
+    CHECK (retrieval IS NULL OR (jsonb_typeof(retrieval) = 'object' AND octet_length(retrieval::text) <= 2097152))
+);
+
+
+--
 -- Name: matching_local_recheck_publication; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5010,16 +4991,15 @@ CREATE TABLE public.operation (
     CONSTRAINT operation_check CHECK (((bytes_total IS NULL) OR (bytes_total >= bytes_completed))),
     CONSTRAINT operation_failed_has_error CHECK (((state <> 'failed'::text) OR (safe_error IS NOT NULL))),
     CONSTRAINT operation_finished_at_matches_state CHECK ((((state = ANY (ARRAY['queued'::text, 'running'::text])) AND (finished_at IS NULL)) OR ((state = ANY (ARRAY['failed'::text, 'succeeded'::text])) AND (finished_at IS NOT NULL)))),
-    CONSTRAINT operation_kind_check CHECK ((kind = ANY (ARRAY['install'::text, 'activate'::text, 'delete'::text, 'delete_library_v1'::text, 'move_tools_root'::text, 'scan_source'::text, 'analyze_source'::text, 'cleanup_source_analysis_artifacts'::text, 'provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text, 'matching_evaluation_v1'::text, 'matching_apply_v1'::text, 'publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'publication_reconcile_v1'::text, 'retry_publication_sources_v1'::text, 'obsolete_publication_output_cleanup_v1'::text, 'refresh_genre_catalog_v1'::text, 'prepare_publication_lyrics_v1'::text]))),
+    CONSTRAINT operation_kind_check CHECK ((kind = ANY (ARRAY['install'::text, 'activate'::text, 'delete'::text, 'delete_library_v1'::text, 'move_tools_root'::text, 'scan_source'::text, 'analyze_source'::text, 'cleanup_source_analysis_artifacts'::text, 'provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text, 'matching_evaluation_v1'::text, 'matching_apply_v1'::text, 'publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text, 'obsolete_publication_output_cleanup_v1'::text, 'refresh_genre_catalog_v1'::text, 'prepare_publication_lyrics_v1'::text]))),
     CONSTRAINT operation_library_deletion_residual_subset CHECK (((kind <> 'delete_library_v1'::text) OR (public.valid_library_deletion_residual(input_snapshot, state) IS TRUE))),
     CONSTRAINT operation_library_deletion_shape CHECK (((kind <> 'delete_library_v1'::text) OR (((target_installation_id IS NULL) AND (target_source_root_id IS NULL) AND (target_source_location_id IS NULL) AND (source_analysis_mode IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (provider_source_id IS NULL) AND (provider_configuration_identity IS NULL) AND (provider_cache_key IS NULL) AND (provider_explicit_refresh IS FALSE) AND (jsonb_typeof(input_snapshot) = 'object'::text) AND (input_snapshot ?& ARRAY['schema_version'::text, 'scope'::text, 'scope_digest'::text, 'confirmation_digest'::text, 'ownership_witnesses'::text, 'residual_publication_ids'::text, 'dependencies'::text]) AND ((input_snapshot - ARRAY['schema_version'::text, 'scope'::text, 'scope_digest'::text, 'confirmation_digest'::text, 'ownership_witnesses'::text, 'residual_publication_ids'::text, 'dependencies'::text]) = '{}'::jsonb) AND ((input_snapshot ->> 'schema_version'::text) = '2'::text) AND (jsonb_typeof((input_snapshot -> 'scope'::text)) = 'object'::text) AND (jsonb_typeof((input_snapshot -> 'dependencies'::text)) = 'object'::text) AND (jsonb_typeof((input_snapshot -> 'ownership_witnesses'::text)) = 'array'::text) AND (jsonb_typeof((input_snapshot -> 'residual_publication_ids'::text)) = 'array'::text) AND (length((input_snapshot ->> 'scope_digest'::text)) = 64) AND ((input_snapshot ->> 'scope_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND (length((input_snapshot ->> 'confirmation_digest'::text)) = 64) AND ((input_snapshot ->> 'confirmation_digest'::text) ~ '^[0-9a-f]{64}$'::text)) IS TRUE))),
     CONSTRAINT operation_library_deletion_target_shape CHECK (((kind <> 'delete_library_v1'::text) OR (((jsonb_typeof((input_snapshot -> 'scope'::text)) = 'object'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'publication_ids'::text)) = 'array'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'manual_receipt_request_ids'::text)) = 'array'::text) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'publication_ids'::text)) IS TRUE) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'manual_receipt_request_ids'::text)) IS TRUE) AND (length(((input_snapshot -> 'scope'::text) ->> 'dependency_digest'::text)) = 64) AND (((input_snapshot -> 'scope'::text) ->> 'dependency_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND (((((input_snapshot -> 'scope'::text) ->> 'kind'::text) = ANY (ARRAY['publication'::text, 'release'::text])) AND ((input_snapshot -> 'scope'::text) ?& ARRAY['release_id'::text, 'kind'::text, 'publication_ids'::text, 'manual_receipt_request_ids'::text, 'dependency_digest'::text]) AND (((input_snapshot -> 'scope'::text) - ARRAY['release_id'::text, 'kind'::text, 'publication_ids'::text, 'manual_receipt_request_ids'::text, 'dependency_digest'::text]) = '{}'::jsonb) AND (((input_snapshot -> 'scope'::text) ->> 'release_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND ((((input_snapshot -> 'scope'::text) ->> 'kind'::text) = 'release'::text) OR ((jsonb_array_length(((input_snapshot -> 'scope'::text) -> 'publication_ids'::text)) = 1) AND (jsonb_array_length(((input_snapshot -> 'scope'::text) -> 'manual_receipt_request_ids'::text)) = 0)))) OR ((((input_snapshot -> 'scope'::text) ->> 'kind'::text) = 'artist'::text) AND ((input_snapshot -> 'scope'::text) ?& ARRAY['artist_id'::text, 'artist_release_ids'::text, 'artist_reference_release_ids'::text, 'warning_release_ids'::text, 'kind'::text, 'publication_ids'::text, 'manual_receipt_request_ids'::text, 'dependency_digest'::text]) AND (((input_snapshot -> 'scope'::text) - ARRAY['artist_id'::text, 'artist_release_ids'::text, 'artist_reference_release_ids'::text, 'warning_release_ids'::text, 'kind'::text, 'publication_ids'::text, 'manual_receipt_request_ids'::text, 'dependency_digest'::text]) = '{}'::jsonb) AND (((input_snapshot -> 'scope'::text) ->> 'artist_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'artist_release_ids'::text)) = 'array'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'artist_reference_release_ids'::text)) = 'array'::text) AND (jsonb_typeof(((input_snapshot -> 'scope'::text) -> 'warning_release_ids'::text)) = 'array'::text) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'artist_release_ids'::text)) IS TRUE) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'artist_reference_release_ids'::text)) IS TRUE) AND (public.valid_library_deletion_uuid_array(((input_snapshot -> 'scope'::text) -> 'warning_release_ids'::text)) IS TRUE)))) IS TRUE))),
-    CONSTRAINT operation_mutation_has_target_installation CHECK (((kind = ANY (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'publication_reconcile_v1'::text, 'retry_publication_sources_v1'::text, 'obsolete_publication_output_cleanup_v1'::text, 'refresh_genre_catalog_v1'::text, 'delete_library_v1'::text])) OR (kind = ANY (ARRAY['move_tools_root'::text, 'scan_source'::text, 'analyze_source'::text, 'cleanup_source_analysis_artifacts'::text, 'provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text, 'matching_evaluation_v1'::text, 'matching_apply_v1'::text, 'prepare_publication_lyrics_v1'::text])) OR (state <> ALL (ARRAY['queued'::text, 'running'::text])) OR (target_installation_id IS NOT NULL))),
+    CONSTRAINT operation_mutation_has_target_installation CHECK (((kind = ANY (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text, 'obsolete_publication_output_cleanup_v1'::text, 'refresh_genre_catalog_v1'::text, 'delete_library_v1'::text])) OR (kind = ANY (ARRAY['move_tools_root'::text, 'scan_source'::text, 'analyze_source'::text, 'cleanup_source_analysis_artifacts'::text, 'provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text, 'matching_evaluation_v1'::text, 'matching_apply_v1'::text, 'prepare_publication_lyrics_v1'::text])) OR (state <> ALL (ARRAY['queued'::text, 'running'::text])) OR (target_installation_id IS NOT NULL))),
     CONSTRAINT operation_normalized_analysis_shape CHECK ((((kind <> 'analyze_source'::text) OR (state <> ALL (ARRAY['queued'::text, 'running'::text])) OR (source_analysis_mode IS NOT NULL)) AND (((source_analysis_mode IS NULL) OR ((kind = 'analyze_source'::text) AND (((state = ANY (ARRAY['queued'::text, 'running'::text])) AND (target_source_root_id IS NOT NULL) AND (((source_analysis_mode = 'batch'::text) AND (target_source_location_id IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL)) OR ((source_analysis_mode = 'single_step'::text) AND (target_source_location_id IS NOT NULL) AND (target_work_id IS NOT NULL) AND (target_step = ANY (ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text]))))) OR ((state = ANY (ARRAY['succeeded'::text, 'failed'::text])) AND (target_source_root_id IS NULL) AND (target_source_location_id IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL))))) IS TRUE))),
     CONSTRAINT operation_obsolete_output_cleanup_shape_check CHECK ((((kind <> 'obsolete_publication_output_cleanup_v1'::text) OR ((input_snapshot = jsonb_build_object('operation_id', (id)::text)) AND (source_analysis_mode IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (target_installation_id IS NULL) AND (target_source_root_id IS NULL) AND (target_source_location_id IS NULL) AND (provider_source_id IS NULL) AND (provider_configuration_identity IS NULL) AND (provider_cache_key IS NULL) AND (NOT rerun_target) AND (NOT tools_read_required) AND (NOT provider_explicit_refresh))) IS TRUE)),
     CONSTRAINT operation_provider_execution_epoch_check CHECK ((provider_execution_epoch >= 0)),
     CONSTRAINT operation_provider_intent CHECK ((((kind = ANY (ARRAY['provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text])) AND (provider_source_id IS NOT NULL) AND (COALESCE(provider_configuration_identity, ''::text) <> ''::text) AND (COALESCE(provider_cache_key, ''::text) <> ''::text)) OR ((kind <> ALL (ARRAY['provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text])) AND (provider_source_id IS NULL) AND (provider_configuration_identity IS NULL) AND (provider_cache_key IS NULL) AND (provider_explicit_refresh = false)))),
-    CONSTRAINT operation_publication_reconciliation_snapshot_check CHECK (((kind <> 'publication_reconcile_v1'::text) OR (((jsonb_typeof(input_snapshot) = 'object'::text) AND ((input_snapshot - ARRAY['version'::text, 'position_id'::text, 'output_epoch'::text]) = '{}'::jsonb) AND (input_snapshot ?& ARRAY['version'::text, 'position_id'::text, 'output_epoch'::text]) AND (jsonb_typeof((input_snapshot -> 'version'::text)) = 'number'::text) AND ((input_snapshot ->> 'version'::text) = '1'::text) AND (jsonb_typeof((input_snapshot -> 'position_id'::text)) = 'string'::text) AND ((input_snapshot ->> 'position_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND (jsonb_typeof((input_snapshot -> 'output_epoch'::text)) = 'string'::text) AND ((input_snapshot ->> 'output_epoch'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text)) IS TRUE))),
     CONSTRAINT operation_publication_snapshot_check CHECK ((((kind <> ALL (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text])) OR ((jsonb_typeof(input_snapshot) = 'object'::text) AND ((input_snapshot -
 CASE
     WHEN (kind = 'retry_publication_sources_v1'::text) THEN ARRAY['version'::text, 'position_id'::text, 'output_epoch'::text, 'original_operation_id'::text, 'original_claim_uuid'::text]
@@ -5032,9 +5012,9 @@ CASE
 END) AND (jsonb_typeof((input_snapshot -> 'version'::text)) = 'number'::text) AND ((input_snapshot ->> 'version'::text) = '1'::text) AND (jsonb_typeof((input_snapshot -> 'position_id'::text)) = 'string'::text) AND ((input_snapshot ->> 'position_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND (jsonb_typeof((input_snapshot -> 'output_epoch'::text)) = 'string'::text) AND ((input_snapshot ->> 'output_epoch'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND (((kind = 'publish_track_v1'::text) AND (input_snapshot ? 'intent_kind'::text) AND (jsonb_typeof((input_snapshot -> 'intent_kind'::text)) = 'string'::text) AND ((input_snapshot ->> 'intent_kind'::text) = ANY (ARRAY['audio'::text, 'rewrite'::text, 'delete'::text, 'reorganize'::text]))) OR ((kind = 'cleanup_publication_sources_v1'::text) AND (NOT (input_snapshot ? 'intent_kind'::text))) OR ((kind = 'retry_publication_sources_v1'::text) AND (jsonb_typeof((input_snapshot -> 'original_operation_id'::text)) = 'string'::text) AND ((input_snapshot ->> 'original_operation_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) AND (jsonb_typeof((input_snapshot -> 'original_claim_uuid'::text)) = 'string'::text) AND ((input_snapshot ->> 'original_claim_uuid'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text))))) IS TRUE)),
     CONSTRAINT operation_source_analysis_mode_valid CHECK (((source_analysis_mode IS NULL) OR (source_analysis_mode = ANY (ARRAY['batch'::text, 'single_step'::text])))),
     CONSTRAINT operation_source_analysis_selectors_kind CHECK (((source_analysis_mode IS NULL) OR (kind = 'analyze_source'::text))),
-    CONSTRAINT operation_source_analysis_target_shape CHECK ((((kind = ANY (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'publication_reconcile_v1'::text, 'retry_publication_sources_v1'::text])) AND (source_analysis_mode IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (NOT rerun_target) AND (target_installation_id IS NULL) AND (target_source_root_id IS NULL) AND (target_source_location_id IS NULL) AND (provider_source_id IS NULL) AND (provider_configuration_identity IS NULL) AND (provider_cache_key IS NULL) AND (NOT provider_explicit_refresh) AND ((NOT tools_read_required) OR (kind = ANY (ARRAY['publish_track_v1'::text, 'publication_reconcile_v1'::text])))) OR ((kind <> ALL (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'publication_reconcile_v1'::text, 'retry_publication_sources_v1'::text])) AND ((((source_analysis_mode IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (NOT rerun_target) AND ((NOT tools_read_required) OR (kind = 'scan_source'::text))) OR ((source_analysis_mode = 'batch'::text) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (NOT rerun_target)) OR ((source_analysis_mode = 'single_step'::text) AND ((((state = ANY (ARRAY['queued'::text, 'running'::text])) AND (target_work_id IS NOT NULL) AND (target_step = ANY (ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text]))) OR ((state = ANY (ARRAY['succeeded'::text, 'failed'::text])) AND (target_work_id IS NULL) AND (target_step IS NULL))) AND ((NOT rerun_target) OR ((state = ANY (ARRAY['queued'::text, 'running'::text])) AND (target_step = 'fingerprint'::text)) OR ((state = ANY (ARRAY['succeeded'::text, 'failed'::text])) AND (target_work_id IS NULL) AND (target_step IS NULL)))))) IS TRUE)))),
+    CONSTRAINT operation_source_analysis_target_shape CHECK ((((kind = ANY (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text])) AND (source_analysis_mode IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (NOT rerun_target) AND (target_installation_id IS NULL) AND (target_source_root_id IS NULL) AND (target_source_location_id IS NULL) AND (provider_source_id IS NULL) AND (provider_configuration_identity IS NULL) AND (provider_cache_key IS NULL) AND (NOT provider_explicit_refresh) AND ((NOT tools_read_required) OR (kind = 'publish_track_v1'::text))) OR ((kind <> ALL (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text])) AND ((((source_analysis_mode IS NULL) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (NOT rerun_target) AND ((NOT tools_read_required) OR (kind = 'scan_source'::text))) OR ((source_analysis_mode = 'batch'::text) AND (target_work_id IS NULL) AND (target_step IS NULL) AND (NOT rerun_target)) OR ((source_analysis_mode = 'single_step'::text) AND ((((state = ANY (ARRAY['queued'::text, 'running'::text])) AND (target_work_id IS NOT NULL) AND (target_step = ANY (ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text]))) OR ((state = ANY (ARRAY['succeeded'::text, 'failed'::text])) AND (target_work_id IS NULL) AND (target_step IS NULL))) AND ((NOT rerun_target) OR ((state = ANY (ARRAY['queued'::text, 'running'::text])) AND (target_step = 'fingerprint'::text)) OR ((state = ANY (ARRAY['succeeded'::text, 'failed'::text])) AND (target_work_id IS NULL) AND (target_step IS NULL)))))) IS TRUE)))),
     CONSTRAINT operation_state_check CHECK ((state = ANY (ARRAY['queued'::text, 'running'::text, 'failed'::text, 'succeeded'::text]))),
-    CONSTRAINT operation_target_identity CHECK (((kind = ANY (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'publication_reconcile_v1'::text, 'retry_publication_sources_v1'::text, 'obsolete_publication_output_cleanup_v1'::text, 'refresh_genre_catalog_v1'::text, 'delete_library_v1'::text])) OR (kind = ANY (ARRAY['move_tools_root'::text, 'scan_source'::text, 'analyze_source'::text, 'cleanup_source_analysis_artifacts'::text, 'provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text, 'matching_evaluation_v1'::text, 'matching_apply_v1'::text, 'prepare_publication_lyrics_v1'::text])) OR (COALESCE((input_snapshot ->> 'target_identity'::text), ''::text) <> ''::text)))
+    CONSTRAINT operation_target_identity CHECK (((kind = ANY (ARRAY['publish_track_v1'::text, 'cleanup_publication_sources_v1'::text, 'retry_publication_sources_v1'::text, 'obsolete_publication_output_cleanup_v1'::text, 'refresh_genre_catalog_v1'::text, 'delete_library_v1'::text])) OR (kind = ANY (ARRAY['move_tools_root'::text, 'scan_source'::text, 'analyze_source'::text, 'cleanup_source_analysis_artifacts'::text, 'provider_release_lookup'::text, 'provider_recording_lookup'::text, 'provider_release_search'::text, 'provider_recording_search'::text, 'provider_artist_search'::text, 'provider_artist_lookup'::text, 'provider_artist_release_browse'::text, 'provider_acoustid_lookup'::text, 'matching_evaluation_v1'::text, 'matching_apply_v1'::text, 'prepare_publication_lyrics_v1'::text])) OR (COALESCE((input_snapshot ->> 'target_identity'::text), ''::text) <> ''::text)))
 );
 
 
@@ -5270,6 +5250,8 @@ CREATE TABLE public.provider_musicbrainz_enrichment (
     content_revision bigint NOT NULL,
     next_offset integer DEFAULT 0 NOT NULL,
     settled_at timestamp with time zone,
+    -- No foreign key to River: deletion of a delivery is itself recoverable.
+    outstanding_deliveries jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT provider_musicbrainz_enrichment_content_revision_check CHECK ((content_revision > 0)),
     CONSTRAINT provider_musicbrainz_enrichment_next_offset_check CHECK ((next_offset >= 0)),
     CONSTRAINT provider_musicbrainz_enrichment_predecessor_kind_check CHECK ((predecessor_kind = ANY (ARRAY['discography'::text, 'release'::text])))
@@ -5728,32 +5710,6 @@ CREATE TABLE public.publication_reconciliation_dirty_scope (
 
 
 --
--- Name: publication_reconciliation_event; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.publication_reconciliation_event (
-    id uuid NOT NULL,
-    output_epoch uuid NOT NULL,
-    position_id uuid NOT NULL,
-    operation_id uuid NOT NULL,
-    observed_generation bigint NOT NULL,
-    state text DEFAULT 'pending'::text NOT NULL,
-    registered_job_id bigint,
-    delivery_epoch bigint DEFAULT 0 NOT NULL,
-    highest_delivery_attempt integer DEFAULT 0 CONSTRAINT publication_reconciliation_ev_highest_delivery_attempt_not_null NOT NULL,
-    delivery_claimed boolean DEFAULT false NOT NULL,
-    claim_token uuid,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    completed_at timestamp with time zone,
-    CONSTRAINT publication_reconciliation_delivery_shape CHECK ((((((state = 'pending'::text) AND (registered_job_id IS NULL) AND (NOT delivery_claimed) AND (highest_delivery_attempt = 0) AND (delivery_epoch = 0)) OR ((state = 'dispatched'::text) AND (registered_job_id > 0) AND (delivery_epoch > 0) AND ((NOT delivery_claimed) OR (highest_delivery_attempt > 0)) AND (delivery_claimed = (claim_token IS NOT NULL))) OR ((state = ANY (ARRAY['completed'::text, 'cancelled'::text])) AND (NOT delivery_claimed) AND ((registered_job_id IS NULL) OR (registered_job_id > 0)))) IS TRUE) AND (delivery_claimed = (claim_token IS NOT NULL)))),
-    CONSTRAINT publication_reconciliation_event_delivery_epoch_check CHECK ((delivery_epoch >= 0)),
-    CONSTRAINT publication_reconciliation_event_highest_delivery_attempt_check CHECK ((highest_delivery_attempt >= 0)),
-    CONSTRAINT publication_reconciliation_event_observed_generation_check CHECK ((observed_generation > 0)),
-    CONSTRAINT publication_reconciliation_event_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'dispatched'::text, 'completed'::text, 'cancelled'::text])))
-);
-
-
---
 -- Name: publication_reconciliation_request; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5762,10 +5718,6 @@ CREATE TABLE public.publication_reconciliation_request (
     position_id uuid NOT NULL,
     requested_generation bigint DEFAULT 0 CONSTRAINT publication_reconciliation_reques_requested_generation_not_null NOT NULL,
     reconciled_generation bigint DEFAULT 0 CONSTRAINT publication_reconciliation_reque_reconciled_generation_not_null NOT NULL,
-    evaluated_generation bigint,
-    parked_reason text,
-    retry_not_before timestamp with time zone,
-    CONSTRAINT publication_reconciliation_parking_shape CHECK ((((evaluated_generation IS NULL) AND (parked_reason IS NULL) AND (retry_not_before IS NULL)) OR ((evaluated_generation IS NOT NULL) AND (evaluated_generation >= 0) AND ((parked_reason IS NULL) OR (parked_reason <> ''::text))))),
     CONSTRAINT publication_reconciliation_request_check CHECK (((reconciled_generation >= 0) AND (reconciled_generation <= requested_generation))),
     CONSTRAINT publication_reconciliation_request_requested_generation_check CHECK ((requested_generation >= 0))
 );
@@ -6087,6 +6039,22 @@ CREATE TABLE public.scan_pipeline_operation_end (
 CREATE TABLE public.scan_pipeline_publication (
     parent_operation_id uuid NOT NULL,
     operation_id uuid NOT NULL
+);
+
+
+--
+-- Name: scan_pipeline_publication_request; Type: TABLE; Schema: public; Owner: -
+--
+
+-- Scan provenance is independent of River deliveries and request row retention.
+CREATE TABLE public.scan_pipeline_publication_request (
+    parent_operation_id uuid NOT NULL,
+    output_epoch uuid NOT NULL,
+    position_id uuid NOT NULL,
+    generation bigint NOT NULL CHECK (generation > 0),
+    settled_at timestamptz,
+    manual boolean NOT NULL DEFAULT false CHECK (NOT manual OR settled_at IS NOT NULL),
+    PRIMARY KEY (parent_operation_id, output_epoch, position_id, generation)
 );
 
 
@@ -6689,6 +6657,23 @@ CREATE TABLE public.track_publication_attempt (
     prepared_candidate jsonb,
     current_first_scope jsonb,
     current_first_start jsonb,
+    source_republish_start jsonb,
+    manual_rewrite_start jsonb,
+    CONSTRAINT track_publication_attempt_source_republish_start_check CHECK (
+        source_republish_start IS NULL OR (
+            jsonb_typeof(source_republish_start) = 'object'
+            AND intent_kind = 'audio' AND expected_generation IS NOT NULL
+            AND frozen_inputs->>'version' = '4'
+        )
+    ),
+    CONSTRAINT track_publication_attempt_manual_rewrite_start_check CHECK (
+        manual_rewrite_start IS NULL OR (
+            jsonb_typeof(manual_rewrite_start) = 'object'
+            AND intent_kind = 'rewrite' AND expected_generation IS NOT NULL
+            AND frozen_inputs->>'version' = '1'
+            AND (frozen_inputs ? 'manual_lyrics' OR frozen_inputs ? 'manual_cover')
+        )
+    ),
     CONSTRAINT track_publication_attempt_current_first_scope_check CHECK (
         current_first_scope IS NULL OR (
             jsonb_typeof(current_first_scope) = 'object'
@@ -7856,22 +7841,6 @@ ALTER TABLE ONLY public.publication_reconciliation_dirty_scope
 
 
 --
--- Name: publication_reconciliation_event publication_reconciliation_event_operation_id_key; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.publication_reconciliation_event
-    ADD CONSTRAINT publication_reconciliation_event_operation_id_key UNIQUE (operation_id);
-
-
---
--- Name: publication_reconciliation_event publication_reconciliation_event_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.publication_reconciliation_event
-    ADD CONSTRAINT publication_reconciliation_event_pkey PRIMARY KEY (id);
-
-
---
 -- Name: publication_reconciliation_request publication_reconciliation_request_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8456,6 +8425,16 @@ ALTER TABLE ONLY public.track_source
 
 
 --
+-- Name: automatic_publication_outcome_recent; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX automatic_publication_outcome_recent
+    ON public.automatic_publication_outcome (output_epoch,
+        (CASE WHEN state = 'blocked' THEN 0 WHEN warning <> '' THEN 1 ELSE 2 END),
+        recorded_at DESC, apply_operation_id, position_id);
+
+
+--
 -- Name: cover_art_archive_resume_updated_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8502,6 +8481,15 @@ CREATE INDEX incoming_match_canonical_dependency_reverse_idx ON public.incoming_
 --
 
 CREATE UNIQUE INDEX incoming_matching_reconcile_current_pending_idx ON public.incoming_matching_reconcile_event USING btree (reason) WHERE ((reason = 'current'::text) AND (state = 'pending'::text));
+
+
+--
+-- Name: incoming_matching_reconcile_dispatched_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX incoming_matching_reconcile_dispatched_idx
+    ON public.incoming_matching_reconcile_event (registered_job_id)
+    WHERE state = 'dispatched';
 
 
 --
@@ -8799,6 +8787,15 @@ CREATE INDEX publication_execution_claim_state_idx ON public.publication_executi
 
 
 --
+-- Name: provider_musicbrainz_enrichment_outstanding_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX provider_musicbrainz_enrichment_outstanding_idx
+    ON public.provider_musicbrainz_enrichment (provider_source_id, configuration_identity, predecessor_kind, predecessor_mbid)
+    WHERE outstanding_deliveries <> '{}'::jsonb;
+
+
+--
 -- Name: publication_lyrics_lookup_operation_id_key; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -8817,20 +8814,6 @@ CREATE INDEX publication_namespace_claim_owner_idx ON public.publication_namespa
 --
 
 CREATE INDEX publication_namespace_reservation_position_idx ON public.publication_namespace_reservation USING btree (position_id);
-
-
---
--- Name: publication_reconciliation_one_dispatched; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX publication_reconciliation_one_dispatched ON public.publication_reconciliation_event USING btree (output_epoch, position_id) WHERE (state = 'dispatched'::text);
-
-
---
--- Name: publication_reconciliation_one_pending; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX publication_reconciliation_one_pending ON public.publication_reconciliation_event USING btree (output_epoch, position_id) WHERE (state = 'pending'::text);
 
 
 --
@@ -8894,6 +8877,15 @@ CREATE INDEX scan_pipeline_analysis_operation ON public.scan_pipeline_analysis U
 --
 
 CREATE INDEX scan_pipeline_publication_child ON public.scan_pipeline_publication USING btree (operation_id);
+
+
+--
+-- Name: scan_pipeline_publication_request_pending; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX scan_pipeline_publication_request_pending
+    ON public.scan_pipeline_publication_request (output_epoch, position_id, generation)
+    WHERE settled_at IS NULL;
 
 
 --
@@ -9393,6 +9385,15 @@ CREATE TRIGGER publication_namespace_state_data_change AFTER INSERT OR DELETE OR
 
 
 --
+-- Name: track_publication_attempt notify_pending_publication_update_after_attempt_delete; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER notify_pending_publication_update_after_attempt_delete
+    AFTER DELETE ON public.track_publication_attempt FOR EACH ROW
+    EXECUTE FUNCTION public.notify_pending_publication_update_after_attempt_delete();
+
+
+--
 -- Name: track_publication_attempt publication_operation_owner_attempt; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -9432,27 +9433,6 @@ CREATE CONSTRAINT TRIGGER publication_operation_owner_retry_item AFTER INSERT OR
 --
 
 CREATE CONSTRAINT TRIGGER publication_operation_owner_retry_operation AFTER INSERT OR DELETE OR UPDATE ON public.operation DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.check_source_cleanup_explicit_retry_owner_trigger();
-
-
---
--- Name: publication_reconciliation_event publication_reconciliation_event_update; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER publication_reconciliation_event_update BEFORE UPDATE ON public.publication_reconciliation_event FOR EACH ROW EXECUTE FUNCTION public.guard_publication_reconciliation_event_update();
-
-
---
--- Name: publication_reconciliation_event publication_reconciliation_owner_event; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE CONSTRAINT TRIGGER publication_reconciliation_owner_event AFTER INSERT OR DELETE OR UPDATE ON public.publication_reconciliation_event DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.check_publication_reconciliation_owner_trigger();
-
-
---
--- Name: operation publication_reconciliation_owner_operation; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE CONSTRAINT TRIGGER publication_reconciliation_owner_operation AFTER INSERT OR DELETE OR UPDATE ON public.operation DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.check_publication_reconciliation_owner_trigger();
 
 
 --
@@ -10053,6 +10033,14 @@ ALTER TABLE ONLY public.matching_local_recheck
 
 
 --
+-- Name: matching_local_recheck_handoff matching_local_recheck_handoff_recheck_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.matching_local_recheck_handoff
+    ADD CONSTRAINT matching_local_recheck_handoff_recheck_id_fkey FOREIGN KEY (recheck_id) REFERENCES public.matching_local_recheck(id) ON DELETE CASCADE;
+
+
+--
 -- Name: matching_local_recheck_publication matching_local_recheck_publication_operation_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10620,22 +10608,6 @@ ALTER TABLE ONLY public.publication_namespace_reservation
 
 ALTER TABLE ONLY public.publication_reconciliation_dirty_scope
     ADD CONSTRAINT publication_reconciliation_dirty__output_epoch_position_id_fkey FOREIGN KEY (output_epoch, position_id) REFERENCES public.publication_reconciliation_request(output_epoch, position_id) ON DELETE CASCADE;
-
-
---
--- Name: publication_reconciliation_event publication_reconciliation_event_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.publication_reconciliation_event
-    ADD CONSTRAINT publication_reconciliation_event_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id);
-
-
---
--- Name: publication_reconciliation_event publication_reconciliation_event_output_epoch_position_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.publication_reconciliation_event
-    ADD CONSTRAINT publication_reconciliation_event_output_epoch_position_id_fkey FOREIGN KEY (output_epoch, position_id) REFERENCES public.publication_reconciliation_request(output_epoch, position_id);
 
 
 --

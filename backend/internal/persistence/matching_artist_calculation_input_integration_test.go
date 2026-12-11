@@ -3,6 +3,7 @@
 package persistence_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -82,6 +83,22 @@ func TestCurrentArtistCalculationStartReadsEffectiveValuesPostgreSQL(t *testing.
 	if track.Title != "Fixture Track" || track.RecordingTitle != "A" || track.RecordingCredits == nil || len(track.RecordingCredits) != 0 {
 		t.Fatalf("did not preserve position and newer direct recording facts: %+v", track)
 	}
+	func() {
+		holder, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = holder.Rollback() }()
+		if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock(1297371734, 4)`); err != nil {
+			t.Fatal(err)
+		}
+		readCtx, cancel := context.WithTimeout(ctx, analysisRaceTimeout)
+		defer cancel()
+		start, err := repository.ReadCurrentArtistCalculationStart(readCtx, fixture.group.ID, []string{releaseID})
+		if err != nil || !reflect.DeepEqual(start.Witness, first.Witness) {
+			t.Fatalf("calculate from snapshot while a legacy writer holds the source gate: %+v, %v", start.Witness, err)
+		}
+	}()
 
 	saveRecording("A", "wire/metadata-only refresh")
 	exec(`DELETE FROM provider_response_cache WHERE provider_source_id=?`, fixture.source)

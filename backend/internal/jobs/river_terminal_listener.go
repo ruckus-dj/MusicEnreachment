@@ -33,7 +33,9 @@ func InstallRiverTerminalTrigger(ctx context.Context, database *sql.DB) error {
 				SELECT n.id FROM new_jobs n JOIN old_jobs o USING (id)
 				WHERE (n.kind IN ('scan_source_v1', 'analyze_source_v1', 'publication_auto_album_v1',
 					'automatic_album_first_lyrics_v1', 'automatic_album_first_cover_v1', 'automatic_album_position_v1',
-					'publish_track_v1', 'prepare_publication_assets_v1', 'library_edition_artwork_v1', 'publication_source_cleanup_request_v1',
+					'publish_track_v1', 'prepare_publication_assets_v1', 'prepare_publication_lyrics_v1',
+					'library_edition_artwork_v1', 'library_artist_photo_v1', 'publication_source_cleanup_request_v1',
+					'cleanup_source_analysis_artifacts_v1',
 					'incoming_matching_reconcile_v1', 'matching_evaluation_v1', 'matching_artist_calculation_v1', 'matching_fallback_calculation_v1', 'matching_apply_v1',
 					'matching_local_recheck_due_v1', 'matching_local_recheck_fetch_v1', 'matching_local_recheck_settlement_v1',
 						'musicbrainz_catalog_entity_v1', 'musicbrainz_ttl_fetch_v1', 'provider_fetch_v1', 'operation_v1')
@@ -49,6 +51,22 @@ func InstallRiverTerminalTrigger(ctx context.Context, database *sql.DB) error {
 		`CREATE OR REPLACE TRIGGER river_terminal_update AFTER UPDATE ON public.river_job
 		REFERENCING OLD TABLE AS old_jobs NEW TABLE AS new_jobs
 		FOR EACH STATEMENT EXECUTE FUNCTION public.notify_river_terminal()`,
+		`CREATE OR REPLACE FUNCTION public.notify_river_asset_delivery_deleted() RETURNS trigger
+		LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_notify('river_terminal', id::text) FROM deleted_jobs
+			WHERE state NOT IN ('completed','cancelled','discarded')
+			AND kind IN ('prepare_publication_assets_v1','prepare_publication_lyrics_v1',
+				'automatic_album_first_lyrics_v1','automatic_album_first_cover_v1','musicbrainz_catalog_entity_v1',
+				'library_artist_photo_v1','library_edition_artwork_v1','operation_v1',
+				'cleanup_source_analysis_artifacts_v1','cleanup_publication_sources_v1','retry_publication_sources_v1',
+				'obsolete_publication_output_cleanup_v1','delete_library_v1','publication_source_cleanup_request_v1');
+			RETURN NULL;
+		END;
+		$$`,
+		`CREATE OR REPLACE TRIGGER river_asset_delivery_deleted AFTER DELETE ON public.river_job
+		REFERENCING OLD TABLE AS deleted_jobs
+		FOR EACH STATEMENT EXECUTE FUNCTION public.notify_river_asset_delivery_deleted()`,
 	} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("install River terminal trigger: %w", err)
@@ -102,7 +120,7 @@ func runCommittedNotifications(
 		if ctx.Err() != nil {
 			return
 		}
-		logger.WarnContext(ctx, "listen for committed events", "channel", channel, "error", err)
+		logger.WarnContext(ctx, "listen for committed events", "channel", channel, "reason", classifyBackgroundError(err))
 		select {
 		case <-ctx.Done():
 			return
@@ -127,7 +145,7 @@ func listenCommittedNotifications(
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		if err := conn.Close(closeCtx); err != nil {
-			logger.WarnContext(closeCtx, "close notification listener", "channel", channel, "error", err)
+			logger.WarnContext(closeCtx, "close notification listener", "channel", channel, "reason", classifyBackgroundError(err))
 		}
 	}()
 	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {

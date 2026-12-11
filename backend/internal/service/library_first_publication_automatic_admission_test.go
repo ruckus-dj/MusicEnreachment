@@ -83,7 +83,7 @@ func (repository *automaticAdmissionServiceRepository) AdmitFirstPublicationFrom
 	return uuid.New(), err
 }
 
-func automaticAdmissionFixture(t *testing.T) (*automaticAdmissionServiceRepository, firstPreviewSettings, uuid.UUID, uuid.UUID, persistence.PublicationReconciliationDeliveryGuard) {
+func automaticAdmissionFixture(t *testing.T) (*automaticAdmissionServiceRepository, firstPreviewSettings, uuid.UUID, uuid.UUID, persistence.PendingPublicationUpdate) {
 	t.Helper()
 	releaseID, positionID, epoch := uuid.New(), uuid.New(), uuid.New()
 	installationID := uuid.New()
@@ -144,7 +144,7 @@ func automaticAdmissionFixture(t *testing.T) (*automaticAdmissionServiceReposito
 			settings.PublicationPathTemplateKey: runtime.template, settings.OutputCaseSensitiveKey: "true",
 			settings.ActiveFFmpegInstallationKey: installationID.String()},
 	}
-	guard := persistence.PublicationReconciliationDeliveryGuard{OperationID: uuid.New(), PositionID: positionID, OutputEpoch: epoch, ClaimToken: uuid.New(), RiverJobID: 1, RiverAttempt: 1, ApplicationAttempt: 1, DeliveryEpoch: 1}
+	guard := persistence.PendingPublicationUpdate{PositionID: positionID, OutputEpoch: epoch, ObservedGeneration: 1}
 	return repository, runtime, releaseID, positionID, guard
 }
 

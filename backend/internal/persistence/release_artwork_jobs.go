@@ -60,6 +60,9 @@ func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInser
 	if result == nil || result.Job == nil {
 		return nil, fmt.Errorf("insert release artwork job: River job identity is missing")
 	}
+	if err := rememberLibraryArtworkDelivery(ctx, tx, args, opts.Priority, result); err != nil {
+		return nil, err
+	}
 	if !result.UniqueSkippedAsDuplicate || result.Job.Priority <= opts.Priority {
 		return result, nil
 	}

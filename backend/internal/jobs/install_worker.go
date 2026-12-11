@@ -37,6 +37,10 @@ type setupSettings interface {
 	GetToolsDirectory(context.Context) (string, bool, error)
 }
 
+type toolsExecutionInputsReader interface {
+	ReadToolsExecutionInputs(context.Context, *uuid.UUID, string, string) (persistence.ToolsExecutionInputs, error)
+}
+
 type InstallationWorker struct {
 	river.WorkerDefaults[service.OperationJobArgs]
 	repository installRepository
@@ -46,6 +50,7 @@ type InstallationWorker struct {
 	platform   tools.Platform
 	lifecycle  *tools.Lifecycle
 	moveWorker *MoveWorker
+	inputs     toolsExecutionInputsReader
 }
 
 func NewInstallationWorker(repository installRepository, operations *service.Operations, catalog installCatalog, runtimeSettings setupSettings, platform tools.Platform, lifecycle *tools.Lifecycle) *InstallationWorker {
@@ -62,6 +67,11 @@ func (worker *InstallationWorker) SetMoveWorker(moveWorker *MoveWorker) {
 	worker.moveWorker = moveWorker
 }
 
+// SetExecutionInputsReader binds the consistent database read at composition.
+func (worker *InstallationWorker) SetExecutionInputsReader(reader toolsExecutionInputsReader) {
+	worker.inputs = reader
+}
+
 // Managed archives can take longer to download than River's default minute.
 // Leave room for the catalog's download timeout and for verification/extraction.
 func (*InstallationWorker) Timeout(*river.Job[service.OperationJobArgs]) time.Duration {
@@ -69,7 +79,28 @@ func (*InstallationWorker) Timeout(*river.Job[service.OperationJobArgs]) time.Du
 }
 
 func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[service.OperationJobArgs]) (result error) {
+	if job == nil || job.JobRow == nil || job.Args.OperationID == uuid.Nil || job.ID < 1 {
+		return errors.New("tools execution delivery identity is incomplete")
+	}
 	operationID := job.Args.OperationID
+	started := time.Now()
+	defer func() {
+		logMaintenanceStage(ctx, "tools operation", operationID, job.ID, job.Attempt, "delivery", started, result)
+		if result != nil {
+			safe := "tools operation delivery did not finish"
+			switch {
+			case errors.Is(result, errMissingMoveRestoreLease):
+				safe = errMissingMoveRestoreLease.Error()
+			case errors.Is(result, errAmbiguousToolTarget):
+				safe = errAmbiguousToolTarget.Error()
+			case errors.Is(result, context.DeadlineExceeded):
+				safe = "tools operation timed out"
+			case errors.Is(result, context.Canceled):
+				safe = "tools operation was cancelled"
+			}
+			result = maintenanceDeliveryError{safe, result}
+		}
+	}()
 	operation, err := worker.repository.GetOperation(ctx, operationID)
 	if err != nil {
 		return err
@@ -82,15 +113,33 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 	if err != nil || !claimed {
 		return err
 	}
+	claimedOperation := operation
 	unlock := lockInstallationExecution(operationID)
 	defer unlock()
 	defer func() {
 		if result == nil {
-			result = worker.operations.ReleaseToolsExecutionDelivery(context.WithoutCancel(ctx), operation, job.ID)
-		} else if repository, ok := worker.repository.(interface {
+			result = worker.operations.ReleaseToolsExecutionDelivery(context.WithoutCancel(ctx), claimedOperation, job.ID)
+			return
+		}
+		var recoveryIssue error
+		switch {
+		case errors.Is(result, errAmbiguousToolTarget):
+			recoveryIssue = errAmbiguousToolTarget
+		case errors.Is(result, errMissingMoveRestoreLease):
+			recoveryIssue = errMissingMoveRestoreLease
+		}
+		if recoveryIssue != nil {
+			if repository, ok := worker.repository.(interface {
+				RecordToolsExecutionIssue(context.Context, uuid.UUID, int, int64, string, string) error
+			}); ok {
+				result = errors.Join(result, repository.RecordToolsExecutionIssue(context.WithoutCancel(ctx),
+					claimedOperation.ID, claimedOperation.Attempt, job.ID, claimedOperation.Kind, recoveryIssue.Error()))
+			}
+		}
+		if repository, ok := worker.repository.(interface {
 			AbandonToolsExecutionDelivery(context.Context, uuid.UUID, int, int64, string) error
 		}); ok {
-			result = errors.Join(result, repository.AbandonToolsExecutionDelivery(context.WithoutCancel(ctx), operation.ID, operation.Attempt, job.ID, operation.Kind))
+			result = errors.Join(result, repository.AbandonToolsExecutionDelivery(context.WithoutCancel(ctx), claimedOperation.ID, claimedOperation.Attempt, job.ID, claimedOperation.Kind))
 		}
 	}()
 	operation, err = worker.repository.GetOperation(ctx, operationID)
@@ -119,7 +168,9 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 		// recovery of an interrupted running delivery.
 		operation.State, operation.Stage = admissionState, admissionStage
 	}
-	installation, err := worker.repository.GetInstallation(ctx, *operation.TargetInstallationID)
+	readStarted := time.Now()
+	installation, root, exists, err := worker.readCurrentInputs(ctx, *operation.TargetInstallationID)
+	logMaintenanceStage(ctx, "tool installation", operation.ID, job.ID, job.Attempt, "read_state", readStarted, err)
 	if err != nil {
 		return err
 	}
@@ -133,15 +184,11 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 	if _, err := validatedInstallToolsRoot(snapshot); err != nil {
 		return worker.fail(ctx, operation, installation, "resolve", err)
 	}
-	root, exists, err := worker.settings.GetToolsDirectory(ctx)
-	if err != nil {
-		return err
-	}
 	if !exists || root == "" {
-		return worker.failWithStaging(ctx, operation, installation, "materialize", fmt.Errorf("tools directory is unavailable"), snapshot.ToolsRoot)
+		return worker.failWithStaleRoot(ctx, operation, installation, snapshot.ToolsRoot, "The configured tools directory is unavailable.")
 	}
 	if root != snapshot.ToolsRoot {
-		return worker.failWithStaging(ctx, operation, installation, "materialize", fmt.Errorf("tools directory changed since installation was queued"), snapshot.ToolsRoot)
+		return worker.failWithStaleRoot(ctx, operation, installation, snapshot.ToolsRoot, "The tools directory changed since this installation was queued. Start a new installation.")
 	}
 
 	if installation.State == "ready" {
@@ -189,7 +236,9 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 	if err := worker.operations.RunningForDelivery(ctx, operation, "resolve"); err != nil {
 		return err
 	}
+	resolveStarted := time.Now()
 	release, err := worker.catalog.Resolve(ctx, snapshot.PackageKind, worker.platform, snapshot.ReleaseIdentity)
+	logMaintenanceStage(ctx, "tool installation", operation.ID, job.ID, job.Attempt, "resolve", resolveStarted, err)
 	if err != nil {
 		return worker.failWithStaging(ctx, operation, installation, "resolve", err, snapshot.ToolsRoot)
 	}
@@ -213,12 +262,25 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 			return worker.failWithStaging(ctx, operation, installation, "download", err, snapshot.ToolsRoot)
 		}
 		lastProgress := int64(0)
+		downloadStarted := time.Now()
 		artifact, count, downloadErr := worker.catalog.Download(ctx, snapshot.PackageKind, worker.platform, snapshot.ReleaseIdentity, identity.Name, archive, func(current int64) {
 			if current-lastProgress >= 1<<20 {
 				lastProgress = current
 				_ = worker.operations.ProgressForDelivery(ctx, operation, "download", downloadedBytes+current, nil)
 			}
 		})
+		reason := "ok"
+		switch {
+		case errors.Is(downloadErr, context.DeadlineExceeded):
+			reason = "download_deadline"
+		case errors.Is(downloadErr, context.Canceled):
+			reason = "cancelled"
+		case downloadErr != nil:
+			reason = "download_failed"
+		}
+		slog.DebugContext(ctx, "tool installation download completed", "operation_id", operation.ID,
+			"installation_id", installation.ID, "job_id", job.ID, "attempt", job.Attempt,
+			"stage", "download", "reason", reason, "duration_ms", time.Since(downloadStarted).Milliseconds())
 		closeErr := archive.Close()
 		if downloadErr != nil {
 			return worker.failWithStaging(ctx, operation, installation, "download", downloadErr, snapshot.ToolsRoot)
@@ -229,7 +291,9 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 		if artifact.Name != identity.Name {
 			return worker.failWithStaging(ctx, operation, installation, "resolve", fmt.Errorf("resolved artifact identity changed"), snapshot.ToolsRoot)
 		}
+		checksumStarted := time.Now()
 		checksum, err := worker.catalog.Checksum(ctx, snapshot.PackageKind, worker.platform, snapshot.ReleaseIdentity, identity.Name)
+		logMaintenanceStage(ctx, "tool installation", operation.ID, job.ID, job.Attempt, "read_checksum", checksumStarted, err)
 		if err != nil {
 			return worker.failWithStaging(ctx, operation, installation, "verify", err, snapshot.ToolsRoot)
 		}
@@ -254,6 +318,7 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 	if err := os.Mkdir(extracted, 0o700); err != nil {
 		return worker.failWithStaging(ctx, operation, installation, "extract", err, snapshot.ToolsRoot)
 	}
+	extractStarted := time.Now()
 	for index, archivePath := range archivePaths {
 		name := snapshot.ArtifactIdentities[index].Name
 		switch {
@@ -267,20 +332,24 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 			err = fmt.Errorf("unsupported archive format")
 		}
 		if err != nil {
+			logMaintenanceStage(ctx, "tool installation", operation.ID, job.ID, job.Attempt, "extract", extractStarted, err)
 			return worker.failWithStaging(ctx, operation, installation, "extract", err, snapshot.ToolsRoot)
 		}
 	}
+	logMaintenanceStage(ctx, "tool installation", operation.ID, job.ID, job.Attempt, "extract", extractStarted, nil)
 
 	if err := worker.operations.RunningForDelivery(ctx, operation, "materialize"); err != nil {
 		return err
 	}
 	candidateRoot := filepath.Join(staging, "candidate")
+	materializeStarted := time.Now()
 	_, _, err = worker.lifecycle.MaterializeVerified(ctx, extracted, candidateRoot, snapshot.PackageKind, snapshot.ReleaseIdentity, tools.MaterializeOptions{
 		GOOS: worker.platform.GOOS, GOARCH: worker.platform.GOARCH,
 		Progress: func(copied int64) {
 			_ = worker.operations.ProgressForDelivery(ctx, operation, "materialize", downloadedBytes+copied, nil)
 		},
 	})
+	logMaintenanceStage(ctx, "tool installation", operation.ID, job.ID, job.Attempt, "materialize", materializeStarted, err)
 	if err != nil {
 		return worker.failWithStaging(ctx, operation, installation, "materialize", err, snapshot.ToolsRoot)
 	}
@@ -289,6 +358,42 @@ func (worker *InstallationWorker) Work(ctx context.Context, job *river.Job[servi
 		return worker.failWithStaging(ctx, operation, installation, "materialize", err, snapshot.ToolsRoot)
 	}
 	return worker.resumeInstallPublication(ctx, operation, installation, snapshot, root, staging, publication)
+}
+
+func (worker *InstallationWorker) readCurrentInputs(ctx context.Context, installationID uuid.UUID) (*persistence.ToolInstallation, string, bool, error) {
+	if worker.inputs != nil {
+		inputs, err := worker.inputs.ReadToolsExecutionInputs(ctx, &installationID, worker.platform.GOOS, worker.platform.GOARCH)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if len(inputs.Installations) != 1 {
+			return nil, "", false, errors.New("confirmed installation target is unavailable")
+		}
+		return &inputs.Installations[0], inputs.ToolsRoot, inputs.ToolsRoot != "", nil
+	}
+	installation, err := worker.repository.GetInstallation(ctx, installationID)
+	if err != nil {
+		return nil, "", false, err
+	}
+	root, exists, err := worker.settings.GetToolsDirectory(ctx)
+	return installation, root, exists, err
+}
+
+func (worker *InstallationWorker) failWithStaleRoot(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, pinnedRoot, safe string) error {
+	staging := filepath.Join(pinnedRoot, ".staging", operation.ID.String())
+	_, evidenceErr := os.Lstat(installPublicationPath(staging))
+	if operationStageAfterRetries(operation.Stage) == "files_materialized" || !os.IsNotExist(evidenceErr) {
+		return errors.New("installation root changed while filesystem recovery is required")
+	}
+	if err := refuseUnjournaledInstallBackups(staging); err != nil {
+		return err
+	}
+	changed, err := worker.repository.FailInstallationDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, installation.ID, "read_state", safe)
+	if changed {
+		worker.operations.Notify(operation.ID)
+		return tools.CleanupOperationStaging(pinnedRoot, operation.ID)
+	}
+	return err
 }
 
 func (worker *InstallationWorker) finish(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, root string, snapshot service.InstallInputSnapshot, verification tools.VerificationResult) error {
@@ -321,35 +426,27 @@ func (worker *InstallationWorker) finish(ctx context.Context, operation *persist
 }
 
 func (worker *InstallationWorker) fail(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, stage string, cause error) error {
-	if ctx.Err() != nil {
-		return cause
-	}
-	slog.Warn("tool operation failed", "operation", operation.ID.String(), "stage", stage, "cause", cause)
-	if operation.RiverJobID == nil || operation.TargetInstallationID == nil || *operation.TargetInstallationID != installation.ID {
-		return fmt.Errorf("fail installation delivery: immutable delivery target is unavailable")
-	}
-	changed, err := worker.repository.FailInstallationDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, installation.ID, stage, safeInstallationError(stage))
-	if err != nil {
-		return fmt.Errorf("%v; mark installation delivery failed: %w", cause, err)
-	}
-	if changed {
-		worker.operations.Notify(operation.ID)
-	}
-	return nil
+	return worker.failWithStaging(ctx, operation, installation, stage, cause, "")
 }
 
 func (worker *InstallationWorker) failWithStaging(ctx context.Context, operation *persistence.Operation, installation *persistence.ToolInstallation, stage string, cause error, root string) error {
 	if ctx.Err() != nil {
-		return cause
+		return ctx.Err()
 	}
 	if operation.RiverJobID == nil || operation.TargetInstallationID == nil || *operation.TargetInstallationID != installation.ID {
 		return fmt.Errorf("fail installation delivery: immutable delivery target is unavailable")
 	}
-	changed, err := worker.repository.FailInstallationDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, installation.ID, stage, safeInstallationError(stage))
+	reason, safe := "stage_failed", safeInstallationError(stage)
+	if errors.Is(cause, context.DeadlineExceeded) {
+		reason, safe = "stage_deadline", "The tool installation step timed out. Retry the operation."
+	}
+	changed, err := worker.repository.FailInstallationDelivery(ctx, operation.ID, operation.Attempt, *operation.RiverJobID, installation.ID, stage, safe)
 	if err != nil {
-		return fmt.Errorf("%v; mark installation delivery failed: %w", cause, err)
+		return fmt.Errorf("mark installation delivery failed: %w", err)
 	}
 	if changed {
+		slog.WarnContext(ctx, "tool installation failed", "operation_id", operation.ID, "installation_id", installation.ID,
+			"application_attempt", operation.Attempt, "job_id", *operation.RiverJobID, "stage", stage, "reason", reason)
 		worker.operations.Notify(operation.ID)
 		if root != "" {
 			if err := tools.CleanupOperationStaging(root, operation.ID); err != nil {

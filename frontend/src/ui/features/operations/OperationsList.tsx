@@ -118,14 +118,6 @@ export interface OperationsListRow {
 	stage?: string;
 	/** Localized scheduling detail when the current delivery is waiting for retry. */
 	retrySchedule?: string;
-	relatedOperation?: {
-		label: string;
-		state: string;
-		detail?: string;
-		safeError?: string;
-		reference: string;
-		trackLabel: string;
-	};
 	/** Caller-formatted progress, for example "42%". */
 	progress?: string;
 	/** Caller-formatted creation time. */
@@ -484,7 +476,7 @@ function OperationDetails({
 						{copy.details}
 					</AriaHeading>
 					<p className="mt-1 mb-0 text-sm font-medium [overflow-wrap:anywhere]">
-						{row.targetHref && !row.relatedOperation ? (
+						{row.targetHref ? (
 							<AriaLink className={linkClass} href={row.targetHref}>
 								{row.target}
 							</AriaLink>
@@ -521,37 +513,13 @@ function OperationDetails({
 							<DetailField label={copy.progress}>{row.progress}</DetailField>
 						)}
 						<DetailField label={copy.created}>{row.created || "—"}</DetailField>
-						{row.relatedOperation ? (
-							<DetailField label={row.relatedOperation.label}>
-								<span className="block font-medium">
-									{row.relatedOperation.state}
-								</span>
-								{row.relatedOperation.detail && (
-									<span className="block">{row.relatedOperation.detail}</span>
-								)}
-								{row.relatedOperation.safeError && (
-									<span className="block text-[var(--error)]">
-										{row.relatedOperation.safeError}
-									</span>
-								)}
-								<span className="block text-[var(--muted)]">
-									{row.relatedOperation.reference}
-								</span>
-								{row.targetHref && (
-									<AriaLink className={linkClass} href={row.targetHref}>
-										{row.relatedOperation.trackLabel}
-									</AriaLink>
-								)}
-							</DetailField>
-						) : (
-							<DetailField label={copy.error}>
-								{row.error ? (
-									<span className="text-[var(--error)]">{row.error}</span>
-								) : (
-									<span className="text-[var(--muted)]">—</span>
-								)}
-							</DetailField>
-						)}
+						<DetailField label={copy.error}>
+							{row.error ? (
+								<span className="text-[var(--error)]">{row.error}</span>
+							) : (
+								<span className="text-[var(--muted)]">—</span>
+							)}
+						</DetailField>
 						<DetailField label={copy.actions}>
 							{row.actions && row.actions.length > 0 ? (
 								<span className="flex flex-wrap items-center gap-1.5">

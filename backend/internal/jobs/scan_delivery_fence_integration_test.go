@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"runtime"
 	"testing"
 	"time"
 
@@ -15,7 +14,6 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -49,7 +47,7 @@ func TestSourceScanDeliveryFencePreservesCurrentRetryPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A's failure arrives after the durable operation has moved to attempt/job B.
-	worker := NewSourceScanWorker(scanDispatchRepository{manager, inventory}, nil, nil, nil, settings.PlatformState{})
+	worker := NewSourceScanWorker(scanDispatchRepository{manager, inventory})
 	oldDelivery := &river.Job[service.ScanSourceJobArgs]{
 		JobRow: &rivertype.JobRow{ID: 101}, Args: service.ScanSourceJobArgs{OperationID: operation.ID},
 	}
@@ -81,8 +79,6 @@ func TestHistoricalSourceScanRetryUsesCurrentGenerationPostgreSQL(t *testing.T) 
 	settingsRepository := persistence.NewSettingsRepository(database)
 	toolsRoot := t.TempDir()
 	setRuntimeRoots(t, ctx, settingsRepository, toolsRoot)
-	registry := settings.New(settingsRepository, nil)
-	platform := settings.PlatformState{Platform: settings.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}}
 	writeScanDispatchFFmpeg(t, ctx, database, settingsRepository, toolsRoot)
 	root := &persistence.SourceRoot{ID: uuid.New(), ConfiguredPath: t.TempDir(), DisplayName: "Music", ProcessingMode: "in_place"}
 	if err := inventory.CreateSourceRoot(ctx, root); err != nil {
@@ -130,7 +126,7 @@ func TestHistoricalSourceScanRetryUsesCurrentGenerationPostgreSQL(t *testing.T) 
 	if err := inventory.FinishSourceScanDelivery(ctx, b.ID, 1, 303, "succeeded", "succeeded", ""); err != nil {
 		t.Fatal(err)
 	}
-	worker := NewSourceScanWorker(scanDispatchRepository{manager, inventory}, service.NewOperations(manager), nil, registry, platform)
+	worker := NewSourceScanWorker(scanDispatchRepository{manager, inventory})
 	client, listenerPool := startScanDispatchRiver(t, databaseURL, database, worker)
 	defer listenerPool.Close()
 	defer stopRiverClient(t, client)

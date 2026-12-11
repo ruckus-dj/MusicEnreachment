@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -59,6 +60,7 @@ func TestInstallationWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	workerOperations := service.NewOperations(repository)
 	worker := NewInstallationWorker(repository, workerOperations, catalog, runtimeSettings,
 		tools.Platform{GOOS: "linux", GOARCH: "amd64"}, tools.NewLifecycle(&dispatchRunner{}))
+	worker.SetExecutionInputsReader(repository)
 	riverClient, listenerPool := startDispatchRiver(t, databaseURL, database, worker)
 	defer listenerPool.Close()
 	defer stopRiverClient(t, riverClient)
@@ -117,17 +119,20 @@ func TestInstallationWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	}
 
 	catalog.setResolveError(nil)
+	if _, err := database.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *failed.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
 	retried, err := operations.Retry(ctx, failed.ID)
 	if err != nil {
 		t.Fatalf("enqueue production retry: %v", err)
 	}
 	if retried.Attempt != 2 || retried.TargetInstallationID == nil ||
-		*retried.TargetInstallationID != *failed.TargetInstallationID || retried.RiverJobID == nil {
+		*retried.TargetInstallationID != *failed.TargetInstallationID || retried.RiverJobID == nil || *retried.RiverJobID == *failed.RiverJobID {
 		t.Fatalf("retry did not preserve operation target and advance attempt: %#v", retried)
 	}
 	retryJob, err := riverClient.JobGet(ctx, *retried.RiverJobID)
-	if err != nil || retryJob.Queue != service.ToolsOperationQueue {
-		t.Fatalf("installation retry job = %+v, %v; want queue %q", retryJob, err, service.ToolsOperationQueue)
+	if err != nil || retryJob.Queue != service.ToolsOperationQueue || !slices.Contains(retryJob.Tags, "melotrove-tool-installation") {
+		t.Fatalf("installation retry job = %+v, %v; want tagged job on queue %q", retryJob, err, service.ToolsOperationQueue)
 	}
 	awaitRiverCompletion(t, ctx, events, *retried.RiverJobID)
 	assertOperationState(t, ctx, repository, failed.ID, "succeeded")
@@ -227,7 +232,9 @@ func TestMoveWorkerRiverPreservesTargetWithoutCompletedPublicationPostgreSQL(t *
 	workerOperations := service.NewOperations(boundaryRepository)
 	worker := NewInstallationWorker(boundaryRepository, workerOperations, &dispatchCatalog{}, registry,
 		platform, tools.NewLifecycle(&dispatchRunner{}))
-	worker.SetMoveWorker(NewMoveWorker(boundaryRepository, workerOperations, registry, platform, tools.NewLifecycle(&dispatchRunner{})))
+	moveWorker := NewMoveWorker(boundaryRepository, workerOperations, registry, platform, tools.NewLifecycle(&dispatchRunner{}))
+	moveWorker.SetExecutionInputsReader(repository)
+	worker.SetMoveWorker(moveWorker)
 	session := newDispatchRiverSession(t, ctx, databaseURL, database, worker)
 	defer session.close(t)
 	events, cancelEvents := session.client.Subscribe(river.EventKindJobFailed, river.EventKindJobCompleted)
@@ -247,11 +254,19 @@ func TestMoveWorkerRiverPreservesTargetWithoutCompletedPublicationPostgreSQL(t *
 	select {
 	case event := <-events:
 		if event == nil || event.Job == nil || event.Job.ID != *operation.RiverJobID || event.Kind != river.EventKindJobFailed ||
-			len(event.Job.Errors) == 0 || !strings.Contains(event.Job.Errors[len(event.Job.Errors)-1].Error, "move the file aside") {
-			t.Fatalf("expected actionable publication conflict, got %#v", event)
+			len(event.Job.Errors) == 0 || event.Job.Errors[len(event.Job.Errors)-1].Error != deliveryErrorPrefix+"filesystem_error" {
+			t.Fatalf("expected a safe filesystem conflict reason, got %#v", event)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+	}
+	currentOperation, err := repository.GetOperation(ctx, operationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if currentOperation.SafeError == nil || *currentOperation.SafeError != errAmbiguousToolTarget.Error() ||
+		currentOperation.Stage != "commit_targets" {
+		t.Fatalf("the interrupted move must retain its stage and safe ownership diagnostic")
 	}
 	currentRoot, exists, err := registry.GetToolsDirectory(ctx)
 	if err != nil || !exists || currentRoot != oldRoot {

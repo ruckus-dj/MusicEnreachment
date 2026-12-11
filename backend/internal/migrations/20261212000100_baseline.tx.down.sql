@@ -1,5 +1,4 @@
 -- Roll back the fresh-instance application baseline.
--- The publication dirty-scope payload is part of the reconciliation table.
 --
 -- This migration owns only the public application namespace. River and any
 -- unrelated tables, functions, sequences, or data in the same database are
@@ -18,18 +17,18 @@
 DO $baseline_rollback$
 DECLARE
     owned_tables text[] := ARRAY[
-        'app_setting', 'artist_discography_checkpoint', 'cover_art_archive_image', 'cover_art_archive_release',
+        'app_setting', 'artist_discography_checkpoint', 'automatic_publication_outcome', 'cover_art_archive_image', 'cover_art_archive_release',
         'cover_art_archive_resume', 'genre_catalog', 'incoming_group', 'incoming_group_matching_authority',
         'incoming_group_member', 'incoming_group_member_location', 'incoming_group_return_automatic_receipt', 'incoming_group_unlink_receipt',
         'incoming_grouping_state', 'incoming_match_canonical_dependency', 'incoming_match_evaluation', 'incoming_match_evaluation_location',
         'incoming_match_evaluation_member', 'incoming_matching_automatic_admission', 'incoming_matching_generation', 'incoming_matching_reconcile_event',
-        'library_artist_photo', 'library_recording_search_result', 'local_artist', 'local_matching_receipt',
+        'library_artist_photo', 'library_artwork_delivery', 'library_recording_search_result', 'local_artist', 'local_matching_receipt',
         'local_recording', 'local_release', 'local_track', 'manual_matching_admission',
         'manual_matching_lookup_seal', 'manual_matching_receipt', 'manual_picker_search', 'manual_picker_search_result',
          'matching_acquisition', 'matching_acquisition_phase', 'matching_apply_receipt',
          'matching_apply_request', 'matching_delivery', 'matching_fallback_request_registration', 'matching_fallback_search_receipt',
         'matching_fallback_stage_fact',
-        'matching_local_recheck', 'matching_local_recheck_publication', 'matching_local_recheck_source', 'matching_provider_dependency',
+        'matching_local_recheck', 'matching_local_recheck_handoff', 'matching_local_recheck_publication', 'matching_local_recheck_source', 'matching_provider_dependency',
         'matching_run', 'matching_run_retirement_authorization', 'matching_run_target', 'media_fingerprint_result',
         'media_metadata_result', 'media_probe_cache', 'media_variant',
         'musicbrainz_accepted_alias', 'musicbrainz_lookup_issue', 'musicbrainz_manual_entity_receipt',
@@ -43,12 +42,12 @@ DECLARE
         'provider_source_release_artist_credit', 'provider_source_release_track', 'publication_attempt_cover_input', 'publication_automatic_album',
         'publication_cover_derivative', 'publication_execution_claim', 'publication_first_lyrics_result', 'publication_lyrics_lookup', 'publication_manual_lyrics_receipt',
         'publication_namespace_claim', 'publication_namespace_reservation', 'publication_namespace_state', 'publication_reconciliation_dirty_scope',
-        'publication_reconciliation_event', 'publication_reconciliation_request', 'publication_root_abandonment', 'publication_source_cleanup_hold_wait',
+        'publication_reconciliation_request', 'publication_root_abandonment', 'publication_source_cleanup_hold_wait',
         'publication_source_cleanup_request', 'publication_source_hold', 'recording_artist', 'release_artist',
         'release_medium', 'release_publication_cover', 'release_track', 'scan_pipeline_album',
         'scan_pipeline_analysis', 'scan_pipeline_folder', 'scan_pipeline_match_admission', 'scan_pipeline_match_followup',
         'scan_pipeline_match_request', 'scan_pipeline_match_review', 'scan_pipeline_operation_end', 'scan_pipeline_publication',
-        'scan_pipeline_recheck_completion', 'scan_pipeline_run', 'source_analysis_artifact', 'source_analysis_artifact_cleanup_item',
+        'scan_pipeline_publication_request', 'scan_pipeline_recheck_completion', 'scan_pipeline_run', 'source_analysis_artifact', 'source_analysis_artifact_cleanup_item',
         'source_analysis_step', 'source_analysis_work', 'source_analysis_work_artifact_binding', 'source_analysis_work_execution',
         'source_cleanup_completion', 'source_cleanup_explicit_retry', 'source_cleanup_explicit_retry_item', 'source_cleanup_explicit_retry_resolution',
         'source_cleanup_frontier_transfer_proof', 'source_cleanup_item', 'source_cleanup_owner', 'source_cleanup_recovery_item',
@@ -238,6 +237,7 @@ DROP FUNCTION IF EXISTS public.notify_provider_local_recording_data_change();
 DROP FUNCTION IF EXISTS public.notify_provider_local_artist_data_change();
 DROP FUNCTION IF EXISTS public.notify_provider_artist_discography_data_change();
 DROP FUNCTION IF EXISTS public.notify_operation_change();
+DROP FUNCTION IF EXISTS public.notify_pending_publication_update_after_attempt_delete();
 DROP FUNCTION IF EXISTS public.notify_media_metadata_result_data_change();
 DROP FUNCTION IF EXISTS public.notify_local_track_data_change();
 DROP FUNCTION IF EXISTS public.notify_local_release_data_change();
@@ -271,7 +271,6 @@ DROP FUNCTION IF EXISTS public.notify_incoming_group(p_group_id uuid);
 DROP FUNCTION IF EXISTS public.notify_data_change(p_scope text, p_id uuid);
 DROP FUNCTION IF EXISTS public.notify_app_setting_data_change();
 DROP FUNCTION IF EXISTS public.matching_run_retirement_is_authorized(target_run uuid);
-DROP FUNCTION IF EXISTS public.guard_publication_reconciliation_event_update();
 DROP FUNCTION IF EXISTS public.guard_matching_local_recheck_publication();
 DROP FUNCTION IF EXISTS public.guard_matching_local_recheck_incumbent();
 DROP FUNCTION IF EXISTS public.guard_matching_artist_response();
@@ -287,8 +286,6 @@ DROP FUNCTION IF EXISTS public.check_source_analysis_step_membership();
 DROP FUNCTION IF EXISTS public.check_source_analysis_operation_holds();
 DROP FUNCTION IF EXISTS public.check_release_track_old_parent();
 DROP FUNCTION IF EXISTS public.check_release_artist_old_parent();
-DROP FUNCTION IF EXISTS public.check_publication_reconciliation_owner_trigger();
-DROP FUNCTION IF EXISTS public.check_publication_reconciliation_owner(p_operation_id uuid);
 DROP FUNCTION IF EXISTS public.check_publication_operation_owner_trigger();
 DROP FUNCTION IF EXISTS public.check_publication_operation_owner(p_operation_id uuid);
 DROP FUNCTION IF EXISTS public.check_manual_matching_receipt_retirement();

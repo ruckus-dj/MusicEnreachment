@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -234,8 +235,11 @@ func (repository *SetupManagerRepository) RunOutputResetRequest(ctx context.Cont
 			}
 			return session.recordOutputResetDirectory(ctx, token, newRoot, allowedDirectories, directory)
 		}
-		if err := prepare(ctx, record); err != nil {
-			return fmt.Errorf("prepare output reset: %w", err)
+		started := time.Now()
+		prepareErr := prepare(ctx, record)
+		logOutputResetStage(ctx, token, "prepare", started, prepareErr)
+		if prepareErr != nil {
+			return fmt.Errorf("prepare output reset: %w", prepareErr)
 		}
 		if request.RuntimeValuesAfterPrepare != nil {
 			additionalValues, err := request.RuntimeValuesAfterPrepare(ctx)
@@ -249,7 +253,9 @@ func (repository *SetupManagerRepository) RunOutputResetRequest(ctx context.Cont
 				return err
 			}
 		}
+		started = time.Now()
 		journal, outcomes, err := session.commitReset(ctx, token, expectedToolsRoot, runtimeValues)
+		logOutputResetStage(ctx, token, "commit", started, err)
 		if err != nil {
 			return err
 		}
@@ -309,11 +315,33 @@ func (repository *SetupManagerRepository) RecoverOutputReset(ctx context.Context
 		if err != nil || journal == nil {
 			return err
 		}
+		started := time.Now()
+		stage := "rollback_preparation"
+		if journal.State == "committed" {
+			stage = "finish_committed"
+		}
 		if err := recoverFilesystem(ctx, *journal); err != nil {
+			logOutputResetStage(ctx, journal.Token, stage, started, err)
 			return fmt.Errorf("recover output reset filesystem work: %w", err)
 		}
-		return session.markFinished(ctx, journal.Token)
+		err = session.markFinished(ctx, journal.Token)
+		logOutputResetStage(ctx, journal.Token, stage, started, err)
+		return err
 	})
+}
+
+func logOutputResetStage(ctx context.Context, token uuid.UUID, stage string, started time.Time, err error) {
+	level, reason := slog.LevelDebug, "ok"
+	if err != nil {
+		level, reason = slog.LevelWarn, "stage_failed"
+		if errors.Is(err, context.DeadlineExceeded) {
+			reason = "deadline_exceeded"
+		} else if errors.Is(err, context.Canceled) {
+			reason = "cancelled"
+		}
+	}
+	slog.Log(ctx, level, "output reset stage completed", "token", token, "stage", stage,
+		"reason", reason, "duration_ms", time.Since(started).Milliseconds())
 }
 
 func (session *OutputResetSession) begin(ctx context.Context, token uuid.UUID, oldRoot, newRoot, expectedToolsRoot string, runtimeValues map[string]string) error {
@@ -362,7 +390,6 @@ func checkResetAllowed(ctx context.Context, queryer interface {
 		EXISTS (SELECT 1 FROM operation WHERE state='running') OR
 		EXISTS (SELECT 1 FROM tools_execution_claim) OR
 		EXISTS (SELECT 1 FROM publication_execution_claim) OR
-		EXISTS (SELECT 1 FROM publication_reconciliation_event WHERE delivery_claimed) OR
 		EXISTS (
 			SELECT 1 FROM publication_source_hold hold
 				JOIN operation operation ON operation.id=hold.operation_id
@@ -646,26 +673,6 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 			WHERE publication.recheck_id=recheck.id AND publication.output_epoch=$1
 		)`+recordDeletedPipelineRechecksSQL, oldOutputEpoch); err != nil {
 		return fmt.Errorf("retire old-epoch publishing matching rechecks: %w", err)
-	}
-	// Claimed deliveries were refused by the reset gate. Cancel unclaimed work
-	// and its jobs before terminalizing operations or rotating the epoch.
-	if _, err := tx.ExecContext(ctx, `UPDATE publication_reconciliation_event SET state='cancelled',delivery_epoch=delivery_epoch+1,delivery_claimed=false,claim_token=NULL
-		WHERE state IN ('pending','dispatched') AND NOT delivery_claimed`); err != nil {
-		return fmt.Errorf("cancel old-epoch publication reconciliation events: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE river_job job SET state='cancelled',finalized_at=now()
-		FROM publication_reconciliation_event event
-		WHERE job.id=event.registered_job_id AND event.state='cancelled'
-		AND job.state IN ('available','pending','retryable','scheduled','running')`); err != nil {
-		return fmt.Errorf("cancel old-epoch publication reconciliation deliveries: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE operation operation SET state='failed',stage='finished',safe_error=$1,finished_at=now(),updated_at=now()
-		FROM publication_reconciliation_event event
-		WHERE operation.id=event.operation_id AND event.state='cancelled' AND operation.state IN ('queued','running')`, outputResetSafeError); err != nil {
-		return fmt.Errorf("fail old-epoch publication reconciliation operations: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_reconciliation_event`); err != nil {
-		return fmt.Errorf("clear old-epoch publication reconciliation events: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM publication_reconciliation_request`); err != nil {
 		return fmt.Errorf("clear old-epoch publication reconciliation requests: %w", err)

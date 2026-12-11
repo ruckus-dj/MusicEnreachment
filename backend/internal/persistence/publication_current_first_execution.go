@@ -16,11 +16,20 @@ import (
 // CurrentFirstPublicationScope retains the exact dispatch grant independently
 // of the album job's lifetime. Only the admitted position can be returned.
 type CurrentFirstPublicationScope struct {
-	Version       int                              `json:"version"`
-	Album         PublicationAutoAlbumRequest      `json:"album"`
-	PositionID    uuid.UUID                        `json:"position_id"`
-	AssociationID uuid.UUID                        `json:"association_id"`
-	Namespace     CurrentFirstPublicationNamespace `json:"namespace"`
+	Version           int                               `json:"version"`
+	Album             PublicationAutoAlbumRequest       `json:"album"`
+	ExplicitReleaseID uuid.UUID                         `json:"explicit_release_id,omitempty"`
+	Receipt           *MatchingReceiptPublicationSource `json:"receipt,omitempty"`
+	PositionID        uuid.UUID                         `json:"position_id"`
+	AssociationID     uuid.UUID                         `json:"association_id"`
+	Namespace         CurrentFirstPublicationNamespace  `json:"namespace"`
+}
+
+func (scope CurrentFirstPublicationScope) ReleaseID() uuid.UUID {
+	if scope.ExplicitReleaseID != uuid.Nil {
+		return scope.ExplicitReleaseID
+	}
+	return scope.Album.ReleaseID
 }
 
 // CurrentFirstPublicationNamespace retains the rendered request as well as the
@@ -70,19 +79,45 @@ type CurrentFirstPublicationPlan struct {
 
 type CurrentFirstLyricsReader func(string) (*PublicationFirstLyricsResult, error)
 
-type CurrentFirstPublicationPlanner func(context.Context, CurrentFirstPublicationScope, FirstPublicationAdmissionSnapshot, CurrentFirstLyricsReader) (*CurrentFirstPublicationPlan, error)
+type CurrentFirstPublicationIntent struct {
+	Audio          PublicationAudioInput
+	SourceMode     string
+	Format         publication.AudioPublicationFormat
+	PreparedLyrics *PublicationPreparedLyrics
+}
+
+type CurrentFirstPublicationPlanner func(context.Context, CurrentFirstPublicationScope, FirstPublicationAdmissionSnapshot, CurrentFirstPublicationIntent, CurrentFirstLyricsReader) (*CurrentFirstPublicationPlan, error)
 
 var ErrCurrentFirstPublicationManualTakeover = errors.New("current automatic first publication requires manual source selection")
+var ErrCurrentFirstPublicationLyricsNeedPreparation = errors.New("current first publication lyrics need preparation")
 
-// publicationExecutionInputs preserves the admitted contract for legacy
-// deliveries, but never falls back to it for a scoped execution.
+// publicationExecutionInputs never substitutes admission projections for a
+// worker-start plan on a current-read attempt.
 func publicationExecutionInputs(attempt *TrackPublicationAttempt) (PublicationInputs, error) {
 	if attempt.CurrentFirstScope == nil {
-		return DecodePublicationInputs(attempt.FrozenInputs)
+		if start := attempt.ManualRewriteStart; start != nil {
+			if start.Version != 1 || !validManualRewriteExecution(start.Inputs) ||
+				start.Candidate != nil && !validManualRewriteIdentity(start.Candidate) {
+				return PublicationInputs{}, errors.New("manual rewrite start plan is invalid")
+			}
+			return start.Inputs.Clone(), nil
+		}
+		if attempt.SourceRepublishStart != nil {
+			start := attempt.SourceRepublishStart
+			if start.Version != 1 || !validSourceRepublishPreparation(start.Inputs) {
+				return PublicationInputs{}, errors.New("source republish start plan is invalid")
+			}
+			return start.Inputs.Clone(), nil
+		}
+		input, err := DecodePublicationInputs(attempt.FrozenInputs)
+		if err == nil && input.SourceRepublish != nil && input.SourceRepublish.OutputRoot != "" {
+			return PublicationInputs{}, errors.New("source republish start plan is unavailable")
+		}
+		return input, err
 	}
 	start := attempt.CurrentFirstStart
 	if start == nil || start.Version != 1 || start.Lyrics.Validate() != nil ||
-		start.Inputs.SourceAuthorityMode != "automatic" || !publicationFirstAudioCandidateInput(attempt, start.Inputs) {
+		!publicationFirstAudioCandidateInput(attempt, start.Inputs) {
 		return PublicationInputs{}, errors.New("current first publication start plan is unavailable")
 	}
 	return start.Inputs.Clone(), nil
@@ -97,7 +132,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 	}
 	var result *TrackPublicationAttempt
 	returned := false
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
@@ -130,16 +165,36 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 		if queue != publication.PreparationQueue {
 			return ErrPublicationAdmissionConflict
 		}
+		if !sourceReady && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+			return ErrPublicationAdmissionConflict
+		}
 		start, err := loadCurrentFirstPlan(ctx, tx, attempt, guard)
+		if errors.Is(err, ErrCurrentFirstPublicationLyricsNeedPreparation) && attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+			if err := requeueCurrentFirstLyrics(ctx, tx, attempt, op, guard, client); err != nil {
+				return err
+			}
+			returned = true
+			return nil
+		}
 		if err != nil && !errors.Is(err, ErrCurrentFirstPublicationManualTakeover) {
 			return err
 		}
 		if start == nil || !sourceReady {
+			if attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+				// Returning an explicit grant to the album dispatcher would
+				// authorize a different source or destination.
+				return ErrPublicationAdmissionConflict
+			}
 			if err := returnCurrentFirstPublicationTx(ctx, tx, attempt, client, errors.Is(err, ErrCurrentFirstPublicationManualTakeover)); err != nil {
 				return err
 			}
 			returned = true
 			return nil
+		}
+		if attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil {
+			if err := pinCurrentPublicationTools(ctx, tx, attempt.OperationID, start.Inputs.Tools); err != nil {
+				return err
+			}
 		}
 		attempt.CurrentFirstStart = start
 		if _, err := tx.NewUpdate().Model(attempt).Column("current_first_start").WherePK().Exec(ctx); err != nil {
@@ -157,15 +212,24 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*CurrentFirstPublicationStart, error) {
 	scope := attempt.CurrentFirstScope
 	if scope == nil || scope.Version != 1 || scope.PositionID != attempt.PositionID ||
-		scope.Album.OutputEpoch != attempt.Epoch || scope.Album.ReleaseID == uuid.Nil ||
-		scope.AssociationID == uuid.Nil || len(scope.Album.PositionWorkIDs(scope.PositionID)) == 0 || guard.PlanCurrentFirst == nil {
+		scope.ReleaseID() == uuid.Nil || scope.AssociationID == uuid.Nil || guard.PlanCurrentFirst == nil {
 		return nil, errors.New("current first publication scope or planner is unavailable")
 	}
-	if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, false, "refresh current first publication"); err != nil {
-		return nil, err
+	explicit := scope.ExplicitReleaseID != uuid.Nil
+	if !explicit && (scope.Album.OutputEpoch != attempt.Epoch || len(scope.Album.PositionWorkIDs(scope.PositionID)) == 0) {
+		return nil, errors.New("current first publication album scope is unavailable")
+	}
+	admitted, err := DecodePublicationInputs(attempt.FrozenInputs)
+	if err != nil || admitted.Audio == nil {
+		return nil, errors.Join(err, errors.New("current first publication source witness is unavailable"))
+	}
+	if !explicit {
+		if err := lockFirstPublicationAdmissionReadGuards(ctx, tx, false, "refresh current first publication"); err != nil {
+			return nil, err
+		}
 	}
 	var snapshot FirstPublicationAdmissionSnapshot
-	if err := readLibraryFirstPublicationContextTx(ctx, tx, scope.Album.ReleaseID, scope.PositionID, &snapshot.Context); err != nil {
+	if err := readLibraryFirstPublicationContextTx(ctx, tx, scope.ReleaseID(), scope.PositionID, &snapshot.Context); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -186,38 +250,45 @@ func loadCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicat
 	if err := tx.NewSelect().Model(&snapshot.Installations).Where("package_kind='ffmpeg' AND state='ready'").Scan(ctx); err != nil {
 		return nil, err
 	}
-	plan, err := (*guard.PlanCurrentFirst)(ctx, *scope, snapshot, func(key string) (*PublicationFirstLyricsResult, error) {
+	intent := CurrentFirstPublicationIntent{
+		Audio: *admitted.Audio, SourceMode: admitted.SourceAuthorityMode, Format: admitted.Format,
+		PreparedLyrics: attempt.PreparedLyrics,
+	}
+	plan, err := (*guard.PlanCurrentFirst)(ctx, *scope, snapshot, intent, func(key string) (*PublicationFirstLyricsResult, error) {
 		return readPublicationFirstLyricsResult(ctx, tx, scope.PositionID, key)
 	})
 	if err != nil || plan == nil {
 		return nil, err
 	}
-	admitted, err := DecodePublicationInputs(attempt.FrozenInputs)
-	if err != nil {
-		return nil, err
-	}
-	if !publicationFirstAudioCandidateInput(attempt, plan.Inputs) || admitted.Audio == nil ||
-		plan.Inputs.SourceAuthorityMode != "automatic" || plan.Lyrics.Validate() != nil ||
+	if !publicationFirstAudioCandidateInput(attempt, plan.Inputs) ||
+		plan.Inputs.SourceAuthorityMode != admitted.SourceAuthorityMode || plan.Lyrics.Validate() != nil ||
 		!reflect.DeepEqual(scope.Namespace, plan.Namespace) ||
-		!samePublicationTools(admitted.Tools, plan.Inputs.Tools) ||
+		(!explicit && !samePublicationTools(admitted.Tools, plan.Inputs.Tools)) ||
 		plan.Inputs.Audio.AudioFacts.StreamIndex != admitted.Audio.AudioFacts.StreamIndex ||
 		!publicationSourceMatchesInput(plan.Source, *admitted.Audio) ||
-		!slices.Contains(scope.Album.PositionWorkIDs(scope.PositionID), plan.Source.WorkID) {
+		(!explicit && !slices.Contains(scope.Album.PositionWorkIDs(scope.PositionID), plan.Source.WorkID)) {
 		return nil, nil
 	}
-	var held bool
-	if err := tx.NewRaw(`SELECT count(*)=1 AND bool_and(installation_id=?) FROM operation_tool_read_hold WHERE operation_id=?`,
-		plan.Inputs.Tools[0].InstallationID, attempt.OperationID).Scan(ctx, &held); err != nil || !held {
-		return nil, err
+	if !explicit {
+		var held bool
+		if err := tx.NewRaw(`SELECT count(*)=1 AND bool_and(installation_id=?) FROM operation_tool_read_hold WHERE operation_id=?`,
+			plan.Inputs.Tools[0].InstallationID, attempt.OperationID).Scan(ctx, &held); err != nil || !held {
+			return nil, err
+		}
 	}
 	if live, err := currentFirstHeldAuthority(ctx, tx, attempt, guard, plan.Inputs, false); err != nil || !live {
 		return nil, err
 	}
-	ready, err := automaticAlbumCurrentCover(ctx, tx, snapshot.Context)
-	if err != nil || !ready {
-		return nil, err
+	if !explicit {
+		ready, err := automaticAlbumCurrentCover(ctx, tx, snapshot.Context)
+		if err != nil || !ready {
+			return nil, err
+		}
 	}
 	cover := snapshot.Context.EffectiveCoverInput
+	if cover.State == "value" && cover.Derivative.State == "" {
+		return nil, nil
+	}
 	cover.OperationID, cover.PositionID = attempt.OperationID, attempt.PositionID
 	if err := validateAttemptCoverInput(cover); err != nil {
 		return nil, err
@@ -241,11 +312,20 @@ func currentFirstHeldAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPub
 		hold.Epoch != attempt.Epoch || !publicationSourceHoldMatchesFrozenAudio(hold, *input.Audio) {
 		return false, nil
 	}
+	scope := attempt.CurrentFirstScope
+	if scope.Receipt != nil {
+		if err := readMatchingReceiptPublicationSource(ctx, tx, scope.ReleaseID(), scope.PositionID, input.Audio.MediaVariantID, *scope.Receipt); err != nil {
+			if errors.Is(err, ErrPublicationAdmissionConflict) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
 	var association uuid.UUID
 	err = tx.NewRaw(`SELECT a.id FROM release_track p JOIN track_source a ON a.track_id=p.track_id
 		WHERE p.id=? AND p.release_id=? AND a.id=? AND a.media_variant_id=? AND a.selected AND a.compatible
-		AND a.decision_method='automatic' FOR SHARE OF a`, attempt.PositionID, attempt.CurrentFirstScope.Album.ReleaseID,
-		attempt.CurrentFirstScope.AssociationID, input.Audio.MediaVariantID).Scan(ctx, &association)
+		AND (? OR a.decision_method='automatic') FOR SHARE OF a`, attempt.PositionID, scope.ReleaseID(),
+		scope.AssociationID, input.Audio.MediaVariantID, scope.ExplicitReleaseID != uuid.Nil).Scan(ctx, &association)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -294,7 +374,7 @@ func currentFirstStartCover(ctx context.Context, tx bun.IDB, attempt *TrackPubli
 	}
 	binding := attempt.CurrentFirstStart.Cover
 	cover := PublicationAttemptCoverInput{
-		OperationID: attempt.OperationID, PositionID: attempt.PositionID, ReleaseID: attempt.CurrentFirstScope.Album.ReleaseID,
+		OperationID: attempt.OperationID, PositionID: attempt.PositionID, ReleaseID: attempt.CurrentFirstScope.ReleaseID(),
 		Revision: binding.Revision, Mode: binding.Mode, State: binding.State,
 		Generation: binding.Generation, SHA256: binding.OriginalSHA256, TransformVersion: binding.TransformVersion,
 	}
@@ -302,7 +382,8 @@ func currentFirstStartCover(ctx context.Context, tx bun.IDB, attempt *TrackPubli
 		return PublicationAttemptCoverInput{}, errors.New("current first publication cover identity is inconsistent")
 	}
 	if cover.State == "value" {
-		if cover.Generation == nil || *cover.Generation == uuid.Nil || cover.TransformVersion < 1 || binding.DerivativeState != PublicationCoverDerivativeReady {
+		if cover.Generation == nil || *cover.Generation == uuid.Nil || cover.TransformVersion < 1 ||
+			(binding.DerivativeState != PublicationCoverDerivativeReady && binding.DerivativeState != PublicationCoverDerivativeUnusable) {
 			return PublicationAttemptCoverInput{}, errors.New("current first publication cover binding is incomplete")
 		}
 		derivative, err := readPublicationCoverDerivativeVersion(ctx, tx, cover.SHA256, cover.TransformVersion, includeBytes)

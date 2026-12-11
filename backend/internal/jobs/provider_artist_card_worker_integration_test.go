@@ -4,6 +4,8 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,11 +15,81 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
+
+type failArtistCardInsert struct {
+	persistence.RiverInserter
+}
+
+func (client failArtistCardInsert) InsertTx(ctx context.Context, tx *sql.Tx, args river.JobArgs, opts *river.InsertOpts) (*rivertype.JobInsertResult, error) {
+	if args.Kind() == (persistence.MusicBrainzArtistCardArgs{}).Kind() {
+		return nil, errors.New("injected artist card enqueue failure")
+	}
+	return client.RiverInserter.InsertTx(ctx, tx, args, opts)
+}
+
+func TestArtistCardEnqueueRollsBackBrowseProjectionPostgreSQL(t *testing.T) {
+	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const release = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"release-count":1,"release-offset":0,"releases":[{"id":"` + release + `","title":"New release"}]}`))
+	}))
+	defer server.Close()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+		t.Fatal(err)
+	}
+	repo := persistence.NewSetupManagerRepository(db)
+	cache := persistence.NewProviderCacheRepository(db)
+	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	operations := service.NewOperations(repo)
+	client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, NewProviderFetchWorker(fetch, operations))
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	fetch.WithDurableOperations(repo, failArtistCardInsert{client})
+	op, err := fetch.StartProviderOperation(ctx, "artist_release_browse", artist, 0, 100, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fetch.ExecuteDurableOperation(ctx, operations, op.ID, *op.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	assertOperationState(t, ctx, repo, op.ID, "failed")
+	assertAccepted := func(want bool) {
+		t.Helper()
+		var releaseAccepted, cardQueued bool
+		err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_source_entity WHERE entity_kind='release' AND provider_key=?),
+			EXISTS (SELECT 1 FROM river_job WHERE kind=? AND args->>'artist_mbid'=?)`,
+			release, (persistence.MusicBrainzArtistCardArgs{}).Kind(), artist).Scan(ctx, &releaseAccepted, &cardQueued)
+		if err != nil || releaseAccepted != want || cardQueued != want {
+			t.Fatalf("release accepted=%v card queued=%v, want both %v: %v", releaseAccepted, cardQueued, want, err)
+		}
+	}
+	assertAccepted(false)
+	fetch.WithDurableOperations(repo, client)
+	retry, err := service.NewOperationsWithRiver(repo, client).Retry(ctx, op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fetch.ExecuteDurableOperation(ctx, operations, retry.ID, *retry.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	assertOperationState(t, ctx, repo, retry.ID, "succeeded")
+	assertAccepted(true)
+}
 
 func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"

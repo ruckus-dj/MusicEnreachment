@@ -140,7 +140,17 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		if openErr != nil {
 			return fmt.Errorf("open current publication rewrite input: %w", openErr)
 		}
-		if err := currentFile.Close(); err != nil {
+		if attempt.ManualRewriteStart != nil {
+			inspectionDir, err := os.MkdirTemp(tempDir, ".current-inspection-")
+			if err != nil {
+				return errors.Join(err, currentFile.Close())
+			}
+			inputPath = filepath.Join(inspectionDir, "current"+filepath.Ext(targetName))
+			copyErr := copyFrozenAudioUpgradeInspection(ctx, currentFile, input.Rewrite.Ownership, inputPath)
+			if err := errors.Join(copyErr, currentFile.Close()); err != nil {
+				return fmt.Errorf("snapshot owned CURRENT for manual rewrite: %w", err)
+			}
+		} else if err := currentFile.Close(); err != nil {
 			return err
 		}
 	}
@@ -211,12 +221,26 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	if err := candidateFile.Close(); err != nil {
 		return err
 	}
-	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
-		return err
-	}
 	if matchingMove != nil && matchingMove.SamePath {
+		if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
+			return err
+		}
+		// The guarded callback owns both positions and rechecks the predecessor
+		// claim and cover choice in the same transaction as the native replace.
 		return executor.installMatchingRecheckSamePath(ctx, guard, matchingMove.Current, manifest.RelativePath,
 			targetParent, mutation, candidateRoot, tempName, candidateInfo, prepared, observation, retryMatchingMove)
+	}
+	releaseAuthority, err := executor.acquireOrdinaryPublicationAuthority(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if !commands.QuiescenceUnknown() {
+			releaseAuthority()
+		}
+	}()
+	if err := executor.checkSimplePublicationCurrent(ctx, guard, input); err != nil {
+		return err
 	}
 	var obsoleteOutput *persistence.ObsoletePublicationOutputCleanupAdmission
 	var obsoleteOutputAbsent *persistence.PublicationObsoleteOutputAbsent
@@ -235,6 +259,21 @@ func (executor *PublicationExecutor) executeSimplePublication(
 				return fmt.Errorf("capture superseded publication output: %w", err)
 			}
 		}
+	}
+	recordSourceRepublishCandidate := func() error {
+		if input.SourceRepublish == nil || input.SourceRepublish.OutputRoot == "" {
+			return nil
+		}
+		recorder, ok := executor.repository.(interface {
+			RecordCurrentSourceRepublishCandidate(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationFileIdentity) error
+		})
+		if !ok {
+			return errors.New("source republish candidate recorder is unavailable")
+		}
+		size, mtime := candidateInfo.Size(), candidateInfo.ModTime().UnixMicro()
+		return recorder.RecordCurrentSourceRepublishCandidate(ctx, guard, persistence.PublicationFileIdentity{
+			SizeBytes: &size, MTime: &mtime, SHA256: observation.PayloadSHA256,
+		})
 	}
 	currentFile, currentErr := mutation.OpenExistingRegular(ctx, targetName)
 	if currentErr == nil {
@@ -309,10 +348,35 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			}
 			currentInfo = verified
 		}
+		if attempt.ManualRewriteStart != nil {
+			verified, verifyErr := reopenFrozenAudioUpgradePredecessor(ctx, mutation, targetName, input.Rewrite.Ownership)
+			if verifyErr != nil {
+				return verifyErr
+			}
+			currentInfo = verified
+			recorder, ok := executor.repository.(interface {
+				RecordCurrentManualRewriteCandidate(context.Context, persistence.PublicationDeliveryGuard, persistence.PublicationFileIdentity) error
+			})
+			if !ok {
+				return errors.New("manual rewrite candidate recorder is unavailable")
+			}
+			size, mtime := candidateInfo.Size(), candidateInfo.ModTime().UnixMicro()
+			if err := recorder.RecordCurrentManualRewriteCandidate(ctx, guard, persistence.PublicationFileIdentity{
+				SizeBytes: &size, MTime: &mtime, SHA256: observation.PayloadSHA256,
+			}); err != nil {
+				return err
+			}
+		}
+		if err := recordSourceRepublishCandidate(); err != nil {
+			return err
+		}
 		if err := replacer.AtomicReplaceExisting(ctx, candidateRoot, tempName, candidateInfo, targetName, currentInfo); err != nil {
 			return fmt.Errorf("atomically replace current publication: %w", err)
 		}
 	} else if errors.Is(currentErr, fs.ErrNotExist) || errors.Is(currentErr, os.ErrNotExist) {
+		if attempt.ManualRewriteStart != nil {
+			return fmt.Errorf("manual rewrite CURRENT disappeared before replacement: %w", persistence.ErrPublicationAdmissionConflict)
+		}
 		if audioUpgradeSamePath {
 			return fmt.Errorf("audio-upgrade CURRENT disappeared before replacement: %w", persistence.ErrPublicationAdmissionConflict)
 		}
@@ -355,6 +419,9 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			if err := verifyFrozenAudioUpgradePredecessorIdentity(ctx, root, input.AudioUpgrade.Current.RelativePath, nodes, audioUpgradePredecessor); err != nil {
 				return err
 			}
+		}
+		if err := recordSourceRepublishCandidate(); err != nil {
+			return err
 		}
 		if err := mutation.RenameNoReplace(ctx, candidateRoot, tempName, targetParent, targetName); err != nil {
 			if matchingMove != nil && errors.Is(err, fs.ErrExist) {

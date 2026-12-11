@@ -38,6 +38,17 @@ func TestToolsExecutionClaimFencesDeliveryAndProtectsHistoryPostgreSQL(t *testin
 	if _, err := repository.ClaimToolsExecutionDelivery(ctx, operation.ID, 1, jobID, operation.Kind); !errors.Is(err, persistence.ErrToolsExecutionClaimHeld) {
 		t.Fatalf("duplicate active delivery error = %v; want held claim", err)
 	}
+	const issue = "Inspect the retained installation journal."
+	if err := repository.RecordToolsExecutionIssue(ctx, operation.ID, 1, jobID, operation.Kind, issue); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.RecordToolsExecutionIssue(ctx, operation.ID, 2, jobID+1, operation.Kind, "unexpected stale issue"); err != nil {
+		t.Fatal(err)
+	}
+	current, err = repository.GetOperation(ctx, operation.ID)
+	if err != nil || current.SafeError == nil || *current.SafeError != issue || current.Stage != "retry:switched" {
+		t.Fatalf("current recovery diagnostic overwritten or execution stage changed: %v, %v", current, err)
+	}
 	if err := repository.AbandonToolsExecutionDelivery(ctx, operation.ID, 1, jobID, operation.Kind); err != nil {
 		t.Fatalf("abandon completed callback claim: %v", err)
 	}

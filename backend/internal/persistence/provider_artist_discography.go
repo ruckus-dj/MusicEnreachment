@@ -27,6 +27,7 @@ type ArtistDiscographyCompletion struct {
 	ReleaseKeys           []string
 	Owner                 *ArtistDiscographyOwner
 	Claim                 *ArtistDiscographyClaim
+	ArtistCardInserter    RiverInserter
 }
 
 // ArtistDiscographyOwner fences one durable compound traversal.
@@ -358,8 +359,7 @@ func (repository *ProviderCacheRepository) EnqueueArtistCardForDiscographyOwner(
 		if err := lockArtistDiscographyOwner(ctx, tx, owner, args.SourceID, args.ConfigurationIdentity, args.ArtistMBID); err != nil {
 			return err
 		}
-		_, err := client.InsertTx(ctx, tx.Tx, args, nil)
-		return err
+		return enqueueArtistCardTx(ctx, tx, client, args)
 	})
 }
 
@@ -488,6 +488,11 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 			if err := recordMusicBrainzEnrichmentIntentTx(ctx, tx, completion.ProviderSourceID, completion.ConfigurationIdentity, musicBrainzEnrichmentDiscography, artist, revision); err != nil {
 				return fmt.Errorf("complete artist discography: %w", err)
 			}
+		}
+		if err := enqueueArtistCardTx(ctx, tx, completion.ArtistCardInserter, MusicBrainzArtistCardArgs{
+			SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist.String(),
+		}); err != nil {
+			return err
 		}
 		if completion.Owner != nil {
 			kind, id := artistDiscographyOwnerKey(*completion.Owner)

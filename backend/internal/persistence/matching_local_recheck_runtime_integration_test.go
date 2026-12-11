@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -46,37 +47,72 @@ func TestListDueMatchingLocalRechecksSkipsActiveHandoffsPostgreSQL(t *testing.T)
 		}
 		return id
 	}
-	addDelivery := func(kind string, recheckID uuid.UUID, due time.Time, identity string) {
+	addDelivery := func(args river.JobArgs) {
 		t.Helper()
-		if _, err := db.ExecContext(ctx, `INSERT INTO river_job (kind,args)
-			VALUES (?,jsonb_build_object('recheck_id',?::text,'due',?::text,'configuration_identity',?::text))`,
-			kind, recheckID.String(), due.Format(time.RFC3339Nano), identity); err != nil {
+		payload, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO river_job (kind,args) VALUES (?,?::jsonb)`,
+			args.Kind(), string(payload)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	addHandoff := func(recheckID uuid.UUID, due time.Time, config string) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		if _, err := db.ExecContext(ctx, `INSERT INTO matching_local_recheck_handoff
+			(recheck_id,id,due_at,provider_source_id,provider_id,endpoint,configuration_identity,threshold,local_digest,failure)
+			VALUES (?,?,?,?,?,'endpoint',?,'0.5','digest','incomplete')`,
+			recheckID, id, due, uuid.New(), uuid.New(), config); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
 
 	fetching := addRecheck(firstDue)
-	addDelivery(MatchingLocalRecheckFetchJobKind, fetching, firstDue, configuration)
-	settlementDue := firstDue.Add(time.Second)
-	settling := addRecheck(settlementDue)
-	addDelivery(MatchingLocalRecheckSettlementJobKind, settling, settlementDue, configuration)
-	staleDue := firstDue.Add(2 * time.Second)
-	stale := addRecheck(staleDue)
-	addDelivery(MatchingLocalRecheckFetchJobKind, stale, staleDue, uuid.NewString())
-
-	requireFirst := func(want uuid.UUID) {
-		t.Helper()
-		ids, err := repository.ListDueMatchingLocalRechecks(ctx, 1)
-		if err != nil || len(ids) != 1 || ids[0] != want {
-			t.Fatalf("first dispatchable recheck = %v, %v; want %s", ids, err, want)
+	addDelivery(MatchingLocalRecheckFetchArgs{RecheckID: fetching, Due: firstDue})
+	// More than one full page of active current-format deliveries precede the
+	// actionable rows. They must be filtered before LIMIT.
+	for i := 1; i <= 18; i++ {
+		due := firstDue.Add(time.Duration(i) * time.Second)
+		id := addRecheck(due)
+		if i%2 == 0 {
+			addDelivery(MatchingLocalRecheckFetchArgs{RecheckID: id, Due: due})
+		} else {
+			handoffID := addHandoff(id, due, configuration)
+			addDelivery(MatchingLocalRecheckSettlementArgs{RecheckID: id, Due: due, HandoffID: handoffID})
 		}
 	}
-	requireFirst(stale)
+	staleDue := firstDue.Add(20 * time.Second)
+	stale := addRecheck(staleDue)
+	addDelivery(MatchingLocalRecheckFetchArgs{RecheckID: stale, Due: staleDue.Add(-time.Second)})
+	unownedDue := staleDue.Add(time.Second)
+	unowned := addRecheck(unownedDue)
+	addHandoff(unowned, unownedDue, configuration)
+	addDelivery(MatchingLocalRecheckSettlementArgs{RecheckID: unowned, Due: unownedDue, HandoffID: uuid.New()})
+	obsoleteDue := staleDue.Add(2 * time.Second)
+	obsolete := addRecheck(obsoleteDue)
+	obsoleteHandoff := addHandoff(obsolete, obsoleteDue, uuid.NewString())
+	addDelivery(MatchingLocalRecheckSettlementArgs{RecheckID: obsolete, Due: obsoleteDue, HandoffID: obsoleteHandoff})
+	missing := addRecheck(staleDue.Add(3 * time.Second))
+
+	requirePage := func(want ...uuid.UUID) {
+		t.Helper()
+		ids, err := repository.ListDueMatchingLocalRechecks(ctx, 16)
+		if err != nil || !slices.Equal(ids, want) {
+			t.Fatalf("dispatchable rechecks = %v, %v; want %v", ids, err, want)
+		}
+	}
+	requirePage(stale, unowned, obsolete, missing)
 	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now()
 		WHERE args->>'recheck_id'=?`, fetching.String()); err != nil {
 		t.Fatal(err)
 	}
-	requireFirst(fetching)
+	requirePage(fetching, stale, unowned, obsolete, missing)
+	if count, err := repository.CatchUpMatchingLocalRecheckDueJobs(ctx, 16); err != nil || count != 5 {
+		t.Fatalf("catch up dispatchable rechecks = %d, %v; want 5", count, err)
+	}
 
 	target := MatchingLocalRecheckTarget{ID: stale, Next: staleDue, ProviderConfigurationIdentity: uuid.NewString()}
 	postponedUntil := firstDue.Add(2 * time.Hour)

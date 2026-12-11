@@ -38,8 +38,10 @@ func (repository *SetupManagerRepository) ClaimPublicationSourceCleanupDelivery(
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("claim publication source cleanup delivery: acquire output admission: %w", err)
 		}
-		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
-			return fmt.Errorf("claim publication source cleanup delivery: lock source mutations: %w", err)
+		// The operation, item, and owner rows fence the existing reservation.
+		// Claiming a delivery does not change source or result authority.
+		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+			return fmt.Errorf("claim publication source cleanup delivery: lock source mutation compatibility: %w", err)
 		}
 		var epoch uuid.UUID
 		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true FOR UPDATE`).Scan(ctx, &epoch); err != nil {

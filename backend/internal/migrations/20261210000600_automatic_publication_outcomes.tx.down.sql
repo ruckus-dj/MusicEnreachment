@@ -1,1 +1,0 @@
-DROP TABLE automatic_publication_outcome;

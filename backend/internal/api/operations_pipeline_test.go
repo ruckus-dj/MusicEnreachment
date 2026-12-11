@@ -189,7 +189,7 @@ func TestGetOperationsPipelineReturnsTheBoundedSnapshot(t *testing.T) {
 	}
 	if len(body.Pools) != 1 || body.Pools[0].Name != "provider-musicbrainz-public" ||
 		body.Pools[0].Busy != 1 || body.Pools[0].Limit != 1 || body.Pools[0].Ready != 2 ||
-		len(body.Pools[0].Running) != 1 || body.Pools[0].Running[0].ProviderState != "waiting_limit" ||
+		len(body.Pools[0].Running) != 1 || body.Pools[0].Running[0].ProviderState != "" ||
 		body.Pools[0].Running[0].OperationID == nil || *body.Pools[0].Running[0].OperationID != providerOperationID {
 		t.Fatalf("pools = %#v", body.Pools)
 	}

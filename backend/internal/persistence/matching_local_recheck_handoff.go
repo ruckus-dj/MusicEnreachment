@@ -3,209 +3,202 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/uptrace/bun"
 )
 
-// MatchingLocalRecheckFetchJobKind is the provider-queue retrieval half of one
-// Local matching recheck. It performs only MusicBrainz retrieval and hands the
-// compact accepted evidence back to MatchingLocalRecheckSettlementJobKind.
-const MatchingLocalRecheckFetchJobKind = "matching_local_recheck_fetch_v1"
+const (
+	MatchingLocalRecheckFetchJobKind      = "matching_local_recheck_fetch_v1"
+	MatchingLocalRecheckSettlementJobKind = "matching_local_recheck_settlement_v1"
+	MatchingLocalRecheckQueue             = "matching-local-recheck"
 
-// MatchingLocalRecheckSettlementJobKind resumes scoring and settlement on the
-// matching-local-recheck queue after the provider retrieval is durable.
-const MatchingLocalRecheckSettlementJobKind = "matching_local_recheck_settlement_v1"
+	MatchingLocalRecheckMaxRetrievalBytes = 2 << 20
+)
 
-// errMatchingLocalRecheckHandoffStale means the obligation moved, settled, or
-// the captured provider source/configuration no longer matches. A stale handoff
-// is a no-op, not a failure: the next dispatch observes the new due version.
-var errMatchingLocalRecheckHandoffStale = errors.New("local matching recheck handoff is stale")
+// MatchingLocalRecheckFetchArgs claims an exact version of an obligation, not
+// the provider configuration or comparison inputs from dispatch time.
+type MatchingLocalRecheckFetchArgs struct {
+	RecheckID uuid.UUID `json:"recheck_id"`
+	Due       time.Time `json:"due"`
+}
+
+func (MatchingLocalRecheckFetchArgs) Kind() string { return MatchingLocalRecheckFetchJobKind }
+
+// MatchingLocalRecheckSettlementArgs identifies exactly one accepted retrieval.
+type MatchingLocalRecheckSettlementArgs struct {
+	RecheckID uuid.UUID `json:"recheck_id"`
+	Due       time.Time `json:"due"`
+	HandoffID uuid.UUID `json:"handoff_id"`
+}
+
+func (MatchingLocalRecheckSettlementArgs) Kind() string { return MatchingLocalRecheckSettlementJobKind }
+
+// MatchingLocalRecheckHandoff holds only the bounded projection needed to
+// resume scoring. The typed projection is owned by the service.
+type MatchingLocalRecheckHandoff struct {
+	ID        uuid.UUID       `bun:"id"`
+	Failure   string          `bun:"failure"`
+	Retrieval json.RawMessage `bun:"retrieval"`
+}
 
 var matchingLocalRecheckActiveJobStates = []string{"available", "pending", "running", "retryable", "scheduled"}
 
-// ReadMatchingLocalRecheckHandoffTarget loads one obligation only while its
-// exact due version and captured provider source are still current. It is used
-// by both provider retrieval and settlement workers; a changed configuration
-// fails closed instead of continuing against another endpoint.
+// Delivery queries use r for the obligation and j for the River row. Only a
+// settlement for the owned, current-source handoff may suppress redispatch.
+const matchingLocalRecheckExactClaimSQL = `j.args->>'recheck_id'=r.id::text
+	AND COALESCE(j.args->>'due_at',j.args->>'due')::timestamptz=r.next_recheck_at`
+
+const matchingLocalRecheckOwnsDeliverySQL = `(j.kind<>'` + MatchingLocalRecheckSettlementJobKind + `' OR EXISTS (
+	SELECT 1 FROM matching_local_recheck_handoff h
+	WHERE h.recheck_id=r.id AND h.due_at=r.next_recheck_at AND h.id::text=j.args->>'handoff_id'
+	  AND h.configuration_identity=(SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity')
+))`
+
+func matchingLocalRecheckHandoffOptions(queue string) *river.InsertOpts {
+	return &river.InsertOpts{
+		Queue: queue, MaxAttempts: 1,
+		UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{
+			rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning,
+			rivertype.JobStateRetryable, rivertype.JobStateScheduled,
+		}},
+	}
+}
+
+// ReadMatchingLocalRecheckHandoffTarget reads the exact due row, current source
+// and comparison inputs in a single snapshot. If there is an applicable
+// handoff, the fetch need not repeat HTTP and settlement can check its ID.
 func (repository *IncomingMatchCandidateRepository) ReadMatchingLocalRecheckHandoffTarget(
 	ctx context.Context, id uuid.UUID, due time.Time, source AutomaticFallbackProviderSource,
-) (*MatchingLocalRecheckTarget, bool, error) {
+) (*MatchingLocalRecheckTarget, *MatchingLocalRecheckHandoff, error) {
 	var target *MatchingLocalRecheckTarget
-	found := false
+	var handoff *MatchingLocalRecheckHandoff
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		found, err = matchingLocalRecheckHandoffCurrentTx(ctx, tx, id, due, source, false)
-		if err != nil || !found {
-			return err
-		}
-		target, _, err = readMatchingLocalRecheckTarget(ctx, tx, id, false)
-		if err != nil {
-			return err
-		}
-		found = target != nil
-		if found {
-			target.ProviderConfigurationIdentity = source.ConfigurationIdentity
-		}
-		return nil
+		target, handoff, err = readMatchingLocalRecheckHandoffTx(ctx, tx, id, due, source, false)
+		return err
 	})
-	if err != nil {
-		return nil, false, err
-	}
-	return target, found, nil
+	return target, handoff, err
 }
 
-// MatchingLocalRecheckSettlementPending reports whether a continuation for the
-// exact obligation is already durable. A retrieval replay must not enqueue a
-// second continuation, and the dispatch tick must not start a second fetch.
-func (repository *IncomingMatchCandidateRepository) MatchingLocalRecheckSettlementPending(
-	ctx context.Context, id uuid.UUID, due time.Time, configurationIdentity string,
-) (bool, error) {
-	var pending bool
-	err := repository.db.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM river_job
-		WHERE state IN (?) AND kind=? AND (args->>'recheck_id')::uuid=?
-			AND (args->>'due')::timestamptz=? AND args->>'configuration_identity'=?
-	)`, bun.List(matchingLocalRecheckActiveJobStates), MatchingLocalRecheckSettlementJobKind,
-		id, due, configurationIdentity).Scan(ctx, &pending)
-	return pending, err
-}
-
-// EnqueueMatchingLocalRecheckRetrieval atomically fences one due obligation to
-// one provider retrieval. The row lock, the due version, the captured
-// source/configuration, and River uniqueness all agree before the job exists.
-func (repository *IncomingMatchCandidateRepository) EnqueueMatchingLocalRecheckRetrieval(
-	ctx context.Context, expected MatchingLocalRecheckTarget, source AutomaticFallbackProviderSource,
-	client RiverInserter, args river.JobArgs, options *river.InsertOpts,
-) (bool, error) {
-	return repository.enqueueMatchingLocalRecheckHandoff(ctx, expected, source, client, args, options, true)
-}
-
-// EnqueueMatchingLocalRecheckSettlement atomically hands a completed retrieval
-// to the matching-local-recheck queue. It never reopens a moved obligation and
-// deduplicates an exact replay of the same due version and configuration.
-func (repository *IncomingMatchCandidateRepository) EnqueueMatchingLocalRecheckSettlement(
-	ctx context.Context, expected MatchingLocalRecheckTarget, source AutomaticFallbackProviderSource,
-	client RiverInserter, args river.JobArgs, options *river.InsertOpts,
-) (bool, error) {
-	return repository.enqueueMatchingLocalRecheckHandoff(ctx, expected, source, client, args, options, false)
-}
-
-func (repository *IncomingMatchCandidateRepository) enqueueMatchingLocalRecheckHandoff(
-	ctx context.Context, expected MatchingLocalRecheckTarget, source AutomaticFallbackProviderSource,
-	client RiverInserter, args river.JobArgs, options *river.InsertOpts, includeFetch bool,
-) (bool, error) {
-	if repository == nil || repository.db == nil || client == nil {
-		return false, errors.New("enqueue Local matching recheck handoff: repository and River client are required")
-	}
-	inserted := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
-			return fmt.Errorf("enqueue Local matching recheck handoff: lock provider configuration: %w", err)
-		}
-		current, err := matchingLocalRecheckHandoffCurrentTx(ctx, tx, expected.ID, expected.Next, source, true)
-		if err != nil {
+// DispatchMatchingLocalRecheck reuses an applicable result even if the previous
+// settlement delivery has disappeared or exhausted its attempts.
+func (repository *IncomingMatchCandidateRepository) DispatchMatchingLocalRecheck(
+	ctx context.Context, expected MatchingLocalRecheckTarget, source AutomaticFallbackProviderSource, client RiverInserter,
+) error {
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		target, handoff, err := readMatchingLocalRecheckHandoffTx(ctx, tx, expected.ID, expected.Next, source, true)
+		if err != nil || target == nil {
 			return err
 		}
-		if !current {
-			return errMatchingLocalRecheckHandoffStale
+		if handoff != nil {
+			return insertMatchingLocalRecheckSettlementTx(ctx, tx, client, target, handoff.ID)
 		}
-		pending, err := matchingLocalRecheckHandoffPendingTx(ctx, tx, expected.ID, expected.Next, source.ConfigurationIdentity, includeFetch)
-		if err != nil {
+		args := MatchingLocalRecheckFetchArgs{RecheckID: target.ID, Due: target.Next.UTC()}
+		_, err = client.InsertTx(ctx, tx.Tx, args, MusicBrainzFetchOpts(source.Endpoint, matchingLocalRecheckHandoffOptions(MusicBrainzFetchQueue)))
+		return err
+	})
+}
+
+// SaveMatchingLocalRecheckHandoff records evidence and its delivery together.
+// The due row is the only writer lock: independent targets do not conflict.
+func (repository *IncomingMatchCandidateRepository) SaveMatchingLocalRecheckHandoff(
+	ctx context.Context, expected MatchingLocalRecheckTarget, source AutomaticFallbackProviderSource,
+	retrieval json.RawMessage, failure string, client RiverInserter,
+) error {
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		target, handoff, err := readMatchingLocalRecheckHandoffTx(ctx, tx, expected.ID, expected.Next, source, true)
+		if err != nil || target == nil {
 			return err
 		}
-		if pending {
+		if target.LocalDigest != expected.LocalDigest || target.Threshold != expected.Threshold {
 			return nil
 		}
-		if _, err := client.InsertTx(ctx, tx.Tx, args, options); err != nil {
-			return fmt.Errorf("enqueue Local matching recheck handoff: %w", err)
+		if handoff == nil {
+			threshold, err := CanonicalMatchingLayoutThreshold(target.Threshold)
+			if err != nil {
+				return err
+			}
+			handoff = &MatchingLocalRecheckHandoff{ID: uuid.New()}
+			var encoded any
+			if retrieval != nil {
+				encoded = string(retrieval)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO matching_local_recheck_handoff
+				(recheck_id,id,due_at,provider_source_id,provider_id,endpoint,configuration_identity,threshold,local_digest,failure,retrieval)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?::jsonb)
+				ON CONFLICT (recheck_id) DO UPDATE SET
+					id=EXCLUDED.id,due_at=EXCLUDED.due_at,provider_source_id=EXCLUDED.provider_source_id,
+					provider_id=EXCLUDED.provider_id,endpoint=EXCLUDED.endpoint,configuration_identity=EXCLUDED.configuration_identity,
+					threshold=EXCLUDED.threshold,local_digest=EXCLUDED.local_digest,failure=EXCLUDED.failure,retrieval=EXCLUDED.retrieval`,
+				target.ID, handoff.ID, target.Next, source.ID, source.ProviderID, source.Endpoint,
+				source.ConfigurationIdentity, threshold, target.LocalDigest, failure, encoded); err != nil {
+				return fmt.Errorf("save Local matching recheck retrieval: %w", err)
+			}
 		}
-		inserted = true
-		return nil
+		return insertMatchingLocalRecheckSettlementTx(ctx, tx, client, target, handoff.ID)
 	})
-	if errors.Is(err, errMatchingLocalRecheckHandoffStale) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return inserted, nil
 }
 
-// matchingLocalRecheckHandoffCurrentTx re-checks the due version and the exact
-// captured provider source under the caller's transaction.
-func matchingLocalRecheckHandoffCurrentTx(
-	ctx context.Context, tx bun.Tx, id uuid.UUID, due time.Time, source AutomaticFallbackProviderSource, lock bool,
-) (bool, error) {
-	if id == uuid.Nil || due.IsZero() || source.ID == uuid.Nil || source.ProviderID == uuid.Nil ||
-		source.Endpoint == "" || source.ConfigurationIdentity == "" {
-		return false, nil
+func insertMatchingLocalRecheckSettlementTx(
+	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, handoffID uuid.UUID,
+) error {
+	args := MatchingLocalRecheckSettlementArgs{RecheckID: target.ID, Due: target.Next.UTC(), HandoffID: handoffID}
+	_, err := client.InsertTx(ctx, tx.Tx, args, matchingLocalRecheckHandoffOptions(MatchingLocalRecheckQueue))
+	return err
+}
+
+func readMatchingLocalRecheckHandoffTx(ctx context.Context, tx bun.Tx, id uuid.UUID, due time.Time,
+	source AutomaticFallbackProviderSource, lock bool,
+) (*MatchingLocalRecheckTarget, *MatchingLocalRecheckHandoff, error) {
+	if id == uuid.Nil || due.IsZero() || source.ID == uuid.Nil || source.ConfigurationIdentity == "" {
+		return nil, nil, nil
 	}
-	var stored struct {
-		State string    `bun:"state"`
-		Next  time.Time `bun:"next_recheck_at"`
-	}
-	obligationQuery := `SELECT state,next_recheck_at FROM matching_local_recheck WHERE id=?`
 	if lock {
-		obligationQuery += ` FOR UPDATE`
+		var owned uuid.UUID
+		err := tx.NewRaw(`SELECT id FROM matching_local_recheck
+			WHERE id=? AND next_recheck_at=? AND state='waiting' FOR UPDATE`, id, due).Scan(ctx, &owned)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	err := tx.NewRaw(obligationQuery, id).Scan(ctx, &stored)
+	var current bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM provider_source p JOIN app_setting s ON s.setting_name='musicbrainz_config_identity'
+		WHERE p.id=? AND p.provider_id=? AND p.endpoint=? AND p.configuration_identity=?
+		  AND s.setting_value=p.configuration_identity
+	)`, source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity).Scan(ctx, &current); err != nil || !current {
+		return nil, nil, err
+	}
+	target, _, err := readMatchingLocalRecheckTarget(ctx, tx, id, false)
+	if err != nil || target == nil || !target.Next.Equal(due) {
+		return nil, nil, err
+	}
+	target.ProviderConfigurationIdentity = source.ConfigurationIdentity
+	threshold, err := CanonicalMatchingLayoutThreshold(target.Threshold)
+	if err != nil {
+		return nil, nil, err
+	}
+	var handoff MatchingLocalRecheckHandoff
+	err = tx.NewRaw(`SELECT id,failure,retrieval FROM matching_local_recheck_handoff
+		WHERE recheck_id=? AND due_at=? AND provider_source_id=? AND provider_id=? AND endpoint=?
+		  AND configuration_identity=? AND threshold=? AND local_digest=?`,
+		id, due, source.ID, source.ProviderID, source.Endpoint, source.ConfigurationIdentity, threshold, target.LocalDigest).
+		Scan(ctx, &handoff)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return target, nil, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read Local matching recheck handoff target: %w", err)
+		return nil, nil, err
 	}
-	if stored.State != "waiting" || !stored.Next.Equal(due) {
-		return false, nil
-	}
-	var identity string
-	if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read Local matching recheck provider configuration: %w", err)
-	}
-	if identity != source.ConfigurationIdentity {
-		return false, nil
-	}
-	providerQuery := `SELECT id,provider_id,namespace,endpoint,configuration_identity FROM provider_source WHERE id=?`
-	if lock {
-		providerQuery += ` FOR SHARE`
-	}
-	var provider ProviderSource
-	if err := tx.NewRaw(providerQuery, source.ID).Scan(ctx, &provider); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, fmt.Errorf("read Local matching recheck provider source: %w", err)
-	}
-	if provider.ProviderID != source.ProviderID || provider.Endpoint != source.Endpoint ||
-		provider.ConfigurationIdentity != source.ConfigurationIdentity {
-		return false, nil
-	}
-	return true, nil
-}
-
-func matchingLocalRecheckHandoffPendingTx(
-	ctx context.Context, tx bun.Tx, id uuid.UUID, due time.Time, configurationIdentity string, includeFetch bool,
-) (bool, error) {
-	kinds := []string{MatchingLocalRecheckSettlementJobKind}
-	if includeFetch {
-		kinds = append([]string{MatchingLocalRecheckFetchJobKind}, kinds...)
-	}
-	var pending bool
-	err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM river_job
-		WHERE state IN (?) AND kind IN (?) AND (args->>'recheck_id')::uuid=?
-			AND (args->>'due')::timestamptz=? AND args->>'configuration_identity'=?
-	)`, bun.List(matchingLocalRecheckActiveJobStates), bun.List(kinds), id, due, configurationIdentity).Scan(ctx, &pending)
-	if err != nil {
-		return false, fmt.Errorf("read Local matching recheck pending handoff: %w", err)
-	}
-	return pending, nil
+	return target, &handoff, nil
 }

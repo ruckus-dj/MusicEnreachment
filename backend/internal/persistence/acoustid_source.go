@@ -29,6 +29,9 @@ func ensureAcoustIDProviderSource(ctx context.Context, tx bun.Tx) (ProviderSourc
 	if err := tx.NewRaw(`SELECT id FROM provider WHERE code=?`, acoustIDProviderCode).Scan(ctx, &providerID); err != nil {
 		return ProviderSource{}, err
 	}
+	if err := lockProviderProjectionMembership(ctx, tx, providerID); err != nil {
+		return ProviderSource{}, err
+	}
 	if _, err := tx.NewRaw(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
 		VALUES(?,?,?,?,?) ON CONFLICT(provider_id,namespace) DO UPDATE SET endpoint=EXCLUDED.endpoint,
 		configuration_identity=EXCLUDED.configuration_identity,updated_at=now()`, sourceID, providerID, namespace, acoustIDOfficialEndpoint, acoustIDSourceIdentity).Exec(ctx); err != nil {

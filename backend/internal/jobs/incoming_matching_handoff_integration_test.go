@@ -381,7 +381,7 @@ func startMatchingHandoffForTest(t *testing.T, ctx context.Context, databaseURL 
 	t.Cleanup(stop)
 	go func() {
 		defer close(done)
-		RunIncomingMatchingHandoff(listenerCtx, config, pool, drain, slog.Default())
+		RunIncomingMatchingHandoff(listenerCtx, config, pool, drain, IncomingMatchingHandoffRecovery{}, slog.Default())
 	}()
 	return stop
 }

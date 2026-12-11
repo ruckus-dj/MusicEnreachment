@@ -25,7 +25,7 @@ const (
 // PublicationReconciliationNoop is an ephemeral evaluation capability. It is
 // never persisted; acknowledgement repeats the audio-quality decision in its transaction.
 type PublicationReconciliationNoop struct {
-	guard         PublicationReconciliationDeliveryGuard
+	guard         PendingPublicationUpdate
 	releaseID     uuid.UUID
 	endpoint      string
 	configuration string
@@ -37,7 +37,7 @@ type PublicationReconciliationDecision struct {
 	Noop   *PublicationReconciliationNoop
 }
 
-func (repository *SetupManagerRepository) EvaluatePublicationReconciliationCurrent(ctx context.Context, releaseID uuid.UUID, guard PublicationReconciliationDeliveryGuard, endpoint, configuration string) (PublicationReconciliationDecision, error) {
+func (repository *SetupManagerRepository) EvaluatePublicationReconciliationCurrent(ctx context.Context, releaseID uuid.UUID, guard PendingPublicationUpdate, endpoint, configuration string) (PublicationReconciliationDecision, error) {
 	var decision PublicationReconciliationDecision
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
@@ -50,7 +50,7 @@ func (repository *SetupManagerRepository) EvaluatePublicationReconciliationCurre
 	return decision, nil
 }
 
-func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationNoop(ctx context.Context, guard PublicationReconciliationDeliveryGuard, witness *PublicationReconciliationNoop) (bool, error) {
+func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationNoop(ctx context.Context, guard PendingPublicationUpdate, witness *PublicationReconciliationNoop) (bool, error) {
 	if witness == nil || witness.guard != guard {
 		return false, fmt.Errorf("acknowledge publication no-op: invalid witness")
 	}
@@ -63,7 +63,7 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationNo
 		if decision.Action != AllNoop || decision.Noop == nil || *decision.Noop != *witness {
 			return nil
 		}
-		acknowledged, err = repository.AcknowledgePublicationReconciliationDeliveryWith(ctx, tx, guard)
+		acknowledged, err = repository.AcknowledgePendingPublicationUpdateWith(ctx, tx, guard)
 		return err
 	})
 	return acknowledged && err == nil, err
@@ -75,7 +75,7 @@ type reconciliationPosition struct {
 	RecordingID *uuid.UUID `bun:"recording_id,type:uuid,nullzero"`
 }
 
-func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, guard PublicationReconciliationDeliveryGuard, endpoint, configuration string) (PublicationReconciliationDecision, error) {
+func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, guard PendingPublicationUpdate, endpoint, configuration string) (PublicationReconciliationDecision, error) {
 	if releaseID == uuid.Nil || guard.PositionID == uuid.Nil {
 		return PublicationReconciliationDecision{}, fmt.Errorf("evaluate publication reconciliation: position and release are required")
 	}
@@ -181,10 +181,10 @@ func (repository *SetupManagerRepository) evaluatePublicationReconciliationCurre
 	if action == AllNoop && audioErr != nil {
 		return PublicationReconciliationDecision{}, audioErr
 	}
-	// Delivery locks are always last, after domain and policy facts. No-op ACK
+	// The pending generation lock is last, after domain and policy facts. No-op ACK
 	// subsequently reuses this exact guard, not a newer requested generation.
-	event, err := repository.lockPublicationReconciliationDelivery(ctx, tx, guard)
-	if err != nil || event == nil {
+	pending, err := lockPendingPublicationUpdate(ctx, tx, guard)
+	if err != nil || !pending {
 		return PublicationReconciliationDecision{}, errors.Join(err, ErrPublicationAdmissionConflict)
 	}
 	decision := PublicationReconciliationDecision{Action: action}

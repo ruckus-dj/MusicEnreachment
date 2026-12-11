@@ -24,7 +24,7 @@ const snapshot: OperationsPipelineSnapshot = {
         {
           kind: "provider_release_lookup",
           operationId: "6a3c8e15-5d2b-4a97-9c04-7f1e6b2d8806",
-          providerState: "waiting_limit",
+          providerState: "waiting_http_slot",
         },
       ],
     },
@@ -65,7 +65,7 @@ it("keeps list loading and error roles out of the background summary", () => {
   expect(container.querySelector('[role="alert"]')).toBeNull();
 });
 
-it("reports pool capacity, provider waits, subprocesses and identifiable runs", () => {
+it("reports pool capacity, provider steps, subprocesses and identifiable runs", () => {
   render(<OperationsPipelinePanel locale="en" pipeline={snapshot} />);
   const region = screen.getByRole("region", {
     name: "Background pipeline",
@@ -77,7 +77,7 @@ it("reports pool capacity, provider waits, subprocesses and identifiable runs", 
   expect(scanPool).toHaveTextContent("2 ready");
   expect(scanPool).toHaveTextContent(`Operation ${operationId}`);
 
-  expect(region).toHaveTextContent("Waiting for limit");
+  expect(region).toHaveTextContent("Waiting for an HTTP slot");
   expect(region).toHaveTextContent("2 / 4 in use");
   const runs = within(region).getByRole("list", { name: "Scan runs" });
   expect(runs).toHaveTextContent("Attempt 2");
@@ -139,7 +139,7 @@ it("uses Russian product copy for headings, waits and runs", () => {
   expect(within(region).getByText("Очереди")).toBeVisible();
   expect(within(region).getByText("Тяжёлые подпроцессы")).toBeVisible();
   expect(within(region).getByText("2 / 4 используется")).toBeVisible();
-  expect(within(region).getByText("Ожидает лимита")).toBeVisible();
+  expect(within(region).getByText("Ожидание слота HTTP")).toBeVisible();
   expect(within(region).getByText("Прогоны сканирования")).toBeVisible();
   expect(within(region).getByText("Выполняется")).toBeVisible();
   expect(within(region).getByText("18 в ожидании")).toBeVisible();
