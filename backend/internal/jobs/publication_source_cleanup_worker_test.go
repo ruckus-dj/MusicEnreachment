@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -84,7 +85,12 @@ func TestPublicationSourceCleanupWorkerOutcomeAcknowledgements(t *testing.T) {
 			worker := NewPublicationSourceCleanupWorker(publicationSourceCleanupExecutorFunc(func(context.Context, uuid.UUID, int64, int) (service.PublicationSourceCleanupRunOutcome, error) {
 				return test.outcome, test.err
 			}))
-			err := worker.Work(context.Background(), publicationSourceCleanupTestJob(uuid.New(), 91, 3))
+			ctx, diagnostic := deliverydiagnostic.WithOutcome(t.Context())
+			err := worker.Work(ctx, publicationSourceCleanupTestJob(uuid.New(), 91, 3))
+			wantFailure := test.outcome == service.PublicationSourceCleanupFailed || test.outcome == service.PublicationSourceCleanupRecoveryRequired
+			if _, reported := diagnostic(); reported != wantFailure {
+				t.Fatalf("reported acknowledged failure = %v, want %v", reported, wantFailure)
+			}
 			if test.wantErr == nil && err != nil {
 				t.Fatalf("Work() error = %v, want nil", err)
 			}
@@ -128,6 +134,21 @@ func TestPublicationSourceCleanupWorkerDoesNotAcknowledgeBeforeExecutorReturns(t
 	close(allowReturn)
 	if err := <-result; err != nil {
 		t.Fatalf("Work() error = %v, want ACK after executor return", err)
+	}
+}
+
+func TestPublicationSourceCleanupWorkerReportsRecoveryFailureOnAcknowledgement(t *testing.T) {
+	t.Parallel()
+
+	worker := NewPublicationSourceCleanupWorker(publicationSourceCleanupExecutorFunc(func(context.Context, uuid.UUID, int64, int) (service.PublicationSourceCleanupRunOutcome, error) {
+		return service.PublicationSourceCleanupRecoveryRequired, context.DeadlineExceeded
+	}))
+	ctx, diagnostic := deliverydiagnostic.WithOutcome(t.Context())
+	if err := worker.Work(ctx, publicationSourceCleanupTestJob(uuid.New(), 100, 1)); err != nil {
+		t.Fatalf("recovery outcome must remain acknowledged: %v", err)
+	}
+	if outcome, ok := diagnostic(); !ok || outcome.Reason != "deadline_exceeded" {
+		t.Fatalf("lost confirmed cleanup failure: %+v, %v", outcome, ok)
 	}
 }
 

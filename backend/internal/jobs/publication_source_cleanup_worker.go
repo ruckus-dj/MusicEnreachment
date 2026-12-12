@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -59,7 +60,19 @@ func (worker *PublicationSourceCleanupWorker) Work(ctx context.Context, job *riv
 			return maintenanceDeliveryError{"execute publication source cleanup delivery", executeErr}
 		}
 		return nil
-	case service.PublicationSourceCleanupCancelled, service.PublicationSourceCleanupFailed, service.PublicationSourceCleanupRecoveryRequired:
+	case service.PublicationSourceCleanupFailed, service.PublicationSourceCleanupRecoveryRequired:
+		if executeErr == nil {
+			// A fenced business failure can be reported without a Go error.
+			// This fallback does not overwrite more specific facts from the runner.
+			deliverydiagnostic.ReportFailure(ctx, deliverydiagnostic.Outcome{
+				Reason: "reason_unknown", Stage: deliverydiagnostic.StageCleaningUp,
+				Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleSourceFile,
+			})
+		} else {
+			acknowledgeChildFailure(ctx, executeErr)
+		}
+		return nil
+	case service.PublicationSourceCleanupCancelled:
 		return nil
 	case service.PublicationSourceCleanupBlocked:
 		return cleanupWorkerBlockedError(executeErr)

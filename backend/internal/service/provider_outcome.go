@@ -1,15 +1,48 @@
 package service
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/uptrace/bun/driver/pgdriver"
 )
 
-func providerOutcome(code string, status int) deliverydiagnostic.Outcome {
+// providerOutcomeWithCause keeps facts known at the failure site (SQLSTATE and
+// database action) before the reason is reduced to a safe allowlisted code.
+func providerOutcomeWithCause(code string, status int, cause error) deliverydiagnostic.Outcome {
+	outcome := deliverydiagnostic.NewOutcome(providerReason(code), status)
+	if cause != nil {
+		outcome.SQLState = deliverydiagnostic.SQLStateOf(cause)
+		outcome.DatabaseAction = deliverydiagnostic.DatabaseActionOf(cause)
+		if outcome.Reason == "database_error" && deliverydiagnostic.IsContentionSQLState(outcome.SQLState) {
+			outcome.Reason = "database_contention"
+		}
+	}
+	return outcome
+}
+
+func providerOutcomeAtStage(outcome deliverydiagnostic.Outcome, stage deliverydiagnostic.Stage) deliverydiagnostic.Outcome {
+	outcome.Stage = stage
+	switch stage {
+	case deliverydiagnostic.StageReadingCache:
+		outcome.Role = deliverydiagnostic.RoleProviderCache
+	case deliverydiagnostic.StageSavingResult:
+		outcome.Action = deliverydiagnostic.ActionPersistResult
+		outcome.Role = deliverydiagnostic.RoleProviderCache
+	case deliverydiagnostic.StageHTTPRequest:
+		outcome.Action = deliverydiagnostic.ActionProviderRequest
+		outcome.Role = deliverydiagnostic.RoleProviderResponse
+	case deliverydiagnostic.StageProcessingResponse:
+		outcome.Role = deliverydiagnostic.RoleProviderResponse
+	}
+	return outcome
+}
+
+func providerReason(code string) string {
 	switch code {
 	case "network_failure":
 		code = "network_error"
@@ -22,7 +55,7 @@ func providerOutcome(code string, status int) deliverydiagnostic.Outcome {
 	case "provider_configuration_changed", "configuration_changed", "configuration_unavailable", "source_changed":
 		code = "inputs_changed"
 	}
-	return deliverydiagnostic.NewOutcome(code, status)
+	return code
 }
 
 func providerDatabaseFailure(cause error) bool {
@@ -30,4 +63,17 @@ func providerDatabaseFailure(cause error) bool {
 	var postgresError pgdriver.Error
 	return errors.As(cause, &postgresState) || errors.As(cause, &postgresError) ||
 		errors.Is(cause, driver.ErrBadConn) || errors.Is(cause, sql.ErrConnDone) || errors.Is(cause, sql.ErrTxDone)
+}
+
+// providerObservedStage reports the last stage the delivery actually entered,
+// preferring a live provider stage over a completed stage's failure marker.
+func providerObservedStage(ctx context.Context) deliverydiagnostic.Stage {
+	delivery, ok := provideractivity.DeliveryFromContext(ctx)
+	if !ok {
+		return ""
+	}
+	if stage, active := provideractivity.CurrentStage(delivery); active {
+		return deliverydiagnostic.Stage(stage)
+	}
+	return deliverydiagnostic.Stage(provideractivity.FailedStage(ctx))
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 )
@@ -47,7 +48,7 @@ func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDir
 	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, work.close())
+			resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(work.close(), deliverydiagnostic.ActionCloseStaging))
 		}
 	}()
 	creator, ok := work.parent.(sourcefs.OutputDirectoryModeCreator)
@@ -56,7 +57,7 @@ func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDir
 	}
 	work.dir, err = creator.CreateDirExclusiveWithMode(ctx, work.locator.DirectoryName, 0o700)
 	if err != nil {
-		return nil, fmt.Errorf("create private publication staging: %w", err)
+		return nil, stagingFailure(fmt.Errorf("create private publication staging: %w", err), deliverydiagnostic.ActionCreateStagingDirectory, deliverydiagnostic.RolePublicationStaging)
 	}
 	work.created = true
 	if err := work.identifyDirectory(ctx); err != nil {
@@ -64,7 +65,7 @@ func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDir
 	}
 	lock, err := work.dir.CreateExclusive(ctx, publicationStagingWriterLock)
 	if err != nil {
-		return nil, fmt.Errorf("create publication delivery lease: %w", err)
+		return nil, stagingFailure(fmt.Errorf("create publication delivery lease: %w", err), deliverydiagnostic.ActionCreateWriterMarker, deliverydiagnostic.RoleWriterMarker)
 	}
 	err = lock.BorrowRead(ctx, func(file *os.File) error {
 		var err error
@@ -74,13 +75,40 @@ func createSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDir
 	if err == nil {
 		err = lock.Sync(ctx)
 	}
-	if err := errors.Join(err, lock.Close()); err != nil {
+	if err := deliverydiagnostic.WithCleanup(
+		stagingFailure(err, deliverydiagnostic.ActionInitializeWriterMarker, deliverydiagnostic.RoleWriterMarker),
+		stagingCleanupFailure(lock.Close(), deliverydiagnostic.ActionCloseWriterMarker),
+	); err != nil {
 		return nil, fmt.Errorf("initialize publication delivery lease: %w", err)
 	}
 	if err := work.acquireLease(ctx); err != nil {
-		return nil, err
+		return nil, stagingFailure(err, deliverydiagnostic.ActionAcquireWriterMarker, deliverydiagnostic.RoleWriterMarker)
 	}
 	return work, nil
+}
+
+func stagingFailure(err error, action deliverydiagnostic.Action, role deliverydiagnostic.Role) error {
+	facts := deliverydiagnostic.Facts{Stage: deliverydiagnostic.StagePreparingFile, Action: action, Role: role}
+	switch {
+	case errors.Is(err, sourcefs.ErrStagedWitnessUnavailable):
+		facts.Reason = deliverydiagnostic.ReasonFileWitnessUnavailable
+	case errors.Is(err, errSimplePublicationStagingBusy):
+		facts.Reason = "resource_busy"
+	case errors.Is(err, fs.ErrPermission):
+		facts.Reason = deliverydiagnostic.ReasonPermissionDenied
+		facts.NextStep = deliverydiagnostic.NextCheckPermissions
+	}
+	return deliverydiagnostic.WithFacts(err, facts)
+}
+
+func stagingCleanupFailure(err error, action deliverydiagnostic.Action) error {
+	role := deliverydiagnostic.RolePublicationStaging
+	if action == deliverydiagnostic.ActionCloseWriterMarker {
+		role = deliverydiagnostic.RoleWriterMarker
+	}
+	return deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
+		Stage: deliverydiagnostic.StageCleaningUp, Action: action, Role: role,
+	})
 }
 
 func openSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirectory, outputRoot, targetRelative string, locator simplePublicationStagingLocator) (_ *simplePublicationStaging, resultErr error) {
@@ -94,7 +122,7 @@ func openSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirec
 	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = errors.Join(resultErr, work.close())
+			resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(work.close(), deliverydiagnostic.ActionCloseStaging))
 		}
 	}()
 	work.dir, err = openExistingPublicationStagingDir(ctx, work.parent, locator.DirectoryName)
@@ -105,7 +133,13 @@ func openSimplePublicationStaging(ctx context.Context, root sourcefs.OutputDirec
 		return nil, err
 	}
 	if err := work.acquireLease(ctx); err != nil {
-		return nil, err
+		facts := deliverydiagnostic.Facts{Action: deliverydiagnostic.ActionAcquireWriterMarker, Role: deliverydiagnostic.RoleWriterMarker}
+		if errors.Is(err, errSimplePublicationStagingBusy) {
+			facts.Reason = "resource_busy"
+		} else if errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
+			facts.Reason = deliverydiagnostic.ReasonFileWitnessUnavailable
+		}
+		return nil, deliverydiagnostic.WithFacts(err, facts)
 	}
 	return work, nil
 }

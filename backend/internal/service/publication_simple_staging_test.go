@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 )
@@ -26,12 +27,21 @@ func TestSimplePublicationStagingWriterCreationFailureBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := openSimpleStagingTestRoot(t, output)
-	primary := errors.New("injected writer creation failure")
+	primary := &os.PathError{Op: "open", Path: "private-staging-path", Err: fs.ErrPermission}
 	closing := errors.New("injected staging close failure")
 	wrapped := &failingSimpleStagingRoot{OutputDirectory: root, primary: primary, closing: closing}
 	work, err := createSimplePublicationStaging(t.Context(), wrapped, output, "track.flac")
 	if work != nil || !errors.Is(err, primary) || !errors.Is(err, closing) {
 		t.Fatalf("work=%v error=%v; want both creation and close failures", work, err)
+	}
+	mainErr, cleanupErr := deliverydiagnostic.SplitCleanup(err)
+	if facts := deliverydiagnostic.FactsOf(mainErr); facts.Action != deliverydiagnostic.ActionCreateWriterMarker ||
+		facts.Role != deliverydiagnostic.RoleWriterMarker || facts.Reason != deliverydiagnostic.ReasonPermissionDenied ||
+		facts.NextStep != deliverydiagnostic.NextCheckPermissions {
+		t.Fatalf("primary diagnostic = %+v", facts)
+	}
+	if facts := deliverydiagnostic.FactsOf(cleanupErr); facts.Action != deliverydiagnostic.ActionCloseStaging || facts.Stage != deliverydiagnostic.StageCleaningUp {
+		t.Fatalf("cleanup diagnostic = %+v", facts)
 	}
 	entries, err := os.ReadDir(output)
 	if err != nil {
@@ -59,6 +69,10 @@ func TestSimplePublicationStagingWitnessFailureBaseline(t *testing.T) {
 	work, err := createSimplePublicationStaging(t.Context(), wrapped, output, "track.flac")
 	if work != nil || !errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
 		t.Fatalf("work=%v error=%v; want witness failure", work, err)
+	}
+	if facts := deliverydiagnostic.FactsOf(err); facts.Reason != deliverydiagnostic.ReasonFileWitnessUnavailable ||
+		facts.Action != deliverydiagnostic.ActionInitializeWriterMarker {
+		t.Fatalf("writer witness diagnostic = %+v", facts)
 	}
 	entries, err := os.ReadDir(filepath.Join(output, wrapped.createdName))
 	if err != nil || len(entries) != 1 || entries[0].Name() != publicationStagingWriterLock {

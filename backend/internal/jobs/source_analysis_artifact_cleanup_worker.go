@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -50,10 +51,28 @@ func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job
 	if err := worker.operations.RunningForDelivery(ctx, operation, "cleaning_artifacts"); err != nil {
 		return err
 	}
+	var firstCleanupFailure error
+	recordCleanupFailure := func(err error) {
+		if firstCleanupFailure != nil {
+			return
+		}
+		facts := deliverydiagnostic.Facts{
+			Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionCleanup, Role: deliverydiagnostic.RoleAnalysisArtifact,
+		}
+		switch {
+		case errors.Is(err, sourcefs.ErrRegisteredArtifactChanged):
+			facts.Reason = "inputs_changed"
+			facts.NextStep = deliverydiagnostic.NextCheckInputs
+		case errors.Is(err, sourcefs.ErrStagedWitnessUnavailable):
+			facts.Reason = deliverydiagnostic.ReasonFileWitnessUnavailable
+		}
+		firstCleanupFailure = deliverydiagnostic.WithFacts(err, facts)
+	}
 	err = worker.repository.RunSourceAnalysisArtifactCleanupDelivery(ctx, fence, func(ctx context.Context, artifact persistence.SourceAnalysisArtifact) (persistence.SourceAnalysisArtifactCleanupOutcome, error) {
 		started := time.Now()
 		if artifact.CleanupWorkDirectory == "" {
 			logMaintenanceOutcome(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, "work_directory_missing", true)
+			recordCleanupFailure(errors.New("registered work directory is unavailable"))
 			return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "The registered work directory is unavailable."}, nil
 		}
 		outcome, err := worker.cleaner.RemoveRegisteredWitness(ctx, artifact.CleanupWorkDirectory, artifact.RelativeOutputPath, artifact.FileWitness)
@@ -63,6 +82,7 @@ func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job
 		}
 		logMaintenanceOutcome(ctx, "staged artifact cleanup", operation.ID, job.ID, job.Attempt, "unlink", started, reason, err != nil)
 		if err != nil {
+			recordCleanupFailure(err)
 			if errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) || errors.Is(err, sourcefs.ErrStagedWitnessUnavailable) {
 				return persistence.SourceAnalysisArtifactCleanupOutcome{SafeError: "The staged file no longer has a verifiable identity. No file was removed."}, nil
 			}
@@ -77,6 +97,7 @@ func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job
 		return persistence.SourceAnalysisArtifactCleanupOutcome{Succeeded: true}, nil
 	})
 	if err == nil {
+		acknowledgeChildFailure(ctx, firstCleanupFailure)
 		worker.operations.Notify(operation.ID)
 	}
 	return err

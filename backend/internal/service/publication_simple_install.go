@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -112,15 +113,19 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	retain := false
 	defer func() {
 		if work == nil {
-			resultErr = errors.Join(resultErr, removeSimplePublicationTempDir(tempDir, commands))
+			resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(
+				removeSimplePublicationTempDir(tempDir, commands), deliverydiagnostic.ActionRemoveStaging,
+			))
 			return
 		}
 		if !retain && !commands.QuiescenceUnknown() {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			resultErr = errors.Join(resultErr, work.prunePreparation(cleanupCtx, ""), work.cleanup(cleanupCtx, targetName, nil))
+			resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(errors.Join(
+				work.prunePreparation(cleanupCtx, ""), work.cleanup(cleanupCtx, targetName, nil),
+			), deliverydiagnostic.ActionRemoveStaging))
 		}
-		resultErr = errors.Join(resultErr, work.close())
+		resultErr = deliverydiagnostic.WithCleanup(resultErr, stagingCleanupFailure(work.close(), deliverydiagnostic.ActionCloseStaging))
 	}()
 	inputPath := targetAbsolute
 	currentInspectionPath := ""

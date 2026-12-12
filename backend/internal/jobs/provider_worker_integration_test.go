@@ -704,7 +704,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	diagnostic, recorded := readDeliveryDiagnostic(failedDelivery)
+	diagnostic, recorded := readDeliveryDiagnostic(failedDelivery, failedDelivery.Attempt)
 	if !recorded || !diagnostic.Failed || diagnostic.Reason != "http_status" || diagnostic.HTTPStatus != http.StatusServiceUnavailable ||
 		strings.Contains(string(failedDelivery.Metadata), "queue-test-key") ||
 		strings.Contains(string(failedDelivery.Metadata), "provider-private-body") ||

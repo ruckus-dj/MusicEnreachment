@@ -902,12 +902,12 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 		code = "database_error"
 		safe = "The MusicBrainz lookup could not access saved data. Cached data was retained."
 	case safe == "":
-		code = "unknown"
+		code = "reason_unknown"
 		safe = "MusicBrainz lookup failed for an unknown reason. Cached data was retained."
 	default:
 		safe += " Cached data was retained."
 	}
-	outcome := providerOutcome(code, status)
+	outcome := providerOutcomeAtStage(providerOutcomeWithCause(code, status, cause), deliverydiagnostic.Stage(activeStage))
 	attrs := []any{"operation_id", operation.ID, "execution_epoch", epoch, "reason", outcome.Reason}
 	if tracked {
 		attrs = append(attrs, "job_id", delivery.RiverJobID, "attempt", delivery.Attempt)

@@ -140,8 +140,8 @@ func TestPublicationWorkerCurrentFirstContentionSnooze(t *testing.T) {
 			if !errors.As(err, &diagnosed) || !errors.Is(diagnosed.reason, postgres) {
 				t.Fatalf("snooze lost its PostgreSQL cause: %v", err)
 			}
-			if reason, _ := safeDeliveryError(t.Context(), err); reason != "database_contention" {
-				t.Errorf("snooze reason = %q, want database_contention", reason)
+			if facts, _ := safeDeliveryError(t.Context(), err); facts.Reason != "database_contention" {
+				t.Errorf("snooze reason = %q, want database_contention", facts.Reason)
 			}
 		})
 	}

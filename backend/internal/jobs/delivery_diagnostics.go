@@ -47,28 +47,28 @@ func diagnoseDelivery(logger *slog.Logger) river.WorkerMiddlewareFunc {
 			if recover() != nil {
 				// Let River retain its normal panic recovery, but not the value
 				// supplied by the worker (which could contain credentials).
-				logDeliveryExecution(ctx, logger, attrs, start, "worker_panic", 0, nil)
-				recordDeliveryReason(ctx, job, deliveryDiagnostic{Reason: "worker_panic"})
+				facts := executionFacts(ctx, deliverydiagnostic.Facts{Reason: "worker_panic", Impact: deliverydiagnostic.ImpactFailed})
+				logDeliveryExecution(ctx, logger, attrs, start, facts)
+				recordDeliveryReason(ctx, job, deliveryDiagnostic{Facts: facts})
 				panic(deliveryErrorPrefix + "worker_panic")
 			}
 		}()
 		finishAction := observeWorkerAction(ctx, job.Kind)
 		err := work(ctx)
 		finishAction(err)
-		reason, safeErr := safeDeliveryError(ctx, err)
-		providerReason, status := deliveryProviderFailure(err)
-		if reason != providerReason || status < 100 || status > 599 {
-			status = 0
-		}
+		facts, safeErr := safeDeliveryError(ctx, err)
 		if outcome, settled := settledOutcome(); err == nil && settled {
-			reason, status = outcome.Reason, outcome.HTTPStatus
-			recordDeliveryReason(ctx, job, deliveryDiagnostic{Reason: reason, HTTPStatus: status, Failed: true})
+			facts = executionFacts(ctx, outcome)
+			if facts.Impact == "" {
+				facts.Impact = deliverydiagnostic.ImpactFailed
+			}
+			recordDeliveryReason(ctx, job, deliveryDiagnostic{Facts: facts, Failed: true})
 		}
-		logDeliveryExecution(ctx, logger, attrs, start, reason, status, err)
+		logDeliveryExecution(ctx, logger, attrs, start, facts)
 		if err != nil {
 			var cancelled *river.JobCancelError
 			recordDeliveryReason(ctx, job, deliveryDiagnostic{
-				Reason: reason, HTTPStatus: status, Cancelled: errors.As(safeErr, &cancelled),
+				Facts: facts, Cancelled: errors.As(safeErr, &cancelled),
 			})
 		}
 		return safeErr
@@ -76,10 +76,9 @@ func diagnoseDelivery(logger *slog.Logger) river.WorkerMiddlewareFunc {
 }
 
 type deliveryDiagnostic struct {
-	Reason      string    `json:"delivery_reason"`
+	deliverydiagnostic.Facts
 	AttemptedAt time.Time `json:"delivery_attempted_at"`
 	Attempt     int       `json:"delivery_attempt"`
-	HTTPStatus  int       `json:"delivery_http_status,omitempty"`
 	Cancelled   bool      `json:"delivery_cancelled,omitempty"`
 	Failed      bool      `json:"delivery_failed,omitempty"`
 }
@@ -101,37 +100,42 @@ func acknowledgeChildFailure(ctx context.Context, err error) {
 	if err == nil {
 		return
 	}
-	reason := classifyBackgroundError(err)
-	code, status := deliveryProviderFailure(err)
-	if reason != code || status < 100 || status > 599 {
-		status = 0
-	}
-	deliverydiagnostic.ReportFailure(ctx, deliverydiagnostic.Outcome{Reason: reason, HTTPStatus: status})
+	deliverydiagnostic.ReportFailure(ctx, describeDeliveryCause(err))
 }
 
-func logDeliveryExecution(ctx context.Context, logger *slog.Logger, attrs []slog.Attr, start time.Time, reason string, status int, err error) {
+func logDeliveryExecution(ctx context.Context, logger *slog.Logger, attrs []slog.Attr, start time.Time, facts deliverydiagnostic.Facts) {
 	level := slog.LevelDebug
-	if reason != "acknowledged" {
+	if facts.Reason != "acknowledged" {
 		level = slog.LevelInfo
 	}
 	attrs = append(attrs,
 		slog.String("stage", "worker_execution"),
-		slog.String("reason", reason),
+		slog.String("reason", facts.Reason),
 		slog.Int64("duration_ms", time.Since(start).Milliseconds()))
-	if status != 0 {
-		attrs = append(attrs, slog.Int("http_status", status))
-	}
-	var snoozed deliverySnooze
-	if errors.As(err, &snoozed) {
-		err = snoozed.reason
-	}
-	if code := deliverySQLState(err); code != "" {
-		attrs = append(attrs, slog.String("sqlstate", code))
-		if action := deliverydiagnostic.DatabaseActionOf(err); action != "" {
-			attrs = append(attrs, slog.String("database_action", string(action)))
+	logger.LogAttrs(ctx, level, "background delivery", appendDiagnosticAttrs(attrs, facts)...)
+}
+
+func appendDiagnosticAttrs(attrs []slog.Attr, facts deliverydiagnostic.Facts) []slog.Attr {
+	for _, field := range []struct{ key, value string }{
+		{"action", string(facts.Action)}, {"execution_stage", string(facts.Stage)}, {"role", string(facts.Role)},
+		{"sqlstate", facts.SQLState}, {"database_action", string(facts.DatabaseAction)}, {"impact", string(facts.Impact)},
+		{"retry_condition", string(facts.RetryCondition)}, {"next_step", string(facts.NextStep)},
+	} {
+		if field.value != "" {
+			attrs = append(attrs, slog.String(field.key, field.value))
 		}
 	}
-	logger.LogAttrs(ctx, level, "background delivery", attrs...)
+	if facts.HTTPStatus != 0 {
+		attrs = append(attrs, slog.Int("http_status", facts.HTTPStatus))
+	}
+	if facts.OSCode != 0 {
+		attrs = append(attrs, slog.Int("os_code", facts.OSCode))
+	}
+	if cleanup := facts.Cleanup; cleanup != nil {
+		cleanupAttrs := appendDiagnosticAttrs([]slog.Attr{slog.String("reason", cleanup.Reason)}, *cleanup)
+		attrs = append(attrs, slog.Attr{Key: "cleanup", Value: slog.GroupValue(cleanupAttrs...)})
+	}
+	return attrs
 }
 
 // deliveryError deliberately does not unwrap arbitrary errors. River detects
@@ -146,38 +150,50 @@ func (err deliveryError) Error() string { return deliveryErrorPrefix + err.reaso
 
 func (err deliveryError) Is(target error) bool { return errors.Is(err.original, target) }
 
-func safeDeliveryError(ctx context.Context, err error) (string, error) {
+func safeDeliveryError(ctx context.Context, err error) (deliverydiagnostic.Facts, error) {
 	if err == nil {
 		// Acknowledgement isn't business success: a worker can acknowledge a
 		// failed or superseded operation after settling it durably.
-		return "acknowledged", nil
+		return deliverydiagnostic.Facts{Reason: "acknowledged"}, nil
 	}
+	facts := describeDeliveryCause(err)
 	var cancel *river.JobCancelError
 	if errors.Is(context.Cause(ctx), rivertype.ErrJobCancelledRemotely) {
-		return "cancelled", river.JobCancel(deliveryError{reason: "cancelled"})
+		facts.Reason, facts.Impact = "cancelled", deliverydiagnostic.ImpactCancelled
+		return executionFacts(ctx, facts), river.JobCancel(deliveryError{reason: "cancelled"})
 	}
 	if errors.As(err, &cancel) {
-		reason := classifyBackgroundError(cancel.Unwrap())
-		if reason == "reason_unknown" {
-			reason = "cancelled"
+		if facts.Reason == "reason_unknown" {
+			facts.Reason = "cancelled"
 		}
-		return reason, river.JobCancel(deliveryError{reason: reason})
+		facts.Impact = deliverydiagnostic.ImpactCancelled
+		return executionFacts(ctx, facts), river.JobCancel(deliveryError{reason: facts.Reason})
 	}
 	var snooze *river.JobSnoozeError
 	if errors.As(err, &snooze) {
-		// A timer is not evidence of why the worker needs a later delivery.
-		reason := classifyBackgroundError(err)
-		var diagnosed deliverySnooze
-		if errors.As(err, &diagnosed) {
-			reason = classifyBackgroundError(diagnosed.reason)
+		facts.Impact = deliverydiagnostic.ImpactDeferred
+		switch facts.Reason {
+		case "resource_busy":
+			facts.Impact, facts.RetryCondition = deliverydiagnostic.ImpactWaiting, deliverydiagnostic.RetryResourceAvailable
+		case "dependency_pending":
+			facts.Impact, facts.RetryCondition = deliverydiagnostic.ImpactWaiting, deliverydiagnostic.RetryDependencyReady
 		}
-		return reason, river.JobSnooze(snooze.Duration)
+		if facts.NextStep == "" {
+			facts.NextStep = deliverydiagnostic.NextWait
+		}
+		return executionFacts(ctx, facts), river.JobSnooze(snooze.Duration)
 	}
-	reason := classifyBackgroundError(err)
-	return reason, deliveryError{reason: reason, original: err}
+	if facts.Impact == "" {
+		facts.Impact = deliverydiagnostic.ImpactFailed
+	}
+	return executionFacts(ctx, facts), deliveryError{reason: facts.Reason, original: err}
 }
 
 func classifyBackgroundError(err error) string {
+	return describeDeliveryCause(err).Reason
+}
+
+func classifyDeliveryCause(err error) string {
 	var databaseError interface{ SQLState() string }
 	var postgresError pgdriver.Error
 	var pathError *os.PathError
@@ -203,53 +219,14 @@ func classifyBackgroundError(err error) string {
 	case errors.As(err, &networkError):
 		return "network_error"
 	default:
-		if code, _ := deliveryProviderFailure(err); deliverydiagnostic.KnownReason(code) {
-			return code
-		}
-		if code := deliveryDomainReason(err); code != "" {
-			return code
-		}
-		return "reason_unknown"
+		return ""
 	}
 }
 
 // databaseContention reports a transient PostgreSQL lock or transaction
-// conflict that the unaffected caller can retry. Bun's pgdriver.Error exposes
-// its code through Field('C'), while pgx and other drivers expose SQLState().
+// conflict that the unaffected caller can retry.
 func databaseContention(err error) bool {
-	return contentionSQLState(deliverySQLState(err))
-}
-
-func deliverySQLState(err error) string {
-	var databaseError interface{ SQLState() string }
-	var postgresError pgdriver.Error
-	var code string
-	switch {
-	case errors.As(err, &databaseError):
-		code = databaseError.SQLState()
-	case errors.As(err, &postgresError):
-		code = postgresError.Field('C')
-	}
-	if len(code) != 5 {
-		return ""
-	}
-	for _, c := range code {
-		switch {
-		case c >= '0' && c <= '9', c >= 'A' && c <= 'Z':
-		default:
-			return ""
-		}
-	}
-	return code
-}
-
-func contentionSQLState(code string) bool {
-	switch code {
-	case "55P03", "40001", "40P01": // lock_not_available, serialization_failure, deadlock_detected
-		return true
-	default:
-		return false
-	}
+	return deliverydiagnostic.IsContentionSQLState(deliverydiagnostic.SQLStateOf(err))
 }
 
 func deliveryAttributes(job *rivertype.JobRow, attempt int) []slog.Attr {
@@ -309,7 +286,7 @@ func logDeliverySettlement(ctx context.Context, logger *slog.Logger, event *rive
 	job := event.Job
 	attempt := job.Attempt
 	reason := "reason_unknown"
-	status := 0
+	var facts deliverydiagnostic.Facts
 	var retry bool
 	switch event.Kind {
 	case river.EventKindJobCompleted:
@@ -333,17 +310,16 @@ func logDeliverySettlement(ctx context.Context, logger *slog.Logger, event *rive
 	}
 	if event.Kind == river.EventKindJobSnoozed || event.Kind == river.EventKindJobFailed ||
 		event.Kind == river.EventKindJobCancelled || event.Kind == river.EventKindJobCompleted {
-		if diagnostic, ok := readDeliveryDiagnostic(job); ok {
-			// A snooze has no error entry. Its committed output identifies the
-			// reason, but only if it belongs to this exact execution.
-			if event.Kind == river.EventKindJobSnoozed || event.Kind == river.EventKindJobCancelled && diagnostic.Cancelled ||
-				event.Kind == river.EventKindJobCompleted && diagnostic.Failed {
+		if diagnostic, ok := readDeliveryDiagnostic(job, attempt); ok {
+			// A snooze has no error entry. Other events retain their known
+			// control reason if the diagnostic reason is unavailable.
+			if event.Kind == river.EventKindJobSnoozed ||
+				event.Kind == river.EventKindJobCancelled && diagnostic.Cancelled && diagnostic.Reason != "reason_unknown" ||
+				event.Kind == river.EventKindJobCompleted && diagnostic.Failed ||
+				event.Kind == river.EventKindJobFailed && reason == "reason_unknown" {
 				reason = diagnostic.Reason
 			}
-			if diagnostic.Reason == reason &&
-				diagnostic.HTTPStatus >= 100 && diagnostic.HTTPStatus <= 599 {
-				status = diagnostic.HTTPStatus
-			}
+			facts = diagnostic.Facts
 		}
 	}
 	attrs := append(deliveryAttributes(job, attempt),
@@ -356,14 +332,11 @@ func logDeliverySettlement(ctx context.Context, logger *slog.Logger, event *rive
 	if retry {
 		attrs = append(attrs, slog.Time("next_retry_at", job.ScheduledAt))
 	}
-	if status != 0 {
-		attrs = append(attrs, slog.Int("http_status", status))
-	}
 	level := slog.LevelInfo
 	if event.Kind == river.EventKindJobCompleted && reason == "acknowledged" {
 		level = slog.LevelDebug
 	}
-	logger.LogAttrs(ctx, level, "background delivery", attrs...)
+	logger.LogAttrs(ctx, level, "background delivery", appendDiagnosticAttrs(attrs, facts)...)
 }
 
 func recordedDeliveryReason(message string) string {
@@ -375,15 +348,4 @@ func recordedDeliveryReason(message string) string {
 		return reason
 	}
 	return "reason_unknown"
-}
-
-func readDeliveryDiagnostic(job *rivertype.JobRow) (deliveryDiagnostic, bool) {
-	var metadata struct {
-		Output deliveryDiagnostic `json:"output"`
-	}
-	if job.AttemptedAt == nil || json.Unmarshal(job.Metadata, &metadata) != nil ||
-		!metadata.Output.AttemptedAt.Equal(*job.AttemptedAt) || !deliverydiagnostic.KnownReason(metadata.Output.Reason) {
-		return deliveryDiagnostic{}, false
-	}
-	return metadata.Output, true
 }

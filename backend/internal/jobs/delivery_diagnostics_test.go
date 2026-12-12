@@ -151,6 +151,29 @@ func TestDeliveryDiagnosticsTracksTransportWithoutOperation(t *testing.T) {
 	}
 }
 
+func TestUnknownDeliveryFailureKeepsLastConfirmedStage(t *testing.T) {
+	t.Parallel()
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	started := time.Now()
+	job := &rivertype.JobRow{ID: 73, Attempt: 2, AttemptedAt: &started}
+	err := diagnoseDelivery(logger)(t.Context(), job, func(ctx context.Context) error {
+		finish := provideractivity.ObserveExecution(ctx, provideractivity.StagePreparingFile)
+		cause := errors.New("private marker name")
+		finish(cause)
+		return cause
+	})
+	if err == nil || err.Error() != "delivery:reason_unknown" {
+		t.Fatalf("unexpected River error: %v", err)
+	}
+	if got := logs.String(); strings.Contains(got, "private marker name") ||
+		!strings.Contains(got, `"execution_stage":"preparing_file"`) ||
+		!strings.Contains(got, `"next_step":"inspect_logs"`) {
+		t.Fatalf("missing or unsafe diagnostic: %s", got)
+	}
+}
+
 func TestSettledOutcomeRedactsUnrecognizedDiagnosticWithoutRetry(t *testing.T) {
 	t.Parallel()
 	const secret = "https://provider.invalid/?token=my-secret"
@@ -165,7 +188,7 @@ func TestSettledOutcomeRedactsUnrecognizedDiagnosticWithoutRetry(t *testing.T) {
 		t.Fatalf("settled failure must not make River retry: %v", err)
 	}
 	output := logs.String()
-	if strings.Contains(output, secret) || strings.Contains(output, `"http_status"`) ||
+	if strings.Contains(output, secret) || !strings.Contains(output, `"http_status":503`) ||
 		!strings.Contains(output, `"reason":"reason_unknown"`) {
 		t.Fatalf("diagnostic lost or unsafe: %s", output)
 	}
@@ -214,8 +237,13 @@ func TestDeliverySettlementCorrelatesConfirmedProviderReasonWithSchedule(t *test
 		{"same attempt counter but older snooze", river.EventKindJobSnoozed, started.Add(-time.Minute), "provider_cooldown", "reason_unknown", 0, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			attempt := 2
+			if tt.event == river.EventKindJobSnoozed {
+				attempt++
+			}
 			metadata, err := json.Marshal(map[string]deliveryDiagnostic{"output": {
-				Reason: tt.reason, AttemptedAt: tt.started, HTTPStatus: tt.httpStatus,
+				Facts:       deliverydiagnostic.Facts{Reason: tt.reason, HTTPStatus: tt.httpStatus},
+				AttemptedAt: tt.started, Attempt: attempt,
 			}})
 			if err != nil {
 				t.Fatal(err)

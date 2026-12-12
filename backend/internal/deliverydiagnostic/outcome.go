@@ -7,33 +7,37 @@ import (
 	"sync/atomic"
 )
 
-// Outcome contains only a known reason and an optional bounded HTTP status.
-type Outcome struct {
-	Reason     string
-	HTTPStatus int
+// Outcome contains the safe facts about a durably settled failure.
+type Outcome = Facts
+
+// NewOutcome canonicalizes unknown reasons and validates the HTTP status
+// independently of the reason.
+func NewOutcome(reason string, status int) Outcome {
+	return safeOutcome(Outcome{Reason: reason, HTTPStatus: status})
 }
 
-// NewOutcome canonicalizes unknown reasons and omits unrelated HTTP statuses.
-func NewOutcome(reason string, status int) Outcome {
-	if !KnownReason(reason) {
-		reason = "reason_unknown"
+func safeOutcome(outcome Outcome) Outcome {
+	outcome = outcome.Safe()
+	if outcome.Reason == "" {
+		outcome.Reason = "reason_unknown"
 	}
-	if status < 100 || status > 599 ||
-		reason != "http_status" && reason != "provider_result_missing" && reason != "provider_result_replaced" {
-		status = 0
-	}
-	return Outcome{Reason: reason, HTTPStatus: status}
+	return outcome
 }
 
 type carrierKey struct{}
 
+type carrier struct {
+	outcome atomic.Pointer[Outcome]
+	stage   atomic.Pointer[Stage]
+}
+
 // WithOutcome allocates an isolated outcome for one execution of one delivery.
 // Derived contexts can report it regardless of whether a live stage is tracked.
 func WithOutcome(ctx context.Context) (context.Context, func() (Outcome, bool)) {
-	var carrier atomic.Pointer[Outcome]
-	return context.WithValue(ctx, carrierKey{}, &carrier), func() (Outcome, bool) {
-		if outcome := carrier.Load(); outcome != nil {
-			return *outcome, true
+	state := &carrier{}
+	return context.WithValue(ctx, carrierKey{}, state), func() (Outcome, bool) {
+		if outcome := state.outcome.Load(); outcome != nil {
+			return outcome.Safe(), true
 		}
 		return Outcome{}, false
 	}
@@ -42,10 +46,32 @@ func WithOutcome(ctx context.Context) (context.Context, func() (Outcome, bool)) 
 // ReportFailure reports the first fenced, durably-settled failure in a delivery.
 // It retains no original error, response body, URL or unbounded details.
 func ReportFailure(ctx context.Context, outcome Outcome) {
-	if carrier, ok := ctx.Value(carrierKey{}).(*atomic.Pointer[Outcome]); ok {
-		safe := NewOutcome(outcome.Reason, outcome.HTTPStatus)
-		carrier.CompareAndSwap(nil, &safe)
+	if state, ok := ctx.Value(carrierKey{}).(*carrier); ok {
+		safe := safeOutcome(outcome)
+		if safe.Stage == "" {
+			safe.Stage = LastStage(ctx)
+		}
+		state.outcome.CompareAndSwap(nil, &safe)
 	}
+}
+
+// ConfirmStage records the last step this delivery actually entered. It does
+// not report a live stage, and explicit failure-site facts take precedence.
+func ConfirmStage(ctx context.Context, stage Stage) {
+	if state, ok := ctx.Value(carrierKey{}).(*carrier); ok {
+		if safe := (Facts{Stage: stage}).safeCause().Stage; safe != "" {
+			state.stage.Store(&safe)
+		}
+	}
+}
+
+func LastStage(ctx context.Context) Stage {
+	if state, ok := ctx.Value(carrierKey{}).(*carrier); ok {
+		if stage := state.stage.Load(); stage != nil {
+			return *stage
+		}
+	}
+	return ""
 }
 
 // KnownReason reports whether reason is safe to persist or log.
@@ -55,7 +81,8 @@ func KnownReason(reason string) bool {
 		"provider_cooldown", "provider_unavailable", "admission_deadline", "http_slot_deadline", "rate_limit_deadline",
 		"http_deadline", "http_status", "inputs_changed", "resource_busy", "dependency_pending",
 		"provider_result_missing", "provider_result_replaced", "invalid_response", "empty_response",
-		"retry_window_expired", "reason_unknown":
+		"retry_window_expired", "invalid_command", "invalid_input", "encode_failed",
+		"reason_unknown", ReasonPermissionDenied, ReasonFileWitnessUnavailable:
 		return true
 	default:
 		return false

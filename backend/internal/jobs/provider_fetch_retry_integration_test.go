@@ -201,9 +201,9 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 					if reason, httpStatus := service.ProviderRetryDiagnostic(err); reason != wantReason || httpStatus != wantHTTP {
 						t.Fatalf("provider retry diagnostic = %q, HTTP %d; want %q, HTTP %d", reason, httpStatus, wantReason, wantHTTP)
 					}
-					if reason, safeErr := safeDeliveryError(ctx, err); reason != wantReason || safeErr == nil ||
+					if facts, safeErr := safeDeliveryError(ctx, err); facts.Reason != wantReason || safeErr == nil ||
 						strings.Contains(safeErr.Error(), secret) || errors.As(safeErr, &snooze) != isSnooze {
-						t.Fatalf("River retry diagnostic = %q, %v; want %q (snooze=%v)", reason, safeErr, wantReason, isSnooze)
+						t.Fatalf("River retry diagnostic = %q, %v; want %q (snooze=%v)", facts.Reason, safeErr, wantReason, isSnooze)
 					}
 					if isSnooze {
 						if snooze.Duration <= musicbrainz.RequestTimeout ||

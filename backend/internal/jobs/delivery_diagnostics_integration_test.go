@@ -4,15 +4,16 @@ package jobs
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -37,7 +38,11 @@ func (*deliveryDiagnosticProbe) Work(ctx context.Context, job *river.Job[deliver
 		acknowledgeChildFailure(ctx, provideractivity.HTTPStatusError{Description: "secret-upstream-body", Status: 503})
 		return nil
 	}
-	return &os.PathError{Op: "open", Path: "/data/test-secret", Err: os.ErrNotExist}
+	primary := deliverydiagnostic.WithFacts(&os.PathError{Op: "open", Path: "/data/test-secret", Err: syscall.ENOENT}, deliverydiagnostic.Facts{
+		Stage: deliverydiagnostic.StagePreparingFile, Action: deliverydiagnostic.ActionCreateWriterMarker,
+		Role: deliverydiagnostic.RoleWriterMarker,
+	})
+	return deliverydiagnostic.WithCleanup(primary, &os.PathError{Op: "remove", Path: "/data/test-secret", Err: syscall.EACCES})
 }
 
 func TestRiverPersistsRedactedDeliveryReason(t *testing.T) {
@@ -73,18 +78,12 @@ func TestRiverPersistsRedactedDeliveryReason(t *testing.T) {
 		if got := job.Errors[0].Error; got != "delivery:filesystem_error" {
 			t.Fatalf("River persisted an unexpected error: %q", got)
 		}
-		var metadata struct {
-			Output struct {
-				Reason      string    `json:"delivery_reason"`
-				AttemptedAt time.Time `json:"delivery_attempted_at"`
-			} `json:"output"`
-		}
-		if err := json.Unmarshal(job.Metadata, &metadata); err != nil {
-			t.Fatal(err)
-		}
-		if metadata.Output.Reason != "filesystem_error" || job.AttemptedAt == nil ||
-			!metadata.Output.AttemptedAt.Equal(*job.AttemptedAt) || strings.Contains(string(job.Metadata), "test-secret") {
-			t.Fatalf("River persisted incorrect or unsafe diagnostic metadata")
+		output, ok := readDeliveryDiagnostic(job, job.Attempt)
+		if !ok || output.Reason != "filesystem_error" || output.OSCode != int(syscall.ENOENT) ||
+			output.Action != deliverydiagnostic.ActionCreateWriterMarker || output.Stage != deliverydiagnostic.StagePreparingFile ||
+			output.Cleanup == nil || output.Cleanup.OSCode != int(syscall.EACCES) ||
+			strings.Contains(string(job.Metadata), "test-secret") {
+			t.Fatalf("River persisted incorrect or unsafe diagnostic metadata: %+v", output)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

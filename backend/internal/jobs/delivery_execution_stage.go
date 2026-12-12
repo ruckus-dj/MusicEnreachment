@@ -5,8 +5,29 @@ import (
 	"errors"
 
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
+
+func executionFacts(ctx context.Context, facts deliverydiagnostic.Facts) deliverydiagnostic.Facts {
+	if facts.Stage == "" {
+		facts.Stage = deliverydiagnostic.Stage(provideractivity.FailedStage(ctx))
+		if facts.Stage == "" {
+			if delivery, ok := provideractivity.DeliveryFromContext(ctx); ok {
+				if stage, active := provideractivity.CurrentStage(delivery); active && stage != provideractivity.StageDeferredRetry {
+					facts.Stage = deliverydiagnostic.Stage(stage)
+				}
+			}
+			if facts.Stage == "" {
+				facts.Stage = deliverydiagnostic.LastStage(ctx)
+			}
+		}
+	}
+	if facts.Reason == "reason_unknown" && facts.NextStep == "" {
+		facts.NextStep = deliverydiagnostic.NextInspectLogs
+	}
+	return facts.Safe()
+}
 
 // These jobs each perform a single domain action. Workers whose stages are
 // materially different (scan, analysis, publication and tools) mark the point

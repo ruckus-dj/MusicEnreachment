@@ -139,7 +139,7 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 			if !ok {
 				continue
 			}
-			diagnostic, recorded := readDeliveryDiagnostic(event.Job)
+			diagnostic, recorded := readDeliveryDiagnostic(event.Job, event.Job.Attempt)
 			if event.Kind != river.EventKindJobCompleted || event.Job.State != rivertype.JobStateCompleted ||
 				len(event.Job.Errors) != 0 || !recorded || !diagnostic.Failed || diagnostic.Attempt != 1 ||
 				diagnostic.Reason != tt.reason || diagnostic.HTTPStatus != tt.wantHTTP {
@@ -157,7 +157,7 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	diagnostic, recorded := readDeliveryDiagnostic(job)
+	diagnostic, recorded := readDeliveryDiagnostic(job, job.Attempt)
 	if job.State != rivertype.JobStateCompleted || job.Attempt != 1 || job.MaxAttempts <= 1 ||
 		len(job.Errors) != 0 || !recorded || !diagnostic.Failed || diagnostic.Attempt != 1 ||
 		diagnostic.Reason != "http_deadline" || diagnostic.HTTPStatus != 0 || artistRequests.Load() != 1 ||

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -95,7 +97,15 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 	}
 	for _, itemID := range input.ItemIDs {
 		result, removeErr := runner.repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(ctx context.Context, request persistence.PublicationSourceCleanupRemovalRequest) error {
-			return runner.remover.Remove(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
+			err := runner.remover.Remove(ctx, request.ConfiguredRootPath, request.RelativePath, request.SizeBytes, request.MTime)
+			facts := deliverydiagnostic.Facts{
+				Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
+			}
+			if errors.Is(err, sourcefs.ErrSourceChanged) {
+				facts.Reason = "inputs_changed"
+				facts.NextStep = deliverydiagnostic.NextCheckInputs
+			}
+			return deliverydiagnostic.WithFacts(err, facts)
 		})
 		if removeErr != nil || result == persistence.PublicationSourceCleanupRemovalBlocked {
 			// This runner has stopped invoking native removal. A cancellation
@@ -156,6 +166,11 @@ func (runner *PublicationSourceCleanupRunner) retireIfUnstarted(ctx context.Cont
 		return PublicationSourceCleanupBlocked, fmt.Errorf("fail unstarted publication source cleanup delivery: %w", failErr)
 	}
 	if failed {
+		deliverydiagnostic.ReportFailure(ctx, deliverydiagnostic.Outcome{
+			Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
+			Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
+			NextStep: deliverydiagnostic.NextCheckInputs,
+		})
 		return PublicationSourceCleanupFailed, nil
 	}
 	return PublicationSourceCleanupBlocked, nil

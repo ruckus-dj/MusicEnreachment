@@ -37,7 +37,13 @@ func (service *ProviderFetchService) musicBrainzLookupIssue(ticket persistence.P
 		issue.Status = persistence.MusicBrainzLookupNotFound
 	case errors.As(cause, &replacement):
 		if ticket.CacheKey != replacement.Kind+"-lookup:"+replacement.FromMBID {
-			return issue, true, errors.New("musicbrainz replacement does not match the requested key")
+			return issue, true, deliverydiagnostic.WithFacts(
+				errors.New("musicbrainz replacement does not match the requested key"),
+				deliverydiagnostic.Facts{
+					Reason: "invalid_response", Stage: deliverydiagnostic.StageProcessingResponse,
+					Action: deliverydiagnostic.ActionDecodeResponse, Role: deliverydiagnostic.RoleProviderResponse,
+				},
+			)
 		}
 		issue.Status = persistence.MusicBrainzLookupReplacementPending
 		issue.ReplacementMBID = replacement.ToMBID
@@ -67,12 +73,12 @@ func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Cont
 		if operation.RiverJobID != nil {
 			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			cause = errors.Join(cause, service.cache.ReleaseMusicBrainzLookupIssueDelivery(releaseCtx, persistence.ProviderDeliveryFence{
+			cause = deliverydiagnostic.WithCleanup(cause, service.cache.ReleaseMusicBrainzLookupIssueDelivery(releaseCtx, persistence.ProviderDeliveryFence{
 				OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch,
 			}))
 		}
 		return true, cause
 	}
-	deliverydiagnostic.ReportFailure(ctx, outcome)
+	deliverydiagnostic.ReportFailure(ctx, providerOutcomeAtStage(outcome, providerObservedStage(ctx)))
 	return true, nil
 }

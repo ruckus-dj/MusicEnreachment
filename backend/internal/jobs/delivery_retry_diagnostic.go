@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -26,11 +27,54 @@ func snoozeDelivery(delay time.Duration, cause error) error {
 
 var errDeliveryResourceBusy = errors.New("delivery resource is busy")
 
-func deliveryProviderFailure(err error) (code string, status int) {
+func describeDeliveryCause(err error) deliverydiagnostic.Facts {
+	primary, cleanup := deliverydiagnostic.SplitCleanup(err)
+	if cleanup != nil {
+		facts := describeDeliveryCause(primary)
+		if facts.Cleanup == nil {
+			// Only the primary and one explicitly secondary failure are kept.
+			secondary := describeDeliveryCause(cleanup)
+			secondary.Cleanup = nil
+			secondary.Impact = deliverydiagnostic.ImpactFailed
+			secondary.FillMissing(deliverydiagnostic.Facts{Action: deliverydiagnostic.ActionCleanup, Stage: deliverydiagnostic.StageCleaningUp})
+			facts.Cleanup = &secondary
+		}
+		return facts
+	}
+
+	facts := deliverydiagnostic.FactsOf(err)
 	var snoozed deliverySnooze
 	if errors.As(err, &snoozed) {
-		err = snoozed.reason
+		cause := describeDeliveryCause(snoozed.reason)
+		if cause.Reason == "reason_unknown" && facts.Reason != "" {
+			cause.Reason = facts.Reason
+		}
+		cause.FillMissing(facts)
+		return cause.Safe()
 	}
+	providerReason, status := deliveryProviderFailure(err)
+	facts.FillMissing(deliverydiagnostic.Facts{
+		HTTPStatus:     status,
+		SQLState:       deliverydiagnostic.SQLStateOf(err),
+		DatabaseAction: deliverydiagnostic.DatabaseActionOf(err),
+		OSCode:         deliverydiagnostic.OSCodeOf(err),
+	})
+	if facts.Reason == "" {
+		facts.Reason = classifyDeliveryCause(err)
+	}
+	if facts.Reason == "" && deliverydiagnostic.KnownReason(providerReason) {
+		facts.Reason = providerReason
+	}
+	if facts.Reason == "" {
+		facts.Reason = deliveryDomainReason(err)
+	}
+	if facts.Reason == "" {
+		facts.Reason = "reason_unknown"
+	}
+	return facts.Safe()
+}
+
+func deliveryProviderFailure(err error) (code string, status int) {
 	if code, status := service.ProviderRetryDiagnostic(err); code != "" {
 		return code, status
 	}

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 )
 
 const testMBID = "12345678-1234-1234-1234-123456789abc"
@@ -523,6 +525,29 @@ func TestDownloadFrontInterruptedPartialResponse(t *testing.T) {
 		result.ETag != `"resume-1"` || result.Total != int64(len(png)) ||
 		!bytes.Equal(output.Bytes(), png[:next]) || requests != 1 {
 		t.Fatalf("result=%+v err=%v bytes=%d requests=%d", result, err, output.Len(), requests)
+	}
+	facts := deliverydiagnostic.FactsOf(err)
+	if facts.HTTPStatus != http.StatusPartialContent || facts.Reason != "http_deadline" ||
+		facts.Action != deliverydiagnostic.ActionReadCoverBody || facts.Role != deliverydiagnostic.RoleCoverOriginal {
+		t.Fatalf("interrupted body diagnostic = %+v", facts)
+	}
+}
+
+type rejectingCoverWriter struct{ err error }
+
+func (w rejectingCoverWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestCoverBodyWriteFailureIsNotClassifiedAsNetworkRead(t *testing.T) {
+	t.Parallel()
+
+	cause := errors.New("injected destination write failure")
+	n, err := copyTo(t.Context(), rejectingCoverWriter{err: cause}, io.Discard, nil, bytes.NewReader(png), http.StatusPartialContent)
+	if n != 0 || !errors.Is(err, cause) {
+		t.Fatalf("copied %d bytes, error %v", n, err)
+	}
+	facts := deliverydiagnostic.FactsOf(err)
+	if facts.HTTPStatus != http.StatusPartialContent || facts.Action != deliverydiagnostic.ActionWriteCoverBody || facts.Reason != "" {
+		t.Fatalf("destination writer diagnostic = %+v", facts)
 	}
 }
 

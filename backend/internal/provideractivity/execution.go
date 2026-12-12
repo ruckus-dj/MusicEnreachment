@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 )
 
 // Local execution phases are independent of provider HTTP phases. For example,
@@ -46,6 +48,7 @@ func ObserveExecution(ctx context.Context, stage Stage) func(error) {
 	execution := value.(*atomic.Pointer[executionScope])
 	scope := &executionScope{stage: stage}
 	prior := execution.Swap(scope)
+	deliverydiagnostic.ConfirmStage(ctx, deliverydiagnostic.Stage(stage))
 	if prior == nil || prior.stage != stage {
 		notifyChange()
 	}
@@ -75,21 +78,25 @@ func CurrentExecution(delivery Delivery) Stage {
 }
 
 func executionReason(err error) string {
+	primary, _ := deliverydiagnostic.SplitCleanup(err)
+	if reason := deliverydiagnostic.FactsOf(primary).Reason; reason != "" {
+		return reason
+	}
 	var dbError interface{ SQLState() string }
 	var pathError *os.PathError
 	var networkError *net.OpError
 	switch {
-	case err == nil:
+	case primary == nil:
 		return "stage_ended"
-	case errors.Is(err, context.Canceled):
+	case errors.Is(primary, context.Canceled):
 		return "cancelled"
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(primary, context.DeadlineExceeded):
 		return "deadline_exceeded"
-	case errors.As(err, &dbError):
+	case errors.As(primary, &dbError):
 		return "database_error"
-	case errors.As(err, &pathError):
+	case errors.As(primary, &pathError):
 		return "filesystem_error"
-	case errors.As(err, &networkError):
+	case errors.As(primary, &networkError):
 		return "network_error"
 	default:
 		return "reason_unknown"

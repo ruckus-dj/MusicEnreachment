@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
@@ -473,17 +474,17 @@ func (c *Client) finishCompleteResponse(ctx context.Context, destination io.Writ
 			// Keep an already valid header instead of discarding the whole prefix.
 			written, writeErr := io.Copy(destination, bytes.NewReader(prefix))
 			if writeErr != nil {
-				return partial(written), coverReadError(ctx, writeErr)
+				return partial(written), coverBodyFailure(ctx, writeErr, response.StatusCode, deliverydiagnostic.ActionWriteCoverBody)
 			}
-			return partial(written), coverReadError(ctx, readErr)
+			return partial(written), coverBodyFailure(ctx, readErr, response.StatusCode, deliverydiagnostic.ActionReadCoverBody)
 		}
-		return partial(0), coverReadError(ctx, readErr)
+		return partial(0), coverBodyFailure(ctx, readErr, response.StatusCode, deliverydiagnostic.ActionReadCoverBody)
 	}
 	if sniffed := http.DetectContentType(prefix); sniffed != mime || !validImagePrefix(mime, prefix) {
 		return partial(0), errors.New("cover art original is not a supported image")
 	}
 	hash := sha256.New()
-	count, err := copyTo(ctx, destination, hash, prefix, response.Body)
+	count, err := copyTo(ctx, destination, hash, prefix, response.Body, response.StatusCode)
 	if err != nil {
 		return partial(count), err
 	}
@@ -491,7 +492,7 @@ func (c *Client) finishCompleteResponse(ctx context.Context, destination io.Writ
 		return partial(count), err
 	}
 	if total > 0 && count != total {
-		return partial(count), fmt.Errorf("cover art original body ended at %d of %d bytes", count, total)
+		return partial(count), incompleteCoverBody(response.StatusCode, count, total)
 	}
 	if count > maxOriginalBytes {
 		return partial(count), errors.New("cover art original is too large")
@@ -532,7 +533,7 @@ func (c *Client) finishResumedResponse(ctx context.Context, destination io.Write
 		return partial(0), errResumeRejected
 	}
 	hash := sha256.New()
-	count, err := copyTo(ctx, destination, hash, resume.Data, io.LimitReader(response.Body, expected+1))
+	count, err := copyTo(ctx, destination, hash, resume.Data, io.LimitReader(response.Body, expected+1), response.StatusCode)
 	if err != nil {
 		return partial(count), err
 	}
@@ -540,7 +541,7 @@ func (c *Client) finishResumedResponse(ctx context.Context, destination io.Write
 		return partial(count), err
 	}
 	if count != total {
-		return partial(count), fmt.Errorf("cover art resumed body ended at %d of %d bytes", count, total)
+		return partial(count), incompleteCoverBody(response.StatusCode, count, total)
 	}
 	return Result{
 		Found: true, MIME: resume.MIME, Size: count, SHA256: hex.EncodeToString(hash.Sum(nil)),
@@ -734,42 +735,74 @@ func archiveOriginalURL(target *url.URL) bool {
 		target.RawQuery == "" && !target.ForceQuery && target.Fragment == ""
 }
 
-func copyTo(ctx context.Context, dst io.Writer, hash io.Writer, prefix []byte, body io.Reader) (int64, error) {
+func copyTo(ctx context.Context, dst io.Writer, hash io.Writer, prefix []byte, body io.Reader, status int) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	written, err := io.Copy(io.MultiWriter(dst, hash), bytes.NewReader(prefix))
+	writer := coverBodyWriter{ctx: ctx, writer: io.MultiWriter(dst, hash), status: status}
+	written, err := io.Copy(writer, bytes.NewReader(prefix))
 	if err != nil {
-		return written, coverReadError(ctx, err)
+		return written, err
 	}
 	if err := ctx.Err(); err != nil {
 		return written, err
 	}
-	rest, err := io.Copy(io.MultiWriter(dst, hash), contextReader{ctx: ctx, reader: body})
-	written += rest
-	if err != nil {
-		return written, coverReadError(ctx, err)
-	}
-	return written, nil
+	rest, err := io.Copy(writer, coverBodyReader{ctx: ctx, reader: body, status: status})
+	return written + rest, err
 }
 
-type contextReader struct {
+type coverBodyReader struct {
 	ctx    context.Context
 	reader io.Reader
+	status int
 }
 
-func (r contextReader) Read(p []byte) (int, error) {
+func (r coverBodyReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return r.reader.Read(p)
+	n, err := r.reader.Read(p)
+	if err != nil && err != io.EOF {
+		err = coverBodyFailure(r.ctx, err, r.status, deliverydiagnostic.ActionReadCoverBody)
+	}
+	return n, err
 }
 
-func coverReadError(ctx context.Context, err error) error {
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+type coverBodyWriter struct {
+	ctx    context.Context
+	writer io.Writer
+	status int
+}
+
+func (w coverBodyWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	if err != nil {
+		err = coverBodyFailure(w.ctx, err, w.status, deliverydiagnostic.ActionWriteCoverBody)
 	}
-	return fmt.Errorf("read or write cover art original: %w", err)
+	return n, err
+}
+
+func coverBodyFailure(ctx context.Context, err error, status int, action deliverydiagnostic.Action) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	facts := deliverydiagnostic.Facts{
+		Stage: deliverydiagnostic.StageProcessingResponse, Action: action, Role: deliverydiagnostic.RoleCoverOriginal, HTTPStatus: status,
+	}
+	if action == deliverydiagnostic.ActionReadCoverBody && !errors.Is(err, context.Canceled) {
+		facts.Reason = "network_error"
+		if errors.Is(err, context.DeadlineExceeded) {
+			facts.Reason = "http_deadline"
+		}
+	}
+	return deliverydiagnostic.WithFacts(err, facts)
+}
+
+func incompleteCoverBody(status int, count, total int64) error {
+	return deliverydiagnostic.WithFacts(fmt.Errorf("cover art original body ended at %d of %d bytes", count, total), deliverydiagnostic.Facts{
+		Reason: "invalid_response", Stage: deliverydiagnostic.StageProcessingResponse,
+		Action: deliverydiagnostic.ActionReadCoverBody, Role: deliverydiagnostic.RoleCoverOriginal, HTTPStatus: status,
+	})
 }
 
 // definitiveNotFound reports whether a 404 came from the exact request the

@@ -1,6 +1,34 @@
 package deliverydiagnostic
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/uptrace/bun/driver/pgdriver"
+)
+
+// SQLStateOf extracts the code from the database driver without the original
+// message, statement, or parameters.
+func SQLStateOf(err error) string {
+	var state interface{ SQLState() string }
+	var postgres pgdriver.Error
+	switch {
+	case errors.As(err, &state):
+		return SafeSQLState(state.SQLState())
+	case errors.As(err, &postgres):
+		return SafeSQLState(postgres.Field('C'))
+	default:
+		return ""
+	}
+}
+
+func IsContentionSQLState(state string) bool {
+	switch state {
+	case "55P03", "40001", "40P01":
+		return true
+	default:
+		return false
+	}
+}
 
 // DatabaseAction identifies a query site without disclosing SQL or inputs.
 type DatabaseAction string
@@ -32,9 +60,13 @@ func DatabaseActionOf(err error) DatabaseAction {
 	if !errors.As(err, &marked) {
 		return ""
 	}
-	switch marked.action {
+	return marked.action.safe()
+}
+
+func (action DatabaseAction) safe() DatabaseAction {
+	switch action {
 	case LockPublicationBindingOwner, LockPublicationBindingRows, LockPublicationArtistOwners, LockPublicationReturnAlbum:
-		return marked.action
+		return action
 	default:
 		return ""
 	}
